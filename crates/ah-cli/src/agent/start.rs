@@ -22,10 +22,13 @@ use ah_devcontainer::config::DevcontainerConfig;
 use ah_devcontainer::manager::DevcontainerManager;
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
 
-// M4 (Dev-VM-Sessions.md): the in-VM agent invocation goes via the
-// host daemon + SSH `-R` reverse tunnel; the legacy
-// `bootstrap_vm_access_point` (in-VM `ah webui`) flow has been removed.
-use crate::agent::in_vm_tunnel::run_vm_task_via_host_daemon;
+// Legacy-Retirement-Integration LR2: the live `ah agent start --sandbox
+// vm` flow uses the M9-M15 + BI1-BI5 mint+enroll+dispatch pipeline in
+// `vm_provisioning`. The pre-LR2 SSH-R + cred-mount transport from M4-M6
+// is still reachable behind the hidden `--legacy-vm-transport` flag (and
+// will be deleted in LR4).
+use crate::agent::legacy_in_vm_tunnel::run_vm_task_via_host_daemon as legacy_run_vm_task_via_host_daemon;
+use crate::agent::vm_provisioning;
 
 // Import account resolution
 use super::account_resolution::{
@@ -399,6 +402,13 @@ pub struct AgentStartArgs {
     /// cleaned up after execution completes.
     #[arg(long)]
     pub vm_name: Option<String>,
+
+    /// LR2 escape hatch: force the pre-LR2 SSH-R + cred-mount transport
+    /// (the M4-M6 `legacy_in_vm_tunnel.rs` code path) instead of the
+    /// default LR2 mint+enroll+QUIC-dispatch pipeline. Hidden; slated for
+    /// deletion in LR4 alongside the legacy module itself.
+    #[arg(long = "legacy-vm-transport", hide = true, default_value_t = false)]
+    pub legacy_vm_transport: bool,
 
     /// Allow network access in sandbox
     #[arg(long, value_parser = parse_bool)]
@@ -4536,18 +4546,18 @@ impl AgentStartArgs {
         result
     }
 
-    /// Execute the agent inside the VM via the host-daemon-driven flow
-    /// from M4 of `specs/Public/Dev-VM-Sessions.md`.
+    /// Execute the agent inside the VM.
     ///
-    /// Extracted from [`run_in_vm`] so the caller can clean up the
-    /// temporary VM regardless of whether this method succeeds or fails.
+    /// Default path (LR2): mint a per-VM enrollment-token JWT (M13),
+    /// stage it as a BI1 virtio-fs share, boot the VM, await its
+    /// enrollment via the M14 presence registry, and dispatch the agent
+    /// invocation over the established QUIC channel —
+    /// see [`vm_provisioning::run_session_via_enrolled_vm`].
     ///
-    /// The implementation lives in
-    /// [`crate::agent::in_vm_tunnel::run_vm_task_via_host_daemon`]; this
-    /// wrapper exists to (a) keep the call shape inside `run_in_vm`
-    /// unchanged for diffability and (b) keep the per-test surface
-    /// (`run_vm_task`) discoverable in the source even though the
-    /// argv-construction helpers are now exposed at module scope.
+    /// Escape hatch: when `--legacy-vm-transport` is set, route through
+    /// the pre-LR2 SSH-R + cred-mount path
+    /// (`legacy_in_vm_tunnel::run_vm_task_via_host_daemon`). The legacy
+    /// code stays only until LR4 retires it.
     async fn run_vm_task(
         orchestrator: &dyn VmOrchestrator,
         vm_id: &ah_vm::VmId,
@@ -4555,7 +4565,23 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
     ) -> anyhow::Result<()> {
-        run_vm_task_via_host_daemon(orchestrator, vm_id, args, agent_software).await
+        if args.legacy_vm_transport {
+            tracing::warn!(
+                vm_id = %vm_id,
+                "legacy VM transport in use — slated for deletion in LR4"
+            );
+            return legacy_run_vm_task_via_host_daemon(orchestrator, vm_id, args, agent_software)
+                .await;
+        }
+
+        let cfg = vm_provisioning::VmSessionLaunchConfig::new(
+            args.vm_orchestrator.clone(),
+            vm_id.clone(),
+            agent_software,
+        )
+        .with_agent_args(args.clone());
+        let _status = vm_provisioning::run_session_via_enrolled_vm(cfg).await?;
+        Ok(())
     }
 
     /// Create a VM orchestrator backend based on the `--vm-orchestrator` flag.
@@ -4766,10 +4792,12 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
 
 // The legacy URL-based VM REST helpers (`create_task_via_rest_url`,
 // `stream_task_output_url`) were removed by M4 of
-// `specs/Public/Dev-VM-Sessions.md`. The VM-side agent now talks to the
-// host daemon over the SSH `-R` reverse tunnel established by
-// `crate::agent::in_vm_tunnel`, so the in-VM REST surface and its
-// host-side pollers no longer exist.
+// `specs/Public/Dev-VM-Sessions.md`. Until LR2 the VM-side agent talked
+// to the host daemon over the SSH `-R` reverse tunnel established by
+// `crate::agent::legacy_in_vm_tunnel` (still reachable via
+// `--legacy-vm-transport`); LR2's default flow is the
+// mint+enroll+QUIC-dispatch pipeline in
+// `crate::agent::vm_provisioning`.
 
 // ---------------------------------------------------------------------------
 // Devcontainer sandbox helpers
@@ -7381,6 +7409,7 @@ mod tests {
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
             vm_name: None,
+            legacy_vm_transport: false,
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
@@ -7486,6 +7515,7 @@ mod tests {
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
             vm_name: None,
+            legacy_vm_transport: false,
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
@@ -8476,6 +8506,7 @@ mod tests {
             vm_orchestrator: vm_orchestrator.to_string(),
             vm_guest_os: vm_guest_os.to_string(),
             vm_name: None,
+            legacy_vm_transport: false,
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,

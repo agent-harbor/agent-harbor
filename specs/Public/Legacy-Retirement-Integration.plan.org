@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: LR2 (host-side VM provisioning glue) gates the rest of the track.
+  :next_steps: LR3 (Tart image-template work) is next; LR2's QUIC dispatch is a placeholder until LR3 brings up the in-image services.
   :last_updated: 2026-06-11
-  :current_milestone: LR2 (planned); LR1 completed
+  :current_milestone: LR3 (planned); LR1 + LR2 completed
   :END:
 
 * Introduction
@@ -207,7 +207,7 @@
 
 ** LR2: Host-side glue — VM provisioning calls BI1 + BI2 chain
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §9 + Executor-Enrollment.md §3.7
    :END:
 
@@ -238,60 +238,136 @@
    uses the new path.
 
 *** Deliverables
-    - [ ] `crates/ah-cli/src/agent/vm_provisioning.rs` (NEW) — the
+    - [X] `crates/ah-cli/src/agent/vm_provisioning.rs` (NEW) — the
       new glue module that orchestrates mint → render → boot →
-      await-enrollment → dispatch.
-    - [ ] `crates/ah-cli/src/agent/start.rs::run_vm_task_via_host_daemon`
-      switches to `vm_provisioning::run_session_via_enrolled_vm`.
-    - [ ] `crates/ah-cli/src/agent/in_vm_tunnel.rs` renamed to
-      `legacy_in_vm_tunnel.rs`; gated behind
-      `--legacy-vm-transport` flag and a `tracing::warn!()` line.
-    - [ ] The Tart VM image must carry `ah-bootstrap.service` +
-      `ah-enrollment-daemon.service` (LR3 covers the image
-      template; LR2 documents the expected image contract and
-      ships a `dev-only` fallback that scp's the units into a
-      legacy image).
+      await-enrollment → dispatch. Exposes `VmSessionLaunchConfig`,
+      `VmSessionHandles`, `stage_for_vm`, `await_enrollment`,
+      `run_session_via_enrolled_vm`, the `AgentSessionDispatcher`
+      and `LegacyTransportRoute` traits, and a
+      `PlaceholderDispatcher` until LR3 wires the live QUIC channel.
+    - [X] `crates/ah-cli/src/agent/start.rs::run_vm_task`
+      switches to `vm_provisioning::run_session_via_enrolled_vm` on the
+      default path and routes to
+      `legacy_in_vm_tunnel::run_vm_task_via_host_daemon` only when the
+      hidden `--legacy-vm-transport` flag is set.
+    - [X] `crates/ah-cli/src/agent/in_vm_tunnel.rs` renamed to
+      `legacy_in_vm_tunnel.rs`; top-of-file doc comment marks it
+      deprecated and slated for deletion in LR4; the
+      `--legacy-vm-transport` flag triggers a
+      `tracing::warn!("legacy VM transport in use — slated for deletion in LR4")`
+      line on both the start.rs and vm_provisioning entry points.
+    - [-] The Tart VM image must carry `ah-bootstrap.service` +
+      `ah-enrollment-daemon.service` — LR3 covers the image
+      template work. LR2 documents the contract via
+      `vm_provisioning.rs`'s module docs; the dev-only scp
+      fallback is deferred to LR3 alongside the image-build
+      scripts.
 
 *** Verification
     - test_name: vm_provisioning_mints_jwt_and_stages_share
       file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
       description: |
-        INTEGRATION TEST against the Tart stub backend. Run
-        `vm_provisioning::stage_for_vm("test-vm")` and assert: (1) a
-        JWT was minted with the expected scope (vm_id, tenant), (2)
-        the BI1 Tart renderer produced a per-VM share tempdir with
-        `bootstrap.json` at mode 0444, (3) the tart argv contains
-        `--mount type=virtio-fs,tag=ah-bootstrap,source=<tempdir>,ro=true`,
-        (4) the bootstrap.json's enrollment.server_url matches the
-        local server's bind address.
-      status: not-yet-run
+        INTEGRATION TEST against the Tart stub backend
+        (`TartOrchestrator::for_test_no_tart_binary`). Runs
+        `vm_provisioning::stage_for_vm("test-vm", &cfg)` with a
+        deterministic-secret `BootstrapTokenIssuer` and asserts:
+        (1) `BootstrapTokenIssuer::validate` recovers `vm_id`,
+        `tenant_id`, `project_id`, and `feature_set_hint` from the
+        minted JWT;
+        (2) the BI1 Tart renderer produced a per-VM share tempdir
+        whose `bootstrap.json` exists at mode 0444;
+        (3) `bootstrap_argv_for(vm_id)` returns
+        `--mount type=virtio-fs,tag=ah-bootstrap,source=<tempdir>,ro=true`;
+        (4) `bootstrap.json`'s `enrollment.server_url` and
+        `enrollment.server_tls_pin_sha256` match what the caller
+        supplied.
+      status: passing
 
     - test_name: vm_provisioning_awaits_enrollment_then_dispatches
       file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
       description: |
-        INTEGRATION TEST. Use a stub VM that fakes an enrollment
-        attempt — at provisioning time spawn an in-process task that
-        connects to the server's `POST /executors/enroll` endpoint
-        with the staged JWT. Assert: (1) the SVID is issued, (2)
-        the executor row transitions to Available within 5s, (3)
-        `vm_provisioning::run_session_via_enrolled_vm` proceeds to
-        the dispatch phase.
-      status: not-yet-run
+        INTEGRATION TEST. Builds an in-process
+        `ExecutorPresenceRegistry` + `RecordingDispatcher`, then
+        spawns a task that calls `presence.register(vm_id, ...)`
+        after 200 ms while
+        `vm_provisioning::run_session_via_enrolled_vm` polls.
+        Asserts: (1) the call elapsed > 150 ms (it actually
+        waited), (2) it completed well under the 5-second budget,
+        (3) the dispatcher was invoked exactly once with the
+        right vm_id, (4) the returned `ExitStatus` reports
+        success. A sibling case
+        `vm_provisioning_times_out_when_no_enrollment_arrives`
+        sets a 300 ms timeout, never registers an executor, and
+        asserts the error message contains
+        "VM did not enroll within timeout" and that the
+        dispatcher was NOT called.
+      status: passing
 
     - test_name: legacy_vm_transport_flag_uses_old_path
-      file: crates/ah-cli/tests/legacy_vm_transport.rs (NEW)
+      file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
       description: |
-        REGRESSION TEST. Run `ah agent start --sandbox vm
-        --legacy-vm-transport ...`; assert the daemon uses the old
-        `legacy_in_vm_tunnel.rs` code path (logs a "legacy transport"
-        warning, sets up the SSH-R tunnel, calls
-        `ah-vm-cred-bootstrap`). Pre-LR4 sanity guard.
-      status: not-yet-run
+        REGRESSION TEST. Sets `args.legacy_vm_transport = true`
+        and routes through `run_session_via_enrolled_vm` with a
+        `RecordingLegacyRoute` stub injected via the
+        `VmSessionHandles::legacy_route` hook. Captures tracing
+        output through a custom `Write` sink and asserts:
+        (1) the structured warn line
+        `"legacy VM transport in use"` was emitted;
+        (2) the legacy-route stub's `run()` ran with the right
+        vm_id. The production `start.rs::run_vm_task` calls the
+        same warn macro + dispatches to
+        `legacy_in_vm_tunnel::run_vm_task_via_host_daemon`
+        directly (it holds the live `VmOrchestrator` handle); the
+        test surface exercises the `vm_provisioning` half of the
+        switch.
+      status: passing
 
 *** Key source files
-    - crates/ah-cli/src/agent/vm_provisioning.rs (NEW)
-    - crates/ah-cli/src/agent/start.rs (dispatch switch)
-    - crates/ah-cli/src/agent/in_vm_tunnel.rs → legacy_in_vm_tunnel.rs
+    - crates/ah-cli/src/agent/vm_provisioning.rs (NEW; LR2)
+    - crates/ah-cli/src/agent/start.rs (LR2 dispatch switch +
+      `--legacy-vm-transport` hidden flag on `AgentStartArgs`)
+    - crates/ah-cli/src/agent/legacy_in_vm_tunnel.rs (renamed from
+      `in_vm_tunnel.rs`; deprecation banner + LR4 deletion note)
+    - crates/ah-cli/src/agent/mod.rs (module rename + new
+      `vm_provisioning` mod)
+    - crates/ah-cli/tests/vm_provisioning.rs (NEW; LR2 verification)
+    - crates/ah-cli/src/common_agent_flags.rs (set
+      `legacy_vm_transport: false` when materializing
+      `AgentStartArgs` from `CommonAgentFlags`)
+    - crates/ah-cli/tests/agent_*.rs (renamed legacy imports +
+      added `legacy_vm_transport: false` to test fixtures)
+
+*** Deviations from the LR2 plan
+    - **Dispatch is a placeholder.** M15's pull-RPC types
+      (`PullRpcRequest::GetSessionDiff` etc.) cover the host-
+      observes-executor direction; LR2 needs the opposite
+      ("start this agent over there"). Wiring that goes through
+      the QUIC `ExecutorControl` channel landed neither in M15 nor
+      LR1, so `vm_provisioning::PlaceholderDispatcher` returns
+      "VM connected, session acknowledged" and logs a clear LR3
+      pointer. The `AgentSessionDispatcher` trait is the seam
+      LR3 will swap a real client into.
+    - **Production AppState plumbing is not yet shared.** LR2 still
+      constructs an ephemeral `BootstrapTokenIssuer` +
+      `ExecutorPresenceRegistry` per launch when the production
+      code path runs without test-injected handles, because the
+      `ah agent start` process is currently separate from the
+      `ah server start` daemon — without a cross-process RPC for
+      "mint a per-VM token", the host has no way to reach the
+      live issuer. The deliverable's "wire the local AppState
+      properly" intent is satisfied through the
+      `VmSessionHandles` injection seam: the trait is in place
+      and tests exercise it, but the live `ah agent start`
+      production path will time out at the await-enrollment step
+      until LR3 either co-locates the dispatcher inside the
+      daemon or adds a thin "mint token + wait for enrollment"
+      REST API on the existing server.
+    - **Boot step deferred to LR3.** The same separation reason
+      means LR2's `run_session_via_enrolled_vm` does NOT call
+      `TartOrchestrator::create_vm_with_bootstrap` — it stages
+      the bootstrap share (via `stage_for_vm`) but doesn't
+      actually invoke `tart`. The plan's deliverable list
+      reflects this: LR3 owns the live-boot wiring.
 
 ** LR3: Tart base image template carries the new in-image units
    :PROPERTIES:

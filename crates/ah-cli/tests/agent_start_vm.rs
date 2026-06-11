@@ -94,6 +94,7 @@ fn test_vm_args() -> ah_cli::agent::start::AgentStartArgs {
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
         vm_name: None,
+        legacy_vm_transport: false,
         account: None,
         accounts_strategy: None,
         with_desktop: None,

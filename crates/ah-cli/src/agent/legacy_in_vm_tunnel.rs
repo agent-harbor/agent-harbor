@@ -1,8 +1,23 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Host-daemon-driven Dev-VM session runner (M4 of
+//! **LEGACY (slated for deletion in LR4).**
+//!
+//! Host-daemon-driven Dev-VM session runner (M4-M6 of
 //! `specs/Public/Dev-VM-Sessions.md`).
+//!
+//! This file was renamed from `in_vm_tunnel.rs` to `legacy_in_vm_tunnel.rs`
+//! by Legacy-Retirement-Integration LR2 — the live `ah agent start
+//! --sandbox vm` flow now uses
+//! [`crate::agent::vm_provisioning::run_session_via_enrolled_vm`] (the
+//! M9-M15 + BI1-BI5 wire path) by default. The legacy SSH-R + cred-mount
+//! code path stays in the tree only behind the hidden
+//! `--legacy-vm-transport` flag so the `ah agent start` UX has an escape
+//! hatch while the new wire path beds in. LR4 deletes this file, the
+//! `--dir`-based cred-mount machinery in `cred_mounts.rs`, and the
+//! `ah-vm-cred-bootstrap` shell script.
+//!
+//! Original M4 description (kept for context until LR4 lands):
 //!
 //! Replaces the legacy "bootstrap `ah webui` inside the VM + POST a task
 //! over its REST API" pipeline with the architecture described in

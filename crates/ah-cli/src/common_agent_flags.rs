@@ -397,6 +397,7 @@ impl CommonAgentFlags {
             vm_orchestrator: self.vm_orchestrator,
             vm_guest_os: self.vm_guest_os,
             vm_name: self.vm_name,
+            legacy_vm_transport: false,
             allow_network: self.allow_network,
             allow_containers: self.allow_containers,
             allow_vms: self.allow_vms,

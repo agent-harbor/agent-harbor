@@ -15,9 +15,9 @@
 //!   wiring) — converts the manifest into the `VmMount<'_>` slice that
 //!   the M6 wiring threads into `VmCreateOptions::mounts` inside
 //!   `run_in_vm`.
-//! - [`crate::agent::in_vm_tunnel::build_ssh_reverse_tunnel_args`] (M4),
-//!   [`crate::agent::in_vm_tunnel::build_scp_upload_args`] (M5),
-//!   [`crate::agent::in_vm_tunnel::build_remote_agent_command`] (M4+M5)
+//! - [`crate::agent::legacy_in_vm_tunnel::build_ssh_reverse_tunnel_args`] (M4),
+//!   [`crate::agent::legacy_in_vm_tunnel::build_scp_upload_args`] (M5),
+//!   [`crate::agent::legacy_in_vm_tunnel::build_remote_agent_command`] (M4+M5)
 //!   — argv construction for the SSH `-R` tunnel, the bootstrap-script
 //!   scp, and the in-VM `ah agent start` invocation.
 //! - A stub [`VmOrchestrator`] that records every method call (mounts
@@ -57,7 +57,7 @@ use ah_cli::agent::cred_mounts::{
     CredentialMount, REMOTE_BOOTSTRAP_PATH, credential_mounts_as_vm_mounts, filter_present,
     standard_credential_manifest_with_home, warn_if_named_vm_may_lack_credential_mounts,
 };
-use ah_cli::agent::in_vm_tunnel::{
+use ah_cli::agent::legacy_in_vm_tunnel::{
     build_remote_agent_command, build_scp_upload_args, build_ssh_agent_exec_argv,
     build_ssh_reverse_tunnel_args,
 };
@@ -129,6 +129,7 @@ fn smoke_agent_args(prompt: &str) -> ah_cli::agent::start::AgentStartArgs {
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
         vm_name: None,
+        legacy_vm_transport: false,
         account: None,
         accounts_strategy: None,
         with_desktop: None,

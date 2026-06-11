@@ -37,8 +37,10 @@
 pub mod backends;
 // Note: the `bootstrap` module (which ran `ah webui` inside the VM and
 // proxied tasks over its REST API) was removed in M4 of
-// `specs/Public/Dev-VM-Sessions.md`. The host-daemon-driven flow lives
-// in `ah_cli::agent::in_vm_tunnel`.
+// `specs/Public/Dev-VM-Sessions.md`. The legacy M4-M6 host-daemon-driven
+// SSH-R flow lives in `ah_cli::agent::legacy_in_vm_tunnel` (slated for
+// deletion in LR4). The current LR2 mint+enroll+QUIC-dispatch flow lives
+// in `ah_cli::agent::vm_provisioning`.
 pub mod images;
 pub mod mock;
 pub mod orchestrator;

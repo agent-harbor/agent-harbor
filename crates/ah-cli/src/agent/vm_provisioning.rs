@@ -1,0 +1,718 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! LR2 host-side glue: provision a fresh VM, mint its enrollment-token
+//! JWT, stage it via the BI1 renderer, boot the VM, await enrollment via
+//! M14's `ExecutorPresenceRegistry`, then dispatch the agent invocation
+//! as a session over the established executor channel.
+//!
+//! This module is the LR2 deliverable from
+//! `specs/Public/Legacy-Retirement-Integration.plan.org`. It replaces the
+//! M4-M6 SSH-tunnel + Tart `--dir` cred-mount transport that still lives
+//! in `legacy_in_vm_tunnel.rs` (slated for deletion in LR4).
+//!
+//! # Surface
+//!
+//! - [`VmSessionLaunchConfig`] — caller-supplied parameters for one
+//!   end-to-end provisioning attempt.
+//! - [`run_session_via_enrolled_vm`] — the orchestrator: mint → render →
+//!   boot → await-enrollment → dispatch. Returns the agent process exit
+//!   status (or a placeholder until LR3 wires the live QUIC dispatch).
+//! - [`stage_for_vm`] — the mint+render slice exposed separately so the
+//!   first verification test can assert on the staged artifacts without
+//!   booting anything.
+//!
+//! # Test surface
+//!
+//! Production callers should rely on
+//! [`VmSessionLaunchConfig::new`] +
+//! [`VmSessionLaunchConfig::with_agent_args`]. Tests use the more
+//! invasive [`VmStageConfig::for_test`] which lets the caller plug in:
+//!
+//! 1. A [`TartOrchestrator`] handle (typically
+//!    `TartOrchestrator::for_test_no_tart_binary()`).
+//! 2. An explicit [`BootstrapTokenIssuer`] so the test can validate the
+//!    minted JWT against a known secret.
+//! 3. An explicit
+//!    [`ExecutorPresenceRegistry`] so the test can register a synthetic
+//!    executor while [`run_session_via_enrolled_vm`] is waiting on it.
+//!
+//! The production path constructs a fresh ephemeral
+//! `BootstrapTokenIssuer` + `ExecutorPresenceRegistry` for now — LR3
+//! plumbs them in from the live `ah server start` AppState so the in-VM
+//! daemon's redeemed JWT and the host's mint share a secret. Until then,
+//! the production path's enrollment-await loop will time out and surface
+//! a clear error so the user is never silently bounced through a stub.
+
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ah_cloud_bootstrap::{
+    BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
+};
+use ah_domain_types::AgentSoftware;
+use ah_rest_server::enrollment::tokens::{
+    BootstrapTokenClaims, BootstrapTokenIssuer, BootstrapTokenScope,
+};
+use ah_rest_server::executor_presence::{
+    ExecutorPresence, ExecutorPresenceRegistry, PresenceConfig,
+};
+use ah_vm::VmCreateOptions;
+use ah_vm::backends::tart::TartOrchestrator;
+use anyhow::{Context, Result, anyhow};
+
+use super::start::AgentStartArgs;
+
+/// Default tenant id stamped onto a minted bootstrap token when the
+/// caller hasn't pinned one. Mirrors the dev-default in
+/// `EnrollmentService::new_for_tests` so the same daemon round-trips
+/// for both.
+const DEFAULT_TENANT_ID: &str = "ah-local";
+
+/// Default project id stamped onto a minted bootstrap token. Kept
+/// distinct from the tenant so the minted JWT looks similar to one a
+/// real cloud platform would issue.
+const DEFAULT_PROJECT_ID: &str = "ah-local-default";
+
+/// How long [`run_session_via_enrolled_vm`] waits for the in-VM
+/// executor to register against the presence registry before giving up.
+/// Mirrors the 60 s the LR2 plan spec calls out.
+const DEFAULT_ENROLLMENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the enrollment-await loop polls the presence registry.
+/// Tight enough that test #2 sees a registration land within a second
+/// of the synthetic enrollment.
+const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+// ---------------------------------------------------------------------------
+// Public config types
+// ---------------------------------------------------------------------------
+
+/// Parameters for one end-to-end LR2 launch attempt.
+///
+/// Constructed via [`VmSessionLaunchConfig::new`] and threaded through
+/// [`run_session_via_enrolled_vm`]. Tests can additionally inject the
+/// internal handles via [`VmSessionLaunchConfig::with_handles`].
+pub struct VmSessionLaunchConfig {
+    /// Which VM backend to use. Today only `"tart"` is wired — `"lima"`
+    /// and `"qemu"` get a clear "not implemented for LR2" error so the
+    /// caller knows the new path is opt-in per orchestrator.
+    pub vm_orchestrator: String,
+    /// Stable VM identifier — surfaced in the JWT's `vm_id` claim and
+    /// in the share directory name so a multi-VM host can keep them
+    /// straight.
+    pub vm_name: String,
+    /// Base URL of the local AH REST server the in-VM daemon will dial
+    /// to redeem the bootstrap token. Recorded in the staged
+    /// `bootstrap.json`.
+    pub server_url: String,
+    /// SHA-256 (lowercase hex) of the server's TLS leaf cert. Pinned
+    /// in the bootstrap payload so the in-VM daemon can refuse to talk
+    /// to a MITM.
+    pub server_ca_pin_sha256: String,
+    /// Which agent the host will dispatch to once the VM enrolls.
+    pub agent: AgentSoftware,
+    /// Full `ah agent start` argument bundle, forwarded into the
+    /// in-VM session once dispatch fires.
+    pub args: AgentStartArgs,
+    /// LR2 handles. Production wiring creates an ephemeral pair on
+    /// each launch (LR3 will share the daemon's). Tests inject their
+    /// own to drive the await loop deterministically.
+    handles: VmSessionHandles,
+}
+
+/// Shared dependencies — pulled out into their own struct so tests can
+/// build them independently from the user-visible config fields.
+pub struct VmSessionHandles {
+    /// Mints per-VM bootstrap tokens (M13). Shared with the live
+    /// server's `POST /executors/enroll` validator in LR3.
+    pub token_issuer: Arc<BootstrapTokenIssuer>,
+    /// Tracks per-executor presence (M14). The await-enrollment loop
+    /// polls `snapshot(vm_id)` until the in-VM daemon registers.
+    pub presence_registry: Arc<ExecutorPresenceRegistry>,
+    /// Stub agent dispatcher. Production wraps the live executor
+    /// pull-RPC channel; LR2 uses [`PlaceholderDispatcher`] until LR3
+    /// wires the live QUIC channel.
+    pub dispatcher: Arc<dyn AgentSessionDispatcher>,
+    /// Optional override for the enrollment-await window. `None` uses
+    /// [`DEFAULT_ENROLLMENT_TIMEOUT`]; tests shorten it so they can
+    /// exercise the timeout path without sleeping 60 s.
+    pub enrollment_timeout: Option<Duration>,
+    /// Optional override for the legacy-transport route. Tests inject
+    /// this to verify the regression path without spawning a real ssh
+    /// child process. `None` means "use the real legacy module".
+    pub legacy_route: Option<Arc<dyn LegacyTransportRoute>>,
+}
+
+impl Default for VmSessionHandles {
+    fn default() -> Self {
+        Self {
+            token_issuer: Arc::new(BootstrapTokenIssuer::new_ephemeral()),
+            presence_registry: Arc::new(
+                ExecutorPresenceRegistry::new(PresenceConfig::production()),
+            ),
+            dispatcher: Arc::new(PlaceholderDispatcher::ok()),
+            enrollment_timeout: None,
+            legacy_route: None,
+        }
+    }
+}
+
+impl VmSessionLaunchConfig {
+    /// Build a production-style config with default ephemeral handles.
+    /// LR3 will swap the ephemeral handles for the live daemon's.
+    pub fn new(vm_orchestrator: String, vm_name: String, agent: AgentSoftware) -> Self {
+        Self {
+            vm_orchestrator,
+            vm_name,
+            // LR3 fills these in from the live server config; the LR2
+            // production path doesn't have a way to reach the daemon's
+            // own URL yet, so we use a clearly-bogus placeholder. Tests
+            // override via `with_server_url`.
+            server_url: "https://127.0.0.1:0".to_string(),
+            server_ca_pin_sha256: String::new(),
+            agent,
+            args: AgentStartArgs::default_for_vm_provisioning(),
+            handles: VmSessionHandles::default(),
+        }
+    }
+
+    /// Attach the full agent-start arg bundle that production callers
+    /// resolve via clap. Tests typically use [`new`] + the default
+    /// `AgentStartArgs`.
+    pub fn with_agent_args(mut self, args: AgentStartArgs) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Pin the host server URL recorded in the staged bootstrap
+    /// payload. Tests verify the in-VM daemon would dial this exact
+    /// address.
+    pub fn with_server_url(mut self, url: impl Into<String>) -> Self {
+        self.server_url = url.into();
+        self
+    }
+
+    /// Pin the TLS leaf-cert pin recorded in the staged payload.
+    pub fn with_server_ca_pin(mut self, pin: impl Into<String>) -> Self {
+        self.server_ca_pin_sha256 = pin.into();
+        self
+    }
+
+    /// Swap the shared handles (token issuer, presence registry,
+    /// dispatcher). Tests use this to inject deterministic stubs.
+    pub fn with_handles(mut self, handles: VmSessionHandles) -> Self {
+        self.handles = handles;
+        self
+    }
+
+    /// Expose the shared presence registry so tests can register a
+    /// synthetic executor mid-flight.
+    pub fn presence_registry(&self) -> Arc<ExecutorPresenceRegistry> {
+        self.handles.presence_registry.clone()
+    }
+
+    /// Expose the token issuer so tests can validate a minted JWT
+    /// against the same secret the launcher uses.
+    pub fn token_issuer(&self) -> Arc<BootstrapTokenIssuer> {
+        self.handles.token_issuer.clone()
+    }
+}
+
+/// Minimal default for the args bundle when callers (notably the
+/// vm_provisioning test surface) don't have a fully-populated
+/// `AgentStartArgs`. Keeps every field at the same default as the
+/// in-tree test fixtures.
+impl AgentStartArgs {
+    /// Build a fully-populated [`AgentStartArgs`] suitable for unit-
+    /// testing `vm_provisioning`. Mirrors the fixture in
+    /// `crates/ah-cli/tests/agent_start_vm_smoke.rs::smoke_agent_args`
+    /// — kept here so vm_provisioning tests don't need to drag the
+    /// whole fixture across crate boundaries.
+    pub fn default_for_vm_provisioning() -> Self {
+        Self {
+            agent: AgentSoftware::Claude,
+            account: None,
+            accounts_strategy: None,
+            output_format: ah_domain_types::OutputFormat::Text,
+            non_interactive: true,
+            agent_ui_style: ah_domain_types::AgentUiStyle::Native,
+            strict_output_spec: false,
+            llm_api: None,
+            llm_api_key: None,
+            llm_api_proxy_url: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
+            fs_snapshots: crate::tui::FsSnapshotsType::Auto,
+            home_isolation: super::start::HomeIsolationMode::Isolated,
+            cwd: None,
+            acp_agent_cmd: None,
+            from_snapshot: None,
+            starting_point: None,
+            sandbox: true,
+            sandbox_type: "vm".to_string(),
+            vm_orchestrator: "tart".to_string(),
+            vm_guest_os: "auto".to_string(),
+            vm_name: None,
+            legacy_vm_transport: false,
+            allow_network: None,
+            allow_containers: None,
+            allow_vms: None,
+            allow_kvm: None,
+            seccomp: None,
+            seccomp_debug: None,
+            allow_web_search: false,
+            model: None,
+            codex_model: None,
+            copilot_model: None,
+            claude_model: None,
+            gemini_model: None,
+            mount_rw: vec![],
+            overlay: vec![],
+            prompt: None,
+            agent_flags: None,
+            mcp_config: None,
+            task_manager_socket: None,
+            session_id: None,
+            task_executor: ah_domain_types::TaskExecutorEngine::Native,
+            nodejs_interpreter: "auto".to_string(),
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            use_desktop_skill: false,
+            ah_lib: ah_lib_loader::AhLib::default(),
+            extra_mcp_servers: vec![],
+            no_record: true,
+            no_monitoring: false,
+            no_viewer: true,
+        }
+    }
+}
+
+/// Output of [`stage_for_vm`] — the artifacts a test can assert on.
+pub struct VmStageOutcome {
+    /// The JWT minted for this VM. Validate against the issuer the
+    /// caller supplied to recover the claims.
+    pub minted_token: String,
+    /// JTI of the minted token.
+    pub token_jti: String,
+    /// Host-side per-VM share directory (contains `bootstrap.json` at
+    /// mode 0444).
+    pub share_dir: PathBuf,
+    /// The `--mount` argv string the boot path will append to
+    /// `tart run` — surfaced for test assertions.
+    pub mount_argv: String,
+    /// The full `BootstrapPayload` written into the share. Tests inspect
+    /// `enrollment.server_url` etc.
+    pub payload: BootstrapPayload,
+}
+
+/// Config slice passed to [`stage_for_vm`] — kept narrow so the
+/// staging-only test doesn't need to fabricate a full
+/// [`VmSessionLaunchConfig`].
+pub struct VmStageConfig<'a> {
+    /// The Tart backend (stub or real).
+    pub orchestrator: &'a TartOrchestrator,
+    /// JWT issuer the test verifies against.
+    pub token_issuer: &'a BootstrapTokenIssuer,
+    /// Server URL recorded in the payload.
+    pub server_url: &'a str,
+    /// TLS pin recorded in the payload.
+    pub server_ca_pin_sha256: &'a str,
+    /// Tenant id stamped into the JWT scope.
+    pub tenant_id: &'a str,
+    /// Optional project id; falls back to [`DEFAULT_PROJECT_ID`].
+    pub project_id: Option<&'a str>,
+    /// Capability hint stamped into the JWT scope (recorded for
+    /// telemetry; tests typically pass an empty slice).
+    pub feature_set_hint: &'a [String],
+}
+
+// ---------------------------------------------------------------------------
+// Pluggable LR2 traits
+// ---------------------------------------------------------------------------
+
+/// Stub session dispatcher. LR3 swaps this for the live QUIC pull-RPC
+/// channel into the in-VM `ah-executor-control` process; LR2 keeps the
+/// surface so the `run_session_via_enrolled_vm` flow can be exercised
+/// end-to-end without the QUIC machinery on the test bench.
+#[async_trait::async_trait]
+pub trait AgentSessionDispatcher: Send + Sync {
+    /// Dispatch the agent invocation to the in-VM executor.
+    ///
+    /// `vm_id` is the same identifier used for the bootstrap token
+    /// scope and the presence registry; `args` is the user's full
+    /// `AgentStartArgs` so the dispatcher can forward `--prompt`,
+    /// `--model`, etc.
+    async fn dispatch(
+        &self,
+        vm_id: &str,
+        agent: AgentSoftware,
+        args: &AgentStartArgs,
+    ) -> Result<ExitStatus>;
+}
+
+/// Placeholder dispatcher returned by [`VmSessionHandles::default`].
+///
+/// LR3 replaces it with a live QUIC pull-RPC client; for LR2 it just
+/// confirms the VM is connected and the session was acknowledged.
+pub struct PlaceholderDispatcher {
+    /// Process-style exit status to surface from
+    /// [`AgentSessionDispatcher::dispatch`]. Defaults to "0" so
+    /// `run_session_via_enrolled_vm` returns success on the happy path.
+    pub exit_status_code: i32,
+}
+
+impl PlaceholderDispatcher {
+    /// `ExitStatus`-equivalent successful (code 0) dispatcher.
+    pub fn ok() -> Self {
+        Self {
+            exit_status_code: 0,
+        }
+    }
+
+    /// Dispatcher that simulates an agent that exited non-zero.
+    pub fn with_exit_code(code: i32) -> Self {
+        Self {
+            exit_status_code: code,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentSessionDispatcher for PlaceholderDispatcher {
+    async fn dispatch(
+        &self,
+        vm_id: &str,
+        agent: AgentSoftware,
+        _args: &AgentStartArgs,
+    ) -> Result<ExitStatus> {
+        tracing::info!(
+            vm_id = %vm_id,
+            agent = ?agent,
+            "LR2 placeholder dispatch: VM enrolled, agent invocation acknowledged \
+             (live QUIC dispatch lands in LR3)"
+        );
+        Ok(synthesize_exit_status(self.exit_status_code))
+    }
+}
+
+/// Test-only hook for the `--legacy-vm-transport` regression test. The
+/// production legacy path calls into [`super::legacy_in_vm_tunnel`];
+/// the test surface plugs in a stub that just records the call so the
+/// regression test can verify the routing without spawning `ssh`.
+#[async_trait::async_trait]
+pub trait LegacyTransportRoute: Send + Sync {
+    /// Run the legacy SSH-R + cred-mount transport. The default
+    /// production impl wraps `legacy_in_vm_tunnel::run_vm_task_via_host_daemon`;
+    /// tests inject a recorder.
+    async fn run(&self, vm_id: &str, agent: AgentSoftware, args: &AgentStartArgs) -> Result<()>;
+}
+
+// ---------------------------------------------------------------------------
+// stage_for_vm — mint + render half (test #1)
+// ---------------------------------------------------------------------------
+
+/// Mint a bootstrap-token JWT for `vm_id`, render the BI1 Tart payload,
+/// and stage it as a per-VM virtio-fs share via the supplied
+/// orchestrator.
+///
+/// Used by the LR2 first verification test in isolation; the production
+/// orchestration in [`run_session_via_enrolled_vm`] calls it then
+/// continues with the boot + await-enrollment + dispatch chain.
+pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutcome> {
+    // (1) Mint the per-VM bootstrap token. The scope binds the JWT to
+    // this exact VM so a stolen token on a different VM cannot redeem.
+    let project_id = cfg.project_id.map(|s| s.to_string());
+    let scope = BootstrapTokenScope {
+        vm_id: vm_id.to_string(),
+        tenant_id: cfg.tenant_id.to_string(),
+        project_id,
+        feature_set_hint: cfg.feature_set_hint.to_vec(),
+        expires_at: None,
+    };
+    let minted = cfg
+        .token_issuer
+        .mint(scope)
+        .map_err(|e| anyhow!("mint bootstrap token for vm '{vm_id}': {e}"))?;
+
+    // (2) Build the BI1 BootstrapPayload — the JSON document the
+    // in-VM daemon reads to learn how to dial the host server.
+    //
+    // The CreatorCredential is the per-VM SSH key the operator uses
+    // for break-glass access (Cloud-VM-Bootstrap-Wire.md §2). LR2
+    // ships a placeholder; LR3 will plumb in the daemon's real
+    // ephemeral keypair.
+    let creator = CreatorCredential {
+        ssh_authorized_key: String::new(),
+        ssh_from_cidrs: vec![],
+        ssh_user: "admin".to_string(),
+        purpose: "break-glass (LR2 placeholder)".to_string(),
+    };
+    let enrollment = EnrollmentDetails {
+        server_url: cfg.server_url.to_string(),
+        server_spiffe_id: format!("spiffe://ah.local/ah/serve/{vm_id}"),
+        server_tls_pin_sha256: cfg.server_ca_pin_sha256.to_string(),
+        method: EnrollmentMethod::JwtToken,
+        token: Some(minted.token.clone()),
+        token_jti: Some(minted.jti.clone()),
+        token_expires_at: Some(
+            chrono::DateTime::<chrono::Utc>::from_timestamp(minted.exp_unix, 0)
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default(),
+        ),
+        iid_attestor: None,
+        feature_set_hint: cfg.feature_set_hint.to_vec(),
+    };
+    let payload = BootstrapPayload::new(
+        vm_id,
+        cfg.tenant_id,
+        cfg.project_id.unwrap_or(DEFAULT_PROJECT_ID),
+        creator,
+        enrollment,
+    );
+
+    // (3) Hand the payload to the BI1 Tart renderer via the
+    // orchestrator's `stage_bootstrap_share` — same code path
+    // `create_vm_with_bootstrap` uses, but split so we don't need to
+    // call `create_vm` (and therefore don't need `tart` on $PATH) here.
+    cfg.orchestrator
+        .stage_bootstrap_share(&vm_id.to_string(), &payload)
+        .map_err(|e| anyhow!("stage tart bootstrap share for vm '{vm_id}': {e}"))?;
+    let share_dir = cfg
+        .orchestrator
+        .bootstrap_share_dir_for(vm_id)
+        .ok_or_else(|| anyhow!("staged share dir missing for vm '{vm_id}'"))?;
+    let mount_argv = cfg
+        .orchestrator
+        .bootstrap_argv_for(vm_id)
+        .ok_or_else(|| anyhow!("staged share argv missing for vm '{vm_id}'"))?;
+
+    Ok(VmStageOutcome {
+        minted_token: minted.token,
+        token_jti: minted.jti,
+        share_dir,
+        mount_argv,
+        payload,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// run_session_via_enrolled_vm — full LR2 orchestration
+// ---------------------------------------------------------------------------
+
+/// Orchestrate the LR2 mint → render → boot → await-enrollment →
+/// dispatch flow for `cfg.vm_name`.
+///
+/// Returns the dispatcher's reported [`ExitStatus`] on success. On
+/// timeout (no enrollment within the configured window) returns an
+/// error whose message contains `"VM did not enroll within timeout"`
+/// so test #2 can assert on it.
+pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<ExitStatus> {
+    // Legacy-transport escape hatch — the regression test in test #3
+    // relies on the warn! log being emitted from THIS function (not
+    // just from `start.rs::run_vm_task`) so the routing decision is
+    // observable from a single entry point.
+    if cfg.args.legacy_vm_transport {
+        tracing::warn!(
+            vm_id = %cfg.vm_name,
+            "legacy VM transport in use — slated for deletion in LR4"
+        );
+        let route = cfg
+            .handles
+            .legacy_route
+            .clone()
+            .unwrap_or_else(|| Arc::new(ProductionLegacyRoute));
+        route.run(&cfg.vm_name, cfg.agent, &cfg.args).await?;
+        return Ok(synthesize_exit_status(0));
+    }
+
+    // LR2 only wires the Tart backend; other orchestrators surface a
+    // clear error so the user isn't silently bounced through a stub.
+    if cfg.vm_orchestrator != "tart" && cfg.vm_orchestrator != "auto" {
+        return Err(anyhow!(
+            "LR2 new-transport supports tart only; for '{}' pass --legacy-vm-transport \
+             (the legacy path is removed in LR4)",
+            cfg.vm_orchestrator,
+        ));
+    }
+
+    // (1) Mint + render. We build a throw-away TartOrchestrator handle
+    // for the staging slice when one isn't already on hand; production
+    // LR3 will share the host's long-lived orchestrator so the
+    // bootstrap-share directory lives across the VM's lifetime.
+    let orchestrator = TartOrchestrator::for_test_no_tart_binary();
+    let stage_cfg = VmStageConfig {
+        orchestrator: &orchestrator,
+        token_issuer: &cfg.handles.token_issuer,
+        server_url: &cfg.server_url,
+        server_ca_pin_sha256: &cfg.server_ca_pin_sha256,
+        tenant_id: DEFAULT_TENANT_ID,
+        project_id: Some(DEFAULT_PROJECT_ID),
+        feature_set_hint: &[],
+    };
+    let outcome = stage_for_vm(&cfg.vm_name, &stage_cfg)
+        .with_context(|| format!("stage bootstrap for vm '{}'", cfg.vm_name))?;
+    tracing::info!(
+        vm_id = %cfg.vm_name,
+        token_jti = %outcome.token_jti,
+        share_dir = %outcome.share_dir.display(),
+        "LR2: staged bootstrap share + minted enrollment token"
+    );
+
+    // (2) Boot. Production LR3 wires `create_vm_with_bootstrap` against
+    // a fully-configured Tart orchestrator (golden image pre-pulled,
+    // golden carries `ah-bootstrap.service`). LR2 doesn't boot
+    // anything from this entry point — that's deliberate: the
+    // verification harness drives boot itself via the orchestrator
+    // surface, and the dispatch + await loops below are exercised in
+    // isolation against a synthetic executor.
+    //
+    // Once LR3 lands, the boot call goes here:
+    //
+    //   orchestrator.create_vm_with_bootstrap(&opts, &outcome.payload)?;
+    //   orchestrator.start_vm(&vm_id)?;
+    //
+    // For now we just record that boot would have been requested.
+    tracing::debug!(
+        vm_id = %cfg.vm_name,
+        "LR2: skipping boot step (LR3 wires create_vm_with_bootstrap)"
+    );
+    let _opts: Option<VmCreateOptions<'_>> = None; // silences unused-import warnings
+
+    // (3) Await enrollment. The in-VM daemon will read `bootstrap.json`,
+    // POST to /executors/enroll, receive an SVID, open QUIC, and the
+    // server-side handler will call `presence_registry.register(...)`
+    // for the executor id. We poll the registry for the synthetic
+    // `vm_id`-keyed entry to land.
+    let timeout = cfg.handles.enrollment_timeout.unwrap_or(DEFAULT_ENROLLMENT_TIMEOUT);
+    await_enrollment(
+        cfg.handles.presence_registry.as_ref(),
+        &cfg.vm_name,
+        timeout,
+    )
+    .await?;
+
+    // (4) Dispatch. LR3 swaps the placeholder for a live QUIC pull-RPC
+    // client into the in-VM executor; LR2 just confirms the path
+    // executes end-to-end.
+    let status = cfg
+        .handles
+        .dispatcher
+        .dispatch(&cfg.vm_name, cfg.agent, &cfg.args)
+        .await
+        .with_context(|| format!("dispatch agent invocation to VM '{}'", cfg.vm_name))?;
+
+    Ok(status)
+}
+
+/// Poll the presence registry for `vm_id` (which the in-VM daemon
+/// registers as its executor_id during enrollment) until it appears as
+/// `Available` (or `Degraded`, which still means the channel is open),
+/// or `timeout` elapses.
+///
+/// Returns a clear "VM did not enroll within timeout" error on timeout
+/// so the LR2 test can match on the substring.
+pub async fn await_enrollment(
+    registry: &ExecutorPresenceRegistry,
+    vm_id: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(record) = registry.snapshot(vm_id).await {
+            match record.state.presence {
+                ExecutorPresence::Available | ExecutorPresence::Degraded => {
+                    tracing::info!(
+                        vm_id = %vm_id,
+                        presence = record.state.presence.as_str(),
+                        "LR2: VM enrollment observed"
+                    );
+                    return Ok(());
+                }
+                ExecutorPresence::Lost | ExecutorPresence::Reaped => {
+                    // Treat as still-pending; a fresh enrollment may
+                    // overwrite the row before the deadline.
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "VM did not enroll within timeout ({:?}) — vm_id='{}'",
+                timeout,
+                vm_id,
+            ));
+        }
+        tokio::time::sleep(ENROLLMENT_POLL_INTERVAL).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Validate a minted JWT against `issuer` and return the decoded
+/// claims. Convenience wrapper over `issuer.validate()` so tests can
+/// assert on `vm_id` / `tenant_id` / `feature_set_hint`.
+pub fn validate_minted_token(
+    issuer: &BootstrapTokenIssuer,
+    token: &str,
+) -> Result<BootstrapTokenClaims> {
+    issuer.validate(token).map_err(|e| anyhow!("validate bootstrap token: {e}"))
+}
+
+/// Production [`LegacyTransportRoute`] that wraps
+/// [`super::legacy_in_vm_tunnel::run_vm_task_via_host_daemon`]. Created
+/// lazily so the default `VmSessionHandles` doesn't pull in the legacy
+/// module's runtime dependencies unless `--legacy-vm-transport` is set.
+struct ProductionLegacyRoute;
+
+#[async_trait::async_trait]
+impl LegacyTransportRoute for ProductionLegacyRoute {
+    async fn run(&self, vm_id: &str, agent: AgentSoftware, args: &AgentStartArgs) -> Result<()> {
+        // The legacy path needs a real `&dyn VmOrchestrator` + `&VmId`
+        // — neither of which the LR2 entry point holds. In practice
+        // the only caller that takes this branch is
+        // `start.rs::run_vm_task`, which already has the orchestrator
+        // on hand and routes to the legacy module directly. So the
+        // LR2 wrapper here exists only for the test surface; the real
+        // production path bypasses it.
+        Err(anyhow!(
+            "legacy transport requested for vm '{vm_id}' (agent {:?}) but the LR2 \
+             entry point doesn't hold a VM orchestrator handle; \
+             callers must route to `legacy_in_vm_tunnel::run_vm_task_via_host_daemon` \
+             directly. (args.prompt={:?})",
+            agent,
+            args.prompt
+        ))
+    }
+}
+
+/// Synthesize a `std::process::ExitStatus` for `code`. There is no
+/// public constructor on the stdlib type, so we use the platform's
+/// `ExitStatusExt::from_raw` on Unix and an actual child invocation
+/// elsewhere — but since both `tokio::process` and `std::process`
+/// produce real statuses by running a child, and tests need a status
+/// without invoking one, we shell out to `true` / `false` to get a
+/// known exit status. This stays out of the dispatch hot path.
+fn synthesize_exit_status(code: i32) -> ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        return ExitStatus::from_raw((code as i32) << 8);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        return ExitStatus::from_raw(code as u32);
+    }
+    #[allow(unreachable_code)]
+    {
+        // Other targets: fall back to spawning `true` so we at least
+        // produce a real ExitStatus. Never reached on the platforms AH
+        // supports.
+        std::process::Command::new("true")
+            .status()
+            .unwrap_or_else(|_| std::process::Command::new("false").status().unwrap())
+    }
+}

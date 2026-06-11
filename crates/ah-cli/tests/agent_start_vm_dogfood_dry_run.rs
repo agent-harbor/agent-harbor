@@ -46,7 +46,7 @@ use std::time::Duration;
 use anyhow::Result;
 use tempfile::TempDir;
 
-use ah_cli::agent::in_vm_tunnel::{build_remote_agent_command, build_ssh_agent_exec_argv};
+use ah_cli::agent::legacy_in_vm_tunnel::{build_remote_agent_command, build_ssh_agent_exec_argv};
 use ah_daemon::client::EnsureDaemonOptions;
 use ah_daemon::pidfile::{DaemonPidFile, RestEndpoint, read_pid_file, write_pid_file_atomic};
 use ah_daemon::port::{CurrentPortOptions, current_port_with_options_for_tests};
@@ -297,6 +297,7 @@ fn dogfood_agent_args(prompt: &str) -> ah_cli::agent::start::AgentStartArgs {
         vm_orchestrator: "tart".to_string(),
         vm_guest_os: "auto".to_string(),
         vm_name: Some("ah-test-runner-macos".to_string()),
+        legacy_vm_transport: false,
         account: None,
         accounts_strategy: None,
         with_desktop: None,

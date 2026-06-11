@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! M4 contract tests for the host-daemon-driven Dev-VM session runner
-//! (`crate::agent::in_vm_tunnel`, called from
+//! (`crate::agent::legacy_in_vm_tunnel`, called from
 //! `crate::agent::start::run_vm_task`).
 //!
 //! The runner is the M4 deliverable from
@@ -37,7 +37,7 @@ use std::time::Duration;
 use anyhow::Result;
 use tempfile::TempDir;
 
-use ah_cli::agent::in_vm_tunnel::{
+use ah_cli::agent::legacy_in_vm_tunnel::{
     build_remote_agent_command, build_ssh_agent_exec_argv, build_ssh_reverse_tunnel_args,
 };
 use ah_daemon::client::EnsureDaemonOptions;
@@ -98,6 +98,7 @@ fn test_agent_args(prompt: &str) -> ah_cli::agent::start::AgentStartArgs {
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
         vm_name: None,
+        legacy_vm_transport: false,
         account: None,
         accounts_strategy: None,
         with_desktop: None,
