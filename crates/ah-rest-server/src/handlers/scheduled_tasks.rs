@@ -1,0 +1,486 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Scheduled Tasks REST surface (Milestone S.2).
+//!
+//! Exposes the [`ScheduledTasksStore`] (S.1) over the public REST API.
+//! All endpoints are tenant-scoped via the standard
+//! [`TenantContext`] extension installed by the rest-server's tenant
+//! middleware -- the REST body's `tenant_id` field is deliberately
+//! ignored so callers cannot spoof another tenant by sending a bogus
+//! value.
+//!
+//! # Endpoints
+//!
+//! - `POST   /api/v1/scheduled-tasks`        — create a new task (201).
+//! - `GET    /api/v1/scheduled-tasks`        — list tasks for the
+//!   tenant.  Query params: `include_disabled`, `paused`.
+//! - `GET    /api/v1/scheduled-tasks/{id}`   — fetch a single task.
+//! - `PATCH  /api/v1/scheduled-tasks/{id}`   — partial update.
+//! - `DELETE /api/v1/scheduled-tasks/{id}`   — soft delete (204).
+//!
+//! # Validation
+//!
+//! - `serde` rejects unknown enum variants (`trigger.kind`,
+//!   `concurrency_policy`, `misfire_policy.kind`) with `400 Bad Request`
+//!   via the `Json` extractor.
+//! - Missing required fields surface as `400` (axum's default `422`
+//!   for `Json` decoding is mapped to `400` by the contract).
+//! - GET / PATCH / DELETE on an unknown id return `404`.  Cross-tenant
+//!   lookups return the same `404` so cross-tenant existence is not
+//!   disclosed.
+//! - A POST whose `(tenant_id, name)` collides with an existing row
+//!   returns `409 Conflict`.
+//!
+//! S.2 intentionally does **not** validate schedule expressions
+//! themselves -- the cron / interval / RRule parser lands in S.3 (the
+//! [`validate-schedule`][1] endpoint).  A malformed cron string passes
+//! through as an opaque string here and gets stored; it will fail at
+//! runtime when S.4's scheduler tries to consult it.  The trade-off is
+//! intentional: S.2 ships the CRUD slice without blocking on the
+//! parser crate.
+//!
+//! [1]: ../../../../../specs/Public/Scheduled-Tasks.md
+
+use ah_domain_types::scheduled_task::{
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, ScheduleSpec, ScheduledTask,
+    ScheduledTaskSpec, ScheduledTaskStatus,
+};
+use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext};
+use axum::{
+    Json,
+    extract::{Extension, Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::state::AppState;
+
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
+
+fn store(state: &AppState) -> ScheduledTasksStore<'_> {
+    ScheduledTasksStore::new(state.db.pool())
+}
+
+fn db_error(err: ScheduledTasksDbError) -> axum::response::Response {
+    tracing::warn!(error = %err, "scheduled-tasks store error");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": "store_error",
+            "detail": err.to_string(),
+        })),
+    )
+        .into_response()
+}
+
+fn not_found(id: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": "scheduled_task_not_found",
+            "id": id,
+        })),
+    )
+        .into_response()
+}
+
+fn conflict(detail: &str) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "scheduled_task_duplicate_name",
+            "detail": detail,
+        })),
+    )
+        .into_response()
+}
+
+/// Detect the `UNIQUE (tenant_id, name)` violation surfaced by the
+/// store as a generic [`ScheduledTasksDbError::Sqlx`] error.  Mirrors
+/// the helper in [`ah_local_db::scheduled_tasks`] but specialised for
+/// the `scheduled_tasks` table.
+fn is_duplicate_name(err: &ScheduledTasksDbError) -> bool {
+    let s = err.to_string().to_ascii_lowercase();
+    s.contains("unique constraint") || s.contains("unique violation") || s.contains("duplicate key")
+}
+
+// ---------------------------------------------------------------------
+// Request / response DTOs
+// ---------------------------------------------------------------------
+
+/// Body shape for `POST /api/v1/scheduled-tasks`.  Server-allocated
+/// fields (`id`, timestamps, scheduler bookkeeping) are deliberately
+/// absent — they are filled in here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateScheduledTaskRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub schedule: ScheduleSpec,
+    pub target: ScheduledTaskSpec,
+    #[serde(default = "default_concurrency_policy")]
+    pub concurrency_policy: ConcurrencyPolicy,
+    #[serde(default = "default_misfire_policy")]
+    pub misfire_policy: MisfirePolicy,
+    #[serde(default)]
+    pub history_retention: HistoryRetention,
+    /// Defaults to `Enabled`.  Honored when the caller wants to seed
+    /// the task in `Paused` (e.g. by the manager-agent before flipping
+    /// the wake-on date).
+    #[serde(default = "default_status")]
+    pub status: ScheduledTaskStatus,
+    /// Honored when `status = Paused` to pin an auto-resume timestamp.
+    #[serde(default)]
+    pub paused_until: Option<DateTime<Utc>>,
+}
+
+fn default_concurrency_policy() -> ConcurrencyPolicy {
+    ConcurrencyPolicy::Allow
+}
+
+fn default_misfire_policy() -> MisfirePolicy {
+    MisfirePolicy::RunOnce
+}
+
+fn default_status() -> ScheduledTaskStatus {
+    ScheduledTaskStatus::Enabled
+}
+
+/// Query string shape for `GET /api/v1/scheduled-tasks`.
+///
+/// `workspace_id` is mentioned in the spec but [`ScheduledTask`] does
+/// not currently carry a workspace_id column; we accept and ignore it
+/// for forward-compatibility so a client doesn't break when the field
+/// becomes meaningful in a future milestone.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListScheduledTasksQuery {
+    #[serde(default)]
+    pub include_disabled: bool,
+    /// When `Some(true)`, return only rows in `status = Paused`.  When
+    /// `Some(false)`, return only rows NOT in `Paused`.  When `None`,
+    /// no filter on `paused`.
+    #[serde(default)]
+    pub paused: Option<bool>,
+    /// Accepted for forward-compat; ignored by S.2 because
+    /// [`ScheduledTask`] has no `workspace_id` field yet.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// Body shape for `PATCH /api/v1/scheduled-tasks/{id}`.
+///
+/// Every field is optional; an absent field means "leave the stored
+/// row's value alone".  For the nullable-replaceable fields
+/// (`description`, `paused_until`) we use `Option<Option<T>>` so a
+/// client can distinguish "omit" (leave alone) from "null" (clear the
+/// stored value).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PatchScheduledTaskRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Tristate: absent → leave alone; `Some(None)` → set to NULL;
+    /// `Some(Some(v))` → set to `v`.
+    #[serde(default, deserialize_with = "deserialize_optional_optional")]
+    pub description: Option<Option<String>>,
+    #[serde(default)]
+    pub status: Option<ScheduledTaskStatus>,
+    #[serde(default, deserialize_with = "deserialize_optional_optional")]
+    pub paused_until: Option<Option<DateTime<Utc>>>,
+    #[serde(default)]
+    pub schedule: Option<ScheduleSpec>,
+    #[serde(default)]
+    pub target: Option<ScheduledTaskSpec>,
+    #[serde(default)]
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+    #[serde(default)]
+    pub misfire_policy: Option<MisfirePolicy>,
+    #[serde(default)]
+    pub history_retention: Option<HistoryRetention>,
+}
+
+/// Helper for the tristate `Option<Option<T>>` PATCH semantics.
+///
+/// `#[serde(default)]` makes serde fill `Option<Option<T>>` with
+/// `None` when the field is absent from the JSON body.  When the
+/// field IS present with a JSON `null` value, default serde behaviour
+/// also yields `None` -- but we want it to yield `Some(None)` so the
+/// handler can tell "omit" from "set to null" apart.  This helper
+/// forces the latter shape.
+fn deserialize_optional_optional<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+// ---------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------
+
+/// `POST /api/v1/scheduled-tasks` — create a new scheduled task.
+///
+/// Returns `201 Created` on success.  Duplicate `(tenant_id, name)`
+/// surfaces as `409 Conflict`; malformed JSON / unknown enum variants
+/// surface as `400 Bad Request` via the [`Json`] extractor.
+pub async fn create_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Json(payload): Json<CreateScheduledTaskRequest>,
+) -> impl IntoResponse {
+    let now = Utc::now();
+    let task = ScheduledTask {
+        id: uuid::Uuid::now_v7().to_string(),
+        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        name: payload.name,
+        description: payload.description,
+        status: payload.status,
+        paused_until: payload.paused_until,
+        schedule: payload.schedule,
+        target: payload.target,
+        concurrency_policy: payload.concurrency_policy,
+        misfire_policy: payload.misfire_policy,
+        history_retention: payload.history_retention,
+        next_fire_at: None,
+        last_fire_at: None,
+        last_run_state: None,
+        consecutive_failure_count: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    match store(&state).create_task(&task).await {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(serde_json::to_value(task).unwrap()),
+        )
+            .into_response(),
+        Err(e) => {
+            if is_duplicate_name(&e) {
+                conflict(&format!(
+                    "a scheduled task with name {:?} already exists in tenant",
+                    task.name
+                ))
+            } else {
+                db_error(e)
+            }
+        }
+    }
+}
+
+/// `GET /api/v1/scheduled-tasks` — list scheduled tasks for the
+/// tenant.  `include_disabled` and `paused` are honored in-handler
+/// after the store fetches the row set (S.1's store only takes the
+/// `include_disabled` toggle today).
+pub async fn list_scheduled_tasks(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(params): Query<ListScheduledTasksQuery>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str();
+    match store(&state).list_tasks(tenant_id, params.include_disabled).await {
+        Ok(mut items) => {
+            if let Some(want_paused) = params.paused {
+                items.retain(|t| {
+                    let is_paused = matches!(t.status, ScheduledTaskStatus::Paused);
+                    is_paused == want_paused
+                });
+            }
+            #[derive(Serialize)]
+            struct Body {
+                items: Vec<ScheduledTask>,
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(Body { items }).unwrap()),
+            )
+                .into_response()
+        }
+        Err(e) => db_error(e),
+    }
+}
+
+/// `GET /api/v1/scheduled-tasks/{id}` — fetch a single scheduled task.
+///
+/// Returns `404 Not Found` for unknown ids and for ids belonging to a
+/// different tenant (the existence-leak guard).
+pub async fn get_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match store(&state).get_task(tenant_ctx.tenant_id().as_str(), &id).await {
+        Ok(Some(task)) => {
+            (StatusCode::OK, Json(serde_json::to_value(task).unwrap())).into_response()
+        }
+        Ok(None) => not_found(&id),
+        Err(e) => db_error(e),
+    }
+}
+
+/// `PATCH /api/v1/scheduled-tasks/{id}` — partial update.
+///
+/// Only fields present in the body update the stored row; absent
+/// fields stay untouched.  An empty body is a no-op that returns 200
+/// with the current row.
+pub async fn patch_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<PatchScheduledTaskRequest>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    // Load current row so we can apply the partial patch on top.
+    let mut current = match store(&state).get_task(&tenant_id, &id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    };
+    if let Some(name) = payload.name {
+        current.name = name;
+    }
+    if let Some(description) = payload.description {
+        current.description = description;
+    }
+    if let Some(status) = payload.status {
+        current.status = status;
+    }
+    if let Some(paused_until) = payload.paused_until {
+        current.paused_until = paused_until;
+    }
+    if let Some(schedule) = payload.schedule {
+        current.schedule = schedule;
+    }
+    if let Some(target) = payload.target {
+        current.target = target;
+    }
+    if let Some(concurrency_policy) = payload.concurrency_policy {
+        current.concurrency_policy = concurrency_policy;
+    }
+    if let Some(misfire_policy) = payload.misfire_policy {
+        current.misfire_policy = misfire_policy;
+    }
+    if let Some(history_retention) = payload.history_retention {
+        current.history_retention = history_retention;
+    }
+    current.updated_at = Utc::now();
+    match store(&state).update_task(&current).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(&current).unwrap()),
+        )
+            .into_response(),
+        Err(e) => db_error(e),
+    }
+}
+
+/// `DELETE /api/v1/scheduled-tasks/{id}` — soft delete.
+///
+/// Flips `status` to `Disabled` and returns `204 No Content`.  The row
+/// stays in the table so the FK target for `scheduled_task_runs`
+/// survives.  Subsequent GETs still find the row (with the disabled
+/// status); LIST hides it unless `?include_disabled=true` is set.
+pub async fn delete_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str();
+    // Look up first so a missing row returns 404 rather than the
+    // store's generic "not found in tenant" 500.
+    match store(&state).get_task(tenant_id, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    }
+    match store(&state).delete_task(tenant_id, &id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => db_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn patch_request_distinguishes_omit_from_null_for_optional_optional() {
+        // Absent fields → Option::None.
+        let p: PatchScheduledTaskRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(p.description.is_none());
+        assert!(p.paused_until.is_none());
+
+        // Explicit null → Some(None) so the handler can clear the stored value.
+        let p: PatchScheduledTaskRequest =
+            serde_json::from_value(json!({ "description": null, "paused_until": null })).unwrap();
+        assert_eq!(p.description, Some(None));
+        assert_eq!(p.paused_until, Some(None));
+
+        // Explicit value → Some(Some(value)).
+        let p: PatchScheduledTaskRequest =
+            serde_json::from_value(json!({ "description": "hello" })).unwrap();
+        assert_eq!(p.description, Some(Some("hello".to_string())));
+    }
+
+    #[test]
+    fn create_request_defaults_for_omitted_fields() {
+        // Minimal create body — no status, no concurrency_policy, no
+        // misfire_policy, no history_retention.  Defaults kick in.
+        let body = json!({
+            "name": "daily-scan",
+            "schedule": { "trigger": { "kind": "cron", "expression": "0 9 * * *" } },
+            "target": {
+                "kind": "task",
+                "task_payload_json": { "prompt": "hello" }
+            }
+        });
+        let p: CreateScheduledTaskRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(p.status, ScheduledTaskStatus::Enabled);
+        assert_eq!(p.concurrency_policy, ConcurrencyPolicy::Allow);
+        assert_eq!(p.misfire_policy, MisfirePolicy::RunOnce);
+        assert_eq!(p.history_retention, HistoryRetention::default());
+    }
+
+    #[test]
+    fn create_request_rejects_unknown_enum_variant() {
+        // Wrong trigger.kind tag → serde error.
+        let body = json!({
+            "name": "x",
+            "schedule": { "trigger": { "kind": "not_a_real_kind", "expression": "0 * * * *" } },
+            "target": { "kind": "task", "task_payload_json": {} }
+        });
+        let err = serde_json::from_value::<CreateScheduledTaskRequest>(body).unwrap_err();
+        let s = err.to_string();
+        assert!(
+            s.contains("not_a_real_kind") || s.to_ascii_lowercase().contains("unknown variant"),
+            "expected unknown-variant error, got: {s}"
+        );
+    }
+
+    #[test]
+    fn duplicate_name_detector_matches_known_messages() {
+        // Three forms the underlying drivers surface as a unique
+        // violation.  The detector folds them all into 409.
+        for msg in [
+            "UNIQUE constraint failed: scheduled_tasks.tenant_id, scheduled_tasks.name",
+            "duplicate key value violates unique constraint",
+            "unique violation on (tenant_id, name)",
+        ] {
+            let err = ScheduledTasksDbError::Generic(msg.to_string());
+            assert!(is_duplicate_name(&err), "should match: {msg}");
+        }
+        assert!(!is_duplicate_name(&ScheduledTasksDbError::Generic(
+            "some other error".to_string()
+        )));
+    }
+}

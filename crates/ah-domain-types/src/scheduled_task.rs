@@ -230,7 +230,7 @@ pub enum MisfirePolicy {
 
 /// How much run history to keep.  Both fields may be `None`, in
 /// which case the host falls back to the global default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryRetention {
     pub max_runs: Option<u32>,
     pub max_age_days: Option<u32>,

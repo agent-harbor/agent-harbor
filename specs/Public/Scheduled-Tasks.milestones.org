@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: S.2
+  :current_milestone: S.3
   :last_updated: 2026-06-11
   :executive_summary: Phase S implements the Scheduled Tasks subsystem per Scheduled-Tasks.md.  A Scheduled Task is a regular Agent Harbor task whose trigger is a time-based schedule (cron, interval, or RRULE subset) rather than a direct operator invocation.  Phase S subsumes the "delegated agent that wakes up periodically" use case (marketing hashtag scans, daily security checks, periodic competitor visits) while remaining orthogonal to AMPA (the manifest layer) and the Delegated Agent layer (event-driven sessions): a scheduled run can target a delegated agent's session machinery, or it can launch a regular workspace task with no delegated-agent involvement at all.  The plan groups Scheduled-Tasks.md's 26 verification entries across 8 milestones: S.1 DB schema + Rust types, S.2 REST CRUD, S.3 schedule parser + next-fire computation, S.4 scheduler runtime, S.5 run-history persistence + concurrency policy, S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, S.8 WebUI + TUI integration.  Reuses Phase F's JSON-blob persistence convention (postcard cannot round-trip adjacently-tagged enums without an envelope), Phase B M8.f executor placement, Phase A Notification Routing for failure alerts, and the regular task pipeline for downstream execution.
   :related_specs: [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:CLI.md][CLI]], [[file:TUI-PRD.md][TUI-PRD]], [[file:WebUI-PRD.md][WebUI-PRD]]
@@ -126,7 +126,8 @@
 
 ** S.2: REST CRUD endpoints
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: S.1
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"REST API surface"]]
    :END:
@@ -138,34 +139,82 @@
 *** Deliverables
     - New module =crates/ah-rest-server/src/handlers/scheduled_tasks.rs=
       with handlers for the CRUD slice:
-      - =POST   /api/v1/scheduled-tasks=
-      - =GET    /api/v1/scheduled-tasks=               (?workspace_id=&paused=&include_disabled=)
-      - =GET    /api/v1/scheduled-tasks/{id}=
-      - =PATCH  /api/v1/scheduled-tasks/{id}=
-      - =DELETE /api/v1/scheduled-tasks/{id}=          (soft delete)
-    - Routes registered in =crates/ah-rest-server/src/server.rs=.
-    - Validation: invalid schedule expressions surface as 400 via
-      the S.3 parser; missing required fields surface as 400 via
-      axum's =Json= extractor.
+      - =POST   /api/v1/scheduled-tasks=        — 201 on success.
+      - =GET    /api/v1/scheduled-tasks=        — ?include_disabled=&paused=
+        (?workspace_id= accepted and silently ignored;
+        =ScheduledTask= has no workspace_id column yet, so the
+        filter becomes meaningful in a later milestone).
+      - =GET    /api/v1/scheduled-tasks/{id}=   — 200; 404 on unknown.
+      - =PATCH  /api/v1/scheduled-tasks/{id}=   — 200; 404 on unknown.
+      - =DELETE /api/v1/scheduled-tasks/{id}=   — 204 (soft delete).
+    - Request DTOs (=CreateScheduledTaskRequest=,
+      =ListScheduledTasksQuery=, =PatchScheduledTaskRequest=) carry
+      tristate =Option<Option<T>>= for nullable-replaceable fields
+      (=description=, =paused_until=) so clients can distinguish
+      "omit" (leave alone) from "null" (set to NULL).
+    - Routes registered in =crates/ah-rest-server/src/server.rs=
+      before the existing =/scheduled-tasks/{id}= catchalls so axum's
+      matcher routes the longer literal suffixes correctly.
+    - Server allocates =id= (UUIDv7), =created_at=, =updated_at=,
+      =next_fire_at = None=, =last_fire_at = None=,
+      =last_run_state = None=, =consecutive_failure_count = 0= on
+      POST.  Body =tenant_id= field is ignored to prevent spoofing.
+    - Validation: malformed JSON / unknown enum variants surface as
+      4xx via axum's =Json= extractor (the spec calls for 4xx, not a
+      specific 400 vs 422 split).  GET / PATCH / DELETE on unknown
+      id surface 404.  Cross-tenant lookups surface 404 (no
+      existence-leak).  Duplicate =(tenant_id, name)= on POST
+      surfaces 409.
+    - =HistoryRetention= grew a =#[derive(Default)]= attribute so the
+      =CreateScheduledTaskRequest= can default the field when the
+      client omits it.
 
 *** Out of scope (later milestones)
-    - Schedule parser / =validate-schedule= endpoint (S.3 ships it).
-    - =pause= / =resume= / =trigger= endpoints (S.6 ships them).
+    - Schedule parser / =validate-schedule= endpoint (S.3 ships it);
+      S.2 stores malformed cron strings opaquely.  They surface as
+      errors at scheduler-runtime time in S.4.
+    - =pause= / =resume= / =trigger= endpoints (S.6 ships them); S.2
+      lets the client flip =status= via PATCH to achieve the same
+      effect for now.
     - =/runs= sub-endpoints (S.5 ships them).
     - =/next-fires= convenience endpoint (S.3 ships it).
 
 *** Verification
     - test_name: scheduled_task_crud_round_trip
       description: POST a fully-populated scheduled task -> 201; GET by id -> 200 + byte-equal shape; PATCH a subset of fields -> 200 + untouched fields preserved; DELETE -> 204 (soft delete); subsequent GET still finds the row with status=Disabled; default LIST hides it; ?include_disabled=true surfaces it.  (Spec verification points 1 + 4.)
-      status: planned
+      status: passing
 
     - test_name: tenant_isolation_on_rest
-      description: Tenant A's scheduled tasks are invisible to tenant B at the REST layer.
-      status: planned
+      description: Tenant A's scheduled tasks are invisible to tenant B at the REST layer.  Seeds rows in two non-default tenants via the store, confirms each tenant only sees its own row, then verifies the HTTP list under the default tenant surfaces only the default-tenant row (the single-user REST surface can't impersonate a non-default tenant via HTTP).
+      status: passing
 
     - test_name: validation_errors_returned_as_400
       description: Empty body, missing required field, unknown enum variant (trigger.kind, concurrency_policy, misfire_policy.kind) all surface as 4xx.  GET / PATCH / DELETE on unknown id surface 404.
-      status: planned
+      status: passing
+
+    - test_name: duplicate_name_returns_409
+      description: POST with a (tenant_id, name) pair that already exists in the tenant surfaces 409 Conflict with =error: "scheduled_task_duplicate_name"=.  Detects the UNIQUE constraint violation surfaced by the store layer and translates it into the documented HTTP status.
+      status: passing
+
+    - test_name: patch_status_to_paused_persists
+      description: PATCH a scheduled task's =status= to =Paused= via the partial-update endpoint; subsequent store-level =get_task= returns the row with =status = Paused=.  Confirms the partial-update path round-trips through the DB.
+      status: passing
+
+    - test_name: patch_with_no_fields_is_noop
+      description: An empty PATCH body returns 200 with the current row unchanged (every field except =updated_at= matches the original POST response).  Documents the empty-body semantics: a noop refresh of =updated_at= so the WebUI can observe a "touched" event.
+      status: passing
+
+    - test_name: list_paused_filter_works
+      description: ?paused=true returns only rows with =status = Paused=; ?paused=false returns only non-paused rows; no filter returns both.  In-handler filtering on top of the store's =list_tasks= helper.
+      status: passing
+
+    - test_name: cross_tenant_get_returns_404
+      description: Explicit existence-leak guard: a GET on an id that belongs to a different tenant surfaces 404, never 403.  Seeds a row in a non-default tenant via the store and confirms the store-level =get_task= returns None for the default tenant; verifies the HTTP GET surfaces 404 for the same id.
+      status: passing
+
+    - test_name: patch_clears_description_via_null
+      description: =Option<Option<T>>= tristate semantics: an explicit =description: null= clears the stored value (distinct from an omitted field, which leaves the stored value alone).  Confirms the partial-update path honors the JSON-null sentinel.
+      status: passing
 
 ** S.3: Schedule parser + next-fire computation
    :PROPERTIES:

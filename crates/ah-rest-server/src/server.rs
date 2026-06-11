@@ -1029,6 +1029,33 @@ impl Server {
                 "/delegated-agents/:id",
                 delete(handlers::delegated_agents::delete_delegated_agent),
             )
+            // Phase S.2: Scheduled Tasks CRUD.
+            //
+            // Routes the spec calls for (`POST` / `GET` collection,
+            // `GET` / `PATCH` / `DELETE` single resource).  The
+            // schedule-validation endpoint, lifecycle controls
+            // (`pause` / `resume` / `trigger`), and runs sub-resource
+            // land in later milestones (S.3 / S.5 / S.6).
+            .route(
+                "/scheduled-tasks",
+                post(handlers::scheduled_tasks::create_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks",
+                get(handlers::scheduled_tasks::list_scheduled_tasks),
+            )
+            .route(
+                "/scheduled-tasks/:id",
+                get(handlers::scheduled_tasks::get_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id",
+                axum::routing::patch(handlers::scheduled_tasks::patch_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id",
+                delete(handlers::scheduled_tasks::delete_scheduled_task),
+            )
             // Semantic search (workspace-local documentation index)
             .route("/semantic-search", post(handlers::semantic_search::search))
             .route(
