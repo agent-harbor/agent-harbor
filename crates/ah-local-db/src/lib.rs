@@ -13,6 +13,7 @@ pub mod migrations;
 pub mod models;
 pub mod pending_drafts;
 pub mod placement;
+pub mod scheduled_tasks;
 pub mod schema;
 pub mod tenant;
 pub mod vm_lifecycle;
@@ -76,6 +77,9 @@ pub use pending_drafts::{
     DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
+
+/// Scheduled Tasks persistence (Phase S.1).
+pub use scheduled_tasks::{DbError as ScheduledTasksDbError, ScheduledTasksStore};
 
 /// Executor capability advertisement persistence (M8.d).
 pub use executor_features::ExecutorFeaturesStore;

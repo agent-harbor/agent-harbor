@@ -1,0 +1,723 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Scheduled Tasks persistence (Milestone S.1).
+//!
+//! Backs the [Scheduled Tasks §"Database schema"] tables.  CRUD for the
+//! two top-level resources the REST surface will expose in S.2:
+//!
+//! * `scheduled_tasks`     -- the canonical configuration record.
+//! * `scheduled_task_runs` -- per-fire run-history rows.
+//!
+//! S.1 ships the schema + this store; S.2 ships REST CRUD on top
+//! ([`crates/ah-rest-server/src/handlers/scheduled_tasks.rs`]).  The
+//! schedule parser (S.3), runtime (S.4), and concurrency-policy
+//! enforcement (S.5) layer atop this store using `due_now` +
+//! `has_in_flight_run` + `create_run` + `update_run_state`.
+//!
+//! # Tenant scoping
+//!
+//! All public methods take an explicit `tenant_id: &str` so cross-
+//! tenant operations cannot happen by mistake.  The pattern matches
+//! [`crate::delegated_agents::DelegatedAgentsStore`] from Phase F.
+//!
+//! # Encoding
+//!
+//! Complex fields (`schedule`, `target`, `misfire_policy`,
+//! `history_retention`) are stored as JSON text in the `_json`
+//! columns.  Phase F established (and AMPA E.4 confirmed) that
+//! postcard cannot round-trip serde adjacently-tagged enums without
+//! an envelope, while JSON tolerates every shape and remains
+//! dev-tool inspectable via `sqlite3`.
+//!
+//! Enum tag columns (`status`, `concurrency_policy`, `state`,
+//! `last_run_state`) hold the JSON-serialized form of the Rust enum
+//! variant (`"Enabled"`, `"Forbid"`, `"Pending"`, ...) so the wire
+//! shape lines up with the REST surface.
+//!
+//! # Multi-host coordination
+//!
+//! The UNIQUE constraint on `(scheduled_task_id, fire_at)` in
+//! `scheduled_task_runs` deduplicates fire claims across hosts: a
+//! second host racing for the same fire observes the UNIQUE
+//! constraint violation which surfaces here as
+//! [`DbError::DuplicateFire`].  The scheduler runtime (S.4) treats
+//! that variant as "already claimed by another host; skip".
+//!
+//! [Scheduled Tasks §"Database schema"]: ../../../../specs/Public/Scheduled-Tasks.md
+
+use ah_domain_types::scheduled_task::{
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
+    ScheduledTaskRun, ScheduledTaskRunId, ScheduledTaskSpec, ScheduledTaskStatus,
+};
+use chrono::{DateTime, Utc};
+use sqlx::{AnyPool, Row};
+
+// ---------------------------------------------------------------------
+// DbError
+// ---------------------------------------------------------------------
+
+/// Errors specific to the scheduled-tasks store.
+///
+/// The general DB error path goes through [`crate::Error`] like the
+/// rest of the crate; [`DbError::DuplicateFire`] is split out because
+/// the scheduler runtime (S.4) needs to recognize the
+/// multi-host-coordination sentinel without parsing the lower-level
+/// `sqlx::Error::Database` message.
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    /// A second host attempted to claim the same `(scheduled_task_id,
+    /// fire_at)` pair.  The UNIQUE constraint on
+    /// `scheduled_task_runs` is the cross-host deduplication
+    /// mechanism; the caller is expected to treat this as a soft skip
+    /// rather than an error.
+    #[error("fire already claimed: scheduled_task_id={scheduled_task_id} fire_at={fire_at}")]
+    DuplicateFire {
+        scheduled_task_id: String,
+        fire_at: DateTime<Utc>,
+    },
+
+    /// Wraps any sqlx-level error (connection failure, malformed SQL,
+    /// row decoding failure, ...).
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+
+    /// Wraps JSON encode / decode failures on the complex columns.
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+
+    /// Wraps anything that doesn't fit the other variants -- bad
+    /// timestamp parsing, invalid enum tag in a row, tenant_id
+    /// validation, etc.
+    #[error("{0}")]
+    Generic(String),
+}
+
+impl DbError {
+    fn generic<S: Into<String>>(message: S) -> Self {
+        Self::Generic(message.into())
+    }
+}
+
+// ---------------------------------------------------------------------
+// ScheduledTasksStore
+// ---------------------------------------------------------------------
+
+/// Database operations for `scheduled_tasks` + `scheduled_task_runs`.
+///
+/// Stateless: holds an [`AnyPool`] reference and runs each public
+/// method as its own SQL operation.  Wrap in `Arc<>` when sharing
+/// across tasks.
+#[derive(Clone)]
+pub struct ScheduledTasksStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> ScheduledTasksStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    // -----------------------------------------------------------------
+    // scheduled_tasks CRUD
+    // -----------------------------------------------------------------
+
+    /// Insert a fully-populated [`ScheduledTask`].  Caller supplies
+    /// `id`, `created_at`, `updated_at`; the store does not derive
+    /// them so callers in different contexts (REST handler, manager-
+    /// agent tool, scheduler bootstrap) can stay symmetric.
+    ///
+    /// Returns [`DbError::Generic`] when `tenant_id` is empty (a
+    /// guard against accidental cross-tenant inserts) or when the
+    /// UNIQUE constraint on `(tenant_id, name)` is violated.
+    pub async fn create_task(&self, task: &ScheduledTask) -> Result<(), DbError> {
+        validate_tenant_id(&task.tenant_id)?;
+        let schedule_json = serde_json::to_string(&task.schedule)?;
+        let target_json = serde_json::to_string(&task.target)?;
+        let misfire_json = serde_json::to_string(&task.misfire_policy)?;
+        let retention_json = serde_json::to_string(&task.history_retention)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO scheduled_tasks (
+                id, tenant_id, name, description, status, paused_until,
+                schedule_spec_json, target_spec_json,
+                concurrency_policy, misfire_policy_json, history_retention_json,
+                next_fire_at, last_fire_at, last_run_state,
+                consecutive_failure_count, created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?
+            )
+            "#,
+        )
+        .bind(&task.id)
+        .bind(&task.tenant_id)
+        .bind(&task.name)
+        .bind(task.description.as_deref())
+        .bind(task.status.as_db_str())
+        .bind(task.paused_until.map(|t| t.to_rfc3339()))
+        .bind(schedule_json)
+        .bind(target_json)
+        .bind(task.concurrency_policy.as_db_str())
+        .bind(misfire_json)
+        .bind(retention_json)
+        .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
+        .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
+        .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
+        .bind(task.consecutive_failure_count as i64)
+        .bind(task.created_at.to_rfc3339())
+        .bind(task.updated_at.to_rfc3339())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch a task by id within the given tenant.  Returns `None`
+    /// when the row does not exist or belongs to a different tenant
+    /// (the public API is "not found" either way so cross-tenant
+    /// existence is not disclosed).  Soft-deleted (`Disabled`) rows
+    /// are still returned by `get_task` -- the read path lets the
+    /// caller inspect a disabled record.
+    pub async fn get_task(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<ScheduledTask>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let row = sqlx::query(SELECT_TASK_SQL)
+            .bind(id)
+            .bind(tenant_id)
+            .fetch_optional(self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(map_task_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List all tasks belonging to `tenant_id`.  When
+    /// `include_disabled` is false (the default for the REST list
+    /// handler) soft-deleted rows are hidden.
+    pub async fn list_tasks(
+        &self,
+        tenant_id: &str,
+        include_disabled: bool,
+    ) -> Result<Vec<ScheduledTask>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let sql = if include_disabled {
+            r#"
+            SELECT id, tenant_id, name, description, status, paused_until,
+                   schedule_spec_json, target_spec_json,
+                   concurrency_policy, misfire_policy_json, history_retention_json,
+                   next_fire_at, last_fire_at, last_run_state,
+                   consecutive_failure_count, created_at, updated_at
+            FROM scheduled_tasks
+            WHERE tenant_id = ?
+            ORDER BY created_at ASC, id ASC
+            "#
+        } else {
+            r#"
+            SELECT id, tenant_id, name, description, status, paused_until,
+                   schedule_spec_json, target_spec_json,
+                   concurrency_policy, misfire_policy_json, history_retention_json,
+                   next_fire_at, last_fire_at, last_run_state,
+                   consecutive_failure_count, created_at, updated_at
+            FROM scheduled_tasks
+            WHERE tenant_id = ? AND status != 'Disabled'
+            ORDER BY created_at ASC, id ASC
+            "#
+        };
+        let rows = sqlx::query(sql).bind(tenant_id).fetch_all(self.pool).await?;
+        rows.iter().map(map_task_row).collect()
+    }
+
+    /// Overwrite an existing task row with the supplied shape.  The
+    /// `updated_at` field is honored verbatim (the caller is
+    /// responsible for refreshing it).  Uses the `(id, tenant_id)`
+    /// pair as the WHERE clause so a cross-tenant write is a no-op.
+    pub async fn update_task(&self, task: &ScheduledTask) -> Result<(), DbError> {
+        validate_tenant_id(&task.tenant_id)?;
+        let schedule_json = serde_json::to_string(&task.schedule)?;
+        let target_json = serde_json::to_string(&task.target)?;
+        let misfire_json = serde_json::to_string(&task.misfire_policy)?;
+        let retention_json = serde_json::to_string(&task.history_retention)?;
+
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_tasks
+            SET name = ?, description = ?, status = ?, paused_until = ?,
+                schedule_spec_json = ?, target_spec_json = ?,
+                concurrency_policy = ?, misfire_policy_json = ?, history_retention_json = ?,
+                next_fire_at = ?, last_fire_at = ?, last_run_state = ?,
+                consecutive_failure_count = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(&task.name)
+        .bind(task.description.as_deref())
+        .bind(task.status.as_db_str())
+        .bind(task.paused_until.map(|t| t.to_rfc3339()))
+        .bind(schedule_json)
+        .bind(target_json)
+        .bind(task.concurrency_policy.as_db_str())
+        .bind(misfire_json)
+        .bind(retention_json)
+        .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
+        .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
+        .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
+        .bind(task.consecutive_failure_count as i64)
+        .bind(task.updated_at.to_rfc3339())
+        .bind(&task.id)
+        .bind(&task.tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "scheduled task {id} not found in tenant",
+                id = task.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Soft-delete: flip `status` to `Disabled` and refresh
+    /// `updated_at`.  The row stays in the table so the run-history
+    /// rows' FK target survives.  Returns an error when the row does
+    /// not exist or belongs to a different tenant.
+    pub async fn delete_task(&self, tenant_id: &str, id: &str) -> Result<(), DbError> {
+        validate_tenant_id(tenant_id)?;
+        let now = Utc::now();
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_tasks
+            SET status = 'Disabled', updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(now.to_rfc3339())
+        .bind(id)
+        .bind(tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "scheduled task {id} not found in tenant"
+            )));
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // scheduled_task_runs CRUD
+    // -----------------------------------------------------------------
+
+    /// Insert a fully-populated [`ScheduledTaskRun`].
+    ///
+    /// Two hosts racing on the same `(scheduled_task_id, fire_at)`
+    /// pair both reach this method; exactly one row lands and the
+    /// other surfaces here as [`DbError::DuplicateFire`].  The
+    /// scheduler runtime (S.4) treats that variant as "already
+    /// claimed; skip" so the second host does not double-dispatch.
+    pub async fn create_run(&self, run: &ScheduledTaskRun) -> Result<(), DbError> {
+        validate_tenant_id(&run.tenant_id)?;
+        let metadata_json = match &run.metadata_json {
+            Some(v) => Some(serde_json::to_string(v)?),
+            None => None,
+        };
+        let result = sqlx::query(
+            r#"
+            INSERT INTO scheduled_task_runs (
+                id, scheduled_task_id, tenant_id, fire_at,
+                started_at, ended_at, state,
+                target_session_id, target_task_id,
+                error, metadata_json, created_at
+            ) VALUES (
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?, ?
+            )
+            "#,
+        )
+        .bind(&run.id)
+        .bind(&run.scheduled_task_id)
+        .bind(&run.tenant_id)
+        .bind(run.fire_at.to_rfc3339())
+        .bind(run.started_at.map(|t| t.to_rfc3339()))
+        .bind(run.ended_at.map(|t| t.to_rfc3339()))
+        .bind(run.state.as_db_str())
+        .bind(run.target_session_id.as_deref())
+        .bind(run.target_task_id.as_deref())
+        .bind(run.error.as_deref())
+        .bind(metadata_json)
+        .bind(run.created_at.to_rfc3339())
+        .execute(self.pool)
+        .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if is_unique_violation(&e) {
+                    Err(DbError::DuplicateFire {
+                        scheduled_task_id: run.scheduled_task_id.clone(),
+                        fire_at: run.fire_at,
+                    })
+                } else {
+                    Err(DbError::Sqlx(e))
+                }
+            }
+        }
+    }
+
+    /// Fetch a run by id within the given tenant.  Returns `None`
+    /// when the row does not exist or belongs to a different tenant.
+    pub async fn get_run(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<ScheduledTaskRun>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let row = sqlx::query(SELECT_RUN_SQL)
+            .bind(id)
+            .bind(tenant_id)
+            .fetch_optional(self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(map_run_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List the most recent runs for a scheduled task, newest first.
+    /// `limit` is honored verbatim; the caller is responsible for
+    /// clamping it to a sane range.
+    pub async fn list_runs(
+        &self,
+        tenant_id: &str,
+        scheduled_task_id: &str,
+        limit: u32,
+    ) -> Result<Vec<ScheduledTaskRun>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let rows = sqlx::query(
+            r#"
+            SELECT id, scheduled_task_id, tenant_id, fire_at,
+                   started_at, ended_at, state,
+                   target_session_id, target_task_id,
+                   error, metadata_json, created_at
+            FROM scheduled_task_runs
+            WHERE tenant_id = ? AND scheduled_task_id = ?
+            ORDER BY fire_at DESC, id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(scheduled_task_id)
+        .bind(limit as i64)
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(map_run_row).collect()
+    }
+
+    /// Transition a run to a new state, recording `ended_at` and
+    /// `error` when supplied.  Caller is responsible for enforcing
+    /// the run-state machine (S.5 lands the explicit state-machine
+    /// helper); the store just round-trips the values.
+    pub async fn update_run_state(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        new_state: RunState,
+        ended_at: Option<DateTime<Utc>>,
+        error: Option<String>,
+    ) -> Result<(), DbError> {
+        validate_tenant_id(tenant_id)?;
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = ?, ended_at = ?, error = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(new_state.as_db_str())
+        .bind(ended_at.map(|t| t.to_rfc3339()))
+        .bind(error.as_deref())
+        .bind(run_id)
+        .bind(tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "scheduled task run {run_id} not found in tenant"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rows where `next_fire_at <= now` AND `status = Enabled` AND
+    /// not paused (`paused_until IS NULL OR paused_until <= now`).
+    /// Used by the scheduler runtime (S.4) to find tasks due for
+    /// dispatch.  Tenant-agnostic: the runtime polls across all
+    /// tenants in one shot.
+    pub async fn due_now(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledTask>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, name, description, status, paused_until,
+                   schedule_spec_json, target_spec_json,
+                   concurrency_policy, misfire_policy_json, history_retention_json,
+                   next_fire_at, last_fire_at, last_run_state,
+                   consecutive_failure_count, created_at, updated_at
+            FROM scheduled_tasks
+            WHERE status = 'Enabled'
+              AND next_fire_at IS NOT NULL
+              AND next_fire_at <= ?
+              AND (paused_until IS NULL OR paused_until <= ?)
+            ORDER BY next_fire_at ASC, id ASC
+            "#,
+        )
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(map_task_row).collect()
+    }
+
+    /// True if any run for this task is in state [`RunState::Pending`]
+    /// or [`RunState::Running`].  Used by
+    /// [`ConcurrencyPolicy::Forbid`] / [`ConcurrencyPolicy::Replace`]
+    /// enforcement (S.5).
+    pub async fn has_in_flight_run(
+        &self,
+        tenant_id: &str,
+        scheduled_task_id: &str,
+    ) -> Result<bool, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS cnt
+            FROM scheduled_task_runs
+            WHERE tenant_id = ? AND scheduled_task_id = ?
+              AND state IN ('Pending', 'Running')
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(scheduled_task_id)
+        .fetch_one(self.pool)
+        .await?;
+        let cnt: i64 = row.try_get("cnt")?;
+        Ok(cnt > 0)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Row decoding
+// ---------------------------------------------------------------------
+
+const SELECT_TASK_SQL: &str = r#"
+    SELECT id, tenant_id, name, description, status, paused_until,
+           schedule_spec_json, target_spec_json,
+           concurrency_policy, misfire_policy_json, history_retention_json,
+           next_fire_at, last_fire_at, last_run_state,
+           consecutive_failure_count, created_at, updated_at
+    FROM scheduled_tasks
+    WHERE id = ? AND tenant_id = ?
+"#;
+
+const SELECT_RUN_SQL: &str = r#"
+    SELECT id, scheduled_task_id, tenant_id, fire_at,
+           started_at, ended_at, state,
+           target_session_id, target_task_id,
+           error, metadata_json, created_at
+    FROM scheduled_task_runs
+    WHERE id = ? AND tenant_id = ?
+"#;
+
+fn map_task_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTask, DbError> {
+    let id: String = row.try_get("id")?;
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let name: String = row.try_get("name")?;
+    let description: Option<String> = row.try_get("description")?;
+    let status_str: String = row.try_get("status")?;
+    let paused_until: Option<String> = row.try_get("paused_until")?;
+    let schedule_json: String = row.try_get("schedule_spec_json")?;
+    let target_json: String = row.try_get("target_spec_json")?;
+    let concurrency_policy_str: String = row.try_get("concurrency_policy")?;
+    let misfire_json: String = row.try_get("misfire_policy_json")?;
+    let retention_json: String = row.try_get("history_retention_json")?;
+    let next_fire_at: Option<String> = row.try_get("next_fire_at")?;
+    let last_fire_at: Option<String> = row.try_get("last_fire_at")?;
+    let last_run_state_str: Option<String> = row.try_get("last_run_state")?;
+    let consecutive_failure_count: i64 = row.try_get("consecutive_failure_count")?;
+    let created_at: String = row.try_get("created_at")?;
+    let updated_at: String = row.try_get("updated_at")?;
+
+    let status = ScheduledTaskStatus::from_db_str(&status_str)
+        .ok_or_else(|| DbError::generic(format!("invalid status in DB: {status_str:?}")))?;
+    let concurrency_policy =
+        ConcurrencyPolicy::from_db_str(&concurrency_policy_str).ok_or_else(|| {
+            DbError::generic(format!(
+                "invalid concurrency_policy in DB: {concurrency_policy_str:?}"
+            ))
+        })?;
+    let last_run_state = match last_run_state_str {
+        Some(s) => Some(
+            RunState::from_db_str(&s)
+                .ok_or_else(|| DbError::generic(format!("invalid last_run_state in DB: {s:?}")))?,
+        ),
+        None => None,
+    };
+    let schedule: ScheduleSpec = serde_json::from_str(&schedule_json)?;
+    let target: ScheduledTaskSpec = serde_json::from_str(&target_json)?;
+    let misfire_policy: MisfirePolicy = serde_json::from_str(&misfire_json)?;
+    let history_retention: HistoryRetention = serde_json::from_str(&retention_json)?;
+
+    Ok(ScheduledTask {
+        id,
+        tenant_id,
+        name,
+        description,
+        status,
+        paused_until: opt_rfc3339(paused_until.as_deref())?,
+        schedule,
+        target,
+        concurrency_policy,
+        misfire_policy,
+        history_retention,
+        next_fire_at: opt_rfc3339(next_fire_at.as_deref())?,
+        last_fire_at: opt_rfc3339(last_fire_at.as_deref())?,
+        last_run_state,
+        consecutive_failure_count: clamp_u32(
+            consecutive_failure_count,
+            "consecutive_failure_count",
+        )?,
+        created_at: parse_rfc3339(&created_at)?,
+        updated_at: parse_rfc3339(&updated_at)?,
+    })
+}
+
+fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {
+    let id: ScheduledTaskRunId = row.try_get("id")?;
+    let scheduled_task_id: String = row.try_get("scheduled_task_id")?;
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let fire_at: String = row.try_get("fire_at")?;
+    let started_at: Option<String> = row.try_get("started_at")?;
+    let ended_at: Option<String> = row.try_get("ended_at")?;
+    let state_str: String = row.try_get("state")?;
+    let target_session_id: Option<String> = row.try_get("target_session_id")?;
+    let target_task_id: Option<String> = row.try_get("target_task_id")?;
+    let error: Option<String> = row.try_get("error")?;
+    let metadata_json: Option<String> = row.try_get("metadata_json")?;
+    let created_at: String = row.try_get("created_at")?;
+
+    let state = RunState::from_db_str(&state_str)
+        .ok_or_else(|| DbError::generic(format!("invalid state in DB: {state_str:?}")))?;
+    let metadata_json = match metadata_json {
+        Some(s) => Some(serde_json::from_str(&s)?),
+        None => None,
+    };
+
+    Ok(ScheduledTaskRun {
+        id,
+        scheduled_task_id,
+        tenant_id,
+        fire_at: parse_rfc3339(&fire_at)?,
+        started_at: opt_rfc3339(started_at.as_deref())?,
+        ended_at: opt_rfc3339(ended_at.as_deref())?,
+        state,
+        target_session_id,
+        target_task_id,
+        error,
+        metadata_json,
+        created_at: parse_rfc3339(&created_at)?,
+    })
+}
+
+fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>, DbError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| DbError::generic(format!("invalid RFC3339 timestamp {s:?}: {e}")))
+}
+
+fn opt_rfc3339(s: Option<&str>) -> Result<Option<DateTime<Utc>>, DbError> {
+    match s {
+        Some(v) => Ok(Some(parse_rfc3339(v)?)),
+        None => Ok(None),
+    }
+}
+
+fn clamp_u32(value: i64, field: &str) -> Result<u32, DbError> {
+    if value < 0 {
+        return Err(DbError::generic(format!(
+            "negative value for `{field}` column: {value}"
+        )));
+    }
+    if value > u32::MAX as i64 {
+        return Err(DbError::generic(format!(
+            "value for `{field}` column overflows u32: {value}"
+        )));
+    }
+    Ok(value as u32)
+}
+
+fn validate_tenant_id(s: &str) -> Result<(), DbError> {
+    if s.is_empty() {
+        return Err(DbError::generic(
+            "tenant_id must be non-empty; refusing cross-tenant query",
+        ));
+    }
+    Ok(())
+}
+
+/// Detect a UNIQUE constraint violation from an `sqlx::Error`.
+///
+/// Used to translate the `INSERT` race on
+/// `(scheduled_task_id, fire_at)` into [`DbError::DuplicateFire`].
+/// We deliberately do not use `sqlx::Error::Database::is_unique_violation`
+/// directly because `sqlx-Any` does not propagate that helper across
+/// backends consistently; matching the message text covers both the
+/// SQLite ("UNIQUE constraint failed") and Postgres
+/// ("duplicate key value violates unique constraint") forms in one
+/// place.
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => {
+            let msg = db_err.message().to_ascii_lowercase();
+            msg.contains("unique constraint")
+                || msg.contains("unique violation")
+                || msg.contains("duplicate key")
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Unit tests (in-module).  Heavier integration tests live in
+// `tests/scheduled_tasks_integration.rs`.
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unique_violation_detection_matches_known_messages() {
+        // We can't easily construct an `sqlx::Error::Database` in a
+        // unit test without a live connection, so the integration
+        // tests cover the real detection path.  This test just
+        // documents which substrings the detector treats as a
+        // unique-violation signal; if a future sqlx upgrade changes
+        // the wording, the integration test
+        // `scheduled_task_runs_unique_fire_at` fails first.
+        for msg in [
+            "UNIQUE constraint failed: scheduled_task_runs...",
+            "duplicate key value violates unique constraint",
+            "unique violation on (scheduled_task_id, fire_at)",
+        ] {
+            assert!(
+                msg.to_ascii_lowercase().contains("unique constraint")
+                    || msg.to_ascii_lowercase().contains("unique violation")
+                    || msg.to_ascii_lowercase().contains("duplicate key")
+            );
+        }
+    }
+}

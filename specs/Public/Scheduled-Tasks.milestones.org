@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: S.1
-  :last_updated: 2026-06-09
+  :current_milestone: S.2
+  :last_updated: 2026-06-11
   :executive_summary: Phase S implements the Scheduled Tasks subsystem per Scheduled-Tasks.md.  A Scheduled Task is a regular Agent Harbor task whose trigger is a time-based schedule (cron, interval, or RRULE subset) rather than a direct operator invocation.  Phase S subsumes the "delegated agent that wakes up periodically" use case (marketing hashtag scans, daily security checks, periodic competitor visits) while remaining orthogonal to AMPA (the manifest layer) and the Delegated Agent layer (event-driven sessions): a scheduled run can target a delegated agent's session machinery, or it can launch a regular workspace task with no delegated-agent involvement at all.  The plan groups Scheduled-Tasks.md's 26 verification entries across 8 milestones: S.1 DB schema + Rust types, S.2 REST CRUD, S.3 schedule parser + next-fire computation, S.4 scheduler runtime, S.5 run-history persistence + concurrency policy, S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, S.8 WebUI + TUI integration.  Reuses Phase F's JSON-blob persistence convention (postcard cannot round-trip adjacently-tagged enums without an envelope), Phase B M8.f executor placement, Phase A Notification Routing for failure alerts, and the regular task pipeline for downstream execution.
   :related_specs: [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:CLI.md][CLI]], [[file:TUI-PRD.md][TUI-PRD]], [[file:WebUI-PRD.md][WebUI-PRD]]
   :END:
@@ -33,7 +33,8 @@
 
 ** S.1: DB schema + Rust types
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on:
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Database schema"]]
    :END:
@@ -44,50 +45,84 @@
    typed-model milestone before REST CRUD).
 
 *** Deliverables
-    - Migration =crates/ah-local-db/migrations/2026MMDD000001_add_scheduled_tasks.up.sql=
+    - Migration =crates/ah-local-db/migrations/20260611000002_add_scheduled_tasks.up.sql=
       (+ matching =.down.sql=) creates:
       - =scheduled_tasks= (canonical configuration; soft-delete via
-        =status = Disabled=).
-      - =scheduled_task_runs= (per-fire history; UNIQUE index on
-        =(scheduled_task_id, fire_at)= to deduplicate multi-host
-        fire claims).
-    - New module =crates/ah-domain-types/src/scheduled_task.rs= with
-      the full typed configuration model from the spec:
-      =ScheduledTask=, =ScheduledTaskStatus=, =ScheduleSpec=,
-      =ScheduleTrigger= (=Cron= / =Interval= / =RRule=),
-      =ConcurrencyPolicy=, =MisfirePolicy=, =HistoryRetention=,
-      =ScheduledTaskSpec=, =ScheduledTaskRun=, =RunState=.  All
-      types derive =Debug, Clone, PartialEq, Serialize, Deserialize=.
-    - New module =crates/ah-local-db/src/scheduled_tasks.rs= with
+        =status = 'Disabled'=).  Partial index
+        =ix_scheduled_tasks_due= on =(status, next_fire_at)= scopes
+        the =due_now= scan to Enabled rows.
+      - =scheduled_task_runs= (per-fire history; UNIQUE constraint
+        on =(scheduled_task_id, fire_at)= deduplicates multi-host
+        fire claims; ON DELETE CASCADE -> scheduled_tasks so a
+        physical-delete cleanup leaves no orphans).
+    - New module =crates/ah-domain-types/src/scheduled_task.rs=
+      (wired into =lib.rs= as =pub mod scheduled_task=) with the
+      full typed configuration model from the spec: =ScheduledTask=,
+      =ScheduledTaskStatus=, =ScheduleSpec=, =ScheduleTrigger=
+      (=Cron= / =Interval= / =RRule=), =ConcurrencyPolicy=,
+      =MisfirePolicy=, =HistoryRetention=, =ScheduledTaskSpec=,
+      =ScheduledTaskRun=, =RunState=.  All types derive
+      =Debug, Clone, PartialEq, Serialize, Deserialize=.  Internally-
+      tagged enums via =#[serde(tag = "kind", rename_all =
+      "snake_case")]= so wire shape matches the spec's worked
+      examples; unit-only enums use externally-tagged form so they
+      serialize as plain JSON strings.  Helper =as_db_str= /
+      =from_db_str= round-trip the indexed tag columns.
+    - New module =crates/ah-local-db/src/scheduled_tasks.rs= (wired
+      into =lib.rs= as =pub mod scheduled_tasks=) with
       =ScheduledTasksStore=: =create_task=, =get_task=, =list_tasks=,
       =update_task=, =delete_task= (soft-delete), =create_run=,
       =get_run=, =list_runs=, =update_run_state=, =due_now=
-      (returns rows where =next_fire_at <= now && !paused &&
-      status = Enabled=), =has_in_flight_run= (helper for
-      concurrency-policy evaluation).
+      (returns rows where =status = Enabled AND next_fire_at <= now
+      AND (paused_until IS NULL OR paused_until <= now)=),
+      =has_in_flight_run= (helper for concurrency-policy evaluation).
     - Every method takes an explicit =tenant_id: &str= so
-      cross-tenant access cannot happen by accident.
+      cross-tenant access cannot happen by accident.  A new
+      =DbError= enum splits out =DuplicateFire { scheduled_task_id,
+      fire_at }= so the scheduler runtime (S.4) can recognize the
+      multi-host-coordination sentinel without parsing the lower-
+      level =sqlx::Error::Database= message.
 
 *** Verification
     - test_name: scheduled_task_serde_round_trip_all_kinds
-      description: Every variant of ScheduleTrigger (Cron, Interval { with and without anchor }, RRule), ConcurrencyPolicy (Allow, Forbid, Replace), MisfirePolicy (RunOnce, RunAll { catch_up_window_secs }), and RunState round-trips through serde_json.  (Spec verification point 1 partial.)
-      status: planned
+      description: Every variant of ScheduleTrigger (Cron, Interval { with and without anchor }, RRule), ConcurrencyPolicy (Allow, Forbid, Replace), MisfirePolicy (RunOnce, RunAll { catch_up_window_secs }), and RunState round-trips through serde_json.  Lives in =crates/ah-domain-types/src/scheduled_task.rs= as a unit test.  (Spec verification point 1 partial.)
+      status: passing
 
     - test_name: scheduled_task_db_round_trip
-      description: Insert a fully-populated ScheduledTask via the store; read it back; equality (excluding scheduler-bookkeeping fields).  (Spec verification point 1.)
-      status: planned
+      description: Insert a fully-populated ScheduledTask via the store; read it back; equality (configuration fields and bookkeeping fields both round-trip verbatim).  Lives in =crates/ah-local-db/tests/scheduled_tasks_integration.rs=.  (Spec verification point 1.)
+      status: passing
 
     - test_name: scheduled_task_runs_unique_fire_at
-      description: Two inserts of (scheduled_task_id, fire_at) within the same row population fail the UNIQUE constraint; the second host claiming the same fire observes the row and skips.  (Spec §"Multi-host coordination".)
-      status: planned
+      description: Two inserts of (scheduled_task_id, fire_at) within the same row population fail the UNIQUE constraint; the second insert returns =DbError::DuplicateFire= so the runtime can treat the race as "already claimed; skip".  (Spec §"Multi-host coordination".)
+      status: passing
 
     - test_name: tenant_scoped_queries_isolate
-      description: Create scheduled tasks in tenant A and tenant B; list / get / update / delete cross-tenant calls do not surface the other tenant's rows.
-      status: planned
+      description: Create scheduled tasks in tenant A and tenant B; list / get / update / delete cross-tenant calls do not surface the other tenant's rows.  Covers =list_tasks=, =get_task=, =update_task=, =delete_task=, =get_run=, =list_runs=.
+      status: passing
 
     - test_name: soft_delete_keeps_row_with_disabled_status
       description: delete_task() flips status to Disabled; the row is still findable via get_task; default list_tasks hides it; include_disabled=true surfaces it.  (Spec verification point 4.)
-      status: planned
+      status: passing
+
+    - test_name: due_now_returns_only_enabled_with_past_next_fire_at
+      description: due_now returns only rows where status=Enabled AND next_fire_at <= now; rows with next_fire_at IS NULL, future next_fire_at, or status=Disabled are excluded.
+      status: passing
+
+    - test_name: due_now_excludes_paused_tasks
+      description: due_now excludes rows where status=Paused; Enabled rows whose paused_until is in the future are also excluded; Enabled rows whose paused_until lapsed in the past reappear (auto-resume gating).
+      status: passing
+
+    - test_name: has_in_flight_run_finds_pending_runs
+      description: has_in_flight_run returns true when at least one run for the given (tenant_id, scheduled_task_id) pair is in state Pending.
+      status: passing
+
+    - test_name: has_in_flight_run_finds_running_runs
+      description: has_in_flight_run returns true when at least one run for the given (tenant_id, scheduled_task_id) pair is in state Running.
+      status: passing
+
+    - test_name: has_in_flight_run_false_when_all_finished
+      description: has_in_flight_run returns false when every run for the given (tenant_id, scheduled_task_id) pair is in a terminal state (Succeeded / Failed / Cancelled / Skipped).  Confirms a Pending run flipped to Succeeded via update_run_state no longer counts.
+      status: passing
 
 ** S.2: REST CRUD endpoints
    :PROPERTIES:
