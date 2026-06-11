@@ -60,6 +60,7 @@
     ./ah-admin-api.nix
     ./ah-webui.nix
     ./ah-user-daemon.nix
+    ./ah-enrollment-daemon.nix
     ./spire-server.nix
     ./spire-agent.nix
   ];

@@ -1815,9 +1815,9 @@ References (specs + key source files):
 
 ** M12: NixOS dormant-package module
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :spec_anchor: Executor-Enrollment.md §2.3.2
-   :END:
+   :next_steps: M12 lands the =services.agent-harbor.enrollment-daemon= NixOS module at =nix/nixos-modules/ah-enrollment-daemon.nix=. The module always provisions the =ah-enroll= service user + the three §2.3.1 groups (=ah-enroll=, =ah-enroll-admin=, =ah-enroll-client=) and installs the systemd unit at the deterministic path =/etc/systemd/system/ah-enrollment-daemon.service= with =wantedBy = []= so it stays dormant; setting =services.agent-harbor.enrollment-daemon.enable = true= flips =wantedBy= to =[ "multi-user.target" ]= for operators who want NixOS-side opt-in, but the spec contract is that =ah enroll daemon enable= activates the unit at runtime without any =nixos-rebuild switch=. The module is wired into both the top-level =nixosModules.agent-harbor= attrset and the per-module =nixosModules.ah-enrollment-daemon= export. The =nix-shell-tests/enrollment-daemon-module.nix= eval test is the authoritative automated gate; the matching NixOS-VM integration test is parked behind =#[ignore]= with a documented manual procedure since the workspace does not yet ship a "NixOS-from-this-flake" recipe under =nix/vm-recipes/= — see Outstanding Tasks.
 
    Ship a NixOS module that adds the enrollment-daemon systemd unit
    pre-installed but disabled (=enable = false=), creates the three
@@ -1827,25 +1827,44 @@ References (specs + key source files):
    no =nixos-rebuild switch= to add or change enrollments.
 
 *** Deliverables
-    - [ ] =services.agent-harbor.enrollment-daemon= module attribute.
-    - [ ] Module installs the systemd unit at a deterministic path
-      so =ah enroll daemon enable= can find it without searching.
-    - [ ] Module creates =ah-enroll=, =ah-enroll-admin=,
-      =ah-enroll-client= idempotently.
-    - [ ] Module is wired into the AH Nix flake so =pkgs.ah= alone
-      brings it in.
-    - [ ] Documented activation flow in the module's option docs.
+    - [X] =services.agent-harbor.enrollment-daemon= module attribute
+      with the standard NixOS options pattern (=enable=, =package=,
+      =stateDir=, =runtimeDir=, =user=, =adminGroup=, =clientGroup=).
+    - [X] Module installs the systemd unit at the deterministic path
+      =/etc/systemd/system/ah-enrollment-daemon.service= so
+      =ah enroll daemon enable= can find it without searching.
+    - [X] Module creates the =ah-enroll= service user + the
+      =ah-enroll=, =ah-enroll-admin=, =ah-enroll-client= groups
+      idempotently (always, regardless of =cfg.enable=).
+    - [X] Module is wired into the AH Nix flake's
+      =nixosModules.agent-harbor= attrset (via
+      =nix/nixos-modules/default.nix=) and exported as a per-module
+      attribute =nixosModules.ah-enrollment-daemon= (via
+      =nix/nixos-modules.nix=) so consumers can opt into just this
+      module if they prefer.
+    - [X] Activation flow documented in every option's =description=
+      string — operators learn that the canonical path is
+      =ah enroll daemon enable= and that =cfg.enable = true= is the
+      "always-up" escape hatch.
 
 *** Verification
     - test_name: nixos_module_evaluates_with_default_options
       file: nix-shell-tests/enrollment-daemon-module.nix (NEW)
       description: |
-        NIX EVAL TEST. =nix eval -f= a sample =configuration.nix= that
-        imports the module with =services.agent-harbor.enrollment-daemon = {};=.
-        Assert the eval succeeds; assert the produced systemd unit
-        has =wantedBy = []= (dormant), =ExecStart= referencing the
-        right =pkgs.ah= path.
-      status: not-yet-run
+        NIX EVAL TEST. =nix eval -f= imports the module via
+        =nixos/lib/eval-config.nix= with
+        =services.agent-harbor.enrollment-daemon = {};= and asserts:
+        =wantedBy = []= (dormant); =ExecStart= contains both
+        =/bin/ah server enrollment-agent= and the configured ah
+        package's store path; =User=Group=ah-enroll=;
+        =Restart=always=; =RuntimeDirectory=agent-harbor=; standard
+        hardening directives at their expected values
+        (=NoNewPrivileges=, =ProtectSystem=strict=, =ProtectHome=);
+        the three §2.3.1 groups and the =ah-enroll= system user are
+        all declared. The test returns the string ="ok"= iff every
+        contract holds; any failure surfaces as a Nix evaluation
+        error pointing at the violated assertion.
+      status: passing
 
     - test_name: nixos_vm_install_then_enable_then_enroll
       file: crates/ah-harness-vm/tests/nixos_enrollment_activation.rs (NEW)
@@ -1859,11 +1878,50 @@ References (specs + key source files):
         systemd unit is now active, (2) the daemon's logs show one
         enrollment attempt to the stub server, (3) no
         =nixos-rebuild switch= was needed between install and enroll.
-      status: not-yet-run
+      status: ignored
+      notes: |
+        The full automated flow requires a NixOS-from-this-flake VM
+        recipe that the workspace's =crates/ah-harness-vm/=
+        infrastructure does not ship yet (it carries Ubuntu, Darwin,
+        and Windows recipes only). The test stays compilable so
+        =cargo nextest= discovers it; the body is =#[ignore]=d and
+        panics with a pointer to the manual procedure if forced on.
+        The manual procedure (the same eight steps the automated
+        test would run) is captured verbatim in the
+        =MANUAL_VALIDATION_PROCEDURE= constant at the top of the
+        test file and a companion =manual_validation_procedure_is_non_empty=
+        unit test guards the constant against accidental deletion.
+        See Outstanding Tasks for the recipe-build follow-up.
+
+*** Outstanding Tasks
+    1. **NixOS-from-flake VM recipe.** Once
+       =nix/vm-recipes/= grows a recipe that turns a NixOS
+       configuration module into a bootable QEMU image consumable by
+       =ah_harness_vm::VMInstance=, flip the =#[ignore]= on
+       =nixos_vm_install_then_enable_then_enroll= to an opt-in
+       feature gate (e.g.
+       =#[cfg_attr(not(feature = "nixos-vm"), ignore)]=) and replace
+       the =panic!()= body with the eight steps captured in
+       =MANUAL_VALIDATION_PROCEDURE=.
+    2. **macOS launchd / Windows SAM equivalents.** M12 is Linux/NixOS
+       only — the dormant-package contract on macOS (launchd plist
+       under =/Library/LaunchDaemons/=) and Windows (SAM-group
+       provisioning + service install) are deferred. Track these
+       alongside the M11 macOS/Windows packaging deferrals.
+    3. **Module-level NixOS VM test.** Add an
+       =ah-enrollment-daemon-test.nix= under =nix/nixos-modules/tests/=
+       so the
+       =nix flake check= surface gains the same activation /
+       group-existence assertions that the manual procedure
+       captures. The =ah-access-point-test.nix= module is a close
+       template.
 
 *** Key Source Files
-    - nix/modules/enrollment-daemon.nix (NEW)
-    - nix/overlays/ah.nix (wire module + create groups)
+    - nix/nixos-modules/ah-enrollment-daemon.nix (NEW)
+    - nix/nixos-modules/default.nix (wire module into the bundle)
+    - nix/nixos-modules.nix (per-module export)
+    - nix-shell-tests/enrollment-daemon-module.nix (NEW: eval test)
+    - crates/ah-harness-vm/tests/nixos_enrollment_activation.rs (NEW: ignored integration test + manual procedure)
 
 ** M13: Cloud-VM JWT-token enrollment + bootstrap-pickup endpoints (server side)
    :PROPERTIES:

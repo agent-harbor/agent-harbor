@@ -1,0 +1,269 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M12: NixOS dormant-package module for the Agent Harbor enrollment-daemon.
+#
+# This module ships the systemd unit, service user, and the three Unix
+# groups required by Executor-Enrollment.md §2.3.1 (`ah-enroll`,
+# `ah-enroll-admin`, `ah-enroll-client`). It deliberately defaults
+# `enable = false` so that simply having `pkgs.ah` (or this module) in
+# the system closure does NOT bring up the daemon. Operators activate
+# the unit at runtime by either:
+#
+#   1. Setting `services.agent-harbor.enrollment-daemon.enable = true`
+#      in their NixOS configuration and rebuilding, OR
+#   2. Running `ah enroll daemon enable` once on the host. The unit is
+#      installed at a deterministic path
+#      (`/etc/systemd/system/ah-enrollment-daemon.service`) so the CLI
+#      can find it without searching.
+#
+# After activation, all enrollment management is runtime-only via
+# `ah enroll {install,uninstall,pause,resume,…}` — operators never have
+# to `nixos-rebuild switch` to add or change enrollments.
+#
+# See specs/Public/Executor-Enrollment.md §2.3.2 for design details.
+
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.services.agent-harbor.enrollment-daemon;
+
+  # The systemd unit name. Keep in lockstep with `ah enroll daemon
+  # enable`, which calls `systemctl enable ${unitName}` and expects
+  # the unit at `/etc/systemd/system/${unitName}`.
+  unitName = "ah-enrollment-daemon.service";
+in
+{
+  options.services.agent-harbor.enrollment-daemon = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      example = true;
+      description = ''
+        Bring up the Agent Harbor enrollment-daemon systemd unit at boot.
+
+        Even when this option is `false` (the default), the module still
+        installs the unit file at
+        `/etc/systemd/system/ah-enrollment-daemon.service` and provisions
+        the service user + the three §2.3.1 groups. The unit's
+        `wantedBy = [ ]` so systemd does NOT auto-start it; operators
+        opt in by running `ah enroll daemon enable` on the host, which
+        runs `systemctl enable --now ah-enrollment-daemon.service`. This
+        matches the §2.3.2 "dormant package, runtime opt-in" contract.
+
+        Set this option to `true` only when you want the daemon to start
+        unconditionally at every boot regardless of `ah enroll daemon`.
+        The recommended flow for production hosts is to leave this
+        `false` and use `ah enroll daemon enable` so the activation
+        decision is captured in operational state rather than NixOS
+        config (matching how Debian / RPM packages work today).
+      '';
+    };
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.agent-harbor or pkgs.ah;
+      defaultText = lib.literalExpression "pkgs.agent-harbor or pkgs.ah";
+      description = ''
+        Agent Harbor package providing the `ah` binary. The systemd
+        unit's `ExecStart` references
+        `${"\${cfg.package}"}/bin/ah server enrollment-agent`.
+      '';
+    };
+
+    stateDir = lib.mkOption {
+      type = lib.types.path;
+      default = "/var/lib/agent-harbor/enrollment-daemon";
+      description = ''
+        Persistent state directory for the enrollment-daemon. Holds
+        `enrollments.toml`, per-enrollment subdirectories, and the
+        SVID material under `<name>/identity.{crt,key}`. The daemon
+        chmod/chowns this tree at startup to the §2.3.1 layout
+        (`0700 ah-enroll:ah-enroll` for subdirs, `0640
+        ah-enroll:ah-enroll-admin` for `enrollments.toml`, etc.).
+      '';
+    };
+
+    runtimeDir = lib.mkOption {
+      type = lib.types.path;
+      default = "/run/agent-harbor";
+      description = ''
+        Runtime directory for the daemon's Unix-domain sockets
+        (control + IPC router). systemd creates this on unit start via
+        the `RuntimeDirectory=agent-harbor` directive and tears it
+        down on stop. The daemon resolves
+        `enrollment-daemon.ctl.sock` and `enrollment-router.sock`
+        inside this directory.
+      '';
+    };
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "ah-enroll";
+      description = ''
+        System user the daemon runs as. The module creates this user
+        idempotently (with `isSystemUser = true`) and assigns it the
+        `ah-enroll` group as its primary group. Production deployments
+        should leave this at the default so the §2.3.1 permission
+        plan applies uniformly across packaging targets (Nix, deb,
+        rpm).
+      '';
+    };
+
+    adminGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "ah-enroll-admin";
+      description = ''
+        Unix group whose members may write `enrollments.toml` and talk
+        to the daemon's control socket (i.e. run `ah enroll install`,
+        `pause`, `resume`, `reload`). The module creates this group
+        idempotently.
+      '';
+    };
+
+    clientGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "ah-enroll-client";
+      description = ''
+        Unix group whose members may post AHR records to the daemon's
+        IPC router socket. Per §2.3.1 this group is separate from the
+        admin group so service accounts that only produce telemetry do
+        not gain the right to mutate the enrollment registry. The
+        module creates this group idempotently.
+      '';
+    };
+  };
+
+  config = {
+    # Always provision the user + groups, even when `enable = false`,
+    # so the dormant-package contract holds: `ah enroll daemon enable`
+    # can succeed without first running `nixos-rebuild switch`.
+    users.users.${cfg.user} = {
+      isSystemUser = true;
+      group = cfg.user;
+      description = "Agent Harbor enrollment-daemon service user";
+      home = cfg.stateDir;
+      createHome = false;
+      shell = "/sbin/nologin";
+    };
+
+    users.groups.${cfg.user} = { };
+    users.groups.${cfg.adminGroup} = { };
+    users.groups.${cfg.clientGroup} = { };
+
+    # Make the `ah` binary available system-wide so `ah enroll daemon
+    # enable` and the admin/client CLI flows resolve without operators
+    # having to opt into a separate `environment.systemPackages` entry.
+    environment.systemPackages = [ cfg.package ];
+
+    # Ensure the state-dir root exists before the daemon starts. The
+    # daemon itself owns the layout under it (per-enrollment subdirs,
+    # identity material, etc.); tmpfiles only guarantees the root.
+    systemd.tmpfiles.rules = [
+      "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.user} -"
+    ];
+
+    # Install the systemd unit at the deterministic path
+    # `/etc/systemd/system/ah-enrollment-daemon.service` so the
+    # `ah enroll daemon enable` CLI can find it without searching.
+    # `wantedBy` is intentionally `[ ]` so `systemctl enable` is the
+    # explicit opt-in; if the user flipped `cfg.enable = true` we add
+    # `multi-user.target` so a `nixos-rebuild switch` brings the unit up.
+    systemd.services.ah-enrollment-daemon = {
+      description = "Agent Harbor enrollment-daemon";
+      documentation = [
+        "https://github.com/blocksense-network/agent-harbor"
+      ];
+
+      # Dormant by default. `ah enroll daemon enable` flips this at
+      # runtime via `systemctl enable --now ah-enrollment-daemon`.
+      wantedBy = lib.optional cfg.enable "multi-user.target";
+
+      after = [ "network.target" ];
+      wants = [ "network-online.target" ];
+
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = ''
+          ${cfg.package}/bin/ah server enrollment-agent \
+            --state-dir ${cfg.stateDir}
+        '';
+
+        User = cfg.user;
+        Group = cfg.user;
+
+        # Systemd-managed runtime tree. `RuntimeDirectory=agent-harbor`
+        # creates `/run/agent-harbor` on start and removes it on stop.
+        RuntimeDirectory = "agent-harbor";
+        RuntimeDirectoryMode = "0755";
+
+        # State directory: systemd creates `/var/lib/agent-harbor` on
+        # start (idempotent) so the daemon's first run on a fresh host
+        # does not have to bootstrap the directory tree manually.
+        StateDirectory = "agent-harbor/enrollment-daemon";
+        StateDirectoryMode = "0750";
+
+        WorkingDirectory = cfg.stateDir;
+
+        Restart = "always";
+        RestartSec = 2;
+
+        # Security hardening (matches the access-point module's
+        # baseline; tuned for a long-lived network daemon that needs
+        # outbound QUIC connections but no host filesystem access
+        # beyond its state + runtime dirs).
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+
+        ReadWritePaths = [ cfg.stateDir ];
+
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+          "~@resources"
+        ];
+        SystemCallErrorNumber = "EPERM";
+
+        CapabilityBoundingSet = "";
+        AmbientCapabilities = "";
+
+        LimitNOFILE = 65536;
+        TasksMax = 4096;
+
+        StandardOutput = "journal";
+        StandardError = "journal";
+        SyslogIdentifier = "ah-enrollment-daemon";
+      };
+
+      environment = {
+        RUST_LOG = lib.mkDefault "info,ah_cli=debug";
+        # Pin the runtime directory so the daemon's path resolver picks
+        # the systemd-managed `/run/agent-harbor` instead of the
+        # per-user `$XDG_RUNTIME_DIR` fallback. The daemon honors
+        # `XDG_RUNTIME_DIR`; setting it here keeps the dormant unit and
+        # the `ah enroll daemon enable` flow aligned without having to
+        # pass an explicit `--control-socket` flag.
+        XDG_RUNTIME_DIR = cfg.runtimeDir;
+      };
+    };
+  };
+}

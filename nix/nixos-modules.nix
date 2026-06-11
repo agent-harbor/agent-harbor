@@ -27,6 +27,7 @@
       ah-autoscaler = import ./nixos-modules/ah-autoscaler.nix;
       ah-observability = import ./nixos-modules/ah-observability.nix;
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
+      ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
     };
 
     darwinModules = {
