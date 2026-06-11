@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-image-credential-guard"
+description = "Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire). Scans a mounted image (or OCI layer tarball) and refuses baked-in credentials."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ah_image_credential_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-image-credential-guard"
+path = "src/bin/ah-image-credential-guard.rs"
+
+[dependencies]
+clap = { workspace = true }
+flate2 = "1.0"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+walkdir = "2.5"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"

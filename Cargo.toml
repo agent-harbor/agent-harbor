@@ -94,6 +94,8 @@ members = [
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
   "crates/ah-identity-provider",
+  # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
+  "crates/ah-image-credential-guard",
   "crates/ah-ipc",
   "crates/ah-lib-loader",
   "crates/ah-local-db",
@@ -310,6 +312,7 @@ ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
+ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-local-db = { path = "./crates/ah-local-db" }

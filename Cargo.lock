@@ -1776,6 +1776,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-image-credential-guard"
+version = "0.2.0"
+dependencies = [
+ "assert_cmd",
+ "clap",
+ "flate2",
+ "predicates",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror 1.0.69",
+ "walkdir",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.2.0"
 dependencies = [

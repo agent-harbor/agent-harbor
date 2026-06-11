@@ -1370,6 +1370,18 @@ insta-check:
 lint-rust:
     cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}
 
+# Scan a cloud-VM base image root (or OCI layer tarball) for baked-in
+# credentials. The Packer post-processor in ah-vm-image-templates calls this
+# tool against the mounted produced image. The image-templates repo wires its
+# own CI; this recipe exists so workspace contributors can dry-run the guard
+# locally and so CI smoke fixtures can hit it without bespoke scripting.
+#
+# Usage:
+#   just lint-image <mounted-root>
+#   just lint-image --oci-layer <layer.tar(.gz)>
+lint-image *ARGS:
+    cargo run --quiet -p ah-image-credential-guard --bin ah-image-credential-guard -- scan {{ARGS}}
+
 # Format Rust code
 fmt-rust:
     # The - prefix below means that errors from this command are ignored
