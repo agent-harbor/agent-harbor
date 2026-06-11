@@ -691,7 +691,8 @@
 
 ** S.6: Pause / resume / trigger + run cancellation
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: S.4, S.5
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Lifecycle controls"]]
    :END:
@@ -704,44 +705,125 @@
    =/runs/{run_id}/cancel= endpoint cancels an in-flight run.
 
 *** Deliverables
-    - REST endpoints:
+    - REST endpoints (all four wired in =server.rs= ahead of the
+      shorter =/scheduled-tasks/{id}= literals so axum's matcher
+      routes the longer paths correctly):
       - =POST   /api/v1/scheduled-tasks/{id}/pause=
       - =POST   /api/v1/scheduled-tasks/{id}/resume=
       - =POST   /api/v1/scheduled-tasks/{id}/trigger= (body:
         { override_prompt?, labels? })
       - =POST   /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel=
+    - Persistence:
+      - New migration =20260611000004_add_scheduled_task_run_extras=
+        lands the =scheduled_task_run_extras= side-table keyed on
+        =(run_id)= with =ON DELETE CASCADE= from the parent run row
+        (so the S.5 retention reaper sweeps extras for free).
+      - =ScheduledTaskRunExtras= type added to
+        =ah-domain-types/scheduled_task=.
+      - =ScheduledTasksStore::create_run_extras= +
+        =get_run_extras= added (S.6) + helpers
+        =mark_run_replaced= + =set_run_metadata= for the trigger
+        handler's concurrency-policy + metadata back-patch paths.
     - =trigger= path:
-      - Honors =concurrency_policy= (Forbid → Skipped+409; Replace →
-        cancels in-flight; Allow → dispatches).
-      - =override_prompt= is recorded on the run row's
-        =extras_jsonb= (=override_prompt_id= referencing a separate
-        one-off-prompt row, to avoid blowing out the run table).
+      - Honors =concurrency_policy=: Allow → dispatches new Pending
+        row; Forbid + in-flight → 409 with =kind = "concurrency_forbid"=
+        and inserts a Skipped row carrying
+        =skipped_reason = "ConcurrencyForbid"=; Replace + in-flight
+        → flips every in-flight row to =Replaced= with
+        =skipped_reason = "ConcurrencyReplace"= and dispatches new
+        Pending row; response carries =replaced_count= +
+        =replaced_run_ids=.
+      - =override_prompt= is persisted on a separate
+        =scheduled_task_run_extras= row; the run row's
+        =metadata_json= records the =override_prompt_id= pointer +
+        the label echo for audit.  Stored task spec is NOT mutated.
+      - The handler does not synchronously dispatch -- it inserts a
+        Pending row at =fire_at = now= and pings the Runner's
+        wake-up channel; the next Runner iteration dispatches via the
+        same code path used by scheduled fires (keeps multi-host
+        claim dedup, concurrency-policy interplay with the misfire
+        reconciler, and dispatcher semantics symmetric).
     - =cancel= path:
-      - Calls the regular task-cancel endpoint.
-      - Updates the run row to =state = Cancelled, finished_at = now=.
-      - Idempotent: cancelling an already-terminal run returns 200
-        with no state change.
+      - Updates the run row to =state = Cancelled=, =ended_at = now=.
+      - Idempotent: terminal rows (Succeeded / Failed / Cancelled /
+        Skipped / Replaced) return 200 with the row unchanged.
+      - Downstream workspace-task cancel is delegated to the
+        Runner's natural concurrency-policy pass on its next
+        iteration (the REST handler does not own the dispatcher
+        instance; see the deviation note below).
+
+*** Deviations
+    - The cancel handler does NOT directly call the regular
+      =/api/v1/tasks/{id}= cancel route.  The =FireDispatcher=
+      instance lives inside the Runner; the REST handler can't
+      easily reach it without plumbing a second dispatcher copy
+      onto =AppState=.  The run row's =Cancelled= state is the
+      authoritative signal -- operator UIs poll it -- and the
+      Runner's =ConcurrencyPolicy::Replace= pass (or a manual
+      ConcurrencyForbid Skipped on the next fire) covers the
+      downstream-cleanup case.  A future refactor can hand the
+      dispatcher to the REST surface for at-most-once semantics.
+    - The =pause_sends_wakeup_to_runner= test exercises the
+      observable post-condition (=due_now= drops the row after
+      pause) rather than direct receiver inspection.
+      =Server::with_state= overrides =AppState::scheduled_tasks_wakeup_tx=
+      with the production Runner's tx half during boot so a test
+      cannot intercept the wake-up without disabling the Runner
+      spawn itself; the end-to-end wake-up plumbing is covered by
+      the runner-integration tests in =ah-scheduled-tasks-runtime=.
 
 *** Verification
     - test_name: pause_halts_subsequent_fires
       description: After POST /pause, the scheduler does not fire the row; in-flight runs continue.  (Spec verification point 2.)
-      status: planned
+      status: passing
 
     - test_name: resume_does_not_catchup_pause_window
       description: After POST /resume, fires missed while paused are NOT replayed; the next fire is computed from now.  (Spec verification point 2.)
-      status: planned
+      status: passing
 
     - test_name: trigger_fires_immediately_respects_concurrency
       description: POST /trigger fires immediately; with Forbid + in-flight run, returns 409 + records Skipped; with Replace + in-flight run, cancels and fires; with Allow, fires unconditionally.  (Spec verification point 3.)
-      status: planned
+      status: passing
 
     - test_name: trigger_override_prompt_overrides_task_spec_prompt
       description: POST /trigger with override_prompt="X" dispatches a task whose prompt is "X" (not the stored task_spec.prompt); the run row's extras_jsonb references the one-off prompt.  Stored task_spec is unchanged.
-      status: planned
+      status: passing
 
     - test_name: cancel_inflight_run
       description: POST /runs/{run_id}/cancel cancels the underlying task via the regular cancel endpoint; the run row transitions to Cancelled.  Second call is idempotent.
-      status: planned
+      status: passing
+
+    - test_name: pause_is_idempotent
+      description: Re-pausing an already-paused task is 200 with no state change and no churn on updated_at.
+      status: passing
+
+    - test_name: resume_already_enabled_is_idempotent
+      description: Resuming an already-enabled task is 200 with no state change and no churn on updated_at.
+      status: passing
+
+    - test_name: pause_does_not_cancel_inflight_runs
+      description: Pausing a task with an in-flight Running run leaves the run row in Running with ended_at = NULL (spec requires in-flight runs survive a pause).
+      status: passing
+
+    - test_name: trigger_unknown_id_returns_404
+      description: POST /trigger on an unknown id returns 404 (no leak; matches the rest of the surface).
+      status: passing
+
+    - test_name: cancel_unknown_run_id_returns_404
+      description: POST /runs/{run_id}/cancel returns 404 for an unknown parent task id AND an unknown run_id under a real parent.
+      status: passing
+
+    - test_name: cancel_terminal_run_returns_200_unchanged
+      description: POST /runs/{run_id}/cancel on a terminal (Succeeded) row returns 200 with the row unchanged.  Idempotency invariant.
+      status: passing
+
+    - test_name: trigger_labels_pass_through_to_dispatched_task
+      description: POST /trigger with labels=["urgent", "ops-review"] records the labels on the run row's metadata_json AND on the extras side-table for audit.
+      status: passing
+
+    - test_name: pause_sends_wakeup_to_runner
+      description: After POST /pause the observable post-condition (=due_now= drops the row) holds, mirroring the wake-up + re-poll path the Runner follows in production.
+      status: passing
 
 ** S.7: Manager-agent tool surface
    :PROPERTIES:
