@@ -277,6 +277,107 @@ impl PoolConfig {
 /// atomically while clients are mid-lookup.
 pub type SharedHandleMap = Arc<RwLock<HashMap<String, Arc<EnrollmentHandle>>>>;
 
+// =============================================================================
+// LR1: per-enrollment activity tracking + idle-shutdown ticker
+// =============================================================================
+
+/// Per-enrollment activity counters surfaced by the LR1 idle-shutdown
+/// trigger. Each counter is a "currently in-flight" gauge; transient
+/// work (e.g. a pull-RPC start) bumps the counter, the corresponding
+/// completion drops it. The pool considers an enrollment "active"
+/// while ANY counter is non-zero OR `last_activity` is recent.
+#[derive(Debug, Default)]
+pub struct EnrollmentActivity {
+    /// Number of open sessions multiplexed over this enrollment. Bumped
+    /// when a session-launch dispatch begins; decremented on session
+    /// teardown.
+    pub open_sessions: u32,
+    /// Number of in-flight AHR recording streams (uni QUIC streams
+    /// carrying ahr events). Bumped at stream-open, decremented on
+    /// stream-end.
+    pub in_flight_recordings: u32,
+    /// Number of outstanding pull-RPC requests for which the executor
+    /// has not yet sent a response. Bumped on RPC dispatch, decremented
+    /// on response or transport error.
+    pub pending_pull_rpcs: u32,
+    /// Last time any of the above counters transitioned from 0 → N,
+    /// any heartbeat round-trip completed, or any session/recording
+    /// counted as activity. Used as a quiescence proxy when the
+    /// counters are all zero — see [`EnrollmentActivity::is_quiet`].
+    pub last_activity: Option<Instant>,
+}
+
+impl EnrollmentActivity {
+    /// Quiet iff every in-flight counter is zero AND no activity has
+    /// been recorded inside the window. `last_activity = None` is
+    /// treated as "never had any traffic" — the caller (the pool's
+    /// `all_enrollments_idle`) compares against the pool start-time
+    /// to decide whether the bootstrap window has elapsed.
+    fn is_quiet(&self, now: Instant, idle_window: Duration, fallback_start: Instant) -> bool {
+        if self.open_sessions != 0 || self.in_flight_recordings != 0 || self.pending_pull_rpcs != 0
+        {
+            return false;
+        }
+        let baseline = self.last_activity.unwrap_or(fallback_start);
+        now.saturating_duration_since(baseline) >= idle_window
+    }
+
+    fn touch(&mut self, now: Instant) {
+        self.last_activity = Some(now);
+    }
+}
+
+/// Idle-shutdown configuration. Production defaults follow the
+/// architecture spec (5 min window, 30 s poll); LR1 tests override
+/// via [`IdlePolicy::with_window`] / [`IdlePolicy::with_poll`].
+#[derive(Debug, Clone, Copy)]
+pub struct IdlePolicy {
+    /// Time without activity before the pool considers itself idle.
+    /// `None` means "never": the ticker is disabled and the daemon
+    /// stays up forever.
+    pub window: Option<Duration>,
+    /// How often the ticker re-checks the idle state.
+    pub poll: Duration,
+}
+
+impl IdlePolicy {
+    pub const fn production() -> Self {
+        Self {
+            window: Some(Duration::from_secs(5 * 60)),
+            poll: Duration::from_secs(30),
+        }
+    }
+
+    pub const fn disabled() -> Self {
+        Self {
+            window: None,
+            poll: Duration::from_secs(30),
+        }
+    }
+
+    pub fn with_window(mut self, window: Duration) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    pub fn with_poll(mut self, poll: Duration) -> Self {
+        self.poll = poll;
+        self
+    }
+}
+
+impl Default for IdlePolicy {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+/// Shared activity map: one entry per enrollment, keyed by name.
+/// Cloned cheaply by the dispatch path so a single
+/// `Arc<EnrollmentActivity>` per enrollment is reachable from every
+/// site that bumps/decrements a counter.
+pub type SharedActivityMap = Arc<RwLock<HashMap<String, Arc<Mutex<EnrollmentActivity>>>>>;
+
 /// Owner of the per-enrollment task tree.
 ///
 /// The pool holds:
@@ -291,6 +392,16 @@ pub struct EnrollmentPool {
     handles: SharedHandleMap,
     default: Arc<RwLock<Option<String>>>,
     join_set: Mutex<JoinSet<TaskOutcome>>,
+    /// LR1: per-enrollment activity counters consulted by the idle-
+    /// shutdown ticker. Cloned cheaply for read/write by the dispatch
+    /// path and the heartbeat loop.
+    activity: SharedActivityMap,
+    /// LR1: idle-shutdown policy. `window = None` disables the ticker;
+    /// the ticker is spawned by [`EnrollmentPool::spawn_idle_ticker`].
+    idle_policy: RwLock<IdlePolicy>,
+    /// LR1: pool start-time, used as the "no activity ever" baseline
+    /// when the pool has zero enrollments.
+    started_at: Instant,
 }
 
 /// Per-task exit summary surfaced by the join set. The supervisor logs
@@ -308,6 +419,62 @@ impl EnrollmentPool {
             handles: Arc::new(RwLock::new(HashMap::new())),
             default: Arc::new(RwLock::new(None)),
             join_set: Mutex::new(JoinSet::new()),
+            activity: Arc::new(RwLock::new(HashMap::new())),
+            idle_policy: RwLock::new(IdlePolicy::production()),
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Cheap clone of the per-enrollment activity map. The dispatch
+    /// path bumps/decrements counters through this handle.
+    pub fn activity(&self) -> SharedActivityMap {
+        self.activity.clone()
+    }
+
+    /// LR1: replace the idle-shutdown policy. The next ticker tick
+    /// picks up the new window.
+    pub async fn set_idle_policy(&self, policy: IdlePolicy) {
+        *self.idle_policy.write().await = policy;
+    }
+
+    pub async fn current_idle_policy(&self) -> IdlePolicy {
+        *self.idle_policy.read().await
+    }
+
+    /// LR1: return `true` when every enrollment's [`EnrollmentActivity`]
+    /// has been quiet for at least `window`. Pool-level helper consumed
+    /// by the idle-shutdown ticker and by the integration tests.
+    ///
+    /// An empty pool (zero enrollments) is treated as idle once the
+    /// `started_at` watermark is older than `window`: that handles the
+    /// LR1 test case where the daemon boots without any
+    /// `enrollments.toml` entries, sits idle, and is expected to
+    /// self-terminate after the configured window.
+    pub async fn all_enrollments_idle(&self, window: Duration) -> bool {
+        let activity_map = self.activity.read().await.clone();
+        let now = Instant::now();
+        if activity_map.is_empty() {
+            return now.saturating_duration_since(self.started_at) >= window;
+        }
+        for entry in activity_map.values() {
+            let act = entry.lock().await;
+            if !act.is_quiet(now, window, self.started_at) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// LR1: mark `name` as having seen activity at `now`. Public so
+    /// the IPC router / dispatch path can flag traffic without going
+    /// through the activity map directly.
+    pub async fn touch_activity(&self, name: &str) {
+        let entry = {
+            let map = self.activity.read().await;
+            map.get(name).cloned()
+        };
+        if let Some(entry) = entry {
+            entry.lock().await.touch(Instant::now());
         }
     }
 
@@ -458,11 +625,20 @@ impl EnrollmentPool {
         }));
         let notify_reload = Arc::new(Notify::new());
 
+        // LR1: ensure an EnrollmentActivity entry exists for this name
+        // before any dispatch site can look it up. New rows start with
+        // zero counters and no `last_activity`, which means the very
+        // first idle window after startup counts the enrollment as
+        // quiet only after the window elapses with no traffic.
+        let activity_entry = Arc::new(Mutex::new(EnrollmentActivity::default()));
+        self.activity.write().await.insert(entry.name.clone(), activity_entry.clone());
+
         let task_status = status.clone();
         let task_notify = notify_reload.clone();
         let task_entry = entry.clone();
         let task_config = self.config.clone();
         let task_name = entry.name.clone();
+        let task_activity = activity_entry.clone();
 
         let mut join_set = self.join_set.lock().await;
         let abort = join_set.spawn(async move {
@@ -479,6 +655,7 @@ impl EnrollmentPool {
                 task_status.clone(),
                 task_notify,
                 task_config,
+                task_activity,
             );
             let result = std::panic::AssertUnwindSafe(inner).catch_unwind().await;
             let reason = match result {
@@ -524,6 +701,10 @@ impl EnrollmentPool {
         if let Some(handle) = removed {
             handle.abort.abort();
         }
+        // LR1: drop the activity row so an idle-shutdown check after a
+        // teardown doesn't trip on a stale 0-counter entry that would
+        // otherwise (correctly) report quiet.
+        self.activity.write().await.remove(name);
     }
 }
 
@@ -540,6 +721,7 @@ async fn run_enrollment_task(
     status: Arc<RwLock<EnrollmentRuntimeStatus>>,
     notify_reload: Arc<Notify>,
     config: PoolConfig,
+    activity: Arc<Mutex<EnrollmentActivity>>,
 ) {
     // 1-indexed attempt counter that drives the
     // `BackoffPolicy::delay_for_attempt` schedule. The first connect
@@ -596,7 +778,15 @@ async fn run_enrollment_task(
                     "QUIC connection up; entering heartbeat loop"
                 );
 
-                drive_connection(&name, &conn, &status, &notify_reload, config.heartbeat).await;
+                drive_connection(
+                    &name,
+                    &conn,
+                    &status,
+                    &notify_reload,
+                    config.heartbeat,
+                    &activity,
+                )
+                .await;
 
                 // drive_connection returned → the connection ended
                 // (closed by peer, or the supervisor poked us). Set
@@ -672,7 +862,13 @@ async fn drive_connection(
     status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
     notify_reload: &Arc<Notify>,
     heartbeat: HeartbeatPolicy,
+    _activity: &Arc<Mutex<EnrollmentActivity>>,
 ) {
+    // The heartbeat itself is intentionally NOT counted as activity:
+    // an enrollment that is "up but unused" must still register as
+    // idle so the LR1 idle-shutdown trigger can fire after the window.
+    // The dispatch sites (pull-RPC, session-launch, AHR recording
+    // stream) are the only writers to `activity.last_activity`.
     // TODO(QC1): wire the AHR push uploader (channel → uni stream).
     // TODO(M15): wire the pull-RPC dispatcher (bi stream accept loop).
     let mut ticker = tokio::time::interval(heartbeat.interval);

@@ -2160,6 +2160,29 @@ pub struct AppState {
     pub executor_session_router:
         Option<std::sync::Arc<dyn crate::executor_routing::ExecutorSessionRouter>>,
 
+    /// Legacy-Retirement-Integration LR1: hook the dispatch path calls
+    /// when an executor is enrolled but currently NOT registered as
+    /// `Available` in [`executor_presence`]. The activator nudges the
+    /// platform's service supervisor (systemd / launchd / SCM) into
+    /// materializing the executor process; the dispatcher then polls
+    /// the presence registry for the executor to come back online.
+    ///
+    /// Defaults to [`crate::service_activator::NullActivator`] in
+    /// production wiring (which surfaces a clear "not configured"
+    /// error so any dispatcher that reaches here without the platform
+    /// wiring fails loudly). Tests inject a
+    /// [`crate::service_activator::MockActivator`] so assertions can
+    /// prove the dispatcher requested a wake-up with the right
+    /// executor id.
+    pub executor_activator: std::sync::Arc<dyn crate::service_activator::ServiceActivator>,
+
+    /// Legacy-Retirement-Integration LR1: how long the dispatcher
+    /// waits, after an `activate()` request, for the activated
+    /// executor to re-register as `Available` in the presence
+    /// registry. Defaults to 30s in production; integration tests
+    /// shorten it to make the timeout path observable.
+    pub executor_activation_wait: std::time::Duration,
+
     /// Delegated Agent Layer (Phase F.10) — outbound transport used by
     /// the `/drafts/{did}/approve` + `/edit-then-send` REST handlers
     /// for send-on-approve completion. `None` falls back to "decide

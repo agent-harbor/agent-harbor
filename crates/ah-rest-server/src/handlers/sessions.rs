@@ -2150,7 +2150,9 @@ async fn try_dispatch_session_diff(
     session_id: &str,
     route: &crate::executor_routing::ExecutorRoute,
 ) -> ServerResult<Option<Response>> {
-    use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
+    use crate::executor_routing::{
+        DispatchDecision, current_presence, ensure_executor_available, resolve_executor_dispatch,
+    };
 
     // Look up presence for this executor (if any).
     let executor_id_for_presence = match route {
@@ -2159,6 +2161,34 @@ async fn try_dispatch_session_diff(
         }
         crate::executor_routing::ExecutorRoute::Local => None,
     };
+
+    // LR1: if the executor is enrolled but not currently registered as
+    // `Available`/`Degraded`, ask the service supervisor to materialize
+    // it and wait up to `executor_activation_wait` for it to come
+    // online before falling through to the existing `503` path.
+    if let Some(id) = executor_id_for_presence.as_deref() {
+        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let needs_activation = !matches!(
+            current,
+            Some(
+                crate::executor_presence::ExecutorPresence::Available
+                    | crate::executor_presence::ExecutorPresence::Degraded
+            )
+        );
+        if needs_activation {
+            if let Err(tag) = ensure_executor_available(
+                state.executor_presence.as_ref(),
+                state.executor_activator.as_ref(),
+                id,
+                state.executor_activation_wait,
+            )
+            .await
+            {
+                return Ok(Some(executor_unreachable_response(id, tag)));
+            }
+        }
+    }
+
     let presence = match executor_id_for_presence.as_deref() {
         Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
         None => None,

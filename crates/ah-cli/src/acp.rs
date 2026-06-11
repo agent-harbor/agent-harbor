@@ -1289,7 +1289,12 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     let deps = DefaultServerDependencies::new(config.clone())
         .await
         .context("building inline access-point state")?;
-    let state = deps.into_state();
+    let mut state = deps.into_state();
+    // LR1: install the platform-default service activator so the
+    // dispatch path can wake a currently-offline enrolled executor.
+    let activator = crate::server::service_activator::platform_default();
+    state.executor_activator = activator.clone();
+    state.executor_presence.set_activator(activator).await;
     let gateway = AcpGateway::bind(config.acp.clone(), state)
         .await
         .context("binding inline ACP gateway")?;

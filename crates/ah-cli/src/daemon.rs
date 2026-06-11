@@ -1321,6 +1321,15 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         state.tray_metrics = Some(tray_metrics.clone());
+        // LR1: install the platform-default service activator so the
+        // REST dispatch path can materialize a currently-offline
+        // enrolled executor before forwarding the request. Also share
+        // the activator with the presence registry so its
+        // `Lost → Reaped` transition tries to revive the executor
+        // before applying RestartPolicy.
+        let activator = crate::server::service_activator::platform_default();
+        state.executor_activator = activator.clone();
+        state.executor_presence.set_activator(activator).await;
 
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await

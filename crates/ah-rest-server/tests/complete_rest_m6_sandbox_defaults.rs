@@ -238,6 +238,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
             ),
         ),
         executor_session_router: None,
+        executor_activator: ah_rest_server::service_activator::null_activator(),
+        executor_activation_wait: std::time::Duration::from_millis(500),
         delegated_agent_outbound_transport: None,
         delegated_agent_outbound_audit_writer: None,
         scheduled_tasks_wakeup_tx: None,

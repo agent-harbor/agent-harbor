@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: LR1 (server-side glue) is the natural starting point; LR2 (host-side VM provisioning glue) gates the rest.
+  :next_steps: LR2 (host-side VM provisioning glue) gates the rest of the track.
   :last_updated: 2026-06-11
-  :current_milestone: LR1 (planned)
+  :current_milestone: LR2 (planned); LR1 completed
   :END:
 
 * Introduction
@@ -63,7 +63,7 @@
 
 ** LR1: Server-side activation glue (idle shutdown + on-demand start)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :spec_anchor: REST-Service/API.md §"Single-topology architecture"
    :END:
 
@@ -73,35 +73,50 @@
    started manually before every test.
 
 *** Deliverables
-    - [ ] `ah server enrollment-agent`: track per-server activity (any
+    - [X] `ah server enrollment-agent`: track per-server activity (any
       open session, any in-flight recording stream, any pending pull
       RPC). When all enrolled servers report idle for the
       configured window (default 5 min), gracefully shut down per
-      M14's `Goodbye` semantics.
-    - [ ] `ah enroll daemon set --idle-shutdown <Ns|never>` config
+      M14's `Goodbye` semantics. Implemented as `EnrollmentActivity`
+      + `IdlePolicy` in `crates/ah-cli/src/server/enrollment_pool.rs`
+      and a per-daemon ticker in `enrollment_agent.rs::run_idle_ticker`.
+    - [X] `ah enroll daemon set --idle-shutdown <Ns|never>` config
       knob persisted to `$STATE/agent-harbor/enrollment-daemon/config.toml`.
-    - [ ] `ah server start`: when a new session needs to dispatch
+      Loader / parser live in `crates/ah-cli/src/enroll/daemon_config.rs`;
+      the daemon resolves precedence (CLI override → config.toml →
+      production default) in `EnrollmentAgentArgs::run`. A test-only
+      `--idle-shutdown` flag on the daemon (hidden) lets the LR1
+      integration tests inject tight windows without staging a
+      `config.toml`.
+    - [X] `ah server start`: when a new session needs to dispatch
       to an enrolled executor that is currently NOT registered as
       `Available`, the server requests activation via the
       platform's service supervisor:
-      - Linux: `systemctl --user start ah-enrollment-daemon.service`
-        (user-mode) or `systemctl start ah-enrollment-daemon.service`
-        (system-mode).
-      - macOS: `launchctl kickstart` against the user/system
-        LaunchAgent / LaunchDaemon installed by the M12-equivalent
-        macOS path (deferred — for LR1 use a fallback Subprocess
-        spawn).
-      - Windows: SCM `Start-Service` (deferred).
-    - [ ] socket-activation pattern: the executor's loopback QUIC
-      port is owned by the service supervisor, not by the
-      executor process itself. The supervisor materializes the
-      executor process on first connection. Falls back to spawn
-      if the supervisor doesn't support socket activation.
-    - [ ] When the executor is in `Lost` state past the
+      - Linux: `systemctl --user start <service>` (user-mode) or
+        `systemctl start <service>` (system-mode) —
+        `LinuxSystemdActivator`.
+      - macOS: `launchctl kickstart gui/<uid>/<service>` when the
+        plist is loaded; otherwise spawns the daemon as a child
+        process (LR1 fallback, with a `warn!` log line) —
+        `MacosLaunchdActivator`. The LaunchAgent plist itself
+        ships with the Tart image in LR3.
+      - Windows: SCM stub that returns `not implemented` so the
+        dispatch surface remains coherent —
+        `WindowsScmActivator`.
+      Production wiring of the trait happens in
+      `crates/ah-cli/src/daemon.rs` and `crates/ah-cli/src/acp.rs`.
+    - [-] socket-activation pattern: scope-cut for LR1. The
+      activation path uses `systemctl start` / `launchctl kickstart`
+      directly; native socket-activation handoff (sd_listen_fds,
+      launchd `Sockets`) is deferred to LR3 alongside the image-
+      template work where the unit files materialize.
+    - [X] When the executor is in `Lost` state past the
       `reattach_window`, the server-side `Reaped` handler
       attempts an activation request before reaping; only after
       the activation attempt times out does it reschedule the
-      session per `RestartPolicy`.
+      session per `RestartPolicy`. Implemented as
+      `ExecutorPresenceRegistry::try_activation_before_reap` in
+      `crates/ah-rest-server/src/executor_presence.rs`.
 
 *** Verification
     - test_name: idle_executor_self_terminates_after_window
@@ -113,7 +128,7 @@
         further traffic. Wait 1.5x the window. Assert: (1) the daemon
         process exits 0 with a structured `goodbye` log line, (2) the
         on-disk `enrollments.toml` is unchanged.
-      status: not-yet-run
+      status: passing
 
     - test_name: server_activates_executor_on_session_dispatch
       file: crates/ah-rest-server/tests/executor_activation.rs (NEW)
@@ -121,12 +136,16 @@
         INTEGRATION TEST. Server has an enrollment row for a known
         executor; the executor is NOT currently running. Submit a new
         session to the server. Assert: (1) the server invokes
-        `systemctl start ah-enrollment-daemon.service` (mocked via a
-        `ServiceActivator` trait + `MockActivator` for the test), (2)
-        the mock observes the activation call, (3) once the
-        activator's "started" callback fires, the session is
-        dispatched.
-      status: not-yet-run
+        the activator (mocked via a `ServiceActivator` trait +
+        `MockActivator`), (2) the mock observes the activation call,
+        (3) once the executor registers via the presence registry
+        the session is dispatched. A sibling test
+        (`server_returns_503_when_activation_times_out`) covers the
+        timeout path: when no presence row appears within
+        `executor_activation_wait`, the dispatcher returns the
+        existing `503 executor_unreachable` with
+        `presence = "unknown"`.
+      status: passing
 
     - test_name: idle_shutdown_never_keeps_daemon_alive
       file: crates/ah-cli/tests/idle_shutdown.rs (NEW)
@@ -135,17 +154,56 @@
         but with `--idle-shutdown=never`. After 5x the default window,
         the daemon is still running. Assert via control-socket
         `status`.
-      status: not-yet-run
+      status: passing
 
 *** Key source files
     - crates/ah-cli/src/server/enrollment_pool.rs (idle tracker +
-      shutdown trigger)
-    - crates/ah-cli/src/server/enrollment_agent.rs (activation
-      protocol on startup)
+      shutdown trigger — `EnrollmentActivity`, `IdlePolicy`,
+      `all_enrollments_idle`)
+    - crates/ah-cli/src/server/enrollment_agent.rs (idle ticker +
+      `--idle-shutdown` override + structured `event=idle_shutdown`
+      log line)
+    - crates/ah-cli/src/enroll/daemon_config.rs (NEW — persistent
+      `config.toml` + duration-spec parser)
+    - crates/ah-cli/src/enroll/mod.rs (`ah enroll daemon set
+      --idle-shutdown <spec>` subcommand)
     - crates/ah-rest-server/src/handlers/sessions.rs (activation
-      request before dispatch)
+      request before dispatch via `ensure_executor_available`)
+    - crates/ah-rest-server/src/executor_routing.rs (activation
+      helper)
+    - crates/ah-rest-server/src/executor_presence.rs
+      (`try_activation_before_reap` hook on `Lost → Reaped`)
+    - crates/ah-rest-server/src/service_activator.rs (NEW —
+      trait + `NullActivator` + `MockActivator`)
     - crates/ah-cli/src/server/service_activator.rs (NEW —
-      trait + Linux/macOS/Windows impls + Mock for tests)
+      `LinuxSystemdActivator` + `MacosLaunchdActivator` +
+      `WindowsScmActivator` + `platform_default()`)
+    - crates/ah-cli/src/daemon.rs + crates/ah-cli/src/acp.rs
+      (production wiring: install platform default on AppState +
+      share with presence registry)
+
+*** Scope cuts vs. original LR1 plan
+    - Native socket-activation handoff (`sd_listen_fds`, launchd
+      `Sockets`) is deferred to LR3 alongside the image-template
+      work. The current activator calls `systemctl start` /
+      `launchctl kickstart` directly and the dispatcher polls the
+      presence registry; this gives the same user-facing behaviour
+      without requiring the unit files to declare a socket.
+    - The Windows SCM path is a stub that returns
+      `not implemented`. The dispatcher still issues the activation
+      attempt (so logs are coherent) and surfaces the existing
+      `503 executor_unreachable` to the caller.
+    - The macOS `launchctl kickstart` fallback spawns a detached
+      `ah server enrollment-agent` child when the LaunchAgent plist
+      isn't installed; LR3 ships the plist and the fallback becomes
+      a degraded mode the dev image won't hit.
+    - Drive-by migration fix: renamed F.13's
+      `add_delegated_agent_quota_state` and S.4/S.5's
+      `add_scheduled_tasks` migrations to non-colliding versions
+      (`20260611000003-5`) so the M13/M14 + LR1 integration tests
+      can run. Without this the entire `cargo nextest run -p
+      ah-rest-server` matrix fails the very first `Database::open`
+      with `UNIQUE constraint failed: _sqlx_migrations.version`.
 
 ** LR2: Host-side glue — VM provisioning calls BI1 + BI2 chain
    :PROPERTIES:

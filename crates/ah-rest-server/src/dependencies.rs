@@ -649,6 +649,14 @@ impl DefaultServerDependencies {
             // pool.  Tests inject a `StaticExecutorRouter` to drive the
             // routing behavior.
             executor_session_router: None,
+            // Legacy-Retirement-Integration LR1: default to the
+            // `NullActivator` so any dispatch path that consults the
+            // hook without the platform wiring surfaces a clear
+            // "not configured" error.  The CLI's `ah server start`
+            // path swaps this for a platform-specific impl (systemd
+            // on Linux, launchd on macOS, SCM on Windows).
+            executor_activator: crate::service_activator::null_activator(),
+            executor_activation_wait: std::time::Duration::from_secs(30),
             // Phase F.10: `None` at boot. The production wiring
             // (ProductionOutboundTransport over a DB-backed
             // InstallResolver) ships in a follow-up milestone once

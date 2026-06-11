@@ -418,6 +418,77 @@ pub async fn current_presence(
     registry.snapshot(executor_id).await.map(|rec| rec.state.presence)
 }
 
+/// LR1 helper: when the dispatcher is about to forward to `executor_id`
+/// but the presence registry says the executor is not currently
+/// `Available` (or `Degraded`, which still has the connection up),
+/// invoke the `ServiceActivator` and poll the presence registry for
+/// the executor to come online.
+///
+/// Returns `Ok(())` if the executor is or becomes `Available` /
+/// `Degraded` within `wait`. Returns `Err(presence_tag)` if it never
+/// does — the caller surfaces the existing `503 executor_unreachable`
+/// response with `presence_tag` as the body's `presence` field
+/// (typically `"lost"`, `"reaped"`, or `"unknown"`).
+pub async fn ensure_executor_available(
+    registry: &ExecutorPresenceRegistry,
+    activator: &dyn crate::service_activator::ServiceActivator,
+    executor_id: &str,
+    wait: std::time::Duration,
+) -> Result<(), &'static str> {
+    // Fast-path: already up.
+    if let Some(p) = current_presence(registry, executor_id).await {
+        if matches!(p, ExecutorPresence::Available | ExecutorPresence::Degraded) {
+            return Ok(());
+        }
+    }
+
+    // Request the wake-up; log and continue even on error — the executor
+    // may still come back on its own (e.g. a slow socket-activated
+    // launch).
+    if let Err(err) = activator.activate(executor_id).await {
+        tracing::warn!(
+            component = "executor-activation",
+            executor_id = %executor_id,
+            error = %err,
+            "service activator returned an error; will still wait for presence"
+        );
+    } else {
+        tracing::info!(
+            component = "executor-activation",
+            executor_id = %executor_id,
+            "requested activation; waiting for executor to come online"
+        );
+    }
+
+    // Poll the presence registry for the executor to become Available
+    // (or Degraded — heartbeats may have skipped during the warm-up).
+    let deadline = tokio::time::Instant::now() + wait;
+    let poll = std::time::Duration::from_millis(50);
+    loop {
+        if let Some(p) = current_presence(registry, executor_id).await {
+            match p {
+                ExecutorPresence::Available | ExecutorPresence::Degraded => return Ok(()),
+                ExecutorPresence::Lost => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("lost");
+                    }
+                }
+                ExecutorPresence::Reaped => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("reaped");
+                    }
+                }
+            }
+        } else if tokio::time::Instant::now() >= deadline {
+            return Err("unknown");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("unknown");
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 // =============================================================================
 // QUIC-backed production client
 // =============================================================================

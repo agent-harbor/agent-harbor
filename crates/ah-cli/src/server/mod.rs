@@ -19,6 +19,8 @@ pub mod enrollment_pool;
 pub mod perm_setup;
 // M15 — executor-resident pull-RPC dispatcher.
 pub mod pull_rpc_dispatcher;
+// LR1 — production ServiceActivator implementations.
+pub mod service_activator;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};

@@ -345,6 +345,13 @@ pub struct ExecutorPresenceRegistry {
     /// revoke a reaped executor's SVIDs durably. `None` in pure-FSM
     /// tests; set in production.
     db: Option<Arc<Database>>,
+    /// LR1: service-activator hook consulted by the `Lost → Reaped`
+    /// transition. Before applying RestartPolicy the registry asks the
+    /// activator to nudge the executor's supervisor service; if the
+    /// executor re-registers within `cfg.reattach_window` the Reap is
+    /// cancelled. `None` means "no activation attempt" — production
+    /// wiring installs the same activator as `AppState::executor_activator`.
+    activator: RwLock<Option<Arc<dyn crate::service_activator::ServiceActivator>>>,
 }
 
 impl ExecutorPresenceRegistry {
@@ -353,12 +360,23 @@ impl ExecutorPresenceRegistry {
             cfg,
             rows: RwLock::new(HashMap::new()),
             db: None,
+            activator: RwLock::new(None),
         }
     }
 
     pub fn with_database(mut self, db: Arc<Database>) -> Self {
         self.db = Some(db);
         self
+    }
+
+    /// LR1: replace the activator after construction. The CLI wiring
+    /// calls this after building [`crate::state::AppState`] so the
+    /// registry and the dispatch path share the same activator.
+    pub async fn set_activator(
+        &self,
+        activator: Arc<dyn crate::service_activator::ServiceActivator>,
+    ) {
+        *self.activator.write().await = Some(activator);
     }
 
     pub fn cfg(&self) -> &PresenceConfig {
@@ -471,6 +489,28 @@ impl ExecutorPresenceRegistry {
         // Emit the structured log line for this transition.
         emit_transition_log(&exec_id, from, next.presence, next.missed_heartbeats);
 
+        // LR1: Lost → Reaped transition: try to activate the executor
+        // before applying RestartPolicy. If activation succeeds and a
+        // heartbeat lands within the reattach window, rewrite the
+        // state back to Available and cancel the Reap.
+        if matches!(from, ExecutorPresence::Lost)
+            && matches!(next.presence, ExecutorPresence::Reaped)
+        {
+            if self.try_activation_before_reap(&exec_id).await {
+                // Activation succeeded; the executor is back online.
+                // The Available state was restored by the activation
+                // helper. Skip the rest of the Reaped epilogue and
+                // suppress the outcome so callers don't apply
+                // RestartPolicy actions.
+                return Some(TransitionOutcome {
+                    executor_id: exec_id,
+                    from,
+                    to: ExecutorPresence::Available,
+                    actions: Vec::new(),
+                });
+            }
+        }
+
         let mut actions = Vec::new();
         if matches!(next.presence, ExecutorPresence::Reaped) {
             actions = compute_reap_actions(&sessions);
@@ -509,6 +549,59 @@ impl ExecutorPresenceRegistry {
             to: next.presence,
             actions,
         })
+    }
+
+    /// LR1: ask the installed activator (if any) to start the named
+    /// executor, then poll the registry for up to `cfg.reattach_window`
+    /// for a heartbeat to land. Returns `true` if the executor is
+    /// `Available`/`Degraded` again by the deadline; `false`
+    /// otherwise. On success the registry state is rewritten back to
+    /// Available so subsequent ticks don't re-Reap.
+    async fn try_activation_before_reap(&self, executor_id: &str) -> bool {
+        let activator = {
+            let guard = self.activator.read().await;
+            guard.clone()
+        };
+        let Some(activator) = activator else {
+            return false;
+        };
+
+        if let Err(err) = activator.activate(executor_id).await {
+            tracing::warn!(
+                component = "executor-presence",
+                executor_id = %executor_id,
+                error = %err,
+                "LR1 reap-prevention: activator returned an error; proceeding with Reap"
+            );
+            return false;
+        }
+        tracing::info!(
+            component = "executor-presence",
+            executor_id = %executor_id,
+            "LR1 reap-prevention: requested activation; awaiting heartbeat"
+        );
+
+        let deadline = tokio::time::Instant::now() + self.cfg.reattach_window;
+        let poll = std::time::Duration::from_millis(50);
+        loop {
+            // Inspect the row directly under the read lock so we don't
+            // race with a heartbeat that races in concurrently.
+            let presence = {
+                let rows = self.rows.read().await;
+                rows.get(executor_id).map(|r| r.state.presence)
+            };
+            match presence {
+                Some(ExecutorPresence::Available | ExecutorPresence::Degraded) => {
+                    return true;
+                }
+                _ => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(poll).await;
+                }
+            }
+        }
     }
 }
 

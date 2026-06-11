@@ -35,10 +35,12 @@ use tokio::sync::{Notify, RwLock};
 use tracing::{info, warn};
 
 use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusState};
+use crate::enroll::daemon_config::{self, IdleShutdown};
 use crate::enroll::paths::EnrollmentPaths;
 use crate::server::enrollment_ipc;
 use crate::server::enrollment_pool::{
-    EnrollmentPool, IpcRouter, PoolConfig, RuntimeState, production_connector::ProductionConnector,
+    EnrollmentPool, IdlePolicy, IpcRouter, PoolConfig, RuntimeState,
+    production_connector::ProductionConnector,
 };
 #[cfg(unix)]
 use crate::server::perm_setup::{self, GroupIds, LiveFsBackend, PermTarget};
@@ -70,6 +72,17 @@ pub struct EnrollmentAgentArgs {
     /// the postinstall script.
     #[arg(long = "dev-mode-allow-missing-groups", hide = true)]
     pub dev_mode_allow_missing_groups: bool,
+
+    /// LR1 test-only override for the idle-shutdown window. Accepts a
+    /// human-readable duration (`500ms`, `2s`, `5m`) or the literal
+    /// `never` to disable the idle-shutdown ticker. When present this
+    /// takes precedence over the persistent `config.toml` knob set
+    /// by `ah enroll daemon set --idle-shutdown ...`. Hidden because
+    /// the production knob is the persistent config file; this flag
+    /// exists for the LR1 integration tests so they don't have to
+    /// stage a config file just to drive a tight window.
+    #[arg(long = "idle-shutdown", hide = true)]
+    pub idle_shutdown: Option<String>,
 }
 
 impl EnrollmentAgentArgs {
@@ -131,6 +144,26 @@ impl EnrollmentAgentArgs {
         // to heartbeat.
         let pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
         let state = Arc::new(DaemonState::new_with_config(pool_config));
+
+        // LR1: resolve the idle-shutdown policy. The `--idle-shutdown`
+        // CLI flag (test-only) wins over the persistent
+        // `config.toml`; absent both, the daemon uses the production
+        // default (5-minute window).
+        let idle_policy = resolve_idle_policy(&paths, self.idle_shutdown.as_deref())?;
+        state.pool.set_idle_policy(idle_policy).await;
+        match idle_policy.window {
+            Some(w) => info!(
+                component = "ah-enrollment-daemon",
+                idle_window_secs = w.as_secs_f64(),
+                poll_interval_secs = idle_policy.poll.as_secs_f64(),
+                "LR1: idle-shutdown ticker armed"
+            ),
+            None => info!(
+                component = "ah-enrollment-daemon",
+                "LR1: idle-shutdown disabled (idle-shutdown=never)"
+            ),
+        }
+
         state.pool.start(&registry).await;
         state.log_initial_inventory(&registry).await;
 
@@ -208,6 +241,10 @@ impl EnrollmentAgentArgs {
 
         let shutdown = Arc::new(Notify::new());
         let registry_path = paths.registry_path();
+        // LR1: shared flag the idle ticker flips so the run loop's
+        // shutdown-emit code knows to emit the structured
+        // `idle_shutdown` log line.
+        let idle_triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let server_state = state.clone();
         let server_shutdown = shutdown.clone();
@@ -231,6 +268,19 @@ impl EnrollmentAgentArgs {
             enrollment_ipc::serve(router_listener, router, router_shutdown).await;
         });
 
+        // LR1: spawn the idle-shutdown ticker. When the configured
+        // window elapses with every enrollment quiet (no open
+        // sessions, no in-flight recordings, no pending pull-RPCs,
+        // no recent activity), the ticker notifies the shutdown
+        // channel; the run loop emits the structured `idle_shutdown`
+        // log line, broadcasts Goodbye, and exits 0.
+        let ticker_state = state.clone();
+        let ticker_shutdown = shutdown.clone();
+        let ticker_flag = idle_triggered.clone();
+        let ticker_handle = tokio::spawn(async move {
+            run_idle_ticker(ticker_state, ticker_shutdown, ticker_flag).await;
+        });
+
         #[cfg(unix)]
         let ctrl_c_fut = async {
             use tokio::signal::unix::{SignalKind, signal};
@@ -248,11 +298,22 @@ impl EnrollmentAgentArgs {
 
         tokio::select! {
             _ = shutdown.notified() => {
-                info!(
-                    component = "ah-enrollment-daemon",
-                    reason = "shutting down",
-                    "shutdown verb received over control socket"
-                );
+                if idle_triggered.load(std::sync::atomic::Ordering::SeqCst) {
+                    // LR1: structured log line operators / the test
+                    // harness asserts on.
+                    info!(
+                        component = "ah-enrollment-daemon",
+                        event = "idle_shutdown",
+                        reason = "all enrollments idle past window",
+                        "idle-shutdown triggered; tearing down"
+                    );
+                } else {
+                    info!(
+                        component = "ah-enrollment-daemon",
+                        reason = "shutting down",
+                        "shutdown verb received over control socket"
+                    );
+                }
             }
             _ = ctrl_c_fut => {
                 info!(
@@ -298,9 +359,94 @@ impl EnrollmentAgentArgs {
 
         let _ = server_handle.await;
         let _ = router_handle.await;
+        // The ticker exits as soon as `shutdown` is notified, so this
+        // await completes promptly. If it doesn't (e.g. the ticker
+        // panicked) `tokio::spawn`'s JoinHandle still returns an
+        // `Err`, which we drop — the daemon is already exiting.
+        let _ = ticker_handle.await;
 
         info!(component = "ah-enrollment-daemon", "exiting cleanly");
         Ok(())
+    }
+}
+
+/// LR1: resolve the final [`IdlePolicy`] by walking the precedence
+/// chain (CLI override → persistent config.toml → production default).
+fn resolve_idle_policy(paths: &EnrollmentPaths, cli_override: Option<&str>) -> Result<IdlePolicy> {
+    let spec_from_disk = if cli_override.is_none() {
+        daemon_config::DaemonConfig::load_or_default(&paths.daemon_config_path())?.idle_shutdown
+    } else {
+        None
+    };
+    let spec = cli_override.map(str::to_string).or(spec_from_disk);
+    let policy = match spec {
+        Some(s) => match daemon_config::parse_idle_shutdown(&s)? {
+            IdleShutdown::Never => IdlePolicy::disabled(),
+            IdleShutdown::After(window) => {
+                let mut p = IdlePolicy::production().with_window(window);
+                // For tight test windows we want the poll to be smaller
+                // than the window itself; otherwise the first tick
+                // arrives after the window has already passed twice.
+                if window < p.poll {
+                    p = p.with_poll(window / 3 + std::time::Duration::from_millis(5));
+                }
+                p
+            }
+        },
+        None => IdlePolicy::production(),
+    };
+    Ok(policy)
+}
+
+/// LR1: idle-shutdown ticker body. Polls `EnrollmentPool::all_enrollments_idle`
+/// on the configured cadence. On the first idle-positive observation
+/// it broadcasts Goodbye (M15) and signals the shutdown notify so the
+/// `run()` loop exits cleanly.
+async fn run_idle_ticker(
+    state: Arc<DaemonState>,
+    shutdown: Arc<Notify>,
+    idle_triggered: Arc<std::sync::atomic::AtomicBool>,
+) {
+    loop {
+        let policy = state.pool.current_idle_policy().await;
+        let Some(window) = policy.window else {
+            // Disabled — sleep for the poll interval and re-check (an
+            // operator may have flipped the knob via a hot-reload in a
+            // future milestone; for LR1 we just idle here).
+            tokio::select! {
+                _ = tokio::time::sleep(policy.poll) => {}
+                _ = shutdown.notified() => return,
+            }
+            continue;
+        };
+
+        let is_idle = state.pool.all_enrollments_idle(window).await;
+        if is_idle {
+            // First-positive observation: broadcast Goodbye to every
+            // connected enrollment so the access point can clean up
+            // the connection-level routing eagerly rather than
+            // waiting for the QUIC idle-timeout.
+            let announced = crate::server::enrollment_pool::broadcast_goodbye(
+                state.pool.handles(),
+                "idle_shutdown",
+            )
+            .await;
+            tracing::info!(
+                component = "ah-enrollment-daemon",
+                event = "idle_shutdown",
+                window_secs = window.as_secs_f64(),
+                announced,
+                "all enrollments idle past window; initiating graceful shutdown"
+            );
+            idle_triggered.store(true, std::sync::atomic::Ordering::SeqCst);
+            shutdown.notify_waiters();
+            return;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(policy.poll) => {}
+            _ = shutdown.notified() => return,
+        }
     }
 }
 

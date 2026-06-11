@@ -424,6 +424,17 @@ impl MockServerDependencies {
                 ),
             ),
             executor_session_router: None,
+            // LR1 default: a `MockActivator` so integration tests that
+            // exercise the activation path can observe the calls
+            // without an extra setup step. Tests that want a custom
+            // observer can swap in their own `MockActivator` (or a
+            // bespoke `ServiceActivator`) via direct `AppState`
+            // mutation after `into_state()`.
+            executor_activator: std::sync::Arc::new(crate::service_activator::MockActivator::new()),
+            // Tight default for mock-flavor tests: short enough that
+            // the timeout path completes inside a test's deadline
+            // without slowing happy-path tests appreciably.
+            executor_activation_wait: std::time::Duration::from_millis(500),
             // Phase F.10: outbound transport + audit writer are `None`
             // in mock dependencies; tests inject as needed.
             delegated_agent_outbound_transport: None,
@@ -1782,6 +1793,11 @@ impl RealAgentDependencies {
                 ),
             ),
             executor_session_router: None,
+            // LR1 default: `MockActivator` so ACP-flavored mock deps
+            // expose the same observable activation hook as the
+            // primary mock-deps path above.
+            executor_activator: std::sync::Arc::new(crate::service_activator::MockActivator::new()),
+            executor_activation_wait: std::time::Duration::from_millis(500),
             // Phase F.10: outbound transport + audit writer `None`.
             delegated_agent_outbound_transport: None,
             delegated_agent_outbound_audit_writer: None,

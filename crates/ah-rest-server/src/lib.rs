@@ -47,6 +47,7 @@ pub mod sandbox_defaults;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
+pub mod service_activator;
 pub mod services;
 pub mod slack_inbound;
 pub mod state;

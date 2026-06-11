@@ -39,6 +39,13 @@ impl EnrollmentPaths {
         self.state_dir.join("enrollments.toml")
     }
 
+    /// LR1: per-host daemon config (`ah enroll daemon set --idle-shutdown`
+    /// writes here). The daemon reads this at startup to decide whether
+    /// the idle-shutdown ticker should be armed.
+    pub fn daemon_config_path(&self) -> PathBuf {
+        self.state_dir.join("config.toml")
+    }
+
     pub fn per_enrollment_dir(&self, name: &str) -> PathBuf {
         self.state_dir.join(name)
     }

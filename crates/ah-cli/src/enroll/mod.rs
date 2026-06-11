@@ -12,6 +12,7 @@
 //! `crate::server::enrollment_agent`.
 
 pub mod control_protocol;
+pub mod daemon_config;
 pub mod paths;
 
 use std::path::PathBuf;
@@ -151,6 +152,18 @@ pub enum DaemonCommands {
     Status,
     /// Force a restart (rare; reload covers most cases).
     Restart,
+    /// LR1: persist a daemon-config knob to `$STATE/.../config.toml`.
+    Set(DaemonSetArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonSetArgs {
+    /// Idle-shutdown window. Accepts `<N>ms`, `<N>s`, `<N>m`, or the
+    /// literal `never` to disable the idle-shutdown ticker. The daemon
+    /// reads this at startup; an already-running daemon picks up
+    /// changes on its next restart.
+    #[arg(long = "idle-shutdown")]
+    pub idle_shutdown: Option<String>,
 }
 
 impl EnrollArgs {
@@ -170,7 +183,7 @@ impl EnrollArgs {
             EnrollCommands::SetDefault(args) => run_set_default(&paths, args).await,
             EnrollCommands::Uninstall(args) => run_uninstall(&paths, args).await,
             EnrollCommands::Reload => run_reload(&paths).await,
-            EnrollCommands::Daemon(args) => run_daemon(args).await,
+            EnrollCommands::Daemon(args) => run_daemon(&paths, args).await,
         }
     }
 }
@@ -389,7 +402,7 @@ async fn run_reload(paths: &paths::EnrollmentPaths) -> Result<()> {
     }
 }
 
-async fn run_daemon(args: DaemonArgs) -> Result<()> {
+async fn run_daemon(paths: &paths::EnrollmentPaths, args: DaemonArgs) -> Result<()> {
     // M9 stub: the actual systemd/launchd glue lands alongside the
     // distro packaging work. For now print a TODO and exit 0 so the
     // CLI surface is usable in tests / dry-run docs.
@@ -406,7 +419,34 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         DaemonCommands::Restart => {
             println_line("TODO(M9): wire `ah enroll daemon restart` to systemd/launchd/SCM")
         }
+        DaemonCommands::Set(set_args) => run_daemon_set(paths, set_args).await?,
     }
+    Ok(())
+}
+
+async fn run_daemon_set(paths: &paths::EnrollmentPaths, args: DaemonSetArgs) -> Result<()> {
+    let cfg_path = paths.daemon_config_path();
+    let mut cfg = daemon_config::DaemonConfig::load_or_default(&cfg_path)?;
+
+    let mut touched = false;
+    if let Some(spec) = args.idle_shutdown.as_deref() {
+        // Validate up-front so a typo doesn't get persisted as a
+        // string the daemon then refuses to load.
+        let _ = daemon_config::parse_idle_shutdown(spec)?;
+        cfg.idle_shutdown = Some(spec.to_string());
+        touched = true;
+    }
+
+    if !touched {
+        bail!("ah enroll daemon set: no knob specified (pass --idle-shutdown=<spec>)");
+    }
+
+    cfg.save_atomic(&cfg_path)?;
+    println_line(&format!(
+        "daemon config written to {} (idle-shutdown={})",
+        cfg_path.display(),
+        cfg.idle_shutdown.as_deref().unwrap_or("<unset>")
+    ));
     Ok(())
 }
 
