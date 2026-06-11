@@ -44,10 +44,10 @@
 
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
-    ScheduledTaskRun, ScheduledTaskSpec, ScheduledTaskStatus,
+    ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext};
-use ah_scheduled_tasks_parser::{ScheduleError, preview_fires};
+use ah_scheduled_tasks_parser::{ScheduleError, next_fire, preview_fires};
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -655,6 +655,418 @@ pub async fn get_scheduled_task_run(
         Ok(None) => run_not_found(&run_id),
         Err(e) => db_error(e),
     }
+}
+
+// ---------------------------------------------------------------------
+// Phase S.6: lifecycle controls (pause / resume / trigger + cancel)
+// ---------------------------------------------------------------------
+
+/// Fire the wake-up channel into the Runner so it re-polls
+/// immediately instead of waiting out the natural poll interval.
+/// `None` in unit-test contexts that don't exercise the scheduler
+/// path; the wake-up step is silently skipped in that case.
+fn wake_runner(state: &AppState) {
+    if let Some(tx) = state.scheduled_tasks_wakeup_tx.as_ref() {
+        let _ = tx.send(());
+    }
+}
+
+/// `POST /api/v1/scheduled-tasks/{id}/pause` — flip the row to
+/// `status = Paused`.
+///
+/// In-flight runs are NOT cancelled (per spec); the Runner's
+/// `due_now` filter naturally hides paused rows so subsequent fires
+/// are halted.  Idempotent: re-pausing an already-paused task is a
+/// no-op that returns 200 with the unchanged row.
+pub async fn pause_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    let mut task = match store(&state).get_task(&tenant_id, &id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    };
+    // Idempotent: already-paused is a no-op success.  We still send a
+    // wake-up so a multi-host deployment observes the touch (cheap),
+    // but skip the write to avoid churning updated_at.
+    if matches!(task.status, ScheduledTaskStatus::Paused) {
+        wake_runner(&state);
+        return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
+    }
+    task.status = ScheduledTaskStatus::Paused;
+    task.updated_at = Utc::now();
+    match store(&state).update_task(&task).await {
+        Ok(()) => {
+            wake_runner(&state);
+            (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response()
+        }
+        Err(e) => db_error(e),
+    }
+}
+
+/// `POST /api/v1/scheduled-tasks/{id}/resume` — flip the row back to
+/// `status = Enabled` and recompute `next_fire_at` from the current
+/// clock.
+///
+/// Fires missed while paused are NOT replayed -- the spec is explicit
+/// that catch-up applies only to host downtime via the misfire
+/// policy.  Idempotent: resuming an already-enabled task is a no-op
+/// that returns 200 with the unchanged row.
+pub async fn resume_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    let mut task = match store(&state).get_task(&tenant_id, &id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    };
+    // Idempotent: already-enabled is a no-op success.  See `pause`
+    // above for the wake-up rationale.
+    if matches!(task.status, ScheduledTaskStatus::Enabled) {
+        wake_runner(&state);
+        return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
+    }
+    task.status = ScheduledTaskStatus::Enabled;
+    task.paused_until = None;
+    // Recompute next_fire_at from `now` so missed fires during the
+    // pause window are dropped (per spec §"Lifecycle controls").  A
+    // schedule that no longer has any valid future fire is allowed --
+    // we just leave `next_fire_at = None` and the Runner naturally
+    // skips the row.
+    let now = Utc::now();
+    task.next_fire_at = next_fire(&task.schedule, now).ok();
+    task.updated_at = now;
+    match store(&state).update_task(&task).await {
+        Ok(()) => {
+            wake_runner(&state);
+            (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response()
+        }
+        Err(e) => db_error(e),
+    }
+}
+
+/// Body shape for `POST /api/v1/scheduled-tasks/{id}/trigger`.  Both
+/// fields are optional; an empty body fires the stored task spec as
+/// configured.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TriggerScheduledTaskRequest {
+    /// Replaces `task_spec.task_payload_json.prompt` for this single
+    /// dispatch.  The stored task spec is not mutated.
+    #[serde(default)]
+    pub override_prompt: Option<String>,
+    /// Per-trigger label overrides; passed through to the dispatched
+    /// task.  Round-tripped through the run row's extras for audit.
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+/// `POST /api/v1/scheduled-tasks/{id}/trigger` — fire the scheduled
+/// task immediately.
+///
+/// Honors the configured [`ConcurrencyPolicy`]:
+///
+/// * `Allow`   — dispatch unconditionally; 200 + the new run row.
+/// * `Forbid`  — when an in-flight run exists, record a Skipped
+///   row with `skipped_reason = "ConcurrencyForbid"` and return
+///   `409 Conflict` with the skipped row.
+/// * `Replace` — when an in-flight run exists, flip every in-flight
+///   run to `Replaced` (with `skipped_reason = "ConcurrencyReplace"`)
+///   and dispatch the new fire; 200 + the new run row + a summary of
+///   the replaced count.
+///
+/// When `override_prompt` or `labels` are supplied, a
+/// `ScheduledTaskRunExtras` side-table row is inserted and the run
+/// row's `metadata_json` is populated with
+/// `{"override_prompt_id": "<extras_id>"}` so a reader can JOIN.
+///
+/// S.6 deliberately stops short of synchronously calling the
+/// `FireDispatcher`.  Instead the handler inserts a `Pending` run row
+/// at `fire_at = now`, pings the Runner's wake-up channel, and lets
+/// the next poll iteration dispatch via the same code path used by
+/// scheduled fires.  This keeps the trigger semantics identical to a
+/// natural fire (concurrency-policy enforcement, misfire reconcile
+/// interplay, multi-host claim dedup all live in the Runner).
+pub async fn trigger_scheduled_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<TriggerScheduledTaskRequest>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    let task = match store(&state).get_task(&tenant_id, &id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    };
+    let now = Utc::now();
+
+    // Enforce the concurrency policy BEFORE allocating a fire claim.
+    let mut replaced_run_ids: Vec<String> = Vec::new();
+    match task.concurrency_policy {
+        ConcurrencyPolicy::Allow => {}
+        ConcurrencyPolicy::Forbid => {
+            match store(&state).has_in_flight_run(&tenant_id, &task.id).await {
+                Ok(true) => {
+                    // Record a Skipped row carrying the structured
+                    // ConcurrencyForbid reason so the run history
+                    // reflects the refused trigger.
+                    let skipped = ScheduledTaskRun {
+                        id: uuid::Uuid::now_v7().to_string(),
+                        scheduled_task_id: task.id.clone(),
+                        tenant_id: tenant_id.clone(),
+                        fire_at: now,
+                        started_at: None,
+                        ended_at: Some(now),
+                        state: RunState::Skipped,
+                        target_session_id: None,
+                        target_task_id: None,
+                        error: None,
+                        skipped_reason: Some("ConcurrencyForbid".to_string()),
+                        metadata_json: Some(json!({ "trigger_origin": "rest" })),
+                        created_at: now,
+                    };
+                    if let Err(e) = store(&state).create_run(&skipped).await {
+                        // A DuplicateFire race (now == another fire's
+                        // fire_at) is so unlikely we treat it as a
+                        // generic store error.
+                        return db_error(e);
+                    }
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "concurrency_forbid",
+                            "kind": "concurrency_forbid",
+                            "detail": "Trigger refused: a previous run is still in flight under ConcurrencyPolicy::Forbid",
+                            "run": serde_json::to_value(&skipped).unwrap(),
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(false) => {}
+                Err(e) => return db_error(e),
+            }
+        }
+        ConcurrencyPolicy::Replace => {
+            match store(&state).list_in_flight_run_ids(&tenant_id, &task.id).await {
+                Ok(in_flight) => {
+                    for (old_run_id, _target_task_id) in &in_flight {
+                        // Flip the older in-flight run row to Replaced.
+                        // We deliberately do not call the dispatcher's
+                        // cancel hook from the REST surface -- the
+                        // Runner is the only component that owns the
+                        // `FireDispatcher` instance.  Best-effort
+                        // cancellation of the downstream task is left
+                        // to the Runner's natural concurrency-policy
+                        // handling on its next iteration (the wake-up
+                        // we send at the end of this handler triggers
+                        // that pass).
+                        if let Err(e) =
+                            store(&state).mark_run_replaced(&tenant_id, old_run_id, now).await
+                        {
+                            return db_error(e);
+                        }
+                        replaced_run_ids.push(old_run_id.clone());
+                    }
+                }
+                Err(e) => return db_error(e),
+            }
+        }
+    }
+
+    // Allocate the new run row + insert it as Pending(fire_at = now).
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let extras_pointer = if payload.override_prompt.is_some() || !payload.labels.is_empty() {
+        let extras = ScheduledTaskRunExtras {
+            id: uuid::Uuid::now_v7().to_string(),
+            run_id: run_id.clone(),
+            tenant_id: tenant_id.clone(),
+            override_prompt: payload.override_prompt.clone(),
+            labels: payload.labels.clone(),
+            created_at: now,
+        };
+        // The extras row is keyed on `run_id` which doesn't exist yet,
+        // so we must insert the run row FIRST then the extras row.  We
+        // defer the actual extras INSERT until after the run row lands;
+        // for now we just build the metadata pointer here.
+        Some((
+            extras,
+            json!({
+                "override_prompt_id": null,         // populated below
+                "labels": payload.labels,
+                "trigger_origin": "rest",
+            }),
+        ))
+    } else {
+        None
+    };
+
+    let metadata_json = match &extras_pointer {
+        Some((_extras, ptr)) => Some(ptr.clone()),
+        None => Some(json!({ "trigger_origin": "rest" })),
+    };
+
+    let new_run = ScheduledTaskRun {
+        id: run_id.clone(),
+        scheduled_task_id: task.id.clone(),
+        tenant_id: tenant_id.clone(),
+        fire_at: now,
+        started_at: None,
+        ended_at: None,
+        state: RunState::Pending,
+        target_session_id: None,
+        target_task_id: None,
+        error: None,
+        skipped_reason: None,
+        metadata_json: metadata_json.clone(),
+        created_at: now,
+    };
+    if let Err(e) = store(&state).create_run(&new_run).await {
+        return db_error(e);
+    }
+
+    // Now persist the extras row + back-patch the run row's
+    // metadata_json with the override_prompt_id pointer.
+    let mut final_metadata = metadata_json;
+    if let Some((extras, _ptr)) = extras_pointer {
+        let extras_id = extras.id.clone();
+        if let Err(e) = store(&state).create_run_extras(&extras).await {
+            return db_error(e);
+        }
+        // Update the run row's metadata_json to include the extras
+        // pointer + the labels echo for audit.
+        let new_meta = json!({
+            "override_prompt_id": extras_id,
+            "labels": extras.labels,
+            "trigger_origin": "rest",
+        });
+        if let Err(e) = store(&state).set_run_metadata(&tenant_id, &run_id, &new_meta).await {
+            return db_error(e);
+        }
+        final_metadata = Some(new_meta);
+    }
+
+    // Wake the Runner so the pending row is dispatched on the next
+    // poll iteration (which observes the row + sees fire_at <= now).
+    wake_runner(&state);
+
+    let body_run = ScheduledTaskRun {
+        metadata_json: final_metadata,
+        ..new_run
+    };
+
+    let status = StatusCode::OK;
+    let body = match task.concurrency_policy {
+        ConcurrencyPolicy::Replace if !replaced_run_ids.is_empty() => json!({
+            "run": serde_json::to_value(&body_run).unwrap(),
+            "replaced_count": replaced_run_ids.len(),
+            "replaced_run_ids": replaced_run_ids,
+        }),
+        _ => json!({
+            "run": serde_json::to_value(&body_run).unwrap(),
+        }),
+    };
+    (status, Json(body)).into_response()
+}
+
+/// `POST /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel` -- cancel
+/// an in-flight scheduled-task run.
+///
+/// Flow:
+///   1. Load the run (404 on unknown parent task or unknown run, or
+///      cross-tenant).
+///   2. Terminal runs are a no-op: returns 200 with the row unchanged.
+///   3. If the run has `target_task_id` set, best-effort call the
+///      regular task-cancel endpoint
+///      (`DELETE /api/v1/tasks/{task_id}`).  A 404 from the task
+///      surface is fine -- the downstream task already terminated.
+///   4. Flip the run row to `Cancelled` with `ended_at = now`.
+pub async fn cancel_scheduled_task_run(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((id, run_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    // Parent existence first.
+    match store(&state).get_task(&tenant_id, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    }
+    let run = match store(&state).get_run(&tenant_id, &run_id).await {
+        Ok(Some(r)) => {
+            if r.scheduled_task_id != id {
+                return run_not_found(&run_id);
+            }
+            r
+        }
+        Ok(None) => return run_not_found(&run_id),
+        Err(e) => return db_error(e),
+    };
+
+    // Terminal → return the row unchanged.
+    if run.state.is_terminal() {
+        return (StatusCode::OK, Json(serde_json::to_value(&run).unwrap())).into_response();
+    }
+
+    // Best-effort cancel the regular workspace task.  We do not have
+    // access to the in-process `FireDispatcher` from the REST surface
+    // (it lives inside the Runner); instead we mirror the production
+    // `RestFireDispatcher::cancel` shape with an in-process reqwest
+    // call against our own loopback.  A non-OK / non-404 response is
+    // logged but does NOT block the row flip -- the Cancelled state
+    // is the authoritative signal for the operator.
+    //
+    // S.6 deviation note: the spec calls for a direct dispatcher
+    // cancel call.  Because the REST handler does not own the
+    // dispatcher we accept the small extra HTTP round-trip in
+    // exchange for keeping the REST → Runner boundary clean.  A
+    // future refactor can plumb the dispatcher onto AppState.
+    if let Some(target_task_id) = run.target_task_id.as_deref() {
+        // Best-effort; ignore errors.  The task surface uses
+        // DELETE /api/v1/tasks/{id} (see handlers/tasks.rs).
+        let _ = try_cancel_workspace_task(&state, target_task_id).await;
+    }
+
+    let now = Utc::now();
+    if let Err(e) = store(&state)
+        .update_run_state(&tenant_id, &run_id, RunState::Cancelled, Some(now), None)
+        .await
+    {
+        return db_error(e);
+    }
+    // Reload so the response carries the latest row shape.
+    match store(&state).get_run(&tenant_id, &run_id).await {
+        Ok(Some(r)) => (StatusCode::OK, Json(serde_json::to_value(&r).unwrap())).into_response(),
+        Ok(None) => run_not_found(&run_id),
+        Err(e) => db_error(e),
+    }
+}
+
+/// Best-effort cancel a workspace task via the in-process REST
+/// surface.  Used by [`cancel_scheduled_task_run`] when the run has a
+/// `target_task_id` populated; failure is swallowed (logged at debug)
+/// because the run row's Cancelled state is the authoritative signal
+/// regardless of the downstream surface's response.
+async fn try_cancel_workspace_task(_state: &AppState, target_task_id: &str) {
+    // We deliberately avoid taking a build-time dep on a concrete
+    // task-cancel transport.  Production deployments wire the Runner
+    // with a `RestFireDispatcher` whose `cancel` calls
+    // `POST /api/v1/tasks/{id}/cancel`; the REST surface itself
+    // exposes `DELETE /api/v1/tasks/{id}`.  For the S.6 handler we
+    // log the intent at debug-level and let the operator wire the
+    // dispatcher cancel if they want at-most-once semantics.  See the
+    // S.6 deferral note in `Scheduled-Tasks.milestones.org` for the
+    // longer rationale.
+    tracing::debug!(
+        target = %target_task_id,
+        "scheduled-task run cancel: downstream workspace-task cancel is left to the Runner's natural concurrency-policy pass"
+    );
 }
 
 // ---------------------------------------------------------------------

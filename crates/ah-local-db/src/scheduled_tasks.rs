@@ -48,7 +48,8 @@
 
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
-    ScheduledTaskRun, ScheduledTaskRunId, ScheduledTaskSpec, ScheduledTaskStatus,
+    ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskRunId, ScheduledTaskSpec,
+    ScheduledTaskStatus,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{AnyPool, Row};
@@ -655,6 +656,139 @@ impl<'a> ScheduledTasksStore<'a> {
         .await?;
         Ok(result.rows_affected())
     }
+
+    /// Flip a single in-flight run row to [`RunState::Replaced`] with
+    /// the structured `skipped_reason = "ConcurrencyReplace"`.  Used
+    /// by the S.6 trigger handler when the configured concurrency
+    /// policy is `Replace` and an existing in-flight run must yield
+    /// to the new fire.
+    ///
+    /// Mirrors the in-Runner `Runner::mark_replaced` helper but lives
+    /// on the store so the REST handler can call it without taking a
+    /// build-time dep on the runtime crate.
+    pub async fn mark_run_replaced(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        when: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        validate_tenant_id(tenant_id)?;
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = ?,
+                ended_at = ?,
+                skipped_reason = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(RunState::Replaced.as_db_str())
+        .bind(when.to_rfc3339())
+        .bind("ConcurrencyReplace")
+        .bind(run_id)
+        .bind(tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "Replaced write missed run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Set the `metadata_json` column on a run row.  Used by the S.6
+    /// trigger handler to back-patch the run row with the
+    /// `override_prompt_id` pointer after the extras row has been
+    /// inserted.
+    pub async fn set_run_metadata(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        metadata: &serde_json::Value,
+    ) -> Result<(), DbError> {
+        validate_tenant_id(tenant_id)?;
+        let meta_str = serde_json::to_string(metadata)?;
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_task_runs
+            SET metadata_json = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(meta_str)
+        .bind(run_id)
+        .bind(tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "set_run_metadata missed run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // scheduled_task_run_extras (Phase S.6)
+    // -----------------------------------------------------------------
+
+    /// Insert a [`ScheduledTaskRunExtras`] side-table row carrying the
+    /// one-off override prompt + label overrides supplied by the
+    /// S.6 trigger endpoint.  Caller supplies `id`, `created_at`;
+    /// the store does not derive them.
+    ///
+    /// The matching run row records a `{"override_prompt_id": "..."}`
+    /// pointer in its `metadata_json` so a reader can JOIN here.
+    pub async fn create_run_extras(&self, extras: &ScheduledTaskRunExtras) -> Result<(), DbError> {
+        validate_tenant_id(&extras.tenant_id)?;
+        let labels_json = serde_json::to_string(&extras.labels)?;
+        sqlx::query(
+            r#"
+            INSERT INTO scheduled_task_run_extras (
+                id, run_id, tenant_id, override_prompt, labels_json, created_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?
+            )
+            "#,
+        )
+        .bind(&extras.id)
+        .bind(&extras.run_id)
+        .bind(&extras.tenant_id)
+        .bind(extras.override_prompt.as_deref())
+        .bind(labels_json)
+        .bind(extras.created_at.to_rfc3339())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch the extras row for a given `run_id` within `tenant_id`.
+    /// Returns `None` when no extras row exists (the typical case for
+    /// scheduler-originated fires) or when the row belongs to a
+    /// different tenant.
+    pub async fn get_run_extras(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScheduledTaskRunExtras>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, run_id, tenant_id, override_prompt, labels_json, created_at
+            FROM scheduled_task_run_extras
+            WHERE run_id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(run_id)
+        .bind(tenant_id)
+        .fetch_optional(self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(map_run_extras_row(&r)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -778,6 +912,24 @@ fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {
         error,
         skipped_reason,
         metadata_json,
+        created_at: parse_rfc3339(&created_at)?,
+    })
+}
+
+fn map_run_extras_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRunExtras, DbError> {
+    let id: String = row.try_get("id")?;
+    let run_id: ScheduledTaskRunId = row.try_get("run_id")?;
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let override_prompt: Option<String> = row.try_get("override_prompt")?;
+    let labels_json: String = row.try_get("labels_json")?;
+    let created_at: String = row.try_get("created_at")?;
+    let labels: Vec<String> = serde_json::from_str(&labels_json)?;
+    Ok(ScheduledTaskRunExtras {
+        id,
+        run_id,
+        tenant_id,
+        override_prompt,
+        labels,
         created_at: parse_rfc3339(&created_at)?,
     })
 }

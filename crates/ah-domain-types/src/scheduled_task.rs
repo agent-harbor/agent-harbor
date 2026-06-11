@@ -314,6 +314,34 @@ pub struct ScheduledTaskRun {
     pub created_at: DateTime<Utc>,
 }
 
+// ---------------------------------------------------------------------
+// ScheduledTaskRunExtras (Phase S.6)
+// ---------------------------------------------------------------------
+
+/// Side-table row keyed `(run_id)` carrying the one-off dispatch
+/// extras (override prompt, label overrides) supplied by the
+/// `POST /api/v1/scheduled-tasks/{id}/trigger` endpoint.
+///
+/// The matching [`ScheduledTaskRun`] row stores a JSON pointer
+/// `{"override_prompt_id": "<extras_id>"}` in its `metadata_json`
+/// column so a reader can JOIN here to recover the extras.  Cleaned
+/// up via `ON DELETE CASCADE` from the parent run row when the
+/// history-retention reaper (S.5) deletes the run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledTaskRunExtras {
+    pub id: String,
+    pub run_id: ScheduledTaskRunId,
+    pub tenant_id: TenantId,
+    /// One-off prompt that replaces `task_spec.task_payload_json.prompt`
+    /// when the dispatcher forwards the trigger to the regular task
+    /// surface.  The stored task spec is not mutated.
+    pub override_prompt: Option<String>,
+    /// Per-trigger label overrides; passed through to the dispatched
+    /// task.  Empty when the trigger payload omitted `labels`.
+    pub labels: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Run-state machine.  See spec §"Run-state transitions".
 ///
 /// State transitions (Phase S.5):

@@ -1121,6 +1121,26 @@ impl Server {
                 "/scheduled-tasks/:id/runs/:run_id",
                 get(handlers::scheduled_tasks::get_scheduled_task_run),
             )
+            // S.6: lifecycle controls (pause / resume / trigger) +
+            // run cancel.  Register the longer literals BEFORE
+            // `/scheduled-tasks/:id` so axum's matcher routes them
+            // correctly.
+            .route(
+                "/scheduled-tasks/:id/pause",
+                post(handlers::scheduled_tasks::pause_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id/resume",
+                post(handlers::scheduled_tasks::resume_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id/trigger",
+                post(handlers::scheduled_tasks::trigger_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id/runs/:run_id/cancel",
+                post(handlers::scheduled_tasks::cancel_scheduled_task_run),
+            )
             .route(
                 "/scheduled-tasks",
                 post(handlers::scheduled_tasks::create_scheduled_task),
