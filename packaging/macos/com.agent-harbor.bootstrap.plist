@@ -13,6 +13,14 @@
   the long-lived process is the enrollment-daemon launched by
   ah-enrollment-daemon.plist (M9's macOS lifecycle work).
 
+  BI3 leak-guard: after the binary writes /var/lib/ah/bootstrap.json
+  it invokes `diskutil unmount` on the parent of the carrier file
+  ("/Volumes/My Shared Files/ah-bootstrap"). That prevents any
+  subsequent process — including ones that share the operator's UID
+  — from reading the bootstrap payload out of the still-mounted
+  share. This dispatch lives in
+  `crates/ah-cli/src/server/bootstrap_from_carrier.rs::post_write_leak_guards`.
+
   Install path: /Library/LaunchDaemons/com.agent-harbor.bootstrap.plist
   Activate:     sudo launchctl bootstrap system /Library/LaunchDaemons/com.agent-harbor.bootstrap.plist
 -->

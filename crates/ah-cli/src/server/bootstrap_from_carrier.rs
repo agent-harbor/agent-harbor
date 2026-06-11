@@ -175,12 +175,33 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, &payload)
         .context("seed enrollments.toml")?;
 
-    // ---- Scrub the carrier source. BI3 owns the full IMDS-leak guard
-    // (firewall rules + Azure userData PUT); BI2 just removes the
-    // in-image temp copy when applicable. We never delete kernel-owned
-    // pseudo-files (`/sys/firmware/...`) — those go away on reboot.
+    // ---- Scrub the carrier source. BI2 removes the in-image temp
+    // copy when applicable; BI3 then layers on the cloud-specific
+    // IMDS-leak guards (Azure userData PUT, macOS virtio-fs unmount).
+    // We never delete kernel-owned pseudo-files (`/sys/firmware/...`)
+    // — those go away on reboot.
     if let Err(err) = scrub_carrier(&found) {
         warn!(error = %err, source = %found.source.display(), "scrub_carrier failed (continuing)");
+    }
+
+    // ---- BI3: post-write IMDS-leak guards keyed off the carrier kind
+    // we discovered. macOS / Tart → unmount the virtio-fs share so no
+    // later process can read it. Linux + cloud-init NoCloud → run the
+    // Azure userData scrub (a no-op on non-Azure VMs by design). The
+    // IMDS firewall itself is installed at boot by
+    // ah-imds-firewall.service and not invoked from here.
+    //
+    // Tests opt in via AH_BOOTSTRAP_RUN_LEAK_GUARDS=1 — this lets the
+    // BI3 `bootstrap_leak_smoke` test exercise the dispatch against
+    // mock backends without modifying the BI2 tests' contract (those
+    // still expect a pure --test-mode run that doesn't touch the
+    // network or unmount real filesystems).
+    let run_leak_guards =
+        !targets.test_mode || std::env::var_os("AH_BOOTSTRAP_RUN_LEAK_GUARDS").is_some();
+    if run_leak_guards {
+        if let Err(err) = post_write_leak_guards(&found) {
+            warn!(error = %err, "post_write_leak_guards failed (continuing)");
+        }
     }
 
     // ---- Trigger ah-enrollment-daemon.service. Best-effort: systemd
@@ -600,6 +621,114 @@ fn scrub_carrier(found: &FoundCarrier) -> Result<()> {
             Ok(())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// BI3: post-write IMDS-leak guards
+// ---------------------------------------------------------------------------
+
+/// Dispatch the carrier-specific post-write guard. The IMDS firewall
+/// itself is installed at boot by `ah-imds-firewall.service`; this
+/// function only runs the *per-carrier* cleanup that has to happen
+/// immediately after the bootstrap payload is on disk:
+///
+///   - macOS / Tart virtio-fs: unmount the `ah-bootstrap` share so no
+///     subsequent process can read the carrier file via the share root.
+///   - Linux / cloud-init: invoke `scrub-azure-userdata.sh`. The script
+///     detects non-Azure VMs and exits 0; on Azure it issues the
+///     IMDSv2 PUT that clears the `userData` field.
+///   - Other Linux carriers (`fw_cfg`, NoCloud ISO): no in-VM scrub is
+///     possible; the IMDS firewall is the only guard. These return
+///     `Ok(())` so callers don't log a spurious warning.
+///   - Windows: a stub for now (Windows-guest milestone owns the SCM
+///     equivalent). Returns `Ok(())`.
+fn post_write_leak_guards(found: &FoundCarrier) -> Result<()> {
+    match found.kind {
+        CarrierKind::TartVirtioFs => unmount_tart_share(&found.source),
+        CarrierKind::CloudInitUserData | CarrierKind::NoCloudIso => run_scrub_azure_userdata(),
+        CarrierKind::FwCfgRaw | CarrierKind::WindowsProgramData => Ok(()),
+    }
+}
+
+/// Run `scripts/scrub-azure-userdata.sh`. Located via the
+/// `AH_SCRUB_AZURE_USERDATA_SCRIPT` env var first (set by image-build
+/// tooling and by the integration tests), then by the canonical
+/// install path baked into the base image.
+fn run_scrub_azure_userdata() -> Result<()> {
+    const DEFAULT_PATH: &str = "/usr/local/lib/agent-harbor/scrub-azure-userdata.sh";
+    let script = std::env::var_os("AH_SCRUB_AZURE_USERDATA_SCRIPT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PATH));
+    if !script.exists() {
+        // Not installed (developer machines, non-Linux): silently skip.
+        info!(script = %script.display(), "scrub-azure-userdata.sh not present, skipping");
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(&script);
+    if let Some(endpoint) = std::env::var_os("AH_SCRUB_AZURE_IMDS_ENDPOINT") {
+        cmd.arg("--imds-endpoint").arg(endpoint);
+    }
+    let status = cmd.status().with_context(|| format!("invoke {}", script.display()))?;
+    if !status.success() {
+        bail!("scrub-azure-userdata.sh exited with status {status}");
+    }
+    Ok(())
+}
+
+/// Unmount the Tart virtio-fs share that carried the bootstrap payload.
+/// The mountpoint is the parent of the carrier file (Tart mounts it
+/// read-only into the guest at `/Volumes/My Shared Files/ah-bootstrap`).
+fn unmount_tart_share(carrier_source: &Path) -> Result<()> {
+    let mountpoint = match carrier_source.parent() {
+        Some(p) => p.to_path_buf(),
+        None => {
+            info!(
+                source = %carrier_source.display(),
+                "tart carrier has no parent dir, skipping unmount"
+            );
+            return Ok(());
+        }
+    };
+    // macOS uses `diskutil unmount`; Linux uses `umount`. Tart guests
+    // are macOS, but we keep the Linux branch so this code also exercises
+    // cleanly under integration tests on Linux dev hosts. The cloud-VM
+    // bootstrap-leak test sets AH_BOOTSTRAP_TEST_MODE which prevents this
+    // function being called in the first place — so what we run here is
+    // only ever the production path.
+    #[cfg(target_os = "macos")]
+    let cmd_name = "diskutil";
+    #[cfg(not(target_os = "macos"))]
+    let cmd_name = "umount";
+
+    #[cfg(target_os = "macos")]
+    let args: Vec<&str> = vec!["unmount", mountpoint.to_str().unwrap_or_default()];
+    #[cfg(not(target_os = "macos"))]
+    let args: Vec<&str> = vec![mountpoint.to_str().unwrap_or_default()];
+
+    if which::which(cmd_name).is_err() {
+        info!(
+            cmd = cmd_name,
+            "unmount tool not on PATH, skipping share unmount"
+        );
+        return Ok(());
+    }
+
+    let status = std::process::Command::new(cmd_name)
+        .args(&args)
+        .status()
+        .with_context(|| format!("invoke {cmd_name}"))?;
+    if !status.success() {
+        // Unmount can fail on a one-shot if the kernel still has the
+        // file open from the carrier read. Log and move on — the BI3
+        // firewall still keeps IMDS sealed even if the share lingers.
+        warn!(
+            mountpoint = %mountpoint.display(),
+            status = ?status,
+            "tart share unmount returned non-zero (continuing)"
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

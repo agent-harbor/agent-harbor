@@ -927,6 +927,7 @@ dependencies = [
  "ah-activation-store",
  "ah-agents",
  "ah-bot-manager",
+ "ah-cloud-bootstrap",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",

@@ -18,8 +18,8 @@ Documentation=https://github.com/agent-harbor/agent-harbor
 # Bootstrap must run after cloud-init has written
 # /var/lib/cloud/instances/*/user-data.txt and after local filesystems
 # are available. We do NOT depend on network — the carrier is local.
-After=cloud-init.target local-fs.target
-Wants=cloud-init.target
+After=cloud-init.target local-fs.target ah-imds-firewall.service
+Wants=cloud-init.target ah-imds-firewall.service
 
 # Skip if the canonical bootstrap.json already exists (idempotency is
 # also enforced in the binary, but ConditionPathExists lets systemd
