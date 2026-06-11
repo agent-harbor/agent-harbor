@@ -33,9 +33,11 @@ use thiserror::Error;
 
 pub mod adapters;
 pub mod nocloud;
+pub mod pickup_client;
 pub mod platforms;
 
 pub use adapters::*;
+pub use pickup_client::{PickupError, fetch_bootstrap_payload, parse_second_stage};
 pub use platforms::*;
 
 // ---------------------------------------------------------------------------

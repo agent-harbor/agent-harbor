@@ -1084,13 +1084,25 @@ dependencies = [
 name = "ah-cloud-bootstrap"
 version = "0.2.0"
 dependencies = [
+ "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "hex",
+ "hyper 1.8.1",
+ "hyper-util",
+ "rcgen",
+ "reqwest 0.12.28",
+ "rustls 0.23.37",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tower",
+ "url",
 ]
 
 [[package]]

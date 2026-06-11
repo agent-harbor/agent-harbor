@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BI5 (second-stage pickup) + BI6 (per-cloud smoke matrix). BI3 (IMDS-leak guards) and BI4 (Packer-time guard) have both landed; the remaining image-template integration is tracked in the external ah-vm-image-templates repo.
+  :next_steps: BI6 (per-cloud smoke matrix). BI3 (IMDS-leak guards), BI4 (Packer-time guard) and BI5 (second-stage pickup) have all landed; the remaining image-template integration is tracked in the external ah-vm-image-templates repo.
   :last_updated: 2026-06-11
-  :current_milestone: BI4 (complete)
+  :current_milestone: BI5 (complete)
   :END:
 
 * Introduction
@@ -349,12 +349,14 @@
       under that test's =status= field above. The interim
       validation is the three-carrier in-process test that runs
       the binary as a child process.
-    - **Second-stage pickup**: this BI2 binary does NOT perform
-      §5's second-stage fetch yet. Carriers that hold a
-      =SecondStageDescriptor= (method == "second_stage") will
-      currently fail JSON-deserialization in
-      =parse_carrier=. BI5 will add the descriptor branch + the
-      HTTP fetcher.
+    - **Second-stage pickup**: (resolved by BI5.) The BI2 binary
+      now recognises a =SecondStageDescriptor= top-level shape in
+      =parse_carrier=, dispatches to the
+      =ah-cloud-bootstrap::fetch_bootstrap_payload= helper on a
+      single-thread tokio runtime, and proceeds with the returned
+      payload as if it had been delivered in-band. The HTTPS pin
+      and bearer-token redemption live in
+      =crates/ah-cloud-bootstrap/src/pickup_client.rs=.
 
 ** BI3: IMDS-leak guards (in-image)
    :PROPERTIES:
@@ -597,7 +599,7 @@
 
 ** BI5: Second-stage pickup endpoint + in-guest client
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §5
    :END:
 
@@ -610,41 +612,87 @@
    exercise the full round-trip.
 
 *** Deliverables
-    - [ ] In-guest pickup client in
-      =crates/ah-cli/src/server/bootstrap_from_carrier.rs= (BI2)
-      that triggers when the carrier holds a =second_stage=
-      descriptor: TLS-pins to =server_tls_pin_sha256=, posts the
-      pickup token, validates the response shape, proceeds as if
-      the payload was in-band.
-    - [ ] Per-platform thresholds in the daemon-side renderer
-      (BI1) that auto-switch to second-stage above the
-      =bootstrap_max_user_data_bytes= capability.
+    - [X] In-guest pickup client in
+      =crates/ah-cloud-bootstrap/src/pickup_client.rs= with a
+      [[file:Cloud-VM-Bootstrap-Wire.md][rustls=ServerCertVerifier=]]
+      that pins the leaf cert's SHA-256 before any headers are
+      sent. =crates/ah-cli/src/server/bootstrap_from_carrier.rs=
+      (BI2) now detects a =second_stage= descriptor in the carrier
+      (top-level =method== =second_stage=), runs the pickup client
+      on a single-thread tokio runtime, and proceeds with the
+      returned payload as if it had been delivered in-band.
+    - [X] Per-platform thresholds in the daemon-side renderer
+      (BI1) audited against every bounded =UserData= platform that
+      advertises =bootstrap_supports_second_stage= — see the new
+      =every_bounded_userdata_platform_auto_switches_above_ceiling=
+      conformance test below. The existing
+      =UserDataRenderer::render= path already implements the
+      switch; this audit makes the contract explicit and locks any
+      future spec edit to keep that path wired.
 
 *** Verification
     - test_name: second_stage_round_trip_aws
       file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
       description: |
-        INTEGRATION TEST. Spin up a mock server's
-        =bootstrap-pickup= endpoint with a populated payload for a
-        known =vm_id=. Run the in-guest pickup client against it.
-        Assert the client validates the TLS pin, posts the pickup
-        token, and returns the same payload bytes the server has.
-      status: not-yet-run
+        INTEGRATION TEST. Spins up a mock HTTPS server backed by a
+        rcgen-generated self-signed leaf cert, served via
+        =tokio-rustls= + =hyper-1.x=, exposing the =POST
+        /api/v1/executors/bootstrap-pickup/{vm_id}= route. The
+        descriptor's =server_tls_pin_sha256= is set to the SHA-256
+        of the leaf DER bytes. The in-guest pickup client is
+        driven against the mock and the recovered payload is
+        asserted byte-equal to the staged one; the bearer token
+        observed by the mock matches the descriptor's
+        =pickup_token=.
+      status: passing
 
     - test_name: second_stage_tls_pin_mismatch_rejected
       file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
       description: |
-        INTEGRATION TEST. Configure the mock server with a TLS
-        cert whose SHA-256 does NOT match the descriptor's pin.
-        Run the pickup client; assert it refuses to send the
-        token and exits with a "tls pin mismatch" error.
-      status: not-yet-run
+        INTEGRATION TEST. Same mock server as above but the
+        descriptor's pin is replaced with all-zeros. The custom
+        =PinnedCertVerifier= refuses the handshake; the pickup
+        client returns =PickupError::TlsPinMismatch= whose
+        =Display= form contains the literal
+        "tls pin mismatch". The mock asserts no request was
+        observed (the bearer token never left the box).
+      status: passing
+
+    - test_name: every_bounded_userdata_platform_auto_switches_above_ceiling
+      file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
+      description: |
+        CONFORMANCE TEST. Sweeps every bounded =UserData= platform
+        in =PLATFORMS= that advertises
+        =bootstrap_supports_second_stage= and verifies the renderer
+        auto-switches to a =SecondStageDescriptor= when the payload
+        is padded past =bootstrap_max_user_data_bytes=. Also
+        verifies the renderer hard-errors (rather than silently
+        emitting an oversize blob) when called without a
+        =PickupTicket=.
+      status: passing
+
+    - test_name: bootstrap_detects_second_stage_descriptor_in_carrier
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        BINARY-LEVEL WIRING TEST. Drops a =SecondStageDescriptor=
+        into the fw_cfg carrier path, runs =ah server
+        bootstrap-from-carrier= with
+        =AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH=1=, and asserts the
+        binary recognises the descriptor branch (rather than
+        mis-parsing it as a =BootstrapPayload=). The HTTPS fetch
+        itself is covered by the ah-cloud-bootstrap integration
+        tests above.
+      status: passing
 
 *** Key Source Files
-    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (extend
-      with pickup-client logic)
-    - crates/ah-rest-server/src/handlers/executors.rs (the pickup
-      endpoint, also covered by Executor-Enrollment M13)
+    - crates/ah-cloud-bootstrap/src/pickup_client.rs (NEW —
+      pickup client with rustls leaf-cert pinning)
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (extended
+      with descriptor-detection branch + runtime dispatch)
+    - crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW —
+      mock-server round-trip + TLS-pin mismatch tests)
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs
+      (the pickup endpoint, shipped by Executor-Enrollment M13)
 
 ** BI6: Per-cloud integration smoke tests
    :PROPERTIES:

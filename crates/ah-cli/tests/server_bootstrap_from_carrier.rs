@@ -17,6 +17,13 @@
 //! - `bootstrap_refuses_unknown_schema_version` — carrier holds
 //!   `schema_version: 2`; bootstrap exits non-zero with
 //!   `"unknown bootstrap schema version"` on stderr and writes nothing.
+//! - `bootstrap_detects_second_stage_descriptor_in_carrier` — BI5
+//!   wiring: drops a `SecondStageDescriptor` into the carrier, sets
+//!   `AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH=1` to short-circuit the
+//!   network fetch, and asserts the binary recognises the descriptor
+//!   (rather than mis-parsing it as a `BootstrapPayload`). The actual
+//!   HTTPS round-trip is exercised in
+//!   `crates/ah-cloud-bootstrap/tests/second_stage.rs`.
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
@@ -25,7 +32,7 @@ use std::process::Command;
 
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
-    render_cloud_init_yaml,
+    SecondStageDescriptor, render_cloud_init_yaml,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -403,4 +410,78 @@ fn bootstrap_refuses_unknown_schema_version() {
     );
     let auth = home.join(".ssh").join("authorized_keys");
     assert!(!auth.exists(), "authorized_keys must not be written");
+}
+
+#[test]
+fn bootstrap_detects_second_stage_descriptor_in_carrier() {
+    // BI5 binary-level wiring: when the carrier holds a
+    // SecondStageDescriptor (the first-stage shape AWS emits when the
+    // full payload exceeds 16 KiB), `ah server bootstrap-from-carrier`
+    // MUST recognise it as such and dispatch to the pickup branch
+    // rather than mis-parse the descriptor as a BootstrapPayload.
+    //
+    // We set AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH=1 to short-circuit
+    // the HTTPS fetch (the round-trip itself is covered by the
+    // ah-cloud-bootstrap integration tests in `tests/second_stage.rs`,
+    // which spin up a self-signed mock server with a real TLS pin).
+    // The binary should then fail with a marker error confirming it
+    // took the descriptor branch.
+    let dir = tempdir().unwrap();
+    let carrier_path = dir.path().join("fwcfg-raw");
+
+    // Build the first-stage descriptor and write it as the fw_cfg
+    // carrier (the simplest shape — raw JSON, no YAML wrapper).
+    let descriptor = SecondStageDescriptor::new(
+        "https://ap-bi5-test.example.com:4433/api/v1/executors/bootstrap-pickup/ah-vm-bi5",
+        "eyJhbGciOi.bi5.pickup.token",
+        "2099-06-10T13:05:00Z",
+        "0a1b2c3d4e5f6789".repeat(4),
+    );
+    std::fs::write(&carrier_path, descriptor.to_json_bytes().unwrap()).unwrap();
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mut cmd = Command::new(ah_bin());
+    cmd.args([
+        "server",
+        "bootstrap-from-carrier",
+        "--test-mode",
+        "--bootstrap-json",
+    ])
+    .arg(&bootstrap_json)
+    .arg("--enrollments-toml")
+    .arg(&enrollments_toml)
+    .arg("--home-dir")
+    .arg(&home);
+    cmd.env("AH_BOOTSTRAP_TEST_MODE", "1")
+        .env("RUST_LOG", "info")
+        .env("AH_BOOTSTRAP_CARRIER_FW_CFG", &carrier_path)
+        .env("AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH", "1")
+        .env_remove("AH_BOOTSTRAP_CARRIER_PATH")
+        .env_remove("AH_BOOTSTRAP_CARRIER_CLOUD_INIT")
+        .env_remove("AH_BOOTSTRAP_CARRIER_TART")
+        .env_remove("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO")
+        .env_remove("AH_BOOTSTRAP_CARRIER_WINDOWS");
+    let out = cmd.output().expect("spawn `ah server bootstrap-from-carrier`");
+
+    assert!(
+        !out.status.success(),
+        "binary should refuse second-stage with skip-flag set; status={:?}",
+        out.status
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("second-stage") || stderr.contains("SKIP_SECOND_STAGE_FETCH"),
+        "expected stderr to mention second-stage detection; got: {stderr}"
+    );
+    // No filesystem side effects.
+    assert!(
+        !bootstrap_json.exists(),
+        "bootstrap.json must not be written when fetch is skipped"
+    );
 }

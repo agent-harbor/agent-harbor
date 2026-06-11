@@ -13,10 +13,24 @@ repository.workspace = true
 [dependencies]
 base64 = { workspace = true }
 chrono = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true, features = ["std", "tls12", "aws-lc-rs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
+url = { workspace = true }
 
 [dev-dependencies]
+axum = { version = "0.7", features = ["tokio", "macros"] }
+hex = { workspace = true }
+hyper = { version = "1.5", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "tokio"] }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio-rustls = "0.26"
+tower = { version = "0.5", features = ["util"] }

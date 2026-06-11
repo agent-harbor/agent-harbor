@@ -39,7 +39,9 @@ use clap::Args;
 use tracing::{info, warn};
 use url::Url;
 
-use ah_cloud_bootstrap::{BootstrapPayload, SCHEMA_VERSION, nocloud};
+use ah_cloud_bootstrap::{
+    BootstrapPayload, SCHEMA_VERSION, fetch_bootstrap_payload, nocloud, parse_second_stage,
+};
 use ah_enroll_config::{
     EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
 };
@@ -365,28 +367,69 @@ fn find_first_cloud_init_user_data(root: &str) -> Result<Option<PathBuf>> {
 // Carrier parsing
 // ---------------------------------------------------------------------------
 
+/// Resolve the carrier into a [`BootstrapPayload`]. When the carrier
+/// holds a [`SecondStageDescriptor`] (BI5 — Cloud-VM-Bootstrap-Wire.md
+/// §5) instead of a full payload, this function performs the HTTPS
+/// pickup against the descriptor's `pickup_url` and returns the
+/// fetched payload. The second-stage fetch is gated behind
+/// `AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH` so unit-mode tests can
+/// short-circuit network access when desired.
 fn parse_carrier(found: &FoundCarrier) -> Result<BootstrapPayload> {
+    let inner = extract_inner_json(found)?;
+
+    // BI5: detect the first-stage descriptor BEFORE attempting to
+    // parse as a full payload. The discriminator is the top-level
+    // `method: "second_stage"` field (BootstrapPayload has no such
+    // top-level field — `enrollment.method` is nested).
+    if let Some(descriptor) = parse_second_stage(&inner) {
+        if std::env::var_os("AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH").is_some() {
+            bail!(
+                "carrier holds a second-stage descriptor but \
+                 AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH is set"
+            );
+        }
+        info!(
+            pickup_url = %descriptor.pickup_url,
+            "carrier holds a second-stage descriptor; redeeming pickup token"
+        );
+        // The redeem call is async; run it on a freshly-built
+        // single-thread runtime so we don't impose async lifecycle on
+        // the rest of the (sync) bootstrap pipeline. Single-thread is
+        // sufficient — this is one HTTPS request.
+        let payload = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build tokio runtime for second-stage pickup")?
+            .block_on(fetch_bootstrap_payload(&descriptor, chrono::Utc::now()))
+            .map_err(|e| anyhow!("second-stage pickup failed: {e}"))?;
+        return Ok(payload);
+    }
+
+    // Otherwise the carrier IS a full payload.
+    serde_json::from_slice(&inner).context("parse bootstrap JSON from carrier")
+}
+
+/// Extract the raw JSON bytes (a serialized [`BootstrapPayload`] or
+/// [`SecondStageDescriptor`]) from a [`FoundCarrier`]. For
+/// cloud-init-style carriers, this unwraps the YAML envelope; for
+/// JSON-shaped carriers it returns the bytes verbatim.
+fn extract_inner_json(found: &FoundCarrier) -> Result<Vec<u8>> {
     match found.kind {
-        CarrierKind::CloudInitUserData => parse_cloud_init_user_data(&found.bytes),
-        CarrierKind::FwCfgRaw => {
-            // Raw JSON.
-            serde_json::from_slice(&found.bytes).context("parse fw_cfg payload as bootstrap JSON")
-        }
-        CarrierKind::TartVirtioFs | CarrierKind::WindowsProgramData => {
-            serde_json::from_slice(&found.bytes)
-                .context("parse virtio-fs/ProgramData payload as bootstrap JSON")
-        }
+        CarrierKind::CloudInitUserData => extract_inner_from_cloud_init(&found.bytes),
+        CarrierKind::FwCfgRaw => Ok(found.bytes.clone()),
+        CarrierKind::TartVirtioFs | CarrierKind::WindowsProgramData => Ok(found.bytes.clone()),
         CarrierKind::NoCloudIso => {
             let (_meta, user) = nocloud::parse_iso(&found.bytes)
                 .ok_or_else(|| anyhow!("NoCloud ISO failed to parse"))?;
-            parse_cloud_init_user_data(&user)
+            extract_inner_from_cloud_init(&user)
         }
     }
 }
 
-/// Extract the canonical JSON from cloud-init's `#cloud-config` YAML
-/// wrapper that `ah-cloud-bootstrap::render_cloud_init_yaml` produces.
-fn parse_cloud_init_user_data(bytes: &[u8]) -> Result<BootstrapPayload> {
+/// Extract the canonical JSON bytes from cloud-init's `#cloud-config`
+/// YAML wrapper that `ah-cloud-bootstrap::render_cloud_init_yaml`
+/// produces.
+fn extract_inner_from_cloud_init(bytes: &[u8]) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(bytes).context("cloud-init user-data is not utf-8")?;
     let yaml_body = text.strip_prefix("#cloud-config\n").unwrap_or(text);
     let value: serde_yaml::Value =
@@ -400,8 +443,7 @@ fn parse_cloud_init_user_data(bytes: &[u8]) -> Result<BootstrapPayload> {
         .ok_or_else(|| {
             anyhow!("cloud-config user-data missing write_files[0].content (BI1 shape)")
         })?;
-    serde_json::from_str(content)
-        .context("parse bootstrap JSON from cloud-config write_files content")
+    Ok(content.as_bytes().to_vec())
 }
 
 // ---------------------------------------------------------------------------
