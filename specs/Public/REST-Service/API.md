@@ -127,88 +127,105 @@ the same channel as new `ExecutorControl` RPC methods (see
 [Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern)
 for the service shape).
 
-##### Deployment topologies
+##### Single-topology architecture: persistent executor + server
 
-The same enrollment protocol covers two deployment shapes that look
-quite different from the operator's seat. Both shapes use the same
-on-the-wire bits, the same `IdentityProvider` interface, and the
-same per-executor enrollment-agent daemon described in
-[Executor-Enrollment.md §3.9](../Executor-Enrollment.md#39-enrollment-agent-daemon-as-per-executor-server-multiplexer).
+The enrollment protocol has **one** deployment shape. The two
+processes — server and executor — have clean, non-overlapping
+responsibilities and are always present on every host that runs
+AH (including a single-developer workstation). The "auto-daemon
+plays both roles" duality that earlier drafts described is
+removed: a workstation runs **both** a local server **and** a
+local executor, and the executor enrolls with the local server
+exactly the same way a cloud VM's executor enrolls with a remote
+server.
 
-**Topology A — Remote `ah serve`** _(team / org deployment)._ A
-publicly reachable `ah serve` process on (say)
-`https://ap.example.com:443`. Executors live on cloud VMs, remote
-bare-metal hosts, or Kubernetes nodes. Each executor's
-`ah server enrollment-agent` daemon
-dials the public address over QUIC/UDP-443, authenticated with a
-SPIFFE SVID. Identity infrastructure: SPIRE server + per-host
-spire-agent (or Vault PKI / external CA per
-[Executor-Enrollment.md §3.5](../Executor-Enrollment.md#35-pluggable-identity-providers-spiffe-first)).
-Recording streams and pull RPCs ride this connection unchanged.
+**Responsibilities, fixed**:
 
-**Topology B — Auto-daemon-as-server** _(single workstation, local
-VMs)._ The user has no remote `ah serve`. The auto-daemonized
-local `ah` daemon on their workstation
-([Auto-Daemonization.md](../Auto-Daemonization.md)) plays _both_
-the "ah serve" role AND the local executor's
-`ah server enrollment-agent` mediator role
-role. The same process:
+- **Server (`ah server start`)**: the REST/SSE/WebSocket API the
+  WebUI, TUIs, and Electron apps consume. Hosts the session
+  database, the AHR recording sink, the AgentFS branch registry,
+  the executor presence tracker. Does NOT run agent code; does
+  NOT mutate user filesystems. Issues SVIDs to executors that
+  redeem enrollment tokens.
+- **Executor (`ah server enrollment-agent`)**: the persistent
+  per-host daemon that drives session execution — spawning agent
+  processes, recording PTY / LLM-API frames, materializing
+  workspaces, streaming AHR records and pull-RPC responses back
+  to whichever server the session belongs to. Multiplexes
+  connections to N enrolled servers per
+  [Executor-Enrollment.md §2.2](../Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
 
-1. Listens for local UNIX-socket clients on
-   `$XDG_RUNTIME_DIR/agent-harbor/{task_manager.sock,
-notification.sock}` — sessions the user runs _directly on the
-   workstation_ (no VM) connect here, exactly like today.
-2. Listens for **QUIC enrollment connections** on a loopback-
-   reachable port (default: high port chosen at start, written to
-   the PID file alongside the REST port). Bound to `0.0.0.0` so
-   local VMs on a hypervisor-managed network can reach it; the
-   firewall stance is configurable but defaults to "host-local
-   network only".
-3. Mints **per-VM enrollment-token JWTs** for VMs it spawns and
-   embeds them in the bootstrap payload (per
-   [Cloud-VM-Bootstrap-Wire.md](../Cloud-VM-Bootstrap-Wire.md)).
-4. Hosts the `POST /api/v1/executors/enroll` endpoint that the
-   in-VM `ah-enrollment-daemon.service` (running `ah server
-enrollment-agent`) calls to redeem the JWT for a
-   short-lived X.509 cert.
-5. Hosts the `POST /api/v1/executors/sandbox-attach` endpoint for
-   the Class-3 managed-sandbox path.
+**The local-workstation case** is just the degenerate version of
+the general topology: two processes on the same machine, talking
+to each other over a loopback-bound QUIC port. From the code's
+perspective there is no "local mode" — there is only "executor
+enrolled with server", with the special case that on a workstation
+the server is the auto-spawned local one and the executor is the
+auto-spawned local one. The auto-daemonization machinery
+(`Auto-Daemonization.md`) brings both processes up the first time
+the user runs any `ah` command.
 
-Identity infrastructure for Topology B is intentionally lightweight:
-the daemon's **file-based IdentityProvider** generates its own CA
-keypair the first time it's run, persists it in
-`$XDG_CONFIG_HOME/agent-harbor/server-identity.{crt,key}`, and issues
-short-lived leaf certs to every VM it enrolls. No SPIRE server, no
-spire-agent — the workstation runs neither. The QUIC peer policy on
-the executor side is `SanAllowlist` pinned to the daemon's CA, not
-SPIFFE.
+Identity infrastructure for the local case is the
+**file-based IdentityProvider**: the local server generates its
+own CA keypair the first time it runs, persists it under
+`$XDG_CONFIG_HOME/agent-harbor/server-identity.{crt,key}`, and
+issues short-lived leaf certs to every VM it enrolls and to the
+local executor. The QUIC peer policy on the executor side is
+`SanAllowlist` pinned to the local server's CA. No SPIRE server,
+no spire-agent — those land only when the operator wires up a
+shared-fleet deployment.
 
-What does NOT change between topologies:
+**Idle shutdown + on-demand start.** When the local executor has
+no sessions running and no pending work for any of its enrolled
+servers (no enqueued tasks, no live recording streams, no open
+pull-RPC streams), it self-terminates after a configurable idle
+window (default 5 min). The platform's service supervisor
+(systemd / launchd / Windows Service) is responsible for bringing
+it back up on demand. Two activation channels are supported:
+
+1. **Socket activation** (preferred on systemd / launchd): the
+   supervisor owns the executor's loopback QUIC port. When the
+   server opens a connection to the executor's enrollment address
+   to dispatch a new session, the supervisor's socket-activation
+   layer materializes the executor process and hands it the
+   accepted socket.
+2. **Local server triggers**: when the server has work to
+   dispatch and the executor is not currently registered as
+   `Available` in the presence registry, the server requests its
+   service supervisor to start the executor (via `systemctl
+start`, `launchctl kickstart`, or the Windows SCM equivalent).
+
+The executor's idle window is per-server: shutdown happens only
+when _every_ enrolled server reports no pending work, and the
+server-side activation knows to spin it back up when work appears
+for any of them. The dormant systemd unit shipped by M12 and the
+group-based permission model from M11 are the building blocks; M14
+presence transitions ("Lost"/"Reaped") are the trigger for the
+server-side activation. Idle shutdown is opt-out via
+`ah enroll daemon set --idle-shutdown=never`.
+
+**Multi-server enrollment** is the user's escape hatch for
+broader deployments. The same local executor can enroll with
+additional remote servers
+(`ah enroll install --remote-server https://team.example.com`),
+in which case the user's local UIs can either continue to point at
+the local server (default) or be directed at a remote one. The
+executor's loyalty is per-session: each session is owned by one
+enrolled server, and per-enrollment SVID isolation guarantees
+that records and pull-RPCs flow to the right one.
+
+**What never changes** regardless of which server a session is
+enrolled with:
 
 - The bootstrap-payload shape and the per-VM `ah-bootstrap` →
-  `ah-bootstrap` → `ah-enrollment-daemon` lifecycle.
-- The QUIC stream multiplex (control + ExecutorControl RPC +
-  recording push + pull RPC + OpenTcp).
-- The `/sessions/{id}/{diff,files,...}` routing — server consults
-  the session's executor row, dispatches a pull RPC over the
-  enrollment connection.
-- The presence state machine (`Available` → `Degraded` → `Lost` →
-  `Reaped`) — same thresholds, same reconnect logic in the
-  in-VM `ah-enrollment-daemon`.
-
-The one practical thing that DOES change: in Topology B the
-**workstation auto-daemon serves two kinds of clients simultaneously**
-— local UNIX-socket sessions running directly on the workstation,
-AND remote (in-VM) executors over QUIC. Both kinds end up in the
-same session DB and the same WebUI session list; the executor
-column distinguishes them. There's no second daemon process to
-run; auto-daemonization already covers the single-process shape.
-
-A user that later starts using a remote `ah serve` (Topology A)
-keeps their workstation auto-daemon for local-workstation sessions
-and points `--remote-server` at the public address for cloud-VM
-sessions. The daemon is just a multi-mode client of remote `ah
-serve` in that case; the per-executor enrollment-daemon model is unchanged.
+  `ah-enrollment-daemon` lifecycle.
+- The QUIC stream multiplex (control + `ExecutorControl` RPC +
+  recording push + pull RPC + `OpenTcp`).
+- The `/sessions/{id}/{diff,files,...}` routing — server
+  consults the session's executor row, dispatches a pull RPC
+  over the enrollment connection.
+- The presence state machine (`Available` → `Degraded` → `Lost`
+  → `Reaped`) — same thresholds, same reconnect logic.
 
 #### Credential bootstrap for cloud VM images
 

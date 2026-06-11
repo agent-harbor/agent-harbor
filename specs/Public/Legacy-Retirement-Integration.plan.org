@@ -1,0 +1,360 @@
+#+TITLE: Legacy Retirement Integration — wire the new enrollment stack into `ah agent start --sandbox vm`
+
+* Document
+  :PROPERTIES:
+  :next_steps: LR1 (server-side glue) is the natural starting point; LR2 (host-side VM provisioning glue) gates the rest.
+  :last_updated: 2026-06-11
+  :current_milestone: LR1 (planned)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Wire the M9-M15 + BI1-BI5 building blocks into the live `ah agent start --sandbox vm` flow so the M4-M6 SSH-tunnel + Tart `--dir` cred-mount transport can be retired, and verify the new flow end-to-end against a freshly provisioned Tart VM.
+  :related_specs: [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Cloud-VM-Bootstrap-Wire.md][Cloud-VM-Bootstrap-Wire.md]], [[file:Dev-VM-Sessions.md][Dev-VM-Sessions.md]] (legacy), [[file:REST-Service/API.md][REST-Service/API.md]]
+  :END:
+
+  This is the **LR** track of the implementation campaign
+  ([[file:REST-Service/API.md][REST-Service/API.md]] §"Implementation campaign").
+  It depends on M9-M15 + BI1-BI5 (all landed) plus the
+  single-topology architecture clarification in
+  [[file:REST-Service/API.md][REST-Service/API.md]] §"Single-topology architecture".
+
+  Goal: take the building blocks that exist as isolated crates and
+  tests today (`ah-cloud-bootstrap` renderer, `ah server
+  bootstrap-from-carrier` binary, `ah server enrollment-agent`
+  daemon, `POST /executors/enroll` server endpoint, in-VM SVID
+  redemption flow, pull-RPC dispatch) and wire them into the live
+  user-facing command sequence:
+
+  #+begin_src sh
+  ah agent start --sandbox --sandbox-type vm \\
+      --vm-orchestrator tart --vm-name <fresh-vm> \\
+      --agent codex --prompt "echo hi" --cwd /Users/admin/workspace
+  #+end_src
+
+  After this track lands, that command sequence:
+
+  1. Spawns the local `ah server start` and local
+     `ah server enrollment-agent` if not already running
+     (auto-daemonization).
+  2. Provisions a fresh Tart VM whose base image carries
+     `ah-bootstrap.service` + `ah-enrollment-daemon.service`.
+  3. Mints a per-VM enrollment-token JWT via M13's mint helper,
+     wraps it in a `BootstrapPayload` via BI1's renderer, stages
+     it in a virtio-fs share via the Tart backend's
+     `create_vm_with_bootstrap`, boots the VM.
+  4. The in-VM `ah-bootstrap.service` reads the carrier (BI2),
+     writes `/var/lib/ah/bootstrap.json`, seeds
+     `enrollments.toml`, scrubs the carrier (BI3), and starts
+     `ah-enrollment-daemon.service`.
+  5. The in-VM enrollment-daemon redeems the JWT against the host
+     server's `POST /executors/enroll` endpoint (M13), receives an
+     SVID, opens the QUIC connection (M10), heartbeats (M14
+     presence), and exposes the pull-RPC dispatcher (M15).
+  6. The host's `ah agent start` dispatches the agent invocation
+     to the in-VM executor over the established channel; codex
+     runs in the VM; AHR records stream back to the local server;
+     the diff endpoint is answered by a pull RPC over QUIC.
+  7. Session ends; per the M14 + idle-shutdown spec the in-VM
+     executor reports its session done and either stays up to
+     serve more or self-terminates after the idle window.
+
+* Milestones
+
+** LR1: Server-side activation glue (idle shutdown + on-demand start)
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: REST-Service/API.md §"Single-topology architecture"
+   :END:
+
+   Implement the idle-shutdown + on-demand-start protocol the
+   architecture simplification describes. Without this the local
+   executor either runs forever (wastes resources) or has to be
+   started manually before every test.
+
+*** Deliverables
+    - [ ] `ah server enrollment-agent`: track per-server activity (any
+      open session, any in-flight recording stream, any pending pull
+      RPC). When all enrolled servers report idle for the
+      configured window (default 5 min), gracefully shut down per
+      M14's `Goodbye` semantics.
+    - [ ] `ah enroll daemon set --idle-shutdown <Ns|never>` config
+      knob persisted to `$STATE/agent-harbor/enrollment-daemon/config.toml`.
+    - [ ] `ah server start`: when a new session needs to dispatch
+      to an enrolled executor that is currently NOT registered as
+      `Available`, the server requests activation via the
+      platform's service supervisor:
+      - Linux: `systemctl --user start ah-enrollment-daemon.service`
+        (user-mode) or `systemctl start ah-enrollment-daemon.service`
+        (system-mode).
+      - macOS: `launchctl kickstart` against the user/system
+        LaunchAgent / LaunchDaemon installed by the M12-equivalent
+        macOS path (deferred — for LR1 use a fallback Subprocess
+        spawn).
+      - Windows: SCM `Start-Service` (deferred).
+    - [ ] socket-activation pattern: the executor's loopback QUIC
+      port is owned by the service supervisor, not by the
+      executor process itself. The supervisor materializes the
+      executor process on first connection. Falls back to spawn
+      if the supervisor doesn't support socket activation.
+    - [ ] When the executor is in `Lost` state past the
+      `reattach_window`, the server-side `Reaped` handler
+      attempts an activation request before reaping; only after
+      the activation attempt times out does it reschedule the
+      session per `RestartPolicy`.
+
+*** Verification
+    - test_name: idle_executor_self_terminates_after_window
+      file: crates/ah-cli/tests/idle_shutdown.rs (NEW)
+      description: |
+        INTEGRATION TEST. Start `ah server enrollment-agent` with a
+        tight idle-window override (~500ms). Connect via the control
+        socket and confirm `status` reports Available. Send no
+        further traffic. Wait 1.5x the window. Assert: (1) the daemon
+        process exits 0 with a structured `goodbye` log line, (2) the
+        on-disk `enrollments.toml` is unchanged.
+      status: not-yet-run
+
+    - test_name: server_activates_executor_on_session_dispatch
+      file: crates/ah-rest-server/tests/executor_activation.rs (NEW)
+      description: |
+        INTEGRATION TEST. Server has an enrollment row for a known
+        executor; the executor is NOT currently running. Submit a new
+        session to the server. Assert: (1) the server invokes
+        `systemctl start ah-enrollment-daemon.service` (mocked via a
+        `ServiceActivator` trait + `MockActivator` for the test), (2)
+        the mock observes the activation call, (3) once the
+        activator's "started" callback fires, the session is
+        dispatched.
+      status: not-yet-run
+
+    - test_name: idle_shutdown_never_keeps_daemon_alive
+      file: crates/ah-cli/tests/idle_shutdown.rs (NEW)
+      description: |
+        INTEGRATION TEST. Same setup as `idle_executor_self_terminates`
+        but with `--idle-shutdown=never`. After 5x the default window,
+        the daemon is still running. Assert via control-socket
+        `status`.
+      status: not-yet-run
+
+*** Key source files
+    - crates/ah-cli/src/server/enrollment_pool.rs (idle tracker +
+      shutdown trigger)
+    - crates/ah-cli/src/server/enrollment_agent.rs (activation
+      protocol on startup)
+    - crates/ah-rest-server/src/handlers/sessions.rs (activation
+      request before dispatch)
+    - crates/ah-cli/src/server/service_activator.rs (NEW —
+      trait + Linux/macOS/Windows impls + Mock for tests)
+
+** LR2: Host-side glue — VM provisioning calls BI1 + BI2 chain
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §9 + Executor-Enrollment.md §3.7
+   :END:
+
+   Replace the M4-M6 SSH-tunnel-and-cred-mount transport in
+   `crates/ah-cli/src/agent/in_vm_tunnel.rs` (and the call sites
+   in `crates/ah-cli/src/agent/start.rs::run_vm_task_via_host_daemon`)
+   with a flow that:
+
+   1. Mints a per-VM enrollment-token JWT (via M13's mint helper).
+   2. Builds a `BootstrapPayload` carrying the JWT + the local
+      server's URL + the local server's CA pin.
+   3. Calls the BI1 renderer's Tart variant to stage the
+      virtio-fs share.
+   4. Adds the share to the Tart `create_vm` argv (via the BI1
+      `create_vm_with_bootstrap` helper).
+   5. Awaits the VM's enrollment — observes via the M14 presence
+      registry. Times out with a clear error if no enrollment
+      lands within 60s.
+   6. Dispatches the agent invocation as a session over the now-
+      established QUIC channel.
+   7. On agent-process exit, signals the in-VM executor to clean
+      up the session.
+
+   The legacy `in_vm_tunnel.rs` SSH-R + cred-mount + `chmod`-fix
+   code stays in place as `legacy_in_vm_tunnel.rs` (renamed,
+   feature-gated behind `--legacy-vm-transport`) until LR4
+   formally retires it. Default `ah agent start --sandbox vm`
+   uses the new path.
+
+*** Deliverables
+    - [ ] `crates/ah-cli/src/agent/vm_provisioning.rs` (NEW) — the
+      new glue module that orchestrates mint → render → boot →
+      await-enrollment → dispatch.
+    - [ ] `crates/ah-cli/src/agent/start.rs::run_vm_task_via_host_daemon`
+      switches to `vm_provisioning::run_session_via_enrolled_vm`.
+    - [ ] `crates/ah-cli/src/agent/in_vm_tunnel.rs` renamed to
+      `legacy_in_vm_tunnel.rs`; gated behind
+      `--legacy-vm-transport` flag and a `tracing::warn!()` line.
+    - [ ] The Tart VM image must carry `ah-bootstrap.service` +
+      `ah-enrollment-daemon.service` (LR3 covers the image
+      template; LR2 documents the expected image contract and
+      ships a `dev-only` fallback that scp's the units into a
+      legacy image).
+
+*** Verification
+    - test_name: vm_provisioning_mints_jwt_and_stages_share
+      file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
+      description: |
+        INTEGRATION TEST against the Tart stub backend. Run
+        `vm_provisioning::stage_for_vm("test-vm")` and assert: (1) a
+        JWT was minted with the expected scope (vm_id, tenant), (2)
+        the BI1 Tart renderer produced a per-VM share tempdir with
+        `bootstrap.json` at mode 0444, (3) the tart argv contains
+        `--mount type=virtio-fs,tag=ah-bootstrap,source=<tempdir>,ro=true`,
+        (4) the bootstrap.json's enrollment.server_url matches the
+        local server's bind address.
+      status: not-yet-run
+
+    - test_name: vm_provisioning_awaits_enrollment_then_dispatches
+      file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
+      description: |
+        INTEGRATION TEST. Use a stub VM that fakes an enrollment
+        attempt — at provisioning time spawn an in-process task that
+        connects to the server's `POST /executors/enroll` endpoint
+        with the staged JWT. Assert: (1) the SVID is issued, (2)
+        the executor row transitions to Available within 5s, (3)
+        `vm_provisioning::run_session_via_enrolled_vm` proceeds to
+        the dispatch phase.
+      status: not-yet-run
+
+    - test_name: legacy_vm_transport_flag_uses_old_path
+      file: crates/ah-cli/tests/legacy_vm_transport.rs (NEW)
+      description: |
+        REGRESSION TEST. Run `ah agent start --sandbox vm
+        --legacy-vm-transport ...`; assert the daemon uses the old
+        `legacy_in_vm_tunnel.rs` code path (logs a "legacy transport"
+        warning, sets up the SSH-R tunnel, calls
+        `ah-vm-cred-bootstrap`). Pre-LR4 sanity guard.
+      status: not-yet-run
+
+*** Key source files
+    - crates/ah-cli/src/agent/vm_provisioning.rs (NEW)
+    - crates/ah-cli/src/agent/start.rs (dispatch switch)
+    - crates/ah-cli/src/agent/in_vm_tunnel.rs → legacy_in_vm_tunnel.rs
+
+** LR3: Tart base image template carries the new in-image units
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Base-Images.md §3
+   :END:
+
+   The macOS Tart base image (currently
+   `ah-test-runner-macos`) must carry `ah-bootstrap.service` +
+   `ah-enrollment-daemon.service` (or their macOS LaunchDaemon
+   equivalents). LR3 ships the image-template patches; the
+   templates repo (`ah-vm-image-templates`) is the destination,
+   but the in-AH-repo work is the contract + the dev-image build
+   script that produces a working test image.
+
+*** Deliverables
+    - [ ] `scripts/dev-vm/build-tart-image.sh` (NEW) — builds a
+      development Tart image starting from upstream macOS Tahoe
+      base, installs the AH binary, registers
+      `com.agent-harbor.bootstrap.plist` and
+      `com.agent-harbor.enrollment-daemon.plist`, removes the
+      default `admin:admin` password, regenerates SSH host keys
+      on first boot, validates against the BI4 credential guard.
+    - [ ] The script produces a Tart image named
+      `ah-test-runner-macos-v2` so it doesn't collide with the
+      legacy image still on developer machines.
+    - [ ] Documentation in `scripts/dev-vm/README.md` covering
+      the build flow + how to re-provision after destroying.
+    - [ ] CI / pre-commit hook that runs BI4's credential guard
+      against the built image.
+
+*** Verification
+    - test_name: dev_vm_build_produces_valid_image
+      file: crates/ah-harness-vm/tests/dev_vm_build.rs (NEW; --real-tart gated)
+      description: |
+        INTEGRATION TEST gated by `--real-tart`. Run
+        `scripts/dev-vm/build-tart-image.sh`; assert (1) the
+        resulting image exists in Tart's registry, (2) BI4's
+        credential guard passes against the mounted image, (3)
+        booting the image and querying `systemctl status
+        ah-bootstrap.service` shows the unit is installed
+        (dormant — no bootstrap.json present).
+      status: not-yet-run
+
+*** Key source files
+    - scripts/dev-vm/build-tart-image.sh (NEW)
+    - scripts/dev-vm/README.md (NEW; bootstrap docs)
+    - scripts/dev-vm/install-ah-enrollment-daemon.plist (NEW)
+    - scripts/dev-vm/install-ah-bootstrap.plist (NEW)
+
+** LR4: End-to-end verification + retire `in_vm_tunnel.rs`
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Dev-VM-Sessions.md (legacy banner)
+   :END:
+
+   With LR1-LR3 in place, run the live `ah agent start --sandbox
+   vm` flow end-to-end against a freshly provisioned LR3 image.
+   Verify the new transport replaces the legacy chain. Retire the
+   legacy code.
+
+*** Deliverables
+    - [ ] Live verification report: capture the full flow
+      end-to-end including JWT mint, bootstrap, SVID redemption,
+      session dispatch, AHR records visible in the local
+      server's session list, diff endpoint answers correctly via
+      pull RPC, idle shutdown fires after the configured window.
+    - [ ] Delete `crates/ah-cli/src/agent/legacy_in_vm_tunnel.rs`
+      (the renamed `in_vm_tunnel.rs`).
+    - [ ] Delete `crates/ah-cli/scripts/ah-vm-cred-bootstrap`
+      (the M5 shell-side bootstrap script).
+    - [ ] Delete the M5 `--dir` cred-mount manifest helpers in
+      `crates/ah-cli/src/agent/cred_mounts.rs`.
+    - [ ] Update `Dev-VM-Sessions.md` status banner to point at
+      the new architecture as the only path. Move the legacy
+      milestones into a clearly-marked `Historical` section.
+    - [ ] Update CLI.md to remove the `--legacy-vm-transport`
+      flag.
+
+*** Verification
+    - test_name: live_e2e_session_runs_in_new_vm
+      file: crates/ah-harness-vm/tests/live_e2e_session.rs (NEW; --real-tart gated)
+      description: |
+        INTEGRATION TEST gated by `--real-tart`. End-to-end:
+        (1) destroy any existing `ah-test-runner-macos-v2`,
+        (2) `scripts/dev-vm/build-tart-image.sh` produces a fresh
+        image,
+        (3) `ah agent start --sandbox vm --vm-orchestrator tart
+        --vm-name ah-test-runner-macos-v2 --agent codex
+        --prompt "echo hi from inside the VM"` succeeds and
+        prints "hi from inside the VM",
+        (4) the local server's session list shows one session in
+        `completed` state with the executor column pointing at
+        the in-VM enrollment,
+        (5) GET /api/v1/sessions/<id>/diff returns a non-empty
+        diff fetched via pull RPC,
+        (6) after 6 min of inactivity, the in-VM executor self-
+        terminates (assert via `tart exec`).
+      status: not-yet-run
+
+    - test_name: legacy_files_are_deleted
+      file: crates/ah-cli/tests/legacy_files_removed.rs (NEW)
+      description: |
+        REGRESSION TEST. `cargo check` confirms that
+        `legacy_in_vm_tunnel.rs`, `ah-vm-cred-bootstrap`, and
+        the M5 cred-mount helpers are GONE from the working tree.
+        Catches any future re-introduction.
+      status: not-yet-run
+
+*** Key source files
+    - crates/ah-cli/src/agent/legacy_in_vm_tunnel.rs (DELETE)
+    - crates/ah-cli/scripts/ah-vm-cred-bootstrap (DELETE)
+    - crates/ah-cli/src/agent/cred_mounts.rs (DELETE or trim)
+    - specs/Public/Dev-VM-Sessions.md (banner update)
+
+* References
+
+  - [[file:REST-Service/API.md][REST-Service/API.md]] §"Single-topology architecture" — the
+    architectural simplification this track materializes.
+  - [[file:Cloud-VM-Bootstrap-Wire.plan.org][Cloud-VM-Bootstrap-Wire.plan.org]] BI1-BI5 — the bootstrap
+    chain LR2 wires.
+  - [[file:Executor-Enrollment.plan.org][Executor-Enrollment.plan.org]] M9-M15 — the daemon, server
+    endpoints, and presence machinery LR1 + LR2 + LR4 depend on.
+  - [[file:Dev-VM-Sessions.md][Dev-VM-Sessions.md]] — the M4-M6 legacy transport LR4 retires.
