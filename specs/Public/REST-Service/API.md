@@ -407,11 +407,18 @@ executor_unreachable` error contract.
   with `0600`; cleanup on session end. Drops the Tart `--dir`
   credential-mount manifest (M5).
 
-- **LR — Legacy Retirement.** Remove `in_vm_tunnel.rs` SSH-R +
-  bash-lc argv packing + `ah-vm-cred-bootstrap` shell script,
-  remove the M5 `--dir` cred-mount helpers, rewrite the
-  Dev-VM-Sessions smoke procedure, retire the interim status
-  banner once all replacement tracks land.
+- **LR — Legacy Retirement.** **Completed (2026-06-11)** —
+  the M4–M6 SSH-`-R` tunnel + `ah-vm-cred-bootstrap` shell
+  script + M5 `--dir` cred-mount helpers were deleted from the
+  tree as the final deliverable of
+  [Legacy-Retirement-Integration.plan.org §LR4](../Legacy-Retirement-Integration.plan.org).
+  The `--legacy-vm-transport` CLI escape hatch was also
+  removed. The live `ah agent start --sandbox vm` flow now
+  goes through the LR3 daemon `vm-sessions/launch` endpoint
+  and dispatches via `QuicExecuteAgentDispatcher` over the
+  M15 QUIC enrollment channel. The retired files are pinned
+  out of existence by
+  `crates/ah-cli/tests/legacy_files_removed.rs`.
 
 - **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
   substate)_. The third-executor-class track for Codex Cloud /

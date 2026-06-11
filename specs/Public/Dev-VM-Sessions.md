@@ -4,19 +4,31 @@
 ---
 
 title: Dev-VM Sessions — Host-daemon-driven agents inside a sandboxed VM
-status: Legacy / Interim — slated for replacement by enrollment-channel flow
-last_updated: 2026-06-10
+status: Historical — M4–M6 SSH-tunnel + cred-mount transport DELETED in LR4 (2026-06-11)
+last_updated: 2026-06-11
 
 ---
 
-> **Status banner (2026-06-10).** This document describes the M1–M7
-> interim transport for getting an in-VM agent to report to a host
-> AH daemon: an SSH `-R` reverse tunnel + Tart `--dir` shared
-> folders carrying a "credential mount manifest" + `AH_DAEMON_URL`
-> environment-variable injection. That design predates the
-> consolidated executor-channel decision.
+> **Status banner (2026-06-11).** **The M4–M6 SSH-`-R` tunnel + Tart
+> `--dir` cred-mount transport described below has been DELETED from
+> the code base as the final deliverable of the LR track
+> ([Legacy-Retirement-Integration.plan.org §LR4](Legacy-Retirement-Integration.plan.org)).**
+> The retired files were:
 >
-> The current authoritative design is a single hardened path:
+> - `crates/ah-cli/src/agent/legacy_in_vm_tunnel.rs` (renamed from
+>   `in_vm_tunnel.rs` in LR2, deleted in LR4)
+> - `crates/ah-cli/scripts/ah-vm-cred-bootstrap`
+> - `crates/ah-cli/src/agent/cred_mounts.rs` plus the four legacy
+>   test files (`agent_start_vm_smoke.rs`,
+>   `agent_start_vm_host_daemon.rs`,
+>   `agent_start_vm_dogfood_dry_run.rs`, `agent_cred_mounts.rs`)
+>
+> The `--legacy-vm-transport` CLI escape hatch was also removed. The
+> regression test `crates/ah-cli/tests/legacy_files_removed.rs`
+> asserts via `std::fs::exists` that the retired files stay gone.
+>
+> The M1–M7 milestones remain in this document as historical record
+> only; the live transport is the single hardened path:
 > per-VM bootstrap payload (see
 > [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)),
 > first-boot enrollment to obtain an X.509 SVID (see
@@ -27,13 +39,10 @@ last_updated: 2026-06-10
 > The single path applies to every executor — cloud VMs _and_
 > local Tart/Lima/QEMU VMs spawned by a developer's own daemon.
 >
-> This document is retained as historical context for the
-> M1–M7 milestones already in `git log` (Tart backend addition,
-> `ah-vm-cred-bootstrap` script, in-VM tunnel command builder,
-> `chmod +x` argv-tokenization fix). New work MUST NOT extend
-> this transport; see the campaign breakdown in
+> New work MUST NOT revive the retired transport; see the campaign
+> breakdown in
 > [REST-Service/API.md §"Credential bootstrap"](REST-Service/API.md#credential-bootstrap-for-cloud-vm-images)
-> for the replacement milestones (CB / BI / QC / LS / LR tracks).
+> for the replacement architecture (CB / BI / QC / LS / LR tracks).
 
 ## Summary
 

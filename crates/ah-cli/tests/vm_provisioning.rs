@@ -15,21 +15,22 @@
 //!   await phase into the dispatcher. A companion case
 //!   ([`vm_provisioning_times_out_when_no_enrollment_arrives`]) covers
 //!   the timeout path.
-//! - [`legacy_vm_transport_flag_uses_old_path`] — regression test: with
-//!   `--legacy-vm-transport` set, the orchestrator emits the structured
-//!   warn line and routes to the legacy module via the injected stub.
+//!
+//! LR4 removed the `--legacy-vm-transport` regression test
+//! (`legacy_vm_transport_flag_uses_old_path`) alongside the legacy
+//! transport module itself.
 
 #![allow(clippy::disallowed_methods)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_cli::agent::start::AgentStartArgs;
 use ah_cli::agent::vm_provisioning::{
-    self, AgentSessionDispatcher, LegacyTransportRoute, PlaceholderDispatcher, VmSessionHandles,
-    VmSessionLaunchConfig, VmStageConfig,
+    self, AgentSessionDispatcher, PlaceholderDispatcher, VmSessionHandles, VmSessionLaunchConfig,
+    VmStageConfig,
 };
 use ah_cloud_bootstrap::EnrollmentMethod;
 use ah_domain_types::AgentSoftware;
@@ -176,7 +177,6 @@ async fn vm_provisioning_awaits_enrollment_then_dispatches() {
         dispatcher: dispatcher.clone(),
         // 5 s budget — the synthetic enrollment lands ~200 ms in.
         enrollment_timeout: Some(Duration::from_secs(5)),
-        legacy_route: None,
     };
 
     let cfg =
@@ -239,7 +239,6 @@ async fn vm_provisioning_times_out_when_no_enrollment_arrives() {
         presence_registry: presence,
         dispatcher: dispatcher.clone(),
         enrollment_timeout: Some(Duration::from_millis(300)),
-        legacy_route: None,
     };
 
     let cfg =
@@ -261,95 +260,4 @@ async fn vm_provisioning_times_out_when_no_enrollment_arrives() {
         0,
         "dispatcher must NOT be called when await times out"
     );
-}
-
-// ===========================================================================
-// (3) --legacy-vm-transport regression
-// ===========================================================================
-
-struct RecordingLegacyRoute {
-    invoked: AtomicBool,
-    captured_vm_id: tokio::sync::Mutex<String>,
-}
-
-impl RecordingLegacyRoute {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            invoked: AtomicBool::new(false),
-            captured_vm_id: tokio::sync::Mutex::new(String::new()),
-        })
-    }
-}
-
-#[async_trait]
-impl LegacyTransportRoute for RecordingLegacyRoute {
-    async fn run(&self, vm_id: &str, _agent: AgentSoftware, _args: &AgentStartArgs) -> Result<()> {
-        self.invoked.store(true, Ordering::SeqCst);
-        *self.captured_vm_id.lock().await = vm_id.to_string();
-        Ok(())
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_vm_transport_flag_uses_old_path() {
-    let vm_id = "lr2-legacy-route-vm";
-
-    let mut args = AgentStartArgs::default_for_vm_provisioning();
-    args.legacy_vm_transport = true;
-
-    let legacy_route = RecordingLegacyRoute::new();
-    let handles = VmSessionHandles {
-        token_issuer: make_test_issuer(),
-        presence_registry: Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production())),
-        dispatcher: Arc::new(PlaceholderDispatcher::ok()),
-        enrollment_timeout: Some(Duration::from_millis(100)),
-        legacy_route: Some(legacy_route.clone()),
-    };
-
-    let cfg =
-        VmSessionLaunchConfig::new("tart".to_string(), vm_id.to_string(), AgentSoftware::Claude)
-            .with_agent_args(args)
-            .with_handles(handles);
-
-    // Capture tracing output via the test-friendly subscriber so we
-    // can assert the structured warn line is emitted.
-    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let buffer_writer = TestBufWriter(buffer.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || buffer_writer.clone())
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let _ = vm_provisioning::run_session_via_enrolled_vm(cfg)
-        .await
-        .expect("legacy route should be invoked without error");
-
-    drop(_guard);
-    let captured = String::from_utf8_lossy(&buffer.lock().unwrap()).to_string();
-    assert!(
-        captured.contains("legacy VM transport in use"),
-        "expected legacy-transport warn line; full capture:\n{captured}"
-    );
-    assert!(
-        legacy_route.invoked.load(Ordering::SeqCst),
-        "legacy route stub must be invoked under --legacy-vm-transport"
-    );
-    let captured_vm_id = legacy_route.captured_vm_id.lock().await.clone();
-    assert_eq!(captured_vm_id, vm_id);
-}
-
-/// Cheap tracing writer that funnels emitted lines into a shared
-/// `Vec<u8>` so the test can assert on log content.
-#[derive(Clone)]
-struct TestBufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for TestBufWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }

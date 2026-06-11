@@ -22,12 +22,10 @@ use ah_devcontainer::config::DevcontainerConfig;
 use ah_devcontainer::manager::DevcontainerManager;
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
 
-// Legacy-Retirement-Integration LR2: the live `ah agent start --sandbox
-// vm` flow uses the M9-M15 + BI1-BI5 mint+enroll+dispatch pipeline in
-// `vm_provisioning`. The pre-LR2 SSH-R + cred-mount transport from M4-M6
-// is still reachable behind the hidden `--legacy-vm-transport` flag (and
-// will be deleted in LR4).
-use crate::agent::legacy_in_vm_tunnel::run_vm_task_via_host_daemon as legacy_run_vm_task_via_host_daemon;
+// Legacy-Retirement-Integration LR4: the live `ah agent start --sandbox
+// vm` flow uses the M9–M15 + BI1–BI5 mint+enroll+dispatch pipeline in
+// `vm_provisioning`. The pre-LR2 SSH-R + cred-mount transport from
+// M4–M6 has been retired and deleted.
 use crate::agent::vm_provisioning;
 
 // Import account resolution
@@ -402,13 +400,6 @@ pub struct AgentStartArgs {
     /// cleaned up after execution completes.
     #[arg(long)]
     pub vm_name: Option<String>,
-
-    /// LR2 escape hatch: force the pre-LR2 SSH-R + cred-mount transport
-    /// (the M4-M6 `legacy_in_vm_tunnel.rs` code path) instead of the
-    /// default LR2 mint+enroll+QUIC-dispatch pipeline. Hidden; slated for
-    /// deletion in LR4 alongside the legacy module itself.
-    #[arg(long = "legacy-vm-transport", hide = true, default_value_t = false)]
-    pub legacy_vm_transport: bool,
 
     /// Allow network access in sandbox
     #[arg(long, value_parser = parse_bool)]
@@ -4422,42 +4413,10 @@ impl AgentStartArgs {
             "using VM orchestrator"
         );
 
-        // M6 (Dev-VM-Sessions.md): resolve the credential-mount manifest
-        // ONCE for this `run_in_vm` invocation so both the named-VM and
-        // the temporary-VM branches see the same view of which host paths
-        // exist. The `present` set is what would be passed to
-        // `VmCreateOptions::mounts` at create time; the M5 helper logs
-        // each missing entry at WARN already (via `ensure_credential_mounts`
-        // semantics), but `filter_present` is the cheap pure-function
-        // variant we use here so we don't depend on the orchestrator
-        // surface yet.
-        let cred_manifest = crate::agent::cred_mounts::standard_credential_manifest();
-        let (cred_present, cred_missing) =
-            crate::agent::cred_mounts::filter_present(&cred_manifest);
-        for m in &cred_missing {
-            tracing::info!(
-                host_path = %m.host_path.display(),
-                guest_mount_name = %m.guest_mount_name,
-                "skipping credential mount: host path does not exist \
-                 (user likely doesn't use this agent)"
-            );
-        }
-        for m in &cred_present {
-            tracing::info!(
-                host_path = %m.host_path.display(),
-                guest_mount_name = %m.guest_mount_name,
-                mode = ?m.mode,
-                "credential mount will be wired into VmCreateOptions::mounts"
-            );
-        }
-        // Build the borrowed VmMount slice once. `cred_present` outlives
-        // the `opts` value below because both live to the end of this
-        // `run_in_vm` method scope.
-        let cred_vm_mounts =
-            crate::agent::cred_mounts::credential_mounts_as_vm_mounts(&cred_present);
-
-        // Step 2: Get or create the VM.
-        // Track whether we created a temporary VM so we can clean it up later.
+        // Step 2: Get or create the VM. Credentials are no longer wired via
+        // host-mounted `--dir` shares (the M4–M6 cred-mount transport was
+        // retired in LR4); per-session secrets land via the enrollment-
+        // channel `LaunchSession` payload instead.
         let (vm_id, is_temporary) = if let Some(ref name) = self.vm_name {
             // Use an existing VM specified by the user.
             let vm_info = orchestrator
@@ -4468,20 +4427,6 @@ impl AgentStartArgs {
                 vm_id = %vm_info.id,
                 vm_state = %vm_info.state,
                 "using existing VM"
-            );
-
-            // M6: a named VM was created by an out-of-band flow
-            // (`prepare.sh`, `tart` directly). The orchestrator surface
-            // does not let us inspect its existing mounts, so we cannot
-            // verify the M5 manifest is wired in. Emit a single WARN
-            // line listing the present-on-host entries so the operator
-            // can spot the case where the VM was created before the M5
-            // table existed. The agent invocation continues — credential
-            // failures will surface from inside the VM if the mounts are
-            // genuinely absent.
-            crate::agent::cred_mounts::warn_if_named_vm_may_lack_credential_mounts(
-                name,
-                &cred_present,
             );
 
             // Start the VM if it is not already running.
@@ -4498,22 +4443,16 @@ impl AgentStartArgs {
             let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
             tracing::info!(
                 vm_name = %vm_name,
-                credential_mount_count = cred_vm_mounts.len(),
-                "creating temporary VM with M5 credential mounts"
+                "creating temporary VM"
             );
 
-            // M6: thread the M5 credential-mount manifest through
-            // `VmCreateOptions::mounts`. For temporary VMs this is the
-            // canonical wiring path — the per-orchestrator backend
-            // translates each `VmMount` into a Tart `--dir <name>:<path>`,
-            // a libvirt 9p tag, or a Hyper-V SMB share at boot time.
             let opts = VmCreateOptions {
                 name: Some(&vm_name),
                 image: "default",
                 cpus: None,
                 memory_mb: None,
                 disk_gb: None,
-                mounts: cred_vm_mounts.clone(),
+                mounts: vec![],
                 cloud_init: None,
             };
 
@@ -4563,26 +4502,13 @@ impl AgentStartArgs {
     /// error pointing at the daemon-discovery failure rather than a
     /// silent stub.
     ///
-    /// Escape hatch: when `--legacy-vm-transport` is set, route through
-    /// the pre-LR2 SSH-R + cred-mount path
-    /// (`legacy_in_vm_tunnel::run_vm_task_via_host_daemon`). The legacy
-    /// code stays only until LR4 retires it.
     async fn run_vm_task(
-        orchestrator: &dyn VmOrchestrator,
+        _orchestrator: &dyn VmOrchestrator,
         vm_id: &ah_vm::VmId,
         _config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
     ) -> anyhow::Result<()> {
-        if args.legacy_vm_transport {
-            tracing::warn!(
-                vm_id = %vm_id,
-                "legacy VM transport in use — slated for deletion in LR4"
-            );
-            return legacy_run_vm_task_via_host_daemon(orchestrator, vm_id, args, agent_software)
-                .await;
-        }
-
         // LR3: try the daemon's REST endpoint first.  If we can discover
         // the daemon and POST to it, the response carries the verdict
         // (`ready` | `timeout` | `error`) and we return accordingly.
@@ -4897,12 +4823,9 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
 }
 
 // The legacy URL-based VM REST helpers (`create_task_via_rest_url`,
-// `stream_task_output_url`) were removed by M4 of
-// `specs/Public/Dev-VM-Sessions.md`. Until LR2 the VM-side agent talked
-// to the host daemon over the SSH `-R` reverse tunnel established by
-// `crate::agent::legacy_in_vm_tunnel` (still reachable via
-// `--legacy-vm-transport`); LR2's default flow is the
-// mint+enroll+QUIC-dispatch pipeline in
+// `stream_task_output_url`) and the M4–M6 SSH-tunnel + cred-mount
+// transport were retired in LR4. The live `ah agent start --sandbox vm`
+// flow now goes through the mint+enroll+QUIC-dispatch pipeline in
 // `crate::agent::vm_provisioning`.
 
 // ---------------------------------------------------------------------------
@@ -7515,7 +7438,6 @@ mod tests {
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
             vm_name: None,
-            legacy_vm_transport: false,
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
@@ -7621,7 +7543,6 @@ mod tests {
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
             vm_name: None,
-            legacy_vm_transport: false,
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
@@ -8612,7 +8533,6 @@ mod tests {
             vm_orchestrator: vm_orchestrator.to_string(),
             vm_guest_os: vm_guest_os.to_string(),
             vm_name: None,
-            legacy_vm_transport: false,
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,

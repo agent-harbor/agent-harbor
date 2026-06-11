@@ -7,9 +7,11 @@
 //! as a session over the established executor channel.
 //!
 //! This module is the LR2 deliverable from
-//! `specs/Public/Legacy-Retirement-Integration.plan.org`. It replaces the
-//! M4-M6 SSH-tunnel + Tart `--dir` cred-mount transport that still lives
-//! in `legacy_in_vm_tunnel.rs` (slated for deletion in LR4).
+//! `specs/Public/Legacy-Retirement-Integration.plan.org`. LR4 removed the
+//! legacy M4–M6 SSH-tunnel + Tart `--dir` cred-mount transport entirely
+//! and replaced LR2's `PlaceholderDispatcher` with the production
+//! [`QuicExecuteAgentDispatcher`] that ships an `ExecuteAgent` pull-RPC
+//! over the established QUIC enrollment channel.
 //!
 //! # Surface
 //!
@@ -17,10 +19,14 @@
 //!   end-to-end provisioning attempt.
 //! - [`run_session_via_enrolled_vm`] — the orchestrator: mint → render →
 //!   boot → await-enrollment → dispatch. Returns the agent process exit
-//!   status (or a placeholder until LR3 wires the live QUIC dispatch).
+//!   status.
 //! - [`stage_for_vm`] — the mint+render slice exposed separately so the
 //!   first verification test can assert on the staged artifacts without
 //!   booting anything.
+//! - [`QuicExecuteAgentDispatcher`] (LR4) — the production
+//!   [`AgentSessionDispatcher`] that sends `PullRpcRequest::ExecuteAgent`
+//!   over the M15 QUIC channel and streams the captured stdout/stderr
+//!   back to the caller's terminal.
 //!
 //! # Test surface
 //!
@@ -56,6 +62,7 @@
 //! that drive `vm_provisioning` end-to-end without spinning up a
 //! REST server.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -65,6 +72,7 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_domain_types::AgentSoftware;
+use ah_executor_control_proto::{AgentExitPayload, PullRpcRequest, PullRpcResponse, unary_call};
 use ah_rest_server::enrollment::tokens::{
     BootstrapTokenClaims, BootstrapTokenIssuer, BootstrapTokenScope,
 };
@@ -144,18 +152,14 @@ pub struct VmSessionHandles {
     /// Tracks per-executor presence (M14). The await-enrollment loop
     /// polls `snapshot(vm_id)` until the in-VM daemon registers.
     pub presence_registry: Arc<ExecutorPresenceRegistry>,
-    /// Stub agent dispatcher. Production wraps the live executor
-    /// pull-RPC channel; LR2 uses [`PlaceholderDispatcher`] until LR3
-    /// wires the live QUIC channel.
+    /// Agent dispatcher. Production wraps the live executor pull-RPC
+    /// channel via [`QuicExecuteAgentDispatcher`]; tests substitute a
+    /// mock that records the call.
     pub dispatcher: Arc<dyn AgentSessionDispatcher>,
     /// Optional override for the enrollment-await window. `None` uses
     /// [`DEFAULT_ENROLLMENT_TIMEOUT`]; tests shorten it so they can
     /// exercise the timeout path without sleeping 60 s.
     pub enrollment_timeout: Option<Duration>,
-    /// Optional override for the legacy-transport route. Tests inject
-    /// this to verify the regression path without spawning a real ssh
-    /// child process. `None` means "use the real legacy module".
-    pub legacy_route: Option<Arc<dyn LegacyTransportRoute>>,
 }
 
 impl Default for VmSessionHandles {
@@ -165,9 +169,12 @@ impl Default for VmSessionHandles {
             presence_registry: Arc::new(
                 ExecutorPresenceRegistry::new(PresenceConfig::production()),
             ),
+            // The production path swaps this for a real
+            // `QuicExecuteAgentDispatcher` once a live QUIC connection
+            // to the enrolled VM is on hand. The placeholder mock here
+            // is exclusively a unit-test convenience.
             dispatcher: Arc::new(PlaceholderDispatcher::ok()),
             enrollment_timeout: None,
-            legacy_route: None,
         }
     }
 }
@@ -239,10 +246,8 @@ impl VmSessionLaunchConfig {
 /// in-tree test fixtures.
 impl AgentStartArgs {
     /// Build a fully-populated [`AgentStartArgs`] suitable for unit-
-    /// testing `vm_provisioning`. Mirrors the fixture in
-    /// `crates/ah-cli/tests/agent_start_vm_smoke.rs::smoke_agent_args`
-    /// — kept here so vm_provisioning tests don't need to drag the
-    /// whole fixture across crate boundaries.
+    /// testing `vm_provisioning`. Kept here so vm_provisioning tests
+    /// don't need to drag full CLI-arg fixtures across crate boundaries.
     pub fn default_for_vm_provisioning() -> Self {
         Self {
             agent: AgentSoftware::Claude,
@@ -267,7 +272,6 @@ impl AgentStartArgs {
             vm_orchestrator: "tart".to_string(),
             vm_guest_os: "auto".to_string(),
             vm_name: None,
-            legacy_vm_transport: false,
             allow_network: None,
             allow_containers: None,
             allow_vms: None,
@@ -341,13 +345,12 @@ pub struct VmStageConfig<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Pluggable LR2 traits
+// Session dispatcher (pluggable for tests)
 // ---------------------------------------------------------------------------
 
-/// Stub session dispatcher. LR3 swaps this for the live QUIC pull-RPC
-/// channel into the in-VM `ah-executor-control` process; LR2 keeps the
-/// surface so the `run_session_via_enrolled_vm` flow can be exercised
-/// end-to-end without the QUIC machinery on the test bench.
+/// Session dispatcher seam. Production wraps the live QUIC pull-RPC
+/// channel into the in-VM `ah-executor-control` process via
+/// [`QuicExecuteAgentDispatcher`]; tests substitute mocks.
 #[async_trait::async_trait]
 pub trait AgentSessionDispatcher: Send + Sync {
     /// Dispatch the agent invocation to the in-VM executor.
@@ -364,10 +367,12 @@ pub trait AgentSessionDispatcher: Send + Sync {
     ) -> Result<ExitStatus>;
 }
 
-/// Placeholder dispatcher returned by [`VmSessionHandles::default`].
+/// Mock dispatcher retained for unit tests that drive
+/// [`run_session_via_enrolled_vm`] without a real QUIC connection.
 ///
-/// LR3 replaces it with a live QUIC pull-RPC client; for LR2 it just
-/// confirms the VM is connected and the session was acknowledged.
+/// Production callers must wire a [`QuicExecuteAgentDispatcher`]
+/// instead so the `ExecuteAgent` pull-RPC actually reaches the in-VM
+/// `ah-executor-control` process.
 pub struct PlaceholderDispatcher {
     /// Process-style exit status to surface from
     /// [`AgentSessionDispatcher::dispatch`]. Defaults to "0" so
@@ -402,23 +407,10 @@ impl AgentSessionDispatcher for PlaceholderDispatcher {
         tracing::info!(
             vm_id = %vm_id,
             agent = ?agent,
-            "LR2 placeholder dispatch: VM enrolled, agent invocation acknowledged \
-             (live QUIC dispatch lands in LR3)"
+            "placeholder dispatch (unit-test only): VM enrolled, agent invocation acknowledged"
         );
         Ok(synthesize_exit_status(self.exit_status_code))
     }
-}
-
-/// Test-only hook for the `--legacy-vm-transport` regression test. The
-/// production legacy path calls into [`super::legacy_in_vm_tunnel`];
-/// the test surface plugs in a stub that just records the call so the
-/// regression test can verify the routing without spawning `ssh`.
-#[async_trait::async_trait]
-pub trait LegacyTransportRoute: Send + Sync {
-    /// Run the legacy SSH-R + cred-mount transport. The default
-    /// production impl wraps `legacy_in_vm_tunnel::run_vm_task_via_host_daemon`;
-    /// tests inject a recorder.
-    async fn run(&self, vm_id: &str, agent: AgentSoftware, args: &AgentStartArgs) -> Result<()>;
 }
 
 // ---------------------------------------------------------------------------
@@ -521,30 +513,12 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
 /// error whose message contains `"VM did not enroll within timeout"`
 /// so test #2 can assert on it.
 pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<ExitStatus> {
-    // Legacy-transport escape hatch — the regression test in test #3
-    // relies on the warn! log being emitted from THIS function (not
-    // just from `start.rs::run_vm_task`) so the routing decision is
-    // observable from a single entry point.
-    if cfg.args.legacy_vm_transport {
-        tracing::warn!(
-            vm_id = %cfg.vm_name,
-            "legacy VM transport in use — slated for deletion in LR4"
-        );
-        let route = cfg
-            .handles
-            .legacy_route
-            .clone()
-            .unwrap_or_else(|| Arc::new(ProductionLegacyRoute));
-        route.run(&cfg.vm_name, cfg.agent, &cfg.args).await?;
-        return Ok(synthesize_exit_status(0));
-    }
-
-    // LR2 only wires the Tart backend; other orchestrators surface a
-    // clear error so the user isn't silently bounced through a stub.
+    // The new-transport path supports the Tart backend only; other
+    // orchestrators surface a clear error so the user isn't silently
+    // bounced through a stub.
     if cfg.vm_orchestrator != "tart" && cfg.vm_orchestrator != "auto" {
         return Err(anyhow!(
-            "LR2 new-transport supports tart only; for '{}' pass --legacy-vm-transport \
-             (the legacy path is removed in LR4)",
+            "vm_provisioning supports the tart orchestrator only; '{}' is not implemented",
             cfg.vm_orchestrator,
         ));
     }
@@ -569,26 +543,19 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         vm_id = %cfg.vm_name,
         token_jti = %outcome.token_jti,
         share_dir = %outcome.share_dir.display(),
-        "LR2: staged bootstrap share + minted enrollment token"
+        "vm_provisioning: staged bootstrap share + minted enrollment token"
     );
 
-    // (2) Boot. Production LR3 wires `create_vm_with_bootstrap` against
-    // a fully-configured Tart orchestrator (golden image pre-pulled,
-    // golden carries `ah-bootstrap.service`). LR2 doesn't boot
-    // anything from this entry point — that's deliberate: the
-    // verification harness drives boot itself via the orchestrator
-    // surface, and the dispatch + await loops below are exercised in
-    // isolation against a synthetic executor.
-    //
-    // Once LR3 lands, the boot call goes here:
-    //
-    //   orchestrator.create_vm_with_bootstrap(&opts, &outcome.payload)?;
-    //   orchestrator.start_vm(&vm_id)?;
-    //
-    // For now we just record that boot would have been requested.
+    // (2) Boot. Production callers reach this function only via the
+    // LR3 REST endpoint, which delegates boot to its own
+    // `VmSessionLauncher` (the CLI daemon installs a
+    // `TartVmSessionLauncher`). The in-process LR2 entry point retained
+    // here is a fallback used by unit tests that drive
+    // `run_session_via_enrolled_vm` against a synthetic presence
+    // registry without spinning up `tart`.
     tracing::debug!(
         vm_id = %cfg.vm_name,
-        "LR2: skipping boot step (LR3 wires create_vm_with_bootstrap)"
+        "vm_provisioning: in-process boot is delegated to VmSessionLauncher in production"
     );
     let _opts: Option<VmCreateOptions<'_>> = None; // silences unused-import warnings
 
@@ -605,9 +572,9 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
     )
     .await?;
 
-    // (4) Dispatch. LR3 swaps the placeholder for a live QUIC pull-RPC
-    // client into the in-VM executor; LR2 just confirms the path
-    // executes end-to-end.
+    // (4) Dispatch. Production callers wire a
+    // [`QuicExecuteAgentDispatcher`] over the live QUIC enrollment
+    // channel; unit tests inject a recording mock.
     let status = cfg
         .handles
         .dispatcher
@@ -638,7 +605,7 @@ pub async fn await_enrollment(
                     tracing::info!(
                         vm_id = %vm_id,
                         presence = record.state.presence.as_str(),
-                        "LR2: VM enrollment observed"
+                        "vm_provisioning: VM enrollment observed"
                     );
                     return Ok(());
                 }
@@ -673,30 +640,102 @@ pub fn validate_minted_token(
     issuer.validate(token).map_err(|e| anyhow!("validate bootstrap token: {e}"))
 }
 
-/// Production [`LegacyTransportRoute`] that wraps
-/// [`super::legacy_in_vm_tunnel::run_vm_task_via_host_daemon`]. Created
-/// lazily so the default `VmSessionHandles` doesn't pull in the legacy
-/// module's runtime dependencies unless `--legacy-vm-transport` is set.
-struct ProductionLegacyRoute;
+// ---------------------------------------------------------------------------
+// LR4: QuicExecuteAgentDispatcher — production dispatcher
+// ---------------------------------------------------------------------------
+
+/// LR4 production [`AgentSessionDispatcher`]. Sends
+/// [`PullRpcRequest::ExecuteAgent`] over the QUIC enrollment channel
+/// established at VM-enrollment time (M15) using
+/// [`ah_executor_control_proto::unary_call`], forwards the captured
+/// stdout/stderr from the [`AgentExitPayload`] back to the caller's
+/// stdout/stderr, and returns the executor-reported exit status.
+///
+/// Construction is split from the in-VM connection acquisition so
+/// callers (the daemon's `vm-sessions/launch` handler, or future direct
+/// CLI callers) can wire their own connection-acquisition policy
+/// without `vm_provisioning` reaching back into the daemon's QUIC
+/// registry. The connection itself is supplied as a [`quinn::Connection`]
+/// — the same handle the M14 enrollment registry stores once the in-VM
+/// daemon completes its handshake.
+pub struct QuicExecuteAgentDispatcher {
+    conn: quinn::Connection,
+}
+
+impl QuicExecuteAgentDispatcher {
+    /// Wrap an already-established QUIC connection to the in-VM
+    /// executor. Callers obtain `conn` from the enrollment registry
+    /// after [`run_session_via_enrolled_vm`]'s await loop confirms the
+    /// VM enrolled successfully.
+    pub fn new(conn: quinn::Connection) -> Self {
+        Self { conn }
+    }
+
+    /// Forward the in-VM dispatcher's captured stdout/stderr to the
+    /// host process's terminal so the operator sees the agent's
+    /// output verbatim. `Write` is the std-library handle to whatever
+    /// terminal / pipe the host is attached to.
+    fn forward_streams(payload: &AgentExitPayload) {
+        if !payload.stdout.is_empty() {
+            let mut out = std::io::stdout().lock();
+            // Best-effort write: a broken stdout (closed pipe) is not
+            // worth surfacing here because the dispatcher's contract is
+            // returning the in-VM exit code.
+            let _ = out.write_all(payload.stdout.as_bytes());
+            let _ = out.flush();
+        }
+        if !payload.stderr.is_empty() {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(payload.stderr.as_bytes());
+            let _ = err.flush();
+        }
+    }
+}
 
 #[async_trait::async_trait]
-impl LegacyTransportRoute for ProductionLegacyRoute {
-    async fn run(&self, vm_id: &str, agent: AgentSoftware, args: &AgentStartArgs) -> Result<()> {
-        // The legacy path needs a real `&dyn VmOrchestrator` + `&VmId`
-        // — neither of which the LR2 entry point holds. In practice
-        // the only caller that takes this branch is
-        // `start.rs::run_vm_task`, which already has the orchestrator
-        // on hand and routes to the legacy module directly. So the
-        // LR2 wrapper here exists only for the test surface; the real
-        // production path bypasses it.
-        Err(anyhow!(
-            "legacy transport requested for vm '{vm_id}' (agent {:?}) but the LR2 \
-             entry point doesn't hold a VM orchestrator handle; \
-             callers must route to `legacy_in_vm_tunnel::run_vm_task_via_host_daemon` \
-             directly. (args.prompt={:?})",
-            agent,
-            args.prompt
-        ))
+impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
+    async fn dispatch(
+        &self,
+        vm_id: &str,
+        agent: AgentSoftware,
+        args: &AgentStartArgs,
+    ) -> Result<ExitStatus> {
+        let request = PullRpcRequest::ExecuteAgent {
+            agent: agent.to_string().to_ascii_lowercase(),
+            prompt: args.prompt.clone(),
+            cwd: args.cwd.as_ref().map(|p| p.display().to_string()),
+            model: args.model.clone(),
+            non_interactive: args.non_interactive,
+            fs_snapshots: Some(args.fs_snapshots.as_config_str().to_string()),
+        };
+        tracing::info!(
+            vm_id = %vm_id,
+            agent = ?agent,
+            "dispatching ExecuteAgent pull-RPC over QUIC enrollment channel"
+        );
+        let response = unary_call(&self.conn, &request)
+            .await
+            .map_err(|e| anyhow!("ExecuteAgent unary_call for vm '{vm_id}': {e}"))?;
+        match response {
+            PullRpcResponse::AgentExited(payload) => {
+                Self::forward_streams(&payload);
+                tracing::info!(
+                    vm_id = %vm_id,
+                    exit_code = payload.exit_code,
+                    "in-VM agent exited"
+                );
+                Ok(synthesize_exit_status(payload.exit_code))
+            }
+            PullRpcResponse::Error(err) => Err(anyhow!(
+                "in-VM dispatcher returned error for vm '{vm_id}': {} ({})",
+                err.message,
+                err.code
+            )),
+            other => Err(anyhow!(
+                "unexpected pull-RPC response for ExecuteAgent on vm '{vm_id}': {:?}",
+                other
+            )),
+        }
     }
 }
 

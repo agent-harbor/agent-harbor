@@ -197,17 +197,16 @@ impl VmMountMode {
 /// Used in [`VmCreateOptions::mounts`] to configure shared directories between
 /// the host and the VM.
 ///
-/// # Mount-tag conventions (M5 of Dev-VM-Sessions.md)
+/// # Mount-tag conventions
 ///
 /// `name` is the orchestrator-specific mount tag. For Tart on macOS guests it
 /// becomes the directory under `/Volumes/My Shared Files/<name>`. For libvirt
 /// it's the 9P mount tag passed to `mount -t 9p <name> <guest_path>`. For
 /// Hyper-V it's the SMB share name. `guest_path` is the canonical mount point
-/// inside the VM where the bootstrap script (or backend driver) ultimately
+/// inside the VM where the bootstrap chain (or backend driver) ultimately
 /// surfaces the data; backends that cannot mount at an arbitrary in-guest
-/// path (Tart) may ignore `guest_path` and rely on the M5
-/// `ah-vm-cred-bootstrap` script to symlink `/Volumes/My Shared Files/<name>`
-/// to `guest_path`.
+/// path (Tart) may ignore `guest_path` and rely on the in-VM bootstrap
+/// machinery to normalise `/Volumes/My Shared Files/<name>` to `guest_path`.
 #[derive(Clone, Debug)]
 pub struct VmMount<'a> {
     /// Orchestrator-specific mount tag (Tart `--dir <name>:…`, 9p tag,
@@ -220,8 +219,8 @@ pub struct VmMount<'a> {
 
     /// Canonical mount point inside the guest (e.g., `"/workspace"`). For
     /// backends like Tart that cannot mount at an arbitrary in-guest path,
-    /// this is treated as advisory — the M5 in-VM `ah-vm-cred-bootstrap`
-    /// shell script normalises `name` → `guest_path` via symlinks.
+    /// this is treated as advisory — the in-VM bootstrap normalises
+    /// `name` → `guest_path` via symlinks at first boot.
     pub guest_path: &'a str,
 
     /// Access mode (ReadOnly / ReadWrite). See [`VmMountMode`].
