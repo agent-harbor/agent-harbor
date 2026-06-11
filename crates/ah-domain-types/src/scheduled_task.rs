@@ -293,6 +293,20 @@ pub struct ScheduledTaskRun {
     pub target_task_id: Option<String>,
     /// Failure or skip reason; arbitrary string for human inspection.
     pub error: Option<String>,
+    /// Structured cause for `Skipped` / `Replaced` rows.  Distinct
+    /// from `error` so callers can categorise without parsing free
+    /// text.  Known values:
+    ///
+    /// * `"ConcurrencyForbid"` -- the `Forbid` concurrency policy
+    ///   refused to dispatch because a previous run was still in
+    ///   flight (Phase S.5).
+    /// * `"Misfire"`           -- a missed fire fell outside the
+    ///   misfire catch-up window or, for `RunOnce`, was demoted by
+    ///   the more recent missed fire (Phase S.5).
+    /// * `"ConcurrencyReplace"` -- the `Replace` policy cancelled a
+    ///   previously in-flight run to make room for a fresh dispatch
+    ///   (recorded on the older run; Phase S.5).
+    pub skipped_reason: Option<String>,
     /// Optional bag of dispatch-time and result metadata
     /// (override prompts, replaced-run ids, etc.).  Shape is open;
     /// the runtime layer writes it; this crate round-trips it.
@@ -302,21 +316,36 @@ pub struct ScheduledTaskRun {
 
 /// Run-state machine.  See spec §"Run-state transitions".
 ///
-/// * `Pending`    -- claimed, not yet started.
-/// * `Running`    -- dispatcher is processing the fire.
-/// * `Succeeded`  -- terminal success.
-/// * `Failed`     -- terminal failure.
-/// * `Cancelled`  -- operator-initiated termination (or `Replace`).
-/// * `Skipped`    -- never dispatched (concurrency-forbid, misfire
+/// State transitions (Phase S.5):
+///
+/// ```text
+/// Pending -> Provisioning -> Running -> (Succeeded | Failed | Cancelled)
+///                                       Skipped / Replaced are terminal
+///                                       entry-states (never preceded
+///                                       by Running).
+/// ```
+///
+/// * `Pending`      -- claimed, not yet started.
+/// * `Provisioning` -- dispatcher accepted the fire and is preparing
+///   the downstream task (S.5; populated by the FireDispatcher).
+/// * `Running`      -- dispatcher is processing the fire.
+/// * `Succeeded`    -- terminal success.
+/// * `Failed`       -- terminal failure.
+/// * `Cancelled`    -- operator-initiated termination.
+/// * `Skipped`      -- never dispatched (concurrency-forbid, misfire
 ///   window exceeded).
+/// * `Replaced`     -- terminal entry-state: a more recent fire
+///   superseded this run via `ConcurrencyPolicy::Replace` (S.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunState {
     Pending,
+    Provisioning,
     Running,
     Succeeded,
     Failed,
     Cancelled,
     Skipped,
+    Replaced,
 }
 
 impl RunState {
@@ -324,11 +353,13 @@ impl RunState {
     pub fn as_db_str(self) -> &'static str {
         match self {
             RunState::Pending => "Pending",
+            RunState::Provisioning => "Provisioning",
             RunState::Running => "Running",
             RunState::Succeeded => "Succeeded",
             RunState::Failed => "Failed",
             RunState::Cancelled => "Cancelled",
             RunState::Skipped => "Skipped",
+            RunState::Replaced => "Replaced",
         }
     }
 
@@ -336,29 +367,40 @@ impl RunState {
     pub fn from_db_str(s: &str) -> Option<Self> {
         match s {
             "Pending" => Some(Self::Pending),
+            "Provisioning" => Some(Self::Provisioning),
             "Running" => Some(Self::Running),
             "Succeeded" => Some(Self::Succeeded),
             "Failed" => Some(Self::Failed),
             "Cancelled" => Some(Self::Cancelled),
             "Skipped" => Some(Self::Skipped),
+            "Replaced" => Some(Self::Replaced),
             _ => None,
         }
     }
 
     /// True for terminal states (`Succeeded`, `Failed`, `Cancelled`,
-    /// `Skipped`).  Once a run reaches a terminal state it never
-    /// leaves it.
+    /// `Skipped`, `Replaced`).  Once a run reaches a terminal state
+    /// it never leaves it.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            RunState::Succeeded | RunState::Failed | RunState::Cancelled | RunState::Skipped
+            RunState::Succeeded
+                | RunState::Failed
+                | RunState::Cancelled
+                | RunState::Skipped
+                | RunState::Replaced
         )
     }
 
-    /// True when the run is still in-flight (`Pending` or `Running`).
-    /// Used by `ConcurrencyPolicy::Forbid` / `Replace` enforcement.
+    /// True when the run is still in-flight (`Pending`, `Provisioning`,
+    /// `Running`).  Used by `ConcurrencyPolicy::Forbid` / `Replace`
+    /// enforcement (S.5) and by the history reaper to skip rows that
+    /// are not yet terminal.
     pub fn is_in_flight(self) -> bool {
-        matches!(self, RunState::Pending | RunState::Running)
+        matches!(
+            self,
+            RunState::Pending | RunState::Provisioning | RunState::Running
+        )
     }
 }
 
@@ -442,11 +484,13 @@ mod tests {
         // RunState: every variant.
         for state in [
             RunState::Pending,
+            RunState::Provisioning,
             RunState::Running,
             RunState::Succeeded,
             RunState::Failed,
             RunState::Cancelled,
             RunState::Skipped,
+            RunState::Replaced,
         ] {
             let json_str = serde_json::to_string(&state).unwrap();
             let parsed: RunState = serde_json::from_str(&json_str).unwrap();
@@ -510,18 +554,22 @@ mod tests {
     #[test]
     fn run_state_is_terminal_classification() {
         assert!(!RunState::Pending.is_terminal());
+        assert!(!RunState::Provisioning.is_terminal());
         assert!(!RunState::Running.is_terminal());
         assert!(RunState::Succeeded.is_terminal());
         assert!(RunState::Failed.is_terminal());
         assert!(RunState::Cancelled.is_terminal());
         assert!(RunState::Skipped.is_terminal());
+        assert!(RunState::Replaced.is_terminal());
 
         assert!(RunState::Pending.is_in_flight());
+        assert!(RunState::Provisioning.is_in_flight());
         assert!(RunState::Running.is_in_flight());
         assert!(!RunState::Succeeded.is_in_flight());
         assert!(!RunState::Failed.is_in_flight());
         assert!(!RunState::Cancelled.is_in_flight());
         assert!(!RunState::Skipped.is_in_flight());
+        assert!(!RunState::Replaced.is_in_flight());
     }
 
     #[test]
@@ -542,11 +590,13 @@ mod tests {
         }
         for s in [
             RunState::Pending,
+            RunState::Provisioning,
             RunState::Running,
             RunState::Succeeded,
             RunState::Failed,
             RunState::Cancelled,
             RunState::Skipped,
+            RunState::Replaced,
         ] {
             assert_eq!(RunState::from_db_str(s.as_db_str()), Some(s));
         }

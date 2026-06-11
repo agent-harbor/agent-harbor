@@ -43,8 +43,8 @@
 //! [1]: ../../../../../specs/Public/Scheduled-Tasks.md
 
 use ah_domain_types::scheduled_task::{
-    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, ScheduleSpec, ScheduledTask,
-    ScheduledTaskSpec, ScheduledTaskStatus,
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
+    ScheduledTaskRun, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext};
 use ah_scheduled_tasks_parser::{ScheduleError, preview_fires};
@@ -511,6 +511,149 @@ pub async fn next_fires(
     match preview_fires(&task.schedule, Utc::now(), count) {
         Ok(fires) => (StatusCode::OK, Json(serde_json::to_value(fires).unwrap())).into_response(),
         Err(e) => schedule_error_response(e),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Phase S.5: read-only run-history endpoints
+// ---------------------------------------------------------------------
+
+/// Query string for `GET /api/v1/scheduled-tasks/{id}/runs`.
+///
+/// All fields are optional:
+///
+/// * `since` -- RFC3339 timestamp; the handler returns runs whose
+///   `created_at >= since`.  Used by the WebUI's "show me runs since
+///   I last looked" filter.
+/// * `state` -- one of the [`RunState`] variants (case-sensitive
+///   stable on-disk tag, e.g. `Running`, `Skipped`).  Filters the
+///   result to runs in that state.
+/// * `limit` -- maximum number of runs to return.  Defaults to 50;
+///   capped at 500 by [`RUNS_LIMIT_CAP`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListScheduledTaskRunsQuery {
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Default limit for [`list_scheduled_task_runs`] when the caller
+/// doesn't supply one.
+pub const DEFAULT_RUNS_LIMIT: u32 = 50;
+
+/// Hard cap on `limit` so a misbehaving client can't blow up memory.
+pub const RUNS_LIMIT_CAP: u32 = 500;
+
+fn invalid_state(state: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "scheduled_task_run_invalid_state_filter",
+            "detail": format!("unknown run state filter: {state:?}"),
+        })),
+    )
+        .into_response()
+}
+
+fn run_not_found(run_id: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": "scheduled_task_run_not_found",
+            "run_id": run_id,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/scheduled-tasks/{id}/runs` -- list the run-history
+/// for a scheduled task.  Tenant-scoped via the standard
+/// [`TenantContext`] extension.
+///
+/// Returns `404 Not Found` when the parent task does not exist (or
+/// belongs to a different tenant -- same response code so cross-tenant
+/// existence is not leaked).
+pub async fn list_scheduled_task_runs(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<ListScheduledTaskRunsQuery>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str();
+
+    // Existence check first so unknown parent ids surface 404, not
+    // an empty list.
+    match store(&state).get_task(tenant_id, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    }
+
+    // Parse the optional state filter.  An unknown tag surfaces as
+    // 400 rather than "no results"; that mirrors how every other
+    // enum-filtered endpoint in this surface behaves.
+    let state_filter = match params.state.as_deref() {
+        Some(s) => match RunState::from_db_str(s) {
+            Some(rs) => Some(rs),
+            None => return invalid_state(s),
+        },
+        None => None,
+    };
+
+    let limit = params.limit.unwrap_or(DEFAULT_RUNS_LIMIT).min(RUNS_LIMIT_CAP);
+
+    match store(&state)
+        .list_runs_filtered(tenant_id, &id, params.since, state_filter, limit)
+        .await
+    {
+        Ok(runs) => {
+            #[derive(Serialize)]
+            struct Body {
+                items: Vec<ScheduledTaskRun>,
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(Body { items: runs }).unwrap()),
+            )
+                .into_response()
+        }
+        Err(e) => db_error(e),
+    }
+}
+
+/// `GET /api/v1/scheduled-tasks/{id}/runs/{run_id}` -- fetch a single
+/// run row.  Returns `404 Not Found` when either the parent task or
+/// the run id is unknown (or belongs to a different tenant).
+pub async fn get_scheduled_task_run(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((id, run_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str();
+
+    // Parent existence: 404 on unknown id (or cross-tenant).
+    match store(&state).get_task(tenant_id, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    }
+
+    match store(&state).get_run(tenant_id, &run_id).await {
+        Ok(Some(run)) => {
+            // Guard against a run row that belongs to a different
+            // task within the same tenant -- the store treats the
+            // (tenant_id, run_id) pair as the lookup key, but the URL
+            // promises the run belongs to `id`.  Mismatch ⇒ 404.
+            if run.scheduled_task_id != id {
+                return run_not_found(&run_id);
+            }
+            (StatusCode::OK, Json(serde_json::to_value(run).unwrap())).into_response()
+        }
+        Ok(None) => run_not_found(&run_id),
+        Err(e) => db_error(e),
     }
 }
 

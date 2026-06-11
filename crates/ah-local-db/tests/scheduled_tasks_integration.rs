@@ -101,6 +101,7 @@ fn sample_run(task: &ScheduledTask, fire_at: DateTime<Utc>, state: RunState) -> 
         target_session_id: None,
         target_task_id: None,
         error: None,
+        skipped_reason: None,
         metadata_json: Some(json!({ "host_id": "host-1" })),
         created_at: fire_at,
     }

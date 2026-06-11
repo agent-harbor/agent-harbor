@@ -54,17 +54,29 @@ async fn main() -> Result<()> {
     let addr = bound.local_addr();
     let server_handle = tokio::spawn(async move {
         if let Err(error) = bound.serve().await {
-            eprintln!("CodeTracer M7 Agent Harbor REST server error: {error}");
+            // Test binary: stderr write is the intended logging channel
+            // (no structured logger is wired up; the orchestrator reads
+            // stderr directly).
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("CodeTracer M7 Agent Harbor REST server error: {error}");
+            }
         }
     });
 
     let base_url = format!("http://{addr}");
-    println!("AGENT_HARBOR_M7_BASE_URL={base_url}");
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("AGENT_HARBOR_M7_BASE_URL={base_url}");
+    }
     std::io::stdout().flush().context("flush Agent Harbor M7 base URL")?;
-    eprintln!(
-        "CodeTracer M7 Agent Harbor REST server listening at {base_url}; scenario={}",
-        scenario_path.display()
-    );
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!(
+            "CodeTracer M7 Agent Harbor REST server listening at {base_url}; scenario={}",
+            scenario_path.display()
+        );
+    }
 
     signal::ctrl_c().await.context("waiting for shutdown signal")?;
     server_handle.abort();

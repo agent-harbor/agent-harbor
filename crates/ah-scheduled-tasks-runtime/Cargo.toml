@@ -36,4 +36,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+serial_test = { version = "3", features = ["file_locks"] }
 tempfile = { workspace = true }

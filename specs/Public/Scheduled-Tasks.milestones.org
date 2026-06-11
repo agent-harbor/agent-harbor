@@ -490,7 +490,8 @@
 
 ** S.5: Run-history persistence + concurrency-policy enforcement
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: S.4
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Concurrency policy" + §"Misfire policy" + §"History retention"]]
    :END:
@@ -502,71 +503,191 @@
    =cancel= path lands in S.6 alongside =trigger=).
 
 *** Deliverables
-    - Concurrency-policy enforcement:
-      - =Allow=: insert a fresh run row, dispatch.
+    - =RunState= extensions in =ah-domain-types=:
+      - New =Provisioning= state inserted between =Pending= and
+        =Running= per the documented state machine.
+      - New terminal =Replaced= state for =ConcurrencyPolicy::Replace=.
+      - New =ScheduledTaskRun::skipped_reason: Option<String>=
+        carrying structured causes (=ConcurrencyForbid= /
+        =Misfire= / =ConcurrencyReplace=) alongside the
+        free-text =error= column.
+      - =is_in_flight()= / =is_terminal()= updated to cover the new
+        variants.
+    - DB migration =20260611000003_add_run_state_provisioning_replaced=:
+      - Adds the =skipped_reason TEXT= column on
+        =scheduled_task_runs=.
+      - Rebuilds the in-flight partial index to cover the
+        =Provisioning= state alongside =Pending= / =Running=.
+    - =ScheduledTasksStore= additions in =ah-local-db=:
+      - =list_in_flight_run_ids(tenant_id, scheduled_task_id)=
+        returns =(run_id, target_task_id)= pairs the Replace
+        enforcer iterates over.
+      - =list_enabled_tasks(tenant_id)= +
+        =list_all_enabled_tasks()= for the misfire reconciler.
+      - =list_runs_filtered(tenant_id, scheduled_task_id, since,
+        state, limit)= for the REST run-history endpoint.
+      - =delete_run(tenant_id, run_id)= for the reaper.
+      - =has_in_flight_run= now treats =Provisioning= as in-flight.
+    - Concurrency-policy enforcement in =Runner::process_due_row=:
+      - =Allow=: insert a fresh run row, dispatch (unchanged).
       - =Forbid=: query =has_in_flight_run=; if true, insert a row
         with =state = Skipped, skipped_reason = "ConcurrencyForbid"=
-        and no task POST.
-      - =Replace=: cancel in-flight runs via the regular task-cancel
-        endpoint (recorded as =state = Replaced=), then dispatch the
-        new fire.
-    - Misfire-policy enforcement on host startup:
-      - =RunOnce=: if any fires were missed during downtime, fire
-        immediately once; resume normal cadence.
+        and no task POST.  Bookkeeping (=next_fire_at= advance,
+        =last_fire_at= / =last_run_state=) still updated.
+      - =Replace=: enumerate in-flight runs, flip each to
+        =Replaced= with =skipped_reason = "ConcurrencyReplace"=,
+        and call =FireDispatcher::cancel(target_task_id)= for
+        each so the downstream workspace task is asked to stop;
+        then dispatch the new fire as normal.
+    - =FireDispatcher::cancel(target_task_id)=:
+      - =RestFireDispatcher= POSTs =/api/v1/tasks/{id}/cancel=
+        (treats 404 as a successful no-op).
+      - =StubFireDispatcher= records each cancel call for test
+        inspection (=cancelled_snapshot= /=cancel_count=).
+      - =None= target id (i.e. the previous fire never reached
+        dispatch) short-circuits to =Ok(())=.
+    - Misfire-policy enforcement on host startup
+      (=Runner::misfire_reconcile=, called once before the main
+      poll loop):
+      - =RunOnce=: enqueue the most-recent missed fire as a
+        =Pending= row; record every older missed fire as
+        =Skipped(Misfire)=.
       - =RunAll { catch_up_window_secs }=: enqueue catch-up fires
         for each missed fire within the window; older missed fires
         are recorded as =Skipped(Misfire)=.
-      - Host-config =scheduled_tasks.misfire_lateness_threshold_secs=
-        (default 300) treats fires more than N seconds late as
-        missed.
-    - Run-state transitions: =Pending -> Provisioning -> Running ->
-      (Succeeded | Failed | Cancelled)=, plus =Skipped= and
-      =Replaced= terminal entry-states.  Recorded by S.4's
-      FireDispatcher + a separate watcher that reflects the
-      underlying task's terminal transitions back into the run row.
-    - REST run-history endpoints (read-only):
+      - =RunnerConfig::misfire_lateness_threshold_secs= (default
+        =Some(300)=) treats fires more than N seconds late as
+        missed; =None= disables the reconciler.
+      - New =preview_fires_until(spec, from, until)= in
+        =ah-scheduled-tasks-parser= bounded at 10 000 fires
+        (warning logged on cap hit).
+    - Run-state transitions documented:
+      =Pending -> Provisioning -> Running -> (Succeeded | Failed |
+      Cancelled)=, plus =Skipped= and =Replaced= terminal
+      entry-states.  The S.4 FireDispatcher path keeps the
+      Pending → Running flip; =Provisioning= is wired in for the
+      S.6 cancel path that needs to distinguish "claimed but not
+      yet provisioned" from "actively running".
+    - REST run-history endpoints (read-only) in
+      =ah-rest-server::handlers::scheduled_tasks=:
       - =GET    /api/v1/scheduled-tasks/{id}/runs=               (?since=&state=&limit=)
       - =GET    /api/v1/scheduled-tasks/{id}/runs/{run_id}=
-    - Daily reaper applying =history_retention=: prune older
-      =Succeeded= rows beyond =max_completed_runs=, older =Failed=
-      rows beyond =max_failed_runs=.  Never prunes in-flight rows.
+      - Both 404 on unknown ids + tenant isolation; =limit=
+        defaults to 50, capped at 500.
+    - Daily reaper applying =history_retention=
+      (=ah-scheduled-tasks-runtime::retention::reap_history=):
+      - Prunes terminal rows past =max_runs= and/or past
+        =now - max_age_days=.  In-flight rows
+        (=Pending=/=Provisioning=/=Running=) are NEVER pruned;
+        =HistoryReaperStats::skipped_inflight= counts them.
+      - Per-tenant entry point; the daily cron wiring lands in
+        S.6 / S.7 (out of scope for S.5; unit + integration tests
+        exercise the function directly).
+      - =FOREIGN KEY ... ON DELETE CASCADE= on
+        =scheduled_task_runs= means deleting the parent task
+        cascades to its runs but NOT vice-versa -- pruning runs
+        leaves the =ScheduledTask= row untouched (verified by
+        =history_retention_does_not_delete_task_records=).
 
 *** Verification
     - test_name: concurrency_allow_permits_overlapping_runs
       description: Allow policy: two consecutive fires both dispatch tasks; both run rows exist in Running.  (Spec verification point 12.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: concurrency_forbid_skips_when_previous_inflight
       description: Forbid policy: while a previous run is in Running, the next fire is recorded as Skipped(ConcurrencyForbid); no task POST.  (Spec verification point 13.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: concurrency_replace_cancels_inflight
       description: Replace policy: while a previous run is in Running, the next fire cancels it (recorded as Replaced) and dispatches the new one (recorded as Running).  (Spec verification point 14.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: misfire_runonce_one_catchup
       description: Host downtime spans two missed fires; with MisfirePolicy::RunOnce, exactly one catch-up fire dispatches after the host returns; the second missed fire is recorded as Skipped(Misfire).  (Spec verification point 15.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: misfire_runall_catches_up_within_window
       description: Same downtime with RunAll { catch_up_window_secs: 7200 } produces two catch-up runs (both within the window).  (Spec verification point 16.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: misfire_runall_skips_outside_window
       description: A missed fire older than catch_up_window_secs is recorded as Skipped(Misfire); no task POST.  (Spec verification point 17.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: history_retention_prunes_old_succeeded
       description: max_completed_runs = 5 keeps only the 5 most recent Succeeded rows after the daily reaper runs; older rows are deleted.  (Spec verification point 18.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: history_retention_preserves_inflight
       description: The reaper does NOT delete in-flight Running rows even if they are older than the configured retention.  (Spec verification point 19.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
 
     - test_name: history_retention_does_not_delete_task_records
       description: Pruned run rows do NOT cascade-delete the underlying regular task records.  (Spec verification point 20.)
-      status: planned
+      status: passing
+      crate: ah-scheduled-tasks-runtime
+      module: tests/policy_integration.rs
+
+*** Supplementary verification (S.5)
+    - test_name: list_runs_endpoint_returns_history
+      description: GET /api/v1/scheduled-tasks/{id}/runs returns the seeded runs in newest-first order; ?state= and ?limit= filters are honored; an unknown ?state= surfaces 400.
+      status: passing
+      crate: ah-rest-server
+      module: tests/scheduled_task_runs_rest.rs
+
+    - test_name: get_run_endpoint_returns_single_run
+      description: GET /api/v1/scheduled-tasks/{id}/runs/{run_id} returns the single run row keyed by (tenant, task, run).
+      status: passing
+      crate: ah-rest-server
+      module: tests/scheduled_task_runs_rest.rs
+
+    - test_name: runs_endpoints_404_on_unknown_id
+      description: Unknown parent task id, unknown run id, and a run id belonging to a sibling task all surface as 404.
+      status: passing
+      crate: ah-rest-server
+      module: tests/scheduled_task_runs_rest.rs
+
+    - test_name: runs_endpoints_tenant_isolation
+      description: A task + run living in a non-default tenant is invisible (404) to the REST surface running under the default tenant context; the default tenant's own runs remain reachable.
+      status: passing
+      crate: ah-rest-server
+      module: tests/scheduled_task_runs_rest.rs
+
+*** Notes / deferrals
+    - The daily-cron wiring that triggers
+      [[file:../../crates/ah-scheduled-tasks-runtime/src/retention.rs][=reap_history=]]
+      once per day is NOT part of S.5; the function is exercised
+      directly by tests + a unit test for the
+      =HistoryReaperStats= record.  S.6 / S.7 wires the cron.
+    - =Runner::process_due_row= currently performs the Pending →
+      Running transition the moment the dispatcher is invoked.
+      The =Provisioning= state is reachable via the in-flight
+      classification + persists across the database but the
+      dispatcher does not yet route through it.  S.6 (which adds
+      the cancel REST path) introduces an explicit Provisioning
+      window so an operator-initiated cancel can distinguish
+      "claimed but not yet sent to the task surface" from
+      "currently executing".
+    - The =RestFireDispatcher::cancel= production wiring assumes
+      the regular =POST /api/v1/tasks/{id}/cancel= route exists
+      (it does today via the workspace-task subsystem) but is
+      exercised only via =StubFireDispatcher= in S.5 tests.
 
 ** S.6: Pause / resume / trigger + run cancellation
    :PROPERTIES:

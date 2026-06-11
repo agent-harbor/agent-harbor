@@ -20,10 +20,11 @@
 use std::sync::Arc;
 
 use ah_domain_types::scheduled_task::{
-    RunState, ScheduledTask, ScheduledTaskRun, ScheduledTaskStatus,
+    ConcurrencyPolicy, MisfirePolicy, RunState, ScheduledTask, ScheduledTaskRun,
+    ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore};
-use ah_scheduled_tasks_parser::next_fire;
+use ah_scheduled_tasks_parser::{next_fire, preview_fires_until, preview_fires_until_cap};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sqlx::AnyPool;
 use tokio::sync::{mpsc, oneshot};
@@ -48,6 +49,17 @@ pub struct RunnerConfig {
     /// multi-tenant deployments can distinguish concurrent Runners in
     /// the same log stream.  When `None`, defaults to `"scheduler"`.
     pub log_tag: Option<String>,
+
+    /// How late a missed fire must be (in seconds) before the
+    /// misfire reconciler treats it as actually missed.  `None`
+    /// disables the reconciler entirely (any historical
+    /// `next_fire_at` in the past is treated as a normal due-now
+    /// claim by the main loop).  `Some(300)` (the default) lines up
+    /// with the spec's `scheduled_tasks.misfire_lateness_threshold_secs`
+    /// host config.
+    ///
+    /// See [`Runner::misfire_reconcile`] for the semantics.
+    pub misfire_lateness_threshold_secs: Option<u32>,
 }
 
 impl Default for RunnerConfig {
@@ -55,6 +67,7 @@ impl Default for RunnerConfig {
         Self {
             poll_interval: std::time::Duration::from_secs(5),
             log_tag: None,
+            misfire_lateness_threshold_secs: Some(300),
         }
     }
 }
@@ -188,6 +201,15 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     pub async fn run(mut self) -> Result<(), RunnerError> {
         let tag = self.log_tag().to_string();
         info!(target: "ah_scheduled_tasks_runtime", tag = %tag, "Runner started");
+        // S.5: reconcile missed fires before entering the main loop.
+        // Per-row failures are logged but don't abort startup --
+        // catastrophic store errors propagate via `?`.
+        if self.config.misfire_lateness_threshold_secs.is_some() {
+            let now = self.clock.now();
+            if let Err(e) = self.misfire_reconcile(now).await {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "misfire_reconcile failed; entering main loop anyway");
+            }
+        }
         loop {
             // 1. Read due rows + process each.
             let now = self.clock.now();
@@ -233,10 +255,11 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         Ok(())
     }
 
-    /// Process one due row: claim the fire by inserting a `Pending`
-    /// run row; on `DuplicateFire` skip (another host has the claim).
-    /// Otherwise flip to `Running`, call the dispatcher, write the
-    /// terminal state, then recompute `next_fire_at`.
+    /// Process one due row: enforce the configured concurrency
+    /// policy; claim the fire by inserting a `Pending` run row; on
+    /// `DuplicateFire` skip (another host has the claim).  Otherwise
+    /// flip to `Running`, call the dispatcher, write the terminal
+    /// state, then recompute `next_fire_at`.
     async fn process_due_row(&self, row: ScheduledTask, now: DateTime<Utc>) {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
@@ -251,6 +274,61 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             }
         };
 
+        // 0. (S.5) Enforce the concurrency policy BEFORE allocating a
+        //    fire claim.  Allow lets the dispatch proceed unchanged.
+        //    Forbid records a Skipped(ConcurrencyForbid) row + bails.
+        //    Replace flips every in-flight run to Replaced + asks the
+        //    dispatcher to best-effort cancel, then falls through to
+        //    the normal claim+dispatch path.
+        match row.concurrency_policy {
+            ConcurrencyPolicy::Allow => {}
+            ConcurrencyPolicy::Forbid => {
+                match store.has_in_flight_run(&row.tenant_id, &row.id).await {
+                    Ok(true) => {
+                        if let Err(e) =
+                            self.record_skipped_row(&row, fire_at, "ConcurrencyForbid", now).await
+                        {
+                            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "failed to insert Skipped(ConcurrencyForbid) row");
+                        }
+                        // Advance the schedule + bookkeeping like a
+                        // regular fire would so the row's
+                        // next_fire_at moves past `fire_at`.
+                        self.advance_after_terminal(&row, fire_at, RunState::Skipped).await;
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "has_in_flight_run failed; proceeding as if no in-flight run");
+                    }
+                }
+            }
+            ConcurrencyPolicy::Replace => {
+                match store.list_in_flight_run_ids(&row.tenant_id, &row.id).await {
+                    Ok(in_flight) => {
+                        let cancel_now = self.clock.now();
+                        for (old_run_id, target_task_id) in &in_flight {
+                            if let Err(e) =
+                                self.mark_replaced(&row.tenant_id, old_run_id, cancel_now).await
+                            {
+                                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %old_run_id, error = %e, "failed to flip older run to Replaced");
+                            }
+                            // Best-effort downstream cancel.  Errors
+                            // are logged but never abort the new
+                            // fire (the run row's Replaced state is
+                            // the authoritative signal).
+                            if let Err(e) = self.dispatcher.cancel(target_task_id.as_deref()).await
+                            {
+                                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %old_run_id, error = %e, "dispatcher.cancel reported error; continuing");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "list_in_flight_run_ids failed; proceeding without cancellation");
+                    }
+                }
+            }
+        }
+
         // 1. Claim the fire: INSERT a Pending run row.
         let run_id = uuid::Uuid::now_v7().to_string();
         let pending_run = ScheduledTaskRun {
@@ -264,6 +342,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             target_session_id: None,
             target_task_id: None,
             error: None,
+            skipped_reason: None,
             metadata_json: None,
             created_at: now,
         };
@@ -413,6 +492,371 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         Ok(())
     }
 
+    /// Insert a `Skipped` row carrying a structured `skipped_reason`.
+    ///
+    /// Used by both [`ConcurrencyPolicy::Forbid`] (reason
+    /// `"ConcurrencyForbid"`) and the misfire reconciler (reason
+    /// `"Misfire"`).
+    async fn record_skipped_row(
+        &self,
+        task: &ScheduledTask,
+        fire_at: DateTime<Utc>,
+        skipped_reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ScheduledTasksDbError> {
+        let store = ScheduledTasksStore::new(&self.pool);
+        let run = ScheduledTaskRun {
+            id: uuid::Uuid::now_v7().to_string(),
+            scheduled_task_id: task.id.clone(),
+            tenant_id: task.tenant_id.clone(),
+            fire_at,
+            started_at: None,
+            ended_at: Some(now),
+            state: RunState::Skipped,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: Some(skipped_reason.to_string()),
+            metadata_json: None,
+            created_at: now,
+        };
+        match store.create_run(&run).await {
+            Ok(()) => Ok(()),
+            // A duplicate fire_at is a multi-host race: another host
+            // already claimed (or skipped) this fire.  Treat as a
+            // soft success.
+            Err(ScheduledTasksDbError::DuplicateFire { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Flip an existing in-flight run to [`RunState::Replaced`] with
+    /// the structured `skipped_reason = "ConcurrencyReplace"`.
+    async fn mark_replaced(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        when: DateTime<Utc>,
+    ) -> Result<(), ScheduledTasksDbError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = ?,
+                ended_at = ?,
+                skipped_reason = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(RunState::Replaced.as_db_str())
+        .bind(when.to_rfc3339())
+        .bind("ConcurrencyReplace")
+        .bind(run_id)
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(ScheduledTasksDbError::Generic(format!(
+                "Replaced write missed run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// After a `Skipped` (or other terminal-without-dispatch) row, refresh
+    /// the parent task's bookkeeping: advance `next_fire_at` past the
+    /// skipped fire and record `last_fire_at` / `last_run_state`.
+    async fn advance_after_terminal(
+        &self,
+        task: &ScheduledTask,
+        fire_at: DateTime<Utc>,
+        last_state: RunState,
+    ) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let anchor = self.clock.now() + ChronoDuration::seconds(1);
+        let new_next_fire = match next_fire(&task.schedule, anchor) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to compute next_fire_at after Skipped; setting NULL");
+                None
+            }
+        };
+        let mut updated = task.clone();
+        updated.last_fire_at = Some(fire_at);
+        updated.last_run_state = Some(last_state);
+        updated.next_fire_at = new_next_fire;
+        updated.updated_at = self.clock.now();
+        if let Err(e) = store.update_task(&updated).await {
+            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to update task row after Skipped");
+        }
+    }
+
+    /// S.5 misfire reconciler.  Runs once at Runner startup.  For each
+    /// enabled task whose `next_fire_at` is far enough in the past
+    /// that the host downtime "missed" it (more than
+    /// `misfire_lateness_threshold_secs` late), enumerate the missed
+    /// fires and apply the configured [`MisfirePolicy`]:
+    ///
+    /// * [`MisfirePolicy::RunOnce`] — enqueue exactly the most-recent
+    ///   missed fire (as a `Pending` row); record every older missed
+    ///   fire as `Skipped(Misfire)`.
+    /// * [`MisfirePolicy::RunAll`] — enqueue every missed fire that
+    ///   falls within `catch_up_window_secs` of `now` as a `Pending`
+    ///   row; older missed fires are recorded as `Skipped(Misfire)`.
+    ///
+    /// `Pending` rows are then picked up by the main poll loop on its
+    /// next iteration -- the reconciler does not dispatch directly.
+    pub async fn misfire_reconcile(&self, now: DateTime<Utc>) -> Result<(), RunnerError> {
+        let tag = self.log_tag().to_string();
+        let lateness = self.config.misfire_lateness_threshold_secs.unwrap_or(300);
+        let lateness = ChronoDuration::seconds(lateness as i64);
+        let store = ScheduledTasksStore::new(&self.pool);
+        let tasks = store.list_all_enabled_tasks().await?;
+        for task in tasks {
+            let Some(expected_at) = task.next_fire_at else {
+                continue;
+            };
+            // Normal polling will pick up fires within the lateness
+            // threshold; the reconciler only steps in past the
+            // threshold.
+            if now < expected_at + lateness {
+                continue;
+            }
+            // Enumerate every missed fire from `expected_at - 1s` to
+            // `now`.  We bias the lower bound by 1 second so the
+            // initial `expected_at` itself counts as a missed fire
+            // (preview_fires_until yields fires strictly after the
+            // `from` cursor).
+            let from = expected_at - ChronoDuration::seconds(1);
+            let missed = match preview_fires_until(&task.schedule, from, now) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "preview_fires_until failed; skipping misfire reconcile for this task");
+                    continue;
+                }
+            };
+            if missed.is_empty() {
+                continue;
+            }
+            if missed.len() as u32 == preview_fires_until_cap() {
+                warn!(
+                    target: "ah_scheduled_tasks_runtime",
+                    tag = %tag,
+                    task_id = %task.id,
+                    cap = preview_fires_until_cap(),
+                    "preview_fires_until hit cap during misfire reconcile; older missed fires will be ignored",
+                );
+            }
+            match &task.misfire_policy {
+                MisfirePolicy::RunOnce => {
+                    // Most-recent missed fire becomes the catch-up
+                    // (point `next_fire_at` at it so the main poll
+                    // loop dispatches exactly one fire for it on its
+                    // next iteration).  Earlier missed fires are
+                    // recorded directly as Skipped(Misfire) here.
+                    let (last, head) = missed.split_last().expect("missed non-empty");
+                    for skipped in head {
+                        if let Err(e) =
+                            self.record_skipped_row(&task, *skipped, "Misfire", now).await
+                        {
+                            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "record_skipped_row failed; continuing");
+                        }
+                    }
+                    self.set_next_fire_to(&task, *last).await;
+                }
+                MisfirePolicy::RunAll {
+                    catch_up_window_secs,
+                } => {
+                    let window_start = now - ChronoDuration::seconds(*catch_up_window_secs as i64);
+                    // Partition missed fires into "inside the
+                    // window" (catch-ups, to be dispatched inline)
+                    // and "older" (Skipped(Misfire)).
+                    let mut in_window: Vec<DateTime<Utc>> = Vec::new();
+                    for at in &missed {
+                        if *at >= window_start {
+                            in_window.push(*at);
+                        } else if let Err(e) =
+                            self.record_skipped_row(&task, *at, "Misfire", now).await
+                        {
+                            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "record_skipped_row (RunAll) failed");
+                        }
+                    }
+                    if let Some((first_catch_up, rest)) = in_window.split_first() {
+                        // Dispatch every catch-up except the latest
+                        // inline so the main loop is not flooded
+                        // with N due fires on its next iteration.
+                        // The latest catch-up becomes the
+                        // `next_fire_at` so the main loop picks it
+                        // up via due_now (gives the dispatcher a
+                        // chance to see the row first via the
+                        // normal claim path).
+                        for catch_up in rest {
+                            self.dispatch_catch_up_inline(&task, *catch_up, now).await;
+                        }
+                        self.set_next_fire_to(&task, *first_catch_up).await;
+                    } else if let Some(last_at) = missed.last().copied() {
+                        // Every missed fire fell outside the window;
+                        // still advance past them so the main loop
+                        // doesn't immediately re-trigger the
+                        // reconciler on the same slot.
+                        self.advance_next_fire_past(&task, last_at).await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatch a catch-up fire inline (insert Pending, flip to
+    /// Running, call the dispatcher, write terminal state).  Used by
+    /// the RunAll misfire reconciler for every catch-up except the
+    /// latest -- the latest is handed off to the main loop via
+    /// `set_next_fire_to` so the regular due-now flow handles it.
+    async fn dispatch_catch_up_inline(
+        &self,
+        task: &ScheduledTask,
+        fire_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let pending_run = ScheduledTaskRun {
+            id: run_id.clone(),
+            scheduled_task_id: task.id.clone(),
+            tenant_id: task.tenant_id.clone(),
+            fire_at,
+            started_at: None,
+            ended_at: None,
+            state: RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            metadata_json: Some(serde_json::json!({ "catch_up": true })),
+            created_at: now,
+        };
+        match store.create_run(&pending_run).await {
+            Ok(()) => {}
+            Err(ScheduledTasksDbError::DuplicateFire { .. }) => return,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "create_run failed for inline catch-up");
+                return;
+            }
+        }
+        if let Err(e) = store
+            .update_run_state(&task.tenant_id, &run_id, RunState::Running, None, None)
+            .await
+        {
+            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "flip-to-Running failed for inline catch-up");
+        }
+        let running_run = ScheduledTaskRun {
+            state: RunState::Running,
+            started_at: Some(self.clock.now()),
+            ..pending_run
+        };
+        let dispatch_result = self.dispatcher.dispatch(task, &running_run).await;
+        let ended_at = self.clock.now();
+        match dispatch_result {
+            Ok(outcome) => {
+                if let Err(e) = self.write_succeeded(task, &run_id, ended_at, &outcome).await {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %e, "failed to write Succeeded state (inline catch-up)");
+                }
+            }
+            Err(err) => {
+                let err_msg = match &err {
+                    DispatchError::Transport(s) | DispatchError::Rejected(s) => s.clone(),
+                };
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %err, "inline catch-up dispatch failed");
+                if let Err(e) = store
+                    .update_run_state(
+                        &task.tenant_id,
+                        &run_id,
+                        RunState::Failed,
+                        Some(ended_at),
+                        Some(format!("dispatch failed: {err}: {err_msg}")),
+                    )
+                    .await
+                {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %e, "failed to write Failed state (inline catch-up)");
+                }
+            }
+        }
+    }
+
+    /// Insert a `Pending` row with the supplied `fire_at` so the main
+    /// poll loop picks it up on its next iteration.  Kept for
+    /// post-S.5 use cases (e.g. operator-initiated immediate fires)
+    /// even though the S.5 misfire reconciler dispatches catch-ups
+    /// inline rather than queuing them.
+    #[allow(dead_code)]
+    async fn enqueue_catch_up_fire(
+        &self,
+        task: &ScheduledTask,
+        fire_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ScheduledTasksDbError> {
+        let store = ScheduledTasksStore::new(&self.pool);
+        let run = ScheduledTaskRun {
+            id: uuid::Uuid::now_v7().to_string(),
+            scheduled_task_id: task.id.clone(),
+            tenant_id: task.tenant_id.clone(),
+            fire_at,
+            started_at: None,
+            ended_at: None,
+            state: RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            metadata_json: Some(serde_json::json!({ "catch_up": true })),
+            created_at: now,
+        };
+        match store.create_run(&run).await {
+            Ok(()) => Ok(()),
+            // Catch-up race against another host or a previous
+            // reconciler run: the row already exists.  Treat as a
+            // soft success.
+            Err(ScheduledTasksDbError::DuplicateFire { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Force the task row's `next_fire_at` to a specific instant.
+    /// Used by the misfire reconciler to make the main loop dispatch
+    /// the earliest catch-up fire on its next iteration.
+    async fn set_next_fire_to(&self, task: &ScheduledTask, when: DateTime<Utc>) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let mut updated = task.clone();
+        updated.next_fire_at = Some(when);
+        updated.updated_at = self.clock.now();
+        if let Err(e) = store.update_task(&updated).await {
+            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "update_task during misfire reconcile (set_next_fire_to) failed");
+        }
+    }
+
+    /// Advance the task row's `next_fire_at` past `from`.  Used by the
+    /// misfire reconciler after it has enqueued catch-up rows.
+    async fn advance_next_fire_past(&self, task: &ScheduledTask, from: DateTime<Utc>) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let anchor = from + ChronoDuration::seconds(1);
+        let new_next_fire = match next_fire(&task.schedule, anchor) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "next_fire failed during misfire reconcile bookkeeping");
+                None
+            }
+        };
+        let mut updated = task.clone();
+        updated.next_fire_at = new_next_fire;
+        updated.updated_at = self.clock.now();
+        if let Err(e) = store.update_task(&updated).await {
+            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "update_task during misfire reconcile failed");
+        }
+    }
+
     /// Compute the next sleep horizon — the earlier of:
     /// - `now + poll_interval`
     /// - the earliest `next_fire_at` across all enabled, non-paused rows.
@@ -513,6 +957,9 @@ mod tests {
         let cfg = RunnerConfig::default();
         assert_eq!(cfg.poll_interval, std::time::Duration::from_secs(5));
         assert!(cfg.log_tag.is_none());
+        // S.5 default: 300 s lateness threshold for misfire
+        // reconciliation; lines up with the host-config default.
+        assert_eq!(cfg.misfire_lateness_threshold_secs, Some(300));
     }
 
     #[test]

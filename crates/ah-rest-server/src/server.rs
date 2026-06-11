@@ -286,6 +286,7 @@ impl Server {
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
                 log_tag: Some("scheduled-tasks-runner".to_string()),
+                misfire_lateness_threshold_secs: Some(300),
             };
             let (runner, handle) =
                 ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
@@ -1090,6 +1091,16 @@ impl Server {
             .route(
                 "/scheduled-tasks/:id/next-fires",
                 get(handlers::scheduled_tasks::next_fires),
+            )
+            // S.5: read-only run-history endpoints.  Register before
+            // /:id so axum's matcher routes the longer literal first.
+            .route(
+                "/scheduled-tasks/:id/runs",
+                get(handlers::scheduled_tasks::list_scheduled_task_runs),
+            )
+            .route(
+                "/scheduled-tasks/:id/runs/:run_id",
+                get(handlers::scheduled_tasks::get_scheduled_task_run),
             )
             .route(
                 "/scheduled-tasks",

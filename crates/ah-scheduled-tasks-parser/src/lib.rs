@@ -40,4 +40,4 @@ pub mod rrule;
 
 pub use error::{ParseError, ScheduleError};
 pub use jitter::apply_jitter;
-pub use next_fire::{next_fire, preview_fires};
+pub use next_fire::{next_fire, preview_fires, preview_fires_until, preview_fires_until_cap};

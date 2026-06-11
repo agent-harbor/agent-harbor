@@ -24,6 +24,7 @@ use ah_scheduled_tasks_runtime::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::json;
+use serial_test::file_serial;
 use std::time::Duration as StdDuration;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -84,6 +85,8 @@ fn fast_poll_config() -> RunnerConfig {
     RunnerConfig {
         poll_interval: StdDuration::from_millis(50),
         log_tag: Some("test".to_string()),
+        // S.4 tests don't exercise the misfire reconciler.
+        misfire_lateness_threshold_secs: None,
     }
 }
 
@@ -127,6 +130,7 @@ where
 /// S.4 verification 1: A scheduled task with `next_fire_at = T` fires
 /// within one poll-interval of T once the clock advances past T.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn scheduler_fires_at_next_fire_at() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
@@ -174,6 +178,7 @@ async fn scheduler_fires_at_next_fire_at() {
 /// S.4 verification 2: After a fire, the store's `next_fire_at` advances
 /// to the next match of the schedule (verified for cron + interval + rrule).
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn scheduler_recomputes_next_fire_after_each_fire() {
     // Three sub-cases: interval, cron, rrule.  Each runs independently
     // with its own DB so a per-row hop is observable end-to-end.
@@ -257,6 +262,7 @@ async fn scheduler_recomputes_next_fire_after_each_fire() {
 /// S.4 verification 3: A paused row is not returned by `due_now` even
 /// when `next_fire_at <= now`; resume re-enables firing.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn scheduler_honors_pause_flag() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
@@ -309,6 +315,7 @@ async fn scheduler_honors_pause_flag() {
 /// runtime so the new fire is honored without waiting for the next
 /// poll interval.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn scheduler_handles_wakeup_on_patch() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
@@ -333,6 +340,7 @@ async fn scheduler_handles_wakeup_on_patch() {
     let cfg = RunnerConfig {
         poll_interval: StdDuration::from_secs(30),
         log_tag: Some("wakeup".to_string()),
+        misfire_lateness_threshold_secs: None,
     };
     let (runner, handle) = Runner::new(db.pool().clone(), clock.clone(), dispatcher.clone(), cfg);
     let wakeup_tx = handle.wakeup_tx;
@@ -367,6 +375,7 @@ async fn scheduler_handles_wakeup_on_patch() {
 /// `scheduled_task_runs` fails the UNIQUE `(scheduled_task_id, fire_at)`
 /// constraint and is logged as "claimed by another host".
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn multi_host_dedup_via_unique_index() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
@@ -434,6 +443,7 @@ async fn multi_host_dedup_via_unique_index() {
 /// Shutdown signal is honored: the run() future resolves Ok within a
 /// short time of receiving `()` on `shutdown_tx`.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn runner_shutdown_signal_is_respected() {
     let (db, _dir) = fresh_db().await;
     let clock = StubClock::new(t0());
@@ -453,6 +463,7 @@ async fn runner_shutdown_signal_is_respected() {
 
 /// Runner continues processing fires after a dispatch error.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn runner_continues_after_dispatch_error() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
@@ -517,6 +528,7 @@ async fn runner_continues_after_dispatch_error() {
 /// The Runner's claim + `last_fire_at` advance must prevent the same
 /// row from being re-dispatched on the very next poll tick.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn runner_does_not_double_fire_within_one_poll_interval() {
     let (db, _dir) = fresh_db().await;
     let store = ScheduledTasksStore::new(db.pool());
@@ -564,6 +576,7 @@ async fn runner_does_not_double_fire_within_one_poll_interval() {
 /// The RunnerHandle returned by `Runner::new` carries channels the
 /// caller can wire into AppState.
 #[tokio::test]
+#[file_serial(scheduled_tasks_runtime)]
 async fn runner_new_returns_handle_with_channels() {
     let (db, _dir) = fresh_db().await;
     let clock = StubClock::new(t0());

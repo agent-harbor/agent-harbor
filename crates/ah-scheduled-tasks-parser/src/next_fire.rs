@@ -38,6 +38,23 @@ use crate::rrule::RRuleSpec;
 
 const PREVIEW_FIRES_CAP: u32 = 100;
 
+/// Hard cap on the number of fires
+/// [`preview_fires_until`] will enumerate before giving up.
+///
+/// Used by the S.5 misfire reconciler to bound work when a tenant
+/// returns from a very long host downtime against a high-cadence
+/// schedule.  The reconciler treats hitting this cap as a degenerate
+/// configuration (per-minute schedule + multi-day outage) and logs a
+/// warning; in that case it falls back to the
+/// [`MisfirePolicy::RunOnce`] semantics (the most-recent missed fire
+/// is enqueued, older ones recorded as Skipped(Misfire)).
+const PREVIEW_FIRES_UNTIL_CAP: u32 = 10_000;
+
+/// Cap honored by [`preview_fires_until`].
+pub const fn preview_fires_until_cap() -> u32 {
+    PREVIEW_FIRES_UNTIL_CAP
+}
+
 /// Cap honored by [`preview_fires`].  Exported so REST handlers can
 /// expose it.
 pub const fn preview_fires_cap() -> u32 {
@@ -106,6 +123,47 @@ pub fn preview_fires(
             Ok(fire) => {
                 // Advance the cursor strictly past the new fire so
                 // the next iteration finds the following one.
+                cursor = fire;
+                out.push(fire);
+            }
+            Err(ScheduleError::Exhausted) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Enumerate every fire in `(from, until]` for the given schedule.
+///
+/// Used by the S.5 misfire reconciler to compute the set of fires the
+/// host missed while it was down.  `from` is the most recent
+/// `next_fire_at` recorded on the task row; `until` is `now`.
+///
+/// Capped at [`preview_fires_until_cap`] to bound work on pathological
+/// host-downtime-vs-high-cadence combinations.  When the cap is hit
+/// the result is truncated and the caller (the reconciler) treats it
+/// as a soft warning -- it still has enough fires to apply RunOnce
+/// semantics (the most recent missed fire) or to seed the catch-up
+/// queue under RunAll.
+///
+/// Returns an empty Vec when `from >= until`.
+pub fn preview_fires_until(
+    spec: &ScheduleSpec,
+    from: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> Result<Vec<DateTime<Utc>>, ScheduleError> {
+    if from >= until {
+        return Ok(Vec::new());
+    }
+    let cap = PREVIEW_FIRES_UNTIL_CAP as usize;
+    let mut out = Vec::new();
+    let mut cursor = from;
+    while out.len() < cap {
+        match next_fire(spec, cursor) {
+            Ok(fire) => {
+                if fire > until {
+                    break;
+                }
                 cursor = fire;
                 out.push(fire);
             }
@@ -245,6 +303,41 @@ mod tests {
         let cursor = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let fire = next_fire(&spec, cursor).unwrap();
         assert_eq!(fire, Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn preview_fires_until_enumerates_missed_fires() {
+        // Hourly interval with from=00:30 and until=04:00 yields
+        // 01:00, 02:00, 03:00, 04:00 -- 4 fires, all strictly after
+        // `from` and at most `until`.
+        let spec = interval_spec(3600);
+        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 30, 0).unwrap();
+        let until = Utc.with_ymd_and_hms(2026, 1, 1, 4, 0, 0).unwrap();
+        let fires = preview_fires_until(&spec, from, until).unwrap();
+        assert_eq!(fires.len(), 4);
+        assert_eq!(fires[0], Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap());
+        assert_eq!(fires[3], Utc.with_ymd_and_hms(2026, 1, 1, 4, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn preview_fires_until_returns_empty_when_from_ge_until() {
+        let spec = interval_spec(3600);
+        let from = Utc.with_ymd_and_hms(2026, 1, 1, 5, 0, 0).unwrap();
+        let until = Utc.with_ymd_and_hms(2026, 1, 1, 4, 0, 0).unwrap();
+        let fires = preview_fires_until(&spec, from, until).unwrap();
+        assert!(fires.is_empty());
+    }
+
+    #[test]
+    fn preview_fires_until_caps_at_ten_thousand() {
+        // Per-second cadence over a 1-day window would yield 86400
+        // fires; the cap clamps it to 10000.  Use a 5-second cadence
+        // to keep the test fast (17280 raw fires in 24h).
+        let spec = interval_spec(5);
+        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let until = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+        let fires = preview_fires_until(&spec, from, until).unwrap();
+        assert_eq!(fires.len(), preview_fires_until_cap() as usize);
     }
 
     #[test]

@@ -123,6 +123,33 @@ pub trait FireDispatcher: Send + Sync + 'static {
         task: &ScheduledTask,
         run: &ScheduledTaskRun,
     ) -> Result<DispatchOutcome, DispatchError>;
+
+    /// Best-effort cancellation of the downstream workspace task or
+    /// session a previous fire created.  Used by
+    /// [`ah_domain_types::scheduled_task::ConcurrencyPolicy::Replace`]
+    /// enforcement (S.5): when a new fire arrives while a previous
+    /// run is still in-flight, the Runner flips the older run row to
+    /// [`ah_domain_types::scheduled_task::RunState::Replaced`] and
+    /// asks the dispatcher to cancel the downstream task.
+    ///
+    /// Semantics:
+    ///
+    /// * The production [`RestFireDispatcher`] POSTs
+    ///   `/api/v1/tasks/{id}/cancel`; a 404 (the task already finished)
+    ///   is treated as a successful no-op.
+    /// * Stub implementations record the request for test inspection
+    ///   and return `Ok(())`.
+    /// * `target_task_id` is `None` when the previous fire was claimed
+    ///   but had not yet reached dispatch (state = `Pending`); in that
+    ///   case the implementation returns `Ok(())` without contacting
+    ///   the regular task surface.
+    ///
+    /// The default implementation is a no-op so existing dispatcher
+    /// impls don't break source compatibility; callers that need
+    /// cancellation semantics override it explicitly.
+    async fn cancel(&self, _target_task_id: Option<&str>) -> Result<(), DispatchError> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -269,6 +296,34 @@ impl FireDispatcher for RestFireDispatcher {
                 inbound_payload_json,
             } => self.dispatch_delegated_inbound(agent_id, scope_key, inbound_payload_json).await,
         }
+    }
+
+    async fn cancel(&self, target_task_id: Option<&str>) -> Result<(), DispatchError> {
+        let Some(id) = target_task_id else {
+            // The previous fire was claimed but never reached dispatch
+            // (state = Pending).  No downstream task exists yet; the
+            // Runner's flip-to-Replaced is sufficient on its own.
+            return Ok(());
+        };
+        let url = format!("{}/tasks/{id}/cancel", self.base_url);
+        let builder = self.http_client.post(&url);
+        let response = self
+            .attach_auth(builder)
+            .send()
+            .await
+            .map_err(|e| DispatchError::Transport(format!("POST {url} failed: {e}")))?;
+        let status = response.status();
+        // 404 means the regular task already terminated (or never
+        // existed).  Treat as a successful no-op since the
+        // `ConcurrencyPolicy::Replace` enforcer doesn't care about the
+        // downstream task once the run row is marked Replaced.
+        if status == reqwest::StatusCode::NOT_FOUND || status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(DispatchError::Rejected(format!(
+            "POST {url} returned {status}: {body}"
+        )))
     }
 }
 

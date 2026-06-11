@@ -334,12 +334,12 @@ impl<'a> ScheduledTasksStore<'a> {
                 id, scheduled_task_id, tenant_id, fire_at,
                 started_at, ended_at, state,
                 target_session_id, target_task_id,
-                error, metadata_json, created_at
+                error, skipped_reason, metadata_json, created_at
             ) VALUES (
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?,
-                ?, ?, ?
+                ?, ?, ?, ?
             )
             "#,
         )
@@ -353,6 +353,7 @@ impl<'a> ScheduledTasksStore<'a> {
         .bind(run.target_session_id.as_deref())
         .bind(run.target_task_id.as_deref())
         .bind(run.error.as_deref())
+        .bind(run.skipped_reason.as_deref())
         .bind(metadata_json)
         .bind(run.created_at.to_rfc3339())
         .execute(self.pool)
@@ -406,7 +407,7 @@ impl<'a> ScheduledTasksStore<'a> {
             SELECT id, scheduled_task_id, tenant_id, fire_at,
                    started_at, ended_at, state,
                    target_session_id, target_task_id,
-                   error, metadata_json, created_at
+                   error, skipped_reason, metadata_json, created_at
             FROM scheduled_task_runs
             WHERE tenant_id = ? AND scheduled_task_id = ?
             ORDER BY fire_at DESC, id DESC
@@ -484,8 +485,9 @@ impl<'a> ScheduledTasksStore<'a> {
         rows.iter().map(map_task_row).collect()
     }
 
-    /// True if any run for this task is in state [`RunState::Pending`]
-    /// or [`RunState::Running`].  Used by
+    /// True if any run for this task is in an in-flight state
+    /// ([`RunState::Pending`], [`RunState::Provisioning`], or
+    /// [`RunState::Running`]).  Used by
     /// [`ConcurrencyPolicy::Forbid`] / [`ConcurrencyPolicy::Replace`]
     /// enforcement (S.5).
     pub async fn has_in_flight_run(
@@ -499,7 +501,7 @@ impl<'a> ScheduledTasksStore<'a> {
             SELECT COUNT(*) AS cnt
             FROM scheduled_task_runs
             WHERE tenant_id = ? AND scheduled_task_id = ?
-              AND state IN ('Pending', 'Running')
+              AND state IN ('Pending', 'Provisioning', 'Running')
             "#,
         )
         .bind(tenant_id)
@@ -508,6 +510,150 @@ impl<'a> ScheduledTasksStore<'a> {
         .await?;
         let cnt: i64 = row.try_get("cnt")?;
         Ok(cnt > 0)
+    }
+
+    /// Return the ids + workspace-task ids of all in-flight runs for a
+    /// scheduled task.  The workspace-task id is the
+    /// [`ScheduledTaskRun::target_task_id`] populated by the
+    /// [`crate::FireDispatcher`] when it forwards the fire to the
+    /// regular `/api/v1/tasks` pipeline; for runs that haven't reached
+    /// dispatch yet (state = `Pending`) it is `None`.
+    ///
+    /// Used by [`ConcurrencyPolicy::Replace`] enforcement (S.5) to
+    /// flip the older rows to [`RunState::Replaced`] + ask the
+    /// dispatcher to best-effort cancel the regular task.
+    pub async fn list_in_flight_run_ids(
+        &self,
+        tenant_id: &str,
+        scheduled_task_id: &str,
+    ) -> Result<Vec<(ScheduledTaskRunId, Option<String>)>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let rows = sqlx::query(
+            r#"
+            SELECT id, target_task_id
+            FROM scheduled_task_runs
+            WHERE tenant_id = ? AND scheduled_task_id = ?
+              AND state IN ('Pending', 'Provisioning', 'Running')
+            ORDER BY fire_at ASC, id ASC
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(scheduled_task_id)
+        .fetch_all(self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let target_task_id: Option<String> = row.try_get("target_task_id")?;
+            out.push((id, target_task_id));
+        }
+        Ok(out)
+    }
+
+    /// List every task in the tenant that is currently `Enabled` (i.e.
+    /// not `Paused` and not soft-deleted).  Used by the misfire
+    /// reconciler on host startup (S.5).
+    pub async fn list_enabled_tasks(&self, tenant_id: &str) -> Result<Vec<ScheduledTask>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, name, description, status, paused_until,
+                   schedule_spec_json, target_spec_json,
+                   concurrency_policy, misfire_policy_json, history_retention_json,
+                   next_fire_at, last_fire_at, last_run_state,
+                   consecutive_failure_count, created_at, updated_at
+            FROM scheduled_tasks
+            WHERE tenant_id = ? AND status = 'Enabled'
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(map_task_row).collect()
+    }
+
+    /// List `Enabled` tasks across all tenants.  Used by the misfire
+    /// reconciler when the host runs a single Runner spanning every
+    /// tenant (the default deployment shape).
+    pub async fn list_all_enabled_tasks(&self) -> Result<Vec<ScheduledTask>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, name, description, status, paused_until,
+                   schedule_spec_json, target_spec_json,
+                   concurrency_policy, misfire_policy_json, history_retention_json,
+                   next_fire_at, last_fire_at, last_run_state,
+                   consecutive_failure_count, created_at, updated_at
+            FROM scheduled_tasks
+            WHERE status = 'Enabled'
+            ORDER BY tenant_id ASC, created_at ASC, id ASC
+            "#,
+        )
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(map_task_row).collect()
+    }
+
+    /// List runs for a scheduled task with the standard
+    /// REST filters: `since` (created_at >= since), `state`
+    /// (specific terminal/in-flight state), `limit`.  Used by the
+    /// S.5 read-only run-history endpoints.
+    pub async fn list_runs_filtered(
+        &self,
+        tenant_id: &str,
+        scheduled_task_id: &str,
+        since: Option<DateTime<Utc>>,
+        state: Option<RunState>,
+        limit: u32,
+    ) -> Result<Vec<ScheduledTaskRun>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        // Compose the WHERE clause dynamically.  We use parameter
+        // binding for everything user-provided.
+        let mut sql = String::from(
+            r#"
+            SELECT id, scheduled_task_id, tenant_id, fire_at,
+                   started_at, ended_at, state,
+                   target_session_id, target_task_id,
+                   error, skipped_reason, metadata_json, created_at
+            FROM scheduled_task_runs
+            WHERE tenant_id = ? AND scheduled_task_id = ?
+            "#,
+        );
+        if since.is_some() {
+            sql.push_str(" AND created_at >= ?");
+        }
+        if state.is_some() {
+            sql.push_str(" AND state = ?");
+        }
+        sql.push_str("\n            ORDER BY fire_at DESC, id DESC\n            LIMIT ?");
+        let mut q = sqlx::query(&sql).bind(tenant_id).bind(scheduled_task_id);
+        if let Some(s) = since {
+            q = q.bind(s.to_rfc3339());
+        }
+        if let Some(st) = state {
+            q = q.bind(st.as_db_str().to_string());
+        }
+        q = q.bind(limit as i64);
+        let rows = q.fetch_all(self.pool).await?;
+        rows.iter().map(map_run_row).collect()
+    }
+
+    /// Delete a single run row by id (within tenant).  Used by the
+    /// history-retention reaper (S.5).  Returns the number of rows
+    /// actually removed (always `0` or `1`).
+    pub async fn delete_run(&self, tenant_id: &str, run_id: &str) -> Result<u64, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let result = sqlx::query(
+            r#"
+            DELETE FROM scheduled_task_runs
+            WHERE tenant_id = ? AND id = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(run_id)
+        .execute(self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -529,7 +675,7 @@ const SELECT_RUN_SQL: &str = r#"
     SELECT id, scheduled_task_id, tenant_id, fire_at,
            started_at, ended_at, state,
            target_session_id, target_task_id,
-           error, metadata_json, created_at
+           error, skipped_reason, metadata_json, created_at
     FROM scheduled_task_runs
     WHERE id = ? AND tenant_id = ?
 "#;
@@ -608,6 +754,7 @@ fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {
     let target_session_id: Option<String> = row.try_get("target_session_id")?;
     let target_task_id: Option<String> = row.try_get("target_task_id")?;
     let error: Option<String> = row.try_get("error")?;
+    let skipped_reason: Option<String> = row.try_get("skipped_reason")?;
     let metadata_json: Option<String> = row.try_get("metadata_json")?;
     let created_at: String = row.try_get("created_at")?;
 
@@ -629,6 +776,7 @@ fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {
         target_session_id,
         target_task_id,
         error,
+        skipped_reason,
         metadata_json,
         created_at: parse_rfc3339(&created_at)?,
     })

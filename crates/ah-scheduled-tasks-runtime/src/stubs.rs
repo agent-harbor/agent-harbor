@@ -152,6 +152,14 @@ pub struct StubFireDispatcher {
     /// dispatcher has been called with.  Ordered by call time.
     pub dispatched: Arc<Mutex<Vec<(ScheduledTaskId, ScheduledTaskRunId)>>>,
 
+    /// Each `target_task_id` the dispatcher's `cancel()` method has
+    /// been called with.  Phase S.5 `ConcurrencyPolicy::Replace`
+    /// enforcement tests inspect this to verify the older fire's
+    /// downstream task was asked to cancel.  Entries may be `None`
+    /// when the dispatcher was asked to cancel a fire that had not
+    /// yet reached dispatch (state = Pending).
+    pub cancelled: Arc<Mutex<Vec<Option<String>>>>,
+
     /// Closure invoked on each dispatch to produce the outcome
     /// (success or error).
     pub outcome_fn: Arc<OutcomeFn>,
@@ -163,6 +171,7 @@ impl StubFireDispatcher {
     pub fn always_succeeds() -> Self {
         Self {
             dispatched: Arc::new(Mutex::new(Vec::new())),
+            cancelled: Arc::new(Mutex::new(Vec::new())),
             outcome_fn: Arc::new(|_task| Ok(DispatchOutcome::default())),
         }
     }
@@ -174,6 +183,7 @@ impl StubFireDispatcher {
         let kind_is_transport = matches!(err, DispatchError::Transport(_));
         Self {
             dispatched: Arc::new(Mutex::new(Vec::new())),
+            cancelled: Arc::new(Mutex::new(Vec::new())),
             outcome_fn: Arc::new(move |_task| {
                 if kind_is_transport {
                     Err(DispatchError::Transport(err_str.clone()))
@@ -191,6 +201,7 @@ impl StubFireDispatcher {
     {
         Self {
             dispatched: Arc::new(Mutex::new(Vec::new())),
+            cancelled: Arc::new(Mutex::new(Vec::new())),
             outcome_fn: Arc::new(f),
         }
     }
@@ -213,6 +224,17 @@ impl StubFireDispatcher {
     pub fn snapshot(&self) -> Vec<(ScheduledTaskId, ScheduledTaskRunId)> {
         self.dispatched.lock().expect("StubFireDispatcher mutex").clone()
     }
+
+    /// Number of cancel calls recorded so far (S.5).
+    pub fn cancel_count(&self) -> usize {
+        self.cancelled.lock().expect("StubFireDispatcher mutex").len()
+    }
+
+    /// Snapshot of all `target_task_id` arguments passed to
+    /// [`FireDispatcher::cancel`] so far (S.5).
+    pub fn cancelled_snapshot(&self) -> Vec<Option<String>> {
+        self.cancelled.lock().expect("StubFireDispatcher mutex").clone()
+    }
 }
 
 #[async_trait]
@@ -227,6 +249,12 @@ impl FireDispatcher for StubFireDispatcher {
             guard.push((task.id.clone(), run.id.clone()));
         }
         (self.outcome_fn)(task)
+    }
+
+    async fn cancel(&self, target_task_id: Option<&str>) -> Result<(), DispatchError> {
+        let mut guard = self.cancelled.lock().expect("StubFireDispatcher mutex");
+        guard.push(target_task_id.map(|s| s.to_string()));
+        Ok(())
     }
 }
 
