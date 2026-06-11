@@ -1199,7 +1199,8 @@
 
 ** F.14: Session expiry + re-engagement via self-reflection
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: F.4, F.12
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Continuity across session expiry"]]
    :END:
@@ -1211,7 +1212,91 @@
    lives in the host-owned audit log, recoverable by the agent on
    demand.
 
+   Ships:
+
+   - F.14 idle-reaper entry point [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] +
+     [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_idle_sessions_at]] returning the ids of
+     newly-expired sessions (the existing [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_expired]]
+     is preserved on top of it for legacy callers).  Idempotent at the
+     store layer: the [[file:../../crates/ah-local-db/src/delegated_agents.rs][find_expired_sessions]] state filter excludes
+     already-Expired rows.
+   - Fresh-session-on-expired-scope-key path in
+     [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::get_or_create_session]].  When no Active session
+     exists for =(agent_id, scope_key)= but a prior session row does
+     (typically Expired), the manager (a) records a
+     =session_recreated_after_expiry= audit row linking the new
+     session to the prior =session_id=, =prior_session_state=, and
+     =prior_session_count=, and (b) populates
+     =SessionHandle::prior_sessions_on_scope= so downstream callers
+     can surface continuity to the agent.
+   - Continuity-priming hint on the trusted system prompt.  A new
+     [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][ContinuityHint { prior_scope_key, prior_session_id_count }]]
+     struct + the builder method
+     [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][SystemPromptAssembler::with_continuity_hint]] render an additional
+     paragraph after the AGENTS.md block instructing the agent to call
+     =delegated_agent_thread_history(scope_key=X)= before replying.
+     The renderer produces no paragraph when =prior_session_id_count
+     == 0=.  [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::bootstrap_runtime]] wires the hint by
+     counting prior session rows on the current scope_key via
+     [[file:../../crates/ah-local-db/src/delegated_agents.rs][DelegatedAgentsStore::count_sessions_for_scope]].
+   - Two new store helpers in [[file:../../crates/ah-local-db/src/delegated_agents.rs][ah-local-db]]:
+     =find_latest_session_by_scope_any_state= (the most recent row
+     regardless of state) and =count_sessions_for_scope= (any-state
+     count).
+   - Stable audit kind tag =session_recreated_after_expiry=; payload
+     carries =scope_key=, =prior_session_id=, =prior_session_state=,
+     =prior_session_count=.
+
+   The cron wiring that drives [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] on a periodic
+   interval lives in Phase S; F.14 ships the reaper function plus
+   exhaustive integration coverage that exercises it directly.
+
+*** Deliverables
+    - [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][crates/ah-delegated-agent-session/src/reaper.rs]] —
+      =pub async fn reap_idle_sessions(manager, now) -> Result<Vec<DelegatedAgentSessionId>, SessionError>=.
+    - [[file:../../crates/ah-delegated-agent-session/src/manager.rs][crates/ah-delegated-agent-session/src/manager.rs]] —
+      =SessionManager::reap_idle_sessions_at= (returns ids),
+      =SessionHandle::prior_sessions_on_scope=, recreate-after-expiry
+      audit-row emission in =get_or_create_session=, continuity-hint
+      wiring in =bootstrap_runtime=.
+    - [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][crates/ah-delegated-agent-session/src/system_prompt.rs]] —
+      =ContinuityHint=, =SystemPromptAssembler::with_continuity_hint=,
+      =CONTINUITY_HINT_HEADER= const.
+    - [[file:../../crates/ah-local-db/src/delegated_agents.rs][crates/ah-local-db/src/delegated_agents.rs]] —
+      =DelegatedAgentsStore::find_latest_session_by_scope_any_state=,
+      =DelegatedAgentsStore::count_sessions_for_scope=.
+    - [[file:../../crates/ah-delegated-agent-session/tests/session_expiry_integration.rs][crates/ah-delegated-agent-session/tests/session_expiry_integration.rs]] —
+      the six F.14 integration tests.
+
 *** Verification
     - test_name: fresh_session_recovers_via_thread_history
-      description: A session expires; new inbound on the same scope_key creates a fresh session; the agent calls delegated_agent_thread_history and observes its prior-session activity.  (Spec verification point 34.)
-      status: planned
+      description: A session expires; new inbound on the same scope_key creates a fresh session; the agent calls =delegated_agent_thread_history= and observes its prior-session activity.  Asserts (a) a fresh session B with =state = Active= is created on the same =scope_key=, (b) the assembled system prompt for B contains the =CONTINUITY ACROSS SESSION EXPIRY:= paragraph referencing the prior =scope_key= and naming =delegated_agent_thread_history=, and (c) =SelfReflectionTool::thread_history(X)= on session B returns the audit entries recorded against session A.  (Spec verification point 34.)  Proven by =fresh_session_recovers_via_thread_history= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: idle_session_reaped_to_expired
+      description: =reap_idle_sessions(manager, now)= marks sessions whose =expires_at= lies in the past as =Expired= and returns their ids; the reaper transitions a freshly-created session past its TTL to =SessionState::Expired= on a single sweep.  Proven by =idle_session_reaped_to_expired= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: idle_reaper_skips_active_sessions_within_ttl
+      description: Negative-side companion to =idle_session_reaped_to_expired=: an Active session whose =expires_at= is in the future returns the empty Vec from =reap_idle_sessions=.  Proven by =idle_reaper_skips_active_sessions_within_ttl= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: idle_reaper_is_idempotent
+      description: Calling =reap_idle_sessions= twice on the same set of expired sessions returns the second call as an empty Vec (no-op).  Backed by the store-layer state filter =state IN ('provisioning', 'active')= which excludes already-Expired rows.  Proven by =idle_reaper_is_idempotent= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: engagement_skips_expired_session_and_creates_fresh
+      description: Explicit unit for the =Expired -> create fresh= branch separate from the "no row at all" path.  Provisions session A; force-terminates it via =TerminationReason::TtlExpired= so it lands in =SessionState::Expired=; calls =handle_inbound= on the same scope_key; asserts a fresh session B with a distinct id, =state = Active=, =created = true=, and =prior_sessions_on_scope = 1= is returned, and the old row stays =Expired=.  Proven by =engagement_skips_expired_session_and_creates_fresh= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: audit_records_session_recreated_after_expiry
+      description: The recreate transition writes a =session_recreated_after_expiry= audit row with the new =session_id=, =scope_key=, =prior_session_id=, and =prior_session_state = "expired"= in the payload.  Proven by =audit_records_session_recreated_after_expiry= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: system_prompt_continuity_hint_renders_when_prior_session_exists
+      description: =SystemPromptAssembler::with_continuity_hint(Some(ContinuityHint{ prior_session_id_count > 0 }))= causes =assemble()= to append the =CONTINUITY ACROSS SESSION EXPIRY:= paragraph instructing the agent to call =delegated_agent_thread_history(scope_key=X)=; the hash differs from an otherwise-identical assembly without the hint.  Proven by =system_prompt_continuity_hint_renders_when_prior_session_exists= (unit: =system_prompt::tests=).
+      status: passing
+
+    - test_name: system_prompt_no_continuity_hint_on_first_session
+      description: Negative-side companion to =system_prompt_continuity_hint_renders_when_prior_session_exists=: both no-hint and zero-count assemblies omit the continuity paragraph, and produce a system prompt byte-identical to the baseline (and the same =system_hash=).  Proven by =system_prompt_no_continuity_hint_on_first_session= (unit: =system_prompt::tests=).
+      status: passing

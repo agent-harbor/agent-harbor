@@ -11,10 +11,48 @@
 //!
 //! This crate ships the session half; the pending-draft half lives
 //! in F.9.
+//!
+//! # F.14 idle-reaper entry point
+//!
+//! [`reap_idle_sessions`] is the free-function shape called out by the
+//! Phase F.14 milestone plan.  It is a thin wrapper over
+//! [`SessionManager::reap_idle_sessions_at`] that returns the
+//! [`DelegatedAgentSessionId`] of each newly-expired session so the
+//! caller can audit-log the per-session transition (or fan out
+//! follow-on work like operator notifications).  The cron wiring that
+//! drives this on a periodic interval lands in Phase S; F.14 ships
+//! the function + a unit test that exercises it directly.
 
+use crate::error::SessionError;
 use crate::manager::SessionManager;
+use ah_domain_types::delegated_agent::DelegatedAgentSessionId;
+use chrono::{DateTime, Utc};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+
+/// F.14 idle-reaper free function.
+///
+/// Mark sessions whose idle-TTL deadline (`expires_at`, which the
+/// session manager bumps via `touch_session` on every inbound) is
+/// older than `now` as `Expired`.  Idempotent — already-`Expired`
+/// sessions are skipped at the store layer (the
+/// `find_expired_sessions` filter is `state IN ('provisioning',
+/// 'active')`), so a second call on the same set returns an empty Vec.
+///
+/// Returns the ids of newly-expired sessions, in the order they were
+/// reaped.
+///
+/// Errors from individual session teardowns are logged via `tracing`
+/// but do not halt the pass; the session in question is skipped and
+/// the loop continues to the next row.  Only a fatal store error (one
+/// that bubbles out of [`SessionManager::reap_idle_sessions_at`])
+/// surfaces here.
+pub async fn reap_idle_sessions(
+    manager: &SessionManager,
+    now: DateTime<Utc>,
+) -> Result<Vec<DelegatedAgentSessionId>, SessionError> {
+    manager.reap_idle_sessions_at(now).await
+}
 
 /// Default sweep interval for the background reaper.  Matches the
 /// existing notification-routing reaper (`DEFAULT_REAPER_INTERVAL`).

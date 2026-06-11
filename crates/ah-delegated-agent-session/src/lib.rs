@@ -93,7 +93,7 @@ pub use quota_gate::{
     QuotaStore, StoreBackedQuotaStore, day_bucket_key, hour_bucket_key, month_bucket_key,
     per_target_day_bucket_key,
 };
-pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
+pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper, reap_idle_sessions};
 pub use sandbox::{
     ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
     TeardownCall,
@@ -104,8 +104,9 @@ pub use self_reflection::{
 };
 pub use state_machine::SessionStateMachine;
 pub use system_prompt::{
-    AssembleError, AssembledSystemPrompt, MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE,
-    SystemPromptAssembler, wrap_untrusted_input,
+    AssembleError, AssembledSystemPrompt, CONTINUITY_HINT_HEADER, ContinuityHint,
+    MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE, SystemPromptAssembler,
+    wrap_untrusted_input,
 };
 pub use tool_gateway::{
     AcceptedInvocation, AuditWriter, AuditWriterError, StoreBackedAuditWriter, TestAuditEntry,

@@ -1041,6 +1041,67 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
     }
 
+    /// Find the most recent session row for a given agent + scope_key
+    /// regardless of state.  Returns the row with the largest
+    /// `started_at` (ties broken by id).
+    ///
+    /// Used by the F.14 continuity-across-expiry path: when the
+    /// engagement gateway looks up `(agent_id, scope_key)` and finds no
+    /// non-terminal session, it still needs to know whether a prior
+    /// session existed (e.g. an Expired one) so it can emit the
+    /// `session_recreated_after_expiry` audit event and prime the
+    /// system prompt with a continuity hint.
+    pub async fn find_latest_session_by_scope_any_state(
+        &self,
+        delegated_agent_id: &str,
+        scope_key: &str,
+    ) -> Result<Option<DelegatedAgentSession>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
+                   executor_id, started_at, last_activity_at, expires_at,
+                   message_count, state, state_payload
+            FROM delegated_agent_sessions
+            WHERE delegated_agent_id = ?
+              AND scope_key = ?
+            ORDER BY started_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(delegated_agent_id)
+        .bind(scope_key)
+        .fetch_optional(self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(map_session_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Count all session rows (any state) for a given agent + scope_key.
+    /// Used by the F.14 continuity-across-expiry path to populate
+    /// `ContinuityHint::prior_session_id_count`.
+    pub async fn count_sessions_for_scope(
+        &self,
+        delegated_agent_id: &str,
+        scope_key: &str,
+    ) -> Result<u32> {
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS n
+            FROM delegated_agent_sessions
+            WHERE delegated_agent_id = ?
+              AND scope_key = ?
+            "#,
+        )
+        .bind(delegated_agent_id)
+        .bind(scope_key)
+        .fetch_one(self.pool)
+        .await?;
+        let n: i64 = row.try_get("n")?;
+        clamp_u32(n, "count_sessions_for_scope")
+    }
+
     /// List all non-terminal sessions for an agent.
     pub async fn list_active_sessions(
         &self,

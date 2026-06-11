@@ -43,7 +43,7 @@ use crate::error::{SessionError, TerminationReason};
 use crate::sandbox::{SandboxHandle, SandboxProvisioner, decode_handle, encode_handle};
 use crate::scope_key::ScopeKeyInputs;
 use crate::state_machine::SessionStateMachine;
-use crate::system_prompt::{AssembledSystemPrompt, SystemPromptAssembler};
+use crate::system_prompt::{AssembledSystemPrompt, ContinuityHint, SystemPromptAssembler};
 use crate::tool_gateway::AuditWriter;
 
 /// Per-host orchestrator for delegated-agent sessions.  Clone-cheap
@@ -91,6 +91,15 @@ pub struct SessionHandle {
     /// True when this call provisioned a new session (false when
     /// reusing an existing active row).
     pub created: bool,
+    /// F.14 continuity-across-expiry: when this fresh session was
+    /// created on a `scope_key` that already had at least one prior
+    /// session row (typically an Expired one), the number of prior
+    /// sessions is reported here.  `0` indicates this is the first
+    /// session ever on this scope_key.  Consumed by
+    /// [`SessionManager::bootstrap_runtime`] to attach a
+    /// [`ContinuityHint`](crate::system_prompt::ContinuityHint) to the
+    /// system prompt assembler.
+    pub prior_sessions_on_scope: u32,
 }
 
 /// Result of [`SessionManager::handle_inbound`].  The engagement
@@ -231,9 +240,26 @@ impl SessionManager {
                     workspace: None,
                     sandbox,
                     created: false,
+                    prior_sessions_on_scope: 0,
                 });
             }
         }
+
+        // 1a. F.14 continuity-across-expiry: we are about to provision a
+        // fresh session on this scope_key.  If a prior session row
+        // already exists (typically an Expired one), capture it so we
+        // can (a) record a `session_recreated_after_expiry` audit row
+        // that links the new session to the prior session_id, and (b)
+        // prime the system prompt with a ContinuityHint so the agent
+        // knows to call delegated_agent_thread_history on bootstrap.
+        let prior_latest = store
+            .find_latest_session_by_scope_any_state(key.delegated_agent_id, key.scope_key)
+            .await
+            .map_err(|e| SessionError::Store(e.to_string()))?;
+        let prior_sessions_on_scope = store
+            .count_sessions_for_scope(key.delegated_agent_id, key.scope_key)
+            .await
+            .map_err(|e| SessionError::Store(e.to_string()))?;
 
         // 2. Check concurrent cap.
         let current_count = store
@@ -307,11 +333,49 @@ impl SessionManager {
             .map_err(|e| SessionError::Store(e.to_string()))?;
         row.state = SessionState::Active;
 
+        // F.14: record the recreation-after-expiry transition in the
+        // audit log when a prior session row exists on this scope_key.
+        // The audit payload links the new session to the prior session
+        // and tags whether the prior state was Expired (the documented
+        // recreate path) so operators paging the log can distinguish
+        // "fresh thread" from "thread resumed after TTL".
+        if let Some(prior) = prior_latest.as_ref() {
+            let prior_state_tag = prior.state.as_db_tag();
+            let payload = serde_json::json!({
+                "scope_key": key.scope_key,
+                "prior_session_id": prior.id,
+                "prior_session_state": prior_state_tag,
+                "prior_session_count": prior_sessions_on_scope,
+            });
+            if let Err(err) = store
+                .record_audit_log(&NewAuditLogEntry {
+                    delegated_agent_id: key.delegated_agent_id.to_string(),
+                    session_id: Some(row.id.clone()),
+                    ts: Utc::now(),
+                    kind: "session_recreated_after_expiry".to_string(),
+                    payload,
+                    redactions_applied: None,
+                })
+                .await
+            {
+                tracing::warn!(
+                    target: "ah_delegated_agent_session::manager",
+                    error = %err,
+                    delegated_agent_id = %key.delegated_agent_id,
+                    scope_key = %key.scope_key,
+                    new_session_id = %row.id,
+                    prior_session_id = %prior.id,
+                    "failed to record session_recreated_after_expiry audit row",
+                );
+            }
+        }
+
         Ok(SessionHandle {
             session: row,
             workspace: Some(workspace),
             sandbox: sandbox_handle,
             created: true,
+            prior_sessions_on_scope,
         })
     }
 
@@ -495,7 +559,27 @@ impl SessionManager {
         session: &DelegatedAgentSession,
     ) -> Result<SessionBootstrap, SessionError> {
         let workspace_root = PathBuf::from(&session.workspace_path);
-        let assembler = SystemPromptAssembler::new(workspace_root.clone());
+
+        // F.14 continuity-across-expiry hint: when prior session rows
+        // exist on this scope_key (other than the current session), the
+        // assembler renders a paragraph priming the agent to call
+        // delegated_agent_thread_history.  We compute the count by
+        // subtracting 1 (the current session) from the total -- this
+        // way, when the current session is the only row on the
+        // scope_key, the hint count is 0 and no paragraph is rendered.
+        let store = self.store();
+        let total = store
+            .count_sessions_for_scope(&session.delegated_agent_id, &session.scope_key)
+            .await
+            .map_err(|e| SessionError::Store(e.to_string()))?;
+        let prior_count = total.saturating_sub(1) as usize;
+        let hint = (prior_count > 0).then(|| ContinuityHint {
+            prior_scope_key: session.scope_key.clone(),
+            prior_session_id_count: prior_count,
+        });
+
+        let assembler =
+            SystemPromptAssembler::new(workspace_root.clone()).with_continuity_hint(hint);
         let system_prompt = assembler
             .assemble()
             .await
@@ -570,12 +654,33 @@ impl SessionManager {
     /// Same as [`Self::reap_expired`] but with an injectable clock
     /// for tests.
     pub async fn reap_expired_at(&self, now: DateTime<Utc>) -> Result<u32, SessionError> {
+        let ids = self.reap_idle_sessions_at(now).await?;
+        // Clamp to u32 the way the legacy callers expect; the F.14
+        // entry point ([`Self::reap_idle_sessions_at`]) is preferred
+        // for new code because it surfaces the per-session ids.
+        Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    }
+
+    /// F.14 idle-reaper entry point.  Same passes as
+    /// [`Self::reap_expired_at`] but returns the ids of the
+    /// newly-expired sessions (in the order they were reaped) so
+    /// callers can audit-log the transition or fan out per-session
+    /// follow-on work.
+    ///
+    /// Idempotent: once a session is transitioned to Expired, the
+    /// store's `find_expired_sessions` excludes it (state filter is
+    /// `IN ('provisioning', 'active')`), so a second call on the same
+    /// set returns an empty Vec.
+    pub async fn reap_idle_sessions_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, SessionError> {
         let store = self.store();
         let expired = store
             .find_expired_sessions(now)
             .await
             .map_err(|e| SessionError::Store(e.to_string()))?;
-        let mut reaped = 0u32;
+        let mut reaped_ids = Vec::with_capacity(expired.len());
         for session in expired {
             // Tolerate per-session errors so one bad row does not
             // wedge the whole pass.
@@ -589,8 +694,8 @@ impl SessionManager {
                 );
                 continue;
             }
-            reaped += 1;
+            reaped_ids.push(session.id);
         }
-        Ok(reaped)
+        Ok(reaped_ids)
     }
 }
