@@ -632,6 +632,23 @@ impl DefaultServerDependencies {
             // Tests populate this field via `AppState` mutation after
             // calling `into_state` and BEFORE `Server::with_state`.
             delegated_agent_session_runtime: None,
+            // Executor-Enrollment M14/M15 — presence registry is always
+            // present so the heartbeat endpoint and the periodic tick
+            // task have a single home.  Production config will be
+            // wired by the daemon startup path; tests typically swap to
+            // a tight-for-tests config via direct AppState mutation
+            // before `Server::with_state`.
+            executor_presence: std::sync::Arc::new(
+                crate::executor_presence::ExecutorPresenceRegistry::new(
+                    crate::executor_presence::PresenceConfig::production(),
+                ),
+            ),
+            // Executor-Enrollment M15 — `None` by default; production
+            // wiring lands alongside the persistent
+            // `sessions.executor_id` column and the QUIC enrollment
+            // pool.  Tests inject a `StaticExecutorRouter` to drive the
+            // routing behavior.
+            executor_session_router: None,
         };
 
         // Best-effort: pick up adapter manifests from

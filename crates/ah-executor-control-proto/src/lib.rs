@@ -1,0 +1,449 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Executor-resident pull-RPC protocol carried over the enrollment QUIC channel
+//! (Milestone M15).
+//!
+//! This crate defines the request/response envelopes that the server-side
+//! REST handlers send into the executor (via the enrollment daemon's QUIC
+//! connection) when they need data that lives on the executor side — diffs,
+//! branch state, file contents, recorder logs, plus the executor-initiated
+//! `Heartbeat` and `Goodbye` signals.
+//!
+//! ## Wire format
+//!
+//! Each RPC is a single QUIC bidi stream: the caller writes a 4-byte
+//! little-endian length, then the JSON-encoded [`PullRpcRequest`]; the
+//! responder writes a 4-byte length + JSON-encoded [`PullRpcResponse`] and
+//! finishes the send side. Errors are encoded inside the response envelope
+//! (so the stream itself never carries an exception); a closed stream with
+//! no bytes signals a peer disconnect that the caller treats as
+//! `executor_unreachable`.
+//!
+//! The format is intentionally simple — the streams are short-lived, the
+//! payloads are small, and JSON makes the protocol observable in `tcpdump`.
+//! When pull traffic grows we can swap to a binary codec without changing
+//! the public surface in [`PullRpcRequest`] / [`PullRpcResponse`].
+//!
+//! ## Streaming
+//!
+//! [`PullRpcRequest::StreamSessionEvents`] is intentionally **deferred** to
+//! a follow-up milestone (see plan-file Outstanding Tasks for M15). The
+//! request variant is defined here so the executor-side dispatcher can
+//! return a structured `not_implemented` error instead of an opaque
+//! framing failure; the actual long-lived bidi-stream wiring lands later.
+
+use std::io;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Maximum size of a single pull-RPC message on the wire, in bytes. Large
+/// enough for a generous unified-diff payload (8 MiB) but small enough to
+/// guard against a malicious peer trying to allocate an unbounded buffer.
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+// =============================================================================
+// Request envelope
+// =============================================================================
+
+/// One RPC the server may issue against the executor. The variant name is
+/// the method name from `Executor-Enrollment.plan.org §M15.Deliverables`;
+/// the fields carry just the inputs (output shapes live on
+/// [`PullRpcResponse`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum PullRpcRequest {
+    /// `GetSessionDiff(session_id)` → unified diff of the session's
+    /// workspace against its base snapshot.
+    GetSessionDiff { session_id: String },
+
+    /// `GetSessionDiffPath(session_id, path)` → diff for a single path.
+    GetSessionDiffPath { session_id: String, path: String },
+
+    /// `ListBranches(workspace_path?)` → list of branches the executor's
+    /// AgentFS knows about, optionally scoped by workspace.
+    ListBranches {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<String>,
+    },
+
+    /// `BranchStatus(branch_id)` → current head + dirty marker for one branch.
+    BranchStatus { branch_id: String },
+
+    /// `BranchDiff(branch_id, against?)` → diff for one branch.
+    BranchDiff {
+        branch_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        against: Option<String>,
+    },
+
+    /// `ReadBranchFile(branch_id, path)` → file content.
+    ReadBranchFile { branch_id: String, path: String },
+
+    /// `WriteBranchFile(branch_id, path, bytes_b64)` → write file content.
+    /// The bytes are base64-encoded so the payload is plain JSON; binary
+    /// callers should treat the field as opaque.
+    WriteBranchFile {
+        branch_id: String,
+        path: String,
+        /// Base64-STANDARD-encoded file content.
+        bytes_b64: String,
+    },
+
+    /// `GetSessionLogs(session_id, since?, until?, limit?)` → tailed
+    /// recorder log slice.
+    GetSessionLogs {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+
+    /// `StreamSessionEvents(session_id)` — long-lived bidi stream. The
+    /// dispatcher returns a `not_implemented` error in M15; the full
+    /// streaming path is deferred to a follow-up.
+    StreamSessionEvents { session_id: String },
+
+    /// `Heartbeat()` — executor-initiated liveness signal. Carries the
+    /// executor_id so the server side can drive
+    /// `ExecutorPresenceRegistry::record_heartbeat`.
+    Heartbeat { executor_id: String },
+
+    /// `Goodbye(reason)` — graceful-shutdown signal from the executor.
+    /// The server transitions the executor to `Lost` immediately on
+    /// receipt; `reattach_window` semantics still apply.
+    Goodbye { executor_id: String, reason: String },
+}
+
+impl PullRpcRequest {
+    /// Stable string used for tracing/log lines. Mirrors the variant name
+    /// in lowercase snake_case.
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            PullRpcRequest::GetSessionDiff { .. } => "get_session_diff",
+            PullRpcRequest::GetSessionDiffPath { .. } => "get_session_diff_path",
+            PullRpcRequest::ListBranches { .. } => "list_branches",
+            PullRpcRequest::BranchStatus { .. } => "branch_status",
+            PullRpcRequest::BranchDiff { .. } => "branch_diff",
+            PullRpcRequest::ReadBranchFile { .. } => "read_branch_file",
+            PullRpcRequest::WriteBranchFile { .. } => "write_branch_file",
+            PullRpcRequest::GetSessionLogs { .. } => "get_session_logs",
+            PullRpcRequest::StreamSessionEvents { .. } => "stream_session_events",
+            PullRpcRequest::Heartbeat { .. } => "heartbeat",
+            PullRpcRequest::Goodbye { .. } => "goodbye",
+        }
+    }
+}
+
+// =============================================================================
+// Response envelope
+// =============================================================================
+
+/// One result a pull-RPC may produce. Variants correspond 1:1 to the
+/// request variants except [`PullRpcResponse::Error`], which is the
+/// fall-through for the responder side.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PullRpcResponse {
+    SessionDiff(SessionDiffPayload),
+    SessionDiffPath(SessionDiffPathPayload),
+    Branches(BranchesPayload),
+    BranchStatus(BranchStatusPayload),
+    BranchDiff(BranchDiffPayload),
+    BranchFile(BranchFilePayload),
+    BranchFileWritten(BranchFileWrittenPayload),
+    SessionLogs(SessionLogsPayload),
+    /// Acknowledgement for `Heartbeat` and `Goodbye`. No body.
+    Ack,
+    /// Responder-side error. Carries a stable `code` so callers can map
+    /// it onto REST error shapes without parsing free-form text.
+    Error(PullRpcError),
+}
+
+/// Result of `GetSessionDiff`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionDiffPayload {
+    pub session_id: String,
+    /// Base snapshot ref (matches `SessionDiffResponse::from`).
+    pub from_snapshot_id: String,
+    /// Head snapshot ref (matches `SessionDiffResponse::to`).
+    pub to_snapshot_id: String,
+    /// Full unified diff.
+    pub diff: String,
+    /// `--stat`-style summary line.
+    pub stat: String,
+    pub files_changed: u32,
+    pub lines_added: u32,
+    pub lines_removed: u32,
+    /// Per-file entries; opaque JSON so the server can forward them
+    /// without re-parsing structure.
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+}
+
+/// Result of `GetSessionDiffPath`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionDiffPathPayload {
+    pub session_id: String,
+    pub path: String,
+    pub diff: String,
+}
+
+/// Result of `ListBranches`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchesPayload {
+    pub branches: Vec<BranchSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchSummary {
+    pub id: String,
+    pub head_snapshot_id: String,
+    pub workspace_path: Option<String>,
+    pub session_id: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Result of `BranchStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchStatusPayload {
+    pub branch_id: String,
+    pub head_snapshot_id: String,
+    pub dirty: bool,
+}
+
+/// Result of `BranchDiff`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchDiffPayload {
+    pub branch_id: String,
+    pub from_snapshot_id: String,
+    pub to_snapshot_id: String,
+    pub diff: String,
+    pub stat: String,
+    pub files_changed: u32,
+    pub lines_added: u32,
+    pub lines_removed: u32,
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+}
+
+/// Result of `ReadBranchFile`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchFilePayload {
+    pub branch_id: String,
+    pub path: String,
+    pub snapshot_id: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    /// Base64-STANDARD-encoded file content.
+    pub bytes_b64: String,
+}
+
+/// Result of `WriteBranchFile`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchFileWrittenPayload {
+    pub branch_id: String,
+    pub path: String,
+    /// New head snapshot id after the write.
+    pub head_snapshot_id: String,
+    pub bytes_written: u64,
+}
+
+/// Result of `GetSessionLogs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionLogsPayload {
+    pub session_id: String,
+    pub entries: Vec<SessionLogEntry>,
+    /// Highest event_idx in `entries`. Callers paginate by passing this
+    /// back as `since` on the next call.
+    #[serde(default)]
+    pub next_since: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionLogEntry {
+    pub event_idx: u64,
+    pub timestamp_us: u64,
+    pub kind: String,
+    pub payload_b64: String,
+}
+
+/// Responder-side error envelope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRpcError {
+    /// Stable code, e.g. `not_implemented`, `not_found`, `internal`,
+    /// `bad_request`. Mapped onto REST error shapes by the caller.
+    pub code: String,
+    /// Human-readable detail. Always populated.
+    pub message: String,
+}
+
+impl PullRpcError {
+    pub fn not_implemented(detail: impl Into<String>) -> Self {
+        Self {
+            code: "not_implemented".to_string(),
+            message: detail.into(),
+        }
+    }
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self {
+            code: "not_found".to_string(),
+            message: detail.into(),
+        }
+    }
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self {
+            code: "internal".to_string(),
+            message: detail.into(),
+        }
+    }
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self {
+            code: "bad_request".to_string(),
+            message: detail.into(),
+        }
+    }
+}
+
+// =============================================================================
+// Codec — length-prefixed JSON over any AsyncRead/AsyncWrite
+// =============================================================================
+
+/// Errors raised by the wire codec.
+#[derive(Debug, Error)]
+pub enum CodecError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("message too large: {0} bytes > {max} bytes", max = MAX_MESSAGE_BYTES)]
+    TooLarge(usize),
+    #[error("json decode failed: {0}")]
+    Decode(#[from] serde_json::Error),
+    #[error("peer closed stream before sending a complete frame")]
+    Truncated,
+}
+
+/// Write `value` as a 4-byte LE length + JSON payload.
+pub async fn write_message<W, T>(writer: &mut W, value: &T) -> Result<(), CodecError>
+where
+    W: AsyncWriteExt + Unpin + ?Sized,
+    T: Serialize,
+{
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(CodecError::TooLarge(bytes.len()));
+    }
+    let len = (bytes.len() as u32).to_le_bytes();
+    writer.write_all(&len).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Read one length-prefixed JSON message.
+pub async fn read_message<R, T>(reader: &mut R) -> Result<T, CodecError>
+where
+    R: AsyncReadExt + Unpin + ?Sized,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(CodecError::Truncated);
+        }
+        Err(err) => return Err(CodecError::Io(err)),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        return Err(CodecError::TooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(|err| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            CodecError::Truncated
+        } else {
+            CodecError::Io(err)
+        }
+    })?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+// =============================================================================
+// QUIC convenience helpers
+// =============================================================================
+
+/// Open a bidi stream on `conn`, write `request`, read the response, and
+/// finish the send side cleanly. Convenience used by the server-side
+/// client and the integration tests.
+pub async fn unary_call(
+    conn: &quinn::Connection,
+    request: &PullRpcRequest,
+) -> Result<PullRpcResponse, CodecError> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| CodecError::Io(io::Error::new(io::ErrorKind::BrokenPipe, err)))?;
+    write_message(&mut send, request).await?;
+    send.finish()
+        .map_err(|err| CodecError::Io(io::Error::new(io::ErrorKind::Other, err)))?;
+    let response: PullRpcResponse = read_message(&mut recv).await?;
+    Ok(response)
+}
+
+// =============================================================================
+// Unit tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn round_trip_request() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let req = PullRpcRequest::GetSessionDiff {
+            session_id: "s-1".into(),
+        };
+        write_message(&mut a, &req).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, req);
+    }
+
+    #[tokio::test]
+    async fn round_trip_response() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let resp = PullRpcResponse::SessionDiff(SessionDiffPayload {
+            session_id: "s-1".into(),
+            from_snapshot_id: "snap-a".into(),
+            to_snapshot_id: "snap-b".into(),
+            diff: "diff --git a/x b/x\n".into(),
+            stat: " x | 1 +\n".into(),
+            files_changed: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            files: Vec::new(),
+        });
+        write_message(&mut a, &resp).await.expect("write");
+        let decoded: PullRpcResponse = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, resp);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversize() {
+        let mut sink = tokio::io::sink();
+        let big = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        let req = PullRpcRequest::WriteBranchFile {
+            branch_id: "b".into(),
+            path: "p".into(),
+            bytes_b64: big,
+        };
+        let err = write_message(&mut sink, &req).await.expect_err("should fail");
+        assert!(matches!(err, CodecError::TooLarge(_)));
+    }
+}

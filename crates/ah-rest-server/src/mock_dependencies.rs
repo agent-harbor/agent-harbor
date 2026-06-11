@@ -414,6 +414,16 @@ impl MockServerDependencies {
             // Tests that need to drive the terminate path wire a
             // `SessionManager` via `AppState` mutation post-boot.
             delegated_agent_session_runtime: None,
+            // Executor-Enrollment M14/M15 — see `dependencies.rs` for
+            // the rationale; mock deps use the tight-for-tests
+            // presence config so the heartbeat ticker doesn't pin the
+            // CPU during long-running mock-flavored test suites.
+            executor_presence: std::sync::Arc::new(
+                crate::executor_presence::ExecutorPresenceRegistry::new(
+                    crate::executor_presence::PresenceConfig::tight_for_tests(),
+                ),
+            ),
+            executor_session_router: None,
         };
 
         Ok(Self {
@@ -1756,6 +1766,13 @@ impl RealAgentDependencies {
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
             // Phase F.4: session runtime is `None` in ACP-flavor mock deps.
             delegated_agent_session_runtime: None,
+            // Executor-Enrollment M14/M15 — see `dependencies.rs`.
+            executor_presence: std::sync::Arc::new(
+                crate::executor_presence::ExecutorPresenceRegistry::new(
+                    crate::executor_presence::PresenceConfig::tight_for_tests(),
+                ),
+            ),
+            executor_session_router: None,
         };
 
         Ok(Self {

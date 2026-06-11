@@ -180,6 +180,13 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         ),
         ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
         delegated_agent_session_runtime: None,
+        // M14/M15 test default: no presence ticker, no executor router.
+        executor_presence: std::sync::Arc::new(
+            ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                ah_rest_server::executor_presence::PresenceConfig::tight_for_tests(),
+            ),
+        ),
+        executor_session_router: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

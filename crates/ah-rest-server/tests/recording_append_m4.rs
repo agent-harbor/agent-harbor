@@ -316,3 +316,141 @@ async fn test_recording_append_rejects_malformed_binary_headers() {
 
     handle.abort();
 }
+
+// =============================================================================
+// M15: QUIC AHR upstream parity (`ahr_recording_append_over_quic_stream`)
+// =============================================================================
+//
+// Drives the same `AhrEventWriterRegistry` ingest path the HTTP
+// /recording/append handler uses, but through the M15
+// `quic_recording_ingest::ingest_recording_stream` helper that
+// production wires to a QUIC bidi stream. The test uses
+// `tokio::io::duplex` in lieu of real QUIC so the round-trip is
+// hermetic; the wire format on the duplex is byte-identical to the
+// production QUIC stream (length-prefixed AHR frames), and the post-
+// ingest assertions on `events.ahr` parity + `/events/history` payload
+// prove the same store/registry was driven.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ahr_recording_append_over_quic_stream() {
+    use ah_rest_server::{
+        ahr_events::AhrEventWriterRegistry, quic_recording_ingest::ingest_recording_stream,
+    };
+    use std::sync::Arc;
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    let mut log = TestLog::new("quic-stream-parity");
+    let tmp = TempDir::new().expect("tempdir");
+    let (base_url, db, handle) = spawn_recording_server(tmp.path()).await;
+    let client = Client::new();
+    let http_session = "http-session";
+    let quic_session = "quic-session";
+    register_session_for_recording(&db, http_session).await;
+    register_session_for_recording(&db, quic_session).await;
+
+    // (1) Drive the same batch over HTTP for the baseline.
+    let records = vec![
+        agent_record(1, b"hello quic"),
+        agent_record(2, b"second quic"),
+    ];
+    let frames = encode_frames(&records);
+    let http_status = post_binary(
+        &client,
+        &base_url,
+        http_session,
+        frames.clone(),
+        &[("X-AH-Last-Event-Seq", "2"), ("X-AH-Frame-Count", "2")],
+    )
+    .await;
+    log.record(format!("HTTP append status: {http_status}"));
+    assert_eq!(http_status, StatusCode::OK);
+
+    // (2) Drive the SAME batch over the QUIC ingest helper using
+    // `tokio::io::duplex` as the in-process stand-in for a QUIC bidi
+    // stream. The registry is constructed against the same
+    // recordings_dir so the events.ahr files end up at the same
+    // canonical location the HTTP handler would write to.
+    let registry = Arc::new(AhrEventWriterRegistry::new(
+        tmp.path().to_path_buf(),
+        Default::default(),
+    ));
+    let (mut tx, mut rx) = duplex(64 * 1024);
+    let frames_clone = frames.clone();
+    let writer_task = tokio::spawn(async move {
+        tx.write_all(&frames_clone).await.expect("write quic frames");
+        tx.shutdown().await.expect("shutdown duplex");
+    });
+
+    let summary = ingest_recording_stream(
+        db.clone(),
+        registry.clone(),
+        tmp.path(),
+        quic_session,
+        &mut rx,
+    )
+    .await
+    .expect("ingest quic stream");
+
+    writer_task.await.expect("writer task joined");
+    log.record(format!(
+        "QUIC ingest: written={}, acknowledged_seq={}",
+        summary.written, summary.acknowledged_seq
+    ));
+    assert_eq!(summary.written, 2);
+    assert_eq!(summary.acknowledged_seq, 2);
+
+    // Flush the QUIC-side registry so the bytes hit disk before we
+    // compare files.
+    registry.flush_session(quic_session);
+
+    // (3) events.ahr parity: byte-for-byte identical between the HTTP
+    // and QUIC paths.
+    let http_ahr =
+        std::fs::read(events_ahr_path(tmp.path(), http_session)).expect("read http events.ahr");
+    let quic_ahr =
+        std::fs::read(events_ahr_path(tmp.path(), quic_session)).expect("read quic events.ahr");
+    assert_eq!(
+        http_ahr, quic_ahr,
+        "QUIC-ingested events.ahr must be byte-identical to HTTP-ingested events.ahr"
+    );
+
+    // (4) Re-ingest the same batch over QUIC — the HWM filter must
+    // drop every record (idempotent re-post), exactly like the HTTP
+    // path's diff-recovery semantics.
+    let (mut tx2, mut rx2) = duplex(64 * 1024);
+    let frames_replay = frames.clone();
+    let replay_task = tokio::spawn(async move {
+        tx2.write_all(&frames_replay).await.expect("write replay");
+        tx2.shutdown().await.expect("shutdown replay");
+    });
+    let replay_summary = ingest_recording_stream(
+        db.clone(),
+        registry.clone(),
+        tmp.path(),
+        quic_session,
+        &mut rx2,
+    )
+    .await
+    .expect("re-ingest");
+    replay_task.await.expect("replay task joined");
+    assert_eq!(
+        replay_summary.written, 0,
+        "replayed batch must be entirely dropped by the HWM filter"
+    );
+
+    // (5) Both paths drive the same `recordings_index` SQLite row
+    // through `bump_acknowledged_seq`. Read the rows back and assert
+    // they match — this is the same store the HTTP handler reports
+    // through `RecordingAppendResponse::acknowledged_seq`.
+    use ah_local_db::RecordingsIndexStore;
+    let store = RecordingsIndexStore::new(db.pool());
+    let http_row = store.get(http_session).await.expect("get http row").expect("http row exists");
+    let quic_row = store.get(quic_session).await.expect("get quic row").expect("quic row exists");
+    assert_eq!(
+        http_row.acknowledged_seq, quic_row.acknowledged_seq,
+        "QUIC ingest must drive the SAME recordings_index HWM the HTTP path drives"
+    );
+    assert_eq!(quic_row.acknowledged_seq, 2, "HWM must reach event_idx 2");
+
+    handle.abort();
+}

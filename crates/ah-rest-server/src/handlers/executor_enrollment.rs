@@ -550,3 +550,66 @@ pub enum RotationError {
     #[error("internal: {0}")]
     Internal(String),
 }
+
+// =============================================================================
+// M15: heartbeat ingest endpoint
+// =============================================================================
+
+/// Request body for `POST /api/v1/executors/{id}/heartbeat`.
+///
+/// In M15 the heartbeat path is also exposed as a server-side trigger
+/// (the executor can call this REST endpoint, OR fire the
+/// `PullRpcRequest::Heartbeat` RPC over the QUIC enrollment channel —
+/// whichever is more convenient for the executor's lifecycle layer).
+/// Both paths land at [`record_executor_heartbeat`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeartbeatRequest {
+    /// Optional VM id; informational. Required only when the executor
+    /// row has not yet been registered (the registry needs the VM id to
+    /// build a fresh row).
+    #[serde(default)]
+    pub vm_id: Option<String>,
+}
+
+/// Response for `POST /api/v1/executors/{id}/heartbeat`. Echoes the
+/// current presence state so the caller can confirm the heartbeat
+/// reached the registry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    pub executor_id: String,
+    pub presence: String,
+}
+
+/// `POST /api/v1/executors/{id}/heartbeat`
+///
+/// Drives the presence FSM by recording a heartbeat for `executor_id`.
+/// If the executor row does not exist yet, it is registered on the fly
+/// (using the optional `vm_id` from the body, or `executor_id` as a
+/// fallback so the row has a label). The response carries the
+/// post-heartbeat presence state.
+pub async fn heartbeat(
+    State(state): State<AppState>,
+    Path(executor_id): Path<String>,
+    Json(body): Json<HeartbeatRequest>,
+) -> impl IntoResponse {
+    let now = std::time::Instant::now();
+    let registry = state.executor_presence.clone();
+    if registry.snapshot(&executor_id).await.is_none() {
+        let vm_id = body.vm_id.unwrap_or_else(|| executor_id.clone());
+        registry.register(&executor_id, &vm_id, now).await;
+    }
+    let _ = registry.record_heartbeat(&executor_id, now).await;
+    let presence = registry
+        .snapshot(&executor_id)
+        .await
+        .map(|r| r.state.presence)
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    (
+        StatusCode::OK,
+        Json(HeartbeatResponse {
+            executor_id,
+            presence,
+        }),
+    )
+}

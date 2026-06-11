@@ -849,6 +849,14 @@ impl Server {
                 "/executors/bootstrap-pickup/:vm_id",
                 post(handlers::executor_enrollment::bootstrap_pickup),
             )
+            // Executor-Enrollment M15 — heartbeat ingest. The body of
+            // this request is intentionally small (just `vm_id?`); the
+            // executor's identity is bound by the bearer token / SVID at
+            // the auth layer, not by the body.
+            .route(
+                "/executors/:id/heartbeat",
+                post(handlers::executor_enrollment::heartbeat),
+            )
             // Capability-aware placement dry-run (M8.f).  Runs the
             // ExecutorPlacementMatcher against the current
             // `executor_features` table without launching a session.

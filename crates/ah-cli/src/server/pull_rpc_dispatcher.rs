@@ -1,0 +1,579 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M15 in-daemon dispatcher for the executor-resident pull RPCs.
+//!
+//! Run [`serve_connection`] against an inbound QUIC connection from the
+//! server-side enrollment-agent. The dispatcher accepts each new bidi
+//! stream, decodes a [`ah_executor_control_proto::PullRpcRequest`],
+//! routes it to the matching method on the configured
+//! [`LocalServices`] implementation, and writes back the response.
+//!
+//! ## Local service trait
+//!
+//! Tests inject a `MockLocalServices` returning fixture responses; the
+//! production wiring (which talks to the in-VM AgentFS branch service
+//! and the in-VM recorder) lives outside this crate so the integration
+//! test isn't dragged through a real AgentFS instance.
+
+use std::sync::Arc;
+
+use ah_executor_control_proto::{
+    BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload,
+    BranchesPayload, PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPathPayload,
+    SessionDiffPayload, SessionLogsPayload, read_message, write_message,
+};
+use async_trait::async_trait;
+use tracing::{debug, warn};
+
+/// Side-effecting trait the dispatcher calls into. Production wires this
+/// to the in-VM AgentFS branch service + recorder; tests inject mocks.
+///
+/// Each method returns the matching `PullRpcResponse::*` variant on
+/// success, or a [`PullRpcError`] envelope on failure. The dispatcher
+/// itself does not synthesize errors except for transport-level cases
+/// (a `Heartbeat`/`Goodbye` round-trip is handled internally).
+#[async_trait]
+pub trait LocalServices: Send + Sync {
+    async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError>;
+
+    async fn get_session_diff_path(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<SessionDiffPathPayload, PullRpcError> {
+        let _ = (session_id, path);
+        Err(PullRpcError::not_implemented(
+            "get_session_diff_path not implemented in this LocalServices",
+        ))
+    }
+
+    async fn list_branches(
+        &self,
+        workspace_path: Option<&str>,
+    ) -> Result<BranchesPayload, PullRpcError> {
+        let _ = workspace_path;
+        Err(PullRpcError::not_implemented(
+            "list_branches not implemented in this LocalServices",
+        ))
+    }
+
+    async fn branch_status(&self, branch_id: &str) -> Result<BranchStatusPayload, PullRpcError> {
+        let _ = branch_id;
+        Err(PullRpcError::not_implemented(
+            "branch_status not implemented in this LocalServices",
+        ))
+    }
+
+    async fn branch_diff(
+        &self,
+        branch_id: &str,
+        against: Option<&str>,
+    ) -> Result<BranchDiffPayload, PullRpcError> {
+        let _ = (branch_id, against);
+        Err(PullRpcError::not_implemented(
+            "branch_diff not implemented in this LocalServices",
+        ))
+    }
+
+    async fn read_branch_file(
+        &self,
+        branch_id: &str,
+        path: &str,
+    ) -> Result<BranchFilePayload, PullRpcError>;
+
+    async fn write_branch_file(
+        &self,
+        branch_id: &str,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<BranchFileWrittenPayload, PullRpcError>;
+
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<SessionLogsPayload, PullRpcError> {
+        let _ = (session_id, since, until, limit);
+        Err(PullRpcError::not_implemented(
+            "get_session_logs not implemented in this LocalServices",
+        ))
+    }
+
+    /// Hook the executor side wants to run when it sees its own
+    /// Heartbeat reflected back from the server (e.g. update telemetry).
+    /// Default = no-op.
+    async fn on_heartbeat(&self, _executor_id: &str) {}
+
+    /// Hook the executor side wants to run when it receives a Goodbye
+    /// notification. Production may use this to flush local state. The
+    /// dispatcher emits a structured log line either way.
+    async fn on_goodbye(&self, _executor_id: &str, _reason: &str) {}
+}
+
+/// Accept and serve one inbound bidi stream. Decodes the request,
+/// runs the matching `LocalServices` method, encodes the response.
+async fn serve_one_stream(
+    services: Arc<dyn LocalServices>,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+) {
+    let request: PullRpcRequest = match read_message(recv).await {
+        Ok(req) => req,
+        Err(err) => {
+            warn!(
+                component = "pull-rpc-dispatcher",
+                error = %err,
+                "failed to decode inbound pull-RPC request; dropping stream"
+            );
+            return;
+        }
+    };
+    debug!(
+        component = "pull-rpc-dispatcher",
+        method = request.method_name(),
+        "dispatching pull-RPC"
+    );
+    let response = dispatch(services.as_ref(), request).await;
+    if let Err(err) = write_message(send, &response).await {
+        warn!(
+            component = "pull-rpc-dispatcher",
+            error = %err,
+            "failed to write pull-RPC response"
+        );
+        return;
+    }
+    if let Err(err) = send.finish() {
+        debug!(
+            component = "pull-rpc-dispatcher",
+            error = %err,
+            "send.finish() error (often benign — peer already closed)"
+        );
+    }
+}
+
+/// Pure dispatch function: maps a [`PullRpcRequest`] to a
+/// [`PullRpcResponse`] via the supplied [`LocalServices`].
+pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> PullRpcResponse {
+    match request {
+        PullRpcRequest::GetSessionDiff { session_id } => {
+            match services.get_session_diff(&session_id).await {
+                Ok(p) => PullRpcResponse::SessionDiff(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::GetSessionDiffPath { session_id, path } => {
+            match services.get_session_diff_path(&session_id, &path).await {
+                Ok(p) => PullRpcResponse::SessionDiffPath(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::ListBranches { workspace_path } => {
+            match services.list_branches(workspace_path.as_deref()).await {
+                Ok(p) => PullRpcResponse::Branches(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::BranchStatus { branch_id } => {
+            match services.branch_status(&branch_id).await {
+                Ok(p) => PullRpcResponse::BranchStatus(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::BranchDiff { branch_id, against } => {
+            match services.branch_diff(&branch_id, against.as_deref()).await {
+                Ok(p) => PullRpcResponse::BranchDiff(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::ReadBranchFile { branch_id, path } => {
+            match services.read_branch_file(&branch_id, &path).await {
+                Ok(p) => PullRpcResponse::BranchFile(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::WriteBranchFile {
+            branch_id,
+            path,
+            bytes_b64,
+        } => {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+            match B64.decode(bytes_b64) {
+                Ok(bytes) => match services.write_branch_file(&branch_id, &path, bytes).await {
+                    Ok(p) => PullRpcResponse::BranchFileWritten(p),
+                    Err(e) => PullRpcResponse::Error(e),
+                },
+                Err(err) => PullRpcResponse::Error(PullRpcError::bad_request(format!(
+                    "write_branch_file: bytes_b64 was not valid base64: {err}"
+                ))),
+            }
+        }
+        PullRpcRequest::GetSessionLogs {
+            session_id,
+            since,
+            until,
+            limit,
+        } => match services.get_session_logs(&session_id, since, until, limit).await {
+            Ok(p) => PullRpcResponse::SessionLogs(p),
+            Err(e) => PullRpcResponse::Error(e),
+        },
+        PullRpcRequest::StreamSessionEvents { session_id } => {
+            // M15: streaming is deferred. We return an explicit
+            // `not_implemented` so the server-side handler can map it
+            // onto `501 Not Implemented` (or its own equivalent)
+            // without parsing free-form text.
+            let _ = session_id;
+            PullRpcResponse::Error(PullRpcError::not_implemented(
+                "stream_session_events: long-lived bidi stream RPC is deferred to a follow-up milestone",
+            ))
+        }
+        PullRpcRequest::Heartbeat { executor_id } => {
+            services.on_heartbeat(&executor_id).await;
+            PullRpcResponse::Ack
+        }
+        PullRpcRequest::Goodbye {
+            executor_id,
+            reason,
+        } => {
+            services.on_goodbye(&executor_id, &reason).await;
+            tracing::info!(
+                component = "pull-rpc-dispatcher",
+                executor_id = %executor_id,
+                reason = %reason,
+                "executor goodbye received"
+            );
+            PullRpcResponse::Ack
+        }
+    }
+}
+
+/// Drive an inbound QUIC connection: accept bidi streams in a loop and
+/// hand each one off to [`serve_one_stream`]. Returns when the peer
+/// closes the connection.
+pub async fn serve_connection(conn: quinn::Connection, services: Arc<dyn LocalServices>) {
+    loop {
+        match conn.accept_bi().await {
+            Ok((mut send, mut recv)) => {
+                let services = services.clone();
+                tokio::spawn(async move {
+                    serve_one_stream(services, &mut send, &mut recv).await;
+                });
+            }
+            Err(err) => {
+                debug!(
+                    component = "pull-rpc-dispatcher",
+                    error = %err,
+                    "QUIC connection closed; dispatcher exiting"
+                );
+                return;
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Mock implementation used by tests
+// =============================================================================
+
+#[cfg(any(test, feature = "test-mock"))]
+pub mod mock {
+    use super::*;
+    use std::collections::HashMap;
+    use tokio::sync::RwLock;
+
+    /// A `LocalServices` impl that answers from a pre-populated fixture
+    /// table. Tests build one of these, register fixtures, and pass it
+    /// into the M15 integration tests' QUIC harness.
+    #[derive(Default)]
+    pub struct MockBranchService {
+        pub session_diffs: RwLock<HashMap<String, SessionDiffPayload>>,
+        pub branch_files: RwLock<HashMap<(String, String), BranchFilePayload>>,
+        pub branch_lists: RwLock<HashMap<Option<String>, BranchesPayload>>,
+        pub writes: RwLock<Vec<(String, String, Vec<u8>)>>,
+        pub heartbeats: RwLock<Vec<String>>,
+        pub goodbyes: RwLock<Vec<(String, String)>>,
+    }
+
+    impl MockBranchService {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub async fn install_session_diff(&self, session_id: &str, payload: SessionDiffPayload) {
+            self.session_diffs.write().await.insert(session_id.to_string(), payload);
+        }
+
+        pub async fn install_branch_file(
+            &self,
+            branch_id: &str,
+            path: &str,
+            payload: BranchFilePayload,
+        ) {
+            self.branch_files
+                .write()
+                .await
+                .insert((branch_id.to_string(), path.to_string()), payload);
+        }
+
+        pub async fn install_branches(&self, key: Option<String>, payload: BranchesPayload) {
+            self.branch_lists.write().await.insert(key, payload);
+        }
+
+        pub async fn writes_for(&self, branch_id: &str, path: &str) -> Vec<Vec<u8>> {
+            let g = self.writes.read().await;
+            g.iter()
+                .filter_map(|(b, p, body)| (b == branch_id && p == path).then(|| body.clone()))
+                .collect()
+        }
+
+        pub async fn heartbeats(&self) -> Vec<String> {
+            self.heartbeats.read().await.clone()
+        }
+
+        pub async fn goodbyes(&self) -> Vec<(String, String)> {
+            self.goodbyes.read().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl LocalServices for MockBranchService {
+        async fn get_session_diff(
+            &self,
+            session_id: &str,
+        ) -> Result<SessionDiffPayload, PullRpcError> {
+            self.session_diffs.read().await.get(session_id).cloned().ok_or_else(|| {
+                PullRpcError::not_found(format!(
+                    "mock: no session_diff registered for {session_id}"
+                ))
+            })
+        }
+
+        async fn list_branches(
+            &self,
+            workspace_path: Option<&str>,
+        ) -> Result<BranchesPayload, PullRpcError> {
+            let key = workspace_path.map(|s| s.to_string());
+            self.branch_lists.read().await.get(&key).cloned().ok_or_else(|| {
+                PullRpcError::not_found(format!(
+                    "mock: no branches registered for workspace_path={key:?}"
+                ))
+            })
+        }
+
+        async fn branch_status(
+            &self,
+            branch_id: &str,
+        ) -> Result<BranchStatusPayload, PullRpcError> {
+            let files = self.branch_files.read().await;
+            let head = files
+                .iter()
+                .find(|((b, _), _)| b == branch_id)
+                .map(|(_, p)| p.snapshot_id.clone())
+                .ok_or_else(|| {
+                    PullRpcError::not_found(format!("mock: no files for branch {branch_id}"))
+                })?;
+            Ok(BranchStatusPayload {
+                branch_id: branch_id.to_string(),
+                head_snapshot_id: head,
+                dirty: false,
+            })
+        }
+
+        async fn read_branch_file(
+            &self,
+            branch_id: &str,
+            path: &str,
+        ) -> Result<BranchFilePayload, PullRpcError> {
+            self.branch_files
+                .read()
+                .await
+                .get(&(branch_id.to_string(), path.to_string()))
+                .cloned()
+                .ok_or_else(|| {
+                    PullRpcError::not_found(format!(
+                        "mock: no branch_file for ({branch_id}, {path})"
+                    ))
+                })
+        }
+
+        async fn write_branch_file(
+            &self,
+            branch_id: &str,
+            path: &str,
+            bytes: Vec<u8>,
+        ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+            let bytes_written = bytes.len() as u64;
+            self.writes.write().await.push((
+                branch_id.to_string(),
+                path.to_string(),
+                bytes.clone(),
+            ));
+            // Synthesize a new snapshot id so the round-trip response
+            // looks plausible. The mock keeps the bytes in the branch
+            // file table so a subsequent read sees the latest content.
+            let head_snapshot_id = format!("mock-snap-{}", bytes_written);
+            let payload = BranchFilePayload {
+                branch_id: branch_id.to_string(),
+                path: path.to_string(),
+                snapshot_id: head_snapshot_id.clone(),
+                content_type: "application/octet-stream".to_string(),
+                size_bytes: bytes_written,
+                bytes_b64: {
+                    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+                    B64.encode(&bytes)
+                },
+            };
+            self.branch_files
+                .write()
+                .await
+                .insert((branch_id.to_string(), path.to_string()), payload);
+
+            Ok(BranchFileWrittenPayload {
+                branch_id: branch_id.to_string(),
+                path: path.to_string(),
+                head_snapshot_id,
+                bytes_written,
+            })
+        }
+
+        async fn on_heartbeat(&self, executor_id: &str) {
+            self.heartbeats.write().await.push(executor_id.to_string());
+        }
+
+        async fn on_goodbye(&self, executor_id: &str, reason: &str) {
+            self.goodbyes.write().await.push((executor_id.to_string(), reason.to_string()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_executor_control_proto::{PullRpcError, SessionDiffPayload};
+    use mock::MockBranchService;
+
+    #[tokio::test]
+    async fn dispatch_get_session_diff_returns_fixture() {
+        let svc = MockBranchService::new();
+        svc.install_session_diff(
+            "s-1",
+            SessionDiffPayload {
+                session_id: "s-1".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "diff body".into(),
+                stat: " x | 1 +".into(),
+                files_changed: 1,
+                lines_added: 1,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        )
+        .await;
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::GetSessionDiff {
+                session_id: "s-1".into(),
+            },
+        )
+        .await;
+        match resp {
+            PullRpcResponse::SessionDiff(p) => assert_eq!(p.diff, "diff body"),
+            other => panic!("unexpected response variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_unknown_session_returns_not_found() {
+        let svc = MockBranchService::new();
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::GetSessionDiff {
+                session_id: "no".into(),
+            },
+        )
+        .await;
+        match resp {
+            PullRpcResponse::Error(PullRpcError { code, .. }) => assert_eq!(code, "not_found"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_stream_session_events_returns_not_implemented() {
+        let svc = MockBranchService::new();
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::StreamSessionEvents {
+                session_id: "s".into(),
+            },
+        )
+        .await;
+        match resp {
+            PullRpcResponse::Error(PullRpcError { code, .. }) => {
+                assert_eq!(code, "not_implemented")
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_heartbeat_records_call() {
+        let svc = MockBranchService::new();
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::Heartbeat {
+                executor_id: "exec-1".into(),
+            },
+        )
+        .await;
+        assert_eq!(resp, PullRpcResponse::Ack);
+        assert_eq!(svc.heartbeats().await, vec!["exec-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_goodbye_records_call() {
+        let svc = MockBranchService::new();
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::Goodbye {
+                executor_id: "exec-1".into(),
+                reason: "shutting down".into(),
+            },
+        )
+        .await;
+        assert_eq!(resp, PullRpcResponse::Ack);
+        let goodbyes = svc.goodbyes().await;
+        assert_eq!(
+            goodbyes,
+            vec![("exec-1".to_string(), "shutting down".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_write_branch_file_round_trips_bytes() {
+        let svc = MockBranchService::new();
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::WriteBranchFile {
+                branch_id: "br".into(),
+                path: "a.txt".into(),
+                bytes_b64: B64.encode(b"hello"),
+            },
+        )
+        .await;
+        match resp {
+            PullRpcResponse::BranchFileWritten(p) => {
+                assert_eq!(p.branch_id, "br");
+                assert_eq!(p.path, "a.txt");
+                assert_eq!(p.bytes_written, 5);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let writes = svc.writes_for("br", "a.txt").await;
+        assert_eq!(writes, vec![b"hello".to_vec()]);
+    }
+}

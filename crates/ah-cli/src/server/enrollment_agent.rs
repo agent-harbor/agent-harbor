@@ -265,16 +265,27 @@ impl EnrollmentAgentArgs {
             }
         }
 
-        // M14: emit the structured Goodbye marker for systemd / the
-        // operator dashboard. The on-wire Goodbye frame ships with
-        // M15's pull-RPC dispatch (the control stream the message
-        // would ride is part of that work); for M14 we surface the
-        // intent in the same form ah-serve already reads from journald.
+        // M15: emit the structured Goodbye marker for systemd / the
+        // operator dashboard, then walk every connected enrollment and
+        // announce Goodbye on each. The on-wire frame ride-along
+        // depends on the connection-ref refactor that pulls
+        // `quinn::Connection` out of `drive_connection` — see
+        // `crate::server::enrollment_pool::broadcast_goodbye` for the
+        // current behavior.
         info!(
             component = "ah-enrollment-daemon",
             event = "goodbye",
             reason = "shutting down",
             "draining enrollment pool before exit"
+        );
+        let announced = crate::server::enrollment_pool::broadcast_goodbye(
+            state.pool.handles(),
+            "shutting down",
+        )
+        .await;
+        info!(
+            component = "ah-enrollment-daemon",
+            announced, "broadcast goodbye to connected enrollments"
         );
 
         // Tear down the pool before dropping the sockets so the

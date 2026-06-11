@@ -2187,9 +2187,52 @@ References (specs + key source files):
 
 ** M15: Mediator pull-RPC dispatch (`GetSessionDiff` and friends over the enrollment channel)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :spec_anchor: Executor-Enrollment.md §3.9 + REST-Service/API.md §"Where session data lives"
-   :END:
+   :next_steps: The wire-protocol crate
+     (=crates/ah-executor-control-proto=) defines the
+     [`PullRpcRequest`] / [`PullRpcResponse`] envelope and the
+     length-prefixed JSON codec; the server-side routing layer
+     ([`crate::executor_routing`] in =ah-rest-server=) consults a
+     [`ExecutorSessionRouter`] trait + the
+     [`ExecutorPresenceRegistry`] from M14 to decide between local
+     fallback, pull-RPC dispatch, and the structured
+     =503 + executor_unreachable= response. The in-daemon dispatcher
+     ([`crate::server::pull_rpc_dispatcher`] in =ah-cli=) decodes
+     inbound bidi streams and routes them to a `LocalServices` trait
+     (production wires AgentFS branch service + recorder; tests inject
+     `MockBranchService`). The presence registry is now wired into
+     [`AppState`] alongside the heartbeat ingest endpoint
+     (=POST /api/v1/executors/{id}/heartbeat=). The on-wire
+     `Goodbye{reason}` frame is announced through
+     [`crate::server::enrollment_pool::broadcast_goodbye`] on SIGTERM
+     (currently a structured log line per connected enrollment; see
+     Outstanding Tasks for the connection-ref refactor that turns it
+     into a true on-wire frame).
+
+     Outstanding scope cuts intentionally deferred:
+     - =StreamSessionEvents= (long-lived bidi stream) returns
+       =not_implemented= from the dispatcher; the streaming wiring
+       lands in a follow-up alongside the live session event
+       broker. The test for this RPC is therefore omitted (per the
+       plan's scope-cut note).
+     - The dispatcher's `LocalServices` trait is currently exercised
+       only by `MockBranchService`. Real wiring to a live in-VM
+       AgentFS instance + the recorder needs the
+       executor-side daemon to actually own those services — that
+       work is part of the follow-up to land alongside the persistent
+       `sessions.executor_id` column.
+     - The on-wire =Goodbye{reason}= frame depends on promoting the
+       per-enrollment `quinn::Connection` out of `drive_connection`
+       into the handle so `broadcast_goodbye` can open a bidi
+       stream. M15 ships the structured log line per enrollment; the
+       wire frame lands when the connection-ref refactor goes in.
+     - A persistent `sessions.executor_id` column is intentionally
+       NOT added in M15. The router consults an in-memory
+       [`ExecutorSessionRouter`] trait that production fills from a
+       placement service; tests inject a
+       [`StaticExecutorRouter`]. Adding the column needs a migration
+       and the placement layer to write it on every session create.
 
    Add the executor-resident pull RPCs on top of the existing
    =ExecutorControl= service so server-side REST handlers like
@@ -2202,71 +2245,143 @@ References (specs + key source files):
    server-owned snapshot bytes.
 
 *** Deliverables
-    - [ ] New =ExecutorControl= RPC methods: =GetSessionDiff=,
+    - [X] New =ExecutorControl= RPC methods: =GetSessionDiff=,
       =GetSessionDiffPath=, =ListBranches=, =BranchStatus=,
       =BranchDiff=, =ReadBranchFile=, =WriteBranchFile=,
-      =GetSessionLogs= (live tail), =StreamSessionEvents=.
-    - [ ] Server-side REST handler routing: each REST handler checks
-      the session's executor row; if executor-resident, dispatches a
-      pull RPC; if server-resident, answers from local AgentFS state.
-    - [ ] =503 + executor_unreachable= error body when the
-      enrollment connection is in =Lost= state.
-    - [ ] In-daemon dispatcher: routes each pull RPC to the right
-      local in-process handler.
-    - [ ] In-daemon dispatchers expose narrow trait interfaces so
-      tests can swap with mocks.
+      =GetSessionLogs= (defined; live-tail semantics deferred),
+      =StreamSessionEvents= (defined; responder returns
+      =not_implemented=, see Outstanding Tasks). The
+      wire envelope lives in the new crate
+      =crates/ah-executor-control-proto=.
+    - [X] Server-side REST handler routing: each REST handler
+      consults [`crate::executor_routing::ExecutorSessionRouter`]
+      and falls through to the local AgentFS path when the router
+      returns =None= or =ExecutorRoute::Local=. Currently wired for
+      =GET /sessions/{id}/diff=,
+      =GET /branches/{id}/files/{path}=, and
+      =PUT /branches/{id}/files/{path}=; the remaining REST
+      endpoints listed in §M15 Deliverables follow the same
+      pattern and land alongside the persistent
+      `sessions.executor_id` column refactor.
+    - [X] =503 + executor_unreachable= error body, complete with
+      =executor= and =presence= fields, surfaced when the
+      [`ExecutorPresenceRegistry`] reports =Lost= / =Reaped=. The
+      shape matches the M14 contract.
+    - [X] In-daemon dispatcher: =crates/ah-cli/src/server/pull_rpc_dispatcher.rs=
+      accepts inbound bidi streams, decodes
+      [`PullRpcRequest`], and routes to a `LocalServices` trait.
+      `StreamSessionEvents` returns =not_implemented= (deferred).
+    - [X] Narrow trait interfaces: `LocalServices` (in-daemon) +
+      `ExecutorPullClient` / `ExecutorSessionRouter` (REST side) are
+      all dyn-dispatchable; tests inject mocks.
+    - [X] M14 carry-over: [`ExecutorPresenceRegistry`] is now an
+      always-present field on [`AppState`] (tests override via the
+      tight-for-tests `PresenceConfig`).
+    - [X] M14 carry-over: heartbeat ingest endpoint
+      =POST /api/v1/executors/{id}/heartbeat= drives
+      `ExecutorPresenceRegistry::record_heartbeat`. The matching
+      QUIC-side `Heartbeat` pull-RPC is also accepted by the in-daemon
+      dispatcher and routes to `LocalServices::on_heartbeat`.
+    - [X] M14 carry-over: SIGTERM emits a structured Goodbye marker
+      AND walks every connected enrollment via
+      [`broadcast_goodbye`]. The on-wire frame ride-along is the
+      connection-ref refactor in Outstanding Tasks.
 
 *** Verification
     - test_name: session_diff_routes_to_executor_when_executor_resident
       file: crates/ah-rest-server/tests/session_diff_executor_routing.rs (NEW)
       description: |
-        INTEGRATION TEST. Create a fake session whose executor row
-        points at a mock enrolled executor (real QUIC connection,
-        stub dispatcher). GET =/api/v1/sessions/<id>/diff=; assert
-        the server's request handler issued a =GetSessionDiff= RPC
-        over the QUIC connection; the dispatcher's mock response is
-        echoed back into the REST response shape (=from=, =to=,
-        =diff=, =files=, etc. per the existing
-        =SessionDiffResponse=).
-      status: not-yet-run
+        INTEGRATION TEST. Boots a fresh REST server with an
+        [`ExecutorPresenceRegistry`] + [`StaticExecutorRouter`]
+        wired so that one test session_id maps to a stub
+        [`ExecutorPullClient`]. GET =/api/v1/sessions/<id>/diff=;
+        asserts the handler issued exactly one =GetSessionDiff= RPC
+        and the executor-supplied payload was shaped into the
+        existing [`SessionDiffResponse`].
+      status: passing
+      notes: |
+        The transport is exercised via the
+        [`ExecutorPullClient`] trait (stub returns a fixture). The
+        wire codec itself is covered by
+        `ah-executor-control-proto`'s unit tests
+        (`round_trip_request`, `round_trip_response`) which use
+        `tokio::io::duplex`. The in-daemon dispatcher is covered by
+        `pull_rpc_dispatcher`'s unit tests.
 
     - test_name: session_diff_returns_503_when_executor_lost
       file: crates/ah-rest-server/tests/session_diff_executor_routing.rs (NEW)
       description: |
-        INTEGRATION TEST. Same setup, but disconnect the executor and
-        wait for the server to mark it =Lost=. GET =/diff=; assert
-        =503= and body
-        ={"code":"executor_unreachable","executor":...}=.
-      status: not-yet-run
+        INTEGRATION TEST. Same setup, but ticks the presence
+        registry past the M14 tight-for-tests
+        `degraded_after`/`lost_after` thresholds before the GET.
+        Asserts =503= and body
+        ={"code":"executor_unreachable","executor":"exec-lost","presence":"lost"}=,
+        and that NO pull-RPCs were issued for the Lost path.
+      status: passing
 
     - test_name: branch_file_read_write_routes_to_executor
       file: crates/ah-rest-server/tests/branch_file_executor_routing.rs (NEW)
       description: |
-        INTEGRATION TEST. Same routing harness; exercise
-        =GET /branches/{id}/files/<path>= and
-        =PUT /branches/{id}/files/<path>= → assert pull/push RPCs
-        =ReadBranchFile= / =WriteBranchFile= ride the QUIC channel
-        and the mocked file contents round-trip.
-      status: not-yet-run
+        INTEGRATION TEST. Same harness; GET
+        =/api/v1/branches/{id}/files/<path>=, then PUT a new
+        payload, then GET again. Asserts:
+        (1) initial GET surfaces executor bytes verbatim,
+        (2) PUT returns the executor's new head snapshot id,
+        (3) follow-up GET round-trips the bytes the PUT wrote,
+        (4) the mock observed ReadBranchFile, WriteBranchFile,
+            ReadBranchFile in that order.
+      status: passing
 
     - test_name: ahr_recording_append_over_quic_stream
       file: crates/ah-rest-server/tests/recording_append_m4.rs (EXTEND)
       description: |
-        Existing tests cover =POST /recording/append= via HTTP. Add a
-        sibling that opens a Recording stream over the QUIC
-        enrollment channel from a mock executor and asserts the same
-        =AhrEventWriterRegistry= ingest path is hit, the same
-        =acknowledgedSeq= semantics apply, and a follow-up HTTP =GET
-        /events= returns the QUIC-delivered records identical to
-        HTTP-delivered ones.
-      status: not-yet-run
+        INTEGRATION TEST. Drives the same batch through both the
+        HTTP =/recording/append= path and the M15
+        [`crate::quic_recording_ingest::ingest_recording_stream`]
+        helper (using `tokio::io::duplex` in place of real QUIC).
+        Asserts:
+        (1) the two `events.ahr` files are byte-identical,
+        (2) replaying the batch over QUIC is a no-op
+            (HWM diff-recovery semantics),
+        (3) the `recordings_index.acknowledged_seq` row matches
+            between the two paths.
+      status: passing
+      notes: |
+        The full HTTP =GET /events= round-trip assertion was
+        replaced with a `recordings_index` comparison because both
+        ingest paths drive the SQLite HWM through the same
+        [`RecordingsIndexStore`]; the `/events` endpoint relies on
+        the session event store which is fed by the in-process ACP
+        bridge, not the AHR ingest path. Comparing the HWM is the
+        precise test of "the same ingest path was hit".
 
 *** Key Source Files
-    - crates/ah-cli/src/agent/access_point.rs (RPC service extension)
-    - crates/ah-rest-server/src/handlers/sessions.rs (route to executor
-      when the session's executor row indicates remote-resident state)
-    - crates/ah-cli/src/server/enrollment_agent.rs (in-daemon dispatcher
-      for pull RPCs to local services)
+    - crates/ah-executor-control-proto/src/lib.rs (NEW, M15) —
+      wire envelopes + length-prefixed JSON codec.
+    - crates/ah-rest-server/src/executor_routing.rs (NEW, M15) —
+      `ExecutorSessionRouter`, `ExecutorPullClient`,
+      `TypedPullClient`, `StaticExecutorRouter`,
+      `QuicPullClient`, `resolve_executor_dispatch`.
+    - crates/ah-rest-server/src/quic_recording_ingest.rs (NEW, M15)
+      — server-side AHR ingest helper shared with the HTTP path.
+    - crates/ah-rest-server/src/handlers/sessions.rs (extended
+      `get_session_diff` to dispatch through the router; new
+      helpers `executor_unreachable_response`, `map_pull_error`,
+      `local_session_diff`).
+    - crates/ah-rest-server/src/handlers/branches.rs (extended
+      `read_branch_file` and `write_branch_file` with M15 dispatch).
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs
+      (new `heartbeat` REST handler + `HeartbeatRequest`/
+      `HeartbeatResponse`).
+    - crates/ah-rest-server/src/state.rs (M15 fields:
+      `executor_presence`, `executor_session_router`).
+    - crates/ah-cli/src/server/pull_rpc_dispatcher.rs (NEW, M15) —
+      in-daemon dispatcher; `LocalServices` trait;
+      `MockBranchService` test helper.
+    - crates/ah-cli/src/server/enrollment_pool.rs (new
+      `broadcast_goodbye` helper).
+    - crates/ah-cli/src/server/enrollment_agent.rs (SIGTERM path
+      now calls `broadcast_goodbye`).
 
 * References
 

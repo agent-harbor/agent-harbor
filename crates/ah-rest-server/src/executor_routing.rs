@@ -1,0 +1,534 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Server-side executor-routing layer for the M15 pull-RPC dispatch path.
+//!
+//! REST handlers like `GET /api/v1/sessions/{id}/diff` consult this module
+//! to decide whether to answer from local AgentFS state or forward the
+//! request to the executor-resident services (via the enrollment QUIC
+//! channel) using [`ah_executor_control_proto`].
+//!
+//! ## Two-layer design
+//!
+//! - [`ExecutorSessionRouter`] maps a `session_id` to either
+//!   [`ExecutorRoute::Local`] (answer from local AgentFS state) or
+//!   [`ExecutorRoute::Executor`] (the named executor owns the workspace).
+//!   `None` from the trait means "the router has no opinion": REST
+//!   handlers fall back to the existing local-only path.
+//!
+//! - [`ExecutorPullClient`] is the actual transport. Production wraps a
+//!   `quinn::Connection` (one per enrolled executor) and uses
+//!   `ah_executor_control_proto::unary_call`; tests inject a mock that
+//!   answers from a fixture table without bringing up real QUIC.
+//!
+//! ## Presence integration
+//!
+//! When the router returns an [`ExecutorRoute::Executor`], the REST handler
+//! consults [`crate::executor_presence::ExecutorPresenceRegistry`] before
+//! dispatching:
+//!
+//! - `Available` / `Degraded` → dispatch the RPC.
+//! - `Lost` / `Reaped` → return `503` + body
+//!   `{"code":"executor_unreachable","executor":...,"presence":"lost|reaped"}`.
+//!
+//! ## What's NOT here (M15 scope cuts)
+//!
+//! - The long-lived `StreamSessionEvents` RPC: deferred — see
+//!   `Executor-Enrollment.plan.org §M15 Outstanding Tasks`.
+//! - A persistent `sessions.executor_id` column: M15's wiring goes through
+//!   the in-memory [`ExecutorSessionRouter`] trait. Persisting the
+//!   association across server restarts is a follow-up to land alongside
+//!   the production placement layer.
+
+use std::sync::Arc;
+
+use ah_executor_control_proto::{
+    BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload,
+    BranchesPayload, CodecError, PullRpcError, PullRpcRequest, PullRpcResponse,
+    SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload,
+};
+use async_trait::async_trait;
+use thiserror::Error;
+use tokio::sync::RwLock;
+
+use crate::executor_presence::{ExecutorPresence, ExecutorPresenceRegistry};
+
+/// Outcome of [`ExecutorSessionRouter::route_session`].
+#[derive(Clone)]
+pub enum ExecutorRoute {
+    /// The session is server-resident; REST handlers answer from local
+    /// AgentFS state with the existing code path.
+    Local,
+    /// The session lives on the named executor. REST handlers must
+    /// dispatch a pull-RPC over the bound [`ExecutorPullClient`].
+    Executor {
+        executor_id: String,
+        client: Arc<dyn ExecutorPullClient>,
+    },
+}
+
+/// Trait the REST handlers call before dispatching. Production
+/// implementation reads from a `sessions.executor_id` lookup combined
+/// with the per-executor `ExecutorPullClient` registry; tests inject a
+/// fixed map.
+#[async_trait]
+pub trait ExecutorSessionRouter: Send + Sync {
+    /// Resolve `session_id` to either local or a remote executor + client.
+    /// Returning `None` means the router has no opinion — REST handlers
+    /// must fall back to the existing local-only behavior. (This is
+    /// distinct from `Some(ExecutorRoute::Local)`, which is an explicit
+    /// "yes, this session is server-resident".)
+    async fn route_session(&self, session_id: &str) -> Option<ExecutorRoute>;
+
+    /// Resolve a branch_id the same way. The default forwards to
+    /// `route_session(branch_id)` because the M15 routing table is keyed
+    /// by string; production implementations can override to share a
+    /// branch → session lookup with their session table.
+    async fn route_branch(&self, branch_id: &str) -> Option<ExecutorRoute> {
+        self.route_session(branch_id).await
+    }
+}
+
+/// Errors from the pull-client transport. The REST handlers map these
+/// onto either a structured `executor_unreachable` 503 (transport-level
+/// failure) or a `ServerError` (protocol-level error from the responder).
+#[derive(Debug, Error)]
+pub enum PullClientError {
+    /// The transport itself failed (the QUIC stream was closed, the
+    /// codec rejected the frame, etc.). The caller should mark the
+    /// executor unreachable.
+    #[error("executor transport failed: {0}")]
+    Transport(String),
+    /// The responder returned a structured error envelope. Carries the
+    /// stable `code` from [`ah_executor_control_proto::PullRpcError`].
+    #[error("executor returned an error: {code}: {message}")]
+    Responder { code: String, message: String },
+    /// The responder returned a response variant the caller didn't
+    /// expect (e.g. `BranchFile` in response to `GetSessionDiff`).
+    /// Treated as a protocol bug.
+    #[error("executor returned mismatched response variant for {method}")]
+    UnexpectedVariant { method: &'static str },
+}
+
+impl From<CodecError> for PullClientError {
+    fn from(value: CodecError) -> Self {
+        PullClientError::Transport(value.to_string())
+    }
+}
+
+impl From<PullRpcError> for PullClientError {
+    fn from(value: PullRpcError) -> Self {
+        PullClientError::Responder {
+            code: value.code,
+            message: value.message,
+        }
+    }
+}
+
+/// Transport for the pull-RPC protocol. Production wraps a live
+/// `quinn::Connection`; tests inject a synthetic implementation that
+/// answers from a fixture map.
+#[async_trait]
+pub trait ExecutorPullClient: Send + Sync {
+    /// Issue one unary RPC against the executor.
+    async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError>;
+}
+
+/// Typed wrapper around [`ExecutorPullClient::call`] for callers that
+/// want a strongly-typed payload back. Returns
+/// [`PullClientError::UnexpectedVariant`] if the responder returned the
+/// wrong variant.
+pub struct TypedPullClient<'a> {
+    pub inner: &'a dyn ExecutorPullClient,
+}
+
+impl<'a> TypedPullClient<'a> {
+    pub fn new(inner: &'a dyn ExecutorPullClient) -> Self {
+        Self { inner }
+    }
+
+    pub async fn session_diff(
+        &self,
+        session_id: String,
+    ) -> Result<SessionDiffPayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::GetSessionDiff { session_id }).await? {
+            PullRpcResponse::SessionDiff(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "get_session_diff",
+            }),
+        }
+    }
+
+    pub async fn session_diff_path(
+        &self,
+        session_id: String,
+        path: String,
+    ) -> Result<SessionDiffPathPayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::GetSessionDiffPath { session_id, path }).await? {
+            PullRpcResponse::SessionDiffPath(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "get_session_diff_path",
+            }),
+        }
+    }
+
+    pub async fn list_branches(
+        &self,
+        workspace_path: Option<String>,
+    ) -> Result<BranchesPayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::ListBranches { workspace_path }).await? {
+            PullRpcResponse::Branches(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "list_branches",
+            }),
+        }
+    }
+
+    pub async fn branch_status(
+        &self,
+        branch_id: String,
+    ) -> Result<BranchStatusPayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::BranchStatus { branch_id }).await? {
+            PullRpcResponse::BranchStatus(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "branch_status",
+            }),
+        }
+    }
+
+    pub async fn branch_diff(
+        &self,
+        branch_id: String,
+        against: Option<String>,
+    ) -> Result<BranchDiffPayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::BranchDiff { branch_id, against }).await? {
+            PullRpcResponse::BranchDiff(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "branch_diff",
+            }),
+        }
+    }
+
+    pub async fn read_branch_file(
+        &self,
+        branch_id: String,
+        path: String,
+    ) -> Result<BranchFilePayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::ReadBranchFile { branch_id, path }).await? {
+            PullRpcResponse::BranchFile(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "read_branch_file",
+            }),
+        }
+    }
+
+    pub async fn write_branch_file(
+        &self,
+        branch_id: String,
+        path: String,
+        bytes_b64: String,
+    ) -> Result<BranchFileWrittenPayload, PullClientError> {
+        match self
+            .inner
+            .call(PullRpcRequest::WriteBranchFile {
+                branch_id,
+                path,
+                bytes_b64,
+            })
+            .await?
+        {
+            PullRpcResponse::BranchFileWritten(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "write_branch_file",
+            }),
+        }
+    }
+
+    pub async fn session_logs(
+        &self,
+        session_id: String,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<SessionLogsPayload, PullClientError> {
+        match self
+            .inner
+            .call(PullRpcRequest::GetSessionLogs {
+                session_id,
+                since,
+                until,
+                limit,
+            })
+            .await?
+        {
+            PullRpcResponse::SessionLogs(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "get_session_logs",
+            }),
+        }
+    }
+}
+
+// =============================================================================
+// Static (in-memory) router — used by tests and the M15 dev wiring
+// =============================================================================
+
+/// Simple `Arc<RwLock<HashMap<session_id, ExecutorRoute>>>`-backed
+/// implementation of [`ExecutorSessionRouter`]. Tests build one of these,
+/// install routes, and inject it into `AppState`. Production wiring of
+/// this trait will pull from `sessions.executor_id` once the persistent
+/// column lands.
+pub struct StaticExecutorRouter {
+    routes: RwLock<std::collections::HashMap<String, RouteEntry>>,
+}
+
+#[derive(Clone)]
+struct RouteEntry {
+    executor_id: Option<String>,
+    client: Option<Arc<dyn ExecutorPullClient>>,
+}
+
+impl StaticExecutorRouter {
+    pub fn new() -> Self {
+        Self {
+            routes: RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Mark `session_id` as executor-resident on `executor_id`, with
+    /// `client` as the pull-RPC transport.
+    pub async fn set_executor_route(
+        &self,
+        session_id: impl Into<String>,
+        executor_id: impl Into<String>,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.routes.write().await.insert(
+            session_id.into(),
+            RouteEntry {
+                executor_id: Some(executor_id.into()),
+                client: Some(client),
+            },
+        );
+    }
+
+    /// Explicitly mark `session_id` as server-resident.
+    pub async fn set_local_route(&self, session_id: impl Into<String>) {
+        self.routes.write().await.insert(
+            session_id.into(),
+            RouteEntry {
+                executor_id: None,
+                client: None,
+            },
+        );
+    }
+}
+
+impl Default for StaticExecutorRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl ExecutorSessionRouter for StaticExecutorRouter {
+    async fn route_session(&self, session_id: &str) -> Option<ExecutorRoute> {
+        let entry = self.routes.read().await.get(session_id).cloned()?;
+        match (entry.executor_id, entry.client) {
+            (Some(executor_id), Some(client)) => Some(ExecutorRoute::Executor {
+                executor_id,
+                client,
+            }),
+            _ => Some(ExecutorRoute::Local),
+        }
+    }
+}
+
+// =============================================================================
+// Presence resolution — used by REST handlers to decide between dispatch
+// and `503 + executor_unreachable`.
+// =============================================================================
+
+/// Decision returned by [`resolve_executor_dispatch`]: the REST handler
+/// either gets a typed client to use, or a `503` payload to surface.
+pub enum DispatchDecision<'a> {
+    /// Forward the RPC; presence is `Available` or `Degraded`.
+    Dispatch {
+        executor_id: String,
+        client: TypedPullClient<'a>,
+    },
+    /// Return `503` with the structured body. `presence` is the
+    /// machine-readable presence state ("lost" or "reaped").
+    Unreachable {
+        executor_id: String,
+        presence: &'static str,
+    },
+    /// Fall through to the existing local-only handler — no router
+    /// opinion, or the router said explicit `Local`.
+    LocalFallback,
+}
+
+/// Resolve a session_id against the router + presence registry. The
+/// caller passes `route` (the result of
+/// [`ExecutorSessionRouter::route_session`]) so it can reuse the borrow
+/// for the typed client.
+pub fn resolve_executor_dispatch<'a>(
+    route: &'a ExecutorRoute,
+    presence: Option<&ExecutorPresence>,
+) -> DispatchDecision<'a> {
+    match route {
+        ExecutorRoute::Local => DispatchDecision::LocalFallback,
+        ExecutorRoute::Executor {
+            executor_id,
+            client,
+        } => match presence {
+            Some(ExecutorPresence::Lost) => DispatchDecision::Unreachable {
+                executor_id: executor_id.clone(),
+                presence: "lost",
+            },
+            Some(ExecutorPresence::Reaped) => DispatchDecision::Unreachable {
+                executor_id: executor_id.clone(),
+                presence: "reaped",
+            },
+            // Available, Degraded, or no presence row — try to dispatch.
+            // The actual transport will surface a transport error if the
+            // executor is unreachable mid-flight.
+            _ => DispatchDecision::Dispatch {
+                executor_id: executor_id.clone(),
+                client: TypedPullClient::new(client.as_ref()),
+            },
+        },
+    }
+}
+
+/// Helper that looks up `executor_id` in the presence registry, returning
+/// the current `ExecutorPresence` value or `None` if absent.
+pub async fn current_presence(
+    registry: &ExecutorPresenceRegistry,
+    executor_id: &str,
+) -> Option<ExecutorPresence> {
+    registry.snapshot(executor_id).await.map(|rec| rec.state.presence)
+}
+
+// =============================================================================
+// QUIC-backed production client
+// =============================================================================
+
+/// [`ExecutorPullClient`] backed by a live `quinn::Connection`. Each
+/// `call()` opens a fresh bidi stream, sends the JSON-encoded request,
+/// reads the response, and returns. Stream-level errors are mapped onto
+/// `PullClientError::Transport`.
+pub struct QuicPullClient {
+    conn: quinn::Connection,
+}
+
+impl QuicPullClient {
+    pub fn new(conn: quinn::Connection) -> Self {
+        Self { conn }
+    }
+}
+
+#[async_trait]
+impl ExecutorPullClient for QuicPullClient {
+    async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
+        let response = ah_executor_control_proto::unary_call(&self.conn, &request)
+            .await
+            .map_err(PullClientError::from)?;
+        Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_executor_control_proto::SessionDiffPayload;
+
+    struct StubClient {
+        diff: SessionDiffPayload,
+    }
+
+    #[async_trait]
+    impl ExecutorPullClient for StubClient {
+        async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
+            match request {
+                PullRpcRequest::GetSessionDiff { .. } => {
+                    Ok(PullRpcResponse::SessionDiff(self.diff.clone()))
+                }
+                _ => Ok(PullRpcResponse::Error(PullRpcError::not_implemented(
+                    "stub",
+                ))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_client_unwraps_session_diff() {
+        let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "s".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+        let typed = TypedPullClient::new(client.as_ref());
+        let payload = typed.session_diff("s".into()).await.expect("session diff");
+        assert_eq!(payload.session_id, "s");
+    }
+
+    #[tokio::test]
+    async fn static_router_returns_executor_route() {
+        let router = StaticExecutorRouter::new();
+        let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "s".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+        router.set_executor_route("sess-1", "exec-1", client).await;
+        match router.route_session("sess-1").await {
+            Some(ExecutorRoute::Executor { executor_id, .. }) => {
+                assert_eq!(executor_id, "exec-1");
+            }
+            other => panic!("unexpected route: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn router_returns_none_for_unknown_session() {
+        let router = StaticExecutorRouter::new();
+        assert!(router.route_session("no-such-session").await.is_none());
+    }
+}
+
+impl std::fmt::Debug for ExecutorRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExecutorRoute::Local => f.write_str("ExecutorRoute::Local"),
+            ExecutorRoute::Executor { executor_id, .. } => f
+                .debug_struct("ExecutorRoute::Executor")
+                .field("executor_id", executor_id)
+                .finish(),
+        }
+    }
+}

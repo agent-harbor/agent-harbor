@@ -2110,13 +2110,153 @@ pub async fn download_session_recording(
 /// Resolves the session to AgentFS snapshot identities and computes the diff
 /// from those persisted snapshots. It never shells out against the live
 /// workspace as the primary source of truth.
+///
+/// M15: when the session is executor-resident (i.e. the
+/// [`AppState::executor_session_router`] resolves the id to a remote
+/// executor), the handler dispatches a `GetSessionDiff` pull-RPC over the
+/// enrollment QUIC channel instead of reading local AgentFS state. If the
+/// executor's presence is `Lost`/`Reaped` it returns
+/// `503 Service Unavailable` with the structured `executor_unreachable`
+/// body.
 pub async fn get_session_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> ServerResult<Json<SessionDiffResponse>> {
+) -> ServerResult<Response> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // M15 executor-routing path. The router returning `None` (no opinion)
+    // or `Some(Local)` both fall through to the existing local-only
+    // implementation; `Some(Executor)` either dispatches the RPC or
+    // surfaces the `executor_unreachable` 503.
+    if let Some(router) = state.executor_session_router.as_ref() {
+        if let Some(route) = router.route_session(&session_id).await {
+            if let Some(response) = try_dispatch_session_diff(&state, &session_id, &route).await? {
+                return Ok(response);
+            }
+        }
+    }
+
+    Ok(local_session_diff(&state, &tenant_ctx, session_id).await?.into_response())
+}
+
+/// Internal: dispatch the M15 pull-RPC and translate the result into the
+/// existing [`SessionDiffResponse`] shape. Returns `Ok(None)` when the
+/// route is `Local` (caller falls through).
+async fn try_dispatch_session_diff(
+    state: &AppState,
+    session_id: &str,
+    route: &crate::executor_routing::ExecutorRoute,
+) -> ServerResult<Option<Response>> {
+    use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
+
+    // Look up presence for this executor (if any).
+    let executor_id_for_presence = match route {
+        crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
+            Some(executor_id.clone())
+        }
+        crate::executor_routing::ExecutorRoute::Local => None,
+    };
+    let presence = match executor_id_for_presence.as_deref() {
+        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        None => None,
+    };
+    let decision = resolve_executor_dispatch(route, presence.as_ref());
+
+    match decision {
+        DispatchDecision::LocalFallback => Ok(None),
+        DispatchDecision::Unreachable {
+            executor_id,
+            presence,
+        } => Ok(Some(executor_unreachable_response(&executor_id, presence))),
+        DispatchDecision::Dispatch {
+            executor_id,
+            client,
+        } => {
+            let payload = client
+                .session_diff(session_id.to_string())
+                .await
+                .map_err(|e| map_pull_error("get_session_diff", &executor_id, e))?;
+            // Shape the executor's payload into the existing SessionDiffResponse.
+            let resp = SessionDiffResponse {
+                subject: SessionReference {
+                    kind: "session".to_string(),
+                    id: session_id.to_string(),
+                },
+                from: SnapshotReference {
+                    kind: "snapshot".to_string(),
+                    id: payload.from_snapshot_id.clone(),
+                    content_id: payload.from_snapshot_id,
+                },
+                to: SnapshotReference {
+                    kind: "snapshot".to_string(),
+                    id: payload.to_snapshot_id.clone(),
+                    content_id: payload.to_snapshot_id,
+                },
+                diff: payload.diff,
+                stat: payload.stat,
+                files_changed: payload.files_changed as usize,
+                lines_added: payload.lines_added as usize,
+                lines_removed: payload.lines_removed as usize,
+                files: payload
+                    .files
+                    .into_iter()
+                    .filter_map(|v| serde_json::from_value::<SnapshotDiffFileStat>(v).ok())
+                    .collect(),
+            };
+            Ok(Some(Json(resp).into_response()))
+        }
+    }
+}
+
+/// Build the `503 Service Unavailable` response body the REST handlers
+/// emit when an executor's presence is `Lost` or `Reaped`.
+pub(crate) fn executor_unreachable_response(executor_id: &str, presence: &str) -> Response {
+    let body = json!({
+        "code": "executor_unreachable",
+        "executor": executor_id,
+        "presence": presence,
+    });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+/// Map a pull-RPC failure onto a `ServerError`. Transport-level failures
+/// become `Internal` (the REST handler decides whether to surface
+/// `executor_unreachable` based on presence — this fallback is for
+/// mid-flight transport errors).
+pub(crate) fn map_pull_error(
+    method: &'static str,
+    executor_id: &str,
+    err: crate::executor_routing::PullClientError,
+) -> ServerError {
+    use crate::executor_routing::PullClientError;
+    match err {
+        PullClientError::Transport(msg) => ServerError::Internal(format!(
+            "executor {executor_id} pull-RPC {method} transport failure: {msg}"
+        )),
+        PullClientError::Responder { code, message } if code == "not_found" => {
+            ServerError::NotFound(format!("executor {executor_id}: {message}"))
+        }
+        PullClientError::Responder { code, message } if code == "bad_request" => {
+            ServerError::BadRequest(format!("executor {executor_id}: {message}"))
+        }
+        PullClientError::Responder { code, message } => ServerError::Internal(format!(
+            "executor {executor_id} pull-RPC {method} returned {code}: {message}"
+        )),
+        PullClientError::UnexpectedVariant { .. } => ServerError::Internal(format!(
+            "executor {executor_id} returned wrong variant for {method}"
+        )),
+    }
+}
+
+/// Local-only diff: the pre-M15 codepath. Kept as a free function so the
+/// new dispatch entry point can share it for the `Local` / `None` fallback
+/// without duplicating the snapshot lookup.
+async fn local_session_diff(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: String,
+) -> ServerResult<Json<SessionDiffResponse>> {
     let branches = state
         .agentfs_snapshots
         .list_branches_for_tenant(
@@ -2124,7 +2264,7 @@ pub async fn get_session_diff(
                 workspace_path: None,
                 session_id: Some(session_id.clone()),
             },
-            &tenant_id_string(&tenant_ctx),
+            &tenant_id_string(tenant_ctx),
             false,
         )?
         .branches;
@@ -2160,7 +2300,7 @@ pub async fn get_session_diff(
                 session_id: Some(session_id.clone()),
                 branch_id: None,
             },
-            &tenant_id_string(&tenant_ctx),
+            &tenant_id_string(tenant_ctx),
             false,
         )?
         .snapshots;

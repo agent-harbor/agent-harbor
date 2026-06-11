@@ -27,6 +27,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::IF_MATCH},
     response::{IntoResponse, Response},
 };
+use serde_json::json;
 
 const EXPECTED_HEAD_HEADER: &str = "x-ah-expected-head";
 
@@ -113,6 +114,16 @@ pub async fn read_branch_file(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
+    // M15: if the branch is on a remote executor, dispatch the
+    // ReadBranchFile RPC over the enrollment QUIC channel. We do the
+    // routing check BEFORE `require_agentfs_branch_access` because the
+    // local access check would fail for an executor-resident branch
+    // whose snapshots never get persisted to the server-side AgentFS
+    // table.
+    if let Some(response) = try_dispatch_read_branch_file(&state, &id, &path).await? {
+        return Ok(response);
+    }
+
     require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     let file = state.agentfs_snapshots.read_branch_file(&id, &path)?;
     raw_file_response(
@@ -135,6 +146,13 @@ pub async fn write_branch_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Response> {
+    // M15: dispatch to the executor if the branch lives there.
+    if let Some(response) =
+        try_dispatch_write_branch_file(&state, &id, &path, body.as_ref()).await?
+    {
+        return Ok(response);
+    }
+
     require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     mutation_response(state.agentfs_snapshots.write_branch_file(
         &id,
@@ -142,6 +160,144 @@ pub async fn write_branch_file(
         body.to_vec(),
         expected_head_from_headers(&headers)?.as_deref(),
     )?)
+}
+
+/// M15 helper: dispatch `ReadBranchFile` over the executor's QUIC channel
+/// when the branch is executor-resident, or return `Ok(None)` for the
+/// local fallback. Returns the structured `503 executor_unreachable`
+/// response when the executor's presence is `Lost`/`Reaped`.
+async fn try_dispatch_read_branch_file(
+    state: &AppState,
+    branch_id: &str,
+    path: &str,
+) -> ServerResult<Option<Response>> {
+    use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return Ok(None);
+    };
+    let Some(route) = router.route_branch(branch_id).await else {
+        return Ok(None);
+    };
+    let executor_id_for_presence = match &route {
+        crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
+            Some(executor_id.clone())
+        }
+        crate::executor_routing::ExecutorRoute::Local => None,
+    };
+    let presence = match executor_id_for_presence.as_deref() {
+        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        None => None,
+    };
+    let decision = resolve_executor_dispatch(&route, presence.as_ref());
+
+    match decision {
+        DispatchDecision::LocalFallback => Ok(None),
+        DispatchDecision::Unreachable {
+            executor_id,
+            presence,
+        } => Ok(Some(
+            crate::handlers::sessions::executor_unreachable_response(&executor_id, presence),
+        )),
+        DispatchDecision::Dispatch {
+            executor_id,
+            client,
+        } => {
+            let payload = client
+                .read_branch_file(branch_id.to_string(), path.to_string())
+                .await
+                .map_err(|e| {
+                    crate::handlers::sessions::map_pull_error("read_branch_file", &executor_id, e)
+                })?;
+            // Decode the base64 body and re-frame it through the same
+            // raw_file_response helper the local path uses, so downstream
+            // ETag / content-type behavior stays identical for executor
+            // vs server-resident branches.
+            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+            let bytes = B64.decode(&payload.bytes_b64).map_err(|e| {
+                ServerError::Internal(format!(
+                    "executor {executor_id} returned non-base64 bytes for read_branch_file: {e}"
+                ))
+            })?;
+            let resp = raw_file_response(
+                &HeaderMap::new(),
+                bytes,
+                &payload.content_type,
+                payload.size_bytes,
+                &[
+                    ("x-ah-branch-id", payload.branch_id),
+                    ("x-ah-snapshot-id", payload.snapshot_id),
+                    ("x-ah-file-path", payload.path),
+                ],
+            )?;
+            Ok(Some(resp))
+        }
+    }
+}
+
+/// M15 helper: dispatch `WriteBranchFile` over the executor's QUIC
+/// channel. Same shape as [`try_dispatch_read_branch_file`].
+async fn try_dispatch_write_branch_file(
+    state: &AppState,
+    branch_id: &str,
+    path: &str,
+    body: &[u8],
+) -> ServerResult<Option<Response>> {
+    use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return Ok(None);
+    };
+    let Some(route) = router.route_branch(branch_id).await else {
+        return Ok(None);
+    };
+    let executor_id_for_presence = match &route {
+        crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
+            Some(executor_id.clone())
+        }
+        crate::executor_routing::ExecutorRoute::Local => None,
+    };
+    let presence = match executor_id_for_presence.as_deref() {
+        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        None => None,
+    };
+    let decision = resolve_executor_dispatch(&route, presence.as_ref());
+
+    match decision {
+        DispatchDecision::LocalFallback => Ok(None),
+        DispatchDecision::Unreachable {
+            executor_id,
+            presence,
+        } => Ok(Some(
+            crate::handlers::sessions::executor_unreachable_response(&executor_id, presence),
+        )),
+        DispatchDecision::Dispatch {
+            executor_id,
+            client,
+        } => {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+            let bytes_b64 = B64.encode(body);
+            let payload = client
+                .write_branch_file(branch_id.to_string(), path.to_string(), bytes_b64)
+                .await
+                .map_err(|e| {
+                    crate::handlers::sessions::map_pull_error("write_branch_file", &executor_id, e)
+                })?;
+            // The executor-resident path doesn't surface a
+            // BranchFsMutationResponse (the local handler uses snapshot
+            // ids that exist in the local DB; the executor's snapshot
+            // ids live in its own AgentFS). We hand the user a thin
+            // envelope with just the head snapshot + bytes written;
+            // clients that care about per-mutation state on
+            // executor-resident branches will get richer payloads
+            // when the persistent `sessions.executor_id` column lands.
+            let body = json!({
+                "branchId": payload.branch_id,
+                "headSnapshotId": payload.head_snapshot_id,
+                "bytesWritten": payload.bytes_written,
+                "executor": executor_id,
+            });
+            Ok(Some((StatusCode::OK, Json(body)).into_response()))
+        }
+    }
 }
 
 pub async fn create_branch_directory(

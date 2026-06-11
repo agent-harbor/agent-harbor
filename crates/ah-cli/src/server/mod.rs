@@ -14,6 +14,8 @@ pub mod enrollment_ipc;
 pub mod enrollment_pool;
 #[cfg(unix)]
 pub mod perm_setup;
+// M15 — executor-resident pull-RPC dispatcher.
+pub mod pull_rpc_dispatcher;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};

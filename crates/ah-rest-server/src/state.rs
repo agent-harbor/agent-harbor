@@ -2141,6 +2141,24 @@ pub struct AppState {
     /// state machine.
     pub delegated_agent_session_runtime:
         Option<std::sync::Arc<ah_delegated_agent_session::SessionManager>>,
+
+    /// Executor-Enrollment M14 carry-over + M15 wiring: per-executor
+    /// presence FSM. REST handlers consult this when a session is
+    /// routed to an executor (via [`executor_session_router`]) so they
+    /// can return `503 + executor_unreachable` for `Lost`/`Reaped`
+    /// executors. Always present so the heartbeat endpoint and the
+    /// presence ticker have a single home; `None` would disable the
+    /// presence story for the server, which is not a configuration we
+    /// support.
+    pub executor_presence: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
+
+    /// Executor-Enrollment M15: optional router that maps a session_id
+    /// to either local AgentFS state or a remote executor + pull-RPC
+    /// transport. `None` means "this build has no executor routing
+    /// wired" → every session is treated as server-resident (the M14
+    /// behavior). Tests inject a [`crate::executor_routing::StaticExecutorRouter`].
+    pub executor_session_router:
+        Option<std::sync::Arc<dyn crate::executor_routing::ExecutorSessionRouter>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

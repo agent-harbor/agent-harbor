@@ -1,0 +1,278 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M15 integration tests for the session-diff executor-routing path.
+//!
+//! Covers two entries from
+//! `specs/Public/Executor-Enrollment.plan.org §M15.Verification`:
+//!
+//! 1. `session_diff_routes_to_executor_when_executor_resident`
+//! 2. `session_diff_returns_503_when_executor_lost`
+//!
+//! Both share the same harness: a fresh REST server is wired up with
+//! the M15 dependencies (`ExecutorPresenceRegistry`,
+//! `StaticExecutorRouter`) populated to claim that the test session is
+//! executor-resident. The "executor side" is a stub
+//! [`ExecutorPullClient`] that returns a known fixture; one test
+//! verifies the diff round-trips, the other forces the presence FSM to
+//! `Lost` before the GET and asserts the structured 503 body.
+//!
+//! The tests deliberately do NOT bring up real QUIC. M15's protocol
+//! work is exercised end-to-end by `ah_executor_control_proto`'s unit
+//! tests (which use `tokio::io::duplex`) and by the in-daemon
+//! dispatcher tests in `ah-cli`. The job of THIS test file is to prove
+//! that the REST handler consults the router + presence registry and
+//! issues the right RPC over whatever transport it's given.
+
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ah_executor_control_proto::{
+    PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPayload,
+};
+use ah_local_db::test_insert_minimal_session_row;
+use ah_rest_server::{
+    Server, ServerConfig,
+    dependencies::DefaultServerDependencies,
+    executor_presence::PresenceConfig,
+    executor_routing::{
+        ExecutorPullClient, ExecutorSessionRouter, PullClientError, StaticExecutorRouter,
+    },
+};
+use async_trait::async_trait;
+use reqwest::{Client, StatusCode};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+// =============================================================================
+// Stub pull-RPC client
+// =============================================================================
+
+/// In-memory pull-RPC client. Tracks the methods the REST handler
+/// invoked so the assertions can prove the dispatch happened, and
+/// returns a fixed `SessionDiffPayload` from the M15 fixture.
+struct StubPullClient {
+    diff: SessionDiffPayload,
+    calls: Mutex<Vec<String>>,
+}
+
+impl StubPullClient {
+    fn new(diff: SessionDiffPayload) -> Self {
+        Self {
+            diff,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn calls(&self) -> Vec<String> {
+        self.calls.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl ExecutorPullClient for StubPullClient {
+    async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
+        self.calls.lock().await.push(request.method_name().to_string());
+        match request {
+            PullRpcRequest::GetSessionDiff { .. } => {
+                Ok(PullRpcResponse::SessionDiff(self.diff.clone()))
+            }
+            _ => Ok(PullRpcResponse::Error(PullRpcError::not_implemented(
+                "stub: only get_session_diff is wired",
+            ))),
+        }
+    }
+}
+
+// =============================================================================
+// Harness
+// =============================================================================
+
+struct Harness {
+    base_url: String,
+    pull_client: Arc<StubPullClient>,
+    presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+}
+
+async fn spawn_server(session_id: &str, executor_id: &str, diff: SessionDiffPayload) -> Harness {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        ..Default::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config.clone())
+        .await
+        .expect("server deps");
+    let (mut state, mut abort_handles) = deps.into_state_with_abort_handles();
+
+    // M15 wiring: swap the presence registry for one with tight timing,
+    // and install a StaticExecutorRouter pointing the test session at
+    // the stub pull client.
+    let presence = Arc::new(
+        ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+            PresenceConfig::tight_for_tests(),
+        ),
+    );
+    state.executor_presence = presence.clone();
+
+    let pull_client = Arc::new(StubPullClient::new(diff));
+    let pull_client_dyn: Arc<dyn ExecutorPullClient> = pull_client.clone();
+    let router = Arc::new(StaticExecutorRouter::new());
+    router
+        .set_executor_route(
+            session_id.to_string(),
+            executor_id.to_string(),
+            pull_client_dyn,
+        )
+        .await;
+    state.executor_session_router = Some(router as Arc<dyn ExecutorSessionRouter>);
+
+    // Register the executor in the presence registry as Available.
+    presence.register(executor_id, executor_id, Instant::now()).await;
+
+    // Seed the session row so the REST handler's
+    // `require_tenant_session` gate passes.
+    test_insert_minimal_session_row(
+        state.db.pool(),
+        session_id,
+        "00000000-0000-0000-0000-000000000000",
+    )
+    .await
+    .expect("seed session row");
+
+    let server = Server::with_state(config, state).await.expect("server");
+    let base_url = format!("http://{addr}");
+    tokio::spawn(async move {
+        let _ = server.run().await;
+        for abort in abort_handles.drain(..) {
+            abort.abort();
+        }
+    });
+
+    wait_for_health(&base_url).await;
+    Harness {
+        base_url,
+        pull_client,
+        presence,
+    }
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn fixture_diff(session_id: &str) -> SessionDiffPayload {
+    SessionDiffPayload {
+        session_id: session_id.to_string(),
+        from_snapshot_id: "snap-base".into(),
+        to_snapshot_id: "snap-head".into(),
+        diff: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        stat: " x | 1 +-".into(),
+        files_changed: 1,
+        lines_added: 1,
+        lines_removed: 1,
+        files: Vec::new(),
+    }
+}
+
+// =============================================================================
+// 1. session_diff_routes_to_executor_when_executor_resident
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_diff_routes_to_executor_when_executor_resident() {
+    let session_id = "sess-routed";
+    let executor_id = "exec-routed";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff.clone()).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/diff", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /diff");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: Value = response.json().await.expect("decode json body");
+    // Top-level shape: SessionDiffResponse — `diff`, `from`, `to`,
+    // `files_changed`, etc.
+    assert_eq!(body["diff"], diff.diff, "diff body must round-trip");
+    assert_eq!(body["from"]["id"], diff.from_snapshot_id);
+    assert_eq!(body["to"]["id"], diff.to_snapshot_id);
+    assert_eq!(body["filesChanged"], diff.files_changed);
+    assert_eq!(body["linesAdded"], diff.lines_added);
+    assert_eq!(body["linesRemoved"], diff.lines_removed);
+    assert_eq!(body["subject"]["id"], session_id);
+
+    // And the REST handler issued exactly one GetSessionDiff RPC.
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec!["get_session_diff".to_string()],
+        "exactly one GetSessionDiff RPC must have been issued"
+    );
+}
+
+// =============================================================================
+// 2. session_diff_returns_503_when_executor_lost
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_diff_returns_503_when_executor_lost() {
+    let session_id = "sess-lost";
+    let executor_id = "exec-lost";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff).await;
+
+    // Push the executor through Available → Degraded → Lost by
+    // ticking with timestamps past the lost threshold.
+    let cfg = *harness.presence.cfg();
+    let t0 = Instant::now();
+    // First tick: Available → Degraded.
+    let _ = harness
+        .presence
+        .tick_all(t0 + cfg.degraded_after + Duration::from_millis(50))
+        .await;
+    // Second tick: Degraded → Lost.
+    let _ = harness.presence.tick_all(t0 + cfg.lost_after + Duration::from_millis(50)).await;
+
+    let snap = harness.presence.snapshot(executor_id).await.expect("snapshot");
+    assert_eq!(
+        snap.state.presence,
+        ah_rest_server::executor_presence::ExecutorPresence::Lost,
+        "executor must be Lost before the GET"
+    );
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/diff", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /diff");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let body: Value = response.json().await.expect("decode 503 body");
+    assert_eq!(body["code"], "executor_unreachable");
+    assert_eq!(body["executor"], executor_id);
+    assert_eq!(body["presence"], "lost");
+
+    // And no RPC was issued for the Lost path.
+    let calls = harness.pull_client.calls().await;
+    assert!(
+        calls.is_empty(),
+        "no pull-RPCs may be issued when the executor is Lost; got {calls:?}"
+    );
+}

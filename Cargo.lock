@@ -936,6 +936,7 @@ dependencies = [
  "ah-devcontainer",
  "ah-domain-types",
  "ah-enroll-config",
+ "ah-executor-control-proto",
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",
@@ -974,6 +975,7 @@ dependencies = [
  "async-trait",
  "atty",
  "axum 0.7.9",
+ "base64 0.22.1",
  "browser-credentials-migration",
  "bytes",
  "chrono",
@@ -1453,6 +1455,20 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.23",
+ "tracing",
+]
+
+[[package]]
+name = "ah-executor-control-proto"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "quinn",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 
@@ -2193,6 +2209,7 @@ dependencies = [
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
  "ah-domain-types",
+ "ah-executor-control-proto",
  "ah-followerd",
  "ah-fs-snapshots",
  "ah-ipc",
@@ -2242,6 +2259,7 @@ dependencies = [
  "pem",
  "piper",
  "proptest",
+ "quinn",
  "rand 0.8.5",
  "rcgen",
  "reqwest 0.12.28",

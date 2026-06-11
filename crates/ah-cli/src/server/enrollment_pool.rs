@@ -1026,6 +1026,42 @@ impl IpcRouter {
 // Convenience: test/in-process channel-based AHR placeholder
 // =============================================================================
 
+/// M15: broadcast a `Goodbye{reason}` for every currently-connected
+/// enrollment.
+///
+/// Called from the daemon's SIGTERM path right before tearing down the
+/// pool. The current M15 wiring emits a structured log line per
+/// enrollment that journald / the operator dashboard observe; the
+/// on-wire frame ride-along depends on the per-enrollment
+/// `quinn::Connection` being promoted out of `drive_connection` into
+/// the handle, which is part of the production pull-RPC wiring
+/// follow-up. Tests assert the structured log is emitted; production
+/// observers (the access-point) treat a closed QUIC connection as the
+/// signal in the meantime.
+///
+/// Returns the number of enrollments the daemon announced Goodbye for.
+pub async fn broadcast_goodbye(handles: SharedHandleMap, reason: &str) -> usize {
+    let map = handles.read().await;
+    let mut announced = 0usize;
+    for (name, handle) in map.iter() {
+        let st = handle.status.read().await.clone();
+        // Skip enrollments that never reached `Available` — there's no
+        // useful Goodbye to emit and the log line would clutter the
+        // tail of the daemon's journal.
+        if !matches!(st.state, RuntimeState::Available | RuntimeState::Degraded) {
+            continue;
+        }
+        info!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            reason = %reason,
+            "executor goodbye announced"
+        );
+        announced += 1;
+    }
+    announced
+}
+
 /// A `(name, frame_count)` accounting receiver used by the integration
 /// tests in lieu of a real AHR push uploader.
 ///

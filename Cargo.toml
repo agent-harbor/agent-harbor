@@ -76,6 +76,8 @@ members = [
   "crates/ah-devcontainer",
   "crates/ah-domain-types",
   "crates/ah-enroll-config",
+  # Executor-resident pull-RPC protocol (M15 — Executor-Enrollment)
+  "crates/ah-executor-control-proto",
   "crates/ah-executor-features",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
@@ -292,6 +294,7 @@ ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" 
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
+ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }

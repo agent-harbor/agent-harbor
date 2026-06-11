@@ -49,6 +49,10 @@ ah-core = { workspace = true }
 ah-delegated-agent-session = { workspace = true }
 ah-delegated-agent-workspace = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+# Executor pull-RPC protocol (Milestone M15 — Executor-Enrollment).  Used
+# by the REST handlers that route to executor-resident services via the
+# enrollment QUIC channel.
+ah-executor-control-proto = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-ipc = { workspace = true }
 
@@ -140,6 +144,9 @@ x509-parser = "0.16"
 mime_guess = "2"
 proptest = "1.4"
 
+# QUIC transport (M15 — required for QuicPullClient inside `executor_routing`).
+quinn = { workspace = true }
+
 # HTTP client for internal calls
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
@@ -207,6 +214,8 @@ ah-ampa-manifest = { workspace = true }
 ah-cli = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
+# M15 integration tests construct mock pull-RPC responses.
+ah-executor-control-proto = { workspace = true }
 ah-followerd = { workspace = true }
 # Notification-Routing A.1 integration test reaches into the store
 # directly to exercise tenant scoping at the same code path the REST

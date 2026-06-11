@@ -1,0 +1,135 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M15: server-side ingest path for the AHR upstream stream that rides
+//! the enrollment QUIC connection.
+//!
+//! The HTTP `POST /api/v1/sessions/{id}/recording/append` endpoint owns
+//! the canonical ingest logic (see
+//! [`crate::handlers::recording::append_recording`]). This module
+//! exposes the SAME logic as an async function that reads from any
+//! `AsyncRead` — production wires it to a QUIC bidi stream accepted on
+//! the enrollment connection, tests use `tokio::io::duplex`.
+//!
+//! ## Wire format
+//!
+//! The stream MUST carry the same length-prefixed AHR record frames as
+//! the HTTP path: each frame is `u32_le length || record_bytes`. Records
+//! are decoded via `ah_recorder::format::Record::read_from`. The ingest
+//! function:
+//!
+//! 1. Drops any record whose `event_idx <= acknowledged_seq` (HWM).
+//! 2. Persists survivors via `AhrEventWriterRegistry::write_raw_record`.
+//! 3. Bumps the `recordings_index.acknowledged_seq` row.
+//!
+//! Returns the post-ingest `acknowledged_seq` so the caller can reply
+//! to its peer with the same value the HTTP path emits in
+//! `RecordingAppendResponse`.
+
+use std::sync::Arc;
+
+use ah_local_db::{Database, RecordingsIndexStore};
+use ah_recorder::format::Record;
+use anyhow::{Context, Result};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tracing::{debug, warn};
+
+use crate::ahr_events::{AhrEventWriterRegistry, events_ahr_path};
+
+/// Result of one QUIC ingest call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicIngestSummary {
+    pub session_id: String,
+    pub written: usize,
+    pub acknowledged_seq: u64,
+}
+
+/// Read length-prefixed AHR record frames from `reader` until EOF and
+/// ingest them into the per-session AHR file. Mirrors the HTTP path's
+/// HWM diff-recovery semantics.
+///
+/// `recordings_dir` MUST match the server's
+/// `ServerConfig::recordings_dir`; the helper resolves the canonical
+/// `events.ahr` path the same way the HTTP handler does.
+pub async fn ingest_recording_stream<R>(
+    db: Arc<Database>,
+    registry: Arc<AhrEventWriterRegistry>,
+    recordings_dir: &std::path::Path,
+    session_id: &str,
+    reader: &mut R,
+) -> Result<QuicIngestSummary>
+where
+    R: AsyncRead + Unpin,
+{
+    let events_path = events_ahr_path(recordings_dir, session_id);
+    let store = RecordingsIndexStore::new(db.pool());
+    let row = store
+        .ensure_row(session_id, &events_path.to_string_lossy())
+        .await
+        .context("recordings_index ensure_row")?;
+
+    let hwm: u64 = row.acknowledged_seq.max(0) as u64;
+    let mut written: usize = 0;
+    let mut max_written_seq: u64 = hwm;
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        match reader.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        // Cap the per-frame size at the same limit the HTTP path uses
+        // (the AHR format produces small per-event records — a single
+        // 64 MiB frame is already orders of magnitude beyond the design
+        // budget; reject anything bigger to keep the buffer bounded).
+        if len > 64 * 1024 * 1024 {
+            warn!(
+                component = "quic-recording-ingest",
+                session_id = %session_id,
+                frame_len = len,
+                "rejecting oversized AHR frame from QUIC stream"
+            );
+            anyhow::bail!("oversized AHR frame: {len} bytes");
+        }
+        let mut frame = vec![0u8; len];
+        reader.read_exact(&mut frame).await?;
+
+        let (record, _consumed) = Record::parse_from_bytes(&frame).context("decode AHR record")?;
+
+        let event_seq: Option<u64> = if let Record::AgentEvent(ref ev) = record {
+            Some(ev.event_idx as u64)
+        } else {
+            None
+        };
+        if let Some(ev_seq) = event_seq {
+            if ev_seq <= hwm {
+                debug!(
+                    component = "quic-recording-ingest",
+                    session_id = %session_id,
+                    event_idx = ev_seq,
+                    acknowledged_seq = hwm,
+                    "dropping retransmit (event_idx <= HWM)"
+                );
+                continue;
+            }
+            max_written_seq = max_written_seq.max(ev_seq);
+        }
+        registry.write_raw_record(session_id, record)?;
+        written += 1;
+    }
+
+    if max_written_seq > hwm {
+        store
+            .bump_acknowledged_seq(session_id, max_written_seq as i64)
+            .await
+            .context("recordings_index bump_acknowledged_seq")?;
+    }
+
+    Ok(QuicIngestSummary {
+        session_id: session_id.to_string(),
+        written,
+        acknowledged_seq: max_written_seq,
+    })
+}

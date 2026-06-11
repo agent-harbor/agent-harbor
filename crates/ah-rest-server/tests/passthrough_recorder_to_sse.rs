@@ -232,6 +232,12 @@ impl PassthroughRecorderTestHarness {
             ),
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
             delegated_agent_session_runtime: None,
+            executor_presence: std::sync::Arc::new(
+                ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                    ah_rest_server::executor_presence::PresenceConfig::tight_for_tests(),
+                ),
+            ),
+            executor_session_router: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
