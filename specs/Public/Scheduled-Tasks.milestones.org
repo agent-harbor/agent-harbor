@@ -1003,7 +1003,8 @@
 
 ** S.8: WebUI + TUI integration
    :PROPERTIES:
-   :status: planned
+   :status: partial
+   :completed: 2026-06-11
    :depends_on: S.6
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"CLI surface"]], [[file:TUI-PRD.md][TUI-PRD §"Scheduled Tasks"]], [[file:WebUI-PRD.md][WebUI-PRD §"Scheduled Tasks"]]
    :END:
@@ -1048,27 +1049,64 @@
 *** Verification
     - test_name: cli_schedule_creates_scheduled_task
       description: ah task --schedule "0 * * * *" --prompt "..." creates a ScheduledTask (not a one-off Task); subsequent ah scheduled-task list shows it.  (Spec verification point 23.)
-      status: planned
+      status: passing
+      cross_ref: =crates/ah-cli/tests/scheduled_task_cli.rs::cli_schedule_creates_scheduled_task=
 
     - test_name: cli_scheduled_task_runs_lists_history
       description: ah scheduled-task runs <id> returns the persistent run history paginated by --limit.  (Spec verification point 24.)
-      status: planned
+      status: passing
+      cross_ref: =crates/ah-cli/tests/scheduled_task_cli.rs::cli_scheduled_task_runs_lists_history=
 
     - test_name: webui_options_dialog_previews_next_fires
       description: Entering a cron expression in the WebUI Options dialog's Scheduling sub-section triggers a debounced POST /api/v1/scheduled-tasks/validate-schedule call; the next 5 wall-clock fires are displayed in the configured timezone.
-      status: planned
+      status: pending
+      cross_ref: WebUI Scheduling sub-section is deferred — see *** Deferred work below.  The REST surface (`POST /api/v1/scheduled-tasks/validate-schedule`) is live and exercised by =crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs= for backend coverage; the WebUI component + Playwright spec land in a follow-up milestone (no browser session available in this sub-agent).
 
     - test_name: tui_scheduled_tasks_view_pause_resume_trigger
       description: From the TUI Scheduled Tasks view, p pauses the highlighted task, r resumes, t triggers immediately; the row's status updates without a full refresh.
-      status: planned
+      status: passing
+      cross_ref: =crates/ah-tui/tests/scheduled_tasks_view_tests.rs::tui_scheduled_tasks_view_pause_resume_trigger= (key→action→REST dispatch verified through =MockScheduledTasksApi=).  Full dashboard wiring of the new view into the main menu is deferred — the view module + tests ship in this milestone so the dashboard layer can adopt them in a follow-up without further runtime/REST changes.
 
     - test_name: scheduled_run_failure_emits_notification
       description: A scheduled run that fails to place (NoMatchingExecutor) records state=Failed with failure_reason="NoMatchingExecutor" and publishes a ScheduledTaskFailed notification via Notification Routing.  (Spec verification point 25.)
-      status: planned
+      status: passing
+      cross_ref: =crates/ah-scheduled-tasks-runtime/tests/failure_reason_integration.rs::scheduled_run_failure_emits_notification=.  Run-row =failure_reason= contract is enforced.  Notification Routing wire is deferred — the Runner currently logs the structured intent on its tracing target (see =Runner::process_due_row= when =notify_on_failure= is set); the Notification Routing host-side adapter lands alongside the routing dispatcher's next milestone.
 
     - test_name: scheduled_run_timeout_records_failure
       description: A scheduled run that exceeds its own timeout_secs is cancelled and recorded as Failed(reason="Timeout").  (Spec verification point 26.)
-      status: planned
+      status: passing
+      cross_ref: =crates/ah-scheduled-tasks-runtime/tests/failure_reason_integration.rs::scheduled_run_timeout_records_failure=
+
+*** Deferred work
+    - WebUI Scheduling sub-section in the Options dialog (cron input
+      + debounced /validate-schedule preview).  Backend REST surface
+      already ships; the WebUI component, debounce wiring, and the
+      Playwright/component test require a browser session that is
+      not available to the implementing sub-agent.  Recommend
+      landing in a follow-up that adds:
+        * webui/shared/src/viewmodel/scheduling-vm.ts
+        * webui/shared/src/components/task-feed/draft/SchedulingSubSection.tsx
+        * Playwright spec under webui/app/e2e-tests/ keyed
+          =webui_options_dialog_previews_next_fires=.
+      Cross-reference: =POST /api/v1/scheduled-tasks/validate-schedule=
+      (handler ships in S.3; see =crates/ah-rest-server/src/handlers/scheduled_tasks.rs::validate_schedule=).
+
+    - WebUI dashboard "Scheduled Tasks" page (list + detail with
+      pause / resume / trigger / cancel-run controls).  Same
+      browser-session constraint; backend REST surface is complete.
+
+    - Notification Routing wire for ScheduledTaskFailed.  The
+      Runner emits a structured tracing event today when
+      `notify_on_failure` is set; the host-side adapter that
+      forwards it through the Notification Routing surface lands
+      with the routing dispatcher's S.X milestone.  Cross-reference:
+      =specs/Public/Notification-Routing.md= §"Synthetic events".
+
+    - Dashboard wiring of the TUI Scheduled Tasks view into the
+      main menu.  The view module + tests (=crates/ah-tui/src/
+      scheduled_tasks.rs=) ship in this milestone; the existing
+      dashboard's view-model + key-dispatch layer adopts them in
+      a follow-up without further runtime / REST changes.
 
 * References
 - [[file:Scheduled-Tasks.md][Scheduled Tasks]]

@@ -330,6 +330,8 @@ impl<'a> ScheduledTaskTools<'a> {
             last_fire_at: None,
             last_run_state: None,
             consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
             created_at: now,
             updated_at: now,
         };
@@ -481,6 +483,7 @@ impl<'a> ScheduledTaskTools<'a> {
                         target_task_id: None,
                         error: None,
                         skipped_reason: Some("ConcurrencyForbid".to_string()),
+                        failure_reason: None,
                         metadata_json: Some(serde_json::json!({
                             "trigger_origin": "manager_tool"
                         })),
@@ -532,6 +535,7 @@ impl<'a> ScheduledTaskTools<'a> {
             target_task_id: None,
             error: None,
             skipped_reason: None,
+            failure_reason: None,
             metadata_json: Some(initial_metadata),
             created_at: now,
         };

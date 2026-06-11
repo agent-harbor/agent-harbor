@@ -367,9 +367,19 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Timeout settings**: Session duration limits
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
-- **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section) below.
+- **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
 
-##### Scheduling sub-section
+##### Scheduling sub-section (S.8 DEFERRED)
+
+**Status**: backend REST surface (`POST
+/api/v1/scheduled-tasks/validate-schedule`) ships in S.3 with
+coverage in
+`crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs`.
+The WebUI component + debounced wiring + Playwright spec
+(`webui_options_dialog_previews_next_fires`) are deferred to a
+follow-up milestone; the implementing sub-agent did not have a
+browser session. See `specs/Public/Scheduled-Tasks.milestones.org`
+§S.8 \*\*\* Deferred work for the integration plan.
 
 When the operator expands the Scheduling sub-section of the Advanced
 Options Modal, the task entry card becomes a **Scheduled Task** editor:

@@ -823,7 +823,7 @@ fn synthesize_exit_status(code: i32) -> ExitStatus {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        return ExitStatus::from_raw((code as i32) << 8);
+        return ExitStatus::from_raw(code << 8);
     }
     #[cfg(windows)]
     {

@@ -76,6 +76,8 @@ fn task_with(name: &str, trigger: ScheduleTrigger, next_fire_at: DateTime<Utc>) 
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: t0(),
         updated_at: t0(),
     }

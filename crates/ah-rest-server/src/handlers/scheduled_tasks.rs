@@ -139,6 +139,15 @@ pub struct CreateScheduledTaskRequest {
     /// Honored when `status = Paused` to pin an auto-resume timestamp.
     #[serde(default)]
     pub paused_until: Option<DateTime<Utc>>,
+    /// Phase S.8 per-task timeout (see
+    /// [`ScheduledTask::timeout_secs`]).  Defaults to `None`
+    /// (no timeout watcher).
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    /// Phase S.8 notify-on-failure flag (see
+    /// [`ScheduledTask::notify_on_failure`]).  Defaults to `false`.
+    #[serde(default)]
+    pub notify_on_failure: bool,
 }
 
 fn default_concurrency_policy() -> ConcurrencyPolicy {
@@ -203,6 +212,13 @@ pub struct PatchScheduledTaskRequest {
     pub misfire_policy: Option<MisfirePolicy>,
     #[serde(default)]
     pub history_retention: Option<HistoryRetention>,
+    /// Tristate: omit → unchanged; `null` → clear (no timeout);
+    /// number → set the watcher deadline (seconds).
+    #[serde(default, deserialize_with = "deserialize_optional_optional")]
+    pub timeout_secs: Option<Option<u32>>,
+    /// Notification toggle.  Absent → unchanged.
+    #[serde(default)]
+    pub notify_on_failure: Option<bool>,
 }
 
 /// Helper for the tristate `Option<Option<T>>` PATCH semantics.
@@ -252,6 +268,8 @@ pub async fn create_scheduled_task(
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: payload.timeout_secs,
+        notify_on_failure: payload.notify_on_failure,
         created_at: now,
         updated_at: now,
     };
@@ -369,6 +387,12 @@ pub async fn patch_scheduled_task(
     }
     if let Some(history_retention) = payload.history_retention {
         current.history_retention = history_retention;
+    }
+    if let Some(timeout_secs) = payload.timeout_secs {
+        current.timeout_secs = timeout_secs;
+    }
+    if let Some(notify_on_failure) = payload.notify_on_failure {
+        current.notify_on_failure = notify_on_failure;
     }
     current.updated_at = Utc::now();
     match store(&state).update_task(&current).await {
@@ -828,6 +852,7 @@ pub async fn trigger_scheduled_task(
                         target_task_id: None,
                         error: None,
                         skipped_reason: Some("ConcurrencyForbid".to_string()),
+                        failure_reason: None,
                         metadata_json: Some(json!({ "trigger_origin": "rest" })),
                         created_at: now,
                     };
@@ -923,6 +948,7 @@ pub async fn trigger_scheduled_task(
         target_task_id: None,
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: metadata_json.clone(),
         created_at: now,
     };

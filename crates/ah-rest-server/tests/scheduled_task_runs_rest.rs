@@ -99,6 +99,8 @@ fn make_task(tenant: &str, name: &str) -> ScheduledTask {
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: now,
         updated_at: now,
     }
@@ -126,6 +128,7 @@ fn make_run(task: &ScheduledTask, offset_secs: i64, state: RunState) -> Schedule
         } else {
             None
         },
+        failure_reason: None,
         metadata_json: None,
         created_at: when,
     }

@@ -72,6 +72,8 @@ fn task_with(name: &str, policy: ConcurrencyPolicy, next_fire_at: DateTime<Utc>)
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: t0(),
         updated_at: t0(),
     }
@@ -208,6 +210,7 @@ async fn concurrency_forbid_skips_when_previous_inflight() {
         target_task_id: Some("seed-task-id".to_string()),
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: t0() - ChronoDuration::seconds(10),
     };
@@ -296,6 +299,7 @@ async fn concurrency_replace_cancels_inflight() {
         target_task_id: Some("downstream-abc".to_string()),
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: t0() - ChronoDuration::seconds(30),
     };
@@ -616,6 +620,7 @@ async fn history_retention_prunes_old_succeeded() {
             target_task_id: Some(format!("task-{i}")),
             error: None,
             skipped_reason: None,
+            failure_reason: None,
             metadata_json: None,
             created_at: at,
         };
@@ -685,6 +690,7 @@ async fn history_retention_preserves_inflight() {
         target_task_id: None,
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: now,
     };
@@ -700,6 +706,7 @@ async fn history_retention_preserves_inflight() {
         target_task_id: None,
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: now - ChronoDuration::days(10),
     };
@@ -715,6 +722,7 @@ async fn history_retention_preserves_inflight() {
         target_task_id: Some("never-finished".to_string()),
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: now - ChronoDuration::days(10) - ChronoDuration::seconds(1),
     };
@@ -786,6 +794,7 @@ async fn history_retention_does_not_delete_task_records() {
             target_task_id: None,
             error: None,
             skipped_reason: None,
+            failure_reason: None,
             metadata_json: None,
             created_at: at,
         };

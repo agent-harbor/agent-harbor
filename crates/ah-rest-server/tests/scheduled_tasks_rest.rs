@@ -242,6 +242,8 @@ async fn tenant_isolation_on_rest() {
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: now,
         updated_at: now,
     };
@@ -557,6 +559,8 @@ async fn cross_tenant_get_returns_404() {
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: now,
         updated_at: now,
     };

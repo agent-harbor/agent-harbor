@@ -495,20 +495,19 @@ impl ExecutorPresenceRegistry {
         // state back to Available and cancel the Reap.
         if matches!(from, ExecutorPresence::Lost)
             && matches!(next.presence, ExecutorPresence::Reaped)
+            && self.try_activation_before_reap(&exec_id).await
         {
-            if self.try_activation_before_reap(&exec_id).await {
-                // Activation succeeded; the executor is back online.
-                // The Available state was restored by the activation
-                // helper. Skip the rest of the Reaped epilogue and
-                // suppress the outcome so callers don't apply
-                // RestartPolicy actions.
-                return Some(TransitionOutcome {
-                    executor_id: exec_id,
-                    from,
-                    to: ExecutorPresence::Available,
-                    actions: Vec::new(),
-                });
-            }
+            // Activation succeeded; the executor is back online.
+            // The Available state was restored by the activation
+            // helper. Skip the rest of the Reaped epilogue and
+            // suppress the outcome so callers don't apply
+            // RestartPolicy actions.
+            return Some(TransitionOutcome {
+                executor_id: exec_id,
+                from,
+                to: ExecutorPresence::Available,
+                actions: Vec::new(),
+            });
         }
 
         let mut actions = Vec::new();

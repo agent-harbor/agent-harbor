@@ -67,7 +67,14 @@ The dashboard screen has the following elements:
 
 - **Footer**: Displays context-specific keyboard shortcuts.
 
-#### Scheduled Tasks View (PLANNED)
+#### Scheduled Tasks View (S.8 IN PROGRESS)
+
+**Status**: the self-contained view module ships in S.8
+(`crates/ah-tui/src/scheduled_tasks.rs`) with key→REST dispatch
+coverage in `crates/ah-tui/tests/scheduled_tasks_view_tests.rs`.
+Wiring it into the dashboard's view selector + filter bar is
+deferred to a follow-up that adopts the new module without
+runtime / REST changes.
 
 The dashboard exposes a **Scheduled Tasks** view alongside the regular
 task feed, reachable via the global menu (default keybinding `S`) or

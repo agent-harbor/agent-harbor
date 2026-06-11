@@ -50,6 +50,7 @@ pub mod rest_branch_cmd;
 pub mod rest_cli;
 pub mod review;
 pub mod sandbox;
+pub mod scheduled_task;
 pub mod search;
 pub mod server;
 pub mod session_cmd;
@@ -176,6 +177,10 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: task::TaskCommands,
     },
+    /// Scheduled task management (Phase S.8).  Wraps the
+    /// `/api/v1/scheduled-tasks` REST surface.
+    #[command(name = "scheduled-task")]
+    ScheduledTask(scheduled_task::ScheduledTaskArgs),
     Agent {
         #[command(subcommand)]
         subcommand: Box<AgentCommands>,
@@ -411,6 +416,7 @@ impl Cli {
             Commands::Health(args) => self.merge_subcommand_config(map, args),
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
+            Commands::ScheduledTask(_) => {}
             Commands::Agent { .. } => {}
             Commands::Ask(_) => {}
             Commands::Research(_) => {}

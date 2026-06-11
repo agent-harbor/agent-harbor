@@ -107,6 +107,8 @@ fn make_task(
         last_fire_at: None,
         last_run_state: None,
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: now,
         updated_at: now,
     }
@@ -129,6 +131,7 @@ fn make_in_flight_run(task: &ScheduledTask, state: RunState) -> ScheduledTaskRun
         target_task_id: Some(format!("downstream-task-{}", task.id)),
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: now,
     }
@@ -594,6 +597,7 @@ async fn cancel_terminal_run_returns_200_unchanged() {
         target_task_id: Some("downstream-done".to_string()),
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: None,
         created_at: now,
     };

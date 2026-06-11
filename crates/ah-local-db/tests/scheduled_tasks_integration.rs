@@ -84,6 +84,8 @@ fn sample_task(tenant_id: &str, name: &str) -> ScheduledTask {
         last_fire_at: Some(now - Duration::hours(2)),
         last_run_state: Some(RunState::Succeeded),
         consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
         created_at: now - Duration::days(1),
         updated_at: now,
     }
@@ -102,6 +104,7 @@ fn sample_run(task: &ScheduledTask, fire_at: DateTime<Utc>, state: RunState) -> 
         target_task_id: None,
         error: None,
         skipped_reason: None,
+        failure_reason: None,
         metadata_json: Some(json!({ "host_id": "host-1" })),
         created_at: fire_at,
     }

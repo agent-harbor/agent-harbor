@@ -16,6 +16,7 @@ pub mod golden;
 pub mod msg;
 pub mod record;
 pub mod replay;
+pub mod scheduled_tasks;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;

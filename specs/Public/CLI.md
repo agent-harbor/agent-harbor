@@ -428,20 +428,20 @@ other `ah task` flags (prompt, agent, sandbox profile, workspace, fleet,
 delivery, etc.) carry over to the stored `task_spec` and are reused on each
 scheduled run.
 
-**SCHEDULING OPTIONS**:
+**SCHEDULING OPTIONS** (S.8 ships the underscored aliases first; the
+short forms are reserved for parity with the spec and will become
+aliases in a future revision):
 
-| Flag                            | Description                                                                                                                           | Default             |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `--schedule <SPEC>`             | Schedule spec: cron expression, ISO 8601 duration, RRULE, or a natural-language hint. See examples below.                             | (required)          |
-| `--timezone <IANA>`             | IANA timezone (e.g. `Europe/Berlin`, `America/New_York`). Applies to cron and RRULE schedules.                                        | `UTC`               |
-| `--jitter <SECS>`               | Random offset (0..`scheduled_tasks.jitter_cap_secs`) added to each computed fire time. Deterministic per (task, base-time) pair.      | `0`                 |
-| `--concurrency <POLICY>`        | Concurrency policy: `allow` (default), `forbid` (skip new fire if previous still running), `replace` (cancel previous and start new). | `allow`             |
-| `--misfire <POLICY>`            | Misfire policy: `runonce` (default; fire once after downtime), `runall:<SECS>` (catch up missed fires within window).                 | `runonce`           |
-| `--max-completed-runs <N>`      | History retention: how many `Succeeded` rows to keep.                                                                                 | `100`               |
-| `--max-failed-runs <N>`         | History retention: how many `Failed` rows to keep.                                                                                    | `100`               |
-| `--paused`                      | Create the schedule in paused state (no fires until `ah scheduled-task resume`).                                                      | not paused          |
-| `--schedule-description <TEXT>` | Free-text natural-language description of the schedule. Stored on the row for display + manager-agent round-tripping.                 | (none)              |
-| `--name <NAME>`                 | Human-friendly name for the scheduled task (used in `list` / `show`).                                                                 | derived from prompt |
+| Flag                              | Description                                                                                                                | Default             |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `--schedule <SPEC>`               | Schedule spec: cron, `every:<SECS>` interval, or `rrule:<RULE>` form. See examples below.                                  | (required)          |
+| `--schedule-timezone <IANA>`      | IANA timezone (e.g. `Europe/Berlin`). Applies to cron and RRULE schedules.                                                 | `UTC`               |
+| `--schedule-jitter <SECS>`        | Random offset added to each computed fire time. Deterministic per (task, base-time) pair.                                  | `0`                 |
+| `--schedule-concurrency <POLICY>` | Concurrency policy: `allow` (default), `forbid`, or `replace`.                                                             | `allow`             |
+| `--schedule-misfire <POLICY>`     | Misfire policy: `runonce` (default) or `runall:<WINDOW_SECS>`.                                                             | `runonce`           |
+| `--schedule-timeout-secs <SECS>`  | Per-task timeout (S.8): the Runner cancels in-flight runs that exceed this and records `Failed(reason="Timeout")`.         | unset (no timeout)  |
+| `--schedule-notify-on-failure`    | Emit a `ScheduledTaskFailed` Notification Routing notification on terminal Failed transitions (S.8).                       | off                 |
+| `--schedule-name <NAME>`          | Scheduled task display name; the host enforces uniqueness within the tenant. Defaults to the positional `BRANCH` argument. | derived from BRANCH |
 
 **SPEC syntax**:
 

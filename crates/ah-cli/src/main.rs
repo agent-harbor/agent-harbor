@@ -161,6 +161,7 @@ async fn main() -> Result<()> {
                 )
                 .await
         }
+        Commands::ScheduledTask(args) => args.subcommand.run(&config_result.config).await,
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
             AgentCommands::Fs {

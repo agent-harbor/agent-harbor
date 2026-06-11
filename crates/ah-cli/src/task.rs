@@ -515,6 +515,71 @@ pub struct TaskCreateArgs {
     /// Show execution plan without actually creating the task
     #[arg(long)]
     pub dry_run: bool,
+
+    // --- Phase S.8: schedule the task instead of creating a one-off
+    //     dispatch.  When `--schedule` is supplied the CLI POSTs to
+    //     `/api/v1/scheduled-tasks` (not `/api/v1/tasks`) and the other
+    //     scheduled-task flags below take effect.
+    /// Schedule this task to fire on a recurring schedule.
+    ///
+    /// Accepted shapes:
+    ///   * 5-field POSIX cron, e.g. `"0 * * * *"`
+    ///   * `every:<SECS>` for an ISO 8601 interval trigger
+    ///   * `rrule:<RULE>` for an RFC 5545 RRULE subset
+    ///
+    /// When present, the CLI POSTs to `/api/v1/scheduled-tasks` and
+    /// the local sandbox / workspace plumbing is skipped (the task
+    /// body is the same JSON the regular task surface would accept,
+    /// but the host stores it verbatim and re-POSTs it on each fire).
+    #[arg(long = "schedule", value_name = "SPEC")]
+    pub schedule: Option<String>,
+
+    /// IANA timezone for `--schedule` cron / rrule resolution.
+    #[arg(long = "schedule-timezone", value_name = "TZ", default_value = "UTC")]
+    pub schedule_timezone: String,
+
+    /// Random jitter applied per fire (seconds).  `0` disables jitter.
+    #[arg(long = "schedule-jitter", value_name = "SECS", default_value_t = 0)]
+    pub schedule_jitter: u32,
+
+    /// Concurrency policy when fires overlap.
+    #[arg(
+        long = "schedule-concurrency",
+        value_enum,
+        default_value_t = scheduled_task_concurrency_default()
+    )]
+    pub schedule_concurrency: crate::scheduled_task::ConcurrencyOpt,
+
+    /// Misfire policy: `runonce` (default) or `runall:<WINDOW_SECS>`.
+    #[arg(
+        long = "schedule-misfire",
+        value_name = "POLICY",
+        default_value = "runonce"
+    )]
+    pub schedule_misfire: String,
+
+    /// Per-task timeout in seconds; the Runner cancels runs that
+    /// exceed this and records `Failed(reason="Timeout")`.
+    #[arg(long = "schedule-timeout-secs", value_name = "SECS")]
+    pub schedule_timeout_secs: Option<u32>,
+
+    /// Emit a `ScheduledTaskFailed` Notification Routing notification
+    /// when a fire enters terminal Failed state.
+    #[arg(long = "schedule-notify-on-failure")]
+    pub schedule_notify_on_failure: bool,
+
+    /// Scheduled-task display name.  Defaults to the branch name when
+    /// omitted.  The host enforces uniqueness within the tenant.
+    #[arg(long = "schedule-name", value_name = "NAME")]
+    pub schedule_name: Option<String>,
+
+    /// REST target (only relevant with --schedule).
+    #[command(flatten)]
+    pub schedule_rest: crate::rest_cli::RestTargetArgs,
+}
+
+fn scheduled_task_concurrency_default() -> crate::scheduled_task::ConcurrencyOpt {
+    crate::scheduled_task::ConcurrencyOpt::Allow
 }
 
 /// Delivery method for task results
@@ -640,6 +705,15 @@ impl TaskCreateArgs {
             anyhow::bail!(
                 "Error: --prompt, --prompt-file, --voice-input, and --voice-prompt-file are mutually exclusive"
             );
+        }
+
+        // Phase S.8: if --schedule was supplied, treat this as a
+        // scheduled-task creation: build the wire body + POST to
+        // /api/v1/scheduled-tasks and return.  We deliberately skip the
+        // local sandbox / workspace plumbing because the host stores the
+        // raw `task_payload_json` and re-POSTs it on every fire.
+        if self.schedule.is_some() {
+            return self.run_schedule(global_config).await;
         }
 
         // Parse boolean-ish task options
@@ -1112,6 +1186,72 @@ impl TaskCreateArgs {
             repo.checkout_branch(&orig_branch)?;
         }
 
+        Ok(())
+    }
+
+    /// Phase S.8: handle `ah task --schedule <SPEC> --prompt "..."`.
+    ///
+    /// Builds the wire shape of `POST /api/v1/scheduled-tasks` from the
+    /// CLI flags and POSTs it.  No working-tree mutation, no editor
+    /// invocation, no local sandbox plumbing.  The stored task
+    /// payload mirrors the regular `/api/v1/tasks` body shape so the
+    /// scheduler's dispatcher can replay it verbatim on every fire.
+    async fn run_schedule(self, global_config: Option<&str>) -> Result<()> {
+        use crate::scheduled_task::{
+            build_scheduled_task_create_body, misfire_policy_from_cli, schedule_spec_from_cli,
+        };
+
+        let schedule_spec = self
+            .schedule
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("run_schedule called without --schedule"))?;
+
+        // Prompt is required for the scheduled-task body (the stored
+        // task_payload_json round-trips through the regular task
+        // surface, which itself rejects an empty prompt).
+        let prompt = self.get_prompt_content().await?.ok_or_else(|| {
+            anyhow::anyhow!("Scheduled tasks require a prompt; pass --prompt or --prompt-file")
+        })?;
+
+        let schedule =
+            schedule_spec_from_cli(schedule_spec, &self.schedule_timezone, self.schedule_jitter)?;
+        let misfire = misfire_policy_from_cli(&self.schedule_misfire)?;
+
+        // Build the regular task payload the host will replay on each
+        // fire.  We deliberately keep this minimal (prompt + labels);
+        // the spec stores it as opaque JSON and the host's
+        // `/api/v1/tasks` handler validates the shape on every fire.
+        let labels = Self::parse_labels(&self.labels)?;
+        let labels_json: serde_json::Map<String, serde_json::Value> =
+            labels.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+        let task_payload = serde_json::json!({
+            "prompt": prompt,
+            "labels": labels_json,
+        });
+
+        let name = self.schedule_name.clone().or_else(|| self.branch.clone()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Scheduled tasks require a name; pass --schedule-name or supply a BRANCH"
+            )
+        })?;
+
+        let body = build_scheduled_task_create_body(
+            &name,
+            None,
+            schedule,
+            task_payload,
+            self.schedule_concurrency,
+            misfire,
+            self.schedule_timeout_secs,
+            self.schedule_notify_on_failure,
+        );
+
+        // Reuse the existing config loader -- no repo / workspace
+        // discovery needed for the schedule path.
+        let config_result = crate::config::load_config(None, global_config, None)?;
+        let target = self.schedule_rest.client(&config_result.config)?;
+        let resp: serde_json::Value = target.post_json("/api/v1/scheduled-tasks", &body).await?;
+        crate::rest_cli::print_json_value(resp)?;
         Ok(())
     }
 
@@ -2396,6 +2536,15 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             dry_run: false,
+            schedule: None,
+            schedule_timezone: "UTC".to_string(),
+            schedule_jitter: 0,
+            schedule_concurrency: crate::scheduled_task::ConcurrencyOpt::Allow,
+            schedule_misfire: "runonce".to_string(),
+            schedule_timeout_secs: None,
+            schedule_notify_on_failure: false,
+            schedule_name: None,
+            schedule_rest: crate::rest_cli::RestTargetArgs::default(),
         }
     }
 
@@ -3487,6 +3636,15 @@ Ensure MFA is enforced
             voice_prompt_file: None,
             voice_required_leader: None,
             dry_run: false,
+            schedule: None,
+            schedule_timezone: "UTC".to_string(),
+            schedule_jitter: 0,
+            schedule_concurrency: crate::scheduled_task::ConcurrencyOpt::Allow,
+            schedule_misfire: "runonce".to_string(),
+            schedule_timeout_secs: None,
+            schedule_notify_on_failure: false,
+            schedule_name: None,
+            schedule_rest: crate::rest_cli::RestTargetArgs::default(),
         };
 
         // Change to repo directory
@@ -3632,6 +3790,15 @@ Ensure MFA is enforced
             voice_prompt_file: None,
             voice_required_leader: None,
             dry_run: false,
+            schedule: None,
+            schedule_timezone: "UTC".to_string(),
+            schedule_jitter: 0,
+            schedule_concurrency: crate::scheduled_task::ConcurrencyOpt::Allow,
+            schedule_misfire: "runonce".to_string(),
+            schedule_timeout_secs: None,
+            schedule_notify_on_failure: false,
+            schedule_name: None,
+            schedule_rest: crate::rest_cli::RestTargetArgs::default(),
         };
 
         // Change to repo directory

@@ -240,6 +240,12 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 self.process_due_row(row, now).await;
             }
 
+            // 1b. (S.8) Sweep for runs whose per-task `timeout_secs`
+            //     has elapsed; flip them to Failed(failure_reason="Timeout")
+            //     and call the dispatcher's best-effort cancel hook.
+            //     Errors are logged but never abort the loop.
+            self.timeout_watch(self.clock.now()).await;
+
             // 2. Compute sleep horizon.
             let horizon = {
                 let store = ScheduledTasksStore::new(&self.pool);
@@ -343,6 +349,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             target_task_id: None,
             error: None,
             skipped_reason: None,
+            failure_reason: None,
             metadata_json: None,
             created_at: now,
         };
@@ -406,17 +413,48 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                     DispatchError::Transport(s) | DispatchError::Rejected(s) => s.clone(),
                 };
                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %err, "dispatch failed");
+                // S.8: classify the dispatch error.  Today the
+                // ah-rest-server / ACP placement layer signals an
+                // unmatched-executor outcome by surfacing
+                // "NoMatchingExecutor" verbatim in the dispatcher's
+                // Rejected message string (matches the spec's stable
+                // `failure_reason` tag).  Anything else stays in
+                // `error` only.  Future wire revisions may add a
+                // structured DispatchError::NoMatchingExecutor variant
+                // and replace this string match -- the spec value is
+                // the public contract.
+                let failure_reason = classify_dispatch_error(&err, &err_msg);
                 if let Err(e) = store
-                    .update_run_state(
+                    .update_run_state_with_reason(
                         &row.tenant_id,
                         &run_id,
                         RunState::Failed,
                         Some(ended_at),
                         Some(format!("dispatch failed: {err}: {err_msg}")),
+                        failure_reason.clone(),
                     )
                     .await
                 {
                     warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %e, "failed to write Failed state");
+                }
+                // S.8: emit the ScheduledTaskFailed notification when
+                // the parent task opted in.  Notification Routing
+                // delivery is the host's job -- we log the intent here
+                // and surface the structured failure_reason on the run
+                // row for the operator UI to render.  When the host
+                // wires up a notification sender it can subscribe to
+                // these log events; see the S.8 deferred-work entry
+                // for the routing-layer integration plan.
+                if row.notify_on_failure {
+                    info!(
+                        target: "ah_scheduled_tasks_runtime",
+                        tag = %tag,
+                        task_id = %row.id,
+                        run_id = %run_id,
+                        kind = "ScheduledTaskFailed",
+                        failure_reason = ?failure_reason,
+                        "scheduled_task_failed notification emitted (Notification Routing wiring deferred)"
+                    );
                 }
             }
         }
@@ -517,6 +555,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             target_task_id: None,
             error: None,
             skipped_reason: Some(skipped_reason.to_string()),
+            failure_reason: None,
             metadata_json: None,
             created_at: now,
         };
@@ -733,6 +772,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             target_task_id: None,
             error: None,
             skipped_reason: None,
+            failure_reason: None,
             metadata_json: Some(serde_json::json!({ "catch_up": true })),
             created_at: now,
         };
@@ -809,6 +849,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             target_task_id: None,
             error: None,
             skipped_reason: None,
+            failure_reason: None,
             metadata_json: Some(serde_json::json!({ "catch_up": true })),
             created_at: now,
         };
@@ -945,6 +986,87 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     /// `due_now`.
     pub fn _status_filter_marker() -> ScheduledTaskStatus {
         ScheduledTaskStatus::Enabled
+    }
+
+    /// Phase S.8 timeout watcher.
+    ///
+    /// Reads every in-flight run row whose parent task carries a
+    /// non-NULL `timeout_secs`.  For each row whose
+    /// `started_at + timeout_secs <= now`, the watcher:
+    ///
+    ///   1. Flips the row to [`RunState::Failed`] with
+    ///      `failure_reason = "Timeout"` via
+    ///      [`ScheduledTasksStore::update_run_state_with_reason`].
+    ///   2. Best-effort calls `dispatcher.cancel(target_task_id)` to
+    ///      stop the downstream workspace task.  Cancellation errors
+    ///      are logged but never abort the loop -- the run row's
+    ///      Failed state is the authoritative signal.
+    ///
+    /// Public for direct test-driving.  The main poll loop calls this
+    /// after each `process_due_row` pass; callers can invoke it
+    /// directly in unit tests without spinning up the full loop.
+    pub async fn timeout_watch(&self, now: DateTime<Utc>) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let rows = match store.list_in_flight_runs_with_timeout().await {
+            Ok(rs) => rs,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "list_in_flight_runs_with_timeout failed");
+                return;
+            }
+        };
+        for row in rows {
+            let deadline = row.started_at + ChronoDuration::seconds(row.timeout_secs as i64);
+            if now < deadline {
+                continue;
+            }
+            let detail = format!(
+                "run exceeded per-task timeout_secs={}; deadline {}, observed at {}",
+                row.timeout_secs,
+                deadline.to_rfc3339(),
+                now.to_rfc3339(),
+            );
+            if let Err(e) = store
+                .update_run_state_with_reason(
+                    &row.tenant_id,
+                    &row.run_id,
+                    RunState::Failed,
+                    Some(now),
+                    Some(detail),
+                    Some("Timeout".to_string()),
+                )
+                .await
+            {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, error = %e, "timeout_watch: update_run_state_with_reason failed");
+                continue;
+            }
+            // Best-effort cancel the downstream task / session.  An
+            // error here is non-fatal; the run row's Failed state
+            // already documents the timeout.
+            if let Err(e) = self.dispatcher.cancel(row.target_task_id.as_deref()).await {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, error = %e, "timeout_watch: dispatcher.cancel reported error");
+            }
+            info!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, "timeout_watch: flipped run to Failed(failure_reason=\"Timeout\")");
+        }
+    }
+}
+
+/// Phase S.8 helper: map a [`DispatchError`] to the optional
+/// structured `failure_reason` string the spec recognises.
+///
+/// Today the only structured reason carried by dispatcher errors is
+/// `"NoMatchingExecutor"` (spec verification point 25).  The runner
+/// recognises it via a substring match on the error message because
+/// the wire surface between the dispatcher and its REST counterpart
+/// has not yet been extended with a typed enum variant.  When that
+/// extension lands the substring check becomes a structured match
+/// without altering the row-level contract.
+fn classify_dispatch_error(err: &DispatchError, err_msg: &str) -> Option<String> {
+    let _ = err;
+    if err_msg.contains("NoMatchingExecutor") {
+        Some("NoMatchingExecutor".to_string())
+    } else {
+        None
     }
 }
 

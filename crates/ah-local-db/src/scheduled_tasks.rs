@@ -101,6 +101,33 @@ impl DbError {
 }
 
 // ---------------------------------------------------------------------
+// InFlightRunWithTimeout (Phase S.8)
+// ---------------------------------------------------------------------
+
+/// A single in-flight run row joined with its parent task's
+/// `timeout_secs` for the Phase S.8 Runner timeout watcher.
+///
+/// Only rows whose parent has a non-NULL `timeout_secs` appear in the
+/// watcher's poll set so the join filter is server-side and the
+/// watcher does not need a second per-row fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightRunWithTimeout {
+    pub tenant_id: String,
+    pub run_id: String,
+    /// The downstream workspace-task id, when the run has reached
+    /// dispatch.  `None` for rows still in `Pending` claim state -- the
+    /// watcher still flips them to `Failed(Timeout)` after the
+    /// deadline elapses but does not call `dispatcher.cancel` with a
+    /// missing id.
+    pub target_task_id: Option<String>,
+    /// Cursor used to compute the deadline:
+    /// `started_at` when populated, otherwise the row's `fire_at`.
+    pub started_at: DateTime<Utc>,
+    /// Per-task timeout in seconds (server-side guarded non-NULL).
+    pub timeout_secs: u32,
+}
+
+// ---------------------------------------------------------------------
 // ScheduledTasksStore
 // ---------------------------------------------------------------------
 
@@ -145,13 +172,15 @@ impl<'a> ScheduledTasksStore<'a> {
                 schedule_spec_json, target_spec_json,
                 concurrency_policy, misfire_policy_json, history_retention_json,
                 next_fire_at, last_fire_at, last_run_state,
-                consecutive_failure_count, created_at, updated_at
+                consecutive_failure_count, timeout_secs, notify_on_failure,
+                created_at, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?
+                ?, ?, ?,
+                ?, ?
             )
             "#,
         )
@@ -170,6 +199,8 @@ impl<'a> ScheduledTasksStore<'a> {
         .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
         .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
         .bind(task.consecutive_failure_count as i64)
+        .bind(task.timeout_secs.map(|v| v as i64))
+        .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
         .bind(task.created_at.to_rfc3339())
         .bind(task.updated_at.to_rfc3339())
         .execute(self.pool)
@@ -215,7 +246,8 @@ impl<'a> ScheduledTasksStore<'a> {
                    schedule_spec_json, target_spec_json,
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
-                   consecutive_failure_count, created_at, updated_at
+                   consecutive_failure_count, timeout_secs, notify_on_failure,
+                   created_at, updated_at
             FROM scheduled_tasks
             WHERE tenant_id = ?
             ORDER BY created_at ASC, id ASC
@@ -226,7 +258,8 @@ impl<'a> ScheduledTasksStore<'a> {
                    schedule_spec_json, target_spec_json,
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
-                   consecutive_failure_count, created_at, updated_at
+                   consecutive_failure_count, timeout_secs, notify_on_failure,
+                   created_at, updated_at
             FROM scheduled_tasks
             WHERE tenant_id = ? AND status != 'Disabled'
             ORDER BY created_at ASC, id ASC
@@ -254,7 +287,8 @@ impl<'a> ScheduledTasksStore<'a> {
                 schedule_spec_json = ?, target_spec_json = ?,
                 concurrency_policy = ?, misfire_policy_json = ?, history_retention_json = ?,
                 next_fire_at = ?, last_fire_at = ?, last_run_state = ?,
-                consecutive_failure_count = ?, updated_at = ?
+                consecutive_failure_count = ?, timeout_secs = ?, notify_on_failure = ?,
+                updated_at = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -271,6 +305,8 @@ impl<'a> ScheduledTasksStore<'a> {
         .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
         .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
         .bind(task.consecutive_failure_count as i64)
+        .bind(task.timeout_secs.map(|v| v as i64))
+        .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
         .bind(task.updated_at.to_rfc3339())
         .bind(&task.id)
         .bind(&task.tenant_id)
@@ -335,12 +371,12 @@ impl<'a> ScheduledTasksStore<'a> {
                 id, scheduled_task_id, tenant_id, fire_at,
                 started_at, ended_at, state,
                 target_session_id, target_task_id,
-                error, skipped_reason, metadata_json, created_at
+                error, skipped_reason, failure_reason, metadata_json, created_at
             ) VALUES (
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?,
-                ?, ?, ?, ?
+                ?, ?, ?, ?, ?
             )
             "#,
         )
@@ -355,6 +391,7 @@ impl<'a> ScheduledTasksStore<'a> {
         .bind(run.target_task_id.as_deref())
         .bind(run.error.as_deref())
         .bind(run.skipped_reason.as_deref())
+        .bind(run.failure_reason.as_deref())
         .bind(metadata_json)
         .bind(run.created_at.to_rfc3339())
         .execute(self.pool)
@@ -408,7 +445,7 @@ impl<'a> ScheduledTasksStore<'a> {
             SELECT id, scheduled_task_id, tenant_id, fire_at,
                    started_at, ended_at, state,
                    target_session_id, target_task_id,
-                   error, skipped_reason, metadata_json, created_at
+                   error, skipped_reason, failure_reason, metadata_json, created_at
             FROM scheduled_task_runs
             WHERE tenant_id = ? AND scheduled_task_id = ?
             ORDER BY fire_at DESC, id DESC
@@ -458,6 +495,104 @@ impl<'a> ScheduledTasksStore<'a> {
         Ok(())
     }
 
+    /// Phase S.8: variant of [`update_run_state`] that also records the
+    /// structured `failure_reason` column.  Used by:
+    ///
+    /// * The Runner's dispatch-error path to record
+    ///   `failure_reason = "NoMatchingExecutor"` when the underlying
+    ///   dispatcher rejection carries that marker.
+    /// * The Runner's timeout watcher to record
+    ///   `failure_reason = "Timeout"` on runs that exceed their own
+    ///   `timeout_secs`.
+    ///
+    /// Caller is responsible for passing a terminal `new_state`
+    /// (typically [`RunState::Failed`]); the store does not enforce
+    /// state-machine consistency here.
+    pub async fn update_run_state_with_reason(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        new_state: RunState,
+        ended_at: Option<DateTime<Utc>>,
+        error: Option<String>,
+        failure_reason: Option<String>,
+    ) -> Result<(), DbError> {
+        validate_tenant_id(tenant_id)?;
+        let result = sqlx::query(
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = ?, ended_at = ?, error = ?, failure_reason = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(new_state.as_db_str())
+        .bind(ended_at.map(|t| t.to_rfc3339()))
+        .bind(error.as_deref())
+        .bind(failure_reason.as_deref())
+        .bind(run_id)
+        .bind(tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "scheduled task run {run_id} not found in tenant"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Phase S.8 timeout watcher helper: list every in-flight
+    /// (`Pending` / `Provisioning` / `Running`) run row across all
+    /// tenants together with its parent's `timeout_secs` and the
+    /// `started_at` cursor the watcher uses to compute the deadline.
+    ///
+    /// Returns `(tenant_id, run_id, target_task_id, started_at,
+    /// timeout_secs)` tuples.  Rows whose parent task has
+    /// `timeout_secs = NULL` are excluded server-side so the watcher
+    /// only sees the rows it can act on.
+    pub async fn list_in_flight_runs_with_timeout(
+        &self,
+    ) -> Result<Vec<InFlightRunWithTimeout>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT r.tenant_id            AS tenant_id,
+                   r.id                   AS run_id,
+                   r.target_task_id       AS target_task_id,
+                   r.started_at           AS started_at,
+                   r.fire_at              AS fire_at,
+                   t.timeout_secs         AS timeout_secs
+            FROM scheduled_task_runs r
+            JOIN scheduled_tasks t
+                 ON t.id = r.scheduled_task_id AND t.tenant_id = r.tenant_id
+            WHERE r.state IN ('Pending', 'Provisioning', 'Running')
+              AND t.timeout_secs IS NOT NULL
+            "#,
+        )
+        .fetch_all(self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tenant_id: String = row.try_get("tenant_id")?;
+            let run_id: String = row.try_get("run_id")?;
+            let target_task_id: Option<String> = row.try_get("target_task_id")?;
+            let started_at_opt: Option<String> = row.try_get("started_at")?;
+            let fire_at: String = row.try_get("fire_at")?;
+            let timeout_secs_int: i64 = row.try_get("timeout_secs")?;
+            out.push(InFlightRunWithTimeout {
+                tenant_id,
+                run_id,
+                target_task_id,
+                // Fall back to fire_at when started_at is NULL (run
+                // claimed but not yet flipped to Running) so the
+                // watcher still has a deadline cursor.
+                started_at: opt_rfc3339(started_at_opt.as_deref())?
+                    .unwrap_or(parse_rfc3339(&fire_at)?),
+                timeout_secs: clamp_u32(timeout_secs_int, "timeout_secs")?,
+            });
+        }
+        Ok(out)
+    }
+
     /// Rows where `next_fire_at <= now` AND `status = Enabled` AND
     /// not paused (`paused_until IS NULL OR paused_until <= now`).
     /// Used by the scheduler runtime (S.4) to find tasks due for
@@ -470,7 +605,8 @@ impl<'a> ScheduledTasksStore<'a> {
                    schedule_spec_json, target_spec_json,
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
-                   consecutive_failure_count, created_at, updated_at
+                   consecutive_failure_count, timeout_secs, notify_on_failure,
+                   created_at, updated_at
             FROM scheduled_tasks
             WHERE status = 'Enabled'
               AND next_fire_at IS NOT NULL
@@ -562,7 +698,8 @@ impl<'a> ScheduledTasksStore<'a> {
                    schedule_spec_json, target_spec_json,
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
-                   consecutive_failure_count, created_at, updated_at
+                   consecutive_failure_count, timeout_secs, notify_on_failure,
+                   created_at, updated_at
             FROM scheduled_tasks
             WHERE tenant_id = ? AND status = 'Enabled'
             ORDER BY created_at ASC, id ASC
@@ -584,7 +721,8 @@ impl<'a> ScheduledTasksStore<'a> {
                    schedule_spec_json, target_spec_json,
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
-                   consecutive_failure_count, created_at, updated_at
+                   consecutive_failure_count, timeout_secs, notify_on_failure,
+                   created_at, updated_at
             FROM scheduled_tasks
             WHERE status = 'Enabled'
             ORDER BY tenant_id ASC, created_at ASC, id ASC
@@ -615,7 +753,7 @@ impl<'a> ScheduledTasksStore<'a> {
             SELECT id, scheduled_task_id, tenant_id, fire_at,
                    started_at, ended_at, state,
                    target_session_id, target_task_id,
-                   error, skipped_reason, metadata_json, created_at
+                   error, skipped_reason, failure_reason, metadata_json, created_at
             FROM scheduled_task_runs
             WHERE tenant_id = ? AND scheduled_task_id = ?
             "#,
@@ -800,7 +938,8 @@ const SELECT_TASK_SQL: &str = r#"
            schedule_spec_json, target_spec_json,
            concurrency_policy, misfire_policy_json, history_retention_json,
            next_fire_at, last_fire_at, last_run_state,
-           consecutive_failure_count, created_at, updated_at
+           consecutive_failure_count, timeout_secs, notify_on_failure,
+           created_at, updated_at
     FROM scheduled_tasks
     WHERE id = ? AND tenant_id = ?
 "#;
@@ -809,7 +948,7 @@ const SELECT_RUN_SQL: &str = r#"
     SELECT id, scheduled_task_id, tenant_id, fire_at,
            started_at, ended_at, state,
            target_session_id, target_task_id,
-           error, skipped_reason, metadata_json, created_at
+           error, skipped_reason, failure_reason, metadata_json, created_at
     FROM scheduled_task_runs
     WHERE id = ? AND tenant_id = ?
 "#;
@@ -830,6 +969,8 @@ fn map_task_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTask, DbError> {
     let last_fire_at: Option<String> = row.try_get("last_fire_at")?;
     let last_run_state_str: Option<String> = row.try_get("last_run_state")?;
     let consecutive_failure_count: i64 = row.try_get("consecutive_failure_count")?;
+    let timeout_secs: Option<i64> = row.try_get("timeout_secs")?;
+    let notify_on_failure_int: i64 = row.try_get("notify_on_failure")?;
     let created_at: String = row.try_get("created_at")?;
     let updated_at: String = row.try_get("updated_at")?;
 
@@ -872,6 +1013,11 @@ fn map_task_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTask, DbError> {
             consecutive_failure_count,
             "consecutive_failure_count",
         )?,
+        timeout_secs: match timeout_secs {
+            Some(v) => Some(clamp_u32(v, "timeout_secs")?),
+            None => None,
+        },
+        notify_on_failure: notify_on_failure_int != 0,
         created_at: parse_rfc3339(&created_at)?,
         updated_at: parse_rfc3339(&updated_at)?,
     })
@@ -889,6 +1035,7 @@ fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {
     let target_task_id: Option<String> = row.try_get("target_task_id")?;
     let error: Option<String> = row.try_get("error")?;
     let skipped_reason: Option<String> = row.try_get("skipped_reason")?;
+    let failure_reason: Option<String> = row.try_get("failure_reason")?;
     let metadata_json: Option<String> = row.try_get("metadata_json")?;
     let created_at: String = row.try_get("created_at")?;
 
@@ -911,6 +1058,7 @@ fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {
         target_task_id,
         error,
         skipped_reason,
+        failure_reason,
         metadata_json,
         created_at: parse_rfc3339(&created_at)?,
     })

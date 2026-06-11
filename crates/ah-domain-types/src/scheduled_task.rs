@@ -90,6 +90,19 @@ pub struct ScheduledTask {
     /// Number of consecutive failing terminal runs.  Reset to 0 on
     /// any successful run.
     pub consecutive_failure_count: u32,
+    /// Per-task timeout used by the Phase S.8 Runner watcher: any run
+    /// row whose `started_at + timeout_secs < now` is flipped to
+    /// `Failed(failure_reason = "Timeout")` and the downstream
+    /// dispatcher is asked to cancel.  `None` (the default) disables
+    /// the watcher for this row.
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    /// When `true` the Runner emits a `ScheduledTaskFailed`
+    /// notification through the Notification Routing surface on
+    /// terminal Failed transitions.  Defaults to `false` for
+    /// backward-compat with pre-S.8 callers.
+    #[serde(default)]
+    pub notify_on_failure: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -307,6 +320,21 @@ pub struct ScheduledTaskRun {
     ///   previously in-flight run to make room for a fresh dispatch
     ///   (recorded on the older run; Phase S.5).
     pub skipped_reason: Option<String>,
+    /// Phase S.8 structured failure cause, distinct from `error` so
+    /// operator UIs can categorise without parsing free text.
+    /// Canonical values:
+    ///
+    /// * `"NoMatchingExecutor"` -- the executor matcher refused the
+    ///   fire because no enrolled executor advertises the required
+    ///   features (Executor-Enrollment §6.8 + spec verification
+    ///   point 25).
+    /// * `"Timeout"`            -- the Runner timeout watcher cancelled
+    ///   a runaway run whose `started_at + task.timeout_secs < now`
+    ///   (spec verification point 26).
+    ///
+    /// `None` when the run is not in a terminal failure state.
+    #[serde(default)]
+    pub failure_reason: Option<String>,
     /// Optional bag of dispatch-time and result metadata
     /// (override prompts, replaced-run ids, etc.).  Shape is open;
     /// the runtime layer writes it; this crate round-trips it.

@@ -20,10 +20,15 @@
 //! 4a. If a synthetic `Hello` (modelled in the test as a direct
 //!    `presence.register(...)`) lands inside the activation wait, the
 //!    handler proceeds with the pull-RPC dispatch.
+//!
 //! 4b. If no `Hello` arrives, the handler returns the existing
 //!    `503 executor_unreachable` with `presence = "unknown"`.
 
-#![allow(clippy::disallowed_methods)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::doc_lazy_continuation,
+    clippy::doc_overindented_list_items
+)]
 
 use std::net::TcpListener;
 use std::sync::Arc;
