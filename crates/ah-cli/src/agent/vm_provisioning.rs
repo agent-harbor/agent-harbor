@@ -43,6 +43,18 @@
 //! daemon's redeemed JWT and the host's mint share a secret. Until then,
 //! the production path's enrollment-await loop will time out and surface
 //! a clear error so the user is never silently bounced through a stub.
+//!
+//! # LR3 update — REST-thin-client path
+//!
+//! LR3 adds a parallel entry point,
+//! [`launch_vm_session_via_rest`], that POSTs to the daemon's new
+//! `POST /api/v1/vm-sessions/launch` endpoint. The daemon holds the
+//! live token issuer + presence registry, so the mint + await steps
+//! resolve correctly across process boundaries. The CLI's
+//! `start.rs::run_vm_task` now routes through this path when a
+//! daemon URL is on hand; the in-process LR2 path remains for tests
+//! that drive `vm_provisioning` end-to-end without spinning up a
+//! REST server.
 
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -686,6 +698,79 @@ impl LegacyTransportRoute for ProductionLegacyRoute {
             args.prompt
         ))
     }
+}
+
+// ---------------------------------------------------------------------------
+// LR3: REST-thin-client launch
+// ---------------------------------------------------------------------------
+
+/// LR3 request body for `POST /api/v1/vm-sessions/launch`. Mirrors
+/// `ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest` but
+/// kept private to ah-cli so the CLI doesn't pull in the REST-server
+/// crate just for the wire shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VmSessionLaunchRestRequest<'a> {
+    pub vm_orchestrator: &'a str,
+    pub vm_name: &'a str,
+    pub agent: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'a str>,
+    pub server_url: &'a str,
+    pub server_ca_pin_sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment_timeout_ms: Option<u64>,
+}
+
+/// LR3 response body mirroring
+/// `ah_rest_server::handlers::vm_sessions::VmSessionLaunchResponse`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct VmSessionLaunchRestResponse {
+    pub session_id: String,
+    pub executor_id: String,
+    pub status: String,
+    pub bootstrap_jti: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// POST to the daemon's LR3 endpoint and wait for the response. The
+/// CLI calls this from `start.rs::run_vm_task` once the daemon URL is
+/// known. Surfaces `Err` only on transport / decode failures; the
+/// caller checks `response.status` to distinguish
+/// `"ready"` from `"timeout"` / `"error"`.
+pub async fn launch_vm_session_via_rest(
+    base_url: &str,
+    req: &VmSessionLaunchRestRequest<'_>,
+) -> Result<VmSessionLaunchRestResponse> {
+    let url = format!(
+        "{}/api/v1/vm-sessions/launch",
+        base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|e| anyhow!("build REST client: {e}"))?;
+    let http = client
+        .post(&url)
+        .json(req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    let status = http.status();
+    if !status.is_success() {
+        let body = http.text().await.unwrap_or_default();
+        return Err(anyhow!("vm-sessions/launch returned HTTP {status}: {body}"));
+    }
+    let parsed: VmSessionLaunchRestResponse =
+        http.json().await.with_context(|| format!("decode response from {url}"))?;
+    Ok(parsed)
 }
 
 /// Synthesize a `std::process::ExitStatus` for `code`. There is no

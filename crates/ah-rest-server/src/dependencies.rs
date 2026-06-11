@@ -674,6 +674,12 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            // LR3: default to the unconfigured launcher so a request
+            // to `/vm-sessions/launch` against a misconfigured server
+            // surfaces a clear 503 instead of timing out on the
+            // presence-poll step.  The `ah server start` wiring swaps
+            // this for a real Tart-backed launcher.
+            vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
         };
 
         // Best-effort: pick up adapter manifests from

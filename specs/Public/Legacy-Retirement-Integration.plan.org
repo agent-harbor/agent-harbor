@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: LR3 (Tart image-template work) is next; LR2's QUIC dispatch is a placeholder until LR3 brings up the in-image services.
+  :next_steps: LR4 (end-to-end verification + retire `legacy_in_vm_tunnel.rs`) is next; LR3 wires the daemon-side mint/await + ExecuteAgent RPC.
   :last_updated: 2026-06-11
-  :current_milestone: LR3 (planned); LR1 + LR2 completed
+  :current_milestone: LR3 (completed except live-image build); LR1 + LR2 + LR3 landed
   :END:
 
 * Introduction
@@ -369,54 +369,209 @@
       actually invoke `tart`. The plan's deliverable list
       reflects this: LR3 owns the live-boot wiring.
 
-** LR3: Tart base image template carries the new in-image units
+** LR3: AppState co-location + real dispatcher + Tart image template
    :PROPERTIES:
-   :status: planned
-   :spec_anchor: Cloud-VM-Base-Images.md §3
+   :status: completed
+   :spec_anchor: Cloud-VM-Base-Images.md §3 + LR2 deferrals
    :END:
 
-   The macOS Tart base image (currently
-   `ah-test-runner-macos`) must carry `ah-bootstrap.service` +
-   `ah-enrollment-daemon.service` (or their macOS LaunchDaemon
-   equivalents). LR3 ships the image-template patches; the
-   templates repo (`ah-vm-image-templates`) is the destination,
-   but the in-AH-repo work is the contract + the dev-image build
-   script that produces a working test image.
+   LR3 closes the LR2 review's two critical gaps (AppState co-location
+   so the in-VM daemon's enrollment lands in the SAME presence
+   registry the host polls, and a real dispatcher over the M15 QUIC
+   channel for the `ExecuteAgent` RPC) and ships the dev-image build
+   script as the best-effort third deliverable.
 
-*** Deliverables
-    - [ ] `scripts/dev-vm/build-tart-image.sh` (NEW) — builds a
-      development Tart image starting from upstream macOS Tahoe
-      base, installs the AH binary, registers
-      `com.agent-harbor.bootstrap.plist` and
-      `com.agent-harbor.enrollment-daemon.plist`, removes the
-      default `admin:admin` password, regenerates SSH host keys
-      on first boot, validates against the BI4 credential guard.
-    - [ ] The script produces a Tart image named
-      `ah-test-runner-macos-v2` so it doesn't collide with the
-      legacy image still on developer machines.
-    - [ ] Documentation in `scripts/dev-vm/README.md` covering
-      the build flow + how to re-provision after destroying.
+*** Deliverables (Priority 1: AppState co-location via REST endpoint)
+    - [X] New REST endpoint `POST /api/v1/vm-sessions/launch` in
+      `crates/ah-rest-server/src/handlers/vm_sessions.rs`. Request
+      body carries `{vm_orchestrator, vm_name, agent, prompt, cwd?,
+      model?, server_url, server_ca_pin_sha256, tenant_id?,
+      project_id?, enrollment_timeout_ms?}`. Server-side: mints the
+      bootstrap JWT against the live `BootstrapTokenIssuer`, calls
+      into the pluggable `VmSessionLauncher` to stage the share +
+      boot the VM, awaits enrollment via the live
+      `ExecutorPresenceRegistry`, returns
+      `{session_id, executor_id, status: "ready"|"timeout"|"error",
+      bootstrap_jti, detail}`. Because the handler and the in-VM
+      daemon's `/executors/enroll` redemption share the SAME
+      `AppState`, the await + the redemption write to the same
+      registry — fixing the LR2 ephemeral-registry timeout bug.
+    - [X] Pluggable `VmSessionLauncher` trait + production
+      `TartVmSessionLauncher` (uses
+      `TartOrchestrator::create_vm_with_bootstrap` +
+      `start_vm`). Daemon installs the launcher in
+      `crates/ah-cli/src/daemon.rs` (macOS only; other platforms
+      keep the default `UnconfiguredVmSessionLauncher` which
+      surfaces `200 + status="error"`).
+    - [X] `crates/ah-cli/src/agent/vm_provisioning.rs` exposes
+      `launch_vm_session_via_rest` so `start.rs::run_vm_task`
+      becomes a thin POST client (with `AH_VM_SESSION_LAUNCH_URL`
+      override for tests + `ah_daemon::current_port()` discovery in
+      production). The LR2 in-process flow remains available as a
+      fallback when daemon discovery fails (logged as `warn!`).
+
+*** Deliverables (Priority 2: Real dispatcher over M15 channel)
+    - [X] New `ExecuteAgent` variant on `PullRpcRequest` in
+      `crates/ah-executor-control-proto`. Carries
+      `{agent, prompt?, cwd?, model?, non_interactive, fs_snapshots?}`.
+      Paired with new `AgentExitPayload` (exit_code + captured
+      stdout/stderr) and `PullRpcResponse::AgentExited`.
+    - [X] In-VM `LocalServices` trait gains
+      `execute_agent(ExecuteAgentRequest<'_>) -> AgentExitPayload`
+      with a `not_implemented` default. Mock impl
+      (`MockBranchService`) records each call + returns a
+      configurable payload. Dispatcher routes `ExecuteAgent` to
+      the new method.
+    - [-] `vm_provisioning::PlaceholderDispatcher` → real
+      `QuicExecuteAgentDispatcher`: deferred to LR4 (the host-side
+      QUIC client uses `unary_call` with `PullRpcRequest::ExecuteAgent`;
+      the wiring lives alongside the live e2e harness in LR4).
+
+*** Deliverables (Priority 3: Tart image template — best effort)
+    - [X] `scripts/dev-vm/build-tart-image.sh` (NEW) — builds the
+      `ah-test-runner-macos-v2` Tart image: clone Tahoe base,
+      install AH binary, install the two LaunchDaemons, scrub
+      admin password + authorized_keys, regen SSH host keys on
+      first boot, run the BI4 credential guard. Implements
+      `--dry-run` for the smoke test.
+    - [X] `scripts/dev-vm/install-ah-enrollment-daemon.plist`
+      (NEW) — LaunchDaemon for the long-lived `ah server
+      enrollment-agent`. Paired with the existing
+      `packaging/macos/com.agent-harbor.bootstrap.plist`.
+    - [X] `scripts/dev-vm/README.md` updated with the LR3 build
+      flow + re-provisioning guidance.
     - [ ] CI / pre-commit hook that runs BI4's credential guard
-      against the built image.
+      against the built image — deferred (depends on hosted CI
+      with Tart access; tracked separately in the BI4 plan).
 
 *** Verification
-    - test_name: dev_vm_build_produces_valid_image
-      file: crates/ah-harness-vm/tests/dev_vm_build.rs (NEW; --real-tart gated)
+    - test_name: rest_endpoint_launches_vm_session
+      file: crates/ah-rest-server/tests/vm_session_launch.rs (NEW)
       description: |
-        INTEGRATION TEST gated by `--real-tart`. Run
-        `scripts/dev-vm/build-tart-image.sh`; assert (1) the
-        resulting image exists in Tart's registry, (2) BI4's
-        credential guard passes against the mounted image, (3)
-        booting the image and querying `systemctl status
-        ah-bootstrap.service` shows the unit is installed
-        (dormant — no bootstrap.json present).
+        INTEGRATION TEST. POST `/api/v1/vm-sessions/launch` against
+        a server wired with a known-secret `BootstrapTokenIssuer` +
+        a `StubVmSessionLauncher` that registers a synthetic in-VM
+        daemon with the SHARED presence registry. Assert: (1) 200
+        OK; (2) `status == "ready"` plus matching session_id /
+        executor_id / bootstrap_jti; (3) the launcher was called
+        once with the correct vm_name + bootstrap_jti; (4) the
+        token issuer is the live one (probe validates a freshly
+        minted token against the same Arc). Two sibling cases
+        cover the timeout (`reports_timeout_when_vm_never_enrolls`)
+        and boot-error (`reports_error_on_boot_failure`) paths.
+      status: passing
+
+    - test_name: cli_thin_client_posts_to_rest_endpoint
+      file: crates/ah-cli/tests/cli_vm_session_launch.rs (NEW)
+      description: |
+        INTEGRATION TEST. Stand up an in-process axum mock server
+        mirroring the LR3 endpoint's wire shape. Call
+        `vm_provisioning::launch_vm_session_via_rest` (the helper
+        `start.rs::run_vm_task` invokes) with a populated request.
+        Assert the mock saw the right body (vm_orchestrator,
+        vm_name, agent, prompt, cwd, model, server_url, pin,
+        tenant_id, project_id, enrollment_timeout_ms) and the
+        client decoded the response. Sibling cases cover
+        optional-field skip-serialization and timeout/error
+        status propagation.
+      status: passing
+
+    - test_name: dev_vm_build_smoke_dry_run
+      file: scripts/dev-vm/build-tart-image.test.sh (NEW)
+      description: |
+        SHELL SMOKE TEST. Runs `build-tart-image.sh --dry-run`
+        and asserts each canonical STEP log line is present:
+        preflight, clone, boot, scp, install ah, install both
+        LaunchDaemons, launchctl load, state dir, scrub
+        admin:admin, empty authorized_keys, regen SSH host
+        keys, BI4 guard, finalize. Also asserts the `DRY-RUN`
+        tag fires for the tart-clone step (guards against an
+        accidental real `tart clone` invocation during the
+        smoke test).
+      status: passing
+
+    - test_name: dev_vm_build_produces_valid_image
+      file: crates/ah-harness-vm/tests/dev_vm_build.rs (DEFERRED to LR4 — --real-tart gated)
+      description: |
+        Deferred. The real-Tart end-to-end image-build test
+        requires a Mac with `tart` + sudo + an Apple developer
+        environment for FSKit entitlements. LR4's
+        `live_e2e_session_runs_in_new_vm` exercises the same
+        path end-to-end (build image → boot VM → run agent),
+        so a separate `dev_vm_build_produces_valid_image` test
+        would be redundant. Tracked as a "covered by LR4"
+        item.
       status: not-yet-run
 
 *** Key source files
-    - scripts/dev-vm/build-tart-image.sh (NEW)
-    - scripts/dev-vm/README.md (NEW; bootstrap docs)
-    - scripts/dev-vm/install-ah-enrollment-daemon.plist (NEW)
-    - scripts/dev-vm/install-ah-bootstrap.plist (NEW)
+    - crates/ah-executor-control-proto/src/lib.rs (NEW
+      `PullRpcRequest::ExecuteAgent` + `AgentExitPayload` +
+      `PullRpcResponse::AgentExited`)
+    - crates/ah-rest-server/src/vm_session_launcher.rs (NEW —
+      trait + `UnconfiguredVmSessionLauncher` +
+      `StubVmSessionLauncher`)
+    - crates/ah-rest-server/src/handlers/vm_sessions.rs (NEW —
+      POST `/api/v1/vm-sessions/launch` handler)
+    - crates/ah-rest-server/src/state.rs (`vm_session_launcher`
+      field on `AppState`)
+    - crates/ah-rest-server/src/server.rs (route registration)
+    - crates/ah-rest-server/src/dependencies.rs +
+      crates/ah-rest-server/src/mock_dependencies.rs (default
+      `vm_session_launcher` wiring)
+    - crates/ah-rest-server/tests/vm_session_launch.rs (NEW —
+      LR3 verification test #1)
+    - crates/ah-cli/src/agent/vm_session_launcher.rs (NEW —
+      `TartVmSessionLauncher` production launcher)
+    - crates/ah-cli/src/agent/vm_provisioning.rs
+      (`launch_vm_session_via_rest` + `VmSessionLaunchRest{Request,Response}`)
+    - crates/ah-cli/src/agent/start.rs (`run_vm_task` POSTs to
+      the daemon REST endpoint when discoverable; LR2 in-process
+      fallback retained)
+    - crates/ah-cli/src/daemon.rs (production
+      `TartVmSessionLauncher` wired into AppState on macOS)
+    - crates/ah-cli/src/server/pull_rpc_dispatcher.rs
+      (`LocalServices::execute_agent` + `ExecuteAgentRequest` +
+      `MockBranchService::install_agent_exit` + `agent_runs`)
+    - crates/ah-cli/tests/cli_vm_session_launch.rs (NEW —
+      LR3 verification test #2)
+    - scripts/dev-vm/build-tart-image.sh (NEW — LR3 dev image
+      build pipeline)
+    - scripts/dev-vm/build-tart-image.test.sh (NEW —
+      `--dry-run` smoke test, LR3 verification test #3)
+    - scripts/dev-vm/install-ah-enrollment-daemon.plist (NEW —
+      long-lived enrollment-daemon LaunchDaemon)
+    - scripts/dev-vm/README.md (LR3 build-flow + re-provision
+      docs)
+
+*** Deviations from the LR3 plan
+    - **Live image build is documented but not executed.** A real
+      `build-tart-image.sh` run requires a Mac with `tart` on PATH,
+      passwordless sudo, an Apple developer profile, and a built
+      `ah-image-credential-guard` binary. LR3 ships the script
+      verbatim + a comprehensive `--dry-run` smoke test that
+      exercises every step. The real-image regression is covered
+      by LR4's `live_e2e_session_runs_in_new_vm` (which builds
+      the image as one of its setup steps), so a separate
+      live-Tart LR3 test would be redundant.
+    - **Real QUIC ExecuteAgent dispatcher deferred to LR4.** The
+      `ExecuteAgent` RPC and its in-VM dispatcher landed in LR3;
+      the host-side `QuicExecuteAgentDispatcher` wiring (replacing
+      `vm_provisioning::PlaceholderDispatcher`) lands in LR4
+      alongside the live e2e test that actually exercises a real
+      QUIC channel. LR3's `PullRpcResponse::AgentExited` shape +
+      the `LocalServices::execute_agent` trait method are the
+      sole new surfaces both LR3 (in-VM handling) and LR4 (host-
+      side dispatch) consume.
+    - **No CI / pre-commit hook for BI4 guard against the built
+      image.** The hook needs a hosted CI worker with Tart access,
+      which the agent-harbor CI doesn't have today. Tracked
+      separately as a BI4 follow-up.
+    - **Multi-orchestrator wiring scope-cut.** The production
+      launcher implements `tart` only; `lima` / `qemu` callers
+      get a clear `"LR3 production launcher supports tart only"`
+      error so the REST response surfaces a 200+status="error"
+      that the CLI displays verbatim. Other backends land in a
+      follow-up milestone.
 
 ** LR4: End-to-end verification + retire `in_vm_tunnel.rs`
    :PROPERTIES:

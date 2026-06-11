@@ -19,9 +19,9 @@
 use std::sync::Arc;
 
 use ah_executor_control_proto::{
-    BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload,
-    BranchesPayload, PullRpcError, PullRpcRequest, PullRpcResponse, SessionDiffPathPayload,
-    SessionDiffPayload, SessionLogsPayload, read_message, write_message,
+    AgentExitPayload, BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload,
+    BranchStatusPayload, BranchesPayload, PullRpcError, PullRpcRequest, PullRpcResponse,
+    SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload, read_message, write_message,
 };
 use async_trait::async_trait;
 use tracing::{debug, warn};
@@ -111,6 +111,37 @@ pub trait LocalServices: Send + Sync {
     /// notification. Production may use this to flush local state. The
     /// dispatcher emits a structured log line either way.
     async fn on_goodbye(&self, _executor_id: &str, _reason: &str) {}
+
+    /// LR3: run an agent invocation inside the executor's VM and
+    /// return its captured exit status + stdout/stderr.
+    ///
+    /// Production implementations spawn the agent process (matching
+    /// the non-VM `ah agent start` logic), wait for it to exit, and
+    /// return the captured streams. The default returns
+    /// `not_implemented` so executors that don't ship the agent
+    /// runner can surface a structured error instead of an opaque
+    /// framing failure.
+    async fn execute_agent(
+        &self,
+        request: ExecuteAgentRequest<'_>,
+    ) -> Result<AgentExitPayload, PullRpcError> {
+        let _ = request;
+        Err(PullRpcError::not_implemented(
+            "execute_agent not implemented in this LocalServices",
+        ))
+    }
+}
+
+/// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
+/// passed to [`LocalServices::execute_agent`]. Keeps the trait method
+/// signature concise and avoids cloning a long argv vector.
+pub struct ExecuteAgentRequest<'a> {
+    pub agent: &'a str,
+    pub prompt: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub non_interactive: bool,
+    pub fs_snapshots: Option<&'a str>,
 }
 
 /// Accept and serve one inbound bidi stream. Decodes the request,
@@ -246,6 +277,27 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             );
             PullRpcResponse::Ack
         }
+        PullRpcRequest::ExecuteAgent {
+            agent,
+            prompt,
+            cwd,
+            model,
+            non_interactive,
+            fs_snapshots,
+        } => {
+            let req = ExecuteAgentRequest {
+                agent: agent.as_str(),
+                prompt: prompt.as_deref(),
+                cwd: cwd.as_deref(),
+                model: model.as_deref(),
+                non_interactive,
+                fs_snapshots: fs_snapshots.as_deref(),
+            };
+            match services.execute_agent(req).await {
+                Ok(p) => PullRpcResponse::AgentExited(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
     }
 }
 
@@ -294,6 +346,13 @@ pub mod mock {
         pub writes: RwLock<Vec<(String, String, Vec<u8>)>>,
         pub heartbeats: RwLock<Vec<String>>,
         pub goodbyes: RwLock<Vec<(String, String)>>,
+        /// LR3: captured `ExecuteAgent` invocations (`(agent, prompt)`)
+        /// so tests can assert the dispatcher routed the call.
+        pub agent_runs: RwLock<Vec<(String, Option<String>)>>,
+        /// LR3: synthetic exit payload returned by `execute_agent`.
+        /// Defaults to `(0, "", "")`; tests override via
+        /// `install_agent_exit`.
+        pub agent_exit: RwLock<Option<AgentExitPayload>>,
     }
 
     impl MockBranchService {
@@ -334,6 +393,18 @@ pub mod mock {
 
         pub async fn goodbyes(&self) -> Vec<(String, String)> {
             self.goodbyes.read().await.clone()
+        }
+
+        /// LR3: register the synthetic [`AgentExitPayload`] that
+        /// `execute_agent` returns. Defaults to `Ok((0, "", ""))`
+        /// when not registered.
+        pub async fn install_agent_exit(&self, payload: AgentExitPayload) {
+            *self.agent_exit.write().await = Some(payload);
+        }
+
+        /// LR3: snapshot the captured `(agent, prompt)` pairs.
+        pub async fn agent_runs(&self) -> Vec<(String, Option<String>)> {
+            self.agent_runs.read().await.clone()
         }
     }
 
@@ -444,6 +515,23 @@ pub mod mock {
 
         async fn on_goodbye(&self, executor_id: &str, reason: &str) {
             self.goodbyes.write().await.push((executor_id.to_string(), reason.to_string()));
+        }
+
+        async fn execute_agent(
+            &self,
+            request: ExecuteAgentRequest<'_>,
+        ) -> Result<AgentExitPayload, PullRpcError> {
+            self.agent_runs.write().await.push((
+                request.agent.to_string(),
+                request.prompt.map(str::to_string),
+            ));
+            Ok(
+                self.agent_exit.read().await.clone().unwrap_or(AgentExitPayload {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            )
         }
     }
 }

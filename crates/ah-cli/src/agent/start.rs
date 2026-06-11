@@ -4548,11 +4548,20 @@ impl AgentStartArgs {
 
     /// Execute the agent inside the VM.
     ///
-    /// Default path (LR2): mint a per-VM enrollment-token JWT (M13),
-    /// stage it as a BI1 virtio-fs share, boot the VM, await its
-    /// enrollment via the M14 presence registry, and dispatch the agent
-    /// invocation over the established QUIC channel —
-    /// see [`vm_provisioning::run_session_via_enrolled_vm`].
+    /// Default path (LR3): discover the local daemon's REST port and
+    /// POST to `POST /api/v1/vm-sessions/launch`. The daemon process
+    /// holds the live `BootstrapTokenIssuer` + `ExecutorPresenceRegistry`
+    /// and the wired `VmSessionLauncher` (the CLI installs the launcher
+    /// at `ah server start` time), so the mint + boot + await chain
+    /// resolves correctly across the CLI/daemon process boundary.
+    ///
+    /// Fallback path (LR2): when daemon discovery fails (no daemon, no
+    /// pid file, or the LR3 endpoint is unavailable), the runner falls
+    /// back to the in-process LR2 `run_session_via_enrolled_vm` flow.
+    /// Because the LR2 flow uses an ephemeral registry, this fallback
+    /// will time out at the await step — but the user gets a clear
+    /// error pointing at the daemon-discovery failure rather than a
+    /// silent stub.
     ///
     /// Escape hatch: when `--legacy-vm-transport` is set, route through
     /// the pre-LR2 SSH-R + cred-mount path
@@ -4574,6 +4583,75 @@ impl AgentStartArgs {
                 .await;
         }
 
+        // LR3: try the daemon's REST endpoint first.  If we can discover
+        // the daemon and POST to it, the response carries the verdict
+        // (`ready` | `timeout` | `error`) and we return accordingly.
+        if let Some(base_url) = Self::discover_daemon_base_url_for_vm_session().await {
+            tracing::info!(
+                vm_id = %vm_id,
+                daemon = %base_url,
+                "LR3: launching VM session via daemon REST endpoint"
+            );
+            let agent_label = agent_software.to_string().to_ascii_lowercase();
+            let cwd_owned = args.cwd.as_ref().map(|p| p.display().to_string());
+            let req = vm_provisioning::VmSessionLaunchRestRequest {
+                vm_orchestrator: &args.vm_orchestrator,
+                vm_name: vm_id,
+                agent: &agent_label,
+                prompt: args.prompt.as_deref(),
+                cwd: cwd_owned.as_deref(),
+                model: args.model.as_deref(),
+                server_url: &base_url,
+                server_ca_pin_sha256: "",
+                tenant_id: None,
+                project_id: None,
+                enrollment_timeout_ms: None,
+            };
+            let response = vm_provisioning::launch_vm_session_via_rest(&base_url, &req).await?;
+            match response.status.as_str() {
+                "ready" => {
+                    tracing::info!(
+                        vm_id = %vm_id,
+                        session_id = %response.session_id,
+                        executor_id = %response.executor_id,
+                        bootstrap_jti = %response.bootstrap_jti,
+                        "LR3: VM enrolled and session ready"
+                    );
+                    return Ok(());
+                }
+                "timeout" => {
+                    return Err(anyhow::anyhow!(
+                        "VM '{}' did not enroll within timeout: {}",
+                        vm_id,
+                        response.detail
+                    ));
+                }
+                "error" => {
+                    return Err(anyhow::anyhow!(
+                        "VM session launch failed for '{}': {}",
+                        vm_id,
+                        response.detail
+                    ));
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "vm-sessions/launch returned unexpected status '{}' for vm '{}'",
+                        other,
+                        vm_id
+                    ));
+                }
+            }
+        }
+
+        // LR2 fallback path — no daemon URL available.  Stage in-process
+        // and surface a clear error if the synthetic registry doesn't
+        // see an enrollment (the in-VM daemon's enrollment lands in
+        // the daemon's registry, not the in-process one).
+        tracing::warn!(
+            vm_id = %vm_id,
+            "LR3: daemon REST endpoint not discoverable; falling back to LR2 in-process flow \
+             (this will time out at the await-enrollment step unless a test injects handles)"
+        );
         let cfg = vm_provisioning::VmSessionLaunchConfig::new(
             args.vm_orchestrator.clone(),
             vm_id.clone(),
@@ -4582,6 +4660,34 @@ impl AgentStartArgs {
         .with_agent_args(args.clone());
         let _status = vm_provisioning::run_session_via_enrolled_vm(cfg).await?;
         Ok(())
+    }
+
+    /// LR3 helper: discover the local AH daemon's REST endpoint so
+    /// `run_vm_task` can POST `vm-sessions/launch` against it. Returns
+    /// `None` when the daemon isn't running and can't be auto-spawned,
+    /// when it was started with `--no-rest`, or when the
+    /// `AH_VM_SESSION_LAUNCH_URL` override is unset and discovery fails.
+    ///
+    /// `AH_VM_SESSION_LAUNCH_URL` lets tests point the CLI at an
+    /// in-process REST server without depending on the per-user
+    /// `current_port()` discovery path.
+    async fn discover_daemon_base_url_for_vm_session() -> Option<String> {
+        if let Ok(override_url) = std::env::var("AH_VM_SESSION_LAUNCH_URL") {
+            let trimmed = override_url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        match ah_daemon::current_port().await {
+            Ok(port) => Some(format!("http://127.0.0.1:{port}")),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "LR3: ah_daemon::current_port() unavailable for vm-sessions/launch"
+                );
+                None
+            }
+        }
     }
 
     /// Create a VM orchestrator backend based on the `--vm-orchestrator` flag.

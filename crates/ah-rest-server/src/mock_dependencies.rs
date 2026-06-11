@@ -444,6 +444,12 @@ impl MockServerDependencies {
             // Tests that need to exercise the wake-up path inject a
             // sender via post-construction `AppState` mutation.
             scheduled_tasks_wakeup_tx: None,
+            // LR3: tests that exercise the `/vm-sessions/launch`
+            // handler inject a `StubVmSessionLauncher` via post-build
+            // mutation.  Default is the unconfigured launcher so
+            // unrelated tests don't accidentally exercise the launch
+            // path.
+            vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
         };
 
         Ok(Self {
@@ -1804,6 +1810,9 @@ impl RealAgentDependencies {
             // Phase S.4: scheduled-tasks wakeup channel `None`; ACP-
             // flavor mock deps don't spawn a Runner.
             scheduled_tasks_wakeup_tx: None,
+            // LR3: default launcher; tests inject a stub via post-build
+            // AppState mutation.
+            vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
         };
 
         Ok(Self {

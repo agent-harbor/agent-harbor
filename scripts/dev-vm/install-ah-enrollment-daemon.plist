@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  com.agent-harbor.enrollment-daemon — long-lived LaunchDaemon (LR3,
+  shipped with the `ah-test-runner-macos-v2` dev image produced by
+  scripts/dev-vm/build-tart-image.sh).
+
+  Pairs with com.agent-harbor.bootstrap.plist:
+    - bootstrap.plist runs once at boot, reads the BI1 carrier from
+      the virtio-fs share, writes /var/lib/ah/bootstrap.json + seeds
+      enrollments.toml, then exits.
+    - enrollment-daemon.plist (this one) runs continuously. It picks
+      up the seeded enrollments.toml, redeems the JWT against the
+      host server's /executors/enroll endpoint (M13), opens the
+      QUIC enrollment channel (M10/M14), heartbeats (M14 presence),
+      and exposes the pull-RPC dispatcher (M15/LR3 ExecuteAgent).
+
+  KeepAlive=true so launchd restarts the daemon if it crashes; the
+  daemon's own idle-shutdown logic (LR1) signals launchd to NOT
+  restart it after a graceful Goodbye.
+
+  Install path: /Library/LaunchDaemons/com.agent-harbor.enrollment-daemon.plist
+  Activate:     sudo launchctl bootstrap system /Library/LaunchDaemons/com.agent-harbor.enrollment-daemon.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agent-harbor.enrollment-daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/ah</string>
+        <string>server</string>
+        <string>enrollment-agent</string>
+        <string>--state-dir</string>
+        <string>/var/lib/ah/enrollment-daemon</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Run as the dedicated ah-enroll user (BI3 hygiene). The
+         bootstrap daemon's first-run path chowns
+         /var/lib/ah/bootstrap.json + the state dir to this UID. -->
+    <key>UserName</key>
+    <string>ah-enroll</string>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/ah-enrollment-daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/ah-enrollment-daemon.log</string>
+
+    <!-- Don't restart immediately on a tight crash loop; back off so
+         a misconfigured server URL doesn't pin the CPU. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+</dict>
+</plist>

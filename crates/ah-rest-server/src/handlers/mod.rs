@@ -59,6 +59,7 @@ pub mod starting_points;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod user;
+pub mod vm_sessions;
 pub mod voice;
 pub mod whatsapp_oauth;
 pub mod workspaces;

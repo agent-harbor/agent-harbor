@@ -194,6 +194,51 @@ just prepare-dev-vm "--rebuild-from project"
   Stage 1, or `tart set --disk-size N` + `diskutil apfs resizeContainer disk1s2 0`
   inside the running VM.
 
+## LR3: `ah-test-runner-macos-v2` image build
+
+`build-tart-image.sh` is the LR3 deliverable that produces the dev image
+the new `POST /api/v1/vm-sessions/launch` flow boots. It deliberately
+sits beside the existing 3-stage prepare pipeline (which targets a
+project-development workspace) — the LR3 image is bare and only ships
+the AH binary plus the two LaunchDaemons (`com.agent-harbor.bootstrap.plist`
+
+- `com.agent-harbor.enrollment-daemon.plist`) that materialize the
+  in-VM enrollment chain.
+
+### Build flow
+
+```bash
+# Build the AH binary you want baked into the image.
+cargo build --release -p ah-cli --bin ah
+cargo build --release -p ah-image-credential-guard
+
+# Sanity-check the script's shape end-to-end without touching Tart.
+bash scripts/dev-vm/build-tart-image.test.sh
+
+# Real build (requires Tart + sudo + a pulled `macos-tahoe-base`).
+sudo scripts/dev-vm/build-tart-image.sh
+```
+
+The result is a Tart image named `ah-test-runner-macos-v2`. The LR4
+end-to-end verification (`live_e2e_session_runs_in_new_vm`) consumes
+this image; see `specs/Public/Legacy-Retirement-Integration.plan.org`
+§LR4.
+
+### Re-provisioning after destroying
+
+Tart images are local-only by default; if you delete the image
+(`tart delete ah-test-runner-macos-v2`) just re-run
+`build-tart-image.sh`. The script always clones from the base image so
+state never accumulates across builds.
+
+### Files
+
+- `build-tart-image.sh` — LR3 image-build pipeline.
+- `build-tart-image.test.sh` — `--dry-run` smoke test.
+- `install-ah-enrollment-daemon.plist` — LaunchDaemon for the long-
+  lived in-VM enrollment-daemon (paired with the BI2-shipped
+  `com.agent-harbor.bootstrap.plist`).
+
 ## See also
 
 - [`ah-lib/skills/Onboard-Project-VM.md`](../../ah-lib/skills/Onboard-Project-VM.md) — the project-agnostic pattern this script implements

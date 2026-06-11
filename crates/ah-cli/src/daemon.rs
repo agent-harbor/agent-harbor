@@ -1331,6 +1331,31 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         state.executor_activator = activator.clone();
         state.executor_presence.set_activator(activator).await;
 
+        // LR3: install the production Tart-backed VM session launcher
+        // so the new `POST /api/v1/vm-sessions/launch` endpoint can
+        // stage the BI1 share + boot a Tart VM in-process. The
+        // launcher is wired only when Tart is available on the host
+        // (it builds the orchestrator lazily); other platforms keep
+        // the default unconfigured launcher and surface a clear
+        // 200+status="error" REST response.
+        #[cfg(target_os = "macos")]
+        {
+            match ah_vm::backends::tart::TartOrchestrator::new_macos() {
+                Ok(orch) => {
+                    let launcher = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
+                        std::sync::Arc::new(orch),
+                    );
+                    state.vm_session_launcher = launcher;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "LR3: TartOrchestrator unavailable; vm-sessions/launch will surface a configuration error"
+                    );
+                }
+            }
+        }
+
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;

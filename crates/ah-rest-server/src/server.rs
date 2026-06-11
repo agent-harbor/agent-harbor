@@ -903,6 +903,13 @@ impl Server {
                 "/executors/:id/heartbeat",
                 post(handlers::executor_enrollment::heartbeat),
             )
+            // LR3: co-located VM-session launch endpoint. Mints the
+            // bootstrap JWT, calls into the pluggable VmSessionLauncher
+            // to stage the share and boot the VM, then awaits the in-
+            // VM daemon's enrollment via the live presence registry.
+            // See `specs/Public/Legacy-Retirement-Integration.plan.org
+            // §LR3`.
+            .route("/vm-sessions/launch", post(handlers::vm_sessions::launch))
             // Capability-aware placement dry-run (M8.f).  Runs the
             // ExecutorPlacementMatcher against the current
             // `executor_features` table without launching a session.

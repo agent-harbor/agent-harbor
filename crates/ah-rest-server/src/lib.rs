@@ -53,6 +53,12 @@ pub mod slack_inbound;
 pub mod state;
 pub mod task_socket;
 pub mod tray_metrics;
+/// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
+/// handler. The handler co-locates the bootstrap-JWT mint + presence
+/// poll inside the server process; the launcher trait owns the
+/// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
+/// dependencies).
+pub mod vm_session_launcher;
 pub mod webui_assets;
 pub mod whatsapp_inbound;
 pub mod zulip_inbound;

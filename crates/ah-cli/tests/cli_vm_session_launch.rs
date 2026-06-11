@@ -1,0 +1,287 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! LR3 thin-client test: assert `ah agent start --sandbox vm` POSTs to
+//! the daemon's `POST /api/v1/vm-sessions/launch` endpoint with the
+//! right payload.
+//!
+//! Covers the `cli_thin_client_posts_to_rest_endpoint` entry from
+//! `specs/Public/Legacy-Retirement-Integration.plan.org §LR3`.
+//!
+//! The test stands up an in-process mock REST server that mirrors the
+//! LR3 endpoint's shape (it accepts a `VmSessionLaunchRequest`, records
+//! the body, returns a synthetic `ready` response). It then invokes
+//! `vm_provisioning::launch_vm_session_via_rest` directly — that's the
+//! same helper `start.rs::run_vm_task` calls once daemon discovery
+//! resolves — and asserts the payload + the response decoding.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use ah_cli::agent::vm_provisioning::{VmSessionLaunchRestRequest, launch_vm_session_via_rest};
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Router, response::IntoResponse};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+
+// ---------------------------------------------------------------------------
+// Mock REST server mirroring `POST /api/v1/vm-sessions/launch`.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CapturedLaunchRequest {
+    vm_orchestrator: String,
+    vm_name: String,
+    agent: String,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    server_url: String,
+    #[serde(default)]
+    server_ca_pin_sha256: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    enrollment_timeout_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct MockState {
+    received: Vec<CapturedLaunchRequest>,
+}
+
+#[derive(Clone, Default)]
+struct MockServer {
+    inner: Arc<AsyncMutex<MockState>>,
+}
+
+impl MockServer {
+    async fn received(&self) -> Vec<CapturedLaunchRequest> {
+        self.inner.lock().await.received.clone()
+    }
+}
+
+async fn mock_launch(
+    State(mock): State<MockServer>,
+    Json(body): Json<CapturedLaunchRequest>,
+) -> impl IntoResponse {
+    let vm_name = body.vm_name.clone();
+    mock.inner.lock().await.received.push(body);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "session_id": format!("vm-session-{}", vm_name),
+            "executor_id": vm_name,
+            "status": "ready",
+            "bootstrap_jti": "synthetic-jti-from-mock",
+            "detail": ""
+        })),
+    )
+}
+
+async fn spawn_mock_server() -> (MockServer, String, tokio::task::JoinHandle<()>) {
+    let mock = MockServer::default();
+    let app = Router::new()
+        .route("/api/v1/vm-sessions/launch", post(mock_launch))
+        .with_state(mock.clone());
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{}", addr);
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (mock, url, join)
+}
+
+// ---------------------------------------------------------------------------
+// (1) Happy path — thin client POSTs to the right URL with the right body.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_thin_client_posts_to_rest_endpoint() {
+    let (mock, base_url, _handle) = spawn_mock_server().await;
+
+    let req = VmSessionLaunchRestRequest {
+        vm_orchestrator: "tart",
+        vm_name: "lr3-thin-client-vm",
+        agent: "claude",
+        prompt: Some("echo hi from inside the VM"),
+        cwd: Some("/Users/admin/workspace"),
+        model: Some("claude-sonnet-4"),
+        server_url: &base_url,
+        server_ca_pin_sha256: "0123456789abcdef",
+        tenant_id: Some("lr3-cli-tenant"),
+        project_id: Some("lr3-cli-project"),
+        enrollment_timeout_ms: Some(5_000),
+    };
+
+    let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
+
+    // (1) Response decoding works end-to-end.
+    assert_eq!(response.status, "ready");
+    assert_eq!(response.executor_id, "lr3-thin-client-vm");
+    assert_eq!(response.session_id, "vm-session-lr3-thin-client-vm");
+    assert_eq!(response.bootstrap_jti, "synthetic-jti-from-mock");
+
+    // (2) The mock saw exactly one request with the expected body.
+    let captured = mock.received().await;
+    assert_eq!(captured.len(), 1, "exactly one POST expected");
+    let body = &captured[0];
+    assert_eq!(body.vm_orchestrator, "tart");
+    assert_eq!(body.vm_name, "lr3-thin-client-vm");
+    assert_eq!(body.agent, "claude");
+    assert_eq!(body.prompt.as_deref(), Some("echo hi from inside the VM"));
+    assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
+    assert_eq!(body.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(body.server_url, base_url);
+    assert_eq!(body.server_ca_pin_sha256, "0123456789abcdef");
+    assert_eq!(body.tenant_id.as_deref(), Some("lr3-cli-tenant"));
+    assert_eq!(body.project_id.as_deref(), Some("lr3-cli-project"));
+    assert_eq!(body.enrollment_timeout_ms, Some(5_000));
+}
+
+// ---------------------------------------------------------------------------
+// (2) Optional fields skip serialization when None.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_thin_client_skips_optional_fields_when_unset() {
+    let (mock, base_url, _handle) = spawn_mock_server().await;
+
+    let req = VmSessionLaunchRestRequest {
+        vm_orchestrator: "tart",
+        vm_name: "lr3-minimal-vm",
+        agent: "codex",
+        prompt: None,
+        cwd: None,
+        model: None,
+        server_url: &base_url,
+        server_ca_pin_sha256: "",
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: None,
+    };
+
+    let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
+    assert_eq!(response.status, "ready");
+
+    let captured = mock.received().await;
+    assert_eq!(captured.len(), 1);
+    let body = &captured[0];
+    assert_eq!(body.prompt, None);
+    assert_eq!(body.cwd, None);
+    assert_eq!(body.model, None);
+    assert_eq!(body.tenant_id, None);
+    assert_eq!(body.project_id, None);
+    assert_eq!(body.enrollment_timeout_ms, None);
+}
+
+// ---------------------------------------------------------------------------
+// (3) Boot-error / timeout responses propagate to the caller.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct StatusEchoServer;
+
+async fn mock_status_echo(Json(body): Json<serde_json::Value>) -> impl IntoResponse {
+    let echoed_status = body.get("vm_name").and_then(|v| v.as_str()).unwrap_or("unknown");
+    // Map the vm_name prefix to a synthetic status so the test can
+    // exercise multiple branches with a single mock.
+    let status = if echoed_status.contains("timeout") {
+        "timeout"
+    } else if echoed_status.contains("error") {
+        "error"
+    } else {
+        "ready"
+    };
+    let detail = if status == "ready" {
+        ""
+    } else {
+        "synthetic failure for tests"
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "session_id": format!("vm-session-{}", echoed_status),
+            "executor_id": echoed_status,
+            "status": status,
+            "bootstrap_jti": "synthetic-jti",
+            "detail": detail
+        })),
+    )
+}
+
+async fn spawn_status_echo_server() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/api/v1/vm-sessions/launch", post(mock_status_echo))
+        .with_state(StatusEchoServer);
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{}", addr);
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, join)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_thin_client_propagates_timeout_status() {
+    let (base_url, _handle) = spawn_status_echo_server().await;
+
+    let req = VmSessionLaunchRestRequest {
+        vm_orchestrator: "tart",
+        vm_name: "lr3-timeout-case-vm",
+        agent: "claude",
+        prompt: None,
+        cwd: None,
+        model: None,
+        server_url: &base_url,
+        server_ca_pin_sha256: "",
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: None,
+    };
+
+    let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
+    assert_eq!(response.status, "timeout");
+    assert!(response.detail.contains("synthetic"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_thin_client_propagates_error_status() {
+    let (base_url, _handle) = spawn_status_echo_server().await;
+
+    let req = VmSessionLaunchRestRequest {
+        vm_orchestrator: "tart",
+        vm_name: "lr3-error-case-vm",
+        agent: "claude",
+        prompt: None,
+        cwd: None,
+        model: None,
+        server_url: &base_url,
+        server_ca_pin_sha256: "",
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: None,
+    };
+
+    let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
+    assert_eq!(response.status, "error");
+}

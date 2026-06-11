@@ -1,0 +1,294 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! LR3 `POST /api/v1/vm-sessions/launch` — co-located VM-session launch.
+//!
+//! See `specs/Public/Legacy-Retirement-Integration.plan.org §LR3`.
+//!
+//! The handler runs INSIDE the daemon process (the only process that
+//! holds the live [`crate::enrollment::EnrollmentService`] +
+//! [`crate::executor_presence::ExecutorPresenceRegistry`]), wiring all
+//! three pieces together:
+//!
+//! 1. Mint a per-VM bootstrap JWT against the daemon's
+//!    [`crate::enrollment::tokens::BootstrapTokenIssuer`]. The in-VM
+//!    daemon will redeem this JWT against the same issuer when it
+//!    POSTs `/api/v1/executors/enroll`.
+//! 2. Hand the JWT to the
+//!    [`crate::vm_session_launcher::VmSessionLauncher`] hook so the CLI-
+//!    side launcher can stage the BI1 bootstrap share and boot the VM
+//!    via the appropriate `VmOrchestrator`.
+//! 3. Wait for the in-VM daemon to register itself in
+//!    [`crate::executor_presence::ExecutorPresenceRegistry`].
+//!
+//! The actual session-dispatch step (sending `ExecuteAgent` over the
+//! QUIC channel) is the caller's responsibility once this endpoint
+//! reports `ready`. The endpoint returns synchronously when the VM
+//! either enrolls (`"ready"`), the wait times out (`"timeout"`), or
+//! the launcher reports a boot error (`"error"`).
+
+use std::time::{Duration, Instant};
+
+use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+
+use crate::enrollment::tokens::BootstrapTokenScope;
+use crate::executor_presence::ExecutorPresence;
+use crate::state::AppState;
+use crate::vm_session_launcher::VmLaunchSpec;
+
+/// How long the handler waits for the in-VM daemon to register in
+/// [`crate::executor_presence::ExecutorPresenceRegistry`] before
+/// returning `status = "timeout"`. The LR2 plan-spec calls out 60 s
+/// for the production path; the request may shorten via
+/// `enrollment_timeout_ms` for tests.
+const DEFAULT_ENROLLMENT_TIMEOUT_MS: u64 = 60_000;
+
+/// How often the await-enrollment loop polls the presence registry.
+const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Default tenant id stamped onto a minted bootstrap token when the
+/// request body doesn't pin one.
+const DEFAULT_TENANT_ID: &str = "ah-local";
+
+/// Default project id stamped onto a minted bootstrap token.
+const DEFAULT_PROJECT_ID: &str = "ah-local-default";
+
+// =============================================================================
+// Wire shapes
+// =============================================================================
+
+/// Request body for `POST /api/v1/vm-sessions/launch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmSessionLaunchRequest {
+    /// Backend selection (`"tart"`, `"lima"`, `"qemu"`, `"auto"`).
+    pub vm_orchestrator: String,
+    /// Stable VM identifier — surfaces in the JWT scope, the
+    /// presence-registry key, and the response.
+    pub vm_name: String,
+    /// Agent kind (`"claude"`, `"codex"`, …) — echoed back to the
+    /// caller for symmetry but the dispatch step is its own RPC.
+    pub agent: String,
+    /// Natural-language prompt. Forwarded to the agent invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Working directory inside the VM. `None` lets the in-VM agent
+    /// pick its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Base URL the in-VM daemon will dial back to. Defaults to the
+    /// caller-provided `server_url` (typically the same daemon's
+    /// public address).
+    pub server_url: String,
+    /// TLS leaf-cert pin (sha-256 hex). Empty string disables pinning
+    /// (dev only).
+    #[serde(default)]
+    pub server_ca_pin_sha256: String,
+    /// Tenant id stamped into the JWT scope. Falls back to
+    /// `"ah-local"` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Project id stamped into the JWT scope. Falls back to
+    /// `"ah-local-default"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Override for the enrollment-await window in milliseconds.
+    /// Tests use this to shorten the 60 s default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_timeout_ms: Option<u64>,
+}
+
+/// Successful response shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmSessionLaunchResponse {
+    /// Server-side session identifier. The CLI uses this when
+    /// reporting status back to the user.
+    pub session_id: String,
+    /// Executor id the in-VM daemon registered under — equal to
+    /// `vm_name` per the LR2 convention.
+    pub executor_id: String,
+    /// `"ready"` | `"timeout"` | `"error"`.
+    pub status: String,
+    /// Echo of the JWT JTI so the caller can correlate the launch
+    /// with the `/executors/enroll` redemption row.
+    pub bootstrap_jti: String,
+    /// On `"timeout"` / `"error"`, a human-readable detail. On
+    /// `"ready"` it is empty.
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Error body for 4xx / 5xx responses. Matches the existing
+/// `executor_enrollment::EnrollErrorBody` shape so callers see a
+/// uniform error envelope across the enrollment family.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmSessionErrorBody {
+    pub error: String,
+    pub detail: String,
+}
+
+fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::response::Response {
+    (
+        status,
+        Json(VmSessionErrorBody {
+            error: code.to_string(),
+            detail: detail.into(),
+        }),
+    )
+        .into_response()
+}
+
+// =============================================================================
+// Handler
+// =============================================================================
+
+/// `POST /api/v1/vm-sessions/launch` — co-locate mint + boot + await.
+///
+/// OpenAPI schema for this endpoint is omitted at LR3 — the wire shapes
+/// here use `Option<T>` + `String` only, which the generic `serde_json`
+/// surface in the OpenAPI doc covers. A typed `ToSchema` pass lands
+/// alongside the broader OpenAPI refactor in a follow-up.
+pub async fn launch(
+    State(state): State<AppState>,
+    Json(req): Json<VmSessionLaunchRequest>,
+) -> axum::response::Response {
+    if req.vm_name.trim().is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "vm_name must not be empty",
+        );
+    }
+    if req.server_url.trim().is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "server_url must not be empty",
+        );
+    }
+
+    let Some(service) = state.enrollment_service.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "enrollment service is not configured on this server",
+        );
+    };
+
+    // (1) Mint the per-VM bootstrap JWT against the live token issuer.
+    let tenant_id = req.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string());
+    let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
+    let scope = BootstrapTokenScope {
+        vm_id: req.vm_name.clone(),
+        tenant_id: tenant_id.clone(),
+        project_id: project_id.clone(),
+        feature_set_hint: vec![],
+        expires_at: None,
+    };
+    let minted = match service.token_issuer.mint(scope) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(error = %e, vm_id = %req.vm_name, "mint bootstrap token failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mint_failed",
+                format!("mint bootstrap token: {e}"),
+            );
+        }
+    };
+
+    // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
+    //     stages the share + boots the VM).
+    let spec = VmLaunchSpec {
+        vm_orchestrator: req.vm_orchestrator.clone(),
+        vm_name: req.vm_name.clone(),
+        bootstrap_jwt: minted.token.clone(),
+        bootstrap_jti: minted.jti.clone(),
+        server_url: req.server_url.clone(),
+        server_ca_pin_sha256: req.server_ca_pin_sha256.clone(),
+        tenant_id: tenant_id.clone(),
+        project_id: project_id.clone(),
+    };
+    if let Err(detail) = state.vm_session_launcher.launch(&spec).await {
+        warn!(error = %detail, vm_id = %req.vm_name, "VmSessionLauncher::launch failed");
+        // Boot errors come back as 200 + `status="error"` so the CLI
+        // can surface the launcher's diagnostic verbatim without
+        // re-encoding it as an HTTP error envelope.  Misconfigured
+        // launchers (i.e. the `UnconfiguredVmSessionLauncher`) also
+        // land here; the message in `detail` makes the configuration
+        // gap obvious.
+        let body = VmSessionLaunchResponse {
+            session_id: format!("vm-session-{}", req.vm_name),
+            executor_id: req.vm_name.clone(),
+            status: "error".to_string(),
+            bootstrap_jti: minted.jti,
+            detail,
+        };
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+
+    // (3) Await the in-VM daemon's enrollment via the LIVE presence
+    //     registry. Because the launcher and the handler share the
+    //     same `AppState`, the registry the in-VM daemon's
+    //     `/executors/enroll` redemption writes into is the SAME one
+    //     we poll here — no cross-process synchronization needed.
+    let timeout =
+        Duration::from_millis(req.enrollment_timeout_ms.unwrap_or(DEFAULT_ENROLLMENT_TIMEOUT_MS));
+    let registry = state.executor_presence.clone();
+    let vm_id = req.vm_name.clone();
+    let await_result = await_enrollment(&registry, &vm_id, timeout).await;
+
+    let response = match await_result {
+        Ok(()) => VmSessionLaunchResponse {
+            session_id: format!("vm-session-{}", vm_id),
+            executor_id: vm_id.clone(),
+            status: "ready".to_string(),
+            bootstrap_jti: minted.jti,
+            detail: String::new(),
+        },
+        Err(detail) => VmSessionLaunchResponse {
+            session_id: format!("vm-session-{}", vm_id),
+            executor_id: vm_id.clone(),
+            status: "timeout".to_string(),
+            bootstrap_jti: minted.jti,
+            detail,
+        },
+    };
+    debug!(
+        vm_id = %vm_id,
+        status = %response.status,
+        "vm-sessions/launch outcome"
+    );
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+/// Poll the registry for `vm_id` until it appears as `Available`
+/// (or `Degraded`), or `timeout` elapses.
+async fn await_enrollment(
+    registry: &crate::executor_presence::ExecutorPresenceRegistry,
+    vm_id: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(record) = registry.snapshot(vm_id).await {
+            match record.state.presence {
+                ExecutorPresence::Available | ExecutorPresence::Degraded => return Ok(()),
+                ExecutorPresence::Lost | ExecutorPresence::Reaped => {
+                    // Still pending — a fresh enrollment may overwrite.
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "VM did not enroll within timeout ({:?}) — vm_id='{}'",
+                timeout, vm_id,
+            ));
+        }
+        tokio::time::sleep(ENROLLMENT_POLL_INTERVAL).await;
+    }
+}

@@ -17,4 +17,5 @@ pub mod models;
 pub mod start;
 pub mod status;
 pub mod vm_provisioning;
+pub mod vm_session_launcher;
 pub mod workspace;

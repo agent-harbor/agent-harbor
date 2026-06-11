@@ -2229,6 +2229,23 @@ pub struct AppState {
     /// PATCH handlers silently skip the wake-up step; the Runner will
     /// pick up the change on its next poll.
     pub scheduled_tasks_wakeup_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+
+    /// Legacy-Retirement-Integration LR3: pluggable launcher consulted
+    /// by `POST /api/v1/vm-sessions/launch`. The handler mints the
+    /// bootstrap JWT on the server's [`enrollment_service`] (so the
+    /// minting and the JWT-redemption validator share a secret), then
+    /// asks the launcher to stage the share + boot the VM, then polls
+    /// [`executor_presence`] (the live registry) for enrollment.
+    ///
+    /// Defaults to
+    /// [`crate::vm_session_launcher::UnconfiguredVmSessionLauncher`]
+    /// which surfaces a clear "not configured" error. The `ah server
+    /// start` wiring swaps this for a real implementation that talks
+    /// to a `TartOrchestrator`; tests inject a
+    /// [`crate::vm_session_launcher::StubVmSessionLauncher`] that
+    /// registers a synthetic enrollment so the handler's await loop
+    /// completes deterministically.
+    pub vm_session_launcher: std::sync::Arc<dyn crate::vm_session_launcher::VmSessionLauncher>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

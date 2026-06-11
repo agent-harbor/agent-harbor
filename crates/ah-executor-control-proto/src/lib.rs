@@ -118,6 +118,40 @@ pub enum PullRpcRequest {
     /// The server transitions the executor to `Lost` immediately on
     /// receipt; `reattach_window` semantics still apply.
     Goodbye { executor_id: String, reason: String },
+
+    /// LR3: `ExecuteAgent(...)` — host-initiated request to run an
+    /// agent invocation inside the executor's VM. Used by the LR3
+    /// `vm-sessions/launch` flow after enrollment lands. For LR3 this
+    /// is a long-running unary RPC: the in-VM dispatcher spawns the
+    /// agent process, waits for it to exit, captures stdout/stderr,
+    /// and returns the exit status. Streaming output is deferred to a
+    /// follow-up (the host caller is the REST handler, which forwards
+    /// the captured output back to the CLI in the synchronous launch
+    /// response).
+    ExecuteAgent {
+        /// Stable identifier for the agent kind — matches
+        /// `ah_domain_types::AgentSoftware::to_string()` (e.g. `claude`,
+        /// `codex`).
+        agent: String,
+        /// Optional natural-language prompt forwarded as `--prompt`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        /// Working directory inside the VM. When `None` the in-VM
+        /// dispatcher uses its default workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Optional model override. Forwarded as `--model`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// When true, the in-VM agent runs without a TTY (matches the
+        /// `ah agent start --non-interactive` semantics).
+        #[serde(default)]
+        non_interactive: bool,
+        /// Snapshot provider override (`auto` | `none` | …) — matches
+        /// the CLI's `--fs-snapshots` flag string form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fs_snapshots: Option<String>,
+    },
 }
 
 impl PullRpcRequest {
@@ -136,6 +170,7 @@ impl PullRpcRequest {
             PullRpcRequest::StreamSessionEvents { .. } => "stream_session_events",
             PullRpcRequest::Heartbeat { .. } => "heartbeat",
             PullRpcRequest::Goodbye { .. } => "goodbye",
+            PullRpcRequest::ExecuteAgent { .. } => "execute_agent",
         }
     }
 }
@@ -158,11 +193,28 @@ pub enum PullRpcResponse {
     BranchFile(BranchFilePayload),
     BranchFileWritten(BranchFileWrittenPayload),
     SessionLogs(SessionLogsPayload),
+    /// LR3: result of `ExecuteAgent`.
+    AgentExited(AgentExitPayload),
     /// Acknowledgement for `Heartbeat` and `Goodbye`. No body.
     Ack,
     /// Responder-side error. Carries a stable `code` so callers can map
     /// it onto REST error shapes without parsing free-form text.
     Error(PullRpcError),
+}
+
+/// LR3: result envelope for the in-VM agent invocation.
+///
+/// `exit_code` mirrors a POSIX `exit(2)` value (0 on success, non-zero
+/// otherwise); `stdout` / `stderr` are the captured streams in UTF-8
+/// (the dispatcher replaces invalid UTF-8 with the Unicode replacement
+/// character so the wire payload is always serializable as JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentExitPayload {
+    pub exit_code: i32,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
 }
 
 /// Result of `GetSessionDiff`.

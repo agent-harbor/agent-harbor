@@ -305,6 +305,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         delegated_agent_outbound_transport: None,
         delegated_agent_outbound_audit_writer: None,
         scheduled_tasks_wakeup_tx: None,
+        vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

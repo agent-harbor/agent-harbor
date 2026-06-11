@@ -1,0 +1,179 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! LR3: pluggable VM-session launcher hook.
+//!
+//! The `POST /api/v1/vm-sessions/launch` REST endpoint
+//! ([`crate::handlers::vm_sessions::launch`]) co-locates four steps that
+//! used to live in the separate `ah agent start` process:
+//!
+//! 1. Mint a per-VM bootstrap JWT against the SERVER's
+//!    [`crate::enrollment::tokens::BootstrapTokenIssuer`].
+//! 2. Stage the BI1 bootstrap share for the VM orchestrator.
+//! 3. Call into the VM orchestrator to boot the VM with that share
+//!    (e.g. `TartOrchestrator::create_vm_with_bootstrap`).
+//! 4. Await the in-VM daemon's enrollment via the SERVER's live
+//!    [`crate::executor_presence::ExecutorPresenceRegistry`].
+//!
+//! Steps 1 and 4 require the server-process's in-memory state, which is
+//! exactly why the LR2 dispatcher (running in the CLI process) timed
+//! out — it polled an ephemeral, per-launch registry that no in-VM
+//! daemon could reach. LR3 fixes this by routing all four steps through
+//! the daemon and exposing the result over REST.
+//!
+//! The implementation of step 2 + 3 belongs to the CLI binary (the only
+//! place that pulls in `ah-vm` and `ah-cloud-bootstrap`), so we expose
+//! the hook as a [`VmSessionLauncher`] trait the daemon installs on
+//! [`crate::state::AppState`] at startup. The handler then drives the
+//! flow against that trait, owning steps 1 + 4 itself.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::executor_presence::ExecutorPresenceRegistry;
+
+/// Inputs to one [`VmSessionLauncher::launch`] call.
+///
+/// The `bootstrap_jwt` field is the JWT minted by the handler against
+/// the server's [`BootstrapTokenIssuer`]; the launcher is responsible
+/// for staging it into the BI1 payload and booting the VM with that
+/// payload attached.
+#[derive(Debug, Clone)]
+pub struct VmLaunchSpec {
+    /// `"tart"` | `"lima"` | `"qemu"` — selects the VM backend.
+    pub vm_orchestrator: String,
+    /// Stable VM identifier (also used as the executor_id key the
+    /// in-VM daemon registers under).
+    pub vm_name: String,
+    /// Bootstrap JWT the in-VM daemon will redeem.
+    pub bootstrap_jwt: String,
+    /// JTI of `bootstrap_jwt` — surfaced so the handler can verify the
+    /// launcher staged the right token.
+    pub bootstrap_jti: String,
+    /// Base URL the in-VM daemon will dial to redeem the JWT and open
+    /// the QUIC enrollment channel.
+    pub server_url: String,
+    /// TLS leaf-cert pin (sha-256 hex) the in-VM daemon checks before
+    /// trusting `server_url`.
+    pub server_ca_pin_sha256: String,
+    /// Tenant id stamped into the JWT scope and the BI1 payload.
+    pub tenant_id: String,
+    /// Optional project id stamped into the JWT scope and the BI1
+    /// payload.
+    pub project_id: Option<String>,
+}
+
+/// Pluggable hook the [`crate::handlers::vm_sessions::launch`] handler
+/// consults to stage + boot a VM with a pre-minted bootstrap JWT.
+///
+/// Production wires this to the CLI's `vm_provisioning` module via
+/// [`ah_cli::agent::vm_session_launcher`] (which holds the live
+/// `TartOrchestrator`). Tests inject a stub that simulates the boot
+/// step and synthetically registers the VM with the presence registry
+/// the handler is going to poll.
+#[async_trait]
+pub trait VmSessionLauncher: Send + Sync {
+    /// Stage the bootstrap share and boot `spec.vm_name`. The launcher
+    /// MUST NOT call into the presence registry — the handler polls it
+    /// itself after this method returns so the timing is consistent
+    /// across launcher implementations.
+    async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String>;
+}
+
+/// Default launcher used in default-state builds. Returns a clear
+/// "not configured" error so deployments that forgot to wire the
+/// production hook surface a 503 instead of timing out at the
+/// presence-poll step. Tests inject a real launcher implementation.
+pub struct UnconfiguredVmSessionLauncher;
+
+#[async_trait]
+impl VmSessionLauncher for UnconfiguredVmSessionLauncher {
+    async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        Err(format!(
+            "no VmSessionLauncher configured; cannot launch VM '{}' (orchestrator '{}')",
+            spec.vm_name, spec.vm_orchestrator
+        ))
+    }
+}
+
+/// Convenience: build the default unconfigured launcher.
+pub fn unconfigured_launcher() -> Arc<dyn VmSessionLauncher> {
+    Arc::new(UnconfiguredVmSessionLauncher)
+}
+
+// =============================================================================
+// Test stub
+// =============================================================================
+
+/// Test launcher that records every `launch()` invocation and registers
+/// the VM with a pre-supplied [`ExecutorPresenceRegistry`] so the
+/// handler's enrollment-await loop completes synthetically.
+///
+/// Lives in the production crate (not behind `#[cfg(test)]`) so the
+/// integration tests in `ah-rest-server/tests/` can construct one
+/// without going through `dev-dependencies`.
+pub struct StubVmSessionLauncher {
+    /// The registry the launcher writes a synthetic enrollment into
+    /// once `launch()` is called. The handler's await-enrollment loop
+    /// polls THIS same registry (it's the live `AppState` registry).
+    presence: Arc<ExecutorPresenceRegistry>,
+    /// Recorded `(vm_name, jwt_jti)` per `launch()` call.
+    pub calls: tokio::sync::Mutex<Vec<(String, String)>>,
+    /// When `true`, the launcher returns `Err(...)` instead of
+    /// registering — tests use this to exercise the boot-error path.
+    pub fail_boot: tokio::sync::Mutex<bool>,
+    /// Delay before the synthetic enrollment lands. Defaults to zero;
+    /// tests use a non-zero value to verify the handler waits.
+    pub register_delay: tokio::sync::Mutex<std::time::Duration>,
+}
+
+impl StubVmSessionLauncher {
+    pub fn new(presence: Arc<ExecutorPresenceRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            presence,
+            calls: tokio::sync::Mutex::new(Vec::new()),
+            fail_boot: tokio::sync::Mutex::new(false),
+            register_delay: tokio::sync::Mutex::new(std::time::Duration::from_millis(0)),
+        })
+    }
+
+    pub async fn set_fail_boot(&self, v: bool) {
+        *self.fail_boot.lock().await = v;
+    }
+
+    pub async fn set_register_delay(&self, delay: std::time::Duration) {
+        *self.register_delay.lock().await = delay;
+    }
+
+    pub async fn recorded_calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl VmSessionLauncher for StubVmSessionLauncher {
+    async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        self.calls.lock().await.push((spec.vm_name.clone(), spec.bootstrap_jti.clone()));
+        if *self.fail_boot.lock().await {
+            return Err(format!(
+                "stub launcher: forced failure for '{}'",
+                spec.vm_name
+            ));
+        }
+        let delay = *self.register_delay.lock().await;
+        let presence = self.presence.clone();
+        let vm_id = spec.vm_name.clone();
+        // Spawn the synthetic enrollment so `launch()` returns before
+        // the handler's poll loop starts — this matches the production
+        // ordering where the boot step kicks off and the in-VM daemon
+        // enrolls asynchronously a few seconds later.
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            presence.register(&vm_id, &vm_id, std::time::Instant::now()).await;
+        });
+        Ok(())
+    }
+}
