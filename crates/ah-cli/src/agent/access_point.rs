@@ -1079,6 +1079,137 @@ impl ClientCertVerifier for PeerPolicyClientVerifier {
 /// # Panics
 ///
 /// Panics if certificate generation fails (should not happen with valid parameters).
+/// SC3: derive a fleet QUIC server TLS config from the shared in-process
+/// [`SvidIssuer`]. The minted leaf SVID's DNS-SAN list includes
+/// `"localhost"` and the hostname/IP the access point binds to so an
+/// in-VM client that dials the daemon by either name accepts the cert
+/// at the rustls `ServerName` check. The CA root the rustls
+/// [`WebPkiClientVerifier`] anchors against is the issuer's CA — i.e.
+/// the SAME root the in-VM client receives in `ca_cert_pem` from
+/// `POST /api/v1/executors/enroll`, so the in-VM client's leaf SVID
+/// chains back successfully.
+///
+/// `bind_addr` is the access-point's `--fleet-listen` value (host:port).
+/// `None` keeps only the `localhost` / `127.0.0.1` SAN set, which is the
+/// right default for the smoke test (`--fleet-listen 127.0.0.1:0`).
+/// Test/wiring helper: SC3 — build a QUIC `ServerConfig` from a shared
+/// in-process [`SvidIssuer`]. Public so the SC3 fleet-QUIC smoke test
+/// can drive a server-only QUIC endpoint with the same materials the
+/// access point uses at runtime.
+pub fn build_server_tls_from_shared_issuer(
+    issuer: &ah_rest_server::enrollment::svid::SvidIssuer,
+    bind_addr: Option<&str>,
+    peer_policy: &PeerPolicy,
+) -> Result<ServerConfig> {
+    let inner = build_server_tls_from_shared_issuer_inner(issuer, bind_addr, peer_policy)?;
+    Ok(inner.server_config)
+}
+
+fn build_server_tls_from_shared_issuer_inner(
+    issuer: &ah_rest_server::enrollment::svid::SvidIssuer,
+    bind_addr: Option<&str>,
+    peer_policy: &PeerPolicy,
+) -> Result<FleetServerTls> {
+    install_default_crypto_provider();
+
+    // Resolve a stable host string to anchor the SPIFFE ID at.
+    let host_hint = std::env::var("AH_FLEET_SERVER_HOST_HINT").ok();
+    let hostname = match host_hint.as_deref() {
+        Some(h) if !h.is_empty() => h.to_string(),
+        _ => gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "ah-server".to_string()),
+    };
+    let spiffe_id = format!("spiffe://ah.local/ah/serve/{}", hostname);
+
+    // Default DNS SANs the in-VM client may target: localhost (loopback
+    // dev) + the loopback IP literal. If `--fleet-listen` resolved to
+    // an interface address, add that too so a client dialing by IP/host
+    // passes the rustls `ServerName` check.
+    let mut sans: Vec<String> = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    if !hostname.is_empty() {
+        sans.push(hostname.clone());
+    }
+    if let Some(addr_str) = bind_addr {
+        if let Some(host_part) = parse_bind_host(addr_str) {
+            if !host_part.is_empty()
+                && host_part != "0.0.0.0"
+                && host_part != "::"
+                && !sans.contains(&host_part)
+            {
+                sans.push(host_part);
+            }
+        }
+    }
+    // For dev `0.0.0.0` binds the client typically dials the host's
+    // bridge IP (e.g. `192.168.64.1` on macOS Tart). Operators export
+    // `AH_FLEET_SERVER_EXTRA_SANS=ip1,ip2,...` to attach extra SANs the
+    // build script can't infer.
+    if let Ok(extra) = std::env::var("AH_FLEET_SERVER_EXTRA_SANS") {
+        for s in extra.split(',') {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !sans.contains(&trimmed.to_string()) {
+                sans.push(trimmed.to_string());
+            }
+        }
+    }
+
+    // 30-day TTL: dev-mode certs are short-lived enough to discourage
+    // production reuse but long enough not to expire across a typical
+    // dev session.
+    let ttl_secs: i64 = 30 * 24 * 60 * 60;
+    let issued = issuer
+        .issue_leaf(&spiffe_id, &sans, ttl_secs)
+        .context("issue_leaf for fleet QUIC server SVID")?;
+
+    let cert_chain: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut issued.cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .context("parse leaf cert PEM minted by shared issuer")?;
+    if cert_chain.is_empty() {
+        anyhow::bail!("shared issuer returned empty cert chain");
+    }
+    let key = rustls_pemfile::private_key(&mut issued.key_pem.as_bytes())
+        .context("parse leaf key PEM minted by shared issuer")?
+        .context("no private key in leaf PEM minted by shared issuer")?;
+
+    let mut ca_roots = rustls::RootCertStore::empty();
+    let ca_certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut issued.ca_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .context("parse CA cert PEM from shared issuer")?;
+    for cert in ca_certs {
+        ca_roots
+            .add(cert)
+            .context("add shared-issuer CA cert to fleet QUIC root store")?;
+    }
+
+    let materials = TlsMaterials {
+        cert_chain,
+        key,
+        ca_roots,
+        peer_policy: peer_policy.clone(),
+    };
+    let server_config = build_quic_server_config(&materials, peer_policy)?;
+    Ok(FleetServerTls {
+        server_config,
+        rotator: None,
+    })
+}
+
+fn parse_bind_host(addr_str: &str) -> Option<String> {
+    // Accept "host:port", "[ipv6]:port", or "host" alone. We only need
+    // the host portion for SAN derivation.
+    if let Some(closing) = addr_str.strip_prefix('[').and_then(|s| s.find(']').map(|i| (s, i))) {
+        let (after_bracket, end) = closing;
+        return Some(after_bracket[..end].to_string());
+    }
+    if let Some(idx) = addr_str.rfind(':') {
+        return Some(addr_str[..idx].to_string());
+    }
+    Some(addr_str.to_string())
+}
+
 fn gen_fleet_server_config() -> (ServerConfig, CertificateDer<'static>) {
     install_default_crypto_provider();
 
@@ -1475,7 +1606,12 @@ impl AccessPointArgs {
 
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
-            let server_tls = self.build_server_tls().await?;
+            let server_tls = self
+                .build_server_tls(
+                    Some(shared_svid_issuer.clone()),
+                    Some(fleet_listen_addr.as_str()),
+                )
+                .await?;
 
             // SC2: build the unified-server config and spawn the REST
             // listener (plus control socket + recording aggregator + PID
@@ -1925,10 +2061,34 @@ impl AccessPointArgs {
         }
     }
 
-    async fn build_server_tls(&self) -> Result<FleetServerTls> {
+    async fn build_server_tls(
+        &self,
+        shared_svid_issuer: Option<Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
+        fleet_listen_addr: Option<&str>,
+    ) -> Result<FleetServerTls> {
         let peer_policy = self.executor_peer_policy();
         match self.fleet_identity.mode {
             FleetServerIdentityMode::Dev => {
+                // SC3: when a shared in-process `SvidIssuer` is available
+                // (i.e. `ah server start` consolidates the REST stack and
+                // the fleet QUIC service in one process), derive the
+                // fleet server's TLS leaf cert from that issuer rather
+                // than minting a throwaway self-signed key. The CA root
+                // we anchor against is the SAME one the REST
+                // `/executors/enroll` endpoint hands out to in-VM
+                // enrollment daemons, so the in-VM client's leaf SVID
+                // chains back to a trust anchor the server already has
+                // in scope — completing the mTLS handshake without
+                // operator-managed PEM files in dev mode.
+                if let Some(issuer) = shared_svid_issuer.as_ref() {
+                    let server_tls = build_server_tls_from_shared_issuer_inner(
+                        issuer,
+                        fleet_listen_addr,
+                        &peer_policy,
+                    )
+                    .context("SC3: derive fleet QUIC server cert from shared SvidIssuer")?;
+                    return Ok(server_tls);
+                }
                 let (server_config, _) = gen_fleet_server_config();
                 Ok(FleetServerTls {
                     server_config,
