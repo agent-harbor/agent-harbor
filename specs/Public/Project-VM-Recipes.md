@@ -1,0 +1,1038 @@
+---
+title: Project VM Recipes — Layer-3 build pipeline driven by `ah vm build`
+status: Draft, Needs-Implementation
+last_updated: 2026-06-12
+---
+
+<!--
+Revision 2 (2026-06-12) — schema additions in response to spec review:
+  * §"`[[stage]]` — ordered build steps" gained `user`, `only_if`,
+    `[[stage.secret]]`, and `[[stage.host_file]]` fields.
+  * §"Cache key composition" rewritten to use content digests (AH binary
+    self-digest, base-image resolved digest) and to spell out the
+    transitive-script-dependency rule.
+  * §"Interaction with backends" downgraded Lima and KubeVirt from
+    FULL to PARTIAL with explicit rationale.
+  * §"Future work" appended at the end of the file.
+-->
+
+## Summary
+
+Agent Harbor ships one **Layer-2 base image per release per OS family**
+(`ah-macos-tahoe`, `ah-linux-ubuntu-24.04`, …) carrying the `ah` binary,
+the SPIFFE / enrollment stack, the agentic toolchain, and the FSKit
+extension on macOS. Everything project-specific — language runtimes,
+Nix devshell warm caches, deployed plugins, pre-built test binaries —
+belongs to **Layer 3**, the _project image_ (e.g. `ah-macos-agent-harbor`,
+`ah-linux-blocksense`, `ah-macos-codetracer`).
+
+Today the project-layer build for agent-harbor itself is a hand-rolled
+shell pipeline (`scripts/dev-vm/{prepare,stage1-toolchain,stage2-project,
+stage3-starting-point,build-tart-image}.sh`) glued together by
+`m7-dogfood.sh`. Every other project that wants the same affordance
+would have to copy-paste the pipeline. This spec defines a declarative
+**recipe format** (`.ah/vm-recipe.toml`) and a CLI surface (`ah vm
+build`, `ah vm list`, `ah vm gc`, `ah vm promote`, `ah vm inspect`,
+`ah vm push`) so that:
+
+- Any project drops a `vm-recipe.toml` into its repo and AH knows how
+  to build, cache, refresh, and publish a Layer-3 image for it.
+- The recipe is **executed by AH itself** against any of the
+  supported VM backends (Tart on macOS, Lima on macOS/Linux, QEMU on
+  Linux, KubeVirt on Kubernetes) using the same orchestrator code path
+  the live agent-launch flow already uses.
+- Agent-harbor's own dogfood image is just the first consumer of this
+  framework — `scripts/dev-vm/stage2-project.sh` becomes a stage
+  script invoked by an agent-harbor-shipped `vm-recipe.toml`.
+
+For the layered model and the rationale behind splitting builds into
+four cadences see
+[ah-vm-image-templates/docs/layered-image-architecture.md](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md).
+This spec covers Layer 3 only.
+
+## Goals
+
+- **Zero per-project bespoke shell pipelines.** A project's
+  contribution to the build is its `vm-recipe.toml` plus the stage
+  scripts it points at. No `m7-dogfood.sh` clones in downstream
+  repos.
+- **One declarative recipe consumed by AH itself.** The same TOML the
+  user reads is the input format the `ah-vm-recipe` crate parses; the
+  same `RecipeDriver` orchestrates the build whether it runs from
+  `ah vm build` on the developer's laptop, from `ah onboard`, or from
+  the auto-build-on-launch path described in §8.
+- **Reproducible artifact names and cache keys.** Two builds of the
+  same recipe + same base image + same stage scripts + same captured
+  inputs produce the same image tag and the same content-addressed
+  cache key. Re-runs hit the cache instead of rebuilding.
+- **Same shape for AH's own image and external projects.**
+  agent-harbor's recipe is no more privileged than codetracer's or
+  blocksense's; the dogfood loop and the third-party experience are
+  the same code path.
+- **First-class to `ah onboard`.** When a user runs `ah onboard` in a
+  repo that has no recipe, AH offers to scaffold one from a template
+  matching the detected project type. When a recipe exists, `ah
+onboard` can offer "build a VM for this project now" as a single-
+  command step.
+- **Backend-portable.** The recipe is the source of truth; the driver
+  knows how to translate `share { host = … }` to `tart --dir`, Lima
+  `mounts:`, QEMU `-virtfs`, or a KubeVirt `containerDisk` +
+  `ConfigMap` mount.
+
+## Non-goals
+
+- **Layer-1 OS image building (Packer / upstream cloud bases).** That
+  belongs to `metacraft/ah-vm-image-templates` and to the upstream
+  cloud provider; see
+  [Cloud-VM-Base-Images.md §3](Cloud-VM-Base-Images.md#3-base-image-contents).
+- **Layer-2 AH-base-image building.** The base image is built once per
+  AH release by the Packer pipeline shipped in
+  `ah-vm-image-templates`; recipes consume it as input via the
+  `[base]` block.
+- **Per-commit Starting-Point materialization (Layer 4).** That is a
+  separate, hotter cadence covered by
+  [Session-Starting-Points.md](Session-Starting-Points.md) — Layer 4
+  builds on top of a Layer-3 image but is not part of the recipe.
+- **Cross-cloud image distribution.** Publishing a Layer-3 image to a
+  cloud registry is a thin wrapper around the
+  [Cloud-VM-Base-Images.md §5](Cloud-VM-Base-Images.md#5-the-build_image-op-contract)
+  pipeline. The recipe declares _where_ to publish; the publishing
+  pipeline itself is owned by that spec.
+
+## Recipe file format
+
+A project recipe lives at `<repo-root>/.ah/vm-recipe.toml`. The file
+declares everything the build driver needs in four blocks: `[recipe]`
+identification, `[base]` parent-image reference, `[[stage]]` ordered
+build steps, `[output]` tagging and retention, `[shutdown]` finalize
+behaviour. A complete schema follows; a full worked example for the
+agent-harbor repo appears at the end of the section.
+
+### `[recipe]` — identification
+
+```toml
+[recipe]
+# Required. Short stable identifier; appears in cache keys and image
+# names. Must match `^[a-z][a-z0-9-]*$`. Convention: project repo's
+# canonical name.
+name = "agent-harbor"
+
+# Required. One-line human-readable description shown by `ah vm list`
+# and `ah vm inspect`.
+description = "Agent Harbor dogfood image (Nix devshell + FSKit ext + pre-built test binaries)"
+
+# Required. Template substituted with {project} = recipe.name,
+# {family} = base.family, {tag} = the active output tag, {arch} =
+# host CPU architecture. The expanded value is the Tart / Lima / etc.
+# image name written by the driver.
+output_image_pattern = "ah-{family}-{project}"
+
+# Optional. Human-friendly maintainer contact for `ah vm inspect`.
+maintainers = ["agent-harbor-devs@metacraft.dev"]
+```
+
+The `output_image_pattern` is intentionally template-based: the same
+recipe produces `ah-macos-agent-harbor` on a Tart host and
+`ah-linux-agent-harbor` on a Lima host, dispatched by `base.family`.
+
+### `[base]` — parent image
+
+```toml
+[base]
+# Required. Either a rolling alias (resolved at build time via the
+# backend's image registry) or a pinned digest. Use the alias for
+# day-to-day development; CI pipelines pin to digests for full
+# reproducibility.
+image = "ah-macos-tahoe-latest"
+# image = "sha256:91d4…ce2a"   # pinned form
+
+# Required. The OS family the recipe expects. The driver refuses to
+# run a recipe declared for `macos-tahoe` against a `linux-ubuntu-24.04`
+# base. Valid values are managed by ah-vm-image-templates; current
+# set: macos-tahoe, macos-sequoia, linux-ubuntu-24.04, linux-ubuntu-22.04,
+# linux-debian-12, linux-nixos-24.11.
+family = "macos-tahoe"
+
+# Optional. Minimum AH binary version required to execute this recipe.
+# Driver refuses to run a recipe whose `min_ah_version` is newer than
+# the calling `ah` binary, with a clear "upgrade ah" message.
+min_ah_version = "1.6.0"
+```
+
+### `[[stage]]` — ordered build steps
+
+A recipe contains one or more `[[stage]]` entries, executed in source
+order. Each stage runs in a _new_ SSH session against the in-build VM
+so that PATH or env changes made by one stage don't silently leak into
+the next.
+
+```toml
+[[stage]]
+# Required. Human-readable label; appears in driver progress output
+# and forms part of the per-stage cache key. Must be unique within
+# the recipe.
+name = "bootstrap-from-host-share"
+
+# Required. Path to the executable script (relative to the recipe
+# file). The driver scp's the script into the VM and executes it as
+# the user named by `user` (defaulting per the platform-aware rule
+# below) with the env from `env`. The script's argv is empty — pass
+# parameters via env.
+script = "scripts/dev-vm/stage2-project.sh"
+
+# Optional. The OS user inside the VM under which the stage script
+# runs. Must be one of the users defined by the AH base image
+# (`Cloud-VM-Base-Images.md §3`): `agent`, `ah-enroll`, `admin`,
+# `root`, or a project-defined custom user the prior stages have
+# created. Platform-aware defaults: on Linux bases the default is
+# `agent` (UID 2000, sudo NOPASSWD for the AH bootstrap path); on
+# macOS bases the default is `admin` (the only interactive user the
+# Tahoe image ships); on Windows bases the default is `agent`.
+# `root` is accepted but discouraged — prefer a stage that uses
+# `sudo` for the single command that needs it.
+user = "admin"
+
+# Optional. Expression evaluated at recipe-resolution time; the
+# stage is skipped (and its cache_key_inputs contribute nothing to
+# the key) when the expression evaluates false. Grammar:
+#
+#   expr      := atom ( ('&&' | '||') atom )*
+#   atom      := '(' expr ')' | comparison | '!' atom
+#   comparison := identifier '==' string-literal
+#   identifier := 'platform' | 'family' | 'arch' | 'backend'
+#
+# Identifier values:
+#   platform : "macos" | "linux" | "windows"
+#   family   : the active `base.family` (e.g. "macos-tahoe",
+#              "linux-ubuntu-24.04")
+#   arch     : "aarch64" | "x86_64"
+#   backend  : "tart" | "lima" | "qemu" | "kubevirt"
+#
+# Example (a stage that only runs on Apple-silicon Tart hosts):
+#   only_if = "platform == \"macos\" && arch == \"aarch64\" && backend == \"tart\""
+#
+# Omitted `only_if` is equivalent to `only_if = "true"` — the stage
+# always runs.
+only_if = "platform == \"macos\""
+
+# Optional. Per-stage timeout. Default: 1800 (30 min). Stages that
+# legitimately take longer (e.g. cold nixpkgs binary cache build)
+# raise this explicitly.
+timeout_secs = 7200
+
+# Optional. Globs whose content hash feeds the per-stage cache-key
+# input. The whole recipe TOML is always part of the key; this lets
+# the driver invalidate a single stage when its real inputs change
+# without re-running the cheap stages above it. Hashing is sha256
+# over the sorted file list + sorted (path, blob-sha) tuples.
+#
+# Placed here (before the env / secret / host_file / share
+# sub-tables) so the strict-TOML reader attaches it to the
+# enclosing `[[stage]]`, not to the most recent `[[stage.share]]`
+# table.
+#
+# IMPORTANT — transitive script dependencies. If the stage script
+# `source`s (or `.`-includes) any helper file, the recipe author
+# MUST list every such helper here. Two recipes with identical
+# top-level scripts can otherwise collide on the cache key while
+# producing different images. The driver SHOULD emit a warning
+# (not an error) at build time if it detects `source` / `.`
+# directives in a stage script whose targets are not covered by
+# `cache_key_inputs`. When in doubt, glob the whole helper tree
+# (e.g. `"scripts/dev-vm/lib/**"`).
+cache_key_inputs = [
+  "flake.lock",
+  "Cargo.lock",
+  "scripts/dev-vm/stage2-project.sh",
+  "scripts/dev-vm/lib/**",
+]
+
+# Optional. Extra environment exposed to the stage script. Inherits
+# from the driver's env unless the key is set here. Driver-managed
+# vars (AH_*, the per-VM ip + hostname) are always present. Values
+# here are LITERAL strings; for host-process secrets see
+# `[[stage.secret]]` below.
+[stage.env]
+APPLE_DEVELOPMENT_TEAM = "22N368X833"
+NIX_BUILD_JOBS = "auto"
+
+# Optional. Repeatable. Host-process secrets exposed to the stage
+# without writing them to the recipe TOML or to the final image.
+# Each entry MUST specify exactly one source — `host_env` (read from
+# the calling shell's environment) OR `host_file` (read from a path
+# on the host filesystem at recipe-resolution time) — and MUST
+# specify `expose_as`, the env-var name the stage script reads. The
+# driver evaluates the source on the host, transmits the value to
+# the VM over the existing SSH channel, exports it into the stage's
+# env, and SCRUBS it from process state before the next stage runs.
+# Secrets NEVER land on the final image (BI3 hygiene): they live
+# only in the in-stage process env, not in any tempfile, not in any
+# stage script's argv.
+#
+# A `host_env` whose env var is unset on the host aborts the build
+# with a clear `secret <name>: env $FOO unset` message UNLESS
+# `optional = true`, in which case the var is simply absent from
+# the stage env.
+[[stage.secret]]
+host_env = "CODESIGN_IDENTITY"
+expose_as = "CODESIGN_IDENTITY"
+
+[[stage.secret]]
+host_env = "CSC_NAME"
+expose_as = "CSC_NAME"
+optional = true
+
+[[stage.secret]]
+host_file = "~/.ah-codesign-p12-password"
+expose_as = "AH_CODESIGN_P12_PASSWORD"
+
+# Optional. Repeatable. Host file blobs that the driver scp's into a
+# per-stage VM tempdir (created at `/tmp/ah-vm-build-<stage>/`)
+# BEFORE the stage runs and deletes AFTER the stage completes
+# (success or failure). Use this for binary blobs the stage needs
+# but that must not bake into the image: the Apple developer .p12
+# certificate, an SSH key only needed for a one-shot clone, etc.
+# The driver fails the build if `source` does not exist on the host
+# at resolution time. `dest` is the in-VM absolute path; `mode` is
+# the chmod octal applied after scp (default `0600`).
+[[stage.host_file]]
+source = "${AH_CODESIGN_P12}"   # env-substituted from the host env
+dest = "/tmp/apple-dev.p12"
+mode = "0600"
+
+# Optional. Host-side directory exposed inside the VM as a virtio-fs
+# share (Tart `--dir tag:path:ro`, Lima `mounts:`, QEMU `-virtfs`,
+# KubeVirt `ConfigMap` mount). The stage script reads from the
+# `tag` mount point (Tart: `/Volumes/My Shared Files/<tag>`; Lima:
+# the configured mountpoint). Multiple shares per stage are
+# supported via repeated `[[stage.share]]` tables.
+[[stage.share]]
+host = "."        # relative to recipe file (repo root)
+tag = "host-ah"   # mount tag inside the VM
+mode = "ro"       # ro | rw
+
+```
+
+A recipe MAY declare any number of stages. Stages run **serially** by
+default (the driver provides no parallel-stage primitive at this
+release; ordering is the recipe author's responsibility). Each stage
+sees the cumulative side effects of every prior stage that ran on this
+VM clone, because each stage runs against the same boot of the same
+VM that the prior stages mutated.
+
+### Secret + host-file hygiene
+
+The `[[stage.secret]]` and `[[stage.host_file]]` mechanisms exist
+specifically so private host-side material (Apple codesign passwords,
+private signing certs, OAuth bot tokens) can drive a stage without
+being baked into the resulting Layer-3 image. The driver guarantees:
+
+1. Secret VALUES never appear in the recipe TOML, in the cache-key
+   stream, in the build report, or in stage-script argv. Only the
+   env-var NAME and the `host_file` PATH are part of the recipe.
+2. `host_file` blobs land in a per-stage tempdir
+   (`/tmp/ah-vm-build-<stage>/`) created mode `0700` and owned by
+   the stage's `user`. The tempdir is removed on stage completion
+   regardless of exit status.
+3. The final image-snapshot step runs AFTER `[shutdown].finalize_script`
+   and AFTER per-stage tempdir cleanup, so any forgotten secret
+   material reachable only via a tempdir path is gone before the
+   snapshot is taken.
+4. `[[stage.host_file]].dest` MUST be under `/tmp/`,
+   `/var/tmp/`, or the stage user's home; the driver rejects paths
+   under `/etc`, `/usr`, `/opt`, `/Applications`, or `/Library` to
+   avoid accidental persistence into the image.
+
+### `[output]` — tagging, retention, publication
+
+```toml
+[output]
+# Required. List of tag names applied to the finalized image. The
+# driver writes one image per tag (cheap, since they're Tart links /
+# Lima symlinks). Conventional tags: "latest" (the head of green
+# builds), "dirty" (working-tree-dirty builds), version pins like
+# "1.6.0", commit SHAs.
+tags = ["latest"]
+
+# Optional. Retention policy for old image revisions. Both forms can
+# be combined (the more permissive wins).
+#   keep_count = N      — keep the N most-recently-built revisions
+#   keep_for   = "DUR"  — keep anything built within DUR
+retention = { keep_count = 5, keep_for = "30d" }
+
+# Optional. Cloud destinations to push the finalized image to. Each
+# entry is the published-image name + the channel; the actual push is
+# `ah vm push` (see CLI section). Recipes that publish nothing omit
+# this block.
+[[output.publish]]
+destination = "ghcr.io/agent-harbor/agent-harbor-dev-vm"
+channel = "stable"
+arch = "aarch64"
+```
+
+The `publish` block is a recipe-declared _target_; the actual upload
+is gated behind the operator running `ah vm push` (or the CI pipeline
+calling it). The driver does not publish on every `ah vm build`.
+
+### `[shutdown]` — finalize / cleanup
+
+```toml
+[shutdown]
+# Optional. How long to wait for a graceful ACPI shutdown before
+# force-killing the VM. Default: 60.
+graceful_timeout_secs = 60
+
+# Optional. A finalize script that runs inside the VM right before
+# the driver issues the shutdown command. Used for one-shot
+# cleanup that should NOT live in the last stage (e.g. clearing
+# transient nix-build artifacts, resetting persistent state that
+# the agent process would otherwise inherit).
+#
+# Runs as the LAST stage's `user` by default (so it has access to
+# the same home directory + sudo rights the build was using); set
+# `finalize_user = "<user>"` to override.
+finalize_script = "scripts/dev-vm/finalize.sh"
+# finalize_user = "root"
+```
+
+### Complete example: agent-harbor
+
+```toml
+# .ah/vm-recipe.toml in the agent-harbor repository.
+
+[recipe]
+name = "agent-harbor"
+description = "Nix devshell + FSKit ext + cargo test binaries pre-warmed"
+output_image_pattern = "ah-{family}-{project}"
+maintainers = ["agent-harbor-devs@metacraft.dev"]
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+min_ah_version = "1.6.0"
+
+# Stage 1: clone repo + warm nix devshell + build & deploy FSKit ext.
+# This is exactly what scripts/dev-vm/stage2-project.sh does today.
+# The driver passes WORK_VM + IP as argv to match the script's
+# existing CLI shape (a thin shim wraps `script` + argv for now —
+# see §6 for the longer-term move to env-only invocation).
+[[stage]]
+name = "bootstrap-from-host-share"
+script = "scripts/dev-vm/stage2-project.sh"
+user = "admin"                 # macOS Tahoe interactive user (see §3)
+only_if = "platform == \"macos\""
+timeout_secs = 7200
+
+# Cache-key inputs MUST appear before any sub-table (env/secret/
+# host_file/share) so the strict-TOML reader attaches them to the
+# enclosing [[stage]], not to the most recent sub-table.
+cache_key_inputs = [
+  "flake.lock",
+  "flake.nix",
+  "Cargo.lock",
+  "yarn.lock",
+  "scripts/dev-vm/stage2-project.sh",
+  "scripts/dev-vm/lib/**",
+  "crates/agentfs-fskit-extension/**",
+]
+
+[stage.env]
+APPLE_DEVELOPMENT_TEAM = "22N368X833"
+APPLE_PROVISIONING_PROFILE = "Agent_Harbor_Development"
+
+# Codesign-shim env: read from the developer's shell so the literal
+# values never land in the recipe (and never bake into the image).
+[[stage.secret]]
+host_env = "CODESIGN_IDENTITY"
+expose_as = "CODESIGN_IDENTITY"
+
+[[stage.secret]]
+host_env = "CSC_NAME"
+expose_as = "CSC_NAME"
+optional = true
+
+[[stage.secret]]
+host_file = "~/.ah-codesign-p12-password"
+expose_as = "AH_CODESIGN_P12_PASSWORD"
+
+# The .p12 cert blob itself: scp'd into a per-stage tempdir, mode
+# 0600, removed after the stage runs. Never persisted on the image.
+[[stage.host_file]]
+source = "${AH_CODESIGN_P12}"
+dest = "/tmp/apple-dev.p12"
+mode = "0600"
+
+[[stage.share]]
+host = "."
+tag = "host-ah"
+mode = "ro"
+
+# Stage 2: build every cargo helper binary the workspace tests
+# depend on, so the in-VM developer flow doesn't pay the ~5 min
+# cold-cargo cost on its first `just test` invocation.
+[[stage]]
+name = "build-test-binaries"
+script = "scripts/dev-vm/build-rust-test-binaries.sh"
+user = "admin"
+timeout_secs = 3600
+
+cache_key_inputs = [
+  "Cargo.lock",
+  "crates/**/Cargo.toml",
+  "scripts/dev-vm/build-rust-test-binaries.sh",
+]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3, keep_for = "14d" }
+
+[shutdown]
+graceful_timeout_secs = 90
+```
+
+## CLI surface
+
+`ah vm` already exposes lifecycle subcommands (`list`, `start`,
+`stop`, `delete`, `snapshot`); the recipe-driven build adds the
+following subcommands. They share the existing `--orchestrator`
+flag for backend selection.
+
+| Subcommand                        | Summary                                                                                                                                                                                                                             | Example                                                                                |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `ah vm build`                     | Execute the recipe, producing a Layer-3 image                                                                                                                                                                                       | `ah vm build --recipe .ah/vm-recipe.toml --backend tart --tag latest`                  |
+| `ah vm build --from-stage <NAME>` | Force re-run from a specific stage; skip cache hits ONLY for that stage and every stage after it                                                                                                                                    | `ah vm build --from-stage build-test-binaries`                                         |
+| `ah vm rebuild [RECIPE]`          | Alias for `ah vm build --no-cache`; convenience for "I want a fresh full build".                                                                                                                                                    | `ah vm rebuild`                                                                        |
+| `ah vm list --family <FAMILY>`    | List local Layer-3 images, optionally filtered by family                                                                                                                                                                            | `ah vm list --family macos-tahoe`                                                      |
+| `ah vm shell IMAGE [--user USER]` | Boot the image, ssh in for debugging, shut it down on exit. The `--user` selector defaults to the same platform-aware rule as `[[stage]].user`. Useful for poking at a finished image without re-running its recipe.                | `ah vm shell ah-macos-agent-harbor:latest --user admin`                                |
+| `ah vm import PATH --as NAME`     | Sideload a prebuilt artifact (qcow2 file, OVF directory, Tart bundle, KubeVirt DataVolume export) into the local image store under the given name, recording its embedded cache key (or `none` if the artifact has no AH metadata). | `ah vm import ~/Downloads/macos-tahoe.qcow2 --as ah-macos-tahoe-imported`              |
+| `ah vm gc`                        | Apply the recipe's retention policy to local images                                                                                                                                                                                 | `ah vm gc --keep 3 --older-than 14d --dry-run`                                         |
+| `ah vm promote IMAGE --to TAG`    | Repoint a rolling alias (e.g. promote `ah-macos-agent-harbor@sha-…` to `latest`)                                                                                                                                                    | `ah vm promote ah-macos-agent-harbor@sha256:abc… --to latest`                          |
+| `ah vm inspect IMAGE`             | Print recipe provenance, cache key, base image lineage                                                                                                                                                                              | `ah vm inspect ah-macos-agent-harbor:latest`                                           |
+| `ah vm push IMAGE --to REGISTRY`  | Upload via the Cloud-VM-Base-Images §5 pipeline                                                                                                                                                                                     | `ah vm push ah-macos-agent-harbor:1.6.0 --to ghcr.io/agent-harbor/agent-harbor-dev-vm` |
+
+Detailed flag set:
+
+```
+ah vm build
+  --recipe <PATH>          # default: walk up from cwd looking for .ah/vm-recipe.toml
+  --backend <NAME>         # default: derived from base.family
+  --tag <NAME>             # override the tag for this build
+  --cache-from <IMAGE>     # seed the cache with another image's stage results
+  --no-cache               # force every stage to re-run
+  --from-stage <NAME>      # bypass the cache for the named stage and every stage after it;
+                           # earlier stages may still hit the cache. Selective rebuild.
+  --keep-on-failure        # leave the build VM around for debugging (overrides AH_VM_BUILD_KEEP_ON_FAILURE)
+  --auto                   # non-interactive; assume "yes" for all prompts
+
+ah vm rebuild [RECIPE]     # alias for `ah vm build --no-cache`
+
+ah vm shell <IMAGE>
+  --user <USER>            # override the platform-aware default; defaults to admin on macOS,
+                           # agent on Linux/Windows
+  --tag <NAME>             # operate on a specific tag (default: the image's `latest`)
+
+ah vm import <PATH>
+  --as <NAME>              # required: the in-store name the import lands under
+  --backend <NAME>         # optional: choose the backend whose store the import lands in
+                           # (default: derived from the artifact's format)
+
+ah vm gc
+  --keep <N>               # override the recipe's keep_count
+  --older-than <DUR>       # override the recipe's keep_for
+  --dry-run                # print what would be deleted, exit 0
+
+ah vm inspect
+  --recipe                 # print the recipe TOML embedded in the image
+  --cache-key              # print just the cache key
+  --json                   # machine-readable output
+```
+
+## Build driver semantics
+
+The `RecipeDriver` (new crate `ah-vm-recipe`, see [SC4] in
+[AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org))
+executes a build as a strict sequence:
+
+1. **Parse + validate recipe.** Schema errors abort with line/column
+   pointing into the TOML.
+2. **Compute cache key.** sha256 over: base image digest, recipe
+   TOML content, every stage script's file contents, every
+   `cache_key_inputs` glob expansion (sorted), AH binary version,
+   host architecture. The result is the driver's primary cache key.
+3. **Cache lookup.** If a local image already exists with this cache
+   key embedded in its metadata, the driver re-tags it under the
+   requested tag and exits without booting a VM. `--no-cache`
+   short-circuits this step.
+4. **Resolve base image.** If `base.image` is a rolling alias, the
+   driver consults the backend's image registry to materialize it
+   into a pinned digest. The driver then `clone`s the base into the
+   working build name (`<output_image_pattern>-build-<timestamp>`).
+5. **Boot the build VM.** Using the backend's `create_vm`-and-`start`
+   path with `[[stage.share]]` mounts attached.
+6. **Wait for SSH.** Identical to `scripts/dev-vm/lib/vm-exec.sh`'s
+   `wait_for_ssh`; the driver provides a single SSH key it generated
+   for this build and tears it down at finalization.
+7. **Run stages serially.** Each stage:
+   1. Evaluates `only_if` against the resolved context (platform,
+      family, arch, backend). If the expression is false the stage
+      is SKIPPED — no SSH session opens, no cache_key_inputs are
+      hashed, and the stage contributes nothing to the cache key.
+      The driver logs `stage <name>: skipped (only_if=false)`.
+   2. Opens a fresh SSH session as the user named by `user` (default
+      per the platform-aware rule in §_`[[stage]]`_).
+   3. Resolves every `[[stage.secret]]` on the host (reads the env
+      var or file blob; aborts the build with a descriptive error
+      if a required source is missing).
+   4. Creates the per-stage tempdir `/tmp/ah-vm-build-<stage>/`
+      (mode `0700`, owned by `user`); SCPs every
+      `[[stage.host_file]].source` into the declared `dest`,
+      `chmod`s to the declared `mode`.
+   5. Exports driver-managed env (`AH_VM_BUILD_VM=<name>`,
+      `AH_VM_BUILD_IP=<addr>`, the user-declared `[stage.env]`,
+      the resolved `[[stage.secret]]` values keyed by `expose_as`).
+   6. `scp`s the `script` file into the per-stage tempdir as
+      `/tmp/ah-vm-build-<stage>/script.sh`, marks it executable,
+      runs it.
+   7. Streams stdout/stderr to the driver's progress log with the
+      stage name as a prefix.
+   8. On completion (success or failure) deletes the per-stage
+      tempdir, unsets the resolved secrets from the next stage's
+      env carrier.
+   9. Aborts on non-zero exit (see failure handling below).
+8. **Run `[shutdown].finalize_script`** if present, then issue a
+   graceful shutdown (ACPI on Linux, `shutdown -h now` over SSH on
+   macOS) with a `graceful_timeout_secs` budget; force-kill on
+   timeout.
+9. **Snapshot / finalize.** Backend-specific: Tart uses the existing
+   stopped VM as the image (no separate snapshot step); Lima
+   `limactl stop` + a clone-and-promote step on the qcow2; QEMU
+   `qemu-img convert` into
+   the qcow2 cache. The recipe's cache key is written into the
+   image's metadata so later builds can find it.
+10. **Apply tags.** One link/clone per `[output.tags]` entry pointing
+    at the finalized image content.
+11. **Optionally produce a `-running` variant.** On Tart only:
+    re-boot the just-finalized image, allow its agentic services
+    (the `ah server enrollment-agent` LaunchDaemon, the FSKit
+    extension activation) to come up, then `tart suspend` and
+    finalize the suspended state as `<image>-running`. This lets
+    `ah agent start --sandbox vm --project-image …-running` skip the
+    ~30-second cold boot for interactive sessions. The variant is
+    opt-in via `[output].produce_running_variant = true`.
+
+### Failure handling
+
+- A non-zero stage exit aborts the build. The driver:
+  - Prints the stage's tail-50 lines + the stage script path.
+  - Either destroys the build VM (default) or leaves it powered on
+    with SSH still open when `--keep-on-failure` or the env var
+    `AH_VM_BUILD_KEEP_ON_FAILURE=1` is set. The retained VM is
+    named `<output_image_pattern>-build-failed-<timestamp>` and the
+    driver prints the exact `ssh admin@<ip>` invocation to re-enter
+    it.
+- A stage that exceeds its `timeout_secs` is treated as failure; the
+  same retain-on-failure rules apply.
+- Driver-internal failures (e.g. backend `clone` itself errored)
+  abort before any stage runs and never leave a half-built VM
+  behind.
+- The driver writes a structured `build-report.json` next to the
+  cache key file (in the AH data dir) describing each stage's
+  exit code, duration, captured stdout/stderr file paths, and the
+  final outcome.
+
+## Cache key composition
+
+The cache key is the sha256 of a deterministic byte stream built from,
+in this order:
+
+1. The **content digest of the resolved base image** — NOT its name.
+   `base.image` is first resolved against the backend's image
+   registry (alias → pinned name), then converted to a backend-native
+   content digest (`tart digest <image>` on Tart, the qcow2 file's
+   `sha256` on QEMU/Lima, the OCI manifest digest on KubeVirt). A
+   recipe whose `base.image = "ah-macos-tahoe-latest"` is rebuilt
+   against a freshly republished base image MUST get a different
+   cache key even though the alias string is unchanged.
+2. The verbatim bytes of the recipe TOML file.
+3. For each stage that survives `only_if` resolution, in source order:
+   - The stage name.
+   - The resolved `user` (after platform-aware defaulting).
+   - The bytes of the stage script file.
+   - The sorted list of `(path, blob-sha256)` tuples for the union of
+     `cache_key_inputs` globs (each glob expanded with `glob` /
+     `globwalk` semantics, sorted, deduplicated).
+   - For each `[[stage.host_file]]`: the `(dest, mode, blob-sha256
+of the host source)` tuple. The host-file CONTENT IS hashed
+     (it materially changes the stage's behaviour); secret VALUES
+     are NOT (only the env-var name and the recipe-author's choice
+     of `host_env` / `host_file` source are part of the key, via
+     point 2 above).
+4. The **SHA-256 of the AH binary's own content** — resolvable by
+   running `ah --self-digest` (a new driver dependency: SC4 must add
+   the subcommand). A package version bump that ships a binary with
+   identical content (rare but possible) reuses the cache; a
+   nightly build that ships a new binary under the same
+   `CARGO_PKG_VERSION` invalidates it. The legacy fallback (the
+   `env!("CARGO_PKG_VERSION")` literal) is used only when
+   `--self-digest` is unavailable, and the driver warns when this
+   happens.
+5. The host CPU architecture (`aarch64` / `x86_64`).
+6. The target backend identifier (`tart`, `lima`, `qemu`, `kubevirt`).
+
+The same cache key produced twice on the same host means the second
+build re-tags an existing image instead of running anything. The same
+key produced on two different hosts can also be reused via
+`--cache-from`, which probes the named image for an embedded cache
+key match before falling through to a real build.
+
+The key is intentionally **agnostic of the working tree's commit
+SHA**. A "dirty" build can still hit the cache when the only thing
+that differs from the cached build is files that no stage's
+`cache_key_inputs` covers. Authors that want to be strict about this
+should add the relevant globs to the stages that consume them.
+
+### Transitive script dependencies
+
+A recurring foot-gun: two recipes with byte-identical top-level stage
+scripts produce the same cache key, but the scripts `source` a
+helper (`source $SCRIPT_DIR/lib/vm-exec.sh` is the canonical
+agent-harbor example) whose CONTENT differs between checkouts. The
+driver would happily reuse the older image's cache key even though
+the helper changed behaviour mid-build. To prevent this:
+
+- **Recipe authors MUST list every helper script in
+  `cache_key_inputs`.** When in doubt, use a wide glob over the
+  helpers directory (`scripts/dev-vm/lib/**.sh`,
+  `.ah/build-stages/lib/**`).
+- **The driver SHOULD scan each stage script** at parse time for
+  `source` / `.` directives (a simple regex; false positives are
+  acceptable). For every detected sourced path that is not covered
+  by any `cache_key_inputs` glob, the driver emits a warning
+  (`stage <name>: source $X not covered by cache_key_inputs; cache
+may stale`) but does NOT fail the build. This keeps recipe
+  authoring permissive while flagging the foot-gun where it
+  happens.
+- **Example.** The agent-harbor stage script does `source
+$SCRIPT_DIR/lib/vm-exec.sh`. The recipe's `cache_key_inputs`
+  MUST therefore include `scripts/dev-vm/lib/**` (or at minimum
+  `scripts/dev-vm/lib/vm-exec.sh`). The complete-example recipe
+  earlier in this document follows this rule.
+
+## Auto-build on session launch
+
+When the user runs `ah <agent> --sandbox vm` from inside a repo,
+the launcher (`crates/ah-cli/src/agent/start.rs::run_vm_task`):
+
+1. Walks up from the current working directory looking for
+   `.ah/vm-recipe.toml`. The first match is the recipe for this
+   session.
+2. Computes the recipe's cache key (per §7) and consults the local
+   image store for a Layer-3 image tagged either `latest` (or the
+   tag the user passed with `--project-image-tag`) **whose embedded
+   cache key matches**.
+3. If a match exists, launches the session against that image.
+4. If no match exists:
+   - With `--auto-build-vm` (or the config key
+     `vm.autoBuildProjectImage = true`), the launcher silently runs
+     `ah vm build --recipe <discovered-recipe>` and proceeds.
+   - Without it, the launcher prompts: _"No matching project image
+     found for `<repo>`. Build one now? [Y/n/never]"_. `never`
+     records a per-repo opt-out in the AH config.
+5. The discovered recipe path is then passed to the QUIC
+   `LaunchSession` payload as `project_image = <name>:<tag>` so the
+   in-VM `ah` knows which Layer-3 image it is dispatching against.
+
+### Recipe discovery rules
+
+- Stop walking at the first ancestor that contains `.git/`,
+  `.hg/`, `.jj/`, or `.ah/vm-recipe.toml`.
+- A repo MAY ship more than one recipe variant under
+  `.ah/vm-recipes/`; the launcher prefers `.ah/vm-recipe.toml` for
+  the default flow and respects an explicit `--recipe
+.ah/vm-recipes/<name>.toml` flag for the variant case.
+- The recipe's `[recipe].name` MUST be unique per host's Layer-3
+  image registry; if two repos happen to declare the same name the
+  later build refuses to clobber and prints a clear error pointing
+  at `ah vm inspect <name>:latest` to identify the squatter.
+
+## Onboarding integration
+
+[User-Onboarding.md](User-Onboarding.md) defines the wider `ah
+onboard` flow; here is the recipe-specific contribution.
+
+### Detection
+
+When `ah onboard` runs in a repo with no `.ah/vm-recipe.toml`, it
+inspects the working tree for fingerprint files in this priority
+order:
+
+1. `flake.nix` (and `flake.lock`) — Nix-managed project, devshell
+   workflow.
+2. `Cargo.toml` (workspace or single-crate) — Rust project.
+3. `package.json` (with `engines.node` or a top-level `workspaces`
+   key) — Node monorepo.
+4. `Gemfile` — Ruby project.
+5. `pyproject.toml` + `uv.lock` — Python with `uv`.
+6. `mix.exs` — Elixir.
+7. `go.mod` — Go.
+
+The first match selects a starter recipe template under
+`templates/vm-recipes/<kind>.toml` shipped with the `ah` binary. The
+wizard substitutes `recipe.name` from the repo's directory name and
+prompts for the OS family (`macos-tahoe` / `linux-ubuntu-24.04`).
+
+### Scaffold
+
+After confirmation the wizard writes `.ah/vm-recipe.toml` plus any
+referenced stage scripts (`.ah/build-stages/<stage>.sh`) populated
+from the template. The user is then offered:
+
+> _Build the new project image now? This may take 10–60 minutes
+> depending on your project. [Y/n]_
+
+`Y` runs `ah vm build`; `n` exits with a one-liner reminding the
+user to run `ah vm build` later. Either way, `ah onboard` reports
+which recipe was created and adds it to the repo's `git status`
+output (the user usually wants to commit the recipe).
+
+### Subsequent runs
+
+If `.ah/vm-recipe.toml` already exists, `ah onboard` instead offers:
+
+> _Project recipe detected. Build `ah-macos-agent-harbor:latest`
+> now? [Y/n]_
+
+— the same prompt the auto-build-on-launch flow emits, but reachable
+without firing up an agent session first.
+
+## Interaction with backends
+
+The driver is a _driver on top of_ the existing
+`ah_vm::VmOrchestrator` trait
+(`crates/ah-vm/src/orchestrator.rs`); recipe execution does NOT
+introduce a parallel backend hierarchy. `VmOrchestrator::create_vm`
+already accepts a `mounts: Vec<VmMount>` field with per-mount
+`ReadOnly` / `ReadWrite` modes, and the existing
+`provision_baseline` + `revert_to_baseline` two-tier lifecycle is the
+right primitive for "clone the base image and boot the build VM".
+The `ah-vm-recipe` crate composes those operations into a build
+pipeline; it does not re-implement them.
+
+The handful of operations the recipe driver needs _beyond_ the
+existing trait — finalize-stopped-VM-as-image, optional
+suspend-to-image, content-digest extraction for cache keys — are
+added as default-`Err(NotAvailable)` trait methods on
+`VmOrchestrator` so backends that don't implement them keep working
+for non-recipe paths.
+
+The four backends below are not equally suited to multi-stage recipe
+execution. Stages run against the SAME boot of the SAME VM clone, so
+the driver needs the backend to support (a) adding mounts at VM
+creation time, (b) keeping the VM hot across stages, and (c) some
+form of stopped-VM-to-image finalization. Tart and QEMU support the
+full shape; Lima and KubeVirt have structural limitations called out
+inline.
+
+| Backend  | Status      | Share primitive                                                                                                                                                                                            | Finalize                                                                                                                                                                      | `-running` variant                                            |
+| -------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Tart     | **FULL**    | `tart run --dir tag:<host>:<mode>` (virtio-fs); driver creates the host dir under `~/.cache/ah-vm/build-shares/<vm>/` and removes it post-build                                                            | `tart stop` (clean) then the stopped VM is itself the image                                                                                                                   | `tart suspend` after agentic services are up                  |
+| QEMU     | **FULL**    | `-virtfs local,path=<host>,mount_tag=<tag>,security_model=mapped-xattr`; in-guest 9p mount                                                                                                                 | `qemu-img convert -c -O qcow2` snapshot of the base disk after each stage; final stage's snapshot is the published image                                                      | `virsh save` to a managed-save file used as a hot-start image |
+| Lima     | **PARTIAL** | `mounts:` block injected into the generated `lima.yaml` at recipe-resolution time, before the VM boots. Lima's `mounts:` is YAML-only and read at boot; the driver CANNOT add or change a mount mid-build. | `limactl stop` + capture the disk image; no per-stage snapshot.                                                                                                               | Not supported (Lima has no suspend-to-image).                 |
+| KubeVirt | **PARTIAL** | Per-build `DataVolume`-backed PVC; `ConfigMap` for small text-only inputs. KubeVirt `containerDisk`s are immutable at runtime, so the build model requires a `DataVolume` per build.                       | `VirtualMachineExport` of the final `DataVolume`; the export is repackaged as a `containerDisk` image during the publish step. Intermediate stages do NOT snapshot per-stage. | Not yet supported.                                            |
+
+Backend-specific caveats the recipe author must keep in mind:
+
+- **Lima** can run a recipe whose `[[stage]]` blocks only declare
+  mounts known at recipe-resolution time. If two stages need
+  DIFFERENT host shares, the driver declares the UNION of all
+  `[[stage.share]]` entries up front in `lima.yaml` and lets each
+  stage see all of them. Recipes that legitimately need
+  _dynamically_ added mounts must use Tart or QEMU.
+- **KubeVirt** stages all run against the same `DataVolume`; the
+  final state of that DataVolume becomes the published image. There
+  is no per-stage snapshot, so a stage failure leaves the
+  DataVolume in a partial state — the driver's failure handling
+  deletes it and the next build starts fresh. The driver's
+  `--keep-on-failure` flag is honoured by retaining the
+  `VirtualMachineInstance` + its `DataVolume` for operator
+  inspection.
+- **Tart** is the only backend with the full per-stage snapshot +
+  `-running` variant story.
+- **QEMU** snapshots are taken via `qemu-img snapshot -c` (internal
+  qcow2 snapshots) between stages, allowing `--from-stage <NAME>` to
+  revert to the right intermediate state.
+
+The driver chooses the backend based on `base.family` (Tart for
+`macos-*` on macOS hosts, Lima for `linux-*` on macOS, QEMU for
+`linux-*` on Linux, KubeVirt for cluster contexts) unless overridden
+with `--backend`. Family + backend combinations the driver can't
+satisfy (e.g. `macos-tahoe` on a Linux host) fail with a clear
+explanation rather than silently dispatching to the wrong backend.
+
+## Examples
+
+### Rust crate (`flake.nix` + `cargo build`)
+
+```toml
+[recipe]
+name = "my-rust-crate"
+description = "Pre-warmed cargo target/ + nix devshell"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-ubuntu-24.04-latest"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "nix-devshell-warmup"
+script = ".ah/build-stages/nix-warmup.sh"
+timeout_secs = 3600
+cache_key_inputs = ["flake.lock", "flake.nix"]
+
+[[stage.share]]
+host = "."
+tag = "src"
+mode = "ro"
+
+[[stage]]
+name = "cargo-build-tests"
+script = ".ah/build-stages/cargo-build.sh"
+timeout_secs = 1800
+cache_key_inputs = ["Cargo.lock", "Cargo.toml", "crates/**/Cargo.toml"]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 5 }
+```
+
+```sh
+# .ah/build-stages/nix-warmup.sh
+#!/usr/bin/env bash
+set -euo pipefail
+sudo mkdir -p /workspace && sudo chown agent:agent /workspace
+rsync -a --delete /mnt/src/ /workspace/
+cd /workspace && nix develop --command true
+```
+
+```sh
+# .ah/build-stages/cargo-build.sh
+#!/usr/bin/env bash
+set -euo pipefail
+cd /workspace
+nix develop --command cargo build --workspace --tests --locked
+```
+
+### Node monorepo (`pnpm install`)
+
+```toml
+[recipe]
+name = "my-node-monorepo"
+description = "pnpm-installed node_modules across the workspace"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-ubuntu-24.04-latest"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "pnpm-install"
+script = ".ah/build-stages/pnpm-install.sh"
+timeout_secs = 1800
+cache_key_inputs = ["pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "packages/*/package.json"]
+
+[[stage.share]]
+host = "."
+tag = "src"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+```
+
+### Python with `uv`
+
+```toml
+[recipe]
+name = "my-python-app"
+description = "uv-resolved virtualenv pre-warmed against the repo's pyproject"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-ubuntu-24.04-latest"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "uv-sync"
+script = ".ah/build-stages/uv-sync.sh"
+timeout_secs = 1800
+cache_key_inputs = ["pyproject.toml", "uv.lock"]
+
+[[stage.share]]
+host = "."
+tag = "src"
+mode = "ro"
+
+[stage.env]
+UV_LINK_MODE = "copy"
+UV_CACHE_DIR = "/var/cache/uv"
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3, keep_for = "30d" }
+```
+
+## Future work
+
+The reviewer suggested several enhancements that the SC4 / SC5
+deliverables in [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org)
+do NOT cover and that are explicitly out of scope for the first
+release of this spec:
+
+- **Signature verification for third-party recipes.** Recipes that
+  arrive from a repo the operator did not author run arbitrary
+  scripts inside the build VM. A future revision SHOULD define a
+  signing model (cosign / minisign / Sigstore) and a trust policy
+  knob (`recipes.requireSignedFromUnknownOrigins = true`). For the
+  first release the threat model is "the recipe author is the repo
+  owner; vetting is by the developer who checked the recipe into
+  their tree".
+- **CI integration walkthroughs.** A `docs/guides/recipes-in-ci.md`
+  with a worked GitHub Actions YAML for `ah vm build` (Tart on a
+  self-hosted macOS runner; QEMU on `ubuntu-latest`) is a useful
+  follow-up but not part of the SC4 deliverables.
+- **Multi-arch from one recipe.** Today an `aarch64` build and an
+  `x86_64` build produce different cache keys and must be run
+  separately. A future `arches = ["aarch64", "x86_64"]` array on
+  `[recipe]` could fan a single `ah vm build` invocation out to N
+  per-arch builds and produce a multi-arch manifest at the end.
+- **Recipe variant inheritance.** Today the `agent-harbor` Linux
+  variant duplicates most of the macOS recipe's fields. A future
+  `[recipe].extends = "agent-harbor.toml"` mechanism could let
+  variants override only the differing fields. Punted because the
+  duplication is cheap and the merge semantics need careful design.
+- **Cross-host cache via OCI registry.** Today `--cache-from
+<IMAGE>` reads a _local_ image's embedded cache key. A future
+  `--cache-from oci://ghcr.io/agent-harbor/recipe-cache:agent-harbor`
+  would let a team share warm cache results across developer
+  machines. Punted because it requires defining the cache-blob
+  format and a publishing pipeline that doesn't exist yet.
+
+## See also
+
+- [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) — Layer-2 base
+  image content and the cloud-side publishing pipeline `ah vm push`
+  delegates to.
+- [ah-vm-image-templates/docs/layered-image-architecture.md](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md)
+  — the four-layer model.
+- [Auto-Daemonization.md](Auto-Daemonization.md) — the `ah server
+start` surface (post-SC2; was `ah daemon`) this spec interacts
+  with via `ah vm build`'s discovery of the local server (for
+  caching across users, future work).
+- [Session-Starting-Points.md](Session-Starting-Points.md) — Layer 4,
+  the per-commit workspace materialization that builds **on top of**
+  a Layer-3 image produced by this spec.
+- [User-Onboarding.md](User-Onboarding.md) — the wider `ah onboard`
+  surface the recipe-scaffolding wizard plugs into.
+- [REST-Service/API.md §"Single-topology architecture"](REST-Service/API.md#single-topology-architecture-persistent-executor--server)
+  — the server-side context that `ah vm build` runs alongside (the
+  build itself does not require an enrolled executor).

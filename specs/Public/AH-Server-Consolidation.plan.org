@@ -1,0 +1,1033 @@
+#+TITLE: AH Server Consolidation — retire `ah daemon`, fold REST + fleet QUIC into `ah server start`
+
+* Document
+  :PROPERTIES:
+  :CUSTOM_ID: ah-server-consolidation-plan
+  :next_steps: SC1 — author both specs; main loop reviews and commits. SC2 starts after the specs land.
+  :last_updated: 2026-06-12
+  :current_milestone: SC1 in progress (this plan + Project-VM-Recipes.md)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Materialize the single-topology architecture in [[file:REST-Service/API.md][REST-Service/API.md §"Single-topology architecture"]] by collapsing the parallel `ah daemon` and `ah server start` (access-point) processes into ONE long-lived per-host server that owns REST + fleet QUIC + AHR aggregation, and back the recipe-driven Layer-3 image build pipeline described in [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]] with a real `ah vm build` implementation that the new server can drive.
+  :related_specs: [[file:REST-Service/API.md][REST-Service/API.md]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]], [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]], [[file:Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:Legacy-Retirement-Integration.plan.org][Legacy-Retirement-Integration.plan.org]]
+  :END:
+
+  This is the **SC** ("Server Consolidation") track, a follow-up to
+  the **LR** track in [[file:Legacy-Retirement-Integration.plan.org][Legacy-Retirement-Integration.plan.org]]. LR1
+  through LR4 wired the new enrollment stack into the live `ah agent
+  start --sandbox vm` flow and retired the M4-M6 SSH-tunnel transport.
+  What LR left in place is the *two-process* topology on the host: a
+  long-lived `ah daemon serve` owning REST + recording aggregation +
+  ACP gateway + tray data, and a *separate* `ah server start`
+  (access-point) owning the fleet QUIC endpoint that enrolled
+  executors connect back to. The single-topology architecture in
+  [[file:REST-Service/API.md][REST-Service/API.md §"Single-topology architecture"]] says there is
+  one server per host; the LR track stopped short of making that
+  true.
+
+  SC1 ships the two specs that pin the contract (this plan plus
+  [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]]). SC2 collapses `ah daemon` into `ah server
+  start`. SC3 verifies LR4 end-to-end against the consolidated
+  server. SC4 implements the `ah-vm-recipe` crate plus the `ah vm
+  {build,gc,promote,inspect,push}` CLI subcommands per
+  [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]]. SC5 authors agent-harbor's own
+  `.ah/vm-recipe.toml` and dogfoods `ah vm build`. SC6 closes the
+  loop with a public demo: `ah codex --sandbox vm --project-image
+  ah-macos-agent-harbor` runs codex against a freshly built Layer-3
+  image with stdout streamed back to the host terminal via QUIC.
+
+  Goal of the consolidated server:
+
+  - **One** long-lived `ah server start` process per OS user.
+  - Hosts REST/SSE (today's `ah daemon serve`), fleet QUIC (today's
+    `ah server start` access-point), AHR aggregation, the
+    `TaskManager` socket, the ACP UDS bridge, the tray-metrics SSE
+    endpoint.
+  - Auto-spawned by any first `ah` invocation that needs it (the
+    auto-daemonization machinery already proven by
+    [[file:Auto-Daemonization.md][Auto-Daemonization.md]] §_On-demand spawn_).
+  - Acts as the local **server** in the single-topology model; the
+    co-resident `ah server enrollment-agent` (LR1) is the **executor**
+    that enrolls with it the same way a cloud VM's executor enrolls
+    with a remote server. Two processes; clean responsibilities;
+    same shape locally and remotely.
+
+* Milestones
+
+** SC1: Author specs
+   :PROPERTIES:
+   :STATUS: complete
+   :spec_anchor: this plan + Project-VM-Recipes.md
+   :END:
+
+   Write the two missing specs that pin the consolidation contract
+   and the recipe-driven Layer-3 build pipeline. SC2-SC6 implement
+   what these specs describe.
+
+*** Deliverables
+    - [X] [[file:Project-VM-Recipes.md][specs/Public/Project-VM-Recipes.md]] — user-facing recipe
+      format + CLI surface + driver semantics + cache-key
+      composition + backend interaction notes.
+    - [X] [[file:AH-Server-Consolidation.plan.org][specs/Public/AH-Server-Consolidation.plan.org]] — this file.
+
+*** Verification
+    - test_name: spec_files_exist_and_are_non_empty
+      file: tests/ (companion unit test pattern, mirrors LR4's
+        `manual_validation_procedure_is_non_empty`)
+      description: |
+        REGRESSION TEST. Asserts `specs/Public/Project-VM-Recipes.md`
+        and `specs/Public/AH-Server-Consolidation.plan.org` are
+        present in the working tree and exceed a minimum byte count
+        (catches accidental truncation during merge / cherry-pick).
+      status: not-yet-implemented
+
+*** Key source files
+    - specs/Public/Project-VM-Recipes.md (NEW)
+    - specs/Public/AH-Server-Consolidation.plan.org (NEW; this file)
+
+** SC2: Consolidate REST + fleet QUIC into `ah server start`
+   :PROPERTIES:
+   :STATUS: pending
+   :spec_anchor: REST-Service/API.md §"Single-topology architecture" + Auto-Daemonization.md
+   :END:
+
+   Collapse `ah daemon` into `ah server start`. The unified `ah
+   server start` becomes the single long-lived host-level process
+   that all CLI commands auto-spawn. `ah daemon serve` and the
+   `ah webui` shim go away; the auto-daemonization machinery
+   (PID file discovery, socket cleanup, hot upgrade) moves into the
+   server's lifecycle. The `ah server enrollment-agent` daemon
+   (LR1) is unchanged and continues to be the per-host executor
+   that enrolls with the local server.
+
+*** Deliverables — code moves
+
+    - [ ] Move the lifecycle skeleton from `crates/ah-cli/src/daemon.rs`
+      into `crates/ah-cli/src/server/start.rs` (currently the
+      `AccessPointArgs::run` body in
+      `crates/ah-cli/src/agent/access_point.rs:1307`). Specifically
+      port:
+      - The `ServeArgs` REST flags (`--rest-host`, `--rest-port`,
+        `--no-rest`, `--webui-pid-file`, `--no-acp`, `--acp-sock`,
+        `--task-manager-sock`, `--no-recording`, `--recordings-dir`,
+        `--remote-server`, `--target-tokens-per-sec`,
+        `--idle-timeout`, `--pid-file`, `--control-sock`,
+        `--upgrade-from`, `--daemon-child`). Source:
+        `crates/ah-cli/src/daemon.rs:78-167`.
+      - The PID-file write + stale-detection + hot-upgrade dance
+        (`crates/ah-cli/src/daemon.rs:1080-1192`).
+      - The REST listener bind + Axum server construction
+        (`crates/ah-cli/src/daemon.rs:1211-1492`), including the
+        token-encryption-key wiring (`AH_TOKEN_ENCRYPTION_KEY_PATH`)
+        and the platform-bot token source plumbing
+        (`AH_PLATFORM_BOT_TOKEN_FILE` / `AH_PLATFORM_BOT_TOKEN`).
+      - The control socket / ACP UDS / task-manager UDS bind loop
+        (the `tokio::select!` accept-or-idle described in
+        [[file:Auto-Daemonization.md][Auto-Daemonization.md]] §_Activity and idle shutdown_).
+      - The legacy `webui.pid` shim writer (planned for removal
+        once the Electron GUI updates — see open questions).
+    - [ ] `crates/ah-cli/src/webui.rs` becomes a thin alias of
+      `ah server start` discovery: it ensures the unified server
+      is running and prints the REST URL. The current body
+      already does the discover-or-spawn handoff; only the
+      spawned argv changes from
+      `ah daemon serve --daemon-child` to
+      `ah server start --daemon-child --rest-host … --rest-port …`.
+      The `ah webui` subcommand itself is preserved for shell
+      muscle memory and for the Electron GUI's launch helper.
+
+*** Deliverables — `AppState` plumbing
+
+    LR3 created `crates/ah-rest-server/src/state.rs::AppState` with
+    a `vm_session_launcher` field; SC2 expands that to the full set
+    the consolidated server needs. Today's `AccessPointArgs::run`
+    constructs only a subset; today's `ah daemon serve` constructs
+    a different subset. The merge is:
+
+    - [ ] `tray_metrics: Option<Arc<TokenRateAggregator>>` (currently
+      daemon-only, see `crates/ah-rest-server/src/state.rs:1626`).
+    - [ ] `ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>`
+      (currently daemon-only,
+      `crates/ah-rest-server/src/state.rs:1618`).
+    - [ ] `task_context_files: Arc<TaskContextFileRegistry>`
+      (daemon-only,
+      `crates/ah-rest-server/src/state.rs:1633`).
+    - [ ] `editor_windows: Arc<EditorWindowRegistry>` (daemon-only).
+    - [ ] `channel_router` + `channel_store` + `data_key_manager`
+      + `platform_telegram_client` + `chat_*` (daemon-only;
+      these power the bot-manager surface).
+    - [ ] `sdk_tokens: Arc<SdkTokenIssuer>` (daemon-only).
+    - [ ] `voice_always_on` / `voice_calls` / `manager_thinking_assistants`
+      (daemon-only).
+    - [ ] `hosted_platform: Arc<HostedPlatformStore>` (daemon-only).
+    - [ ] `enrollment_service: Option<EnrollmentService>` (already
+      present in both; merge the two construction sites into a
+      single helper).
+    - [ ] `host_registry: Arc<DynamicHostRegistry>` (already shared
+      but the fleet-QUIC path mutates it; the consolidated server
+      uses the same Arc for both REST handlers and the
+      `fleet_listen` acceptor).
+    - [ ] `vm_session_launcher: Arc<dyn VmSessionLauncher>` (LR3
+      addition; on macOS the production wiring is
+      `TartVmSessionLauncher`).
+    - [ ] (NEW for SC4) `vm_recipe_driver: Arc<dyn RecipeDriver>` —
+      so `POST /api/v1/vm/build` (added in SC4) can dispatch a
+      build request without needing a separate CLI invocation.
+
+*** Deliverables — new flags on `ah server start`
+
+    Adds (or formalizes) the following flags on the existing
+    `AccessPointArgs`. None of these change the access-point's
+    fleet behaviour; they re-introduce the REST + daemon controls
+    the consolidated process needs.
+
+    | Flag                              | Default                              | Notes                                                                                                                        |
+    |-----------------------------------+--------------------------------------+------------------------------------------------------------------------------------------------------------------------------|
+    | =--rest-host=                     | =127.0.0.1=                          | Was =ServeArgs::rest_host=; honors =AH_REST_HOST=.                                                                           |
+    | =--rest-port=                     | first free from 3001                 | Was =ServeArgs::rest_port=; honors =AH_REST_PORT=.                                                                           |
+    | =--no-rest=                       | false                                | Disables the REST listener; useful for fleet-only deployments.                                                               |
+    | =--fleet-listen=                  | unset                                | EXISTING flag, retained verbatim (=AccessPointArgs::fleet_listen=).                                                          |
+    | =--idle-timeout=                  | 86400                                | Was =ServeArgs::idle_timeout_secs=; per [[file:Auto-Daemonization.md][Auto-Daemonization.md]] §_Memory footprint and idle strategy_. |
+    | =--pid-file=                      | platform default                     | Was =ServeArgs::pid_file=; default path moves (see below).                                                                   |
+    | =--control-sock=                  | platform default                     | Was =ServeArgs::control_sock=.                                                                                               |
+    | =--task-manager-sock=             | platform default                     | Was =ServeArgs::task_manager_sock=.                                                                                          |
+    | =--acp-sock=                      | =ah_acp_bridge::default_uds_path()=  | Was =ServeArgs::acp_sock=.                                                                                                   |
+    | =--no-acp=                        | false                                | Was =ServeArgs::no_acp=.                                                                                                     |
+    | =--no-recording=                  | false                                | Was =ServeArgs::no_recording=.                                                                                               |
+    | =--recordings-dir=                | =$data_dir/recordings=               | Was =ServeArgs::recordings_dir=.                                                                                             |
+    | =--remote-server=                 | unset                                | Was =ServeArgs::remote_server=.                                                                                              |
+    | =--target-tokens-per-sec=         | 0                                    | Was =ServeArgs::target_tokens_per_sec=.                                                                                      |
+    | =--daemon-child=                  | hidden                               | Was =ServeArgs::daemon_child=; signals that the process was auto-spawned and should attach to the log file.                  |
+    | =--upgrade-from=                  | hidden                               | Was =ServeArgs::upgrade_from=; hot-upgrade trigger.                                                                          |
+    | =--webui-pid-file=                | platform default (deprecated)        | Retained during the GUI deprecation window.                                                                                  |
+
+*** Deliverables — auto-daemonization handoff
+
+    - [ ] Every `ah` subcommand that today auto-spawns the daemon
+      (the CLI's `DaemonDiscovery` helper, the WebUI launcher, the
+      ACP client, the agent launchers via
+      `crates/ah-cli/src/agent/start.rs::run_vm_task`) auto-spawns
+      `ah server start --daemon-child --rest-host … --rest-port …`
+      instead of `ah daemon serve …`.
+    - [ ] The PID file moves to a server-centric path:
+      - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid`
+      - macOS: `~/Library/Application Support/agent-harbor/server.pid`
+      - Windows: `%LOCALAPPDATA%\agent-harbor\server.pid`
+      **The JSON contents of the PID file are UNCHANGED** —
+      they continue to match the schema defined in
+      [[file:Auto-Daemonization.md][Auto-Daemonization.md §_PID file schema_]] (PID,
+      port, version, start time, control-sock path, etc.). The
+      only thing that moves is the FILENAME, from `daemon.pid` to
+      `server.pid`. During the deprecation window (at least one
+      Electron GUI release) the server ALSO writes a
+      backward-compatible symlink at the legacy `daemon.pid`
+      path pointing at the new `server.pid` so the GUI's
+      existing PID-file discovery
+      ([[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] §_PID File and Port Discovery_)
+      continues to work without changes. The symlink is removed
+      in the same release that drops the `ah daemon serve`
+      alias (tracked as SC7).
+    - [ ] `ah_daemon::client::ensure_daemon_running` is renamed to
+      `ah_server::client::ensure_server_running` and its default
+      PID path / spawned argv updated. The old `ah_daemon` crate
+      becomes a thin re-export shim during the deprecation window
+      (keeps source-level compatibility with downstream callers
+      pulling the helper directly).
+    - [ ] `ah server enrollment-agent` LaunchAgent/LaunchDaemon
+      spawn is UNCHANGED. The enrollment-agent already runs as a
+      separate, supervised process (per LR1's
+      `MacosLaunchdActivator` / `LinuxSystemdActivator`); the
+      server consolidation does not touch the executor.
+
+*** Deliverables — tests to update
+
+    Every test that touches the daemon path must be migrated to
+    point at `ah server start`. Inventory (this is **not**
+    exhaustive — every test file matching `daemon_*.rs` under
+    `crates/ah-cli/tests/` needs review):
+
+    - `crates/ah-cli/tests/daemon_lifecycle.rs` — covers the
+      spawn / discover / shutdown cycle. Rewrite to spawn
+      `ah server start --daemon-child` and read the new PID-file
+      path.
+    - `crates/ah-cli/tests/daemon_discovery.rs` — same, plus the
+      stale-socket recovery path.
+    - `crates/ah-cli/tests/daemon_rest.rs` — REST-on-daemon
+      smoke. Points at `ah server start`; semantic content
+      unchanged.
+    - `crates/ah-cli/tests/daemon_recording.rs` — AHR sink
+      verification. Same migration.
+    - `crates/ah-cli/tests/daemon_rpc.rs` — control-socket RPC
+      smoke. Same migration.
+    - `crates/ah-cli/tests/daemon_reconnect.rs` — recorder
+      reconnect after daemon restart. Same migration.
+    - `crates/ah-cli/tests/daemon_metrics.rs` — tray metrics
+      SSE. Same migration.
+    - `crates/ah-cli/tests/daemon_upstream.rs` — AHR upstream
+      streaming. Same migration.
+    - `crates/ah-cli/tests/daemon_workspace.rs` — workspace
+      RPC. Same migration.
+    - `crates/ah-cli/tests/daemon_acp.rs` — ACP gateway
+      hosted by daemon. Same migration.
+    - `crates/ah-cli/tests/daemon_hot_upgrade_m3.rs` —
+      hot-upgrade machinery. Sensitive: the upgrade dance has
+      to keep working after the rename.
+    - `crates/ah-cli/tests/daemon_footprint.rs` — the RSS / FD /
+      thread budget test the Auto-Daemonization measurement task
+      uses. The thresholds may have to be re-baselined now that
+      the process also hosts the fleet-QUIC acceptor.
+    - `crates/ah-cli/tests/daemon_installed_version_activation.rs`
+      — version-activation handoff. Sensitive: ensures the
+      installed-version directory points at the new binary name.
+    - `crates/ah-cli/tests/acp_daemon_auto.rs` — the
+      auto-daemonize path the AccessPoint historically tested.
+    - `crates/ah-cli/tests/show_execution_remote_via_daemon.rs` —
+      remote show-execution path that walks the daemon's
+      forwarding logic.
+    - `crates/ah-cli/tests/cli_help_snapshots.rs` — clap help
+      output will change for `ah daemon` and `ah server start`;
+      snapshots need re-baselining.
+    - Every `crates/ah-rest-server/tests/*.rs` test that mocks
+      AppState — most are unaffected, but the dependency-injection
+      surface widens, so the `mock_dependencies.rs` helpers need
+      the new fields wired.
+    - The e2e suite at `crates/ah-harness-vm/tests/` — in
+      particular `live_e2e_session_via_lr3_image.rs` (LR4) — has
+      its MANUAL_VALIDATION_PROCEDURE that currently spells out
+      "the host daemon (`ah server start`) and the enrollment
+      daemon (`ah server enrollment-agent`) should auto-daemonize
+      per LR1" (lines 71-72). After SC2 this becomes literally
+      true, but the procedure's mention of the PID-file location
+      at `~/.local/state/agent-harbor/daemon/port` needs to be
+      updated to the new `server.pid` location.
+
+*** Deliverables — macOS launchd integration
+
+    Auto-daemonization continues to be the default — users who
+    install AH and run `ah <anything>` get the server spawned on
+    demand without touching launchd. The plists below are for
+    users who WANT the server supervised:
+
+    - [ ] `packaging/macos/com.agent-harbor.server.plist` (NEW)
+      — a LaunchAgent template (`~/Library/LaunchAgents/…`)
+      for workstation use. The installer (or `ah server install
+      --launch-at-login`) materializes the template with the
+      user's per-user paths (`PID file:
+      ~/Library/Application Support/agent-harbor/server.pid`,
+      logs under `~/Library/Logs/agent-harbor/`). The
+      ProgramArguments are `/usr/local/bin/ah server start
+      --daemon-child --rest-host 127.0.0.1 --pid-file …`. The
+      LaunchAgent is loaded at login; `RunAtLoad = true`,
+      `KeepAlive = { SuccessfulExit = false }`.
+    - [ ] `packaging/macos/com.agent-harbor.server.system.plist`
+      (NEW) — a LaunchDaemon variant (`/Library/LaunchDaemons/…`)
+      for SHARED servers (a Mac mini hosting AH for a small team,
+      a CI bastion). Runs as a dedicated `_ah-server` system
+      user (Packer-baked into the AH server-host image; OR
+      created by `ah server install --system`). Same
+      ProgramArguments shape; PID file at
+      `/Library/Application Support/agent-harbor/server.pid`.
+    - [ ] These plists sit ALONGSIDE the existing
+      `scripts/dev-vm/install-ah-enrollment-daemon.plist` LR1
+      ships for the enrollment-agent — two separate processes,
+      two separate plists, single-topology shape preserved.
+    - [ ] `ah server install [--launch-at-login | --system]`
+      subcommand (NEW; lives in `crates/ah-cli/src/server/install.rs`)
+      that materializes the right plist for the OS, copies it
+      into the right launchd directory, and `launchctl load`s
+      it. The corresponding `ah server uninstall` reverses the
+      operation. Both subcommands are no-ops on Linux and
+      Windows for now — the Linux systemd unit story is a
+      follow-up tracked separately.
+
+*** Deliverables — code to delete (and code to KEEP for one release)
+
+    - [ ] **`ah daemon serve` survives as a deprecation alias for
+      ONE release.** SC2 must NOT remove the subcommand outright,
+      because the hot-upgrade machinery
+      (`crates/ah-cli/src/daemon.rs:1116-1192`) spawns the successor
+      with `--daemon-child`. Across a release boundary an installed
+      OLD binary will spawn the NEW binary as `ah daemon serve
+      --daemon-child …`; if the NEW binary lacks the `ah daemon
+      serve` argv shape, the hot-upgrade rollup breaks and the
+      operator loses the running session. SC2 ships `ah daemon
+      serve` as a thin alias that:
+      1. Logs a one-line WARN at startup:
+         `ah daemon serve is deprecated; use ah server start. This
+         alias will be removed in the release AFTER <next-version>.`
+      2. Re-dispatches the argv to `ah server start` (passing the
+         daemon flags through verbatim).
+      3. Continues to honour `--daemon-child` and `--upgrade-from`
+         so the hot-upgrade dance keeps working both directions
+         (new spawning old, old spawning new).
+      The alias removal is tracked as a deliverable in a future
+      milestone (SC7, deferred — see §_Out of scope_ at the bottom
+      of this file). SC2's deliverable is "alias present + warn"
+      not "alias removed".
+    - [ ] `ah daemon` clap subcommand structure
+      (`crates/ah-cli/src/lib.rs:212`, `crates/ah-cli/src/main.rs:269`)
+      is RETAINED (per the alias rule above) but `serve` becomes
+      the only surviving sub-sub-command; other `ah daemon
+      {status,stop,…}` shims migrate to `ah server`.
+    - [ ] `crates/ah-cli/src/daemon.rs` is REDUCED, not deleted.
+      The `ServeArgs` struct + hot-upgrade dance + footprint
+      subcommand move under `crates/ah-cli/src/server/`; what
+      remains in `daemon.rs` is the thin alias shim that
+      re-dispatches `ah daemon serve` to `ah server start`. The
+      file goes away in the release AFTER the alias is removed.
+    - [ ] `crates/ah-daemon/` references that no longer compile
+      after the rename. The crate itself stays (it owns the
+      pidfile + client + recorder helpers), but it should be
+      re-named to `ah-server-host` (or similar) in a follow-up to
+      reflect that it's no longer "the daemon crate". Out of
+      scope for SC2; tracked as a follow-up.
+    - [ ] The legacy `webui.pid` shim, once the Electron GUI
+      ships a release that reads `server.pid` directly. The
+      deprecation window is *at least* one Electron release;
+      SC2 retains the shim, a later SC follow-up removes it.
+
+*** Verification
+
+    - test_name: ah_server_start_replaces_ah_daemon
+      file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
+      description: |
+        INTEGRATION TEST. Spawn `ah server start --daemon-child
+        --pid-file <tmp>/server.pid --control-sock <tmp>/control
+        --rest-port 0 --no-acp --no-recording --idle-timeout 30`.
+        Assert: (1) PID file appears within the discovery budget,
+        (2) the file contains `rest.port != 0` so a free port was
+        allocated, (3) GET /api/v1/health returns 200, (4) the
+        process exits cleanly on SIGTERM and the PID file is
+        unlinked.
+      status: not-yet-implemented
+
+    - test_name: ah_daemon_serve_alias_warns_and_redispatches
+      file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
+      description: |
+        REGRESSION TEST. `ah daemon serve …` (with the daemon
+        flags from the legacy `ServeArgs` shape) still works
+        during the deprecation window: the process exits 0 (not
+        non-zero), serves REST + control-sock + ACP exactly as
+        `ah server start …` would, AND the stderr contains the
+        line `ah daemon serve is deprecated; use ah server
+        start.` This is the I1 invariant — hot-upgrade across a
+        release boundary that spawns the new binary as `ah
+        daemon serve --daemon-child` MUST still produce a
+        running consolidated server, not a hard error.
+      status: not-yet-implemented
+
+    - test_name: pid_file_lives_at_server_pid
+      file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
+      description: |
+        REGRESSION TEST. Default-flag `ah server start` writes its
+        PID file at the platform's `…/agent-harbor/server.pid`
+        path (not `daemon.pid`). The JSON CONTENTS of the file
+        match the schema in Auto-Daemonization.md §_PID file
+        schema_ verbatim. The legacy `daemon.pid` symlink is
+        also written and points at the new file during the
+        deprecation window.
+      status: not-yet-implemented
+
+    - test_name: server_lifecycle_smoke
+      file: crates/ah-cli/tests/server_lifecycle_smoke.rs (NEW)
+      description: |
+        REGRESSION TEST. Replaces the per-feature `daemon_*.rs`
+        migration cluster with a single smoke test covering the
+        spawn → REST hit → control-sock RPC → graceful
+        shutdown cycle. The per-feature daemon tests (REST,
+        recording, RPC, ACP, footprint, hot-upgrade) migrate
+        ONE AT A TIME from `crates/ah-cli/tests/daemon_*.rs`
+        into `crates/ah-cli/tests/server_*.rs` as their
+        respective code-move PRs land; the smoke test gates
+        that the binary itself works after every step.
+      status: not-yet-implemented
+
+    - test_name: macos_launchd_plists_install_and_uninstall
+      file: crates/ah-cli/tests/server_launchd_install.rs (NEW)
+      description: |
+        REGRESSION TEST (macOS only;
+        `#[cfg(target_os = "macos")]`). `ah server install
+        --launch-at-login` materializes
+        `~/Library/LaunchAgents/com.agent-harbor.server.plist`,
+        `launchctl list` shows it loaded, and a follow-up
+        `ah server uninstall` removes both the plist and the
+        loaded launchd job. The `--system` variant has a
+        parallel assertion against `/Library/LaunchDaemons/`
+        when the test is run as root.
+      status: not-yet-implemented
+
+*** Open scope cuts
+
+    - The full migration of *every* `crates/ah-cli/tests/daemon_*.rs`
+      file is a long tail; SC2 may land in a series of PRs, each
+      migrating a related cluster of tests. The single
+      `server_consolidation_smoke.rs` test gates that the binary
+      itself works; the per-feature daemon tests can migrate one
+      at a time.
+    - The `webui.pid` shim removal is deliberately punted (see
+      [[file:Auto-Daemonization.md][Auto-Daemonization.md]] open question 1).
+    - **`ah daemon serve` alias removal + `daemon.pid` symlink
+      removal are punted to SC7** (a deferred follow-up
+      milestone, not enumerated above). Rationale: the alias and
+      the symlink exist precisely so hot-upgrade across a
+      release boundary keeps working in both directions; we
+      can only remove them after at least one full release has
+      shipped with the new shape so no still-running predecessor
+      tries to spawn the alias. SC7's deliverables are (a)
+      delete the alias clap shim from `daemon.rs`, (b) stop
+      writing the `daemon.pid` symlink, (c) delete the
+      `daemon.rs` file outright, (d) survey for any remaining
+      external readers and migrate them. Tracked separately so
+      it doesn't block the SC2 → SC6 chain.
+
+** SC3: Verify LR4 end-to-end after consolidation
+   :PROPERTIES:
+   :STATUS: pending
+   :spec_anchor: Legacy-Retirement-Integration.plan.org §LR4
+   :END:
+
+   LR4 marked the live e2e test as `#[ignore]`d because CI lacked a
+   Tart-capable worker. The SC2 rename changes the process names
+   the procedure invokes, so SC3 refreshes the procedure and gates
+   a `--features=real-tart` CI lane on the same harness.
+
+*** Deliverables
+    - [ ] Update `MANUAL_VALIDATION_PROCEDURE` in
+      `crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs`:
+      replace every mention of `ah daemon` with `ah server start`,
+      replace the `daemon.pid` PID-file path with `server.pid`,
+      and add a step that confirms no `ah daemon` process is
+      running before the test starts (catches operators who still
+      have a stale legacy daemon hanging around).
+    - [ ] Un-`#[ignore]` the test behind a `real-tart` feature
+      gate: `#[cfg_attr(not(feature = "real-tart"), ignore)]`. The
+      default build skips it (CI is unchanged); a Tart-capable
+      worker opting in runs it.
+    - [ ] Add a new CI lane (manual-trigger or `workflow_dispatch`)
+      in `.github/workflows/macos-tart-e2e.yml` (NEW) that spins up
+      the lane on a self-hosted macOS runner with `tart` installed
+      and runs `cargo nextest run --features=real-tart -p
+      ah-harness-vm live_e2e_session_runs_in_new_vm`.
+
+*** Verification
+    - test_name: live_e2e_session_runs_in_new_vm (un-ignored under real-tart)
+      file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
+      description: |
+        Same harness as LR4 but with the new server name + PID-file
+        path. Verifies the LR4 contract still holds end-to-end
+        after the SC2 rename.
+      status: not-yet-implemented
+
+    - test_name: manual_validation_procedure_is_non_empty
+      file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
+      description: |
+        Companion unit test from LR4; still pins the procedure
+        non-empty. After SC3 the procedure mentions `ah server
+        start` instead of `ah daemon`; the assertion is otherwise
+        unchanged.
+      status: passing (after the procedure update)
+
+*** Key source files
+    - crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
+    - .github/workflows/macos-tart-e2e.yml (NEW)
+
+** SC4: Implement `ah-vm-recipe` crate + `ah vm` recipe CLI surface
+   :PROPERTIES:
+   :STATUS: pending
+   :spec_anchor: Project-VM-Recipes.md
+   :END:
+
+   Build the crate and the CLI subcommands the recipe spec describes.
+
+*** Deliverables — crate layout
+
+    - [ ] `crates/ah-vm-recipe/` (NEW). Modules:
+      - `src/lib.rs` — public API: `Recipe`, `RecipeDriver`,
+        `BuildOutcome`, `CacheKey`. Re-exports schema types.
+      - `src/schema.rs` — serde-derived types matching the TOML
+        format in [[file:Project-VM-Recipes.md][Project-VM-Recipes.md §_Recipe file format_]].
+        Validates that `output_image_pattern` substitutions
+        resolve, family identifiers are known, and stage names
+        are unique. Returns errors with line/column when possible
+        (via `toml::de::Error::span`).
+      - `src/driver.rs` — the `RecipeDriver` trait + the
+        `StandardRecipeDriver` impl. Per-backend pieces (Tart,
+        Lima, QEMU, KubeVirt) live behind a `BackendAdapter`
+        trait so unit tests can use the in-memory mock from
+        `ah_vm::mock::MockVmOrchestrator`.
+      - `src/cache.rs` — cache-key composition per
+        [[file:Project-VM-Recipes.md][Project-VM-Recipes.md §_Cache key composition_]] and the
+        local cache index (sha256 → image-name mapping under
+        `${data_dir}/agent-harbor/vm-recipe-cache/index.json`).
+      - `src/glob.rs` — helper around `globwalk` that produces a
+        deterministic sorted `(path, blob-sha256)` list for a
+        glob set.
+      - `src/share.rs` — backend-agnostic representation of a
+        host-side directory mounted into the build VM; the
+        `BackendAdapter` is responsible for translating to
+        `tart --dir`, Lima `mounts:`, etc.
+
+*** Deliverables — extend `VmOrchestrator`, do NOT introduce a parallel trait
+
+    The existing `ah_vm::VmOrchestrator` trait
+    (`crates/ah-vm/src/orchestrator.rs`) already covers VM CRUD +
+    start/stop + snapshot AND accepts a `mounts: Vec<VmMount>`
+    field on `VmCreateOptions` (with per-mount `ReadOnly` /
+    `ReadWrite` modes). Earlier drafts of this milestone
+    proposed a new `RecipeBackend` trait alongside
+    `VmOrchestrator`; that has been ROLLED BACK after spec
+    review (2026-06-12). Reason: a parallel hierarchy would
+    duplicate `create_vm` + `start_vm` + `stop_vm` + mounts and
+    leave the recipe driver to keep two parallel
+    implementations in sync. The `ah-vm-recipe` crate is a
+    *driver* on top of `VmOrchestrator`, not a parallel
+    backend tree.
+
+    The handful of operations the recipe driver needs beyond
+    today's `VmOrchestrator` surface are added as DEFAULT
+    methods on `VmOrchestrator` itself (so backends that don't
+    implement them return `Err(NotAvailable)` and recipe
+    execution on those backends fails clearly):
+
+    - **`finalize_as_image`** — turn a stopped VM into a
+      named, content-addressed image. Tart: the stopped VM is
+      itself the image; Lima: `limactl save`; QEMU: `qemu-img
+      convert -O qcow2`; KubeVirt: `VirtualMachineExport` of
+      the underlying DataVolume.
+    - **`suspend_to_image`** — produce the `-running` variant
+      (Tart `tart suspend`; QEMU `virsh save`; Lima + KubeVirt:
+      `Err(NotAvailable)` per the §_Interaction with backends_
+      table in [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]]).
+    - **`image_digest`** — return the backend-native content
+      digest of a named image (Tart `digest`, qcow2 file sha256,
+      OCI manifest digest). Used by the recipe driver to fill
+      cache-key field 1 (the base-image digest) per
+      [[file:Project-VM-Recipes.md][Project-VM-Recipes.md §_Cache key composition_]].
+    - **`self_digest`** (NEW on the `ah` binary, NOT on the
+      trait) — returns the SHA-256 of the running `ah` binary's
+      own content; used by the recipe driver to fill cache-key
+      field 4. Implementation: `ah --self-digest` reads
+      `/proc/self/exe` (Linux), the result of
+      `_NSGetExecutablePath` (macOS), or `GetModuleFileName`
+      (Windows), hashes it, and prints the hex digest.
+
+    Per-backend adapters in `ah-vm/src/backends/{tart,lima,qemu_kvm,kubevirt}.rs`
+    gain implementations of `finalize_as_image` +
+    `image_digest`, and optionally `suspend_to_image`. The
+    `ah-vm-recipe` crate then composes those primitives into
+    the per-stage cache lookup + clone + boot + shares + stages
+    + finalize sequence described in
+    [[file:Project-VM-Recipes.md][Project-VM-Recipes.md §_Build driver semantics_]].
+
+*** Deliverables — CLI command tree
+
+    - [ ] `crates/ah-cli/src/vm/recipe.rs` (NEW) — clap
+      subcommand wrappers for `build`, `rebuild`, `shell`,
+      `import`, `gc`, `promote`, `inspect`, `push`. Hooks into
+      the existing `VmCommands` enum in
+      `crates/ah-cli/src/vm/mod.rs:88` as new variants. `build`
+      gains the `--from-stage <NAME>` flag for selective
+      cache invalidation.
+    - [ ] `ah --self-digest` top-level flag (NEW). Required by
+      the recipe driver's cache-key composition
+      ([[file:Project-VM-Recipes.md][Project-VM-Recipes.md §_Cache key composition_]] field
+      4). The flag prints a hex SHA-256 of the running `ah`
+      binary's content to stdout and exits 0. Implementation
+      reads `/proc/self/exe` (Linux), the result of
+      `_NSGetExecutablePath` (macOS), or `GetModuleFileName`
+      (Windows). On a binary that cannot be self-located the
+      flag exits 0 with the literal `unknown` and a non-zero
+      stderr warning; the recipe driver falls back to the
+      legacy `env!("CARGO_PKG_VERSION")` literal and warns the
+      user.
+    - [ ] `ah vm build` ergonomic helpers:
+      - Recipe discovery (walk up from cwd to find
+        `.ah/vm-recipe.toml`).
+      - Backend auto-selection from `base.family` when
+        `--backend` is omitted.
+      - Progress streaming with per-stage prefixes.
+      - On failure: pretty-print the failed stage's tail-50
+        lines + the `ssh admin@<ip>` invocation to re-enter the
+        retained VM when `--keep-on-failure` is set.
+    - [ ] `ah vm gc` honours the recipe's `[output].retention` by
+      default; flag overrides apply per invocation.
+    - [ ] `ah vm inspect` reads the image's embedded metadata
+      (cache key + recipe TOML + base lineage), falling back to
+      the local cache index when the image is unreadable for
+      metadata.
+    - [ ] `ah vm push` delegates to the
+      [[file:Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md §5]] `build_image` op (URL
+      import, per-tenant import, or pre-published) based on the
+      destination registry's capabilities.
+
+*** Deliverables — tests
+
+    - [ ] `crates/ah-vm-recipe/tests/schema_parse.rs` — full TOML
+      round-trip + line/column error reporting on bad input.
+    - [ ] `crates/ah-vm-recipe/tests/cache_key.rs` — same recipe
+      + same scripts + same inputs ⇒ same cache key; mutating
+      any single input perturbs the key. Specifically asserts
+      that swapping the base-image content (same alias name,
+      different digest) DOES perturb the key, and that swapping
+      the `ah` binary (same `CARGO_PKG_VERSION`, different
+      `--self-digest`) DOES perturb the key.
+    - [ ] `crates/ah-vm-recipe/tests/only_if_gating.rs` — a
+      recipe with `only_if = "platform == \"linux\""` evaluated
+      under a `macos` context skips the stage; the stage's
+      `cache_key_inputs` contribute NOTHING to the cache key;
+      switching the context to `linux` includes them and yields
+      a different key.
+    - [ ] `crates/ah-vm-recipe/tests/secret_hygiene.rs` — a
+      recipe whose `[[stage.secret]].host_env = "FAKE_SECRET"`
+      is run with `FAKE_SECRET=hunter2`; the test asserts the
+      literal `hunter2` does NOT appear in (a) the computed
+      cache-key byte stream, (b) the `build-report.json`
+      written next to the cache entry, (c) the final image's
+      embedded recipe metadata, (d) any tempfile remaining on
+      the host or in the simulated VM after the build
+      completes.
+    - [ ] `crates/ah-vm-recipe/tests/driver_dryrun.rs` — drives
+      a `StandardRecipeDriver` against a `MockBackendAdapter`
+      that records calls; asserts the sequence matches
+      [[file:Project-VM-Recipes.md][Project-VM-Recipes.md §_Build driver semantics_]] (cache
+      lookup → clone → boot → shares → stages → shutdown →
+      finalize → tag).
+    - [ ] `crates/ah-vm-recipe/tests/retention_gc.rs` — fixture
+      with N images, varying ages; assert `apply_retention(keep_count
+      = K, keep_for = D)` deletes the right set.
+    - [ ] `crates/ah-cli/tests/cli_vm_recipe.rs` (NEW) — happy-path
+      `ah vm build` against the mock backend producing a
+      synthesized "image", then `ah vm list` / `ah vm inspect`
+      / `ah vm gc --dry-run`.
+
+*** Verification
+    - test_name: standard_recipe_driver_obeys_spec_sequence
+      file: crates/ah-vm-recipe/tests/driver_dryrun.rs (NEW)
+      description: |
+        See above — recorded-call assertion against the §6
+        sequence.
+      status: not-yet-implemented
+
+    - test_name: recipe_only_if_skips_stages_and_cache_key
+      file: crates/ah-vm-recipe/tests/only_if_gating.rs (NEW)
+      description: |
+        See §_Deliverables — tests_ above. Verifies the gating
+        + cache-key-omission contract for `only_if`.
+      status: not-yet-implemented
+
+    - test_name: recipe_secrets_never_leak_into_image
+      file: crates/ah-vm-recipe/tests/secret_hygiene.rs (NEW)
+      description: |
+        See §_Deliverables — tests_ above. Verifies the
+        end-to-end hygiene contract for `[[stage.secret]]` +
+        `[[stage.host_file]]` (no leak into cache key, report,
+        image metadata, or surviving tempfile).
+      status: not-yet-implemented
+
+    - test_name: ah_self_digest_subcommand_is_stable
+      file: crates/ah-cli/tests/ah_self_digest.rs (NEW)
+      description: |
+        REGRESSION TEST. `ah --self-digest` prints a 64-char
+        hex SHA-256 to stdout and exits 0. The digest is
+        stable across two consecutive invocations of the same
+        binary. Required by the recipe driver's cache-key
+        composition (Project-VM-Recipes.md §_Cache key
+        composition_ field 4).
+      status: not-yet-implemented
+
+    - test_name: cli_ah_vm_build_happy_path
+      file: crates/ah-cli/tests/cli_vm_recipe.rs (NEW)
+      description: |
+        See above — end-to-end CLI invocation against the mock
+        backend.
+      status: not-yet-implemented
+
+*** Key source files
+    - crates/ah-vm-recipe/ (NEW crate)
+    - crates/ah-cli/src/vm/recipe.rs (NEW)
+    - crates/ah-cli/src/vm/mod.rs (extend `VmCommands`)
+    - crates/ah-vm/src/orchestrator.rs (extend the existing
+      `VmOrchestrator` trait with default-`NotAvailable`
+      methods for `finalize_as_image`, `suspend_to_image`,
+      `image_digest`; per the I7 resolution above)
+    - crates/ah-vm/src/backends/{tart,lima,qemu_kvm,kubevirt}.rs
+      (override the new `VmOrchestrator` methods per the
+      §_Interaction with backends_ status table in
+      Project-VM-Recipes.md)
+    - crates/ah-cli/src/main.rs (add the `--self-digest`
+      top-level flag)
+
+** SC5: Author agent-harbor's `.ah/vm-recipe.toml` + dogfood
+   :PROPERTIES:
+   :STATUS: pending
+   :spec_anchor: Project-VM-Recipes.md §_Complete example: agent-harbor_
+   :END:
+
+   With SC4 in place, agent-harbor uses its own framework. The
+   existing `scripts/dev-vm/stage2-project.sh` becomes a stage
+   script invoked by the recipe; `m7-dogfood.sh` is retired.
+
+*** Deliverables
+    - [ ] `.ah/vm-recipe.toml` at the repo root. Stages:
+      - `bootstrap-from-host-share` — invokes
+        `scripts/dev-vm/stage2-project.sh` verbatim (clone repo
+        from host share + submodule init + nix devshell warmup).
+      - `nix-develop-warmup` — `nix develop --command true` to
+        ensure the closure is fully resident.
+      - `cargo-build-tests` — `cargo build --workspace --tests
+        --locked` in the nix shell.
+      - `fskit-extension-setup` — `just
+        deploy-fskit-extension-dev` + `open /Applications/Agent
+        Harbor.app` to trigger pluginkit registration.
+    - [ ] Adapt `scripts/dev-vm/stage2-project.sh` to accept the
+      driver-provided env (`AH_VM_BUILD_VM`, `AH_VM_BUILD_IP`)
+      instead of positional `WORK_VM IP` argv. Backwards-
+      compatible via a thin argv-or-env shim so the historical
+      `bash stage2-project.sh <vm> <ip>` invocation still works.
+    - [ ] Output: `ah-macos-agent-harbor` (Tart only; the recipe's
+      `base.family` is `macos-tahoe`). Lima / QEMU support lands
+      with a separate Linux-base agent-harbor recipe variant
+      under `.ah/vm-recipes/agent-harbor-linux.toml` once an AH
+      Linux base image exists.
+    - [ ] Retire `scripts/dev-vm/m7-dogfood.sh` once `ah vm build`
+      reproduces its behaviour end-to-end. Keep the script for
+      one release cycle as a "legacy entry point" that just
+      `exec`s `ah vm build .ah/vm-recipe.toml`.
+
+*** Verification
+    - test_name: agent_harbor_recipe_parses_and_keys
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs (NEW)
+      description: |
+        REGRESSION TEST. Reads `.ah/vm-recipe.toml` from the repo
+        root, asserts it parses, asserts the cache key is stable
+        across runs.
+      status: not-yet-implemented
+
+    - test_name: dogfood_image_boots_and_runs_nix_develop_check
+      file: crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs
+        (NEW; `#[cfg_attr(not(feature = "real-tart"), ignore)]`)
+      description: |
+        LIVE TEST. Runs `ah vm build` against the dogfood recipe,
+        boots the resulting image, runs `nix develop -c just
+        check` inside, asserts exit 0. Mirrors LR4's manual
+        validation procedure but exercises the recipe path
+        end-to-end. Companion `manual_dogfood_procedure_is_non_empty`
+        unit test pins the procedure text.
+      status: not-yet-implemented
+
+*** Key source files
+    - .ah/vm-recipe.toml (NEW)
+    - scripts/dev-vm/stage2-project.sh (argv-or-env shim)
+    - scripts/dev-vm/m7-dogfood.sh (replaced with `exec ah vm build`)
+    - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs (NEW)
+    - crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs (NEW)
+
+** SC6: Public demo — `ah codex --sandbox vm --project-image ah-macos-agent-harbor`
+   :PROPERTIES:
+   :STATUS: pending
+   :spec_anchor: Project-VM-Recipes.md §_Auto-build on session launch_ + LR4 + REST-Service/API.md §"Single-topology architecture"
+   :END:
+
+   With SC2 + SC4 + SC5 in place, demonstrate the full loop end-to-
+   end: a freshly built Layer-3 image runs codex with stdout
+   streamed back to the host terminal and the AHR record landing
+   on the host server.
+
+*** Deliverables
+    - [ ] Wire `--project-image <NAME[:TAG]>` selection into the
+      launcher (`crates/ah-cli/src/agent/start.rs::run_vm_task`).
+      Selection precedence: explicit flag > recipe-derived
+      auto-discovery > prompt-the-user.
+    - [ ] Mount the host's repo workspace into the VM via a
+      virtio-fs share named `workspace`. The in-VM agent runs
+      with `--cwd /Volumes/My\ Shared\ Files/workspace`. This is
+      the same share primitive `[[stage.share]]` uses at build
+      time; reusing the driver's share-mounting helper avoids a
+      separate implementation.
+    - [ ] Confirm codex executes a trivial prompt against the
+      in-VM checkout. Test prompt: `echo hi from inside the VM`;
+      expected stdout contains the literal `hi from inside the
+      VM` (mirrors LR4's expected outcome).
+    - [ ] Stream codex's stdout back to the host terminal via
+      the QUIC `ExecuteAgent` dispatcher
+      (`QuicExecuteAgentDispatcher`, landed in LR4). The dispatcher
+      already forwards `AgentExitPayload.stdout`; the demo
+      verifies the byte stream is intact.
+    - [ ] Verify the AHR record for the session lands on the
+      host's local server (the consolidated `ah server start`
+      from SC2). Read it back with `ah session show <id>` from
+      the host.
+    - [ ] Document the procedure in
+      `docs/demos/codex-in-vm-via-recipe.md` (NEW), with the
+      exact shell invocations + expected output snippets.
+
+*** Verification
+    - test_name: codex_in_vm_against_recipe_image
+      file: crates/ah-harness-vm/tests/codex_in_vm_demo.rs
+        (NEW; `#[cfg_attr(not(feature = "real-tart"), ignore)]`)
+      description: |
+        LIVE TEST. Prerequisite: `ah vm build` has produced
+        `ah-macos-agent-harbor:latest`. Invokes `ah codex
+        --sandbox vm --project-image ah-macos-agent-harbor
+        --prompt "echo hi from inside the VM" --cwd …`. Asserts
+        (1) exit 0, (2) stdout contains the literal, (3)
+        `ah session show <id>` on the host returns a non-empty
+        AHR record. Companion `manual_codex_demo_procedure_is_non_empty`
+        pins the procedure text.
+      status: not-yet-implemented
+
+*** Key source files
+    - crates/ah-cli/src/agent/start.rs (`--project-image` wiring)
+    - crates/ah-cli/src/agent/vm_provisioning.rs (re-use the
+      share-mounting helper from `ah-vm-recipe`)
+    - docs/demos/codex-in-vm-via-recipe.md (NEW)
+    - crates/ah-harness-vm/tests/codex_in_vm_demo.rs (NEW)
+
+* Tests
+  :PROPERTIES:
+  :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
+    table conventions; one row per verification test per milestone.
+  :END:
+
+  Genuinely NEW tests are listed below. The per-test migrations
+  of the existing `crates/ah-cli/tests/daemon_*.rs` files
+  (lifecycle, rest, recording, hot_upgrade, footprint, …) are
+  inventoried inside the SC2 body under §_Deliverables — tests
+  to update_; they are renames + path edits rather than new
+  test assets, so they do not get their own LR4-style rows here.
+
+  | Milestone | Test name                                       | File path                                                              | Status              |
+  |-----------+-------------------------------------------------+------------------------------------------------------------------------+---------------------|
+  | SC1       | spec_files_exist_and_are_non_empty              | tests/spec_files_present.rs                                            | not-yet-implemented |
+  | SC2       | ah_server_start_replaces_ah_daemon              | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
+  | SC2       | ah_daemon_serve_alias_warns_and_redispatches    | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
+  | SC2       | pid_file_lives_at_server_pid                    | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
+  | SC2       | server_lifecycle_smoke                          | crates/ah-cli/tests/server_lifecycle_smoke.rs                          | not-yet-implemented |
+  | SC2       | macos_launchd_plists_install_and_uninstall      | crates/ah-cli/tests/server_launchd_install.rs                          | not-yet-implemented |
+  | SC3       | live_e2e_session_runs_in_new_vm (real-tart)     | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | not-yet-implemented |
+  | SC3       | manual_validation_procedure_is_non_empty        | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | not-yet-implemented |
+  | SC4       | standard_recipe_driver_obeys_spec_sequence      | crates/ah-vm-recipe/tests/driver_dryrun.rs                             | not-yet-implemented |
+  | SC4       | recipe_schema_parse_roundtrip                   | crates/ah-vm-recipe/tests/schema_parse.rs                              | not-yet-implemented |
+  | SC4       | recipe_cache_key_is_stable_and_sensitive        | crates/ah-vm-recipe/tests/cache_key.rs                                 | not-yet-implemented |
+  | SC4       | recipe_only_if_skips_stages_and_cache_key       | crates/ah-vm-recipe/tests/only_if_gating.rs                            | not-yet-implemented |
+  | SC4       | recipe_secrets_never_leak_into_image            | crates/ah-vm-recipe/tests/secret_hygiene.rs                            | not-yet-implemented |
+  | SC4       | retention_gc_keeps_correct_set                  | crates/ah-vm-recipe/tests/retention_gc.rs                              | not-yet-implemented |
+  | SC4       | cli_ah_vm_build_happy_path                      | crates/ah-cli/tests/cli_vm_recipe.rs                                   | not-yet-implemented |
+  | SC4       | ah_self_digest_subcommand_is_stable             | crates/ah-cli/tests/ah_self_digest.rs                                  | not-yet-implemented |
+  | SC5       | agent_harbor_recipe_parses_and_keys             | crates/ah-vm-recipe/tests/agent_harbor_recipe.rs                       | not-yet-implemented |
+  | SC5       | dogfood_image_boots_and_runs_nix_develop_check  | crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs                       | not-yet-implemented |
+  | SC6       | codex_in_vm_against_recipe_image                | crates/ah-harness-vm/tests/codex_in_vm_demo.rs                         | not-yet-implemented |
+
+* Open questions
+
+  These are honest uncertainties surfaced while reading the source
+  before drafting this plan. They are flags for the main loop /
+  reviewer; the answers are not blocking SC1 but should be
+  resolved before or during SC2.
+
+  1. **Splitting `crates/ah-cli/src/daemon.rs` (~2200 lines) into
+     smaller modules before SC2 lands.** The file is monolithic
+     today: clap structs, hot-upgrade dance, PID-file write,
+     control-socket bind, REST listener bind, token-encryption-key
+     wiring, platform-bot token wiring, ACP listener bind,
+     task-manager listener bind, recording aggregator construction,
+     and the activate-installed-version subcommand all live
+     together. Moving the body into `crates/ah-cli/src/server/`
+     in one PR produces an unreviewable diff. Suggested
+     pre-factor: split `daemon.rs` into
+     `crates/ah-cli/src/daemon/{args.rs,serve.rs,upgrade.rs,
+     activate.rs,status.rs,footprint.rs}` *first*, in a no-op
+     refactor PR; then SC2 moves the `serve.rs` content into
+     `crates/ah-cli/src/server/start.rs` with a much smaller
+     diff.
+
+  2. **Token-encryption-key path.** The daemon currently honors
+     `AH_TOKEN_ENCRYPTION_KEY_PATH` for the M1 TokenCipher
+     (encrypts bot tokens at rest in the channels DB,
+     `crates/ah-cli/src/daemon.rs:1254-1265`). After SC2 the
+     consolidated server reads the same env var. Question: does
+     the access-point's existing fleet identity (the
+     `--fleet-identity` flag set in
+     `crates/ah-cli/src/agent/access_point.rs:1274-1279`)
+     conflict with the per-tenant DEK path? Both ultimately
+     touch `crates/ah-bot-manager/src/...::TenantDataKeyManager`;
+     confirm the two key sources are independent.
+
+  3. **AH lib loader (`ah_lib_loader::AhLib`) currently constructed
+     in CLI commands that need workflow templates** (e.g.
+     `crates/ah-cli/src/spec.rs`, `crates/ah-cli/src/review.rs`).
+     The consolidated server doesn't currently load this; the
+     loader is a per-CLI-invocation thing. Question: when the
+     server becomes the single owner of session orchestration
+     (post-Auto-Daemonization), should the loader move into the
+     server's AppState? Out of scope for SC2 but worth flagging:
+     the answer affects whether `ah spec apply` becomes a thin
+     RPC to the server or stays a CLI-resident workflow.
+
+  4. **ACP socket sharing.** Today both `ah daemon serve` and
+     `ah acp server` bind the ACP UDS at
+     `ah_acp_bridge::default_uds_path()`. The daemon's `--no-acp`
+     flag exists precisely so a separate `ah acp server` can own
+     the socket when the daemon is up. After SC2, the consolidated
+     server owns the socket by default; `ah acp server` becomes a
+     thin discovery+attach helper. Question: which test surface
+     covers the "user explicitly wants the standalone `ah acp
+     server` for an IDE that doesn't speak the server's wider
+     control protocol"? Likely
+     `crates/ah-cli/tests/acp_full_relay.rs`; verify before
+     deleting any ACP-only test fixtures.
+
+  5. **`--upgrade-from` semantics under the new name.** The
+     hot-upgrade dance (`crates/ah-cli/src/daemon.rs:1116-1192`
+     orchestrating the successor + draining the predecessor) is
+     exercised by `daemon_hot_upgrade_m3.rs`. Renaming the binary
+     doesn't change the protocol, but it does change the argv the
+     successor uses to spawn itself. Confirm the
+     `ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT` budget
+     is still appropriate for the larger consolidated process —
+     the server's cold start now also runs the fleet-QUIC
+     listener bind + executor presence registry migration, both of
+     which add measurable time. If the test starts flaking,
+     re-baseline the timeout BEFORE relaxing the test.
+
+  6. **Legacy `webui.pid` deprecation window.** The Electron GUI
+     code reads `webui.pid` ([[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] §_PID
+     File and Port Discovery_) and `daemon.pid` (via the
+     auto-daemonization spec). Question: are there other
+     external readers (Electron, Tier-1 launcher, IDE plugins)
+     we need to coordinate with before the shim goes? Survey
+     before SC2 lands; punt removal to a follow-up PR.
+
+  7. **macOS LaunchAgent / LaunchDaemon plists for the
+     consolidated server.** RESOLVED (2026-06-12, spec review):
+     SC2 SHIPS plists for the consolidated server. Rationale: the
+     consolidated `ah server start` binds a long-lived QUIC port
+     (fleet-listen), and a service supervisor is the natural
+     owner of a port-bound socket; auto-daemonization on first
+     CLI use remains the default, but the plist path is needed
+     for workstations that boot to the AH GUI (server should
+     start at login) and for shared servers (server should start
+     at boot regardless of any interactive `ah` invocation).
+     Both variants are SC2 deliverables (see §_Deliverables —
+     macOS launchd integration_ below).
+
+* References
+
+  - [[file:REST-Service/API.md][REST-Service/API.md]] §"Single-topology architecture: persistent
+    executor + server" — the architectural simplification this
+    track materializes.
+  - [[file:Auto-Daemonization.md][Auto-Daemonization.md]] — the unified-daemon design SC2
+    finishes implementing. SC2 reads this spec literally; the
+    main difference is that the daemon's process is no longer
+    called "daemon", it is the access-point server.
+  - [[file:Project-VM-Recipes.md][Project-VM-Recipes.md]] — the spec SC4 implements.
+  - [[file:Legacy-Retirement-Integration.plan.org][Legacy-Retirement-Integration.plan.org]] LR1-LR4 — the prior
+    track this builds on; in particular LR3's `vm_session_launcher`
+    and LR4's `QuicExecuteAgentDispatcher` are the building
+    blocks SC6's demo exercises.
+  - [[file:Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] §5 — the publishing pipeline
+    `ah vm push` delegates to.
+  - [[https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md][ah-vm-image-templates/docs/layered-image-architecture.md]] —
+    the four-layer model that Project-VM-Recipes.md operates on.

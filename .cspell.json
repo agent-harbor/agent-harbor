@@ -2396,6 +2396,20 @@
     "synthesises",
     "systemextensions",
     "tsclient",
-    "westeurope"
+    "westeurope",
+    "baselined",
+    "baselining",
+    "codetracer",
+    "dogfoods",
+    "globwalk",
+    "kubevirt",
+    "minisign",
+    "redispatches",
+    "Repoint",
+    "rollup",
+    "Sideload",
+    "unreviewable",
+    "unsets",
+    "virtfs"
   ]
 }
