@@ -2795,6 +2795,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-vm-recipe"
+version = "0.2.0"
+dependencies = [
+ "ah-vm",
+ "anyhow",
+ "glob",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "tracing",
+]
+
+[[package]]
 name = "ah-voice"
 version = "0.1.0"
 dependencies = [

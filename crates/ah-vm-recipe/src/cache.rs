@@ -1,0 +1,680 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cache-key composition + local cache index.
+//!
+//! Implements the algorithm in
+//! [`specs/Public/Project-VM-Recipes.md §"Cache key composition"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
+//! In source order, the cache key is the sha256 of a deterministic byte
+//! stream built from:
+//!
+//! 1. The content digest of the resolved base image.
+//! 2. The verbatim recipe TOML bytes.
+//! 3. For each surviving stage (post-`only_if` filtering): name, resolved
+//!    user, stage script bytes, sorted `(path, blob-sha256)` list for the
+//!    `cache_key_inputs` globs, host_file (dest, mode, blob-sha) tuples.
+//! 4. The SHA-256 of the running `ah` binary's content.
+//! 5. The host CPU architecture (`aarch64` / `x86_64`).
+//! 6. The target backend identifier (`tart` / `lima` / `qemu` / `kubevirt`).
+//!
+//! Secret VALUES are never hashed — only the env-var NAME and the
+//! recipe-author's choice of `host_env` / `host_file` SOURCE (which is
+//! part of the recipe TOML at step 2).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::expr::{Context, Expr};
+use crate::schema::{Recipe, Stage};
+
+/// Hex-encoded sha256 cache key.
+pub type CacheKey = String;
+
+/// Inputs to [`compute_cache_key`].
+///
+/// `base_image_digest`, `ah_self_digest`, `arch`, and `backend` are
+/// driver-supplied. The `recipe_root` is the directory containing the
+/// recipe TOML; stage scripts and `cache_key_inputs` globs are resolved
+/// relative to it.
+#[derive(Clone, Debug)]
+pub struct CacheInputs<'a> {
+    /// The recipe being keyed.
+    pub recipe: &'a Recipe,
+
+    /// The verbatim bytes of the recipe TOML file. Hashed as step 2.
+    pub recipe_toml_bytes: &'a [u8],
+
+    /// Content digest of the resolved base image (step 1).
+    pub base_image_digest: &'a str,
+
+    /// The directory the recipe TOML lives in. Stage `script` paths and
+    /// `cache_key_inputs` globs are resolved relative to this directory.
+    pub recipe_root: &'a Path,
+
+    /// Sha256 of the running `ah` binary (step 4). Use the literal
+    /// `"unknown"` fallback when self-digest is unavailable.
+    pub ah_self_digest: &'a str,
+
+    /// Host CPU architecture (step 5).
+    pub arch: &'a str,
+
+    /// Target backend identifier (step 6).
+    pub backend: &'a str,
+
+    /// The `only_if` evaluation context (used to filter stages before
+    /// hashing per the spec's "stages that survive `only_if` resolution"
+    /// rule).
+    pub expr_context: &'a Context,
+}
+
+/// Compute the cache key per the spec.
+pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
+    let mut hasher = Sha256::new();
+
+    // (1) base image digest
+    hasher.update(b"base-image:");
+    hasher.update(inputs.base_image_digest.as_bytes());
+    hasher.update(b"\n");
+
+    // (2) verbatim recipe TOML bytes
+    hasher.update(b"recipe-toml:");
+    let mut len_buf = [0u8; 8];
+    len_buf.copy_from_slice(&(inputs.recipe_toml_bytes.len() as u64).to_le_bytes());
+    hasher.update(len_buf);
+    hasher.update(inputs.recipe_toml_bytes);
+    hasher.update(b"\n");
+
+    // (3) per-stage
+    for stage in &inputs.recipe.stages {
+        if !stage_survives_only_if(stage, inputs.expr_context)? {
+            continue;
+        }
+        hash_stage(&mut hasher, stage, inputs.recipe_root)?;
+    }
+
+    // (4) ah self digest
+    hasher.update(b"ah-self-digest:");
+    hasher.update(inputs.ah_self_digest.as_bytes());
+    hasher.update(b"\n");
+
+    // (5) host arch
+    hasher.update(b"arch:");
+    hasher.update(inputs.arch.as_bytes());
+    hasher.update(b"\n");
+
+    // (6) target backend
+    hasher.update(b"backend:");
+    hasher.update(inputs.backend.as_bytes());
+    hasher.update(b"\n");
+
+    let digest = hasher.finalize();
+    Ok(hex(&digest))
+}
+
+fn stage_survives_only_if(stage: &Stage, ctx: &Context) -> anyhow::Result<bool> {
+    match stage.only_if.as_deref() {
+        None => Ok(true),
+        Some(src) => {
+            let expr = Expr::parse(src)
+                .map_err(|e| anyhow::anyhow!("stage '{}': only_if parse error: {e}", stage.name))?;
+            expr.evaluate(ctx)
+                .map_err(|e| anyhow::anyhow!("stage '{}': only_if eval error: {e}", stage.name))
+        }
+    }
+}
+
+fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow::Result<()> {
+    hasher.update(b"stage:");
+    hasher.update(stage.name.as_bytes());
+    hasher.update(b"\n");
+
+    // resolved user — apply spec default (we use the literal `user` field
+    // when set; the platform-aware default is applied by the driver before
+    // calling us, so absent `user` means "driver default").
+    hasher.update(b"user:");
+    hasher.update(stage.user.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\n");
+
+    // stage script bytes
+    hasher.update(b"script:");
+    let script_path = recipe_root.join(&stage.script);
+    match fs::read(&script_path) {
+        Ok(bytes) => {
+            let blob = sha256_hex(&bytes);
+            hasher.update(blob.as_bytes());
+            hasher.update(b"\n");
+        }
+        Err(_) => {
+            // Missing scripts are hashed as a sentinel rather than failing —
+            // unit tests construct recipes whose scripts don't exist on disk,
+            // and the driver itself surfaces a clearer error before getting
+            // this far.
+            hasher.update(b"<missing>\n");
+        }
+    }
+
+    // cache_key_inputs: sorted (path, blob-sha) tuples for the union of globs
+    let entries = expand_cache_key_inputs(&stage.cache_key_inputs, recipe_root)?;
+    hasher.update(b"cache_key_inputs:\n");
+    for (rel_path, blob) in &entries {
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"=");
+        hasher.update(blob.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    // host_files
+    hasher.update(b"host_files:\n");
+    for hf in &stage.host_files {
+        // We hash (dest, mode, blob-sha-of-host-source). Per the spec,
+        // secret VALUES are not hashed; the host-file BLOB itself is.
+        let blob = match resolve_host_file_source(&hf.source) {
+            Some(resolved) => match fs::read(&resolved) {
+                Ok(bytes) => sha256_hex(&bytes),
+                Err(_) => "<unreadable>".to_string(),
+            },
+            None => "<unresolved>".to_string(),
+        };
+        hasher.update(hf.dest.as_bytes());
+        hasher.update(b"|");
+        hasher.update(hf.mode.as_bytes());
+        hasher.update(b"|");
+        hasher.update(blob.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    Ok(())
+}
+
+/// Expand `${VAR}` and `~` in a host-file source path.
+fn resolve_host_file_source(src: &str) -> Option<PathBuf> {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            // find closing '}'
+            if let Some(end_rel) = src[i + 2..].find('}') {
+                let var = &src[i + 2..i + 2 + end_rel];
+                if let Ok(val) = std::env::var(var) {
+                    out.push_str(&val);
+                    i = i + 2 + end_rel + 1;
+                    continue;
+                } else {
+                    // Unresolved env var — short-circuit to None.
+                    return None;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if let Some(stripped) = out.strip_prefix('~') {
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut buf = PathBuf::from(home);
+            if let Some(rest) = stripped.strip_prefix('/') {
+                buf.push(rest);
+            }
+            return Some(buf);
+        }
+    }
+    Some(PathBuf::from(out))
+}
+
+/// Expand a glob list against the recipe root, returning a sorted,
+/// deduplicated `(relative-path, blob-sha256)` list.
+fn expand_cache_key_inputs(
+    globs: &[String],
+    recipe_root: &Path,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for pattern in globs {
+        let full_pattern = recipe_root.join(pattern);
+        let pattern_str = full_pattern.to_string_lossy().to_string();
+        let entries = match glob::glob(&pattern_str) {
+            Ok(it) => it,
+            Err(e) => {
+                return Err(anyhow::anyhow!("invalid glob pattern '{pattern}': {e}"));
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let rel = path.strip_prefix(recipe_root).unwrap_or(&path).to_string_lossy().to_string();
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let blob = sha256_hex(&bytes);
+            map.insert(rel, blob);
+        }
+    }
+    Ok(map.into_iter().collect())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex(&digest)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Local cache index
+// ---------------------------------------------------------------------------
+
+/// Local cache index mapping cache key sha256 → image name.
+///
+/// Persisted under `${XDG_CACHE_HOME:-~/.cache}/agent-harbor/vm-images/index.json`.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ImageCacheIndex {
+    /// Cache key (hex sha256) → local image name produced for that key.
+    pub entries: BTreeMap<String, String>,
+}
+
+/// Local image cache.
+pub struct ImageCache {
+    root: PathBuf,
+}
+
+impl ImageCache {
+    /// Open (or initialize) the on-disk cache under the AH cache root.
+    pub fn open_default() -> anyhow::Result<Self> {
+        let root = default_cache_dir()?;
+        fs::create_dir_all(&root).map_err(|e| anyhow::anyhow!("create cache dir {root:?}: {e}"))?;
+        Ok(Self { root })
+    }
+
+    /// Open the cache at a specific directory (useful for tests).
+    pub fn open_at(root: PathBuf) -> anyhow::Result<Self> {
+        fs::create_dir_all(&root).map_err(|e| anyhow::anyhow!("create cache dir {root:?}: {e}"))?;
+        Ok(Self { root })
+    }
+
+    /// Returns the root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path to the JSON index file.
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("index.json")
+    }
+
+    /// Load the index (returns an empty index if no file exists yet).
+    pub fn load_index(&self) -> anyhow::Result<ImageCacheIndex> {
+        let path = self.index_path();
+        if !path.exists() {
+            return Ok(ImageCacheIndex::default());
+        }
+        let bytes = fs::read(&path).map_err(|e| anyhow::anyhow!("read {path:?}: {e}"))?;
+        let idx: ImageCacheIndex =
+            serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("parse {path:?}: {e}"))?;
+        Ok(idx)
+    }
+
+    /// Save the index.
+    pub fn save_index(&self, index: &ImageCacheIndex) -> anyhow::Result<()> {
+        let path = self.index_path();
+        let bytes = serde_json::to_vec_pretty(index)?;
+        fs::write(&path, bytes).map_err(|e| anyhow::anyhow!("write {path:?}: {e}"))?;
+        Ok(())
+    }
+
+    /// Look up an image by its cache key.
+    pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let idx = self.load_index()?;
+        Ok(idx.entries.get(key).cloned())
+    }
+
+    /// Record an image's cache key (overwriting any prior entry).
+    pub fn put(&self, key: &str, image_name: &str) -> anyhow::Result<()> {
+        let mut idx = self.load_index()?;
+        idx.entries.insert(key.to_string(), image_name.to_string());
+        self.save_index(&idx)
+    }
+}
+
+fn default_cache_dir() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+        let mut p = PathBuf::from(dir);
+        p.push("agent-harbor");
+        p.push("vm-images");
+        return Ok(p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let mut p = PathBuf::from(home);
+        p.push(".cache");
+        p.push("agent-harbor");
+        p.push("vm-images");
+        return Ok(p);
+    }
+    Err(anyhow::anyhow!(
+        "cannot determine cache directory: neither XDG_CACHE_HOME nor HOME is set"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write(p: &Path, content: &str) {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = fs::File::create(p).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    fn ctx() -> Context {
+        Context {
+            platform: "macos".into(),
+            family: "macos-tahoe".into(),
+            arch: "aarch64".into(),
+            backend: "tart".into(),
+        }
+    }
+
+    const RECIPE_TOML: &str = r#"
+[recipe]
+name = "demo"
+description = "d"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s1"
+script = "s1.sh"
+cache_key_inputs = ["src/**/*.txt"]
+
+[[stage]]
+name = "s2"
+script = "s2.sh"
+
+[output]
+tags = ["latest"]
+"#;
+
+    fn write_fixture(root: &Path) {
+        write(&root.join("s1.sh"), "#!/bin/sh\necho s1\n");
+        write(&root.join("s2.sh"), "#!/bin/sh\necho s2\n");
+        write(&root.join("src/a.txt"), "alpha\n");
+        write(&root.join("src/b.txt"), "beta\n");
+    }
+
+    #[test]
+    fn cache_key_is_deterministic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+        let ctx = ctx();
+
+        let inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+
+        let k1 = compute_cache_key(&inputs).unwrap();
+        let k2 = compute_cache_key(&inputs).unwrap();
+        assert_eq!(k1, k2, "same inputs must produce same key");
+        assert_eq!(k1.len(), 64, "key is a hex sha256");
+    }
+
+    #[test]
+    fn cache_key_changes_when_recipe_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+        let ctx = ctx();
+
+        let mut inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+
+        let k1 = compute_cache_key(&inputs).unwrap();
+
+        let mutated_toml = RECIPE_TOML.replace(r#"name = "demo""#, r#"name = "demo-x""#);
+        let mutated_recipe = Recipe::from_str(&mutated_toml).unwrap();
+        inputs.recipe = &mutated_recipe;
+        inputs.recipe_toml_bytes = mutated_toml.as_bytes();
+        let k2 = compute_cache_key(&inputs).unwrap();
+        assert_ne!(k1, k2, "mutating the recipe TOML must perturb the key");
+    }
+
+    #[test]
+    fn cache_key_changes_when_base_digest_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+        let ctx = ctx();
+
+        let inputs1 = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+        let inputs2 = CacheInputs {
+            base_image_digest: "sha256:base-zzzz",
+            ..inputs1.clone()
+        };
+        assert_ne!(
+            compute_cache_key(&inputs1).unwrap(),
+            compute_cache_key(&inputs2).unwrap(),
+        );
+    }
+
+    #[test]
+    fn cache_key_changes_when_script_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+        let ctx = ctx();
+        let inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+        let k1 = compute_cache_key(&inputs).unwrap();
+        // Mutate a stage script.
+        write(&root.join("s1.sh"), "#!/bin/sh\necho changed\n");
+        let k2 = compute_cache_key(&inputs).unwrap();
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn cache_key_changes_when_self_digest_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+        let ctx = ctx();
+
+        let inputs1 = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-aaaaaa",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+        let inputs2 = CacheInputs {
+            ah_self_digest: "sha256:ah-bbbbbb",
+            ..inputs1.clone()
+        };
+        assert_ne!(
+            compute_cache_key(&inputs1).unwrap(),
+            compute_cache_key(&inputs2).unwrap(),
+        );
+    }
+
+    #[test]
+    fn cache_key_changes_when_cache_input_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+        let ctx = ctx();
+
+        let inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+        let k1 = compute_cache_key(&inputs).unwrap();
+        write(&root.join("src/a.txt"), "alpha-mutated\n");
+        let k2 = compute_cache_key(&inputs).unwrap();
+        assert_ne!(k1, k2);
+    }
+
+    const RECIPE_TOML_WITH_ONLY_IF: &str = r#"
+[recipe]
+name = "demo2"
+description = "d"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+
+[[stage]]
+name = "linux-only"
+script = "linux.sh"
+only_if = "platform == \"linux\""
+cache_key_inputs = ["linux-only.txt"]
+
+[[stage]]
+name = "always"
+script = "always.sh"
+
+[output]
+tags = ["latest"]
+"#;
+
+    #[test]
+    fn only_if_skipped_stage_contributes_nothing_to_cache_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("linux.sh"), "linux\n");
+        write(&root.join("always.sh"), "always\n");
+        write(&root.join("linux-only.txt"), "linux input\n");
+
+        let recipe = Recipe::from_str(RECIPE_TOML_WITH_ONLY_IF).unwrap();
+
+        let macos_ctx = Context {
+            platform: "macos".into(),
+            family: "macos-tahoe".into(),
+            arch: "aarch64".into(),
+            backend: "tart".into(),
+        };
+        let linux_ctx = Context {
+            platform: "linux".into(),
+            family: "linux-ubuntu-24.04".into(),
+            arch: "x86_64".into(),
+            backend: "qemu".into(),
+        };
+
+        let mac_inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML_WITH_ONLY_IF.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &macos_ctx,
+        };
+        let linux_inputs = CacheInputs {
+            arch: "x86_64",
+            backend: "qemu",
+            expr_context: &linux_ctx,
+            ..mac_inputs.clone()
+        };
+
+        let mac_key = compute_cache_key(&mac_inputs).unwrap();
+        let linux_key = compute_cache_key(&linux_inputs).unwrap();
+        assert_ne!(mac_key, linux_key);
+
+        // On macOS, mutating the linux-only stage's input must NOT change
+        // the key, because the stage is gated out.
+        let mac_before = compute_cache_key(&mac_inputs).unwrap();
+        write(&root.join("linux-only.txt"), "linux input mutated\n");
+        let mac_after = compute_cache_key(&mac_inputs).unwrap();
+        assert_eq!(
+            mac_before, mac_after,
+            "gated-out stage's cache_key_inputs must not contribute to the key"
+        );
+
+        // On Linux, the same mutation DOES change the key.
+        let linux_after = compute_cache_key(&linux_inputs).unwrap();
+        assert_ne!(linux_key, linux_after);
+    }
+
+    #[test]
+    fn image_cache_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ImageCache::open_at(tmp.path().to_path_buf()).unwrap();
+        assert!(cache.get("abc").unwrap().is_none());
+        cache.put("abc", "ah-demo:abc").unwrap();
+        assert_eq!(cache.get("abc").unwrap().as_deref(), Some("ah-demo:abc"));
+        // Reopen.
+        let cache2 = ImageCache::open_at(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(cache2.get("abc").unwrap().as_deref(), Some("ah-demo:abc"));
+    }
+}

@@ -1,0 +1,702 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Recipe schema — serde-derived Rust types mirroring the
+//! `.ah/vm-recipe.toml` format defined in
+//! [`specs/Public/Project-VM-Recipes.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
+//!
+//! All structs use `#[serde(deny_unknown_fields)]` so typos in user
+//! recipes surface as errors rather than being silently ignored.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Errors returned by the recipe parser.
+#[derive(thiserror::Error, Debug)]
+pub enum RecipeError {
+    /// IO error reading the recipe file.
+    #[error("io error reading recipe at {path:?}: {source}")]
+    Io {
+        /// Path that caused the error.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// TOML parse error. Wraps `toml::de::Error` which carries span info.
+    #[error("recipe parse error: {0}")]
+    Parse(#[from] toml::de::Error),
+
+    /// Semantic validation error (e.g. duplicate stage names).
+    #[error("recipe validation error: {0}")]
+    Validation(String),
+}
+
+/// A full project VM recipe.
+///
+/// Top-level container for the four blocks defined by the spec:
+/// `[recipe]`, `[base]`, one or more `[[stage]]` entries, `[output]`,
+/// and `[shutdown]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    /// `[recipe]` — identification block.
+    pub recipe: RecipeMeta,
+
+    /// `[base]` — parent image reference.
+    pub base: BaseRef,
+
+    /// `[[stage]]` — ordered build steps.
+    #[serde(default, rename = "stage")]
+    pub stages: Vec<Stage>,
+
+    /// `[output]` — tagging / retention / publication.
+    pub output: Output,
+
+    /// `[shutdown]` — finalize / cleanup behaviour. Optional in TOML.
+    #[serde(default)]
+    pub shutdown: Shutdown,
+}
+
+/// `[recipe]` identification block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeMeta {
+    /// Short stable identifier; appears in cache keys and image names.
+    /// Must match `^[a-z][a-z0-9-]*$`.
+    pub name: String,
+
+    /// One-line human-readable description.
+    pub description: String,
+
+    /// Template substituted with `{project}`, `{family}`, `{tag}`,
+    /// `{arch}` to form the published image name.
+    pub output_image_pattern: String,
+
+    /// Optional maintainer contact list.
+    #[serde(default)]
+    pub maintainers: Vec<String>,
+}
+
+/// `[base]` parent-image reference.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseRef {
+    /// Rolling alias OR a pinned digest (`sha256:<hex>`).
+    pub image: String,
+
+    /// OS family the recipe was authored for. Driver refuses to run a
+    /// recipe against a non-matching base.
+    pub family: String,
+
+    /// Optional minimum `ah` binary version required to execute the recipe.
+    #[serde(default)]
+    pub min_ah_version: Option<String>,
+}
+
+/// A single `[[stage]]` entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    /// Unique stage label.
+    pub name: String,
+
+    /// Path to the executable script (relative to the recipe file).
+    pub script: String,
+
+    /// In-VM user to run the stage as. When unset the driver applies the
+    /// platform-aware default (`admin` on macOS, `agent` on Linux/Windows).
+    #[serde(default)]
+    pub user: Option<String>,
+
+    /// Optional `only_if` DSL expression — see [`crate::expr`].
+    #[serde(default)]
+    pub only_if: Option<String>,
+
+    /// Per-stage timeout in seconds.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+
+    /// Globs whose content hash feeds the per-stage cache key.
+    #[serde(default)]
+    pub cache_key_inputs: Vec<String>,
+
+    /// Extra environment variables exposed to the stage script.
+    #[serde(default)]
+    pub env: StageEnv,
+
+    /// Host-process secrets exposed to the stage without writing them
+    /// to the recipe TOML or the final image.
+    #[serde(default, rename = "secret")]
+    pub secrets: Vec<StageSecret>,
+
+    /// Host file blobs the driver scp's into a per-stage tempdir.
+    #[serde(default, rename = "host_file")]
+    pub host_files: Vec<StageHostFile>,
+
+    /// Host-side directories exposed inside the VM as shares.
+    #[serde(default, rename = "share")]
+    pub shares: Vec<StageShare>,
+}
+
+fn default_timeout_secs() -> u64 {
+    1800
+}
+
+/// `[stage.env]` — string-string env-var map.
+///
+/// Wrapper around a `BTreeMap` so iteration order is deterministic (used
+/// in cache-key composition).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StageEnv(pub BTreeMap<String, String>);
+
+/// A `[[stage.secret]]` entry. Each entry must specify exactly one of
+/// `host_env` or `host_file`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageSecret {
+    /// Read the secret value from this env var on the host.
+    #[serde(default)]
+    pub host_env: Option<String>,
+
+    /// Read the secret value from this file on the host.
+    #[serde(default)]
+    pub host_file: Option<String>,
+
+    /// The env-var name the stage script reads.
+    pub expose_as: String,
+
+    /// When `true`, a missing source is silently absent rather than
+    /// aborting the build.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// A `[[stage.host_file]]` entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageHostFile {
+    /// Host source path (may contain `${ENV_VAR}` substitutions).
+    pub source: String,
+
+    /// In-VM absolute destination path.
+    pub dest: String,
+
+    /// chmod octal applied to the destination after scp. Default `"0600"`.
+    #[serde(default = "default_mode")]
+    pub mode: String,
+}
+
+fn default_mode() -> String {
+    "0600".to_string()
+}
+
+/// A `[[stage.share]]` entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageShare {
+    /// Host path (relative to the recipe file).
+    pub host: String,
+
+    /// Mount tag inside the VM.
+    pub tag: String,
+
+    /// Access mode (`ro` | `rw`).
+    pub mode: String,
+}
+
+/// `[output]` block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    /// Tags applied to the finalized image.
+    pub tags: Vec<String>,
+
+    /// Optional retention policy.
+    #[serde(default)]
+    pub retention: Option<Retention>,
+
+    /// Optional list of cloud destinations to push to.
+    #[serde(default, rename = "publish")]
+    pub publish: Vec<OutputPublish>,
+
+    /// When `true`, the driver also produces a `-running` variant by
+    /// suspending the just-finalized image (Tart only).
+    #[serde(default)]
+    pub produce_running_variant: bool,
+}
+
+/// `[output].retention` policy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    /// Keep the N most-recently-built revisions.
+    #[serde(default)]
+    pub keep_count: Option<usize>,
+
+    /// Keep anything built within this duration (e.g. `"30d"`).
+    #[serde(default)]
+    pub keep_for: Option<String>,
+}
+
+/// A `[[output.publish]]` entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputPublish {
+    /// Published image name (registry + repo).
+    pub destination: String,
+
+    /// Publishing channel (e.g. `"stable"`, `"nightly"`).
+    pub channel: String,
+
+    /// Target architecture for this entry.
+    #[serde(default)]
+    pub arch: Option<String>,
+}
+
+/// `[shutdown]` block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shutdown {
+    /// How long to wait for a graceful ACPI shutdown before force-killing.
+    #[serde(default = "default_graceful_secs")]
+    pub graceful_timeout_secs: u64,
+
+    /// Optional finalize script that runs just before shutdown.
+    #[serde(default)]
+    pub finalize_script: Option<String>,
+
+    /// Optional override for the user under which `finalize_script` runs.
+    #[serde(default)]
+    pub finalize_user: Option<String>,
+}
+
+fn default_graceful_secs() -> u64 {
+    60
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self {
+            graceful_timeout_secs: default_graceful_secs(),
+            finalize_script: None,
+            finalize_user: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constructors + validation
+// ---------------------------------------------------------------------------
+
+impl Recipe {
+    /// Parse a recipe from a TOML string.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(toml_str: &str) -> Result<Self, RecipeError> {
+        let recipe: Recipe = toml::from_str(toml_str)?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    /// Parse a recipe from a TOML file at `path`.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, RecipeError> {
+        let path = path.as_ref();
+        let bytes = fs::read_to_string(path).map_err(|e| RecipeError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+        Self::from_str(&bytes)
+    }
+
+    /// Apply semantic validation:
+    ///
+    /// - `recipe.name` matches `^[a-z][a-z0-9-]*$`.
+    /// - Stage names are unique.
+    /// - Each `[[stage.secret]]` specifies exactly one of `host_env`
+    ///   or `host_file`.
+    pub fn validate(&self) -> Result<(), RecipeError> {
+        // Name pattern.
+        let name = &self.recipe.name;
+        if name.is_empty() || !name.chars().next().unwrap().is_ascii_lowercase() {
+            return Err(RecipeError::Validation(format!(
+                "recipe.name '{name}' must start with a lowercase ASCII letter"
+            )));
+        }
+        for ch in name.chars() {
+            if !(ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-') {
+                return Err(RecipeError::Validation(format!(
+                    "recipe.name '{name}' contains invalid character {ch:?}; \
+                     must match ^[a-z][a-z0-9-]*$"
+                )));
+            }
+        }
+
+        // Stage names unique.
+        let mut seen = std::collections::HashSet::new();
+        for stage in &self.stages {
+            if !seen.insert(stage.name.as_str()) {
+                return Err(RecipeError::Validation(format!(
+                    "stage name '{}' is not unique within the recipe",
+                    stage.name
+                )));
+            }
+
+            // Secret source exclusivity.
+            for secret in &stage.secrets {
+                match (&secret.host_env, &secret.host_file) {
+                    (None, None) => {
+                        return Err(RecipeError::Validation(format!(
+                            "stage '{}': [[stage.secret]] expose_as='{}' \
+                             must specify exactly one of host_env / host_file",
+                            stage.name, secret.expose_as
+                        )));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(RecipeError::Validation(format!(
+                            "stage '{}': [[stage.secret]] expose_as='{}' \
+                             must specify exactly one of host_env / host_file, not both",
+                            stage.name, secret.expose_as
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            // host_file dest must be under a permitted tmp / home prefix.
+            for hf in &stage.host_files {
+                let dest = hf.dest.as_str();
+                if !is_permitted_host_file_dest(dest) {
+                    return Err(RecipeError::Validation(format!(
+                        "stage '{}': [[stage.host_file]].dest = '{}' is rejected \
+                         (must be under /tmp/, /var/tmp/, or the user's home directory; \
+                         /etc, /usr, /opt, /Applications, /Library are forbidden)",
+                        stage.name, dest
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Per-spec §"Secret + host-file hygiene": dest paths must be under
+/// `/tmp/`, `/var/tmp/`, or the stage user's home; reject the obvious
+/// "this will leak into the image" prefixes.
+fn is_permitted_host_file_dest(dest: &str) -> bool {
+    if dest.starts_with("/tmp/") || dest.starts_with("/var/tmp/") {
+        return true;
+    }
+    if dest.starts_with("/home/") || dest.starts_with("/Users/") || dest.starts_with("~") {
+        return true;
+    }
+    let forbidden = [
+        "/etc/",
+        "/usr/",
+        "/opt/",
+        "/Applications/",
+        "/Library/",
+        "/bin/",
+        "/sbin/",
+        "/boot/",
+    ];
+    if forbidden.iter().any(|p| dest.starts_with(p)) {
+        return false;
+    }
+    // Anything else is also rejected.
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The full agent-harbor example from
+    /// `specs/Public/Project-VM-Recipes.md §"Complete example: agent-harbor"`.
+    /// Used to anchor the schema against the canonical worked example.
+    const AGENT_HARBOR_RECIPE: &str = r#"
+[recipe]
+name = "agent-harbor"
+description = "Nix devshell + FSKit ext + cargo test binaries pre-warmed"
+output_image_pattern = "ah-{family}-{project}"
+maintainers = ["agent-harbor-devs@metacraft.dev"]
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+min_ah_version = "1.6.0"
+
+[[stage]]
+name = "bootstrap-from-host-share"
+script = "scripts/dev-vm/stage2-project.sh"
+user = "admin"
+only_if = "platform == \"macos\""
+timeout_secs = 7200
+
+cache_key_inputs = [
+  "flake.lock",
+  "flake.nix",
+  "Cargo.lock",
+  "yarn.lock",
+  "scripts/dev-vm/stage2-project.sh",
+  "scripts/dev-vm/lib/**",
+  "crates/agentfs-fskit-extension/**",
+]
+
+[stage.env]
+APPLE_DEVELOPMENT_TEAM = "22N368X833"
+APPLE_PROVISIONING_PROFILE = "Agent_Harbor_Development"
+
+[[stage.secret]]
+host_env = "CODESIGN_IDENTITY"
+expose_as = "CODESIGN_IDENTITY"
+
+[[stage.secret]]
+host_env = "CSC_NAME"
+expose_as = "CSC_NAME"
+optional = true
+
+[[stage.secret]]
+host_file = "~/.ah-codesign-p12-password"
+expose_as = "AH_CODESIGN_P12_PASSWORD"
+
+[[stage.host_file]]
+source = "${AH_CODESIGN_P12}"
+dest = "/tmp/apple-dev.p12"
+mode = "0600"
+
+[[stage.share]]
+host = "."
+tag = "host-ah"
+mode = "ro"
+
+[[stage]]
+name = "build-test-binaries"
+script = "scripts/dev-vm/build-rust-test-binaries.sh"
+user = "admin"
+timeout_secs = 3600
+
+cache_key_inputs = [
+  "Cargo.lock",
+  "crates/**/Cargo.toml",
+  "scripts/dev-vm/build-rust-test-binaries.sh",
+]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3, keep_for = "14d" }
+
+[shutdown]
+graceful_timeout_secs = 90
+"#;
+
+    #[test]
+    fn parses_agent_harbor_example() {
+        let recipe = Recipe::from_str(AGENT_HARBOR_RECIPE).expect("parse agent-harbor example");
+        assert_eq!(recipe.recipe.name, "agent-harbor");
+        assert_eq!(recipe.base.family, "macos-tahoe");
+        assert_eq!(recipe.stages.len(), 2);
+
+        let first = &recipe.stages[0];
+        assert_eq!(first.name, "bootstrap-from-host-share");
+        assert_eq!(first.user.as_deref(), Some("admin"));
+        assert_eq!(first.only_if.as_deref(), Some("platform == \"macos\""));
+        assert_eq!(first.timeout_secs, 7200);
+        assert_eq!(first.cache_key_inputs.len(), 7);
+        assert_eq!(first.secrets.len(), 3);
+        assert_eq!(first.host_files.len(), 1);
+        assert_eq!(first.shares.len(), 1);
+        assert_eq!(
+            first.env.0.get("APPLE_DEVELOPMENT_TEAM").map(String::as_str),
+            Some("22N368X833")
+        );
+
+        let second = &recipe.stages[1];
+        assert_eq!(second.name, "build-test-binaries");
+        assert_eq!(second.timeout_secs, 3600);
+
+        assert_eq!(recipe.output.tags, vec!["latest".to_string()]);
+        let retention = recipe.output.retention.as_ref().expect("retention present");
+        assert_eq!(retention.keep_count, Some(3));
+        assert_eq!(retention.keep_for.as_deref(), Some("14d"));
+
+        assert_eq!(recipe.shutdown.graceful_timeout_secs, 90);
+    }
+
+    #[test]
+    fn rejects_unknown_field_at_top_level() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[output]
+tags = ["latest"]
+
+bogus = "nope"
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject unknown field");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("bogus") || msg.contains("unknown"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_stage_field() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "x.sh"
+unknown_stage_field = 42
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject unknown stage field");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("unknown_stage_field") || msg.contains("unknown"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_stage_names() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "dup"
+script = "a.sh"
+
+[[stage]]
+name = "dup"
+script = "b.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject duplicate names");
+        let msg = format!("{err}");
+        assert!(msg.contains("unique"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_secret_without_source() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "a.sh"
+
+[[stage.secret]]
+expose_as = "FOO"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject sourceless secret");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("host_env") || msg.contains("host_file"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rejects_secret_with_both_sources() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "a.sh"
+
+[[stage.secret]]
+host_env = "X"
+host_file = "/tmp/x"
+expose_as = "FOO"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject dual-source secret");
+        let msg = format!("{err}");
+        assert!(msg.contains("not both"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_host_file_dest_under_etc() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "a.sh"
+
+[[stage.host_file]]
+source = "x"
+dest = "/etc/apple-dev.p12"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject /etc dest");
+        let msg = format!("{err}");
+        assert!(msg.contains("/etc"), "got: {msg}");
+    }
+}
