@@ -87,11 +87,17 @@ async fn server_start_hosts_rest_and_fleet() -> Result<()> {
     let ah_home = tmp.path();
     let acp_uds = ah_home.join("acp.sock");
     let pid_file = ah_home.join("daemon.pid");
+    let control_sock = ah_home.join("daemon.sock");
+    let socket_dir = ah_home.join("sockets");
+    std::fs::create_dir_all(&socket_dir).context("create per-test socket dir")?;
 
     // Spawn `ah server start` with REST + fleet auto-allocated. We
     // also pass a single dummy ACP agent command so the access-point
     // doesn't bail out of `build_agent_commands` for lack of agents.
-    // `--acp-standard-agents=false` keeps the test hermetic.
+    // `--acp-standard-agents=false` keeps the test hermetic; explicit
+    // tmpdir-rooted UDS paths keep us from colliding with the
+    // platform-default `~/Library/Caches/io.agentharbor/daemon.sock`
+    // that sibling tests may still own briefly during teardown.
     let mut cmd = Command::new(ah_bin());
     cmd.arg("server")
         .arg("start")
@@ -106,6 +112,8 @@ async fn server_start_hosts_rest_and_fleet() -> Result<()> {
         .arg(&acp_uds)
         .env("AH_HOME", ah_home)
         .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
+        .env("AH_SOCKET_DIR", &socket_dir)
         // Run without recording aggregator-side bots/Telegram noise.
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")

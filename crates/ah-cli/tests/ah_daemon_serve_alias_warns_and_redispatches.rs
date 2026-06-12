@@ -81,7 +81,9 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
     let tmp = tempfile::tempdir().context("create tempdir")?;
     let ah_home = tmp.path();
     let pid_file = ah_home.join("daemon.pid");
-    let acp_sock = ah_home.join("acp.sock");
+    let control_sock = ah_home.join("daemon.sock");
+    let socket_dir = ah_home.join("sockets");
+    std::fs::create_dir_all(&socket_dir).context("create per-test socket dir")?;
 
     let mut cmd = Command::new(ah_bin());
     cmd.arg("daemon")
@@ -90,18 +92,20 @@ async fn ah_daemon_serve_alias_warns_and_redispatches() -> Result<()> {
         .arg("0")
         .arg("--pid-file")
         .arg(&pid_file)
+        .arg("--control-sock")
+        .arg(&control_sock)
         .arg("--no-acp")
         .arg("--no-recording")
         .arg("--idle-timeout")
         .arg("60")
         .env("AH_HOME", ah_home)
         .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_SOCKET_DIR", &socket_dir)
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let _ = acp_sock; // currently unused, but kept for symmetry with other tests
 
     let mut child = cmd.spawn().context("spawn ah daemon serve")?;
 
