@@ -11,18 +11,22 @@
 //! - [`expr`] implements the per-stage `only_if` DSL.
 //! - [`cache`] computes the recipe cache key per the spec's
 //!   "Cache key composition" section.
+//! - [`driver`] orchestrates a build over an [`ah_vm::VmOrchestrator`].
 //!
-//! The `driver` module (added in a subsequent commit) orchestrates a
-//! build over the existing [`ah_vm::VmOrchestrator`] trait.
+//! The crate intentionally builds *on top of* the existing
+//! `VmOrchestrator` trait rather than introducing a parallel backend
+//! hierarchy (per the AH-Server-Consolidation plan, SC4, I7 resolution).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod cache;
+pub mod driver;
 pub mod expr;
 pub mod schema;
 
 pub use cache::{CacheInputs, CacheKey, ImageCache, compute_cache_key};
+pub use driver::{BuildOptions, BuildOutcome, MockOrchestrator, RecipeDriver, StageOutcome};
 pub use expr::{Context as ExprContext, Expr};
 pub use schema::{
     BaseRef, Output, Recipe, RecipeError, RecipeMeta, Retention, Shutdown, Stage, StageEnv,

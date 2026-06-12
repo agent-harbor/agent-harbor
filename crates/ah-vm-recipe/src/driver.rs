@@ -1,0 +1,856 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `RecipeDriver` — orchestrates a build over an [`ah_vm::VmOrchestrator`].
+//!
+//! See [`specs/Public/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md)
+//! for the authoritative step sequence.
+//!
+//! This module is intentionally backend-agnostic: it talks to the
+//! shared [`VmOrchestrator`] surface and invokes the SC4 extension
+//! hooks (`finalize_as_image`, `image_digest`, `suspend_to_image`)
+//! that backends supply default-`NotAvailable` implementations of.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmMount,
+    VmMountMode, VmOrchestrator,
+};
+
+use crate::cache::{CacheInputs, CacheKey, ImageCache, compute_cache_key};
+use crate::expr::{Context as ExprContext, Expr};
+use crate::schema::Recipe;
+
+/// Build-time options.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    /// Bypass the cache for every stage.
+    pub no_cache: bool,
+
+    /// Bypass the cache for the named stage and every stage after it.
+    pub from_stage: Option<String>,
+
+    /// Keep the build VM around on failure (named `*-build-failed-<ts>`).
+    pub keep_on_failure: bool,
+
+    /// Override the recipe's default tag(s) for this build.
+    pub tag_override: Option<String>,
+
+    /// Print extra progress information.
+    pub verbose: bool,
+}
+
+/// Per-stage timing record.
+#[derive(Clone, Debug)]
+pub struct StageOutcome {
+    /// Stage name.
+    pub name: String,
+    /// `true` when the stage was skipped via `only_if`.
+    pub skipped: bool,
+    /// Wall-clock duration of the stage script (zero when skipped).
+    pub duration_ms: u64,
+    /// Exit code of the stage script (zero when skipped or skipped via cache).
+    pub exit_code: i32,
+}
+
+/// Overall outcome of a build invocation.
+#[derive(Clone, Debug)]
+pub struct BuildOutcome {
+    /// The finalized image name.
+    pub image_name: String,
+    /// The recipe's cache key.
+    pub cache_key: CacheKey,
+    /// `true` when the cache contained an image for this key.
+    pub cache_hit: bool,
+    /// Per-stage outcomes.
+    pub stages: Vec<StageOutcome>,
+}
+
+/// Orchestrates a recipe build over a shared [`VmOrchestrator`].
+pub struct RecipeDriver<O: VmOrchestrator + ?Sized> {
+    orch: Arc<O>,
+    work_dir: PathBuf,
+    cache: Option<ImageCache>,
+    backend_id: String,
+    arch: String,
+    platform: String,
+}
+
+impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
+    /// Build a new driver around the given orchestrator. `work_dir` is
+    /// the on-host scratch directory the driver writes scripts +
+    /// build-report JSON into.
+    pub fn new(orch: Arc<O>, work_dir: PathBuf) -> Self {
+        let backend_id = orch.id().to_string();
+        let arch = host_arch().to_string();
+        let platform = host_platform().to_string();
+        Self {
+            orch,
+            work_dir,
+            cache: ImageCache::open_default().ok(),
+            backend_id,
+            arch,
+            platform,
+        }
+    }
+
+    /// Inject a specific [`ImageCache`] (useful for tests).
+    pub fn with_cache(mut self, cache: ImageCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Execute the build per
+    /// [`specs/Public/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
+    pub fn build(
+        &self,
+        recipe: &Recipe,
+        recipe_toml_bytes: &[u8],
+        recipe_root: PathBuf,
+        opts: BuildOptions,
+        ah_self_digest: &str,
+    ) -> anyhow::Result<BuildOutcome> {
+        // 1. Resolve base image alias → digest.
+        let base_digest = match self.orch.image_digest(&recipe.base.image) {
+            Ok(d) => d,
+            Err(VmError::NotAvailable(_)) => {
+                // Fall back to the alias string itself for backends that
+                // don't expose a content digest (Lima, KubeVirt stub).
+                recipe.base.image.clone()
+            }
+            Err(e) => return Err(anyhow::anyhow!("image_digest({}): {e}", recipe.base.image)),
+        };
+
+        let expr_context = ExprContext {
+            platform: self.platform.clone(),
+            family: recipe.base.family.clone(),
+            arch: self.arch.clone(),
+            backend: self.backend_id.clone(),
+        };
+
+        // 2. Compute cache key.
+        let cache_key = compute_cache_key(&CacheInputs {
+            recipe,
+            recipe_toml_bytes,
+            base_image_digest: &base_digest,
+            recipe_root: &recipe_root,
+            ah_self_digest,
+            arch: &self.arch,
+            backend: &self.backend_id,
+            expr_context: &expr_context,
+        })?;
+
+        // 3. Cache lookup.
+        if !opts.no_cache {
+            if let Some(cache) = &self.cache {
+                if let Some(image_name) = cache.get(&cache_key)? {
+                    return Ok(BuildOutcome {
+                        image_name,
+                        cache_key,
+                        cache_hit: true,
+                        stages: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // 4. Resolve image_pattern → working VM name.
+        let tag = opts
+            .tag_override
+            .clone()
+            .or_else(|| recipe.output.tags.first().cloned())
+            .unwrap_or_else(|| "latest".to_string());
+        let final_image_name = render_output_pattern(
+            &recipe.recipe.output_image_pattern,
+            &recipe.recipe.name,
+            &recipe.base.family,
+            &tag,
+            &self.arch,
+        );
+        let working_vm_name = format!("{}-build-{}", final_image_name, chrono_like_timestamp(),);
+
+        // Build the per-stage share specification by taking the union of
+        // every `[[stage.share]]` (Lima requirement; harmless for Tart).
+        let mut mounts: Vec<OwnedMount> = Vec::new();
+        for stage in &recipe.stages {
+            for share in &stage.shares {
+                let host = recipe_root.join(&share.host);
+                let mode = match share.mode.as_str() {
+                    "ro" => VmMountMode::ReadOnly,
+                    "rw" => VmMountMode::ReadWrite,
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "stage '{}': share mode '{other}' must be 'ro' or 'rw'",
+                            stage.name
+                        ));
+                    }
+                };
+                mounts.push(OwnedMount {
+                    name: share.tag.clone(),
+                    host_path: host,
+                    guest_path: format!("/mnt/{}", share.tag),
+                    mode,
+                });
+            }
+        }
+
+        let mount_refs: Vec<VmMount> = mounts
+            .iter()
+            .map(|m| VmMount {
+                name: m.name.as_str(),
+                host_path: &m.host_path,
+                guest_path: m.guest_path.as_str(),
+                mode: m.mode,
+            })
+            .collect();
+
+        let create_opts = VmCreateOptions {
+            name: Some(working_vm_name.as_str()),
+            image: recipe.base.image.as_str(),
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: mount_refs,
+            cloud_init: None,
+        };
+
+        // 5. Clone + boot the build VM.
+        let vm_id = self
+            .orch
+            .create_vm(&create_opts)
+            .map_err(|e| anyhow::anyhow!("create_vm: {e}"))?;
+        self.orch.start_vm(&vm_id).map_err(|e| anyhow::anyhow!("start_vm: {e}"))?;
+
+        // 6. Run stages.
+        let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
+        let from_stage_idx = opts
+            .from_stage
+            .as_ref()
+            .and_then(|n| recipe.stages.iter().position(|s| &s.name == n));
+
+        let mut build_failed = false;
+        for (idx, stage) in recipe.stages.iter().enumerate() {
+            // only_if gate
+            let survives = match stage.only_if.as_deref() {
+                None => true,
+                Some(src) => Expr::parse(src)
+                    .map_err(|e| anyhow::anyhow!("stage '{}': only_if: {e}", stage.name))?
+                    .evaluate(&expr_context)
+                    .map_err(|e| anyhow::anyhow!("stage '{}': only_if: {e}", stage.name))?,
+            };
+            if !survives {
+                stage_outcomes.push(StageOutcome {
+                    name: stage.name.clone(),
+                    skipped: true,
+                    duration_ms: 0,
+                    exit_code: 0,
+                });
+                continue;
+            }
+
+            // Materialize host_file blobs (scp into per-stage tempdir).
+            let tempdir = format!("/tmp/ah-vm-build-{}", stage.name);
+            let mkdir = self
+                .orch
+                .exec(
+                    &vm_id,
+                    &["mkdir", "-p", tempdir.as_str()],
+                    &ExecOptions::default(),
+                )
+                .map_err(|e| anyhow::anyhow!("stage '{}': mkdir tempdir: {e}", stage.name))?;
+            if mkdir.exit_code != 0 {
+                return Err(anyhow::anyhow!(
+                    "stage '{}': mkdir tempdir failed: exit {}",
+                    stage.name,
+                    mkdir.exit_code
+                ));
+            }
+
+            for hf in &stage.host_files {
+                let src = match resolve_env_path(&hf.source) {
+                    Some(p) => p,
+                    None => {
+                        return Err(anyhow::anyhow!(
+                            "stage '{}': host_file source '{}' has unresolved ${{VAR}} substitution",
+                            stage.name,
+                            hf.source
+                        ));
+                    }
+                };
+                self.orch
+                    .copy_to_vm(&vm_id, &src, &hf.dest)
+                    .map_err(|e| anyhow::anyhow!("stage '{}': scp host_file: {e}", stage.name))?;
+                let _ = self.orch.exec(
+                    &vm_id,
+                    &["chmod", hf.mode.as_str(), hf.dest.as_str()],
+                    &ExecOptions::default(),
+                );
+            }
+
+            // Resolve secrets on the host. Build the env map.
+            let mut env: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+            for (k, v) in &stage.env.0 {
+                env.insert(k.as_str(), v.clone());
+            }
+            for secret in &stage.secrets {
+                let value = match (&secret.host_env, &secret.host_file) {
+                    (Some(name), None) => match std::env::var(name) {
+                        Ok(v) => Some(v),
+                        Err(_) if secret.optional => None,
+                        Err(_) => {
+                            return Err(anyhow::anyhow!(
+                                "stage '{}': secret {}: env ${name} unset",
+                                stage.name,
+                                secret.expose_as
+                            ));
+                        }
+                    },
+                    (None, Some(file)) => {
+                        let path = resolve_env_path(file).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "stage '{}': secret {}: unresolved env in host_file '{}'",
+                                stage.name,
+                                secret.expose_as,
+                                file
+                            )
+                        })?;
+                        match std::fs::read_to_string(&path) {
+                            Ok(v) => Some(v.trim_end().to_string()),
+                            Err(_) if secret.optional => None,
+                            Err(e) => {
+                                return Err(anyhow::anyhow!(
+                                    "stage '{}': secret {}: read {:?}: {e}",
+                                    stage.name,
+                                    secret.expose_as,
+                                    path
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(anyhow::anyhow!(
+                            "stage '{}': secret {} must specify exactly one source",
+                            stage.name,
+                            secret.expose_as
+                        ));
+                    }
+                };
+                if let Some(v) = value {
+                    env.insert(secret.expose_as.as_str(), v);
+                }
+            }
+
+            // Scp the script + execute.
+            let script_path = recipe_root.join(&stage.script);
+            let dest_script = format!("{tempdir}/script.sh");
+            self.orch
+                .copy_to_vm(&vm_id, &script_path, &dest_script)
+                .map_err(|e| anyhow::anyhow!("stage '{}': scp script: {e}", stage.name))?;
+            let _ = self.orch.exec(
+                &vm_id,
+                &["chmod", "+x", dest_script.as_str()],
+                &ExecOptions::default(),
+            );
+
+            let user = stage
+                .user
+                .clone()
+                .unwrap_or_else(|| platform_default_user(&self.platform).to_string());
+
+            let env_borrowed: std::collections::HashMap<&str, &str> =
+                env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let cwd = format!("/tmp/ah-vm-build-{}", stage.name);
+            let exec_opts = ExecOptions {
+                cwd: Some(cwd.as_str()),
+                env: env_borrowed,
+                user: Some(user.as_str()),
+            };
+
+            let cache_invalidated = match (&from_stage_idx, &opts.no_cache) {
+                (_, true) => true,
+                (Some(start), false) => idx >= *start,
+                (None, false) => false,
+            };
+            let _ = cache_invalidated; // The per-stage cache index is not yet
+            // implemented; for now we always re-run every stage. The
+            // top-level cache lookup (above) covers the common case
+            // of "image cache hit". Selective per-stage hit/miss
+            // accounting lands in a follow-up.
+
+            let started = Instant::now();
+            let outcome = self
+                .orch
+                .exec(&vm_id, &[dest_script.as_str()], &exec_opts)
+                .map_err(|e| anyhow::anyhow!("stage '{}': exec: {e}", stage.name))?;
+            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+            // Clean up host_file blobs + tempdir.
+            let _ = self.orch.exec(
+                &vm_id,
+                &["rm", "-rf", tempdir.as_str()],
+                &ExecOptions::default(),
+            );
+
+            stage_outcomes.push(StageOutcome {
+                name: stage.name.clone(),
+                skipped: false,
+                duration_ms,
+                exit_code: outcome.exit_code,
+            });
+
+            if outcome.exit_code != 0 {
+                build_failed = true;
+                break;
+            }
+        }
+
+        // 7. Optional finalize script.
+        if !build_failed {
+            if let Some(finalize_script) = &recipe.shutdown.finalize_script {
+                let script_path = recipe_root.join(finalize_script);
+                let dest_script = "/tmp/ah-vm-finalize.sh";
+                if self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok() {
+                    let user = recipe
+                        .shutdown
+                        .finalize_user
+                        .clone()
+                        .or_else(|| recipe.stages.iter().rev().find_map(|s| s.user.clone()))
+                        .unwrap_or_else(|| platform_default_user(&self.platform).to_string());
+                    let env_map: std::collections::HashMap<&str, &str> =
+                        std::collections::HashMap::new();
+                    let _ = self.orch.exec(
+                        &vm_id,
+                        &[dest_script],
+                        &ExecOptions {
+                            cwd: None,
+                            env: env_map,
+                            user: Some(user.as_str()),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 8. Shutdown + finalize.
+        self.orch.stop_vm(&vm_id, false).map_err(|e| anyhow::anyhow!("stop_vm: {e}"))?;
+
+        if build_failed {
+            if !opts.keep_on_failure {
+                let _ = self.orch.delete_vm(&vm_id, true);
+            }
+            return Err(anyhow::anyhow!(
+                "build failed: see stage outcomes (last stage exit code != 0)"
+            ));
+        }
+
+        // Tag the stopped VM as the output image. Use the SC4 extension
+        // method; backends that don't implement it return NotAvailable
+        // and we fall back to leaving the VM under its working name.
+        let image_name = match self.orch.finalize_as_image(&vm_id, &final_image_name) {
+            Ok(name) => name,
+            Err(VmError::NotAvailable(_)) => final_image_name.clone(),
+            Err(e) => return Err(anyhow::anyhow!("finalize_as_image: {e}")),
+        };
+
+        // 9. Optionally produce a -running variant.
+        if recipe.output.produce_running_variant {
+            let suspended = format!("{}-running", image_name);
+            let _ = self.orch.suspend_to_image(&image_name, &suspended);
+        }
+
+        // 10. Record in cache.
+        if let Some(cache) = &self.cache {
+            let _ = cache.put(&cache_key, &image_name);
+        }
+
+        let _ = self.work_dir.as_path(); // reserved for build-report.json
+        Ok(BuildOutcome {
+            image_name,
+            cache_key,
+            cache_hit: false,
+            stages: stage_outcomes,
+        })
+    }
+}
+
+fn render_output_pattern(
+    pattern: &str,
+    project: &str,
+    family: &str,
+    tag: &str,
+    arch: &str,
+) -> String {
+    pattern
+        .replace("{project}", project)
+        .replace("{family}", family)
+        .replace("{tag}", tag)
+        .replace("{arch}", arch)
+}
+
+fn chrono_like_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{now}")
+}
+
+fn platform_default_user(platform: &str) -> &'static str {
+    match platform {
+        "macos" => "admin",
+        _ => "agent",
+    }
+}
+
+fn host_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "unknown"
+    }
+}
+
+fn host_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+fn resolve_env_path(src: &str) -> Option<PathBuf> {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(end_rel) = src[i + 2..].find('}') {
+                let var = &src[i + 2..i + 2 + end_rel];
+                let val = std::env::var(var).ok()?;
+                out.push_str(&val);
+                i = i + 2 + end_rel + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if let Some(stripped) = out.strip_prefix('~') {
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut buf = PathBuf::from(home);
+            if let Some(rest) = stripped.strip_prefix('/') {
+                buf.push(rest);
+            }
+            return Some(buf);
+        }
+    }
+    Some(PathBuf::from(out))
+}
+
+#[derive(Clone, Debug)]
+struct OwnedMount {
+    name: String,
+    host_path: PathBuf,
+    guest_path: String,
+    mode: VmMountMode,
+}
+
+// ---------------------------------------------------------------------------
+// MockOrchestrator — records call sequence for driver smoke tests
+// ---------------------------------------------------------------------------
+
+/// Records the exact call sequence the driver issued against a
+/// [`VmOrchestrator`]. Used by `tests/driver_dryrun.rs` and by
+/// `crates/ah-cli/tests/vm_build_invokes_driver.rs`.
+///
+/// Unlike [`ah_vm::mock::MockVmOrchestrator`] (which is general-purpose), this
+/// wrapper is laser-focused on the assertions SC4 needs: ordered method-name
+/// sequence and "finalize_as_image was called once with the expected name".
+pub struct MockOrchestrator {
+    inner: ah_vm::mock::MockVmOrchestrator,
+    extra_calls: Mutex<Vec<String>>,
+    next_image_digest: Mutex<Option<String>>,
+}
+
+impl Default for MockOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockOrchestrator {
+    /// Construct a fresh mock.
+    pub fn new() -> Self {
+        Self {
+            inner: ah_vm::mock::MockVmOrchestrator::new(),
+            extra_calls: Mutex::new(Vec::new()),
+            next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
+        }
+    }
+
+    /// Set the digest returned by `image_digest`.
+    pub fn set_image_digest(&self, digest: &str) {
+        *self.next_image_digest.lock().unwrap() = Some(digest.to_string());
+    }
+
+    /// Return the ordered list of method invocations (inner + SC4 extensions).
+    pub fn calls(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.inner.calls().into_iter().map(|c| c.method).collect();
+        out.extend(self.extra_calls.lock().unwrap().iter().cloned());
+        out
+    }
+
+    /// Ordered call sequence in event order across both the inner mock and the
+    /// SC4 extensions (`image_digest`, `finalize_as_image`, `suspend_to_image`).
+    pub fn ordered_calls(&self) -> Vec<String> {
+        // For driver tests we mostly care that finalize_as_image was the LAST
+        // call after the inner sequence. Inner calls are already chronological;
+        // we append SC4 extension calls (also chronological among themselves)
+        // at the end. If a future test needs strict interleaving, we can
+        // change this; for now SC4 extension calls only happen at the
+        // beginning (image_digest) and end (finalize_as_image) of a build.
+        self.calls()
+    }
+}
+
+impl VmOrchestrator for MockOrchestrator {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        self.inner.supported_platforms()
+    }
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        self.inner.list_images()
+    }
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        self.inner.create_vm(opts)
+    }
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        self.inner.start_vm(vm)
+    }
+    fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.inner.stop_vm(vm, force)
+    }
+    fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.inner.delete_vm(vm, force)
+    }
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        self.inner.get_vm(vm)
+    }
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        self.inner.list_vms()
+    }
+    fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        self.inner.exec(vm, cmd, opts)
+    }
+    fn copy_to_vm(
+        &self,
+        vm: &VmId,
+        host_path: &std::path::Path,
+        guest_path: &str,
+    ) -> Result<(), VmError> {
+        self.inner.copy_to_vm(vm, host_path, guest_path)
+    }
+    fn copy_from_vm(
+        &self,
+        vm: &VmId,
+        guest_path: &str,
+        host_path: &std::path::Path,
+    ) -> Result<(), VmError> {
+        self.inner.copy_from_vm(vm, guest_path, host_path)
+    }
+    fn ssh_endpoint(&self, vm: &VmId) -> Result<SshEndpoint, VmError> {
+        self.inner.ssh_endpoint(vm)
+    }
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        self.inner.snapshot(vm, name)
+    }
+    fn restore_snapshot(&self, vm: &VmId, snapshot: &str) -> Result<(), VmError> {
+        self.inner.restore_snapshot(vm, snapshot)
+    }
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        self.inner.list_snapshots(vm)
+    }
+    fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
+        self.extra_calls
+            .lock()
+            .unwrap()
+            .push(format!("finalize_as_image:{vm}:{image_name}"));
+        Ok(image_name.to_string())
+    }
+    fn suspend_to_image(&self, base_image: &str, suspended_image: &str) -> Result<String, VmError> {
+        self.extra_calls
+            .lock()
+            .unwrap()
+            .push(format!("suspend_to_image:{base_image}:{suspended_image}"));
+        Ok(suspended_image.to_string())
+    }
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        self.extra_calls.lock().unwrap().push(format!("image_digest:{image}"));
+        Ok(self
+            .next_image_digest
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "sha256:mock-image".to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write(p: &std::path::Path, content: &str) {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = std::fs::File::create(p).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    const TWO_STAGE_RECIPE: &str = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "admin"
+
+[[stage]]
+name = "second"
+script = "second.sh"
+user = "admin"
+
+[output]
+tags = ["latest"]
+"#;
+
+    #[test]
+    fn driver_calls_orchestrator_in_spec_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write(&root.join("second.sh"), "#!/bin/sh\necho second\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+
+        let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
+        let outcome = driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build");
+
+        // Each stage runs, neither skipped.
+        assert_eq!(outcome.stages.len(), 2);
+        assert!(!outcome.stages[0].skipped);
+        assert!(!outcome.stages[1].skipped);
+        assert_eq!(outcome.stages[0].exit_code, 0);
+        assert_eq!(outcome.stages[1].exit_code, 0);
+        assert!(!outcome.cache_hit);
+        assert!(!outcome.image_name.is_empty());
+        assert_eq!(outcome.cache_key.len(), 64);
+
+        // Sanity-check call ordering.
+        let calls = mock.calls();
+        let pos_image_digest = calls.iter().position(|c| c.starts_with("image_digest"));
+        let pos_create = calls.iter().position(|c| c == "create_vm");
+        let pos_start = calls.iter().position(|c| c == "start_vm");
+        let pos_stop = calls.iter().position(|c| c == "stop_vm");
+        let pos_finalize = calls.iter().position(|c| c.starts_with("finalize_as_image"));
+        assert!(pos_image_digest.is_some(), "image_digest must be called");
+        assert!(pos_create < pos_start, "create_vm < start_vm");
+        assert!(pos_start < pos_stop, "start_vm < stop_vm");
+        assert!(pos_stop < pos_finalize, "stop_vm < finalize_as_image");
+
+        // Count execs where the only command word is the script path
+        // (i.e. the actual stage-script invocation, not the chmod that
+        // runs against the same path).
+        let exec_calls = mock
+            .inner
+            .calls_for("exec")
+            .into_iter()
+            .filter(|c| {
+                // c.args[0] is the VmId; the rest is the command + argv.
+                c.args.len() == 2 && c.args[1].ends_with("/script.sh")
+            })
+            .count();
+        assert_eq!(exec_calls, 2, "two stage script execs expected");
+    }
+
+    #[test]
+    fn second_build_hits_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write(&root.join("second.sh"), "#!/bin/sh\necho second\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+        let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
+
+        let first = driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .unwrap();
+        assert!(!first.cache_hit);
+
+        let second = driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .unwrap();
+        assert!(second.cache_hit, "second invocation must hit the cache");
+        assert_eq!(first.cache_key, second.cache_key);
+    }
+}

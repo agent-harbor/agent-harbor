@@ -606,6 +606,48 @@ pub trait VmOrchestrator: Send + Sync {
         self.start_vm(&vm)?;
         Ok(vm)
     }
+
+    // -----------------------------------------------------------------------
+    // Project VM Recipes (SC4) extension hooks
+    //
+    // These default to [`VmError::NotAvailable`] so backends that don't
+    // implement them keep working for non-recipe paths. The
+    // `ah-vm-recipe::RecipeDriver` invokes them as part of the build-step
+    // sequence defined by
+    // `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`.
+    // -----------------------------------------------------------------------
+
+    /// Finalize a stopped VM as a named, content-addressed image.
+    ///
+    /// Tart: the stopped VM is itself the image (rename / clone). QEMU:
+    /// `qemu-img convert -O qcow2`. Lima: `limactl save`. KubeVirt:
+    /// `VirtualMachineExport` of the underlying DataVolume.
+    ///
+    /// Returns the name of the finalized image (typically `image_name`).
+    fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
+        let _ = (vm, image_name);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// Produce the `-running` variant by suspending a freshly-booted copy of
+    /// `base_image` and finalizing the suspended state as `suspended_image`.
+    ///
+    /// Tart: `tart suspend`. QEMU: `virsh save`. Lima/KubeVirt: not yet
+    /// implemented (returns `NotAvailable`).
+    fn suspend_to_image(&self, base_image: &str, suspended_image: &str) -> Result<String, VmError> {
+        let _ = (base_image, suspended_image);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// Return the backend-native content digest of a named image.
+    ///
+    /// Tart: `tart digest <image>`. QEMU/Lima: qcow2 file sha256.
+    /// KubeVirt: the OCI manifest digest. Used by the recipe driver to
+    /// fill cache-key field 1 (the base-image digest).
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        let _ = image;
+        Err(VmError::NotAvailable(self.id()))
+    }
 }
 
 // ---------------------------------------------------------------------------
