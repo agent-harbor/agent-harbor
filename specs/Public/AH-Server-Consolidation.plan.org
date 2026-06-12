@@ -532,6 +532,62 @@
 *** Key source files
     - crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
     - .github/workflows/macos-tart-e2e.yml (NEW)
+    - crates/ah-cli/src/agent/access_point.rs (SC3 — fleet QUIC cert
+      from shared SvidIssuer; `build_server_tls_from_shared_issuer`)
+    - crates/ah-cli/tests/server_fleet_quic_serves_svid_from_shared_ca.rs
+      (SC3 smoke test)
+    - crates/ah-cloud-bootstrap/src/lib.rs (SC3 — `EnrollmentDetails.fleet_url`)
+    - crates/ah-rest-server/src/handlers/vm_sessions.rs
+      (SC3 — `VmSessionLaunchRequest.fleet_url`)
+    - crates/ah-rest-server/src/vm_session_launcher.rs
+      (SC3 — `VmLaunchSpec.fleet_url`)
+    - crates/ah-enroll-config/src/lib.rs
+      (SC3 — `EnrollmentEntry.fleet_url`)
+    - crates/ah-cli/src/server/enrollment_pool.rs
+      (SC3 — `ProductionConnector::connect` prefers fleet_url)
+
+*** SC3 status note (2026-06-12)
+
+    The SC3 fleet-QUIC SVID derivation is COMPLETE and verified
+    end-to-end on a live macOS host:
+
+    - Commit A (`e20f39c4f`) wires the fleet QUIC server cert into
+      the shared in-process `SvidIssuer` CA, so an in-VM enrollment
+      daemon that redeems its JWT via REST receives a CA bundle
+      that validates the cert presented by the fleet QUIC endpoint.
+    - Commit B (`0b3f297fd`) separates the REST URL from the fleet
+      QUIC URL throughout the launch / bootstrap / enrollment chain,
+      so a single `ah server start` invocation hosting REST at TCP
+      4111 and fleet QUIC at UDP 4433 can be addressed correctly by
+      the in-VM daemon.
+    - Live validation: after rebuilding the LR3 image with the
+      Commit B `ah` binary and launching a VM session with
+      `fleet_url=https://<bridge_ip>:4433`, the in-VM
+      enrollment-pool logs
+      `"QUIC connection up; entering heartbeat loop"` — i.e. the
+      mTLS handshake succeeded, which is the SC2-verifier's
+      flagged regression resolved.
+
+    A PRE-EXISTING gap (not in SC3 scope, surfaces NOW that SC3 has
+    unblocked the QUIC handshake) prevents
+    `live_e2e_session_runs_in_new_vm` from automating beyond the
+    `#[ignore]` boundary:
+
+    - `crates/ah-cli/src/server/enrollment_pool.rs::drive_connection`
+      enters its heartbeat loop without first sending
+      `ControlMessage::Hello`. The TODO comment in that function
+      points at QC1 + M15.
+    - `crates/ah-cli/src/agent/access_point.rs::handle_executor_connection`
+      registers Hello-sending executors into the fleet-side
+      `ExecutorRegistry`, but does NOT mirror that registration
+      into the REST-side `ExecutorPresenceRegistry` (a separate
+      structure on `AppState`). The `/vm-sessions/launch` handler
+      polls the latter, so even once the in-VM Hello lands the
+      access_point side needs a bridge.
+
+    Both items belong to the LR3/LR4 finalization, not SC3 — but
+    they should be added to the SC3 follow-up before
+    un-ignoring `live_e2e_session_runs_in_new_vm`.
 
 ** SC4: Implement `ah-vm-recipe` crate + `ah vm` recipe CLI surface
    :PROPERTIES:
@@ -906,8 +962,9 @@
   | SC2       | pid_file_lives_at_server_pid                    | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
   | SC2       | server_lifecycle_smoke                          | crates/ah-cli/tests/server_lifecycle_smoke.rs                          | not-yet-implemented |
   | SC2       | macos_launchd_plists_install_and_uninstall      | crates/ah-cli/tests/server_launchd_install.rs                          | not-yet-implemented |
-  | SC3       | live_e2e_session_runs_in_new_vm (real-tart)     | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | not-yet-implemented |
-  | SC3       | manual_validation_procedure_is_non_empty        | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | not-yet-implemented |
+  | SC3       | live_e2e_session_runs_in_new_vm (real-tart)     | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | ignored-pending-in-vm-Hello |
+  | SC3       | manual_validation_procedure_is_non_empty        | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | passing             |
+  | SC3       | server_fleet_quic_serves_svid_from_shared_ca    | crates/ah-cli/tests/server_fleet_quic_serves_svid_from_shared_ca.rs    | passing             |
   | SC4       | standard_recipe_driver_obeys_spec_sequence      | crates/ah-vm-recipe/tests/driver_dryrun.rs                             | not-yet-implemented |
   | SC4       | recipe_schema_parse_roundtrip                   | crates/ah-vm-recipe/tests/schema_parse.rs                              | not-yet-implemented |
   | SC4       | recipe_cache_key_is_stable_and_sensitive        | crates/ah-vm-recipe/tests/cache_key.rs                                 | not-yet-implemented |
