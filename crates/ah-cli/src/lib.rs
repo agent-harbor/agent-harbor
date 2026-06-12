@@ -94,6 +94,16 @@ pub struct Cli {
     pub logging: CliLoggingArgs,
     #[arg(long)]
     pub repo: Option<String>,
+
+    /// Print the SHA-256 of the running `ah` binary and exit.
+    ///
+    /// Used by the recipe driver's cache-key composition (SC4, see
+    /// `specs/Public/Project-VM-Recipes.md §"Cache key composition"`
+    /// field 4). When the binary cannot be self-located, prints the
+    /// literal `unknown` to stdout.
+    #[arg(long = "self-digest", global = true)]
+    pub self_digest: bool,
+
     #[arg(long = "fs-snapshots", value_enum, global = true)]
     pub fs_snapshots: Option<tui::FsSnapshotsType>,
     #[arg(long = "experimental-features", value_enum, num_args = 1.., value_delimiter = ',')]

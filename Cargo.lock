@@ -969,6 +969,7 @@ dependencies = [
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vm",
+ "ah-vm-recipe",
  "ah-voice",
  "ah-workflows",
  "anyhow",

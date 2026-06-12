@@ -741,6 +741,7 @@ log-level = "debug"  # overrides system
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -776,6 +777,7 @@ log-level = "debug"  # overrides system
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -807,6 +809,7 @@ log-level = "debug"  # overrides system
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1169,6 +1172,7 @@ editor = "vim"
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1233,6 +1237,7 @@ editor = "vim"
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1290,6 +1295,7 @@ editor = "vim"
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Tui(tui_args),
         };
 
@@ -1338,6 +1344,7 @@ editor = "vim"
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Health(health_args),
         };
 
@@ -1381,6 +1388,7 @@ editor = "vim"
             json: false,
             ah_lib: None,
             ah_lib_overlay: None,
+            self_digest: false,
             command: Commands::Tui(tui_args),
         };
 

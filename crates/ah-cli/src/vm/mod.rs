@@ -47,6 +47,8 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
+use std::sync::Arc;
+
 use ah_vm::VmOrchestrator;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -55,6 +57,8 @@ use serde_json::json;
 use tracing::debug;
 
 use crate::table_utils::{GridTable, StyledCell};
+
+pub mod recipe;
 
 // ---------------------------------------------------------------------------
 // CLI argument types
@@ -100,6 +104,27 @@ pub enum VmCommands {
 
     /// Manage VM snapshots (M30: create / restore / list).
     Snapshot(VmSnapshotArgs),
+
+    /// Execute a project VM recipe to build a Layer-3 image (SC4).
+    Build(recipe::VmBuildArgs),
+
+    /// Re-build a project image, bypassing the cache (SC4).
+    Rebuild(recipe::VmRebuildArgs),
+
+    /// Boot an image, SSH in for debugging, shut down on exit (SC4).
+    Shell(recipe::VmShellArgs),
+
+    /// Sideload a prebuilt artifact into the local image store (SC4).
+    Import(recipe::VmImportArgs),
+
+    /// Apply the recipe's retention policy to local images (SC4).
+    Gc(recipe::VmGcArgs),
+
+    /// Repoint a rolling tag alias to a specific image (SC4).
+    Promote(recipe::VmPromoteArgs),
+
+    /// Print recipe provenance, cache key, and base lineage (SC4).
+    Inspect(recipe::VmInspectArgs),
 }
 
 /// Arguments for `ah vm list`.
@@ -217,6 +242,11 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
         type OrchestratorCtor = fn() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError>;
 
         let constructors: Vec<OrchestratorCtor> = vec![
+            || {
+                Ok(Box::new(
+                    ah_vm::backends::tart::TartOrchestrator::new_macos()?,
+                ))
+            },
             || Ok(Box::new(ah_vm::backends::lima::LimaOrchestrator::new()?)),
             || {
                 Ok(Box::new(
@@ -258,6 +288,10 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
     } else {
         // User specified a concrete orchestrator name.
         let orchestrator: Box<dyn VmOrchestrator> = match orchestrator_flag {
+            "tart" => Box::new(
+                ah_vm::backends::tart::TartOrchestrator::new_macos()
+                    .context("Failed to initialize Tart orchestrator")?,
+            ),
             "lima" => Box::new(
                 ah_vm::backends::lima::LimaOrchestrator::new()
                     .context("Failed to initialize Lima orchestrator")?,
@@ -271,7 +305,7 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
                     .context("Failed to initialize Hyper-V orchestrator")?,
             ),
             other => bail!(
-                "Unknown orchestrator '{}'. Valid options: auto, lima, qemu, hyperv",
+                "Unknown orchestrator '{}'. Valid options: auto, tart, lima, qemu, hyperv",
                 other
             ),
         };
@@ -324,10 +358,85 @@ impl VmArgs {
                 let output = run_vm_snapshot(&orch_refs, args.action, self.json)?;
                 print!("{output}");
             }
+            VmCommands::Build(args) => {
+                let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
+                let output = recipe::run_vm_build(primary, &args, None)?;
+                print!("{output}");
+            }
+            VmCommands::Rebuild(args) => {
+                let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
+                let output = recipe::run_vm_rebuild(primary, &args, None)?;
+                print!("{output}");
+            }
+            VmCommands::Shell(args) => {
+                let primary = pick_primary_for_recipe(&orchestrators, None)?;
+                let output = recipe::run_vm_shell(primary, &args)?;
+                print!("{output}");
+            }
+            VmCommands::Import(args) => {
+                let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
+                let output = recipe::run_vm_import(primary, &args)?;
+                print!("{output}");
+            }
+            VmCommands::Gc(args) => {
+                let output = recipe::run_vm_gc(&orch_refs, &args)?;
+                print!("{output}");
+            }
+            VmCommands::Promote(args) => {
+                let output = recipe::run_vm_promote(&orch_refs, &args)?;
+                print!("{output}");
+            }
+            VmCommands::Inspect(args) => {
+                let output = recipe::run_vm_inspect(&orch_refs, &args)?;
+                print!("{output}");
+            }
         }
 
         Ok(())
     }
+}
+
+/// Pick the orchestrator that the recipe driver should target. When the
+/// user passed `--backend`, look it up by id; otherwise pick the first
+/// available one.
+fn pick_primary_for_recipe(
+    orchestrators: &[Box<dyn VmOrchestrator>],
+    requested_backend: Option<&str>,
+) -> Result<Arc<dyn VmOrchestrator>> {
+    let target = match requested_backend {
+        Some(name) => orchestrators
+            .iter()
+            .find(|o| o.id() == name)
+            .ok_or_else(|| anyhow::anyhow!("requested backend '{name}' not available"))?,
+        None => orchestrators
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no orchestrators available"))?,
+    };
+    // Re-construct the same backend so we can wrap it in `Arc<dyn>`. The
+    // resolve_orchestrators path returns `Box<dyn>` which doesn't support
+    // safe `Arc` conversion without reallocating. For SC4 the recipe path
+    // only exercises Tart in production; everywhere else we surface a
+    // clear `NotAvailable` error from the driver.
+    let id = target.id();
+    let arc: Arc<dyn VmOrchestrator> = match id {
+        "tart" => Arc::new(
+            ah_vm::backends::tart::TartOrchestrator::new_macos()
+                .context("re-init tart orchestrator")?,
+        ),
+        "lima" => Arc::new(
+            ah_vm::backends::lima::LimaOrchestrator::new().context("re-init lima orchestrator")?,
+        ),
+        "qemu" => Arc::new(
+            ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()
+                .context("re-init qemu orchestrator")?,
+        ),
+        "hyperv" => Arc::new(
+            ah_vm::backends::hyperv::HyperVOrchestrator::new()
+                .context("re-init hyperv orchestrator")?,
+        ),
+        other => bail!("backend '{other}' not yet supported for SC4 recipe-driven commands"),
+    };
+    Ok(arc)
 }
 
 // ---------------------------------------------------------------------------

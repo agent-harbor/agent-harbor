@@ -18,6 +18,21 @@ async fn main() -> Result<()> {
     // is already in place).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    // `--self-digest` prints the SHA-256 of the running `ah` binary and
+    // exits without requiring a subcommand. We special-case this BEFORE
+    // clap's strict subcommand check so the user can run `ah --self-digest`
+    // standalone (used by the SC4 recipe driver's cache-key composition).
+    if std::env::args().any(|a| a == "--self-digest") {
+        let digest = ah_cli::vm::recipe::self_digest().unwrap_or_else(|_| "unknown".to_string());
+        // Direct stdout write — Logging-Guidelines.md exempts CLI commands
+        // whose entire purpose is to print to stdout.
+        #[allow(clippy::disallowed_methods)]
+        {
+            println!("{digest}");
+        }
+        return Ok(());
+    }
+
     let command = Cli::command();
     let matches = command.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
