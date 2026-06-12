@@ -35,6 +35,7 @@ pub use ah_daemon::pidfile::{
 
 pub mod activate;
 pub mod footprint;
+pub mod runtime;
 pub mod serve;
 pub mod status;
 pub mod upgrade;
