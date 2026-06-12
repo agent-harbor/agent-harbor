@@ -352,6 +352,7 @@ fn entry(name: &str, remote: &str) -> EnrollmentEntry {
     EnrollmentEntry {
         name: name.to_string(),
         remote_server: remote.to_string(),
+        fleet_url: None,
         identity_provider: ah_enroll_config::IdentityProviderKind::Files,
         identity_spiffe_socket: None,
         identity_cert: None,

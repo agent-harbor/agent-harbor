@@ -117,6 +117,7 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
     registry.upsert(EnrollmentEntry {
         name: name.clone(),
         remote_server: args.remote_server.clone(),
+        fleet_url: None,
         identity_provider,
         identity_spiffe_socket: args.spiffe_socket.clone(),
         identity_cert: args.cert_file.clone(),

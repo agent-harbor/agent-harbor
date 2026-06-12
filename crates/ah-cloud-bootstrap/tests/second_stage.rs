@@ -63,6 +63,7 @@ fn sample_payload() -> BootstrapPayload {
     };
     let enrollment = EnrollmentDetails {
         server_url: "https://ap-bi5.example.com:4433".to_string(),
+        fleet_url: None,
         server_spiffe_id: "spiffe://example.org/ah/serve".to_string(),
         server_tls_pin_sha256: "0a1b2c3d".to_string(),
         method: EnrollmentMethod::JwtToken,

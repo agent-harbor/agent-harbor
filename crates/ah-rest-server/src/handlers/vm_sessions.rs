@@ -80,10 +80,19 @@ pub struct VmSessionLaunchRequest {
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Base URL the in-VM daemon will dial back to. Defaults to the
-    /// caller-provided `server_url` (typically the same daemon's
-    /// public address).
+    /// Base URL the in-VM daemon will dial back to for REST JWT
+    /// redemption (`POST /api/v1/executors/enroll`). Typically the
+    /// same daemon's public REST address.
     pub server_url: String,
+    /// SC3: fleet QUIC URL the in-VM daemon will dial for the
+    /// long-lived mTLS connection (after redeeming its SVID via
+    /// REST). `None` falls back to `server_url` for the legacy
+    /// co-located REST+QUIC topology. The consolidated `ah server
+    /// start` runs REST on a TCP port and the fleet QUIC service on a
+    /// separate UDP port; callers in that topology MUST pass
+    /// `fleet_url` so the in-VM daemon dials the right endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_url: Option<String>,
     /// TLS leaf-cert pin (sha-256 hex). Empty string disables pinning
     /// (dev only).
     #[serde(default)]
@@ -209,6 +218,7 @@ pub async fn launch(
         bootstrap_jwt: minted.token.clone(),
         bootstrap_jti: minted.jti.clone(),
         server_url: req.server_url.clone(),
+        fleet_url: req.fleet_url.clone(),
         server_ca_pin_sha256: req.server_ca_pin_sha256.clone(),
         tenant_id: tenant_id.clone(),
         project_id: project_id.clone(),

@@ -91,6 +91,7 @@ fn sentinel_payload(server_url: &str) -> BootstrapPayload {
     };
     let enrollment = EnrollmentDetails {
         server_url: server_url.to_string(),
+        fleet_url: None,
         server_spiffe_id: "spiffe://example.org/ah/serve".to_string(),
         server_tls_pin_sha256: "0a1b2c3d".to_string(),
         method: EnrollmentMethod::JwtToken,

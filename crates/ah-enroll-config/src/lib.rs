@@ -67,9 +67,28 @@ pub struct EnrollmentEntry {
     /// diffing and as the per-enrollment subdirectory under `$STATE`.
     pub name: String,
 
-    /// QUIC access-point URL (e.g. `https://ap.example.com:4433`).
+    /// REST access-point URL (e.g. `https://ap.example.com:4111`).
+    /// Used for JWT redemption against
+    /// `${remote_server}/api/v1/executors/enroll`. Pre-SC3 this URL
+    /// was also reused for the QUIC channel; SC3 introduces
+    /// [`Self::fleet_url`] so REST and QUIC can live on different
+    /// host:port pairs in the consolidated `ah server start`
+    /// topology.
     #[serde(rename = "remote-server")]
     pub remote_server: String,
+
+    /// SC3: fleet QUIC URL (e.g. `https://ap.example.com:4433`).
+    /// When `Some`, the in-VM enrollment-daemon dials THIS URL for
+    /// the long-lived mTLS QUIC channel (after redeeming its SVID
+    /// against `remote_server`). `None` keeps the legacy behavior
+    /// of dialing `remote_server` for both REST and QUIC.
+    ///
+    /// Populated either directly via the `enrollments.toml` schema
+    /// or, more commonly, by
+    /// `ah server bootstrap-from-carrier`'s `seed_enrollment` when
+    /// it copies `payload.enrollment.fleet_url` into the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "fleet-url")]
+    pub fleet_url: Option<String>,
 
     #[serde(default, rename = "identity-provider")]
     pub identity_provider: IdentityProviderKind,
@@ -121,6 +140,7 @@ impl EnrollmentEntry {
         Self {
             name: name.into(),
             remote_server: remote_server.into(),
+            fleet_url: None,
             identity_provider: IdentityProviderKind::default(),
             identity_spiffe_socket: None,
             identity_cert: None,

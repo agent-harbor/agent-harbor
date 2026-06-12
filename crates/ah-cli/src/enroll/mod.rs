@@ -196,6 +196,7 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
     let entry = EnrollmentEntry {
         name: name.clone(),
         remote_server: args.remote_server.clone(),
+        fleet_url: None,
         identity_provider: args.identity_provider.into(),
         identity_spiffe_socket: args.identity_spiffe_socket.clone(),
         identity_cert: args.identity_cert.clone(),

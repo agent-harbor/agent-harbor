@@ -91,6 +91,14 @@ impl VmSessionLauncher for TartVmSessionLauncher {
         };
         let enrollment = EnrollmentDetails {
             server_url: spec.server_url.clone(),
+            // SC3: when the caller passes a separate `fleet_url`, the
+            // in-VM enrollment daemon dials that endpoint for the QUIC
+            // channel (REST + QUIC are not co-located in the
+            // consolidated `ah server start`: REST runs on TCP and
+            // fleet QUIC on UDP, typically at the same host but
+            // different ports). `None` keeps the legacy behavior of
+            // dialing `server_url` for both.
+            fleet_url: spec.fleet_url.clone(),
             server_spiffe_id: format!("spiffe://ah.local/ah/serve/{}", spec.vm_name),
             server_tls_pin_sha256: spec.server_ca_pin_sha256.clone(),
             method: EnrollmentMethod::JwtToken,

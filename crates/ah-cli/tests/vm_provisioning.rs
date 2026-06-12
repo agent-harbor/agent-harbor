@@ -74,6 +74,7 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
         orchestrator: &orch,
         token_issuer: &issuer,
         server_url,
+        fleet_url: None,
         server_ca_pin_sha256: server_pin,
         tenant_id: tenant,
         project_id: Some(project),

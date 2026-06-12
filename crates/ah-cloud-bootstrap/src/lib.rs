@@ -105,8 +105,23 @@ impl EnrollmentMethod {
 /// Server-side enrollment details (URL + pin + method-specific proof).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentDetails {
-    /// Base URL of the AH server's enrollment endpoint.
+    /// Base URL of the AH server's REST enrollment endpoint
+    /// (`http(s)://host:port`). The in-guest enroller POSTs to
+    /// `${server_url}/api/v1/executors/enroll` to redeem its
+    /// bootstrap proof and receive an SVID.
     pub server_url: String,
+    /// SC3: Base URL of the AH server's fleet QUIC endpoint
+    /// (`https://host:port`). When present, the in-guest enrollment
+    /// daemon dials THIS address (not `server_url`) to open the
+    /// long-lived mTLS QUIC channel after redeeming its SVID.
+    ///
+    /// `None` keeps the legacy behavior: the daemon dials the same
+    /// `server_url` for both REST redemption and the QUIC channel,
+    /// which is correct when the operator co-locates both endpoints
+    /// at the same host:port (uncommon; the consolidated `ah server
+    /// start` runs REST on a TCP port and QUIC on a UDP port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_url: Option<String>,
     /// SPIFFE identity the server presents.
     pub server_spiffe_id: String,
     /// SHA-256 of the server's TLS leaf certificate, lowercase hex.
@@ -577,6 +592,7 @@ mod tests {
         };
         let enrollment = EnrollmentDetails {
             server_url: "https://ap.example.com".to_string(),
+            fleet_url: None,
             server_spiffe_id: "spiffe://example.org/ah/serve".to_string(),
             server_tls_pin_sha256: "0a1b2c3d".to_string(),
             method: EnrollmentMethod::JwtToken,

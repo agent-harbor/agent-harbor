@@ -387,6 +387,7 @@ mod tests {
             },
             EnrollmentDetails {
                 server_url: "https://ap.example.com".to_string(),
+                fleet_url: None,
                 server_spiffe_id: "spiffe://x/ah/serve".to_string(),
                 server_tls_pin_sha256: "deadbeef".to_string(),
                 method: EnrollmentMethod::JwtToken,

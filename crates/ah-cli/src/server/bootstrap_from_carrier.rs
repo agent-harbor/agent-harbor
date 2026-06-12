@@ -648,6 +648,10 @@ fn seed_enrollment(
     registry.upsert(EnrollmentEntry {
         name: name.clone(),
         remote_server: payload.enrollment.server_url.clone(),
+        // SC3: thread the BootstrapPayload's optional fleet_url into
+        // the on-disk enrollment entry so the in-VM enrollment-daemon
+        // dials the right address for the long-lived QUIC channel.
+        fleet_url: payload.enrollment.fleet_url.clone(),
         identity_provider: IdentityProviderKind::Spiffe,
         identity_spiffe_socket: None,
         identity_cert: None,

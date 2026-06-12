@@ -331,8 +331,16 @@ pub struct VmStageConfig<'a> {
     pub orchestrator: &'a TartOrchestrator,
     /// JWT issuer the test verifies against.
     pub token_issuer: &'a BootstrapTokenIssuer,
-    /// Server URL recorded in the payload.
+    /// REST server URL recorded in the payload (the in-VM enroller
+    /// POSTs `${server_url}/api/v1/executors/enroll` to redeem its
+    /// JWT).
     pub server_url: &'a str,
+    /// SC3: fleet QUIC URL recorded in the payload. When `Some`, the
+    /// in-VM enrollment daemon dials THIS endpoint for the long-lived
+    /// mTLS QUIC channel instead of `server_url`. The host portion
+    /// must resolve to an address the VM can reach; the URL scheme is
+    /// for symmetry only (QUIC is always TLS-over-UDP).
+    pub fleet_url: Option<&'a str>,
     /// TLS pin recorded in the payload.
     pub server_ca_pin_sha256: &'a str,
     /// Tenant id stamped into the JWT scope.
@@ -455,6 +463,7 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
     };
     let enrollment = EnrollmentDetails {
         server_url: cfg.server_url.to_string(),
+        fleet_url: cfg.fleet_url.map(|s| s.to_string()),
         server_spiffe_id: format!("spiffe://ah.local/ah/serve/{vm_id}"),
         server_tls_pin_sha256: cfg.server_ca_pin_sha256.to_string(),
         method: EnrollmentMethod::JwtToken,
@@ -532,6 +541,7 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         orchestrator: &orchestrator,
         token_issuer: &cfg.handles.token_issuer,
         server_url: &cfg.server_url,
+        fleet_url: None,
         server_ca_pin_sha256: &cfg.server_ca_pin_sha256,
         tenant_id: DEFAULT_TENANT_ID,
         project_id: Some(DEFAULT_PROJECT_ID),

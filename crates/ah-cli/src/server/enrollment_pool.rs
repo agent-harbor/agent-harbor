@@ -543,6 +543,7 @@ impl EnrollmentPool {
                     // separately via [`set_state`].
                     let connection_relevant_changed = handle.entry.remote_server
                         != new_entry.remote_server
+                        || handle.entry.fleet_url != new_entry.fleet_url
                         || handle.entry.identity_provider != new_entry.identity_provider
                         || handle.entry.identity_cert != new_entry.identity_cert
                         || handle.entry.identity_key != new_entry.identity_key
@@ -1142,10 +1143,15 @@ pub mod production_connector {
                 .context("convert rustls config to quic client config")?;
             let client_config = quinn::ClientConfig::new(Arc::new(quic));
 
-            // Parse `entry.remote_server` (`https://host:port` or
-            // `host:port`) → resolve to a SocketAddr.
-            let target = parse_remote_target(&entry.remote_server)
-                .with_context(|| format!("parse remote_server `{}`", entry.remote_server))?;
+            // SC3: prefer `entry.fleet_url` when present so the QUIC
+            // dial targets the fleet endpoint (the consolidated
+            // `ah server start` runs REST on a TCP port and fleet
+            // QUIC on a separate UDP port). The pre-SC3 fallback to
+            // `entry.remote_server` keeps deployments that
+            // co-locate both endpoints working unchanged.
+            let dial_target = entry.fleet_url.as_deref().unwrap_or(&entry.remote_server);
+            let target = parse_remote_target(dial_target)
+                .with_context(|| format!("parse fleet QUIC target `{}`", dial_target))?;
             let server_name = target.host.clone();
 
             let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())

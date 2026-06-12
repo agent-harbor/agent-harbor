@@ -51,9 +51,16 @@ pub struct VmLaunchSpec {
     /// JTI of `bootstrap_jwt` — surfaced so the handler can verify the
     /// launcher staged the right token.
     pub bootstrap_jti: String,
-    /// Base URL the in-VM daemon will dial to redeem the JWT and open
-    /// the QUIC enrollment channel.
+    /// REST URL the in-VM daemon dials to redeem the JWT via
+    /// `POST /api/v1/executors/enroll`.
     pub server_url: String,
+    /// SC3: fleet QUIC URL the in-VM daemon dials for the long-lived
+    /// mTLS connection. `None` falls back to `server_url` for
+    /// backward compatibility with deployments that co-locate REST
+    /// and QUIC at the same `host:port` (uncommon — the consolidated
+    /// `ah server start` runs REST on a TCP port and QUIC on a
+    /// separate UDP port).
+    pub fleet_url: Option<String>,
     /// TLS leaf-cert pin (sha-256 hex) the in-VM daemon checks before
     /// trusting `server_url`.
     pub server_ca_pin_sha256: String,
