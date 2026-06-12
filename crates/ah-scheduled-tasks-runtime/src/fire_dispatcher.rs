@@ -12,7 +12,7 @@
 //! variant and return a [`DispatchOutcome`] that tells the Runner
 //! which fields to write back on the run row.
 //!
-//! ## Production wiring (deferral notes)
+//! ## Production wiring
 //!
 //! [`RestFireDispatcher`] is wired against an in-process [`reqwest`]
 //! client pointed at the host's own REST surface.
@@ -21,19 +21,18 @@
 //!   stored `task_payload_json` body.  This route exists today
 //!   (`ah-rest-server/src/handlers/tasks.rs`) so the production path is
 //!   live.
-//! - [`ScheduledTaskSpec::DelegatedAgentInbound`] is **deferred**: the
-//!   companion REST route `POST /api/v1/delegated-agents/{agent_id}/inbound`
-//!   for synthetic engagements has not landed yet (it is scheduled
-//!   alongside the Delegated Agent operator surface).  Until that
-//!   route exists, the dispatcher returns a hard error
-//!   ([`DispatchError::Rejected`]) so the run is recorded as `Failed`
-//!   rather than silently no-op'ing.  S.4 tests use
-//!   [`crate::stubs::StubFireDispatcher`] and so are unaffected; the
-//!   production wiring lands when the corresponding REST route ships.
+//! - [`ScheduledTaskSpec::DelegatedAgentInbound`] posts to
+//!   `POST /api/v1/delegated-agents/{agent_id}/inbound` with a
+//!   [`SynthesizeInboundRequest`]-shaped body carrying the configured
+//!   `scope_key` + `inbound_payload_json`.  The handler runs the F.7
+//!   engagement filter (and F.13 quota gate when wired), then either
+//!   resolves an existing session or creates a fresh one.  The S.4
+//!   follow-on (June 2026) landed this route; the dispatcher's
+//!   `dispatch_delegated_inbound` method now wires through end-to-end.
 //!
 //! See the milestone status entry under §S.4 in
-//! `specs/Public/Scheduled-Tasks.milestones.org` for the
-//! deferred-wiring receipt.
+//! `specs/Public/Scheduled-Tasks.milestones.org` for the wiring
+//! receipt.
 
 use ah_domain_types::scheduled_task::{ScheduledTask, ScheduledTaskRun, ScheduledTaskSpec};
 use async_trait::async_trait;
@@ -262,20 +261,69 @@ impl RestFireDispatcher {
 
     async fn dispatch_delegated_inbound(
         &self,
-        _agent_id: &str,
-        _scope_key: &str,
-        _inbound_payload_json: &serde_json::Value,
+        agent_id: &str,
+        scope_key: &str,
+        inbound_payload_json: &serde_json::Value,
     ) -> Result<DispatchOutcome, DispatchError> {
-        // DEFERRED: see module-level docstring.  The synthetic-inbound
-        // REST route does not exist yet.  Returning Rejected (rather
-        // than a silent Ok) makes the deferral observable on the run
-        // row and surfaces it in operator UIs.
-        Err(DispatchError::Rejected(
-            "DelegatedAgentInbound dispatch is deferred — \
-             POST /api/v1/delegated-agents/{id}/inbound is not yet \
-             implemented; see Scheduled-Tasks.milestones.org §S.4."
-                .to_string(),
-        ))
+        // S.4 follow-on wire: POST to
+        // /delegated-agents/{agent_id}/inbound with the synthetic-
+        // inbound shape the REST handler expects (see
+        // `ah_rest_server::handlers::delegated_agent_inbound`).
+        let url = format!(
+            "{base}/delegated-agents/{agent_id}/inbound",
+            base = self.base_url,
+        );
+        let body = serde_json::json!({
+            "scope_key": scope_key,
+            "inbound_payload": inbound_payload_json,
+            "origin": "scheduled_task",
+        });
+        let builder = self.http_client.post(&url).json(&body);
+        let response = self
+            .attach_auth(builder)
+            .send()
+            .await
+            .map_err(|e| DispatchError::Transport(format!("POST {url} failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(DispatchError::Rejected(format!(
+                "POST {url} returned {status}: {text}"
+            )));
+        }
+        let body_json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| DispatchError::Rejected(format!("invalid JSON response: {e}")))?;
+        // The handler returns either
+        // `{ "outcome": "accepted", "session_id": "...", "created": ... }`
+        // or `{ "outcome": "rejected", "reason": "...", "detail": {...} }`.
+        // The rejected branch is a successful HTTP call (2xx) but a
+        // failed dispatch from the scheduler's point of view -- the
+        // synthetic inbound was rejected by the agent's engagement
+        // filter.  Surface that as `DispatchError::Rejected` so the
+        // run row is `Failed` with the explanatory reason.
+        let outcome_tag = body_json.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
+        match outcome_tag {
+            "accepted" => {
+                let session_id =
+                    body_json.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                Ok(DispatchOutcome {
+                    target_session_id: session_id,
+                    target_task_id: None,
+                    metadata: Some(body_json),
+                })
+            }
+            "rejected" => {
+                let reason = body_json.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
+                Err(DispatchError::Rejected(format!(
+                    "engagement gateway rejected inbound: {reason}"
+                )))
+            }
+            _ => Err(DispatchError::Rejected(format!(
+                "POST {url} returned unrecognized outcome shape: {body_json}"
+            ))),
+        }
     }
 }
 

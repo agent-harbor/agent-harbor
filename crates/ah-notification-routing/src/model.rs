@@ -113,6 +113,13 @@ pub enum NotificationKind {
     DraftApproval,
     PolicyViolationAlert,
     DelegatedAgentStuck,
+    /// F.13: monthly cost budget exhausted for one delegated agent.
+    /// Emitted by the QuotaGate the first time the monthly cost
+    /// ledger crosses the configured `cost_budget_per_month_usd` and
+    /// flips the agent row's `paused_due_to_cost_budget` flag from
+    /// `false` to `true`.  Routed to the tenant-operator scope so the
+    /// human running the deployment notices the durable pause.
+    DelegatedAgentCostBudgetExhausted,
 
     // Adapter-driven (AMPA)
     AmpaAttention,
@@ -854,6 +861,7 @@ mod tests {
             DraftApproval,
             PolicyViolationAlert,
             DelegatedAgentStuck,
+            DelegatedAgentCostBudgetExhausted,
             AmpaAttention,
             AmpaAccountFlagged,
             AmpaRateLimit,

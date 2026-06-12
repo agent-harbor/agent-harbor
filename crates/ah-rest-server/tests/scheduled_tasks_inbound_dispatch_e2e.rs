@@ -1,0 +1,273 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Phase S.4 follow-on end-to-end test:
+//! `RestFireDispatcher::dispatch` for the
+//! `ScheduledTaskSpec::DelegatedAgentInbound` variant should POST to
+//! the newly-live `/api/v1/delegated-agents/{id}/inbound` endpoint and
+//! return a `DispatchOutcome` with `target_session_id = Some(...)`.
+//!
+//! We don't spin up the full `Runner` here -- the runner-integration
+//! tests live in `ah-scheduled-tasks-runtime/tests/runner_integration.rs`
+//! and they exercise the polling loop against a `StubFireDispatcher`.
+//! What's new in this milestone is that the production
+//! `RestFireDispatcher` now has a live REST counterpart to POST to;
+//! this test boots a real `ah-rest-server` against a tempfile sqlite
+//! DB, points the dispatcher at the bound address, and asserts the
+//! HTTP-level handshake.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ah_delegated_agent_session::{SessionManager, StubSandboxProvisioner};
+use ah_delegated_agent_workspace::{
+    Materializer,
+    stubs::{StubGitRunner, StubHttpFetcher, StubKbResolver, StubSecretResolver},
+};
+use ah_domain_types::delegated_agent::{
+    AuditLogLevel, ContentFormat, DelegatedAgentStatus, EngagementFilter, OutboundPolicy,
+    SelfReflectionScope, SessionScope, WorkspaceTemplateComponent,
+};
+use ah_domain_types::scheduled_task::{
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduleTrigger,
+    ScheduledTask, ScheduledTaskRun, ScheduledTaskSpec, ScheduledTaskStatus,
+};
+use ah_local_db::{
+    DEFAULT_TENANT_ID, DelegatedAgentsStore, NewDelegatedAgent, NewWorkspaceTemplate,
+};
+use ah_rest_server::Server;
+use ah_rest_server::config::ServerConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_scheduled_tasks_runtime::{FireDispatcher, RestFireDispatcher};
+use chrono::Utc;
+
+static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_db_path() -> String {
+    let pid = std::process::id();
+    let n = DB_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let p = std::env::temp_dir().join(format!("ah_st_inbound_e2e_{pid}_{n}.sqlite"));
+    let _ = std::fs::remove_file(&p);
+    format!("sqlite:{}", p.display())
+}
+
+struct BootHarness {
+    addr: String,
+    serve: tokio::task::JoinHandle<()>,
+    pool: sqlx::AnyPool,
+    _workspace_dir: tempfile::TempDir,
+}
+
+async fn boot_server() -> BootHarness {
+    let _ = tracing_subscriber::fmt::try_init();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: fresh_db_path(),
+        ..ServerConfig::default()
+    };
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+
+    let workspace_dir = tempfile::tempdir().expect("ws tempdir");
+    let materializer = Arc::new(Materializer::new(
+        Arc::new(StubSecretResolver::new(Vec::<(&str, &[u8])>::new())),
+        Arc::new(StubKbResolver::default()),
+        Arc::new(StubGitRunner::default()),
+        Arc::new(StubHttpFetcher::new(Vec::<(&str, &[u8])>::new())),
+    ));
+    let stub = Arc::new(StubSandboxProvisioner::new());
+    let manager = SessionManager::new(
+        Arc::new(state.db.pool().clone()),
+        materializer,
+        stub.clone(),
+        workspace_dir.path().to_path_buf(),
+        "executor-test".into(),
+    );
+
+    let pool = state.db.pool().clone();
+    let mut state = state;
+    state.delegated_agent_session_runtime = Some(Arc::new(manager));
+
+    let server = Server::with_state(config.clone(), state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr().to_string();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    BootHarness {
+        addr,
+        serve,
+        pool,
+        _workspace_dir: workspace_dir,
+    }
+}
+
+impl Drop for BootHarness {
+    fn drop(&mut self) {
+        self.serve.abort();
+    }
+}
+
+fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
+    NewDelegatedAgent {
+        tenant_id: tenant_id.into(),
+        workspace_id: "ws-1".into(),
+        name: "test-agent".into(),
+        purpose: "p".into(),
+        created_by_ah_user_id: "user-1".into(),
+        status: DelegatedAgentStatus::Active,
+        sandbox_profile_id: "sp-1".into(),
+        workspace_template_id: workspace_template_id.into(),
+        session_scope: SessionScope::Thread,
+        session_ttl_secs: 3600,
+        session_max_messages: 30,
+        session_max_concurrent: 5,
+        ampa_adapter_installs: vec![],
+        custom_tools_per_adapter: Default::default(),
+        network_agnostic_tools: vec![],
+        external_mcp_tools: vec![],
+        self_reflection_tool_enabled: false,
+        self_reflection_scope: SelfReflectionScope::OwnThreadsOnly,
+        self_reflection_max_lookback_days: 30,
+        feeds: vec![],
+        mention_triggers: vec![],
+        follow_list: vec![],
+        rate_inbound_per_hour: 100,
+        engagement_filter: EngagementFilter::default(),
+        outbound_policy: OutboundPolicy::Autonomous,
+        output_filters: vec![],
+        rate_outbound_per_hour: 10,
+        rate_outbound_per_day: 50,
+        rate_outbound_per_target_per_day: 3,
+        cost_budget_per_month_usd: 10.0,
+        display_name: "d".into(),
+        avatar_url: None,
+        bio: None,
+        cannot_impersonate: vec![],
+        audit_log_level: AuditLogLevel::Summary,
+        audit_retention_days: 30,
+        allow_lower_tier_sandbox: false,
+        allow_wildcard_egress: false,
+    }
+}
+
+fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
+    NewWorkspaceTemplate {
+        tenant_id: tenant_id.into(),
+        name: "tpl".into(),
+        description: None,
+        components: vec![WorkspaceTemplateComponent::LiteralFile {
+            path: "AGENTS.md".into(),
+            content: "# agent\n".into(),
+            format: ContentFormat::Markdown,
+            mode: 0o644,
+        }],
+        ephemeral_dirs: vec![],
+        created_by_ah_user_id: "user-1".into(),
+    }
+}
+
+async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
+    let store = DelegatedAgentsStore::new(pool);
+    let template = store.create_template(&make_new_template(tenant_id)).await.expect("tpl");
+    let agent = store
+        .create_agent(&make_new_agent(tenant_id, &template.id))
+        .await
+        .expect("agent");
+    agent.id
+}
+
+fn make_scheduled_task(agent_id: &str, scope_key: &str) -> ScheduledTask {
+    let now = Utc::now();
+    ScheduledTask {
+        id: uuid::Uuid::now_v7().to_string(),
+        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        name: "scheduled-inbound".to_string(),
+        description: None,
+        status: ScheduledTaskStatus::Enabled,
+        paused_until: None,
+        schedule: ScheduleSpec {
+            trigger: ScheduleTrigger::Interval {
+                every_secs: 3600,
+                anchor_at: None,
+            },
+            timezone: "UTC".to_string(),
+            jitter_secs: 0,
+            natural_language_hint: None,
+        },
+        target: ScheduledTaskSpec::DelegatedAgentInbound {
+            agent_id: agent_id.to_string(),
+            scope_key: scope_key.to_string(),
+            inbound_payload_json: serde_json::json!({
+                "body": "scheduled-wake-up",
+                "author_id": "@scheduler",
+            }),
+        },
+        concurrency_policy: ConcurrencyPolicy::Allow,
+        misfire_policy: MisfirePolicy::RunOnce,
+        history_retention: HistoryRetention::default(),
+        next_fire_at: Some(now),
+        last_fire_at: None,
+        last_run_state: None,
+        consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn make_scheduled_task_run(task: &ScheduledTask) -> ScheduledTaskRun {
+    let now = Utc::now();
+    ScheduledTaskRun {
+        id: uuid::Uuid::now_v7().to_string(),
+        scheduled_task_id: task.id.clone(),
+        tenant_id: task.tenant_id.clone(),
+        fire_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        state: RunState::Pending,
+        target_session_id: None,
+        target_task_id: None,
+        error: None,
+        skipped_reason: None,
+        failure_reason: None,
+        metadata_json: None,
+        created_at: now,
+    }
+}
+
+// =====================================================================
+// rest_fire_dispatcher_delegated_inbound_e2e
+// =====================================================================
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_fire_dispatcher_delegated_inbound_e2e() {
+    let h = boot_server().await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+
+    // Construct the production dispatcher pointed at the bound REST
+    // server.  No bearer token is needed in the in-process test
+    // deployment.
+    let base_url = format!("http://{}/api/v1", h.addr);
+    let dispatcher = RestFireDispatcher::new(base_url, None);
+
+    let task = make_scheduled_task(&agent_id, "thread:scheduler:install-1:e2e");
+    let run = make_scheduled_task_run(&task);
+
+    // Dispatch through the production path.  Asserts:
+    //   1. The HTTP handshake completes (no transport error).
+    //   2. The handler returns a Success with a session_id.
+    //   3. The dispatch outcome surfaces the session_id on
+    //      `target_session_id`.
+    let outcome = dispatcher.dispatch(&task, &run).await.expect("dispatch must succeed e2e");
+    let session_id = outcome
+        .target_session_id
+        .as_deref()
+        .expect("dispatch outcome must carry target_session_id");
+    assert!(!session_id.is_empty(), "session id must be non-empty");
+
+    // Round-trip: the row exists in the DB.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let row = store.get_session(session_id).await.expect("get").expect("row");
+    assert_eq!(row.delegated_agent_id, agent_id);
+    assert_eq!(row.scope_key, "thread:scheduler:install-1:e2e");
+}

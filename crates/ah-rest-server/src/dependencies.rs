@@ -668,12 +668,26 @@ impl DefaultServerDependencies {
             // handler skips the send-on-approve path and only
             // flips the draft row's decision (legacy F.9 behavior).
             delegated_agent_outbound_audit_writer: None,
+            // Phase F.13 follow-on: cost-budget notification sink.
+            // `None` at boot keeps the durable-flag-only behavior
+            // until production wiring constructs a real router; tests
+            // inject a recording mock via post-build AppState
+            // mutation.
+            cost_budget_notifier: None,
             // Phase S.4: wakeup channel for the Scheduled Tasks
             // runtime.  `None` at boot; populated by `Server::bind`
             // when it spawns the Runner.  PATCH handlers skip the
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            // Phase S.4 follow-on: shutdown channel for the
+            // Scheduled Tasks runtime.  Wrapped in `Arc<Mutex<>>` so
+            // `Server::shutdown` can `take()` the sender without
+            // requiring `&mut AppState` (AppState clones into every
+            // handler).  Populated by `Server::with_state` when the
+            // Runner is spawned; `None` after the shutdown signal
+            // fires or when no Runner was started.
+            scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: default to the unconfigured launcher so a request
             // to `/vm-sessions/launch` against a misconfigured server
             // surfaces a clear 503 instead of timing out on the

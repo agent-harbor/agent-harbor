@@ -2217,6 +2217,21 @@ pub struct AppState {
     pub delegated_agent_outbound_audit_writer:
         Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundAuditWriter>>,
 
+    /// Delegated Agent Layer (Phase F.13 follow-on) — optional
+    /// Notification-Routing sink the [`ah_delegated_agent_session::QuotaGate`]
+    /// publishes a `DelegatedAgentCostBudgetExhausted` notification
+    /// through the FIRST time a cost-budget exhaustion flips an
+    /// agent's `paused_due_to_cost_budget` flag.  `None` keeps the
+    /// pre-follow-on behavior (durable flag only, no live operator
+    /// alert).
+    ///
+    /// Set by production wiring to a
+    /// [`ah_notification_routing::BasicNotificationRouter`] over the
+    /// tenant's notification store.  Tests inject a recording mock to
+    /// assert the emit-once semantics.
+    pub cost_budget_notifier:
+        Option<std::sync::Arc<dyn ah_notification_routing::NotificationRouter>>,
+
     /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
     /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
     /// handlers that change a row's `schedule` field send `()` on this
@@ -2229,6 +2244,24 @@ pub struct AppState {
     /// PATCH handlers silently skip the wake-up step; the Runner will
     /// pick up the change on its next poll.
     pub scheduled_tasks_wakeup_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+
+    /// Scheduled Tasks subsystem (Phase S.4): shutdown channel into
+    /// the background [`ah_scheduled_tasks_runtime::Runner`].  When
+    /// the server's [`crate::server::Server::shutdown`] method is
+    /// invoked (or the optional ctrl-C path fires), the sender is
+    /// taken out of the slot and `send(())` is called so the Runner
+    /// observes its `shutdown_rx` and exits gracefully — closing any
+    /// in-flight DB transaction before the runtime is torn down.
+    ///
+    /// `None` when no scheduler Runner is spawned, OR when the
+    /// shutdown signal has already fired (the sender is consumed
+    /// on `send`).
+    ///
+    /// Wrapped in [`std::sync::Mutex`] so the shutdown path can take
+    /// ownership of the sender without requiring `&mut AppState` —
+    /// AppState is cloned into every request handler.
+    pub scheduled_tasks_shutdown_tx:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 
     /// Legacy-Retirement-Integration LR3: pluggable launcher consulted
     /// by `POST /api/v1/vm-sessions/launch`. The handler mints the

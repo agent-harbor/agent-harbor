@@ -89,6 +89,13 @@ pub struct BoundServer {
     /// Supervisor handle started right before `serve()` begins so its
     /// per-bot workers have the freshly-bound REST server already up.
     bot_supervisor: Option<ah_bot_manager::BotSupervisorHandle>,
+    /// Phase S.4 follow-on: handle on the AppState slot holding the
+    /// Scheduled-Tasks Runner's `shutdown_tx`.  Cloned from the
+    /// upstream [`Server::pending_state`] at bind time so the
+    /// BoundServer (or a serve-time signal handler) can fire the
+    /// runner shutdown without holding a reference to the full state.
+    scheduled_tasks_shutdown_tx:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl Server {
@@ -273,10 +280,12 @@ impl Server {
         // The Runner handle's `wakeup_tx` is stashed on `AppState` so
         // the PATCH handler can signal "the schedule changed; re-poll
         // immediately" without waiting out the natural poll interval.
-        // The shutdown sender is intentionally dropped at the end of
-        // boot — the Runner lives for the duration of the process and
-        // tokio cancels the spawn on runtime drop.
-        let scheduled_tasks_wakeup_tx = {
+        // The shutdown sender is stashed on `AppState` so the server's
+        // [`Server::shutdown`] method can signal the Runner to exit
+        // gracefully on SIGTERM (per the S.4 follow-on -- previously
+        // this sender was dropped at boot, relying on the tokio
+        // runtime tear-down to abort the spawned Runner).
+        let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
             let pool = state.db.pool().clone();
             let dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
                 format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
@@ -295,15 +304,11 @@ impl Server {
                     tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
                 }
             });
-            // Drop the shutdown sender — the Runner runs for the
-            // duration of the process and tokio aborts the spawn when
-            // the runtime is torn down.  See the design note above for
-            // the deferred-shutdown-channel rationale.
-            std::mem::drop(handle.shutdown_tx);
-            handle.wakeup_tx
+            (handle.wakeup_tx, handle.shutdown_tx)
         };
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
+        *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
         let state = state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
@@ -1066,6 +1071,15 @@ impl Server {
                 "/delegated-agents/:agent_id/drafts/:draft_id/edit-then-send",
                 post(handlers::delegated_agent_drafts::edit_then_send_draft),
             )
+            // Phase S.4 follow-on: synthetic inbound endpoint.  The
+            // scheduled-tasks Runner targets this when
+            // `ScheduledTaskSpec::DelegatedAgentInbound` fires.  Must
+            // be registered BEFORE `/delegated-agents/:id` so axum's
+            // matcher picks the longer literal suffix.
+            .route(
+                "/delegated-agents/:agent_id/inbound",
+                post(handlers::delegated_agent_inbound::synthesize_inbound),
+            )
             // Phase F.13 rate-quota + cost-budget sub-resources.
             // Registered BEFORE the `/delegated-agents/:id` CRUD
             // verbs so axum's matcher picks the longer literal suffix.
@@ -1763,11 +1777,13 @@ impl Server {
         )
         .await;
 
+        let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         Ok(BoundServer {
             listener,
             app: self.app,
             acp_gateway: self.acp_gateway,
             bot_supervisor,
+            scheduled_tasks_shutdown_tx,
         })
     }
 
@@ -1788,6 +1804,36 @@ impl Server {
     /// Get the bind address
     pub fn addr(&self) -> SocketAddr {
         self.config.bind_addr
+    }
+
+    /// Signal the background Scheduled-Tasks
+    /// [`ah_scheduled_tasks_runtime::Runner`] to shut down gracefully.
+    /// Idempotent: a second call after the sender was already taken
+    /// is a no-op so SIGTERM + ctrl-C paths can both invoke this.
+    ///
+    /// This is the S.4 follow-on wire-in: previously
+    /// [`Self::with_state`] dropped the Runner's `shutdown_tx`
+    /// immediately, leaving the Runner alive until tokio aborted it
+    /// on runtime tear-down.  Now production deployments that need a
+    /// clean SIGTERM-driven shutdown call this method from their
+    /// signal handler and the Runner's `run()` future resolves
+    /// `Ok(())` shortly after.
+    pub fn shutdown_scheduled_tasks_runner(&self) {
+        shutdown_scheduled_tasks_runner_from_state(&self.pending_state);
+    }
+}
+
+/// Helper used by both [`Server::shutdown_scheduled_tasks_runner`]
+/// and [`BoundServer::shutdown_scheduled_tasks_runner`] to send `()`
+/// on the stored shutdown channel, idempotently.  Pulled out so the
+/// two surfaces share the same `take + send` semantics.
+fn shutdown_scheduled_tasks_runner_from_state(state: &AppState) {
+    let sender = state.scheduled_tasks_shutdown_tx.lock().unwrap().take();
+    if let Some(tx) = sender {
+        // The receiver may have already been dropped (the Runner exited
+        // for another reason — error path, etc.) in which case `send`
+        // returns Err; that's a successful no-op for our purposes.
+        let _ = tx.send(());
     }
 }
 
@@ -1824,6 +1870,35 @@ impl BoundServer {
     pub fn local_addr(&self) -> SocketAddr {
         // local_addr() was already checked in bind(), so this should not fail
         self.listener.local_addr().expect("listener has valid local address")
+    }
+
+    /// Signal the background Scheduled-Tasks Runner to shut down
+    /// gracefully.  See
+    /// [`Server::shutdown_scheduled_tasks_runner`] for the design
+    /// rationale.  Idempotent: subsequent calls after the sender was
+    /// taken are no-ops.
+    ///
+    /// Production deployments typically invoke this from their
+    /// SIGTERM signal handler before awaiting the [`Self::serve`]
+    /// future to complete.
+    pub fn shutdown_scheduled_tasks_runner(&self) {
+        let sender = self.scheduled_tasks_shutdown_tx.lock().unwrap().take();
+        if let Some(tx) = sender {
+            // The receiver may have already been dropped (the Runner
+            // exited for another reason — error path, etc.) in which
+            // case `send` returns Err; that's a successful no-op for
+            // our purposes.
+            let _ = tx.send(());
+        }
+    }
+
+    /// Borrow the shared shutdown-channel handle.  Used by tests +
+    /// integration callers that want to defer the actual `send` call
+    /// to a tokio signal handler installed by the caller.
+    pub fn scheduled_tasks_shutdown_handle(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> {
+        self.scheduled_tasks_shutdown_tx.clone()
     }
 
     /// Start serving requests.

@@ -466,27 +466,31 @@
       description: Runner::new returns a RunnerHandle whose wakeup_tx + shutdown_tx are usable while the Runner is alive.
       status: passing
 
-*** Deferred work
-    - =RestFireDispatcher::dispatch_delegated_inbound=: the
-      synthetic-engagement REST route
-      =POST /api/v1/delegated-agents/{agent_id}/inbound= does not
-      exist yet (it is scheduled alongside the Delegated Agent
-      operator surface).  Until that route lands the dispatcher
-      surfaces =DispatchError::Rejected= for
-      =ScheduledTaskSpec::DelegatedAgentInbound= variants, so a
-      scheduled fire targeting a delegated agent is recorded as
-      =Failed= with an explanatory error rather than silently
-      no-op'ing.  Tests use =StubFireDispatcher= and so are
-      unaffected; production wiring follows when the inbound POST
-      ships.
-    - =Runner::run= consumes its own =shutdown_rx= and exits
-      gracefully on receipt -- but at host-boot time
-      =Server::with_state= currently drops the
-      =RunnerHandle::shutdown_tx= immediately after spawning the
-      Runner (the comment in =server.rs= documents the rationale).
-      Production deployments that need a clean SIGTERM-driven
-      shutdown will replace that with a stored sender wired to the
-      server's shutdown signal in a follow-up.
+*** Deferred work (closed by S.4 follow-on, June 2026)
+    - =RestFireDispatcher::dispatch_delegated_inbound= [SHIPPED]:
+      the synthetic-engagement REST route
+      =POST /api/v1/delegated-agents/{agent_id}/inbound= now exists
+      (see =crates/ah-rest-server/src/handlers/delegated_agent_inbound.rs=)
+      and the dispatcher POSTs to it with
+      ={ scope_key, inbound_payload, origin: "scheduled_task" }=.
+      The handler runs the F.7 engagement gateway (and F.13 quota
+      gate when wired) before resolving or creating the matching
+      session.  A successful 2xx with =outcome=accepted= returns
+      =DispatchOutcome { target_session_id: Some(...) }=; a 2xx
+      with =outcome=rejected= surfaces as
+      =DispatchError::Rejected= so the run row is =Failed= with
+      the engagement-gateway reason tag.
+    - =Server::with_state= shutdown plumbing [SHIPPED]: the
+      Runner's =shutdown_tx= is now stashed on
+      =AppState::scheduled_tasks_shutdown_tx= (an
+      =Arc<Mutex<Option<oneshot::Sender<()>>>>= so the request-
+      handler clone shape stays unchanged).
+      =Server::shutdown_scheduled_tasks_runner= and the
+      symmetric =BoundServer::shutdown_scheduled_tasks_runner=
+      take + send on the channel, driving =Runner::run= to a
+      graceful =Ok(())= exit.  Production deployments that need a
+      clean SIGTERM-driven shutdown wire this method into their
+      signal handler.
 
 ** S.5: Run-history persistence + concurrency-policy enforcement
    :PROPERTIES:

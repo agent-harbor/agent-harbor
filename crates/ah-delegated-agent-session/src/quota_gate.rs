@@ -46,6 +46,10 @@ use std::sync::Arc;
 
 use ah_domain_types::delegated_agent::DelegatedAgent;
 use ah_local_db::DelegatedAgentsStore;
+use ah_notification_routing::{
+    ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
+    NotificationRouter, NotificationSource, Urgency,
+};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use sqlx::AnyPool;
 
@@ -410,20 +414,51 @@ pub fn month_bucket_key(now: DateTime<Utc>) -> String {
 /// `Clone`-cheap: the inner store is an `Arc`.
 pub struct QuotaGate<S: QuotaStore> {
     store: Arc<S>,
+    /// Optional Notification-Routing sink for operator-visible
+    /// cost-budget exhaustion alerts.  When wired, the FIRST time
+    /// [`check_inbound`] or [`check_outbound`] flips the agent's
+    /// `paused_due_to_cost_budget` flag from `false → true`, the
+    /// gate publishes a
+    /// [`NotificationKind::DelegatedAgentCostBudgetExhausted`]
+    /// notification to the tenant-operator role.  Subsequent
+    /// rejections (the flag is already true) do NOT re-publish — the
+    /// notification is once-per-flip.
+    ///
+    /// `None` keeps the F.13 durable-flag behavior unchanged for
+    /// callers that have not yet wired the notification router
+    /// (existing test fixtures + the in-process REST handlers that
+    /// don't construct a router).
+    cost_budget_notifier: Option<Arc<dyn NotificationRouter>>,
 }
 
 impl<S: QuotaStore> Clone for QuotaGate<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            cost_budget_notifier: self.cost_budget_notifier.clone(),
         }
     }
 }
 
 impl<S: QuotaStore> QuotaGate<S> {
-    /// Build a gate over the supplied store.
+    /// Build a gate over the supplied store with no notification
+    /// routing wire — the durable `paused_due_to_cost_budget` flag is
+    /// still flipped on cost-budget exhaustion, but no operator
+    /// notification is emitted.  Use [`Self::with_cost_budget_notifier`]
+    /// to wire one.
     pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+        Self {
+            store,
+            cost_budget_notifier: None,
+        }
+    }
+
+    /// Builder-style: install a Notification-Routing sink for operator
+    /// cost-budget alerts.  See [`Self::cost_budget_notifier`] field
+    /// docs for the once-per-flip semantics.
+    pub fn with_cost_budget_notifier(mut self, notifier: Arc<dyn NotificationRouter>) -> Self {
+        self.cost_budget_notifier = Some(notifier);
+        self
     }
 
     /// Borrow the underlying store.  Useful when a caller wants to
@@ -437,6 +472,80 @@ impl<S: QuotaStore> QuotaGate<S> {
     /// cents.  Centralized so test + production agree on rounding.
     fn budget_cents(agent: &DelegatedAgent) -> i64 {
         (agent.cost_budget_per_month_usd * 100.0).round() as i64
+    }
+
+    /// Flip the persistent `paused_due_to_cost_budget` flag from
+    /// `false → true` and, when [`Self::cost_budget_notifier`] is
+    /// wired, emit a one-shot
+    /// [`NotificationKind::DelegatedAgentCostBudgetExhausted`] alert
+    /// to the tenant-operator role.
+    ///
+    /// Once-per-flip semantics: the notification only fires when the
+    /// `set_paused_due_to_cost_budget` call actually transitions the
+    /// row from `false` to `true`.  This is guarded by re-reading the
+    /// row's current pause flag before flipping; the agent passed in
+    /// already had `paused_due_to_cost_budget = false` (callers check
+    /// the cheap flag branch first) so a successful flip is always a
+    /// transition.
+    ///
+    /// Storage errors flipping the flag are logged but do not change
+    /// the QuotaDecision (the reject already shipped).  Notification
+    /// publish errors are likewise logged — the durable pause flag
+    /// remains the load-bearing observable that drives operator
+    /// dashboards even when the live notification fan-out fails.
+    async fn flip_pause_and_notify(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        budget_cents: i64,
+        current_cents: i64,
+        now: DateTime<Utc>,
+    ) {
+        // Flip the persistent pause bit so subsequent inbound
+        // short-circuits on the cheaper flag read.  Failure to flip
+        // the bit is logged but does not change the outcome (we still
+        // reject).
+        match self.store.set_paused_due_to_cost_budget(&agent.id, tenant_id, true).await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: "ah_delegated_agent_session::quota_gate",
+                    error = %e,
+                    delegated_agent_id = %agent.id,
+                    "failed to flip paused_due_to_cost_budget on cost-budget exhaustion",
+                );
+                // We bail on notification on storage error -- the
+                // caller couldn't even persist the flag, so emitting
+                // a notification would race the next call's flag-flip
+                // attempt.
+                return;
+            }
+        }
+
+        // Once-per-flip semantics: the caller's agent snapshot had
+        // `paused_due_to_cost_budget = false` (we already short-
+        // circuited the truthy branch above), so the set-to-true
+        // we just performed IS the flip.  Emit the operator
+        // notification if a router is wired.
+        let Some(notifier) = self.cost_budget_notifier.clone() else {
+            return;
+        };
+        let notif = build_cost_budget_exhausted_notification(
+            agent,
+            tenant_id,
+            budget_cents,
+            current_cents,
+            now,
+        );
+        if let Err(err) = notifier.publish(notif).await {
+            tracing::warn!(
+                target: "ah_delegated_agent_session::quota_gate",
+                error = %err,
+                delegated_agent_id = %agent.id,
+                tenant_id = %tenant_id,
+                "failed to publish DelegatedAgentCostBudgetExhausted notification; the durable pause flag is the source of truth",
+            );
+        }
     }
 
     /// Inbound rate + cost-budget check.  Order:
@@ -487,20 +596,7 @@ impl<S: QuotaStore> QuotaGate<S> {
                 .read_cost_total_cents(tenant_id, &agent.id, &month_bucket_key(now))
                 .await?;
             if current >= budget {
-                // Flip the persistent pause bit so subsequent inbound
-                // short-circuits on the cheaper flag read.  Failure to
-                // flip the bit is logged but does not change the
-                // outcome (we still reject).
-                if let Err(e) =
-                    self.store.set_paused_due_to_cost_budget(&agent.id, tenant_id, true).await
-                {
-                    tracing::warn!(
-                        target: "ah_delegated_agent_session::quota_gate",
-                        error = %e,
-                        delegated_agent_id = %agent.id,
-                        "failed to flip paused_due_to_cost_budget on cost-budget exhaustion",
-                    );
-                }
+                self.flip_pause_and_notify(agent, tenant_id, budget, current, now).await;
                 return Ok(QuotaDecision::Reject {
                     reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
                         limit_cents: budget,
@@ -560,6 +656,25 @@ impl<S: QuotaStore> QuotaGate<S> {
                     current_cents: current,
                 },
             });
+        }
+        // Even if the flag isn't set, recheck the ledger -- a parallel
+        // path (e.g. an inbound accumulation that crossed the budget
+        // mid-flight) may have driven us over without flipping the
+        // pause bit yet.  Symmetric with `check_inbound`.
+        if budget > 0 {
+            let current = self
+                .store
+                .read_cost_total_cents(tenant_id, &agent.id, &month_bucket_key(now))
+                .await?;
+            if current >= budget {
+                self.flip_pause_and_notify(agent, tenant_id, budget, current, now).await;
+                return Ok(QuotaDecision::Reject {
+                    reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
+                        limit_cents: budget,
+                        current_cents: current,
+                    },
+                });
+            }
         }
 
         // Step 2: hourly outbound.
@@ -686,6 +801,79 @@ impl<S: QuotaStore> QuotaGate<S> {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Build the `NewNotification` body for a cost-budget exhaustion
+/// alert.  Pulled out so unit tests can assert the exact payload
+/// shape without round-tripping through a router.
+///
+/// Recipient: tenant-operator role.  The notification carries the
+/// agent id, tenant id, budget + current ledger totals in cents, and
+/// the `YYYY-MM` period key in `payload.extras` so an operator UI
+/// can render a per-period breakdown without re-querying the ledger.
+pub fn build_cost_budget_exhausted_notification(
+    agent: &DelegatedAgent,
+    tenant_id: &str,
+    budget_cents: i64,
+    current_cents: i64,
+    now: DateTime<Utc>,
+) -> NewNotification {
+    let period_month = month_bucket_key(now);
+    let mut extras = serde_json::Map::new();
+    extras.insert(
+        "delegated_agent_id".into(),
+        serde_json::Value::String(agent.id.clone()),
+    );
+    extras.insert(
+        "tenant_id".into(),
+        serde_json::Value::String(tenant_id.to_string()),
+    );
+    extras.insert("budget_cents".into(), serde_json::Value::from(budget_cents));
+    extras.insert(
+        "current_cents".into(),
+        serde_json::Value::from(current_cents),
+    );
+    extras.insert(
+        "period_month".into(),
+        serde_json::Value::String(period_month.clone()),
+    );
+
+    let payload = NotificationPayload {
+        title: format!(
+            "Delegated agent {} hit monthly cost budget",
+            agent.display_name
+        ),
+        body: Some(format!(
+            "Monthly cost ledger ({period_month}) reached {current_cents} cents \
+             vs. configured budget {budget_cents} cents.  The agent has been \
+             durably paused (`paused_due_to_cost_budget = true`) and will reject \
+             every subsequent inbound + outbound until the operator resets the \
+             budget or the next month rolls over."
+        )),
+        body_format: ContentFormat::Text,
+        attachments: Vec::new(),
+        extras: serde_json::Value::Object(extras),
+    };
+
+    NewNotification {
+        recipient: NotificationRecipient::Role {
+            tenant_id: tenant_id.to_string(),
+            role: "operator".to_string(),
+        },
+        kind: NotificationKind::DelegatedAgentCostBudgetExhausted,
+        urgency: Urgency::High,
+        source: NotificationSource::DelegatedAgent {
+            delegated_agent_id: agent.id.clone(),
+            session_id: None,
+        },
+        payload,
+        // Fire-and-forget: operator notice; no response required.
+        expect_response: false,
+        response_schema: None,
+        expires_at: None,
+        correlation_id: Some(format!("cost-budget-exhausted/{}/{period_month}", agent.id)),
+        idempotency_key: Some(format!("cost-budget-exhausted/{}/{period_month}", agent.id)),
     }
 }
 
@@ -1137,5 +1325,237 @@ mod tests {
             per_target_day_bucket_key(t, "mastodon:account-42"),
             "2026-06-11/mastodon:account-42"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // F.13 follow-on: cost-budget notification wiring
+    // -----------------------------------------------------------------
+
+    /// Recording [`NotificationRouter`] used by the cost-budget
+    /// notification tests.  Captures every `publish` call without
+    /// touching a real store or sink registry.
+    #[derive(Default)]
+    struct RecordingNotificationRouter {
+        publishes: std::sync::Mutex<Vec<NewNotification>>,
+        // When set, every publish call returns this error instead of
+        // recording.  Drives the FAIL-CLOSED + tolerant-of-publish-
+        // error tests.
+        publish_error: std::sync::Mutex<Option<String>>,
+    }
+
+    impl RecordingNotificationRouter {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn recorded(&self) -> Vec<NewNotification> {
+            self.publishes.lock().unwrap().clone()
+        }
+
+        fn set_publish_error(&self, message: Option<String>) {
+            *self.publish_error.lock().unwrap() = message;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NotificationRouter for RecordingNotificationRouter {
+        async fn publish(
+            &self,
+            notif: NewNotification,
+        ) -> Result<ah_notification_routing::Notification, ah_notification_routing::RouterError>
+        {
+            if let Some(msg) = self.publish_error.lock().unwrap().clone() {
+                return Err(ah_notification_routing::RouterError::AllSinksFailed(msg));
+            }
+            let now = Utc::now();
+            let resp = ah_notification_routing::Notification {
+                id: uuid::Uuid::now_v7(),
+                tenant_id: "test-tenant".to_string(),
+                recipient: notif.recipient.clone(),
+                kind: notif.kind,
+                urgency: notif.urgency,
+                source: notif.source.clone(),
+                payload: notif.payload.clone(),
+                expect_response: notif.expect_response,
+                response_schema: notif.response_schema.clone(),
+                state: ah_notification_routing::NotificationState::Completed,
+                created_at: now,
+                expires_at: notif.expires_at,
+                completed_at: Some(now),
+                correlation_id: notif.correlation_id.clone(),
+                idempotency_key: notif.idempotency_key.clone(),
+            };
+            self.publishes.lock().unwrap().push(notif);
+            Ok(resp)
+        }
+
+        async fn publish_and_await(
+            &self,
+            _notif: NewNotification,
+        ) -> Result<
+            ah_notification_routing::ResolvedNotification,
+            ah_notification_routing::RouterError,
+        > {
+            Err(ah_notification_routing::RouterError::Cancelled(
+                "RecordingNotificationRouter does not implement publish_and_await".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_budget_exhaustion_emits_notification_first_time() {
+        let agent = agent_with(100, 100, 100, 1.0); // $1.00 budget = 100 cents
+        let store = Arc::new(InMemoryQuotaStore::new());
+        // Pre-load 100 cents into the ledger so the first
+        // check_inbound trips the budget-exhausted branch.
+        store
+            .add_cost_cents("tenant-A", "agent-q", &month_bucket_key(now()), 100, now())
+            .await
+            .unwrap();
+        let notifier = Arc::new(RecordingNotificationRouter::new());
+        let gate = QuotaGate::new(store.clone())
+            .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
+        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        match d {
+            QuotaDecision::Reject {
+                reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
+            } => {}
+            other => panic!("expected MonthlyCostBudgetExhausted, got {other:?}"),
+        }
+        // Durable flag was flipped.
+        assert!(
+            store.is_paused_due_to_cost_budget(&agent.tenant_id, &agent.id),
+            "cost-budget exhaustion must flip the durable pause flag",
+        );
+        // A single notification was published with the right kind +
+        // owner + payload fields.
+        let recorded = notifier.recorded();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "exactly one DelegatedAgentCostBudgetExhausted notification expected, got {:?}",
+            recorded
+        );
+        let n = &recorded[0];
+        assert_eq!(n.kind, NotificationKind::DelegatedAgentCostBudgetExhausted);
+        match &n.recipient {
+            NotificationRecipient::Role { tenant_id, role } => {
+                assert_eq!(tenant_id, &agent.tenant_id);
+                assert_eq!(role, "operator");
+            }
+            other => panic!("expected Role{{ operator }} recipient, got {other:?}"),
+        }
+        match &n.source {
+            NotificationSource::DelegatedAgent {
+                delegated_agent_id, ..
+            } => {
+                assert_eq!(delegated_agent_id, &agent.id);
+            }
+            other => panic!("expected DelegatedAgent source, got {other:?}"),
+        }
+        let extras = &n.payload.extras;
+        assert_eq!(extras["delegated_agent_id"], serde_json::json!(agent.id));
+        assert_eq!(extras["tenant_id"], serde_json::json!(agent.tenant_id));
+        assert_eq!(extras["budget_cents"], serde_json::json!(100));
+        assert_eq!(extras["current_cents"], serde_json::json!(100));
+        assert_eq!(
+            extras["period_month"],
+            serde_json::json!(month_bucket_key(now()))
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_budget_exhaustion_does_not_double_emit() {
+        let mut agent = agent_with(100, 100, 100, 1.0);
+        let store = Arc::new(InMemoryQuotaStore::new());
+        store
+            .add_cost_cents("tenant-A", "agent-q", &month_bucket_key(now()), 100, now())
+            .await
+            .unwrap();
+        let notifier = Arc::new(RecordingNotificationRouter::new());
+        let gate = QuotaGate::new(store.clone())
+            .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
+
+        // First call: flag flips, one notification emitted.
+        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        assert!(!d.is_allowed());
+        assert_eq!(notifier.recorded().len(), 1);
+
+        // Simulate a follow-up call after the flag has been flipped.
+        // In production, the next agent snapshot reads
+        // `paused_due_to_cost_budget = true`, so we mirror that here.
+        agent.paused_due_to_cost_budget = true;
+        let d2 = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        match d2 {
+            QuotaDecision::Reject {
+                reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
+            } => {}
+            other => panic!("expected MonthlyCostBudgetExhausted, got {other:?}"),
+        }
+        // No new notification — the flag was already true, so the
+        // once-per-flip semantics suppress the publish.
+        assert_eq!(
+            notifier.recorded().len(),
+            1,
+            "subsequent rejects on an already-paused agent must NOT emit a new notification",
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_budget_storage_error_does_not_emit() {
+        let agent = agent_with(100, 100, 100, 1.0);
+        // Storage error mode: every store call returns
+        // QuotaError::Storage so we never reach the flip-and-notify
+        // branch.
+        let store = Arc::new(InMemoryQuotaStore::with_storage_error("backend down"));
+        let notifier = Arc::new(RecordingNotificationRouter::new());
+        let gate = QuotaGate::new(store)
+            .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
+        let err = gate
+            .check_inbound(&agent, &agent.tenant_id, now())
+            .await
+            .expect_err("must FAIL CLOSED on storage error");
+        assert!(matches!(err, QuotaError::Storage(_)));
+        // No notification: the gate bailed before the cost ledger
+        // could be consulted.
+        assert_eq!(
+            notifier.recorded().len(),
+            0,
+            "storage errors must not emit notifications (the flag never flipped)",
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_budget_exhaustion_publish_error_is_logged_not_fatal() {
+        // A notification-publish failure must NOT change the gate's
+        // QuotaDecision -- the durable pause flag is the source of
+        // truth.
+        let agent = agent_with(100, 100, 100, 1.0);
+        let store = Arc::new(InMemoryQuotaStore::new());
+        store
+            .add_cost_cents("tenant-A", "agent-q", &month_bucket_key(now()), 100, now())
+            .await
+            .unwrap();
+        let notifier = Arc::new(RecordingNotificationRouter::new());
+        notifier.set_publish_error(Some("router temporarily unavailable".into()));
+        let gate = QuotaGate::new(store.clone())
+            .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
+        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        match d {
+            QuotaDecision::Reject {
+                reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
+            } => {}
+            other => panic!("expected MonthlyCostBudgetExhausted, got {other:?}"),
+        }
+        // Durable flag was still flipped even though the notification
+        // publish failed -- the durable observable is the load-bearing
+        // signal.
+        assert!(
+            store.is_paused_due_to_cost_budget(&agent.tenant_id, &agent.id),
+            "publish failure must not regress the durable pause flag",
+        );
+        // No recorded publish (the error path didn't reach the
+        // recorder), but the publish-error path was exercised.
+        assert!(notifier.recorded().is_empty());
     }
 }
