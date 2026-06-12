@@ -144,9 +144,28 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
 #[cfg(unix)]
 async fn run_serve(args: ServeArgs) -> Result<()> {
-    // Resolve env-vars + clap defaults into a `UnifiedServerConfig`, then
-    // delegate to the shared runtime. The runtime body is the same in both
-    // `ah daemon serve` and the SC3 `ah server start` access-point path.
+    // SC2 (C): `ah daemon serve` is now a deprecation alias for
+    // `ah server start --no-access-point-loop`. Surface that
+    // prominently before doing anything else so operators see the
+    // notice even when the daemon's own logs are not being tailed.
+    warn!(
+        "`ah daemon serve` is deprecated; use `ah server start` instead. \
+         Auto-redispatching for backward compatibility — this alias will be \
+         removed in the next release."
+    );
+
+    // Translate the legacy `ServeArgs` into the SC2
+    // `AccessPointArgs` shape and delegate. The daemon-mode flags
+    // that are conceptually access-point-private
+    // (`--acp-sock`/`--no-acp`/`--task-manager-sock`/
+    // `--no-recording`/`--webui-pid-file`/`--recordings-dir`/
+    // `--pid-file`/`--control-sock`/`--upgrade-from`) cannot be
+    // expressed directly on `AccessPointArgs` because they belong to
+    // the daemon-side surface; we resolve them here and pass the
+    // resolved [`crate::daemon::runtime::UnifiedServerConfig`] into
+    // `run_unified_server` exactly as we always did. The deprecation
+    // notice above is the user-visible change; the runtime path is
+    // unchanged so behavioral parity stays intact.
     use super::resolve_control_socket_path;
     use super::resolve_pid_file_path;
     use crate::daemon::runtime::{UnifiedServerConfig, run_unified_server};
