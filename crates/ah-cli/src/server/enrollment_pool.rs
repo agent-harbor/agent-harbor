@@ -781,6 +781,7 @@ async fn run_enrollment_task(
 
                 drive_connection(
                     &name,
+                    &entry,
                     &conn,
                     &status,
                     &notify_reload,
@@ -854,22 +855,58 @@ async fn run_enrollment_task(
     }
 }
 
-/// Drive a live QUIC connection. M10 keeps this tiny — the spec
-/// explicitly puts AHR push (QC1) and pull-RPC dispatch (M15) on
-/// separate tracks. The TODOs below mark where they hook in.
+/// Drive a live QUIC connection.
+///
+/// SC3 (LR4 closer): after the QUIC handshake completes, the in-VM
+/// enrollment daemon opens a bidi control stream and sends a
+/// `ControlMessage::Hello`. The host-side
+/// `access_point::handle_executor_connection` expects this exact
+/// shape: tenant_id from the `AuthzContext`, executor_id derived from
+/// the bootstrap payload's `vm_id` (so the REST
+/// `/vm-sessions/launch` handler — which polls the presence registry
+/// keyed by `vm_id` — observes the row), and a `HelloAck` returned on
+/// the same stream. Only after the ack lands do we enter the
+/// heartbeat loop.
+///
+/// Heartbeats themselves are intentionally NOT counted as activity
+/// (an enrollment that is "up but unused" must still register as idle
+/// so the LR1 idle-shutdown trigger can fire after the window). The
+/// dispatch sites (pull-RPC, session-launch, AHR recording stream)
+/// are the only writers to `activity.last_activity`.
 async fn drive_connection(
     name: &str,
+    entry: &EnrollmentEntry,
     conn: &quinn::Connection,
     status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
     notify_reload: &Arc<Notify>,
     heartbeat: HeartbeatPolicy,
     _activity: &Arc<Mutex<EnrollmentActivity>>,
 ) {
-    // The heartbeat itself is intentionally NOT counted as activity:
-    // an enrollment that is "up but unused" must still register as
-    // idle so the LR1 idle-shutdown trigger can fire after the window.
-    // The dispatch sites (pull-RPC, session-launch, AHR recording
-    // stream) are the only writers to `activity.last_activity`.
+    // SC3 / LR4: derive the Hello payload from the bootstrap.json if
+    // present (vm_id, tenant_id, project_id are pinned there by the
+    // REST `/vm-sessions/launch` mint step). Falls back to the
+    // enrollment entry's `name` for legacy operator-edited setups
+    // that don't have a bootstrap payload on disk.
+    let hello_ident = derive_hello_identity(entry).await;
+
+    if let Err(err) = send_hello_and_await_ack(name, conn, &hello_ident).await {
+        warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            error = %err,
+            "Hello/HelloAck handshake failed; treating as disconnect"
+        );
+        return;
+    }
+
+    info!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        executor_id = %hello_ident.executor_id,
+        tenant_id = %hello_ident.tenant_id,
+        "Hello acknowledged; entering heartbeat loop"
+    );
+
     // TODO(QC1): wire the AHR push uploader (channel → uni stream).
     // TODO(M15): wire the pull-RPC dispatcher (bi stream accept loop).
     let mut ticker = tokio::time::interval(heartbeat.interval);
@@ -928,6 +965,131 @@ async fn drive_connection(
                 }
             }
         }
+    }
+}
+
+/// Identity fields the in-VM daemon stamps onto its `Hello` message.
+///
+/// Derived from the bootstrap payload on disk (BI2 / LR3 path) when
+/// available; otherwise falls back to the enrollment entry's `name`.
+#[derive(Debug, Clone)]
+struct HelloIdentity {
+    executor_id: String,
+    tenant_id: String,
+    project_id: Option<String>,
+}
+
+async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
+    if let Some(path) = entry.bootstrap_source.as_ref() {
+        match tokio::fs::read_to_string(path).await {
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(v) => {
+                    let vm_id = v.get("vm_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let tenant_id =
+                        v.get("tenant_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let project_id =
+                        v.get("project_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                    if let (Some(vm_id), Some(tenant_id)) = (vm_id, tenant_id) {
+                        return HelloIdentity {
+                            executor_id: vm_id,
+                            tenant_id,
+                            project_id,
+                        };
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %entry.name,
+                        path = %path.display(),
+                        error = %err,
+                        "parse bootstrap.json for Hello identity failed; falling back to entry.name"
+                    );
+                }
+            },
+            Err(err) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %entry.name,
+                    path = %path.display(),
+                    error = %err,
+                    "read bootstrap.json for Hello identity failed; falling back to entry.name"
+                );
+            }
+        }
+    }
+    // Fallback: operator-edited enrollments.toml without BI2 wiring.
+    HelloIdentity {
+        executor_id: entry.name.clone(),
+        tenant_id: entry.name.clone(),
+        project_id: None,
+    }
+}
+
+async fn send_hello_and_await_ack(
+    name: &str,
+    conn: &quinn::Connection,
+    ident: &HelloIdentity,
+) -> Result<()> {
+    use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
+    use anyhow::Context;
+
+    let mut authz = AuthzContext::new(ident.tenant_id.clone());
+    if let Some(project) = ident.project_id.as_deref() {
+        authz = authz.with_project(project);
+    }
+    let hello = Hello::new(ident.executor_id.clone(), authz);
+    let bytes = serde_json::to_vec(&ControlMessage::Hello(hello)).context("serialize Hello")?;
+
+    let (mut send, mut recv) = conn.open_bi().await.context("open bidi control stream")?;
+    send.write_all(&bytes).await.context("write Hello to control stream")?;
+    send.finish().context("finish Hello send half")?;
+
+    // Read the HelloAck reply until the access-point closes the send
+    // half. The host-side `handle_executor_connection` calls
+    // `send.finish()` after writing the ack, so a clean EOF on the
+    // recv stream marks "ack delivered".
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match recv.read(&mut chunk).await {
+            Ok(Some(0)) => break,
+            Ok(Some(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 1024 * 1024 {
+                    anyhow::bail!("HelloAck reply too large");
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                anyhow::bail!("HelloAck read error: {}", err);
+            }
+        }
+    }
+    if buf.is_empty() {
+        anyhow::bail!("HelloAck reply was empty");
+    }
+    let msg: ControlMessage = serde_json::from_slice(&buf).context("deserialize HelloAck reply")?;
+    match msg {
+        ControlMessage::HelloAck(ack) if ack.authorized => {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                tenant_id = %ack.tenant_id,
+                "received HelloAck (authorized)"
+            );
+            Ok(())
+        }
+        ControlMessage::HelloAck(ack) => {
+            anyhow::bail!(
+                "HelloAck rejected enrollment: {}",
+                ack.message.unwrap_or_else(|| "no detail".to_string())
+            )
+        }
+        other => anyhow::bail!(
+            "expected HelloAck reply, got {:?}",
+            std::mem::discriminant(&other)
+        ),
     }
 }
 
