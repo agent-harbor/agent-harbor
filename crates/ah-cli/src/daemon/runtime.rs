@@ -26,10 +26,11 @@ use std::net::IpAddr;
 #[cfg(unix)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
+
+use ah_rest_server::enrollment::svid::SvidIssuer;
 
 #[cfg(unix)]
 use anyhow::Context;
@@ -60,7 +61,7 @@ use super::{
 /// [`super::serve::run_serve`] (from `ah daemon serve` `ServeArgs`)
 /// and, in SC3+, by `ah server start` from `AccessPointArgs`. Every
 /// field is already past env-var / clap default resolution.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UnifiedServerConfig {
     /// Where to publish the PID file. Already absolutized.
     pub pid_file_path: PathBuf,
@@ -93,6 +94,20 @@ pub struct UnifiedServerConfig {
     /// When `Some(p)` and `p == pid_file_path`, the process performs
     /// the hot-upgrade dance against the existing live daemon.
     pub upgrade_from: Option<PathBuf>,
+    /// Optional pre-constructed SVID issuer shared with peer
+    /// subsystems in the same process.
+    ///
+    /// SC2: when `ah server start` hosts both REST and the fleet QUIC
+    /// service in one process, the leaf SVIDs handed out via
+    /// `POST /api/v1/executors/enroll` must be presentable over the
+    /// fleet QUIC channel, which requires both sides to anchor at the
+    /// same in-process CA. The runtime injects this issuer into the
+    /// REST stack's `EnrollmentService` so subsequent `issue_leaf`
+    /// calls chain to the caller-provided CA. `None` keeps the legacy
+    /// behavior: each rebuild of `DefaultServerDependencies` mints its
+    /// own ephemeral CA, which is fine for the `ah daemon serve`
+    /// REST-only path.
+    pub svid_issuer: Option<Arc<SvidIssuer>>,
 }
 
 #[cfg(not(unix))]
@@ -131,6 +146,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         target_tokens_per_sec,
         idle_timeout_secs,
         upgrade_from,
+        svid_issuer,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -324,6 +340,18 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         state.tray_metrics = Some(tray_metrics.clone());
+
+        // SC2: when the caller provided a shared SVID issuer (e.g.
+        // `ah server start` building the fleet QUIC service against
+        // the same in-process CA), swap the freshly-minted issuer
+        // inside the EnrollmentService for the shared one so leaf
+        // SVIDs handed out via `POST /api/v1/executors/enroll` chain
+        // to a CA the fleet QUIC side can validate.
+        if let Some(shared_issuer) = svid_issuer.clone() {
+            if let Some(enrollment) = state.enrollment_service.take() {
+                state.enrollment_service = Some(enrollment.with_svid_issuer(shared_issuer));
+            }
+        }
         // LR1: install the platform-default service activator so the
         // REST dispatch path can materialize a currently-offline
         // enrolled executor before forwarding the request. Also share

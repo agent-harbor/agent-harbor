@@ -47,7 +47,7 @@ use rustls::{DistinguishedName, Error as RustlsError};
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
 use ah_ipc::{BoxedIpcStream, IpcListener};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
@@ -1296,6 +1296,29 @@ pub struct AccessPointArgs {
     /// public repository or for client code generation.
     #[arg(long = "dump-openapi")]
     pub dump_openapi: bool,
+
+    // --- Unified-server REST flags (SC2: `ah server start` hosts the
+    // REST/SSE service in the same process as the fleet QUIC service so
+    // both anchor at the same in-process SVID CA). ---
+    /// REST host. Honors `AH_REST_HOST`; defaults to `127.0.0.1`.
+    #[arg(long = "rest-host", default_value = "127.0.0.1")]
+    pub rest_host: IpAddr,
+
+    /// REST port. Honors `AH_REST_PORT`; when unset, the unified
+    /// server allocates the first free port starting at 3001.
+    #[arg(long = "rest-port")]
+    pub rest_port: Option<u16>,
+
+    /// Disable the REST listener. The process still binds the ACP UDS
+    /// (and the fleet QUIC service when `--fleet-listen` is set). The
+    /// daemon's legacy `webui.pid` shim is NOT written.
+    ///
+    /// This flag exists for test/dev configurations that only want the
+    /// fleet listener; everyday `ah server start` invocations should
+    /// leave it off so REST + fleet QUIC are reachable on the same
+    /// process.
+    #[arg(long = "no-rest", hide = true)]
+    pub no_rest: bool,
 }
 
 impl AccessPointArgs {
@@ -1365,6 +1388,17 @@ impl AccessPointArgs {
                 "Fleet services enabled"
             );
 
+            // SC2: construct the shared in-process SVID CA before either
+            // the REST stack or the fleet QUIC service start. Both will
+            // receive a clone of this Arc so any leaf SVID handed out
+            // through `POST /api/v1/executors/enroll` chains back to a
+            // CA the fleet QUIC verifier trusts.
+            let shared_svid_issuer = std::sync::Arc::new(
+                ah_rest_server::enrollment::svid::SvidIssuer::new_self_signed_ca(
+                    "AH Server Start Shared CA",
+                ),
+            );
+
             // Load fleet configuration if provided
             let fleet_config = self.load_fleet_config()?;
             let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
@@ -1398,6 +1432,15 @@ impl AccessPointArgs {
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
             let server_tls = self.build_server_tls().await?;
+
+            // SC2: build the unified-server config and spawn the REST
+            // listener (plus control socket + recording aggregator + PID
+            // file) alongside the ACP and fleet services. Honors
+            // `--no-rest` (the resulting config skips the REST bind +
+            // legacy `webui.pid` shim but still publishes the PID file).
+            let unified_config =
+                self.unified_server_config(Some(shared_svid_issuer.clone())).await?;
+            let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
             // Open the persistence DB if a path was provided (M8.d /
             // M8.e: feature inventory + hash mismatch / health diff).
@@ -1437,7 +1480,7 @@ impl AccessPointArgs {
                 let connect_future =
                     self.run_http_connect_service(connect_addr.clone(), executor_registry.clone());
 
-                // Run all three services concurrently
+                // Run all four services concurrently
                 tokio::select! {
                     result = acp_future => {
                         error!("ACP service terminated unexpectedly");
@@ -1451,10 +1494,14 @@ impl AccessPointArgs {
                         error!("HTTP CONNECT service terminated unexpectedly");
                         result
                     }
+                    result = unified_future => {
+                        error!("Unified REST/daemon runtime terminated unexpectedly");
+                        result
+                    }
                 }
             } else {
-                // Use tokio::select! to run both services concurrently
-                // Either service failing will cause the access point to shut down
+                // Use tokio::select! to run all three services concurrently.
+                // Either service failing will cause the access point to shut down.
                 tokio::select! {
                     result = acp_future => {
                         error!("ACP service terminated unexpectedly");
@@ -1464,12 +1511,85 @@ impl AccessPointArgs {
                         error!("Fleet service terminated unexpectedly");
                         result
                     }
+                    result = unified_future => {
+                        error!("Unified REST/daemon runtime terminated unexpectedly");
+                        result
+                    }
                 }
             }
         } else {
             // ACP-only mode (backward compatible)
             self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
         }
+    }
+
+    /// Build the [`crate::daemon::runtime::UnifiedServerConfig`] for
+    /// this access-point invocation.
+    ///
+    /// SC2: when `ah server start` runs the access-point, it also
+    /// hosts the REST/SSE listener (the "unified server") in the same
+    /// process. This helper translates the access-point's REST flags +
+    /// the inherited daemon defaults into a `UnifiedServerConfig` and
+    /// disables the daemon's own ACP gateway socket (the access-point
+    /// already binds an ACP UDS at `--acp-uds`, which serves a
+    /// different protocol — multi-agent prefix routing — than the
+    /// daemon's ACP-bridge socket).
+    ///
+    /// The `shared_svid_issuer` parameter, when `Some`, is injected
+    /// into the REST stack's `EnrollmentService` so leaf SVIDs handed
+    /// out via `POST /api/v1/executors/enroll` chain to the same
+    /// in-process CA the fleet QUIC service will validate executor
+    /// SVIDs against.
+    async fn unified_server_config(
+        &self,
+        shared_svid_issuer: Option<std::sync::Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
+    ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
+        use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
+
+        let pid_file_path = resolve_pid_file_path(None);
+        let control_sock_path = resolve_control_socket_path(None);
+        let task_manager_sock_path = Some(ah_core::task_manager_wire::task_manager_socket_path());
+
+        // Honor `AH_REST_HOST` / `AH_REST_PORT` to match the
+        // `ah daemon serve` resolution order. The clap default for
+        // `rest_host` is `127.0.0.1`; without the env var we keep it
+        // as-is.
+        let rest_host = if let Ok(s) = std::env::var("AH_REST_HOST") {
+            s.parse::<IpAddr>()
+                .with_context(|| format!("invalid AH_REST_HOST value: {s}"))?
+        } else {
+            self.rest_host
+        };
+        let rest_port_pref = if let Ok(s) = std::env::var("AH_REST_PORT") {
+            s.parse::<u16>().ok()
+        } else {
+            self.rest_port
+        };
+
+        let target_tokens_per_sec = std::env::var("AH_TARGET_TOKENS_PER_SEC")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        Ok(crate::daemon::runtime::UnifiedServerConfig {
+            pid_file_path,
+            control_sock_path,
+            // The access-point ACP UDS (`--acp-uds`) is bound separately
+            // by `AccessPointArgs::run`; the daemon's ACP-bridge socket
+            // is intentionally disabled here to avoid double-binding.
+            acp_sock_path: None,
+            task_manager_sock_path,
+            rest_host,
+            rest_port_pref,
+            no_rest: self.no_rest,
+            webui_pid_file: None,
+            recordings_dir: None,
+            remote_server: None,
+            target_tokens_per_sec,
+            idle_timeout_secs: 86_400,
+            upgrade_from: None,
+            svid_issuer: shared_svid_issuer,
+        })
     }
 
     /// Run the ACP IPC listener loop
@@ -3596,6 +3716,9 @@ mod tests {
             fs_snapshots: FsSnapshotsType::Auto,
             default_llm_provider_url: None,
             dump_openapi: false,
+            rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rest_port: None,
+            no_rest: true,
         };
 
         let result = args.load_fleet_config();
@@ -3627,6 +3750,9 @@ mod tests {
             fs_snapshots: FsSnapshotsType::Auto,
             default_llm_provider_url: None,
             dump_openapi: false,
+            rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rest_port: None,
+            no_rest: true,
         };
 
         let result = args.load_fleet_config();

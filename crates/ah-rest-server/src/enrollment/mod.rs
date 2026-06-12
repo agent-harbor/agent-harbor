@@ -100,6 +100,22 @@ impl EnrollmentService {
         }
     }
 
+    /// Replace the in-process [`SvidIssuer`] with a caller-provided
+    /// instance.
+    ///
+    /// SC2 wires this in `ah server start` so the REST stack and the
+    /// fleet QUIC service share the same in-process CA: any leaf SVID
+    /// minted by `POST /api/v1/executors/enroll` can then be validated
+    /// over QUIC against a trust bundle rooted at the same CA.
+    ///
+    /// The `new_for_tests` constructor seeds a fresh ephemeral CA; this
+    /// method lets the daemon runtime swap in a shared CA before
+    /// handing the service to [`crate::state::AppState`].
+    pub fn with_svid_issuer(mut self, svid_issuer: Arc<SvidIssuer>) -> Self {
+        self.svid_issuer = svid_issuer;
+        self
+    }
+
     /// Construct a `spiffe://<trust_domain>/ah/executor/<vm_id>` URI
     /// for a freshly enrolled executor.
     pub fn spiffe_id_for_vm(&self, vm_id: &str) -> String {

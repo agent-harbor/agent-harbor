@@ -188,6 +188,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         target_tokens_per_sec,
         idle_timeout_secs: args.idle_timeout,
         upgrade_from: args.upgrade_from.clone(),
+        // `ah daemon serve` runs the REST stack on its own; there is
+        // no peer subsystem in this process that needs to share the
+        // EnrollmentService's in-process CA. The default
+        // `new_for_tests` ephemeral CA is correct here.
+        svid_issuer: None,
     };
 
     run_unified_server(config).await

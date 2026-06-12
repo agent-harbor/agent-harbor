@@ -80,10 +80,29 @@ pub enum ServerCommands {
 impl ServerArgs {
     pub async fn run(self) -> Result<()> {
         match self.command {
-            Some(ServerCommands::Start(args)) => args.run().await,
+            Some(ServerCommands::Start(args)) => apply_server_start_defaults(args).run().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
-            None => self.access_point.run().await,
+            // Backwards-compatible flat form `ah server <access-point-flags>`:
+            // identical to `ah server start <flags>`, so apply the same
+            // SC2 unified-server defaults.
+            None => apply_server_start_defaults(self.access_point).run().await,
         }
     }
+}
+
+/// Fill in SC2 defaults so `ah server start` boots a complete loopback
+/// workstation when called with no flags: it should bring up both the
+/// REST listener and the fleet QUIC service in one process. The
+/// per-mode hidden access-point alias (`ah agent access-point`) does
+/// NOT call this helper, so its existing fleet-less behavior is
+/// unchanged.
+fn apply_server_start_defaults(mut args: AccessPointArgs) -> AccessPointArgs {
+    if args.fleet_listen.is_none() {
+        // 127.0.0.1:0 lets the OS pick a free port. Production
+        // deployments that want a stable fleet address still pass
+        // `--fleet-listen 0.0.0.0:4433` (or similar) explicitly.
+        args.fleet_listen = Some("127.0.0.1:0".to_string());
+    }
+    args
 }
