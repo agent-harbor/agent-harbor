@@ -1051,13 +1051,68 @@ pub mod production_connector {
                     }
                 }
                 IdentityProviderKind::Spiffe => {
-                    anyhow::bail!(
-                        "M14: SPIFFE identity provider for enrollment '{}' is not \
-                         yet wired in the production connector; the SPIFFE \
-                         transport ships alongside M15's pull-RPC work. Use \
-                         identity-provider=files with cert/key paths for now.",
-                        entry.name
+                    // LR4: in-VM bootstrap chain. When the entry has
+                    // `bootstrap_source` set (the BI2 path), redeem the
+                    // bundled JWT at the access-point's
+                    // `/api/v1/executors/enroll` endpoint and persist
+                    // the returned SVID to disk. On subsequent
+                    // reconnects the files already exist and we skip
+                    // straight to the Files-mode load.
+                    let bootstrap_source = entry.bootstrap_source.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "M14: SPIFFE identity provider for enrollment '{}' has no \
+                             bootstrap_source; the SPIFFE workload-API path is not yet \
+                             wired in the production connector. Use \
+                             identity-provider=files with cert/key paths for now.",
+                            entry.name
+                        )
+                    })?;
+                    let identity_dir = bootstrap_source
+                        .parent()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "bootstrap_source `{}` has no parent dir",
+                                bootstrap_source.display()
+                            )
+                        })?
+                        .join("identities")
+                        .join(&entry.name);
+                    let cert_path = identity_dir.join("cert.pem");
+                    let key_path = identity_dir.join("key.pem");
+                    let ca_path = identity_dir.join("ca.pem");
+                    if !cert_path.exists() {
+                        redeem_bootstrap_jwt(
+                            bootstrap_source,
+                            &entry.remote_server,
+                            &identity_dir,
+                            &cert_path,
+                            &key_path,
+                            &ca_path,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("LR4: redeem bootstrap JWT for enrollment '{}'", entry.name)
+                        })?;
+                    }
+                    let provider = FilesIdentityProvider::new(
+                        cert_path.clone(),
+                        key_path.clone(),
+                        Some(ca_path.clone()),
+                        PeerPolicy::WebPki,
                     );
+                    match provider.load().await {
+                        Ok(m) => m,
+                        Err(err) => {
+                            let msg = err.to_string().to_lowercase();
+                            let revoked = msg.contains("revoked") || msg.contains("expired");
+                            self.last_revoked.store(revoked, Ordering::SeqCst);
+                            return Err(anyhow::anyhow!(
+                                "LR4: identity load failed for '{}' after JWT redemption: {}",
+                                entry.name,
+                                err
+                            ));
+                        }
+                    }
                 }
                 IdentityProviderKind::Vault | IdentityProviderKind::Exec => {
                     anyhow::bail!(
@@ -1137,6 +1192,128 @@ pub mod production_connector {
         let addr = addrs.next().context("no addresses resolved")?;
         let host = host_part.split(':').next().unwrap_or("localhost").to_string();
         Ok(RemoteTarget { addr, host })
+    }
+
+    /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
+    /// POST its JWT to the access point's
+    /// `/api/v1/executors/enroll` endpoint, and persist the returned
+    /// SVID (cert + key + CA root) to disk so subsequent reconnects
+    /// can load it through `FilesIdentityProvider`.
+    ///
+    /// The single-use jti is consumed on the server side; if the
+    /// daemon restarts before this function finishes writing the
+    /// files, the next attempt will fail with `token_already_used`.
+    /// That is acceptable for LR4 — the launcher will reissue.
+    pub(super) async fn redeem_bootstrap_jwt(
+        bootstrap_path: &std::path::Path,
+        remote_server: &str,
+        identity_dir: &std::path::Path,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        ca_path: &std::path::Path,
+    ) -> Result<(), anyhow::Error> {
+        use serde_json::Value;
+        let raw = tokio::fs::read_to_string(bootstrap_path)
+            .await
+            .with_context(|| format!("read bootstrap.json `{}`", bootstrap_path.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse bootstrap.json `{}`", bootstrap_path.display()))?;
+        let token = parsed
+            .pointer("/enrollment/token")
+            .and_then(|v| v.as_str())
+            .context("bootstrap.json has no enrollment.token (JWT)")?
+            .to_string();
+        let vm_id = parsed
+            .pointer("/vm_id")
+            .and_then(|v| v.as_str())
+            .context("bootstrap.json has no vm_id")?
+            .to_string();
+
+        // Server URL is `http(s)://host:port`; tolerate trailing /.
+        let base = remote_server.trim_end_matches('/');
+        let url = format!("{}/api/v1/executors/enroll", base);
+
+        // Dev-mode: the LR3 image dials a local server on the host
+        // which uses a self-signed dev cert. Accept invalid TLS only
+        // when explicitly opted in via AH_INSECURE_TLS=1 (set by the
+        // build script / dev runner); production should pin the CA.
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10));
+        if std::env::var_os("AH_INSECURE_TLS").is_some() {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let client = builder.build().context("build reqwest client")?;
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "method": "jwt_token",
+                "proof": { "token": token },
+                "vm_id": vm_id,
+            }))
+            .send()
+            .await
+            .with_context(|| format!("POST {}", url))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("POST {} -> HTTP {}: {}", url, status, body);
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .with_context(|| format!("decode enrollment response from {}", url))?;
+        let cert_pem = body
+            .get("cert_pem")
+            .and_then(|v| v.as_str())
+            .context("enrollment response missing cert_pem")?;
+        let key_pem = body
+            .get("key_pem")
+            .and_then(|v| v.as_str())
+            .context("enrollment response missing key_pem")?;
+        let ca_cert_pem = body
+            .get("ca_cert_pem")
+            .and_then(|v| v.as_str())
+            .context("enrollment response missing ca_cert_pem")?;
+
+        tokio::fs::create_dir_all(identity_dir)
+            .await
+            .with_context(|| format!("create identity dir `{}`", identity_dir.display()))?;
+        // Write to a tempfile + rename so a crash mid-write leaves no
+        // half-populated cert/key on disk.
+        let tmp_cert = cert_path.with_extension("pem.tmp");
+        let tmp_key = key_path.with_extension("pem.tmp");
+        let tmp_ca = ca_path.with_extension("pem.tmp");
+        tokio::fs::write(&tmp_cert, cert_pem)
+            .await
+            .with_context(|| format!("write {}", tmp_cert.display()))?;
+        tokio::fs::write(&tmp_key, key_pem)
+            .await
+            .with_context(|| format!("write {}", tmp_key.display()))?;
+        tokio::fs::write(&tmp_ca, ca_cert_pem)
+            .await
+            .with_context(|| format!("write {}", tmp_ca.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600))
+                .await
+                .with_context(|| format!("chmod 0600 {}", tmp_key.display()))?;
+        }
+        tokio::fs::rename(&tmp_cert, cert_path)
+            .await
+            .with_context(|| format!("rename {} -> {}", tmp_cert.display(), cert_path.display()))?;
+        tokio::fs::rename(&tmp_key, key_path)
+            .await
+            .with_context(|| format!("rename {} -> {}", tmp_key.display(), key_path.display()))?;
+        tokio::fs::rename(&tmp_ca, ca_path)
+            .await
+            .with_context(|| format!("rename {} -> {}", tmp_ca.display(), ca_path.display()))?;
+        tracing::info!(
+            cert_path = %cert_path.display(),
+            "LR4: redeemed bootstrap JWT and persisted SVID"
+        );
+        Ok(())
     }
 }
 

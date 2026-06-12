@@ -811,6 +811,7 @@ fn unmount_tart_share(carrier_source: &Path) -> Result<()> {
 // Systemd trigger
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn trigger_enrollment_daemon() -> Result<()> {
     // We use `systemctl start --no-block` so the bootstrap unit exits
     // promptly. The enrollment-daemon takes over from there.
@@ -821,6 +822,37 @@ fn trigger_enrollment_daemon() -> Result<()> {
     if !status.success() {
         bail!("systemctl exited with status {status}");
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn trigger_enrollment_daemon() -> Result<()> {
+    // On macOS the dev image installs com.agent-harbor.enrollment-daemon
+    // as a LaunchDaemon with KeepAlive=true. The daemon already starts
+    // automatically at boot, but if it started BEFORE this oneshot
+    // managed to write enrollments.toml, its registry will be empty
+    // and it won't dial home until something kicks it. `launchctl
+    // kickstart -k` stops + restarts the service synchronously; on a
+    // KeepAlive daemon it forces a fresh load of the seeded
+    // enrollments.toml.
+    let status = std::process::Command::new("launchctl")
+        .args([
+            "kickstart",
+            "-k",
+            "system/com.agent-harbor.enrollment-daemon",
+        ])
+        .status()
+        .context("invoke launchctl kickstart")?;
+    if !status.success() {
+        bail!("launchctl kickstart exited with status {status}");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn trigger_enrollment_daemon() -> Result<()> {
+    // No service manager wired on this platform yet; the daemon is
+    // expected to be launched out of band.
     Ok(())
 }
 

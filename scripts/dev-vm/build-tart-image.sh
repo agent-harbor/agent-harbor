@@ -160,16 +160,27 @@ wait_for_ssh() {
 
 # Relink the host-built ah binary against /usr/local/lib for the in-VM
 # libfuse/libiconv/libcharset (nix-store paths don't exist in the guest).
+#
+# Auto-detect the binary's actual libiconv nix-store path via otool so
+# the script keeps working across nixpkgs bumps. Fall back to the
+# LIBICONV_DIR override if otool finds nothing.
 prepare_relinked_artifacts() {
   local tmp="$1"
   cp "${AH_BINARY}" "${tmp}/ah"
-  cp "${LIBICONV_DIR}/libiconv.2.dylib" "${tmp}/libiconv.2.dylib"
-  cp "${LIBICONV_DIR}/libcharset.1.dylib" "${tmp}/libcharset.1.dylib"
+  local binary_libiconv
+  binary_libiconv="$(otool -L "${AH_BINARY}" | awk '/libiconv\.2\.dylib/ {print $1; exit}')"
+  local libiconv_dir="${LIBICONV_DIR}"
+  if [[ -n "${binary_libiconv}" && "${binary_libiconv}" == /nix/store/* ]]; then
+    libiconv_dir="$(dirname "${binary_libiconv}")"
+    echo "  detected libiconv at ${libiconv_dir} (matching binary)"
+  fi
+  cp "${libiconv_dir}/libiconv.2.dylib" "${tmp}/libiconv.2.dylib"
+  cp "${libiconv_dir}/libcharset.1.dylib" "${tmp}/libcharset.1.dylib"
   cp /usr/local/lib/libfuse.2.dylib "${tmp}/libfuse.2.dylib" 2>/dev/null || true
   # Re-id + re-path so the in-VM dylibs resolve via /usr/local/lib.
-  install_name_tool -change "${LIBICONV_DIR}/libiconv.2.dylib" /usr/local/lib/libiconv.2.dylib "${tmp}/ah" 2>/dev/null || true
+  install_name_tool -change "${libiconv_dir}/libiconv.2.dylib" /usr/local/lib/libiconv.2.dylib "${tmp}/ah" 2>/dev/null || true
   install_name_tool -id /usr/local/lib/libiconv.2.dylib "${tmp}/libiconv.2.dylib" 2>/dev/null || true
-  install_name_tool -change "${LIBICONV_DIR}/libcharset.1.dylib" /usr/local/lib/libcharset.1.dylib "${tmp}/libiconv.2.dylib" 2>/dev/null || true
+  install_name_tool -change "${libiconv_dir}/libcharset.1.dylib" /usr/local/lib/libcharset.1.dylib "${tmp}/libiconv.2.dylib" 2>/dev/null || true
   install_name_tool -id /usr/local/lib/libcharset.1.dylib "${tmp}/libcharset.1.dylib" 2>/dev/null || true
 }
 
@@ -290,21 +301,32 @@ main() {
     fi
     # Daemon runs as ah-enroll; must be a member of the admin + client
     # groups so it can chgrp its sockets to those gids (M11 §2.3.1).
-    /usr/bin/dscl . -append /Groups/ah-enroll-admin GroupMembership ah-enroll 2>/dev/null || true
-    /usr/bin/dscl . -append /Groups/ah-enroll-client GroupMembership ah-enroll 2>/dev/null || true
+    # $(dseditgroup -o edit -a USER -t user GROUP) writes both
+    # GroupMembership (username) and GroupMembers (UUID); plain
+    # $(dscl . -append GroupMembership) writes only the former and is
+    # ignored by libc getgrouplist() on Tahoe.
+    /usr/sbin/dseditgroup -o edit -a ah-enroll -t user ah-enroll-admin 2>/dev/null || true
+    /usr/sbin/dseditgroup -o edit -a ah-enroll -t user ah-enroll-client 2>/dev/null || true
+    /usr/bin/dscacheutil -flushcache
     set -e
     /usr/bin/dscl . -read /Users/ah-enroll UniqueID
     /usr/bin/dscl . -read /Groups/ah-enroll PrimaryGroupID
   '"
 
-  local bootstrap_label enrollment_label
-  bootstrap_label="$(basename "${BOOTSTRAP_PLIST}")"
-  enrollment_label="$(basename "${ENROLLMENT_PLIST}")"
+  # launchctl matches by Label inside the plist, so the install path
+  # MUST match com.agent-harbor.{bootstrap,enrollment-daemon}.plist
+  # regardless of the source filename (the dev image's enrollment plist
+  # is checked in as `install-ah-enrollment-daemon.plist` for clarity).
+  local bootstrap_src_label enrollment_src_label bootstrap_label enrollment_label
+  bootstrap_src_label="$(basename "${BOOTSTRAP_PLIST}")"
+  enrollment_src_label="$(basename "${ENROLLMENT_PLIST}")"
+  bootstrap_label="com.agent-harbor.bootstrap.plist"
+  enrollment_label="com.agent-harbor.enrollment-daemon.plist"
   log_step "install LaunchDaemons + state dir (owned by ah-enroll)"
   sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
     set -e
-    install -m 0644 -o root -g wheel /tmp/${bootstrap_label} /Library/LaunchDaemons/${bootstrap_label}
-    install -m 0644 -o root -g wheel /tmp/${enrollment_label} /Library/LaunchDaemons/${enrollment_label}
+    install -m 0644 -o root -g wheel /tmp/${bootstrap_src_label} /Library/LaunchDaemons/${bootstrap_label}
+    install -m 0644 -o root -g wheel /tmp/${enrollment_src_label} /Library/LaunchDaemons/${enrollment_label}
     mkdir -p /var/lib/ah/enrollment-daemon
     chown -R ah-enroll:ah-enroll /var/lib/ah
     chmod 0750 /var/lib/ah/enrollment-daemon

@@ -51,10 +51,13 @@
     <key>UserName</key>
     <string>ah-enroll</string>
 
+    <!-- /var/log/* is root-only writable on Tahoe; ah-enroll's
+         redirect target must be in /var/lib/ah/ which the install
+         script chowns to the daemon user. -->
     <key>StandardOutPath</key>
-    <string>/var/log/ah-enrollment-daemon.log</string>
+    <string>/var/lib/ah/enrollment-daemon-launchd.log</string>
     <key>StandardErrorPath</key>
-    <string>/var/log/ah-enrollment-daemon.log</string>
+    <string>/var/lib/ah/enrollment-daemon-launchd.log</string>
 
     <!-- Redirect the ah binary's own file logger (separate from
          launchd's StandardOutPath above) to a writable location.
