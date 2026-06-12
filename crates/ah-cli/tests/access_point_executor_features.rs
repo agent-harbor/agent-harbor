@@ -182,6 +182,7 @@ async fn spawn_access_point_handler(
         handle_executor_connection(
             connection,
             registry,
+            None,
             inventory,
             &expected_tenant_id,
             Some(database),

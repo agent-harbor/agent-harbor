@@ -1574,6 +1574,17 @@ impl AccessPointArgs {
                 ),
             );
 
+            // SC3 / LR4: construct the ExecutorPresenceRegistry once and
+            // share it across (a) the REST stack via `UnifiedServerConfig`
+            // so the `/vm-sessions/launch` handler polls it, and (b) the
+            // fleet-side `handle_executor_connection` so an in-VM
+            // daemon's `Hello` registers a row the REST handler sees.
+            let shared_executor_presence = std::sync::Arc::new(
+                ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                    ah_rest_server::executor_presence::PresenceConfig::production(),
+                ),
+            );
+
             // Load fleet configuration if provided
             let fleet_config = self.load_fleet_config()?;
             let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
@@ -1618,8 +1629,12 @@ impl AccessPointArgs {
             // file) alongside the ACP and fleet services. Honors
             // `--no-rest` (the resulting config skips the REST bind +
             // legacy `webui.pid` shim but still publishes the PID file).
-            let unified_config =
-                self.unified_server_config(Some(shared_svid_issuer.clone())).await?;
+            let unified_config = self
+                .unified_server_config(
+                    Some(shared_svid_issuer.clone()),
+                    Some(shared_executor_presence.clone()),
+                )
+                .await?;
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
             // Open the persistence DB if a path was provided (M8.d /
@@ -1651,6 +1666,7 @@ impl AccessPointArgs {
                 fleet_listen_addr.clone(),
                 fleet_inventory.clone(),
                 executor_registry.clone(),
+                shared_executor_presence.clone(),
                 server_tls,
                 database.clone(),
             );
@@ -1723,6 +1739,9 @@ impl AccessPointArgs {
     async fn unified_server_config(
         &self,
         shared_svid_issuer: Option<std::sync::Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
+        shared_executor_presence: Option<
+            std::sync::Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+        >,
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
@@ -1769,6 +1788,7 @@ impl AccessPointArgs {
             idle_timeout_secs: self.idle_timeout,
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
+            executor_presence: shared_executor_presence,
         })
     }
 
@@ -1826,6 +1846,7 @@ impl AccessPointArgs {
             idle_timeout_secs: self.idle_timeout,
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
+            executor_presence: None,
         })
     }
 
@@ -1911,6 +1932,7 @@ impl AccessPointArgs {
         listen_addr: String,
         fleet_inventory: Arc<RwLock<FleetInventory>>,
         executor_registry: ExecutorRegistry,
+        executor_presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
         server_tls: FleetServerTls,
         database: Option<Arc<Database>>,
     ) -> Result<()> {
@@ -1953,6 +1975,7 @@ impl AccessPointArgs {
         // Accept incoming QUIC connections in a loop
         while let Some(connecting) = endpoint.accept().await {
             let registry = executor_registry.clone();
+            let presence = executor_presence.clone();
             let inventory = fleet_inventory.clone();
             let expected_tenant_id = tenant_id.clone();
             let db_for_conn = database.clone();
@@ -1969,6 +1992,7 @@ impl AccessPointArgs {
                         if let Err(err) = handle_executor_connection(
                             connection,
                             registry,
+                            Some(presence),
                             inventory,
                             &expected_tenant_id,
                             db_for_conn,
@@ -2617,6 +2641,7 @@ async fn bridge_streams(
 pub async fn handle_executor_connection(
     connection: quinn::Connection,
     registry: ExecutorRegistry,
+    presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
     _inventory: Arc<RwLock<FleetInventory>>,
     expected_tenant_id: &str,
     database: Option<Arc<Database>>,
@@ -2718,6 +2743,23 @@ pub async fn handle_executor_connection(
         "Executor added to registry"
     );
 
+    // SC3 / LR4: mirror the connected executor into the REST-side
+    // ExecutorPresenceRegistry so the `/vm-sessions/launch` handler's
+    // await loop (which polls the presence registry, NOT this fleet
+    // ExecutorRegistry) observes the row and returns `status="ready"`.
+    // The vm_id is the same as `executor_id` per the LR2 convention:
+    // the in-VM daemon derives its Hello.executor_id from the
+    // bootstrap.json's `vm_id`, which the REST handler stamps onto
+    // the JWT scope and uses as the presence-registry key.
+    if let Some(presence_registry) = presence.as_ref() {
+        let now = Instant::now();
+        presence_registry.register(&executor_id, &executor_id, now).await;
+        debug!(
+            executor_id = %executor_id,
+            "Mirrored executor into REST ExecutorPresenceRegistry"
+        );
+    }
+
     // Handle heartbeats and other control messages until disconnect
     loop {
         match read_control_message(&mut recv).await {
@@ -2740,6 +2782,19 @@ pub async fn handle_executor_connection(
                             exec.last_heartbeat = hb.timestamp;
                             exec.running_tasks = hb.running_tasks;
                             exec.free_slots = hb.free_slots;
+                        }
+
+                        // SC3 / LR4: feed the heartbeat into the
+                        // REST-side presence FSM so it stays
+                        // `Available`. Without this, the row decays
+                        // to `Degraded` after 15s and `Lost` after
+                        // 30s — the launch handler tolerates
+                        // `Degraded` but operator dashboards would
+                        // flap incorrectly.
+                        if let Some(presence_registry) = presence.as_ref() {
+                            let _ = presence_registry
+                                .record_heartbeat(&executor_id, Instant::now())
+                                .await;
                         }
 
                         debug!(
@@ -2862,6 +2917,15 @@ pub async fn handle_executor_connection(
 
     // Remove executor from registry on disconnect
     registry.remove(&executor_id).await;
+
+    // SC3 / LR4: drop the row from the REST presence registry too so
+    // a stale `Available` entry doesn't survive the QUIC tear-down.
+    // The presence FSM has its own `Lost → Reaped` decay, but on a
+    // clean disconnect (Goodbye / stream closed) we want the row gone
+    // immediately.
+    if let Some(presence_registry) = presence.as_ref() {
+        presence_registry.forget(&executor_id).await;
+    }
 
     // M8.d wire-up: clear the executor's persisted feature inventory
     // on disconnect so capability-aware placement immediately stops

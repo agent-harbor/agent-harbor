@@ -212,6 +212,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // EnrollmentService's in-process CA. The default
         // `new_for_tests` ephemeral CA is correct here.
         svid_issuer: None,
+        // `ah daemon serve` does NOT host a fleet QUIC listener, so
+        // there is no second writer to the presence registry. Let the
+        // default REST-internal registry stand.
+        executor_presence: None,
     };
 
     run_unified_server(config).await

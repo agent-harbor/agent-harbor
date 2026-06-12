@@ -108,6 +108,16 @@ pub struct UnifiedServerConfig {
     /// own ephemeral CA, which is fine for the `ah daemon serve`
     /// REST-only path.
     pub svid_issuer: Option<Arc<SvidIssuer>>,
+
+    /// SC3 / LR4: optional pre-constructed presence registry shared
+    /// with the fleet-side access point so an in-VM enrollment
+    /// daemon's `Hello` (received on the QUIC channel) registers a
+    /// presence row in the SAME registry the REST
+    /// `/vm-sessions/launch` handler polls. `None` keeps the legacy
+    /// behavior: `DefaultServerDependencies` mints a fresh registry
+    /// that only REST endpoints see, which is fine for `ah daemon
+    /// serve` (no fleet-QUIC listener) but breaks LR4 end-to-end.
+    pub executor_presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
 }
 
 #[cfg(not(unix))]
@@ -147,6 +157,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         idle_timeout_secs,
         upgrade_from,
         svid_issuer,
+        executor_presence,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -351,6 +362,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             if let Some(enrollment) = state.enrollment_service.take() {
                 state.enrollment_service = Some(enrollment.with_svid_issuer(shared_issuer));
             }
+        }
+
+        // SC3 / LR4: when the caller provided a shared
+        // ExecutorPresenceRegistry (i.e. `ah server start` building the
+        // access-point's fleet QUIC service alongside the REST stack),
+        // swap the freshly-minted registry inside AppState for the
+        // shared one. Subsequent registrations from
+        // `handle_executor_connection` then land in the SAME registry
+        // the REST `/vm-sessions/launch` handler polls.
+        if let Some(shared_presence) = executor_presence.clone() {
+            state.executor_presence = shared_presence;
         }
         // LR1: install the platform-default service activator so the
         // REST dispatch path can materialize a currently-offline
