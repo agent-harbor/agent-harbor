@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use ah_cli::daemon_footprint::{FootprintArgs, FootprintReport};
+use ah_cli::daemon::footprint::{FootprintArgs, FootprintReport};
 use ah_daemon::client::INPROC_ENV_VAR;
 
 /// Build (once per test binary) a fully-migrated daemon SQLite DB and return

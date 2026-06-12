@@ -1,0 +1,133 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah daemon` subcommand group: lifecycle management for the unified
+//! Agent Harbor daemon.
+//!
+//! M2 of the Auto-Daemonization plan introduces the skeleton: `serve`
+//! binds the control socket via the `ah_daemon` lifecycle helper and
+//! manages the PID file; `status` reports liveness based on the PID
+//! file contents. The control socket has no business logic yet — it
+//! accepts and immediately closes connections. Subsequent milestones
+//! graft the TaskManager RPC, REST/SSE server, and ACP gateway onto
+//! this skeleton.
+//!
+//! The implementation is split across submodules so each concern can
+//! be reasoned about independently while the public API stays in
+//! `crate::daemon`:
+//!
+//! - [`serve`] — `ah daemon serve` (the unified server loop).
+//! - [`status`] — `ah daemon status` (PID-file inspection).
+//! - [`activate`] — `ah daemon activate-installed-version` /
+//!   `cleanup-installed-version` / `activate-root`.
+//! - [`upgrade`] — hot-upgrade rendezvous + successor spawn.
+//! - [`footprint`] — `ah daemon footprint` measurement subcommand.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use clap::{Args, Subcommand, ValueEnum};
+
+pub use ah_daemon::pidfile::{
+    DaemonPidFile, RestEndpoint, default_webui_pid_shim_path, is_pid_alive, read_pid_file,
+    read_pid_file_opt, write_pid_file_atomic, write_webui_pid_shim,
+};
+
+pub mod activate;
+pub mod footprint;
+pub mod serve;
+pub mod status;
+pub mod upgrade;
+
+pub use activate::{
+    ActivateInstalledVersionArgs, ActivateRootArgs, CleanupInstalledVersionArgs,
+    run_activate_installed_version, run_cleanup_installed_version,
+};
+pub use footprint::FootprintArgs;
+pub use serve::ServeArgs;
+pub use status::{StatusArgs, StatusOutcome, compute_status, render_status};
+
+/// Top-level `ah daemon` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: DaemonSubcommands,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum DaemonSubcommands {
+    /// Run the unified Agent Harbor daemon (M2 skeleton).
+    Serve(Box<ServeArgs>),
+    /// Print whether the daemon is running based on the PID file.
+    Status(StatusArgs),
+    /// Activate an installed Agent Harbor version and hand off a running daemon.
+    ActivateInstalledVersion(ActivateInstalledVersionArgs),
+    /// Clean up an installed version after live references drain.
+    CleanupInstalledVersion(CleanupInstalledVersionArgs),
+    /// Compatibility alias for pre-installed-version package hooks.
+    #[command(name = "activate-root", hide = true)]
+    ActivateRoot(ActivateRootArgs),
+    /// Measure the daemon's RSS, FD, thread, and idle CPU footprint at
+    /// three load points (cold, warm, post_load) and emit JSON. Feeds the
+    /// Regime A vs Regime B decision in `Auto-Daemonization.md`.
+    Footprint(FootprintArgs),
+}
+
+/// How the installed-version directory is owned.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum InstalledVersionStorageMode {
+    /// Agent Harbor owns the version under the activation store.
+    Managed,
+    /// A package manager owns an immutable version directory.
+    ExternalImmutable,
+}
+
+impl DaemonArgs {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            DaemonSubcommands::Serve(args) => args.run().await,
+            DaemonSubcommands::Status(args) => args.run().await,
+            DaemonSubcommands::ActivateInstalledVersion(args) => args.run().await,
+            DaemonSubcommands::CleanupInstalledVersion(args) => args.run().await,
+            DaemonSubcommands::ActivateRoot(args) => args.run().await,
+            DaemonSubcommands::Footprint(args) => args.run().await,
+        }
+    }
+}
+
+/// Resolve the PID file path: explicit override > `AH_DAEMON_PID_FILE` env
+/// > platform default (which itself honors `AH_HOME`).
+pub fn resolve_pid_file_path(override_path: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_path {
+        return p.to_path_buf();
+    }
+    if let Ok(p) = std::env::var("AH_DAEMON_PID_FILE") {
+        return PathBuf::from(p);
+    }
+    ah_daemon::paths::default_pid_file_path()
+}
+
+/// Resolve the control socket path: explicit override > `AH_DAEMON_CONTROL_SOCK`
+/// env > platform default.
+pub fn resolve_control_socket_path(override_path: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_path {
+        return p.to_path_buf();
+    }
+    if let Ok(p) = std::env::var("AH_DAEMON_CONTROL_SOCK") {
+        return PathBuf::from(p);
+    }
+    ah_daemon::paths::default_control_socket_path()
+}
+
+/// Convert a relative path to an absolute one, anchored on the current
+/// working directory. Falls back to the input on cwd error.
+pub(crate) fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}

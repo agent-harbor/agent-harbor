@@ -23,7 +23,6 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod daemon;
-pub mod daemon_footprint;
 pub(crate) mod display_session;
 pub mod editor;
 pub mod editor_mux;

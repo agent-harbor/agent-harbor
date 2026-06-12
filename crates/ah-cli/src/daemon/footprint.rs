@@ -278,7 +278,7 @@ impl DaemonRunner {
     }
 
     async fn start_inproc(env: &FootprintEnv) -> Result<Self> {
-        let serve_args = crate::daemon::ServeArgs {
+        let serve_args = super::ServeArgs {
             idle_timeout: 300,
             daemon_child: false,
             pid_file: Some(env.pid_file.clone()),

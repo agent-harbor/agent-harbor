@@ -1,0 +1,677 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah daemon activate-installed-version`, `cleanup-installed-version`,
+//! and the hidden `activate-root` compatibility alias. These commands
+//! drive the activation-store hand-off: publishing the current pointer,
+//! spawning a successor daemon when one is already running, and
+//! rolling back on failure.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use tracing::info;
+
+use super::upgrade::{ActivationSuccessor, spawn_activation_successor};
+use super::{
+    DaemonPidFile, InstalledVersionStorageMode, absolutize, is_pid_alive, read_pid_file_opt,
+    resolve_pid_file_path,
+};
+
+const ACTIVATION_FAULT_AFTER_SUCCESSOR_BEFORE_PUBLICATION: &str =
+    "after-successor-before-publication";
+
+/// Arguments for `ah daemon activate-installed-version`.
+#[derive(Args, Debug, Clone)]
+pub struct ActivateInstalledVersionArgs {
+    /// Complete installed Agent Harbor version directory to make current.
+    #[arg(long = "installed-version-dir", value_name = "PATH")]
+    pub installed_version_dir: PathBuf,
+
+    /// How the installed version's lifecycle is owned.
+    #[arg(
+        long = "storage-mode",
+        value_name = "managed|external-immutable",
+        value_enum
+    )]
+    pub storage_mode: InstalledVersionStorageMode,
+
+    /// Stable installed-version identifier. Required for managed storage.
+    #[arg(long = "version-id", value_name = "ID")]
+    pub version_id: Option<String>,
+
+    /// Daemon executable to start from the installed version. Defaults to
+    /// `<installed-version-dir>/bin/ah`.
+    #[arg(long = "daemon-bin", value_name = "PATH")]
+    pub daemon_bin: Option<PathBuf>,
+
+    /// Activation store path used for current-version metadata and live references.
+    #[arg(
+        long = "activation-store",
+        value_name = "PATH",
+        env = "AH_ACTIVATION_STORE"
+    )]
+    pub activation_store: PathBuf,
+
+    /// Package-manager channel or installer family that supplied the runtime root.
+    #[arg(
+        long = "runtime-channel",
+        value_name = "NAME",
+        env = "AH_RUNTIME_ROOT_CHANNEL",
+        default_value = "package"
+    )]
+    pub runtime_channel: String,
+
+    /// Optional package-manager-owned pin for this daemon generation.
+    #[arg(long = "runtime-pin", value_name = "PATH", env = "AH_RUNTIME_GC_ROOT")]
+    pub runtime_pin: Option<PathBuf>,
+
+    /// Override the daemon PID file inspected for a live old generation.
+    #[arg(long, hide = true)]
+    pub pid_file: Option<PathBuf>,
+
+    /// Override the control socket passed to a successor daemon when the PID file
+    /// does not carry one. Normal activations use the socket in the PID file.
+    #[arg(long, hide = true)]
+    pub control_sock: Option<PathBuf>,
+}
+
+/// Arguments for `ah daemon cleanup-installed-version`.
+#[derive(Args, Debug, Clone)]
+pub struct CleanupInstalledVersionArgs {
+    /// How the installed version's lifecycle is owned.
+    #[arg(
+        long = "storage-mode",
+        value_name = "managed|external-immutable",
+        value_enum
+    )]
+    pub storage_mode: InstalledVersionStorageMode,
+
+    /// Stable installed-version identifier. Required for managed cleanup.
+    #[arg(long = "version-id", value_name = "ID")]
+    pub version_id: Option<String>,
+
+    /// Complete package-manager-owned installed-version directory to probe.
+    /// Required for external immutable cleanup probes.
+    #[arg(long = "installed-version-dir", value_name = "PATH")]
+    pub installed_version_dir: Option<PathBuf>,
+
+    /// Activation store path used for current-version metadata and live references.
+    #[arg(
+        long = "activation-store",
+        value_name = "PATH",
+        env = "AH_ACTIVATION_STORE"
+    )]
+    pub activation_store: PathBuf,
+}
+
+/// Hidden compatibility arguments for `ah daemon activate-root`.
+#[derive(Args, Debug, Clone)]
+pub struct ActivateRootArgs {
+    /// Immutable runtime root to make current for new Agent Harbor processes.
+    #[arg(long = "runtime-root", value_name = "PATH")]
+    pub runtime_root: PathBuf,
+
+    /// Daemon executable to start from the runtime root.
+    #[arg(long = "daemon-bin", value_name = "PATH")]
+    pub daemon_bin: Option<PathBuf>,
+
+    /// Activation store path used for current-root metadata and live references.
+    #[arg(
+        long = "activation-store",
+        value_name = "PATH",
+        env = "AH_ACTIVATION_STORE"
+    )]
+    pub activation_store: PathBuf,
+
+    /// Package-manager channel or installer family that supplied the runtime root.
+    #[arg(
+        long = "runtime-channel",
+        value_name = "NAME",
+        env = "AH_RUNTIME_ROOT_CHANNEL",
+        default_value = "package"
+    )]
+    pub runtime_channel: String,
+
+    /// Optional package-manager-owned live root for this daemon generation.
+    #[arg(
+        long = "runtime-gc-root",
+        value_name = "PATH",
+        env = "AH_RUNTIME_GC_ROOT"
+    )]
+    pub runtime_gc_root: Option<PathBuf>,
+
+    /// Override the daemon PID file inspected for a live old generation.
+    #[arg(long, hide = true)]
+    pub pid_file: Option<PathBuf>,
+
+    /// Override the control socket passed to a successor daemon when the PID file
+    /// does not carry one. Normal activations use the socket in the PID file.
+    #[arg(long, hide = true)]
+    pub control_sock: Option<PathBuf>,
+}
+
+impl ActivateInstalledVersionArgs {
+    pub async fn run(self) -> Result<()> {
+        run_activate_installed_version(ActivationRequest::from(self))
+    }
+}
+
+impl CleanupInstalledVersionArgs {
+    pub async fn run(self) -> Result<()> {
+        run_cleanup_installed_version(self)
+    }
+}
+
+impl ActivateRootArgs {
+    pub async fn run(self) -> Result<()> {
+        run_activate_installed_version(ActivationRequest::from(self))
+    }
+}
+
+#[derive(Debug)]
+pub struct ActivationRequest {
+    installed_version_dir: PathBuf,
+    storage_mode: InstalledVersionStorageMode,
+    version_id: Option<String>,
+    daemon_bin: Option<PathBuf>,
+    activation_store: PathBuf,
+    runtime_channel: String,
+    runtime_pin: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+    control_sock: Option<PathBuf>,
+}
+
+enum ActivationPublication {
+    ExternalImmutable {
+        runtime_channel: String,
+        installed_version_dir: PathBuf,
+        metadata: BTreeMap<String, String>,
+    },
+    Managed {
+        version: ah_activation_store::VersionId,
+    },
+}
+
+impl ActivationPublication {
+    fn publish(&self, store: &ah_activation_store::ActivationStore) -> Result<()> {
+        match self {
+            Self::ExternalImmutable {
+                runtime_channel,
+                installed_version_dir,
+                metadata,
+            } => {
+                store
+                    .activate_immutable_package_root(
+                        runtime_channel.clone(),
+                        installed_version_dir.clone(),
+                        metadata.clone(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "activating external immutable installed version {}",
+                            installed_version_dir.display()
+                        )
+                    })?;
+            }
+            Self::Managed { version } => {
+                store
+                    .activate_version(version)
+                    .with_context(|| format!("activating managed installed version {version}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<ActivateInstalledVersionArgs> for ActivationRequest {
+    fn from(args: ActivateInstalledVersionArgs) -> Self {
+        Self {
+            installed_version_dir: args.installed_version_dir,
+            storage_mode: args.storage_mode,
+            version_id: args.version_id,
+            daemon_bin: args.daemon_bin,
+            activation_store: args.activation_store,
+            runtime_channel: args.runtime_channel,
+            runtime_pin: args.runtime_pin,
+            pid_file: args.pid_file,
+            control_sock: args.control_sock,
+        }
+    }
+}
+
+impl From<ActivateRootArgs> for ActivationRequest {
+    fn from(args: ActivateRootArgs) -> Self {
+        Self {
+            installed_version_dir: args.runtime_root,
+            storage_mode: InstalledVersionStorageMode::ExternalImmutable,
+            version_id: None,
+            daemon_bin: args.daemon_bin,
+            activation_store: args.activation_store,
+            runtime_channel: args.runtime_channel,
+            runtime_pin: args.runtime_gc_root,
+            pid_file: args.pid_file,
+            control_sock: args.control_sock,
+        }
+    }
+}
+
+pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
+    let installed_version_dir = absolutize(&args.installed_version_dir);
+    let activation_store = absolutize(&args.activation_store);
+    let runtime_pin = args.runtime_pin.as_ref().map(|path| absolutize(path));
+
+    let daemon_bin = args
+        .daemon_bin
+        .as_ref()
+        .map(|path| absolutize(path))
+        .unwrap_or_else(|| installed_version_dir.join("bin/ah"));
+    validate_installed_version_dir(&installed_version_dir)?;
+    validate_daemon_binary_runs(&daemon_bin)?;
+
+    let store = ah_activation_store::ActivationStore::open(&activation_store)
+        .with_context(|| format!("opening activation store {}", activation_store.display()))?;
+    let previous_current_runtime = store.current_runtime().with_context(|| {
+        format!(
+            "reading current runtime from {}",
+            activation_store.display()
+        )
+    })?;
+    let mut metadata = BTreeMap::new();
+    metadata.insert("runtime_channel".to_string(), args.runtime_channel.clone());
+    metadata.insert(
+        "installed_version_dir".to_string(),
+        installed_version_dir.to_string_lossy().into_owned(),
+    );
+    metadata.insert(
+        "daemon_bin".to_string(),
+        daemon_bin.to_string_lossy().into_owned(),
+    );
+    metadata.insert(
+        "storage_mode".to_string(),
+        storage_mode_name(args.storage_mode).to_string(),
+    );
+    if let Some(version_id) = args.version_id.as_ref() {
+        metadata.insert("version_id".to_string(), version_id.clone());
+    }
+
+    let publication = match args.storage_mode {
+        InstalledVersionStorageMode::ExternalImmutable => {
+            ActivationPublication::ExternalImmutable {
+                runtime_channel: args.runtime_channel.clone(),
+                installed_version_dir: installed_version_dir.clone(),
+                metadata,
+            }
+        }
+        InstalledVersionStorageMode::Managed => {
+            let version_id = args
+                .version_id
+                .as_deref()
+                .context("--version-id is required for --storage-mode managed")?;
+            let version = ah_activation_store::VersionId::new(version_id.to_string())?;
+            let expected_dir = absolutize(&store.version_root(&version));
+            if installed_version_dir != expected_dir {
+                bail!(
+                    "managed installed version {} must be the activation-store version directory {}",
+                    installed_version_dir.display(),
+                    expected_dir.display()
+                );
+            }
+            if !expected_dir.is_dir() {
+                bail!(
+                    "managed installed version {version} is not staged at {}",
+                    expected_dir.display()
+                );
+            }
+            ActivationPublication::Managed { version }
+        }
+    };
+
+    let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
+    let Some(existing) = read_pid_file_opt(&pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+    else {
+        publication.publish(&store)?;
+        info!(
+            installed_version_dir = %installed_version_dir.display(),
+            activation_store = %activation_store.display(),
+            "activated installed version; no daemon PID file present"
+        );
+        return Ok(());
+    };
+
+    if !is_pid_alive(existing.pid) {
+        publication.publish(&store)?;
+        info!(
+            old_pid = existing.pid,
+            installed_version_dir = %installed_version_dir.display(),
+            "activated installed version; daemon PID file is stale"
+        );
+        return Ok(());
+    }
+
+    spawn_activation_successor(ActivationSuccessor {
+        runtime_root: &installed_version_dir,
+        daemon_bin: &daemon_bin,
+        activation_store: &activation_store,
+        runtime_channel: &args.runtime_channel,
+        runtime_gc_root: runtime_pin.as_deref(),
+        pid_file_path: &pid_file_path,
+        existing: &existing,
+        control_sock_override: args.control_sock.as_deref(),
+    })?;
+    let activation_fault_triggered = should_fail_activation_after_successor_before_publication();
+    let publish_result = if activation_fault_triggered {
+        Err(anyhow::anyhow!(
+            "activation fault injection: failing after successor daemon takeover before current pointer publication"
+        ))
+    } else {
+        publication.publish(&store)
+    };
+    if let Err(error) = publish_result {
+        let current_restore = if activation_fault_triggered {
+            Ok("current pointer was not changed before the activation fault".to_string())
+        } else {
+            restore_previous_current_runtime(previous_current_runtime.as_ref(), &store)
+                .map(|()| "previous current pointer restore succeeded".to_string())
+                .map_err(|restore_error| {
+                    anyhow::anyhow!("previous current pointer restore failed: {restore_error}")
+                })
+        };
+        let rollback = rollback_to_previous_daemon_generation(
+            previous_current_runtime.as_ref(),
+            &activation_store,
+            &pid_file_path,
+        );
+        match (current_restore, rollback) {
+            (Ok(current_restore), Ok(rollback_pid)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} and version {}",
+                    rollback_pid.pid,
+                    rollback_pid.version
+                );
+            }
+            (Ok(current_restore), Err(rollback_error)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback failed: {rollback_error}"
+                );
+            }
+            (Err(current_restore_error), Ok(rollback_pid)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} and version {}",
+                    rollback_pid.pid,
+                    rollback_pid.version
+                );
+            }
+            (Err(current_restore_error), Err(rollback_error)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback failed: {rollback_error}"
+                );
+            }
+        }
+    }
+    info!(
+        old_pid = existing.pid,
+        installed_version_dir = %installed_version_dir.display(),
+        "activated installed version after daemon handoff"
+    );
+    Ok(())
+}
+
+pub fn run_cleanup_installed_version(args: CleanupInstalledVersionArgs) -> Result<()> {
+    let activation_store = absolutize(&args.activation_store);
+    let store = ah_activation_store::ActivationStore::open(&activation_store)
+        .with_context(|| format!("opening activation store {}", activation_store.display()))?;
+
+    let outcome = match args.storage_mode {
+        InstalledVersionStorageMode::Managed => {
+            let version_id = args
+                .version_id
+                .as_deref()
+                .context("--version-id is required for --storage-mode managed")?;
+            let version = ah_activation_store::VersionId::new(version_id.to_string())?;
+            store.cleanup_version(&version).map_err(cleanup_installed_version_error)?
+        }
+        InstalledVersionStorageMode::ExternalImmutable => {
+            let installed_version_dir = args.installed_version_dir.as_deref().context(
+                "--installed-version-dir is required for --storage-mode external-immutable",
+            )?;
+            store
+                .cleanup_external_root(absolutize(installed_version_dir))
+                .map_err(cleanup_installed_version_error)?
+        }
+    };
+
+    print_cleanup_outcome(&outcome);
+    Ok(())
+}
+
+fn cleanup_installed_version_error(
+    error: ah_activation_store::ActivationStoreError,
+) -> anyhow::Error {
+    match error {
+        ah_activation_store::ActivationStoreError::CurrentVersion { version } => anyhow::anyhow!(
+            "refusing to clean current installed version `{version}`; activate a newer version before removing it"
+        ),
+        ah_activation_store::ActivationStoreError::LiveReferences { root, blockers } => {
+            anyhow::anyhow!("{}", render_live_reference_blockers(&root, &blockers))
+        }
+        other => anyhow::anyhow!(other),
+    }
+}
+
+fn render_live_reference_blockers(
+    root: &Path,
+    blockers: &[ah_activation_store::CleanupBlocker],
+) -> String {
+    let mut report = format!(
+        "refusing to clean installed version root {} because live references still point at it:",
+        root.display()
+    );
+    for blocker in blockers {
+        report.push_str(&format!(
+            "\n  - reference_id: {}\n    kind: {}\n    pid: {}\n    root: {}",
+            blocker.reference_id,
+            live_reference_kind_name(&blocker.kind),
+            blocker.pid.map(|pid| pid.to_string()).unwrap_or_else(|| "none".to_string()),
+            blocker.root.display()
+        ));
+        if let Some(gc_root) = blocker.gc_root.as_ref() {
+            report.push_str(&format!("\n    gc_root: {}", gc_root.display()));
+        }
+    }
+    report
+}
+
+fn live_reference_kind_name(kind: &ah_activation_store::LiveReferenceKind) -> &'static str {
+    match kind {
+        ah_activation_store::LiveReferenceKind::Daemon => "daemon",
+        ah_activation_store::LiveReferenceKind::Runner => "runner",
+        ah_activation_store::LiveReferenceKind::Mount => "mount",
+        ah_activation_store::LiveReferenceKind::MappedShim => "mapped_shim",
+        ah_activation_store::LiveReferenceKind::VoiceSession => "voice_session",
+        ah_activation_store::LiveReferenceKind::External => "external",
+    }
+}
+
+fn print_cleanup_outcome(outcome: &ah_activation_store::CleanupOutcome) {
+    #[allow(clippy::disallowed_methods)]
+    match outcome {
+        ah_activation_store::CleanupOutcome::RemovedVersion { version, root } => {
+            println!(
+                "removed managed installed version {version} at {}",
+                root.display()
+            );
+        }
+        ah_activation_store::CleanupOutcome::ExternalRootNotManaged { root } => {
+            println!(
+                "external immutable installed version {} is not managed by the activation store; no files were removed",
+                root.display()
+            );
+        }
+    }
+}
+
+fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {
+    match mode {
+        InstalledVersionStorageMode::Managed => "managed",
+        InstalledVersionStorageMode::ExternalImmutable => "external-immutable",
+    }
+}
+
+fn validate_installed_version_dir(installed_version_dir: &Path) -> Result<()> {
+    if !installed_version_dir.is_dir() {
+        bail!(
+            "installed version directory {} is not a directory",
+            installed_version_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
+    if !daemon_bin.is_file() {
+        bail!(
+            "installed version daemon binary {} is not a file",
+            daemon_bin.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(daemon_bin)
+            .with_context(|| format!("inspecting {}", daemon_bin.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o111 == 0 {
+            bail!(
+                "installed version daemon binary {} is not executable",
+                daemon_bin.display()
+            );
+        }
+    }
+    let output = StdCommand::new(daemon_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "{} --version failed with status {}: {}",
+            daemon_bin.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+}
+
+fn should_fail_activation_after_successor_before_publication() -> bool {
+    matches!(
+        std::env::var("AH_DAEMON_ACTIVATION_FAULT").ok().as_deref(),
+        Some(ACTIVATION_FAULT_AFTER_SUCCESSOR_BEFORE_PUBLICATION)
+    )
+}
+
+fn rollback_to_previous_daemon_generation(
+    previous_current: Option<&ah_activation_store::CurrentRuntime>,
+    activation_store: &Path,
+    pid_file_path: &Path,
+) -> Result<DaemonPidFile> {
+    let previous_current = previous_current
+        .context("cannot restore previous daemon generation because no previous current runtime was captured")?;
+    let daemon_bin = previous_current.root.join("bin/ah");
+    validate_daemon_binary_runs(&daemon_bin)
+        .with_context(|| format!("validating previous daemon binary {}", daemon_bin.display()))?;
+    let current = read_pid_file_opt(pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+        .context("cannot restore previous daemon generation because the daemon PID file is missing after successor takeover")?;
+    if !is_pid_alive(current.pid) {
+        bail!(
+            "cannot restore previous daemon generation because current daemon pid {} from {} is not alive",
+            current.pid,
+            pid_file_path.display()
+        );
+    }
+
+    spawn_activation_successor(ActivationSuccessor {
+        runtime_root: &previous_current.root,
+        daemon_bin: &daemon_bin,
+        activation_store,
+        runtime_channel: previous_runtime_channel(previous_current),
+        runtime_gc_root: previous_runtime_gc_root(previous_current).as_deref(),
+        pid_file_path,
+        existing: &current,
+        control_sock_override: None,
+    })
+    .with_context(|| {
+        format!(
+            "restoring previous daemon generation from {}",
+            previous_current.root.display()
+        )
+    })
+}
+
+fn restore_previous_current_runtime(
+    previous_current: Option<&ah_activation_store::CurrentRuntime>,
+    store: &ah_activation_store::ActivationStore,
+) -> Result<()> {
+    let previous_current = previous_current.context(
+        "cannot restore previous current pointer because no previous current runtime was captured",
+    )?;
+    match &previous_current.source {
+        ah_activation_store::RuntimeRootSource::ActivationStoreVersion { version } => store
+            .activate_version(version)
+            .with_context(|| format!("restoring managed current version {version}"))?,
+        ah_activation_store::RuntimeRootSource::ImmutablePackageRoot { channel } => {
+            store
+                .activate_immutable_package_root(
+                    channel.clone(),
+                    previous_current.root.clone(),
+                    previous_current.metadata.clone(),
+                )
+                .with_context(|| {
+                    format!(
+                        "restoring immutable current root {}",
+                        previous_current.root.display()
+                    )
+                })?;
+        }
+        ah_activation_store::RuntimeRootSource::NixStorePath
+        | ah_activation_store::RuntimeRootSource::ExternalDependency => {
+            bail!(
+                "cannot restore legacy current runtime source {:?} at {}",
+                previous_current.source,
+                previous_current.root.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn previous_runtime_channel(current: &ah_activation_store::CurrentRuntime) -> &str {
+    if let Some(channel) = current.metadata.get("runtime_channel") {
+        return channel;
+    }
+    match &current.source {
+        ah_activation_store::RuntimeRootSource::ImmutablePackageRoot { channel } => channel,
+        ah_activation_store::RuntimeRootSource::ActivationStoreVersion { .. } => "activation-store",
+        ah_activation_store::RuntimeRootSource::NixStorePath => "nix",
+        ah_activation_store::RuntimeRootSource::ExternalDependency => "external",
+    }
+}
+
+fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Option<PathBuf> {
+    current
+        .metadata
+        .get("runtime_gc_root")
+        .or_else(|| current.metadata.get("runtime_pin"))
+        .map(PathBuf::from)
+}
