@@ -86,6 +86,7 @@ fn fast_poll_config() -> RunnerConfig {
         // Policy enforcement tests don't exercise misfire reconcile
         // unless a test opts in; keep the reconciler disabled here.
         misfire_lateness_threshold_secs: None,
+        ..RunnerConfig::default()
     }
 }
 
@@ -387,6 +388,7 @@ async fn misfire_runonce_one_catchup() {
         poll_interval: StdDuration::from_millis(50),
         log_tag: Some("misfire-runonce".to_string()),
         misfire_lateness_threshold_secs: Some(60),
+        ..RunnerConfig::default()
     };
     let (runner, handle) = Runner::new(db.pool().clone(), clock.clone(), dispatcher.clone(), cfg);
     let shutdown_tx = handle.shutdown_tx;
@@ -471,6 +473,7 @@ async fn misfire_runall_catches_up_within_window() {
         poll_interval: StdDuration::from_millis(50),
         log_tag: Some("misfire-runall".to_string()),
         misfire_lateness_threshold_secs: Some(60),
+        ..RunnerConfig::default()
     };
     let (runner, handle) = Runner::new(db.pool().clone(), clock.clone(), dispatcher.clone(), cfg);
     let shutdown_tx = handle.shutdown_tx;
@@ -527,6 +530,7 @@ async fn misfire_runall_skips_outside_window() {
         poll_interval: StdDuration::from_millis(50),
         log_tag: Some("misfire-skip".to_string()),
         misfire_lateness_threshold_secs: Some(60),
+        ..RunnerConfig::default()
     };
     let (runner, handle) = Runner::new(db.pool().clone(), clock.clone(), dispatcher.clone(), cfg);
     let shutdown_tx = handle.shutdown_tx;

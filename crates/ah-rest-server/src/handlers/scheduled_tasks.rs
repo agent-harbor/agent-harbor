@@ -46,7 +46,7 @@ use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
     ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
 };
-use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext};
+use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext, WakeupKind};
 use ah_scheduled_tasks_parser::{ScheduleError, next_fire, preview_fires};
 use axum::{
     Json,
@@ -397,18 +397,38 @@ pub async fn patch_scheduled_task(
     current.updated_at = Utc::now();
     match store(&state).update_task(&current).await {
         Ok(()) => {
-            // Phase S.4: if the PATCH touched the schedule field, wake
-            // the Runner so it re-polls immediately instead of waiting
-            // out the natural poll interval.  The wake-up channel is
-            // populated by `Server::bind` when the Runner is spawned;
-            // it's `None` in unit-test contexts that don't exercise the
-            // scheduler path, in which case the Runner (if any) picks
-            // up the change on its next poll.
-            if schedule_changed {
-                if let Some(tx) = state.scheduled_tasks_wakeup_tx.as_ref() {
-                    let _ = tx.send(());
-                }
+            // Phase S.4 follow-on Wave B: cross-host wakeup.  Emit the
+            // DB-backed signal FIRST so a Runner on a different host
+            // observes the touch on its next poll iteration (drained
+            // within `wakeup_burst_interval` -- default 50 ms -- when
+            // any signal has been seen recently).  The in-process
+            // `wakeup_tx` send below remains the latency-optimisation
+            // for co-located Runners.
+            //
+            // We always emit on a successful PATCH (not just when
+            // `schedule_changed`) because a change to `status`,
+            // `paused_until`, `concurrency_policy`, `timeout_secs`,
+            // etc. equally invalidates the Runner's cached
+            // `next_fire_at` / due-now decision.
+            if let Err(e) = store(&state)
+                .emit_wakeup_signal(
+                    &tenant_id,
+                    Some(&current.id),
+                    WakeupKind::Patch,
+                    current.updated_at,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %e,
+                    task_id = %current.id,
+                    "scheduled-tasks PATCH: emit_wakeup_signal failed; cross-host wakeup may be delayed"
+                );
             }
+            if let Some(tx) = state.scheduled_tasks_wakeup_tx.as_ref() {
+                let _ = tx.send(());
+            }
+            let _ = schedule_changed; // kept for future targeted wakeup gating.
             (
                 StatusCode::OK,
                 Json(serde_json::to_value(&current).unwrap()),
@@ -695,6 +715,30 @@ fn wake_runner(state: &AppState) {
     }
 }
 
+/// Phase S.4 Wave B helper: emit a cross-host wakeup signal into the
+/// `scheduled_tasks_wakeup_signals` table for a Runner on another
+/// host to drain on its next poll iteration.  Logged + swallowed on
+/// failure -- the in-process wake-up + the Runner's natural
+/// `poll_interval` are both fallbacks.
+async fn emit_db_wakeup(
+    state: &AppState,
+    tenant_id: &str,
+    scheduled_task_id: &str,
+    kind: WakeupKind,
+) {
+    if let Err(e) = store(state)
+        .emit_wakeup_signal(tenant_id, Some(scheduled_task_id), kind, Utc::now())
+        .await
+    {
+        tracing::warn!(
+            error = %e,
+            task_id = %scheduled_task_id,
+            kind = ?kind,
+            "scheduled-tasks: emit_wakeup_signal failed; cross-host wakeup may be delayed"
+        );
+    }
+}
+
 /// `POST /api/v1/scheduled-tasks/{id}/pause` — flip the row to
 /// `status = Paused`.
 ///
@@ -717,6 +761,7 @@ pub async fn pause_scheduled_task(
     // wake-up so a multi-host deployment observes the touch (cheap),
     // but skip the write to avoid churning updated_at.
     if matches!(task.status, ScheduledTaskStatus::Paused) {
+        emit_db_wakeup(&state, &tenant_id, &task.id, WakeupKind::Pause).await;
         wake_runner(&state);
         return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
     }
@@ -724,6 +769,7 @@ pub async fn pause_scheduled_task(
     task.updated_at = Utc::now();
     match store(&state).update_task(&task).await {
         Ok(()) => {
+            emit_db_wakeup(&state, &tenant_id, &task.id, WakeupKind::Pause).await;
             wake_runner(&state);
             (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response()
         }
@@ -753,6 +799,7 @@ pub async fn resume_scheduled_task(
     // Idempotent: already-enabled is a no-op success.  See `pause`
     // above for the wake-up rationale.
     if matches!(task.status, ScheduledTaskStatus::Enabled) {
+        emit_db_wakeup(&state, &tenant_id, &task.id, WakeupKind::Resume).await;
         wake_runner(&state);
         return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
     }
@@ -768,6 +815,7 @@ pub async fn resume_scheduled_task(
     task.updated_at = now;
     match store(&state).update_task(&task).await {
         Ok(()) => {
+            emit_db_wakeup(&state, &tenant_id, &task.id, WakeupKind::Resume).await;
             wake_runner(&state);
             (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response()
         }
@@ -979,6 +1027,11 @@ pub async fn trigger_scheduled_task(
 
     // Wake the Runner so the pending row is dispatched on the next
     // poll iteration (which observes the row + sees fire_at <= now).
+    //
+    // Phase S.4 Wave B: emit the DB-backed cross-host signal BEFORE
+    // the in-process send so a Runner on a different host observes
+    // the trigger via its next drain.
+    emit_db_wakeup(&state, &tenant_id, &task.id, WakeupKind::Trigger).await;
     wake_runner(&state);
 
     let body_run = ScheduledTaskRun {

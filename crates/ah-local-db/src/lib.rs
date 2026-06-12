@@ -88,7 +88,9 @@ pub use pending_drafts::{
 };
 
 /// Scheduled Tasks persistence (Phase S.1).
-pub use scheduled_tasks::{DbError as ScheduledTasksDbError, ScheduledTasksStore};
+pub use scheduled_tasks::{
+    DbError as ScheduledTasksDbError, ScheduledTasksStore, WakeupKind, WakeupSignal,
+};
 
 /// Executor capability advertisement persistence (M8.d).
 pub use executor_features::ExecutorFeaturesStore;

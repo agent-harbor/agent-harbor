@@ -296,6 +296,7 @@ impl Server {
                 poll_interval: std::time::Duration::from_secs(5),
                 log_tag: Some("scheduled-tasks-runner".to_string()),
                 misfire_lateness_threshold_secs: Some(300),
+                ..ah_scheduled_tasks_runtime::RunnerConfig::default()
             };
             let (runner, handle) =
                 ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);

@@ -94,6 +94,7 @@ fn fast_poll_config() -> RunnerConfig {
         poll_interval: StdDuration::from_millis(50),
         log_tag: Some("test-s8".to_string()),
         misfire_lateness_threshold_secs: None,
+        ..RunnerConfig::default()
     }
 }
 

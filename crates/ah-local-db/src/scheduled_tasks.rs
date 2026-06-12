@@ -101,6 +101,78 @@ impl DbError {
 }
 
 // ---------------------------------------------------------------------
+// Wakeup signal queue (Phase S.4 follow-on Wave B: cross-host PATCH wakeup)
+// ---------------------------------------------------------------------
+
+/// Stable tag describing why a wakeup signal was emitted.
+///
+/// The Runner does not branch on the kind today (every observed signal
+/// triggers the same re-poll + wake-then-relax behaviour) but the tag
+/// is carried through to the row for debugging + future targeted
+/// dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeupKind {
+    /// A REST PATCH (or equivalent in-process write) touched the row.
+    Patch,
+    /// The row was paused.
+    Pause,
+    /// The row was resumed.
+    Resume,
+    /// The row was triggered (one-off immediate fire).
+    Trigger,
+}
+
+impl WakeupKind {
+    /// Stable string tag used in the DB column.  Kept lower-case to
+    /// line up with the migration documentation.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            WakeupKind::Patch => "patch",
+            WakeupKind::Pause => "pause",
+            WakeupKind::Resume => "resume",
+            WakeupKind::Trigger => "trigger",
+        }
+    }
+
+    /// Parse a DB tag back into a [`WakeupKind`].  Returns `None` on an
+    /// unrecognised tag; callers may treat that as a soft error and
+    /// log the raw string.
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "patch" => Some(WakeupKind::Patch),
+            "pause" => Some(WakeupKind::Pause),
+            "resume" => Some(WakeupKind::Resume),
+            "trigger" => Some(WakeupKind::Trigger),
+            _ => None,
+        }
+    }
+}
+
+/// A single row of the `scheduled_tasks_wakeup_signals` queue.
+///
+/// The Runner's drain helper marks each returned row's `consumed_at`
+/// transactionally so a sibling Runner racing on the same row sees the
+/// SELECT come up empty for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeupSignal {
+    /// Auto-incrementing primary key.  Surfaced so tests can assert
+    /// the drain returns the rows it claims to have consumed.
+    pub id: i64,
+    pub tenant_id: String,
+    /// `None` for a global wakeup (e.g. resume reaper); the Runner
+    /// re-polls the full due-now set in both cases today.
+    pub scheduled_task_id: Option<String>,
+    pub kind: WakeupKind,
+    pub created_at: DateTime<Utc>,
+    /// Set by the drain helper to the same `now` it consumed the row
+    /// under.  `None` is impossible on a returned row (the helper only
+    /// returns rows it has just marked consumed) but the field is
+    /// `Option` so the same struct can be reused for read-only
+    /// introspection.
+    pub consumed_at: Option<DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------------
 // InFlightRunWithTimeout (Phase S.8)
 // ---------------------------------------------------------------------
 
@@ -899,6 +971,291 @@ impl<'a> ScheduledTasksStore<'a> {
         .execute(self.pool)
         .await?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // scheduled_tasks_wakeup_signals queue (Phase S.4 Wave B)
+    // -----------------------------------------------------------------
+
+    /// Insert a new row into `scheduled_tasks_wakeup_signals`.
+    ///
+    /// Called by the REST surface (PATCH / pause / resume / trigger)
+    /// after a successful CRUD/lifecycle write so a Runner running on
+    /// a different host observes the touch within
+    /// `wakeup_burst_interval` rather than the natural `poll_interval`.
+    ///
+    /// `tenant_id` must be non-empty.  `scheduled_task_id` is optional:
+    /// `None` means a global wakeup (the spec section on multi-host
+    /// coordination calls this out for the resume-reaper case); the
+    /// Runner treats both shapes identically today.
+    pub async fn emit_wakeup_signal(
+        &self,
+        tenant_id: &str,
+        scheduled_task_id: Option<&str>,
+        kind: WakeupKind,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        validate_tenant_id(tenant_id)?;
+        sqlx::query(
+            r#"
+            INSERT INTO scheduled_tasks_wakeup_signals
+                (tenant_id, scheduled_task_id, kind, created_at, consumed_at)
+            VALUES (?, ?, ?, ?, NULL)
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(scheduled_task_id)
+        .bind(kind.as_db_str())
+        .bind(now.to_rfc3339())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically claim + return the unconsumed wakeup signals for
+    /// `tenant_id`.
+    ///
+    /// The implementation wraps a SELECT + UPDATE in a single
+    /// transaction so two Runners racing on the same tenant cannot
+    /// both observe the same row -- the first commits its update,
+    /// the second sees zero matching rows.
+    ///
+    /// `limit` caps how many rows are returned per call (Wave B sets
+    /// it to 100 internally to keep the UPDATE statement bounded; the
+    /// Runner polls again on the next iteration if more remain).
+    /// `now` is the timestamp written into the `consumed_at` column on
+    /// every returned row.
+    pub async fn drain_wakeup_signals(
+        &self,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<WakeupSignal>, DbError> {
+        self.drain_wakeup_signals_with_limit(tenant_id, now, 100).await
+    }
+
+    /// Variant of [`drain_wakeup_signals`] that takes an explicit
+    /// `limit`.  Exposed primarily for tests; production callers use
+    /// the default-100 helper.
+    pub async fn drain_wakeup_signals_with_limit(
+        &self,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<WakeupSignal>, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let mut tx = self.pool.begin().await?;
+        // 1. Select the unconsumed rows in FIFO order.  The partial
+        //    index `ix_st_wakeup_unconsumed` backs this query.
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, scheduled_task_id, kind, created_at
+            FROM scheduled_tasks_wakeup_signals
+            WHERE tenant_id = ? AND consumed_at IS NULL
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(limit as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<WakeupSignal> = Vec::with_capacity(rows.len());
+        let consumed_at_str = now.to_rfc3339();
+        for row in &rows {
+            let id: i64 = row.try_get("id")?;
+            let tenant_id_col: String = row.try_get("tenant_id")?;
+            let scheduled_task_id: Option<String> = row.try_get("scheduled_task_id")?;
+            let kind_str: String = row.try_get("kind")?;
+            let created_at_str: String = row.try_get("created_at")?;
+            let kind = WakeupKind::from_db_str(&kind_str).ok_or_else(|| {
+                DbError::generic(format!("invalid wakeup-signal kind in DB: {kind_str:?}"))
+            })?;
+            out.push(WakeupSignal {
+                id,
+                tenant_id: tenant_id_col,
+                scheduled_task_id,
+                kind,
+                created_at: parse_rfc3339(&created_at_str)?,
+                consumed_at: Some(now),
+            });
+        }
+        // 2. Mark every claimed row consumed in the same transaction.
+        //    The UPDATE keys on `id` (an INTEGER PK) so it is constant-
+        //    time per row.  We issue one UPDATE per row to keep the SQL
+        //    portable across SQLite and Postgres (neither has a single
+        //    cross-backend "UPDATE ... WHERE id IN (...)" with a
+        //    statically known list of ids that we can `bind`).
+        for sig in &out {
+            let res = sqlx::query(
+                r#"
+                UPDATE scheduled_tasks_wakeup_signals
+                SET consumed_at = ?
+                WHERE id = ? AND consumed_at IS NULL
+                "#,
+            )
+            .bind(&consumed_at_str)
+            .bind(sig.id)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                // Another transaction beat us to this row.  Drop it
+                // from the return set so the caller only sees rows it
+                // exclusively owns.
+                tx.rollback().await?;
+                return Err(DbError::generic(
+                    "drain_wakeup_signals: lost row consumption race; retrying on next poll",
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// Cross-tenant variant of [`drain_wakeup_signals`] for the
+    /// production Runner which polls every tenant in one pass (its
+    /// `due_now` query is already tenant-agnostic).
+    ///
+    /// The transaction guarantees are identical to the tenant-scoped
+    /// version: a SELECT + per-row UPDATE under one transaction, so a
+    /// sibling Runner racing on the same row sees zero rows.
+    pub async fn drain_all_wakeup_signals(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<WakeupSignal>, DbError> {
+        self.drain_all_wakeup_signals_with_limit(now, 100).await
+    }
+
+    /// Variant of [`drain_all_wakeup_signals`] with an explicit
+    /// `limit`.  Exposed for tests; production uses the default-100
+    /// helper above.
+    pub async fn drain_all_wakeup_signals_with_limit(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<WakeupSignal>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, scheduled_task_id, kind, created_at
+            FROM scheduled_tasks_wakeup_signals
+            WHERE consumed_at IS NULL
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(limit as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<WakeupSignal> = Vec::with_capacity(rows.len());
+        let consumed_at_str = now.to_rfc3339();
+        for row in &rows {
+            let id: i64 = row.try_get("id")?;
+            let tenant_id_col: String = row.try_get("tenant_id")?;
+            let scheduled_task_id: Option<String> = row.try_get("scheduled_task_id")?;
+            let kind_str: String = row.try_get("kind")?;
+            let created_at_str: String = row.try_get("created_at")?;
+            let kind = WakeupKind::from_db_str(&kind_str).ok_or_else(|| {
+                DbError::generic(format!("invalid wakeup-signal kind in DB: {kind_str:?}"))
+            })?;
+            out.push(WakeupSignal {
+                id,
+                tenant_id: tenant_id_col,
+                scheduled_task_id,
+                kind,
+                created_at: parse_rfc3339(&created_at_str)?,
+                consumed_at: Some(now),
+            });
+        }
+        for sig in &out {
+            let res = sqlx::query(
+                r#"
+                UPDATE scheduled_tasks_wakeup_signals
+                SET consumed_at = ?
+                WHERE id = ? AND consumed_at IS NULL
+                "#,
+            )
+            .bind(&consumed_at_str)
+            .bind(sig.id)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                tx.rollback().await?;
+                return Err(DbError::generic(
+                    "drain_all_wakeup_signals: lost row consumption race; retrying on next poll",
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// Delete consumed wakeup-signal rows whose `consumed_at` predates
+    /// `older_than`.  Used by the Runner's periodic reaper to keep the
+    /// table bounded.
+    ///
+    /// Returns the number of rows actually removed.  Rows whose
+    /// `consumed_at` is NULL (unconsumed) are NEVER pruned regardless
+    /// of age.
+    pub async fn prune_consumed_wakeup_signals(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> Result<u64, DbError> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM scheduled_tasks_wakeup_signals
+            WHERE consumed_at IS NOT NULL
+              AND consumed_at < ?
+            "#,
+        )
+        .bind(older_than.to_rfc3339())
+        .execute(self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Count the unconsumed wakeup-signal rows for a tenant.  Test +
+    /// observability helper -- the Runner does not use it on the hot
+    /// path (it drains the rows directly).
+    pub async fn count_unconsumed_wakeup_signals(&self, tenant_id: &str) -> Result<u64, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS cnt
+            FROM scheduled_tasks_wakeup_signals
+            WHERE tenant_id = ? AND consumed_at IS NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_one(self.pool)
+        .await?;
+        let cnt: i64 = row.try_get("cnt")?;
+        Ok(cnt as u64)
+    }
+
+    /// Count the consumed (but not yet reaped) wakeup-signal rows for a
+    /// tenant.  Test helper.
+    pub async fn count_consumed_wakeup_signals(&self, tenant_id: &str) -> Result<u64, DbError> {
+        validate_tenant_id(tenant_id)?;
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS cnt
+            FROM scheduled_tasks_wakeup_signals
+            WHERE tenant_id = ? AND consumed_at IS NOT NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_one(self.pool)
+        .await?;
+        let cnt: i64 = row.try_get("cnt")?;
+        Ok(cnt as u64)
     }
 
     /// Fetch the extras row for a given `run_id` within `tenant_id`.

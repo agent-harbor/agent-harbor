@@ -89,6 +89,7 @@ fn fast_poll_config() -> RunnerConfig {
         log_tag: Some("test".to_string()),
         // S.4 tests don't exercise the misfire reconciler.
         misfire_lateness_threshold_secs: None,
+        ..RunnerConfig::default()
     }
 }
 
@@ -343,6 +344,7 @@ async fn scheduler_handles_wakeup_on_patch() {
         poll_interval: StdDuration::from_secs(30),
         log_tag: Some("wakeup".to_string()),
         misfire_lateness_threshold_secs: None,
+        ..RunnerConfig::default()
     };
     let (runner, handle) = Runner::new(db.pool().clone(), clock.clone(), dispatcher.clone(), cfg);
     let wakeup_tx = handle.wakeup_tx;

@@ -18,6 +18,7 @@
 //! signal "the schedule changed; re-poll".
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, MisfirePolicy, RunState, ScheduledTask, ScheduledTaskRun,
@@ -60,6 +61,42 @@ pub struct RunnerConfig {
     ///
     /// See [`Runner::misfire_reconcile`] for the semantics.
     pub misfire_lateness_threshold_secs: Option<u32>,
+
+    /// Phase S.4 Wave B: cross-host PATCH wakeup "wake-then-relax"
+    /// window.  When the Runner observes any wakeup signal (either via
+    /// the in-process `wakeup_rx` channel or by draining a row from
+    /// `scheduled_tasks_wakeup_signals`), it shortens its sleep
+    /// horizon to [`Self::wakeup_burst_interval`] for the duration of
+    /// this window.  Rationale: a recent PATCH on another host means
+    /// more touches are likely imminent (resume reapers, retries, etc.),
+    /// so we poll faster until the dust settles.
+    ///
+    /// `None` disables the burst mechanism entirely (sleep horizon
+    /// always uses `poll_interval`).  Defaults to `Some(1 s)`.
+    pub wakeup_burst_window: Option<std::time::Duration>,
+
+    /// Phase S.4 Wave B: the shortened sleep horizon used while the
+    /// Runner is inside its [`Self::wakeup_burst_window`] after a
+    /// recent wakeup observation.  Only consulted when
+    /// `wakeup_burst_window` is `Some`.  Defaults to `Some(50 ms)`.
+    ///
+    /// `None` falls back to `poll_interval` even while the burst
+    /// window is open -- equivalent to `wakeup_burst_window = None`
+    /// but kept as a separate field so an operator can express
+    /// "shorten the horizon but only to X" without re-tuning the
+    /// window length.
+    pub wakeup_burst_interval: Option<std::time::Duration>,
+
+    /// Phase S.4 Wave B: how often the Runner sweeps consumed
+    /// wakeup-signal rows older than [`Self::wakeup_signal_retention`].
+    /// `None` disables the reaper (rows accumulate forever -- only
+    /// recommended in tests).  Defaults to `Some(60 s)`.
+    pub wakeup_reaper_interval: Option<std::time::Duration>,
+
+    /// Phase S.4 Wave B: how long consumed wakeup-signal rows are
+    /// kept around as a debugging trail before the reaper deletes
+    /// them.  Defaults to 24 hours.
+    pub wakeup_signal_retention: std::time::Duration,
 }
 
 impl Default for RunnerConfig {
@@ -68,6 +105,10 @@ impl Default for RunnerConfig {
             poll_interval: std::time::Duration::from_secs(5),
             log_tag: None,
             misfire_lateness_threshold_secs: Some(300),
+            wakeup_burst_window: Some(std::time::Duration::from_secs(1)),
+            wakeup_burst_interval: Some(std::time::Duration::from_millis(50)),
+            wakeup_reaper_interval: Some(std::time::Duration::from_secs(60)),
+            wakeup_signal_retention: std::time::Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -144,6 +185,16 @@ pub struct Runner<C: Clock, F: FireDispatcher> {
     config: RunnerConfig,
     wakeup_rx: mpsc::UnboundedReceiver<()>,
     shutdown_rx: oneshot::Receiver<()>,
+    /// Phase S.4 Wave B: real-wallclock instant of the most recent
+    /// wakeup observation (in-process channel OR DB-drained signal).
+    /// `None` until the first observation.  The sleep-horizon
+    /// computation consults this to decide whether to use the
+    /// shortened `wakeup_burst_interval` instead of `poll_interval`.
+    last_wakeup_observed_at: Option<Instant>,
+    /// Phase S.4 Wave B: real-wallclock instant of the most recent
+    /// `prune_consumed_wakeup_signals` call.  `None` until the first
+    /// sweep; gates the reaper to its configured cadence.
+    last_wakeup_reaper_at: Option<Instant>,
 }
 
 impl<C: Clock, F: FireDispatcher> Runner<C, F> {
@@ -172,6 +223,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             config,
             wakeup_rx,
             shutdown_rx,
+            last_wakeup_observed_at: None,
+            last_wakeup_reaper_at: None,
         };
         let handle = RunnerHandle {
             wakeup_tx,
@@ -245,6 +298,19 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             //     and call the dispatcher's best-effort cancel hook.
             //     Errors are logged but never abort the loop.
             self.timeout_watch(self.clock.now()).await;
+
+            // 1c. (S.4 Wave B) Drain cross-host wakeup signals so a
+            //     PATCH that landed on another host shortens this
+            //     Runner's next sleep horizon to
+            //     `wakeup_burst_interval`.  Errors are logged but
+            //     never abort the loop -- the in-process channel +
+            //     natural poll interval are the fallback.
+            self.drain_wakeup_signals().await;
+
+            // 1d. (S.4 Wave B) Periodic reaper for consumed
+            //     wakeup-signal rows older than the retention window.
+            //     Gated to `wakeup_reaper_interval` real-time cadence.
+            self.maybe_reap_wakeup_signals().await;
 
             // 2. Compute sleep horizon.
             let horizon = {
@@ -898,8 +964,94 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         }
     }
 
+    /// Phase S.4 Wave B helper: drain any unconsumed wakeup signals
+    /// across all tenants and stamp `last_wakeup_observed_at` when at
+    /// least one row was returned.  Errors are logged but never
+    /// abort the loop -- the natural poll interval is the fallback.
+    async fn drain_wakeup_signals(&mut self) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let now = self.clock.now();
+        match store.drain_all_wakeup_signals(now).await {
+            Ok(signals) if !signals.is_empty() => {
+                let consumed_ids: Vec<i64> = signals.iter().map(|s| s.id).collect();
+                debug!(
+                    target: "ah_scheduled_tasks_runtime",
+                    tag = %tag,
+                    consumed = consumed_ids.len(),
+                    "drained cross-host wakeup signals",
+                );
+                self.last_wakeup_observed_at = Some(Instant::now());
+                // The signals are not currently used beyond stamping
+                // `last_wakeup_observed_at` -- a future revision can
+                // dispatch targeted updates per `scheduled_task_id`
+                // and `kind`.  For now we just record that we observed
+                // them so the next sleep horizon shortens.
+                let _ = consumed_ids; // silence unused-var when log level filters debug out.
+            }
+            Ok(_) => {
+                // Nothing to drain; common case.
+            }
+            Err(e) => {
+                warn!(
+                    target: "ah_scheduled_tasks_runtime",
+                    tag = %tag,
+                    error = %e,
+                    "drain_all_wakeup_signals failed; cross-host wakeup may be delayed",
+                );
+            }
+        }
+    }
+
+    /// Phase S.4 Wave B helper: periodically prune consumed
+    /// wakeup-signal rows older than the configured retention window.
+    /// Gated to one sweep per `wakeup_reaper_interval`; `None`
+    /// disables the reaper entirely.
+    async fn maybe_reap_wakeup_signals(&mut self) {
+        let Some(cadence) = self.config.wakeup_reaper_interval else {
+            return;
+        };
+        let now_real = Instant::now();
+        let due = match self.last_wakeup_reaper_at {
+            None => true,
+            Some(prev) => now_real.duration_since(prev) >= cadence,
+        };
+        if !due {
+            return;
+        }
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let retention = match ChronoDuration::from_std(self.config.wakeup_signal_retention) {
+            Ok(d) => d,
+            Err(_) => ChronoDuration::seconds(24 * 60 * 60),
+        };
+        let cutoff = self.clock.now() - retention;
+        match store.prune_consumed_wakeup_signals(cutoff).await {
+            Ok(n) if n > 0 => {
+                debug!(
+                    target: "ah_scheduled_tasks_runtime",
+                    tag = %tag,
+                    pruned = n,
+                    cutoff = %cutoff.to_rfc3339(),
+                    "reaped consumed wakeup signals",
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    target: "ah_scheduled_tasks_runtime",
+                    tag = %tag,
+                    error = %e,
+                    "prune_consumed_wakeup_signals failed; retrying on next reaper tick",
+                );
+            }
+        }
+        self.last_wakeup_reaper_at = Some(now_real);
+    }
+
     /// Compute the next sleep horizon — the earlier of:
-    /// - `now + poll_interval`
+    /// - `now + poll_interval` (or `now + wakeup_burst_interval` while
+    ///   the wake-then-relax burst window is open)
     /// - the earliest `next_fire_at` across all enabled, non-paused rows.
     ///
     /// The Runner uses this to avoid a busy-loop when there is nothing
@@ -911,9 +1063,14 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         store: &ScheduledTasksStore<'_>,
         now: DateTime<Utc>,
     ) -> DateTime<Utc> {
-        let poll_horizon = now
-            + ChronoDuration::from_std(self.config.poll_interval)
-                .unwrap_or(ChronoDuration::seconds(5));
+        // Phase S.4 Wave B: "wake-then-relax" -- if we have observed a
+        // wakeup recently (in-process channel OR DB-drained signal),
+        // shorten the poll cadence to `wakeup_burst_interval` until
+        // the burst window expires.  Outside the window we use the
+        // normal `poll_interval`.
+        let base_interval = self.current_poll_interval();
+        let poll_horizon =
+            now + ChronoDuration::from_std(base_interval).unwrap_or(ChronoDuration::seconds(5));
         // Fast path: query the store for the minimum future
         // next_fire_at.  We don't have a dedicated helper today so we
         // run the SELECT inline; the SQL is tightly scoped + tenant-
@@ -970,10 +1127,56 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 // Drain any extra wake-ups so a burst of PATCHes
                 // doesn't cause N re-polls.
                 while self.wakeup_rx.try_recv().is_ok() {}
+                // Phase S.4 Wave B: an in-process wakeup also opens
+                // the burst window so the next sleep horizon shortens
+                // to `wakeup_burst_interval` (parity with a DB-drained
+                // signal).
+                self.last_wakeup_observed_at = Some(Instant::now());
                 false
             }
             _ = &mut self.shutdown_rx => true,
         }
+    }
+
+    /// Phase S.4 Wave B: choose between `poll_interval` and the
+    /// shorter `wakeup_burst_interval`.  Returns the latter when
+    /// `last_wakeup_observed_at` falls within `wakeup_burst_window`
+    /// of `Instant::now()` AND both burst-window fields are populated.
+    fn current_poll_interval(&self) -> std::time::Duration {
+        let (Some(window), Some(burst)) = (
+            self.config.wakeup_burst_window,
+            self.config.wakeup_burst_interval,
+        ) else {
+            return self.config.poll_interval;
+        };
+        let Some(last) = self.last_wakeup_observed_at else {
+            return self.config.poll_interval;
+        };
+        if last.elapsed() <= window {
+            // The burst interval is intended to be SHORTER than the
+            // poll interval; if a misconfiguration inverted them, fall
+            // back to the smaller one so we never lengthen the sleep
+            // during a burst window.
+            burst.min(self.config.poll_interval)
+        } else {
+            self.config.poll_interval
+        }
+    }
+
+    /// Phase S.4 Wave B test hook: returns the currently effective
+    /// poll interval (burst-shortened when applicable).  Used by the
+    /// cross-host integration tests to assert that an observed wakeup
+    /// tightened the sleep horizon.
+    pub fn effective_poll_interval(&self) -> std::time::Duration {
+        self.current_poll_interval()
+    }
+
+    /// Phase S.4 Wave B test hook: returns the real-wallclock instant
+    /// at which the most recent wakeup signal was observed (either
+    /// via the in-process channel or via a DB-drained row).  `None`
+    /// until the first observation.
+    pub fn last_wakeup_observed_at(&self) -> Option<Instant> {
+        self.last_wakeup_observed_at
     }
 
     /// Convenience accessor used by tests to verify the Runner was
@@ -1082,6 +1285,25 @@ mod tests {
         // S.5 default: 300 s lateness threshold for misfire
         // reconciliation; lines up with the host-config default.
         assert_eq!(cfg.misfire_lateness_threshold_secs, Some(300));
+        // S.4 Wave B: defaults to a 1-second wake-then-relax window
+        // with a 50 ms shortened poll cadence and a 60-second reaper
+        // sweeping consumed signals retained for 24 hours.
+        assert_eq!(
+            cfg.wakeup_burst_window,
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(
+            cfg.wakeup_burst_interval,
+            Some(std::time::Duration::from_millis(50))
+        );
+        assert_eq!(
+            cfg.wakeup_reaper_interval,
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            cfg.wakeup_signal_retention,
+            std::time::Duration::from_secs(24 * 60 * 60)
+        );
     }
 
     #[test]

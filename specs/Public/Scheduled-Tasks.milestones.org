@@ -491,6 +491,62 @@
       graceful =Ok(())= exit.  Production deployments that need a
       clean SIGTERM-driven shutdown wire this method into their
       signal handler.
+    - Cross-host PATCH wakeup [SHIPPED]: prior to Wave B the
+      Runner's wake-up channel was an in-process mpsc that only
+      shortcut the natural poll interval when the REST PATCH /
+      pause / resume / trigger handler ran in the SAME process as
+      the Runner.  Wave B adds the
+      =scheduled_tasks_wakeup_signals= DB queue (migration
+      =20260612000001_add_scheduled_tasks_wakeup_signals=); REST
+      handlers INSERT a row on every successful CRUD/lifecycle
+      write (=ScheduledTasksStore::emit_wakeup_signal=) and the
+      Runner drains the queue on every poll iteration via
+      =ScheduledTasksStore::drain_all_wakeup_signals=.  When at
+      least one signal lands inside the configurable
+      =wakeup_burst_window= (default 1 s), the Runner shortens
+      its sleep horizon to =wakeup_burst_interval= (default
+      50 ms) -- the "wake-then-relax" pattern that propagates a
+      cross-host PATCH within a few hundred ms without busy-
+      looping the database.  A periodic reaper
+      (=prune_consumed_wakeup_signals=) keeps the table bounded:
+      consumed rows are retained for 24 h as a debugging trail
+      before deletion.
+
+**** Verification
+     - Migration:
+       =crates/ah-local-db/migrations/20260612000001_add_scheduled_tasks_wakeup_signals.up.sql=
+       (+ matching =.down.sql=).
+     - Store methods + types: =ah_local_db::WakeupKind=,
+       =ah_local_db::WakeupSignal=,
+       =ScheduledTasksStore::emit_wakeup_signal=,
+       =drain_wakeup_signals= (tenant-scoped),
+       =drain_all_wakeup_signals= (cross-tenant; used by the
+       Runner), =prune_consumed_wakeup_signals=,
+       =count_unconsumed_wakeup_signals=,
+       =count_consumed_wakeup_signals=.
+     - REST handlers updated to emit DB signals before the
+       in-process send:
+       =crates/ah-rest-server/src/handlers/scheduled_tasks.rs=
+       (=patch_scheduled_task=, =pause_scheduled_task=,
+       =resume_scheduled_task=, =trigger_scheduled_task=).
+     - Runner integration:
+       =RunnerConfig::wakeup_burst_window= /
+       =wakeup_burst_interval= / =wakeup_reaper_interval= /
+       =wakeup_signal_retention= (defaults per the description
+       above); =Runner::drain_wakeup_signals=,
+       =Runner::maybe_reap_wakeup_signals=,
+       =Runner::current_poll_interval= (wake-then-relax),
+       =Runner::effective_poll_interval= (public test hook),
+       =Runner::last_wakeup_observed_at= (public test hook).
+     - Integration tests:
+       =crates/ah-scheduled-tasks-runtime/tests/cross_host_wakeup_integration.rs=
+       (=cross_host_wakeup_signal_observed_within_burst_interval=,
+       =wakeup_signal_drives_immediate_dispatch_of_just_patched_task=,
+       =wakeup_signal_consumed_only_once=,
+       =consumed_wakeup_signals_pruned_after_retention=,
+       =burst_mode_relaxes_after_window=,
+       =wakeup_signal_for_pause_kind=,
+       =tenant_scoped_drain_does_not_leak_across_tenants=).
 
 ** S.5: Run-history persistence + concurrency-policy enforcement
    :PROPERTIES:
