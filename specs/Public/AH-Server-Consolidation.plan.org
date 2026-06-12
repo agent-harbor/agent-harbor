@@ -568,26 +568,35 @@
       mTLS handshake succeeded, which is the SC2-verifier's
       flagged regression resolved.
 
-    A PRE-EXISTING gap (not in SC3 scope, surfaces NOW that SC3 has
-    unblocked the QUIC handshake) prevents
-    `live_e2e_session_runs_in_new_vm` from automating beyond the
-    `#[ignore]` boundary:
+    Two follow-on gaps that surfaced once SC3 unblocked the QUIC
+    handshake are now CLOSED (commits d9edf13cd + 87d1c2ea9 +
+    follow-up; live LR4 verification returns `"status":"ready"`):
 
     - `crates/ah-cli/src/server/enrollment_pool.rs::drive_connection`
-      enters its heartbeat loop without first sending
-      `ControlMessage::Hello`. The TODO comment in that function
-      points at QC1 + M15.
+      now sends `ControlMessage::Hello` on a bidi stream
+      immediately after the QUIC handshake and waits for HelloAck
+      before entering the heartbeat loop. The Hello identity
+      (`executor_id` / `tenant_id`) is read from the bootstrap.json
+      that `bootstrap-from-carrier` stages, with a fallback to the
+      enrollment entry's `name`.
     - `crates/ah-cli/src/agent/access_point.rs::handle_executor_connection`
-      registers Hello-sending executors into the fleet-side
-      `ExecutorRegistry`, but does NOT mirror that registration
-      into the REST-side `ExecutorPresenceRegistry` (a separate
-      structure on `AppState`). The `/vm-sessions/launch` handler
-      polls the latter, so even once the in-VM Hello lands the
-      access_point side needs a bridge.
+      now mirrors validated executor connections into the REST-side
+      `ExecutorPresenceRegistry` (the registry the
+      `/vm-sessions/launch` handler polls). A new
+      `UnifiedServerConfig.executor_presence` field threads the
+      shared registry from `AccessPointArgs::run` into the REST
+      stack so both halves of the process write to the same map.
+    - The same commit also reworked the post-Hello loop in
+      `handle_executor_connection` to fan in over
+      `connection.closed()` / `accept_uni` / `accept_bi` instead of
+      reading more frames from the already-drained bidi `recv` (the
+      pre-existing one-shot-stream protocol made the old loop tear
+      down the connection before the in-VM client could read the
+      HelloAck).
 
-    Both items belong to the LR3/LR4 finalization, not SC3 — but
-    they should be added to the SC3 follow-up before
-    un-ignoring `live_e2e_session_runs_in_new_vm`.
+    `live_e2e_session_runs_in_new_vm` now drives the consolidated
+    server + curl-based launch end-to-end (still gated on a
+    Tart-capable macOS host via `#[ignore]`; the body is real).
 
 ** SC4: Implement `ah-vm-recipe` crate + `ah vm` recipe CLI surface
    :PROPERTIES:

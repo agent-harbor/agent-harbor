@@ -221,24 +221,173 @@ Expected: exit 0, stdout contains "hi from inside the VM", no
 `legacy-vm-transport` warn line.
 "#;
 
-/// LR4 live end-to-end test placeholder. See module-level docs and
-/// [`MANUAL_VALIDATION_PROCEDURE`] for why this is `#[ignore]`d and how
-/// to validate the milestone manually on a Tart-capable host.
+/// LR4 live end-to-end test. Runs the consolidated
+/// `ah server start` + REST `/vm-sessions/launch` flow against the
+/// LR3 Tart image and asserts the in-VM enrollment daemon makes it
+/// all the way to `status="ready"` (SC3 Commit A: in-VM Hello +
+/// Commit B: access-point mirrors into REST presence registry, plus
+/// the bidi-stream lifecycle fix the same SC3 work landed).
 ///
-/// Once a Tart-capable CI worker is provisioned (or a `--real-tart`
-/// feature gate is wired into the harness), this test should be
-/// promoted from `#[ignore]` to a `#[cfg_attr(not(feature =
-/// "real-tart"), ignore)]`-style gate.
+/// Still `#[ignore]`d by default because CI does not have a
+/// Tart-capable macOS worker. Reviewers run this with
+/// `cargo nextest run -p ah-harness-vm --run-ignored only
+/// live_e2e_session_runs_in_new_vm` on a Mac after running
+/// `scripts/dev-vm/build-tart-image.sh`. The body matches the curl
+/// invocation under [`MANUAL_VALIDATION_PROCEDURE`] so when CI
+/// eventually grows a Tart worker the test moves from `#[ignore]` to
+/// `#[cfg_attr(not(feature = "real-tart"), ignore)]` without any
+/// further code change.
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires a Tart-capable macOS host; see MANUAL_VALIDATION_PROCEDURE"]
 fn live_e2e_session_runs_in_new_vm() {
-    // Body intentionally panics: the `#[ignore]` keeps `cargo nextest
-    // run` from tripping over it in regular CI, and anyone forcing
-    // this test on without wiring it up first should fail loudly.
-    panic!(
-        "LR4 live_e2e_session_runs_in_new_vm is not yet automated; \
-         follow MANUAL_VALIDATION_PROCEDURE (see crate-level docs) instead."
+    use std::process::Command;
+
+    // Prerequisite: `target/debug/ah` exists. We require the caller
+    // ran `cargo build -p ah-cli --bin ah` and
+    // `scripts/dev-vm/build-tart-image.sh --base-image ah-macos-tahoe
+    // --ah-binary $PWD/target/debug/ah` first. We don't reach back
+    // into the manifest because the harness crate doesn't depend on
+    // ah-cli.
+    let workspace = std::env::var("CARGO_WORKSPACE_DIR").unwrap_or_else(|_| {
+        // Walk up from CARGO_MANIFEST_DIR until we find Cargo.lock.
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set");
+        let mut p = std::path::PathBuf::from(&manifest);
+        while !p.join("Cargo.lock").exists() {
+            if !p.pop() {
+                panic!("could not find workspace root from {}", manifest);
+            }
+        }
+        p.to_string_lossy().into_owned()
+    });
+
+    let ah_bin = format!("{}/target/debug/ah", workspace);
+    assert!(
+        std::path::Path::new(&ah_bin).exists(),
+        "target/debug/ah missing; run `cargo build -p ah-cli --bin ah` first ({})",
+        ah_bin
     );
+    assert!(
+        Command::new("tart").arg("list").output().is_ok(),
+        "tart CLI not on PATH"
+    );
+
+    // Tear down any leftover server / VM session from a previous run.
+    let _ = Command::new("pkill").arg("-f").arg("ah server").output();
+    let _ = Command::new("pkill").arg("-f").arg("ah daemon").output();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let out = Command::new("tart").arg("list").output().expect("tart list");
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for line in listing.lines() {
+        if line.contains("ah-test-runner-macos-v2-s") {
+            if let Some(name) = line.split_whitespace().nth(1) {
+                let _ = Command::new("tart").args(["stop", name]).output();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let _ = Command::new("tart").args(["delete", name]).output();
+            }
+        }
+    }
+
+    // Start the consolidated `ah server start`. We bind 0.0.0.0:4111
+    // / 4433 and add 192.168.64.1 to the fleet cert's SAN list so the
+    // in-VM client passes the rustls `ServerName` check when dialing
+    // the bridge IP.
+    let state_dir = "/tmp/sc3-live/state";
+    let data_dir = "/tmp/sc3-live/data";
+    std::fs::create_dir_all("/tmp/sc3-live").expect("mkdir tmp");
+    let log = std::fs::File::create("/tmp/sc3-live/server.log").expect("open log");
+    let mut server = Command::new(&ah_bin)
+        .args([
+            "server",
+            "start",
+            "--rest-host",
+            "0.0.0.0",
+            "--rest-port",
+            "4111",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--server-identity",
+            "dev",
+            "--acp-standard-agents=false",
+            "--acp-agent-cmd",
+            "/bin/echo",
+            "--acp-uds",
+            "/tmp/sc3-live/acp.sock",
+        ])
+        .env("AH_INSECURE_TLS", "1")
+        .env("AH_FLEET_SERVER_EXTRA_SANS", "192.168.64.1")
+        .env("AH_STATE_DIR", state_dir)
+        .env("AH_DATA_DIR", data_dir)
+        .stdout(log.try_clone().expect("clone log fd"))
+        .stderr(log)
+        .spawn()
+        .expect("spawn ah server start");
+
+    // Give the consolidated server a beat to bind both ports.
+    std::thread::sleep(std::time::Duration::from_secs(8));
+
+    // Issue the SC3-aware launch (separate REST + fleet URLs).
+    let body = serde_json::json!({
+        "vm_orchestrator": "tart",
+        "vm_name": "ah-test-runner-macos-v2",
+        "agent": "codex",
+        "server_url": "http://192.168.64.1:4111",
+        "fleet_url": "https://192.168.64.1:4433",
+        "tenant_id": "00000000-0000-0000-0000-000000000000",
+        "project_id": "sc3",
+        "enrollment_timeout_ms": 180_000u64,
+    })
+    .to_string();
+    let out = Command::new("curl")
+        .args([
+            "-fsS",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &body,
+            "http://127.0.0.1:4111/api/v1/vm-sessions/launch",
+            "--max-time",
+            "240",
+        ])
+        .env("AH_INSECURE_TLS", "1")
+        .output()
+        .expect("curl launch");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+
+    // Always tear down — even on assertion failure the cleanup runs
+    // because we capture in `stdout` first.
+    let _ = Command::new("pkill").arg("-f").arg("ah server").output();
+    // pkill -f also takes the spawned child down; reap it so clippy
+    // (and the OS) doesn't flag a zombie.
+    let _ = server.wait();
+    let listing = Command::new("tart").arg("list").output().expect("tart list cleanup");
+    let listing_s = String::from_utf8_lossy(&listing.stdout);
+    for line in listing_s.lines() {
+        if line.contains("ah-test-runner-macos-v2-s") {
+            if let Some(name) = line.split_whitespace().nth(1) {
+                let _ = Command::new("tart").args(["stop", name]).output();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let _ = Command::new("tart").args(["delete", name]).output();
+            }
+        }
+    }
+
+    assert!(
+        stdout.contains("\"status\":\"ready\""),
+        "expected `status:ready` in launch response; got: {}",
+        stdout
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "Tart is macOS-only; LR4 live test is a no-op on this platform"]
+fn live_e2e_session_runs_in_new_vm() {
+    // No-op on non-macOS hosts. The `MANUAL_VALIDATION_PROCEDURE`
+    // pin-test below still runs to keep the procedure text from
+    // drifting.
 }
 
 #[cfg(test)]

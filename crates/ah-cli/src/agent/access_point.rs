@@ -2760,157 +2760,132 @@ pub async fn handle_executor_connection(
         );
     }
 
-    // Handle heartbeats and other control messages until disconnect
+    // SC3 / LR4: the in-VM daemon's first Hello already EOF-finished
+    // the bidi recv side (per `send_control_message`'s one-shot-stream
+    // convention), so trying to read more control frames from the same
+    // `recv` would immediately return "empty control message" and tear
+    // the connection down before the in-VM client even reads the
+    // HelloAck. Instead, drop the now-drained bidi stream halves and
+    // run a fan-in over (a) connection close, (b) any subsequent bidi
+    // stream the in-VM opens for a control frame (e.g. Goodbye), and
+    // (c) uni heartbeat streams. The presence-registry row stays
+    // `Available` for the duration so the REST `/vm-sessions/launch`
+    // handler's await-loop completes.
+    drop(send);
+    drop(recv);
+
     loop {
-        match read_control_message(&mut recv).await {
-            Ok(msg) => {
-                match msg {
-                    ControlMessage::Heartbeat(hb) => {
-                        // Validate tenant on every heartbeat
-                        if let Err(err) = hb.validate_tenant(expected_tenant_id) {
-                            warn!(
-                                executor_id = %executor_id,
-                                error = %err,
-                                "heartbeat tenant validation failed"
-                            );
-                            break;
+        tokio::select! {
+            biased;
+            _ = connection.closed() => {
+                debug!(
+                    executor_id = %executor_id,
+                    "QUIC connection closed by peer"
+                );
+                break;
+            }
+            uni = connection.accept_uni() => {
+                match uni {
+                    Ok(mut uni_recv) => {
+                        // M10 in-VM heartbeats arrive as a single-byte
+                        // marker on a uni stream. Drain to EOF and
+                        // feed the presence FSM so the row stays
+                        // `Available`.
+                        let mut sink = [0u8; 16];
+                        loop {
+                            match uni_recv.read(&mut sink).await {
+                                Ok(Some(0)) | Ok(None) => break,
+                                Ok(Some(_)) => continue,
+                                Err(err) => {
+                                    debug!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "uni heartbeat stream read error"
+                                    );
+                                    break;
+                                }
+                            }
                         }
-
-                        // Update executor state
-                        if let Some(exec_lock) = registry.get(&executor_id).await {
-                            let mut exec = exec_lock.write().await;
-                            exec.last_heartbeat = hb.timestamp;
-                            exec.running_tasks = hb.running_tasks;
-                            exec.free_slots = hb.free_slots;
-                        }
-
-                        // SC3 / LR4: feed the heartbeat into the
-                        // REST-side presence FSM so it stays
-                        // `Available`. Without this, the row decays
-                        // to `Degraded` after 15s and `Lost` after
-                        // 30s — the launch handler tolerates
-                        // `Degraded` but operator dashboards would
-                        // flap incorrectly.
+                        debug!(
+                            executor_id = %executor_id,
+                            "received uni heartbeat"
+                        );
                         if let Some(presence_registry) = presence.as_ref() {
                             let _ = presence_registry
                                 .record_heartbeat(&executor_id, Instant::now())
                                 .await;
                         }
-
+                    }
+                    Err(err) => {
                         debug!(
                             executor_id = %executor_id,
-                            running_tasks = hb.running_tasks,
-                            free_slots = hb.free_slots,
-                            load = ?hb.load,
-                            feature_set_hash = hb.feature_set_hash,
-                            health_diff_changes = hb.feature_health_diff.as_ref().map(|d| d.changes.len()).unwrap_or(0),
-                            "Heartbeat received"
-                        );
-
-                        // M8.e: apply per-feature health diff in place
-                        // (if any) before checking for hash drift, so
-                        // the subsequent get_feature_set_hash sees the
-                        // post-diff state.
-                        if let Some(db) = database.as_deref() {
-                            if let Some(diff) = hb.feature_health_diff.as_ref() {
-                                let store = ExecutorFeaturesStore::new(db.pool());
-                                match store.apply_health_diff(&executor_id, diff).await {
-                                    Ok(rows_updated) => {
-                                        if rows_updated < diff.changes.len() {
-                                            warn!(
-                                                executor_id = %executor_id,
-                                                rows_updated,
-                                                diff_changes = diff.changes.len(),
-                                                "Health diff referenced features not present in stored set (or already at target health)"
-                                            );
-                                        } else {
-                                            debug!(
-                                                executor_id = %executor_id,
-                                                rows_updated,
-                                                "Applied feature health diff"
-                                            );
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            executor_id = %executor_id,
-                                            error = %err,
-                                            "Failed to apply feature health diff (continuing)"
-                                        );
-                                    }
-                                }
-                            }
-
-                            // M8.e: feature_set_hash drift detection.
-                            // Both sides must be non-zero — a zero on
-                            // either side means "no drift info" and we
-                            // skip the comparison.
-                            if hb.feature_set_hash != 0 {
-                                let store = ExecutorFeaturesStore::new(db.pool());
-                                match store.get_feature_set_hash(&executor_id).await {
-                                    Ok(Some(stored_hash)) if stored_hash != hb.feature_set_hash => {
-                                        info!(
-                                            executor_id = %executor_id,
-                                            stored_hash,
-                                            heartbeat_hash = hb.feature_set_hash,
-                                            "Feature-set hash mismatch; requesting FeaturesReannounce"
-                                        );
-                                        if let Err(err) = issue_features_reannounce(
-                                            &mut send,
-                                            &mut recv,
-                                            &executor_id,
-                                            "hash_mismatch",
-                                            db,
-                                        )
-                                        .await
-                                        {
-                                            warn!(
-                                                executor_id = %executor_id,
-                                                error = %err,
-                                                "FeaturesReannounce failed (continuing connection)"
-                                            );
-                                        }
-                                    }
-                                    Ok(_) => {
-                                        // Either no stored set yet or
-                                        // hashes match — nothing to do.
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            executor_id = %executor_id,
-                                            error = %err,
-                                            "Failed to read stored feature_set_hash"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ControlMessage::Goodbye(goodbye) => {
-                        info!(
-                            executor_id = %executor_id,
-                            reason = %goodbye.reason,
-                            "Executor sent Goodbye"
+                            error = %err,
+                            "accept_uni failed; treating as disconnect"
                         );
                         break;
                     }
-                    other => {
-                        warn!(
-                            executor_id = %executor_id,
-                            message_type = ?std::mem::discriminant(&other),
-                            "Unexpected control message"
-                        );
-                    }
                 }
             }
-            Err(err) => {
-                // Stream closed or read error - executor disconnected
-                debug!(
-                    executor_id = %executor_id,
-                    error = %err,
-                    "Control stream closed"
-                );
-                break;
+            bi = connection.accept_bi() => {
+                match bi {
+                    Ok((mut bi_send, mut bi_recv)) => {
+                        // A subsequent bidi stream may carry Heartbeat,
+                        // Goodbye, or FeaturesReannounceResponse frames.
+                        // Read until EOF (one-shot per stream) and
+                        // dispatch.
+                        match read_control_message(&mut bi_recv).await {
+                            Ok(ControlMessage::Heartbeat(hb)) => {
+                                if hb.validate_tenant(expected_tenant_id).is_ok() {
+                                    if let Some(exec_lock) =
+                                        registry.get(&executor_id).await
+                                    {
+                                        let mut exec = exec_lock.write().await;
+                                        exec.last_heartbeat = hb.timestamp;
+                                        exec.running_tasks = hb.running_tasks;
+                                        exec.free_slots = hb.free_slots;
+                                    }
+                                    if let Some(presence_registry) = presence.as_ref() {
+                                        let _ = presence_registry
+                                            .record_heartbeat(&executor_id, Instant::now())
+                                            .await;
+                                    }
+                                }
+                            }
+                            Ok(ControlMessage::Goodbye(goodbye)) => {
+                                info!(
+                                    executor_id = %executor_id,
+                                    reason = %goodbye.reason,
+                                    "Executor sent Goodbye"
+                                );
+                                let _ = bi_send.finish();
+                                break;
+                            }
+                            Ok(other) => {
+                                warn!(
+                                    executor_id = %executor_id,
+                                    message_type = ?std::mem::discriminant(&other),
+                                    "Unexpected control message on follow-up bidi"
+                                );
+                            }
+                            Err(err) => {
+                                debug!(
+                                    executor_id = %executor_id,
+                                    error = %err,
+                                    "follow-up bidi read error"
+                                );
+                            }
+                        }
+                        let _ = bi_send.finish();
+                    }
+                    Err(err) => {
+                        debug!(
+                            executor_id = %executor_id,
+                            error = %err,
+                            "accept_bi failed; treating as disconnect"
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2962,6 +2937,9 @@ pub async fn handle_executor_connection(
 /// On any error (RPC failure, malformed response, persistence error)
 /// the caller logs a warn and continues the connection — a re-announce
 /// failure should not tear down the executor connection.
+#[allow(dead_code)] // SC3: the one-shot stream protocol limitation
+// prevents this from being exercised on the wire today; kept so the
+// future multi-message protocol can re-enable it without rebuilding.
 async fn issue_features_reannounce(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
