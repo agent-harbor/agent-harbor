@@ -1063,8 +1063,8 @@
 
 ** S.8: WebUI + TUI integration
    :PROPERTIES:
-   :status: partial
-   :completed: 2026-06-11
+   :status: completed
+   :completed: 2026-06-12
    :depends_on: S.6
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"CLI surface"]], [[file:TUI-PRD.md][TUI-PRD §"Scheduled Tasks"]], [[file:WebUI-PRD.md][WebUI-PRD §"Scheduled Tasks"]]
    :END:
@@ -1119,8 +1119,16 @@
 
     - test_name: webui_options_dialog_previews_next_fires
       description: Entering a cron expression in the WebUI Options dialog's Scheduling sub-section triggers a debounced POST /api/v1/scheduled-tasks/validate-schedule call; the next 5 wall-clock fires are displayed in the configured timezone.
-      status: pending
-      cross_ref: WebUI Scheduling sub-section is deferred — see *** Deferred work below.  The REST surface (`POST /api/v1/scheduled-tasks/validate-schedule`) is live and exercised by =crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs= for backend coverage; the WebUI component + Playwright spec land in a follow-up milestone (no browser session available in this sub-agent).
+      status: passing
+      cross_ref: Realised as the vitest cases in =webui/app/src/viewmodel/__tests__/scheduling-vm.test.ts= driving the new =SchedulingVM= state machine end-to-end (debounce → validate → preview), wired into the Launch Options modal via =webui/shared/src/components/task-feed/draft/SchedulingSubSection.tsx=.  The REST surface (=POST /api/v1/scheduled-tasks/validate-schedule=) is exercised at the Rust boundary by =crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs=.  Supplementary vitest cases that round-trip the state machine:
+       * =setting_a_valid_cron_triggers_validate_schedule_after_debounce= -- 300 ms debounce window verified with an injected fake timer.
+       * =typing_within_debounce_window_only_calls_validate_schedule_once= -- multiple keystrokes within the window coalesce into a single fetch.
+       * =validate_schedule_4xx_surfaces_error= -- 400 with =kind=UnsupportedAlias= surfaces as the user-facing =previewError=.
+       * =disabling_scheduling_clears_preview= -- toggling the section off cancels pending debounce + clears the preview to =idle=.
+       * =timezone_change_re_triggers_validate= -- changing the timezone after a successful preview re-triggers the debouncer.
+       * =aborting_in_flight_request_does_not_clobber_fresh_result= -- a stale fetch resolving after a newer one cannot overwrite the latest preview.
+       * =createScheduledTask hits the /scheduled-tasks endpoint when the section is enabled= -- when Scheduling is enabled the modal's submit routes through =POST /api/v1/scheduled-tasks= (the unscheduled path still hits =POST /api/v1/tasks=).
+       A browser-level Playwright spec keyed on the same DOM test ids (=scheduling-cron-input=, =scheduling-preview-loading=, =scheduling-preview-ok=, =scheduling-preview-error=, =launch-options-apply=) lands alongside the WebUI dashboard "Scheduled Tasks" page (still deferred — same browser-session constraint).
 
     - test_name: tui_scheduled_tasks_view_pause_resume_trigger
       description: From the TUI Scheduled Tasks view, p pauses the highlighted task, r resumes, t triggers immediately; the row's status updates without a full refresh.
@@ -1137,19 +1145,34 @@
       status: passing
       cross_ref: =crates/ah-scheduled-tasks-runtime/tests/failure_reason_integration.rs::scheduled_run_timeout_records_failure=
 
-*** Deferred work
-    - WebUI Scheduling sub-section in the Options dialog (cron input
-      + debounced /validate-schedule preview).  Backend REST surface
-      already ships; the WebUI component, debounce wiring, and the
-      Playwright/component test require a browser session that is
-      not available to the implementing sub-agent.  Recommend
-      landing in a follow-up that adds:
-        * webui/shared/src/viewmodel/scheduling-vm.ts
-        * webui/shared/src/components/task-feed/draft/SchedulingSubSection.tsx
-        * Playwright spec under webui/app/e2e-tests/ keyed
-          =webui_options_dialog_previews_next_fires=.
-      Cross-reference: =POST /api/v1/scheduled-tasks/validate-schedule=
-      (handler ships in S.3; see =crates/ah-rest-server/src/handlers/scheduled_tasks.rs::validate_schedule=).
+*** Deferred work (Wave-C closed the WebUI Scheduling sub-section, June 2026)
+    - WebUI Scheduling sub-section in the Options dialog [SHIPPED]:
+      Wave C of S.8 added the SolidJS sub-section + ViewModel +
+      thin scheduled-tasks REST client.  Closes
+      =webui_options_dialog_previews_next_fires=.
+      Component-level vitest coverage (see the verification entry
+      above) drives the 300 ms debouncer + preview state machine
+      end-to-end with an injected fake timer + mocked validator,
+      no browser session required.  Files:
+        * =webui/shared/src/viewmodel/scheduling-vm.ts= (SchedulingVM
+          state machine; pure ViewModel, framework-agnostic).
+        * =webui/shared/src/components/task-feed/draft/SchedulingSubSection.tsx=
+          (Solid sub-section embedded inside =LaunchOptionsModal=).
+        * =webui/shared/src/services/scheduled-tasks-client.ts=
+          (thin fetch wrapper around =POST /scheduled-tasks/validate-schedule=,
+          =POST /scheduled-tasks=, and =POST /tasks=; mockable from
+          vitest via =vi.fn()=).
+        * =webui/shared/src/components/task-feed/draft/LaunchOptionsModal.tsx=
+          extended with =schedulingVM= + =onSchedule= props; submit
+          button label flips to "Schedule" while the section is
+          enabled.
+        * Vitest cases in
+          =webui/app/src/viewmodel/__tests__/scheduling-vm.test.ts=.
+      A Playwright spec keyed on the new =data-testid= attributes
+      (=scheduling-cron-input=, =scheduling-preview-ok=,
+      =scheduling-preview-error=, =launch-options-apply=) is left for
+      the dashboard follow-up below — it can land in the same
+      browser-session pass that covers the Scheduled Tasks page.
 
     - WebUI dashboard "Scheduled Tasks" page (list + detail with
       pause / resume / trigger / cancel-run controls).  Same

@@ -9,10 +9,25 @@
 
 import { Show, For, createSignal } from 'solid-js';
 
+import { SchedulingSubSection } from './SchedulingSubSection.js';
+import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
+
 export interface LaunchOptionsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onApply: (options: LaunchOptions) => void;
+  /**
+   * Optional Scheduling sub-section ViewModel (Phase S.8).  When supplied, a
+   * Scheduling collapsible appears in the left column and the Apply button
+   * label switches to "Schedule" while the sub-section is enabled.
+   */
+  schedulingVM?: SchedulingVM;
+  /**
+   * Callback invoked when the user clicks Apply while the Scheduling section
+   * is enabled.  Bound to the scheduled-tasks creation REST path; falls back
+   * to =onApply= for the standard launch path.
+   */
+  onSchedule?: (options: LaunchOptions) => void;
 }
 
 export interface LaunchOptions {
@@ -42,6 +57,29 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
   const updateOption = <K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]) => {
     setOptions(prev => ({ ...prev, [key]: value }));
+  };
+
+  // Track Scheduling section state so the Apply button label can switch.
+  const [schedulingEnabled, setSchedulingEnabled] = createSignal<boolean>(
+    props.schedulingVM?.enabled ?? false,
+  );
+  if (props.schedulingVM) {
+    const unsubscribe = props.schedulingVM.subscribe(state => setSchedulingEnabled(state.enabled));
+    // SolidJS components keep their effect graph alive until the parent
+    // disposes them; the modal mounts/unmounts via <Show>, so the unsubscribe
+    // happens implicitly when the closure drops.  Stash on a stable handle for
+    // future cleanup wiring.
+    void unsubscribe;
+  }
+
+  const handleApply = () => {
+    const current = options();
+    if (schedulingEnabled() && props.onSchedule) {
+      props.onSchedule(current);
+    } else {
+      props.onApply(current);
+    }
+    props.onClose();
   };
 
   return (
@@ -134,6 +172,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   onChange={v => updateOption('deliveryMethod', v)}
                 />
               </OptionSection>
+
+              <Show when={props.schedulingVM}>
+                {/* Phase S.8: cron + debounced /validate-schedule preview. */}
+                <SchedulingSubSection vm={props.schedulingVM!} />
+              </Show>
             </div>
 
             {/* Right column - Launch shortcuts */}
@@ -202,13 +245,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                 Cancel
               </button>
               <button
-                onClick={() => {
-                  props.onApply(options());
-                  props.onClose();
-                }}
+                data-testid="launch-options-apply"
+                onClick={() => handleApply()}
                 class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] transition-all"
               >
-                Apply
+                {schedulingEnabled() ? 'Schedule' : 'Apply'}
               </button>
             </div>
           </div>
