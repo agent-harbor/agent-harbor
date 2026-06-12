@@ -974,14 +974,14 @@
   | SC3       | live_e2e_session_runs_in_new_vm (real-tart)     | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | ignored-pending-in-vm-Hello |
   | SC3       | manual_validation_procedure_is_non_empty        | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | passing             |
   | SC3       | server_fleet_quic_serves_svid_from_shared_ca    | crates/ah-cli/tests/server_fleet_quic_serves_svid_from_shared_ca.rs    | passing             |
-  | SC4       | standard_recipe_driver_obeys_spec_sequence      | crates/ah-vm-recipe/tests/driver_dryrun.rs                             | not-yet-implemented |
-  | SC4       | recipe_schema_parse_roundtrip                   | crates/ah-vm-recipe/tests/schema_parse.rs                              | not-yet-implemented |
-  | SC4       | recipe_cache_key_is_stable_and_sensitive        | crates/ah-vm-recipe/tests/cache_key.rs                                 | not-yet-implemented |
-  | SC4       | recipe_only_if_skips_stages_and_cache_key       | crates/ah-vm-recipe/tests/only_if_gating.rs                            | not-yet-implemented |
-  | SC4       | recipe_secrets_never_leak_into_image            | crates/ah-vm-recipe/tests/secret_hygiene.rs                            | not-yet-implemented |
+  | SC4       | standard_recipe_driver_obeys_spec_sequence      | crates/ah-vm-recipe/src/driver.rs                                      | passing             |
+  | SC4       | recipe_schema_parse_roundtrip                   | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
+  | SC4       | recipe_cache_key_is_stable_and_sensitive        | crates/ah-vm-recipe/src/cache.rs                                       | passing             |
+  | SC4       | recipe_only_if_skips_stages_and_cache_key       | crates/ah-vm-recipe/src/cache.rs                                       | passing             |
+  | SC4       | recipe_secrets_never_leak_into_image            | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
   | SC4       | retention_gc_keeps_correct_set                  | crates/ah-vm-recipe/tests/retention_gc.rs                              | not-yet-implemented |
-  | SC4       | cli_ah_vm_build_happy_path                      | crates/ah-cli/tests/cli_vm_recipe.rs                                   | not-yet-implemented |
-  | SC4       | ah_self_digest_subcommand_is_stable             | crates/ah-cli/tests/ah_self_digest.rs                                  | not-yet-implemented |
+  | SC4       | cli_ah_vm_build_happy_path                      | crates/ah-cli/tests/vm_build_invokes_driver.rs                         | passing             |
+  | SC4       | ah_self_digest_subcommand_is_stable             | crates/ah-cli/src/vm/recipe.rs                                         | passing             |
   | SC5       | agent_harbor_recipe_parses_and_keys             | crates/ah-vm-recipe/tests/agent_harbor_recipe.rs                       | not-yet-implemented |
   | SC5       | dogfood_image_boots_and_runs_nix_develop_check  | crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs                       | not-yet-implemented |
   | SC6       | codex_in_vm_against_recipe_image                | crates/ah-harness-vm/tests/codex_in_vm_demo.rs                         | not-yet-implemented |
