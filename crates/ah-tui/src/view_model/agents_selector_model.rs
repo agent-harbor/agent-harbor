@@ -890,6 +890,10 @@ impl ViewModel {
                     }
                 }
             }
+            // Wave D: Scheduled Tasks adoption — handled by the
+            // dashboard's dedicated set of `scheduled_tasks_*` methods.
+            // No navigation handling needed here.
+            ModalType::ScheduledTasks { .. } => false,
             ModalType::AgentSelection { .. } => {
                 if modal.filtered_options.is_empty() {
                     return false;
@@ -1236,6 +1240,9 @@ impl ViewModel {
             ModalType::TaskInfo => {
                 // Task info modals are read-only; they don't use filtered options
             }
+            // Wave D: Scheduled Tasks adoption — the embedded view
+            // manages its own row list; no filter operation here.
+            ModalType::ScheduledTasks { .. } => {}
         }
     }
     /// Navigate to the next focusable control
@@ -1454,6 +1461,10 @@ impl ViewModel {
                     }
                     return false;
                 }
+                ModalType::ScheduledTasks { .. } => {
+                    // Wave D: dashboard owns Scheduled Tasks key handling.
+                    return false;
+                }
             }
         }
         if let Some(query) = task_search_query {
@@ -1580,6 +1591,11 @@ impl ViewModel {
                     // Task info modals are read-only; backspace has no effect
                     return false;
                 }
+                ModalType::ScheduledTasks { .. } => {
+                    // Wave D: backspace has no semantic effect in the
+                    // Scheduled Tasks adoption view.
+                    return false;
+                }
             }
         }
         if let Some(query) = task_search_query {
@@ -1652,6 +1668,12 @@ impl ViewModel {
                 }
                 ModalType::TaskInfo => {
                     // Task info modal is read-only; delete has no effect
+                    return false;
+                }
+                ModalType::ScheduledTasks { .. } => {
+                    // Wave D: delete is the dispatcher action (`d`),
+                    // handled by the dashboard's
+                    // `scheduled_tasks_key_to_action`; nothing to do here.
                     return false;
                 }
             }
@@ -4451,6 +4473,16 @@ pub enum ModalType {
     },
     /// Read-only task info modal backed by precomputed lines.
     TaskInfo,
+    /// Phase S.8 / Wave D: Scheduled Tasks adoption modal.  The
+    /// rows list + selection cursor live in
+    /// [`crate::view_model::dashboard_model::ModalType::ScheduledTasks`]
+    /// — this variant is the parallel marker on the
+    /// agents-selector's own `ModalType` enum so the modal_state
+    /// dispatch stays exhaustive.
+    ScheduledTasks {
+        rows: Vec<crate::scheduled_tasks::ScheduledTaskRow>,
+        selected_index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4695,6 +4727,128 @@ pub struct ViewModel {
 }
 
 impl ViewModel {
+    // ---------------------------------------------------------------
+    // Phase S.8 / Wave D: Scheduled Tasks dashboard adoption
+    // ---------------------------------------------------------------
+    //
+    // The view module + render helpers live in
+    // [`crate::scheduled_tasks`]; the dashboard's ViewModel owns the
+    // row snapshot + selection cursor and surfaces the public API
+    // operators (and tests) invoke to drive the view.
+
+    /// Open the Scheduled Tasks view as a full-screen modal overlay.
+    /// Pre-populates the row list from the caller-supplied snapshot;
+    /// production callers refresh it via
+    /// [`Self::set_scheduled_tasks_rows`] after each REST round-trip.
+    pub fn open_scheduled_tasks(&mut self, rows: Vec<crate::scheduled_tasks::ScheduledTaskRow>) {
+        self.modal_state = ModalState::ScheduledTasks;
+        self.active_modal = Some(ModalViewModel {
+            title: "Scheduled Tasks".to_string(),
+            input_value: String::new(),
+            filtered_options: Vec::new(),
+            selected_index: 0,
+            modal_type: ModalType::ScheduledTasks {
+                rows,
+                selected_index: 0,
+            },
+        });
+        self.exit_confirmation_armed = false;
+        self.update_footer();
+        self.needs_redraw = true;
+    }
+
+    /// Replace the row snapshot rendered by the Scheduled Tasks view.
+    /// Selection cursor follows the previously-selected row id when
+    /// the new snapshot still contains it; otherwise resets to 0.
+    pub fn set_scheduled_tasks_rows(
+        &mut self,
+        new_rows: Vec<crate::scheduled_tasks::ScheduledTaskRow>,
+    ) {
+        if let Some(modal) = self.active_modal.as_mut() {
+            if let ModalType::ScheduledTasks {
+                rows,
+                selected_index,
+            } = &mut modal.modal_type
+            {
+                let prev_id = rows.get(*selected_index).map(|r| r.id.clone());
+                *rows = new_rows;
+                if let Some(prev_id) = prev_id {
+                    *selected_index = rows.iter().position(|r| r.id == prev_id).unwrap_or(0);
+                } else {
+                    *selected_index = 0;
+                }
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Currently-selected row in the Scheduled Tasks view; `None`
+    /// when the view is not open.
+    pub fn scheduled_tasks_selected_row(
+        &self,
+    ) -> Option<&crate::scheduled_tasks::ScheduledTaskRow> {
+        let modal = self.active_modal.as_ref()?;
+        if let ModalType::ScheduledTasks {
+            rows,
+            selected_index,
+        } = &modal.modal_type
+        {
+            rows.get(*selected_index)
+        } else {
+            None
+        }
+    }
+
+    /// Number of rows currently rendered in the Scheduled Tasks view;
+    /// `None` when the view is not open.
+    pub fn scheduled_tasks_row_count(&self) -> Option<usize> {
+        let modal = self.active_modal.as_ref()?;
+        if let ModalType::ScheduledTasks { rows, .. } = &modal.modal_type {
+            Some(rows.len())
+        } else {
+            None
+        }
+    }
+
+    /// Translate a key press into a
+    /// [`crate::scheduled_tasks::ScheduledTaskAction`] against the
+    /// current Scheduled Tasks view.  Returns `None` when the view
+    /// is not open.  The dashboard's input layer consults this to
+    /// forward `p` / `r` / `t` / `d` / Enter to
+    /// [`crate::scheduled_tasks::dispatch_action`] without
+    /// re-implementing the key map.
+    pub fn scheduled_tasks_key_to_action(
+        &self,
+        key: char,
+    ) -> Option<crate::scheduled_tasks::ScheduledTaskAction> {
+        if !matches!(self.modal_state, ModalState::ScheduledTasks) {
+            return None;
+        }
+        let selected = self.scheduled_tasks_selected_row();
+        Some(crate::scheduled_tasks::key_to_action(key, selected))
+    }
+
+    /// Advance the Scheduled Tasks view's selection cursor by
+    /// `delta` rows (positive = down, negative = up).  Wraps at row
+    /// boundaries.  No-op when the view is not open.
+    pub fn scheduled_tasks_select_delta(&mut self, delta: i32) {
+        if let Some(modal) = self.active_modal.as_mut() {
+            if let ModalType::ScheduledTasks {
+                rows,
+                selected_index,
+            } = &mut modal.modal_type
+            {
+                if rows.is_empty() {
+                    return;
+                }
+                let len = rows.len() as i32;
+                let new = (*selected_index as i32 + delta).rem_euclid(len);
+                *selected_index = new as usize;
+                self.needs_redraw = true;
+            }
+        }
+    }
+
     fn normalize_model_id_for_launch(model_id: &str) -> &str {
         let trimmed = model_id.trim();
         let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
@@ -12626,6 +12780,21 @@ fn create_modal_view_model(
         // BranchCreation uses its own dedicated BranchCreationViewModel, not the generic
         // ModalViewModel pattern, so we return None here.
         ModalState::BranchCreation => None,
+        // Wave D: Scheduled Tasks adoption modal — owned by the
+        // dashboard ViewModel; the agents-selector's create_modal_view_model
+        // is only invoked from launch-options paths and never sees
+        // this state, so emit a benign default to keep the match
+        // exhaustive.
+        ModalState::ScheduledTasks => Some(ModalViewModel {
+            title: "Scheduled Tasks".to_string(),
+            input_value: String::new(),
+            filtered_options: Vec::new(),
+            selected_index: 0,
+            modal_type: ModalType::ScheduledTasks {
+                rows: Vec::new(),
+                selected_index: 0,
+            },
+        }),
     }
 }
 

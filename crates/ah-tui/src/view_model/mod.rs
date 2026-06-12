@@ -132,6 +132,12 @@ pub enum ModalState {
     LaunchOptions,
     /// Read-only task execution info modal
     TaskInfo,
+    /// Phase S.8 / Wave D: full-screen Scheduled Tasks list view
+    /// adopted from `crate::scheduled_tasks` into the main dashboard.
+    /// The view replaces the dashboard's central panel until
+    /// dismissed; it is rendered like a modal so existing focus /
+    /// dismiss-overlay machinery routes input to it.
+    ScheduledTasks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -76,6 +76,92 @@ export interface ValidateScheduleErrorBody {
 }
 
 // =============================================================================
+// Wave D: dashboard list / detail DTOs.
+// =============================================================================
+//
+// Mirrors the server response shapes for =GET /scheduled-tasks=,
+// =GET /scheduled-tasks/{id}=, and =GET /scheduled-tasks/{id}/runs=.
+// Kept as plain interfaces (no class wrappers) so the WebUI's
+// vitest harness can spread mock JSON over them directly.
+
+/** Lifecycle status flag exposed by the REST surface. */
+export type ScheduledTaskStatus = 'Enabled' | 'Paused' | 'Disabled';
+
+/** Run-state machine.  Mirrors =ah_domain_types::scheduled_task::RunState=. */
+export type ScheduledTaskRunState =
+  | 'Pending'
+  | 'Running'
+  | 'Succeeded'
+  | 'Failed'
+  | 'Skipped'
+  | 'Cancelled'
+  | 'Replaced';
+
+/** One scheduled-task row as returned by =GET /scheduled-tasks=. */
+export interface ScheduledTaskDto {
+  id: string;
+  tenant_id: string;
+  name: string;
+  description?: string | null;
+  status: ScheduledTaskStatus;
+  paused_until?: string | null;
+  schedule: ScheduleSpec;
+  target: Record<string, unknown>;
+  concurrency_policy: 'Allow' | 'Forbid' | 'Replace';
+  misfire_policy: Record<string, unknown>;
+  history_retention: { max_runs?: number | null; max_age_days?: number | null };
+  next_fire_at?: string | null;
+  last_fire_at?: string | null;
+  last_run_state?: ScheduledTaskRunState | null;
+  consecutive_failure_count: number;
+  timeout_secs?: number | null;
+  notify_on_failure: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Run-history row. */
+export interface ScheduledTaskRunDto {
+  id: string;
+  scheduled_task_id: string;
+  tenant_id: string;
+  fire_at: string;
+  started_at?: string | null;
+  ended_at?: string | null;
+  state: ScheduledTaskRunState;
+  target_session_id?: string | null;
+  target_task_id?: string | null;
+  error?: string | null;
+  skipped_reason?: string | null;
+  failure_reason?: string | null;
+  metadata_json?: Record<string, unknown> | null;
+  created_at: string;
+}
+
+/** List-endpoint envelope. */
+export interface ScheduledTaskListResponse {
+  items: ScheduledTaskDto[];
+}
+
+/** Run-list envelope. */
+export interface ScheduledTaskRunListResponse {
+  items: ScheduledTaskRunDto[];
+}
+
+/** Optional query parameters for =listScheduledTasks=. */
+export interface ListScheduledTasksParams {
+  include_disabled?: boolean;
+  paused?: boolean;
+}
+
+/** Optional query parameters for =listScheduledTaskRuns=. */
+export interface ListRunsParams {
+  state?: ScheduledTaskRunState;
+  limit?: number;
+  since?: string;
+}
+
+// =============================================================================
 // Client surface
 // =============================================================================
 
@@ -247,6 +333,193 @@ export class ScheduledTasksClient {
     }
 
     return (await response.json()) as CreateTaskResponse;
+  }
+
+  // ===========================================================================
+  // Wave D: dashboard list / detail surface.
+  // ===========================================================================
+
+  /** =GET /api/v1/scheduled-tasks= — list scheduled tasks for the tenant. */
+  async listScheduledTasks(
+    params?: ListScheduledTasksParams,
+    signal?: AbortSignal,
+  ): Promise<ScheduledTaskListResponse> {
+    const q = new URLSearchParams();
+    if (params?.include_disabled !== undefined) {
+      q.set('include_disabled', String(params.include_disabled));
+    }
+    if (params?.paused !== undefined) {
+      q.set('paused', String(params.paused));
+    }
+    const url = q.size
+      ? `${this.baseUrl}/scheduled-tasks?${q.toString()}`
+      : `${this.baseUrl}/scheduled-tasks`;
+    return this.getJson<ScheduledTaskListResponse>(url, signal);
+  }
+
+  /** =GET /api/v1/scheduled-tasks/{id}= — fetch a single task. */
+  async getScheduledTask(id: string, signal?: AbortSignal): Promise<ScheduledTaskDto> {
+    return this.getJson<ScheduledTaskDto>(
+      `${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}`,
+      signal,
+    );
+  }
+
+  /** =GET /api/v1/scheduled-tasks/{id}/runs= — list run history. */
+  async listRuns(
+    id: string,
+    params?: ListRunsParams,
+    signal?: AbortSignal,
+  ): Promise<ScheduledTaskRunListResponse> {
+    const q = new URLSearchParams();
+    if (params?.state) {
+      q.set('state', params.state);
+    }
+    if (params?.limit !== undefined) {
+      q.set('limit', String(params.limit));
+    }
+    if (params?.since) {
+      q.set('since', params.since);
+    }
+    const base = `${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}/runs`;
+    const url = q.size ? `${base}?${q.toString()}` : base;
+    return this.getJson<ScheduledTaskRunListResponse>(url, signal);
+  }
+
+  /** =POST /api/v1/scheduled-tasks/{id}/pause= — pause a task. */
+  async pauseScheduledTask(id: string, signal?: AbortSignal): Promise<void> {
+    return this.postNoBody(
+      `${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}/pause`,
+      signal,
+    );
+  }
+
+  /** =POST /api/v1/scheduled-tasks/{id}/resume= — resume a paused task. */
+  async resumeScheduledTask(id: string, signal?: AbortSignal): Promise<void> {
+    return this.postNoBody(
+      `${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}/resume`,
+      signal,
+    );
+  }
+
+  /** =POST /api/v1/scheduled-tasks/{id}/trigger= — fire a task immediately. */
+  async triggerScheduledTask(
+    id: string,
+    body?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.postJson(
+      `${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}/trigger`,
+      body ?? {},
+      signal,
+    );
+  }
+
+  /** =DELETE /api/v1/scheduled-tasks/{id}= — soft-delete a task. */
+  async deleteScheduledTask(id: string, signal?: AbortSignal): Promise<void> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(`${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { ...this.headers },
+        signal,
+      });
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw new ScheduledTasksAbortError();
+      }
+      throw err;
+    }
+    if (!response.ok) {
+      const body = await safeReadErrorBody(response);
+      throw new ScheduledTasksClientError(response.status, body);
+    }
+  }
+
+  /** =POST /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel= — cancel a run. */
+  async cancelRun(id: string, runId: string, signal?: AbortSignal): Promise<void> {
+    return this.postNoBody(
+      `${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/cancel`,
+      signal,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal helpers
+  // ---------------------------------------------------------------------------
+
+  private async getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json', ...this.headers },
+        signal,
+      });
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw new ScheduledTasksAbortError();
+      }
+      throw err;
+    }
+    if (!response.ok) {
+      const body = await safeReadErrorBody(response);
+      throw new ScheduledTasksClientError(response.status, body);
+    }
+    return (await response.json()) as T;
+  }
+
+  private async postJson(
+    url: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...this.headers },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw new ScheduledTasksAbortError();
+      }
+      throw err;
+    }
+    if (!response.ok) {
+      const errBody = await safeReadErrorBody(response);
+      throw new ScheduledTasksClientError(response.status, errBody);
+    }
+    if (response.status === 204) {
+      return {};
+    }
+    const text = await response.text();
+    if (text.length === 0) {
+      return {};
+    }
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  private async postNoBody(url: string, signal?: AbortSignal): Promise<void> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'POST',
+        headers: { ...this.headers },
+        signal,
+      });
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw new ScheduledTasksAbortError();
+      }
+      throw err;
+    }
+    if (!response.ok) {
+      const body = await safeReadErrorBody(response);
+      throw new ScheduledTasksClientError(response.status, body);
+    }
   }
 }
 

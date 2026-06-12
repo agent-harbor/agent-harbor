@@ -44,6 +44,7 @@
 
 #![deny(missing_docs)]
 
+pub mod audit_log_reaper;
 pub mod draft_enqueuer;
 pub mod engagement;
 pub mod error;
@@ -63,6 +64,14 @@ pub mod tool_gateway;
 #[doc(hidden)]
 pub mod test_support;
 
+pub use audit_log_reaper::{
+    AUDIT_LOG_REAP_KIND, DEFAULT_RETENTION_DAYS as AUDIT_LOG_REAP_DEFAULT_RETENTION_DAYS,
+    ReaperSweepStats as AuditLogReaperSweepStats, SCHEDULED_TASK_ID as AUDIT_LOG_REAP_TASK_ID,
+    SCHEDULED_TASK_NAME as AUDIT_LOG_REAP_TASK_NAME, build_payload as audit_log_reap_build_payload,
+    payload_matches as audit_log_reap_payload_matches,
+    payload_retention_days as audit_log_reap_payload_retention_days,
+    run_for_tenant as audit_log_reap_run_for_tenant,
+};
 pub use draft_enqueuer::{StoreBackedDraftEnqueuer, build_draft_approval_notification};
 pub use engagement::{
     EngagementDecision, EngagementGateway, EngagementRejectReason, InboundMetadata,

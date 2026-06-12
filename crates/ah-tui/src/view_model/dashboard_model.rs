@@ -601,6 +601,27 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
+            ModalType::ScheduledTasks {
+                rows,
+                selected_index,
+            } => {
+                // Wave D: navigation inside the Scheduled Tasks view
+                // uses the dedicated `scheduled_tasks_select_delta`
+                // helper, but Up / Down arrows from the dashboard's
+                // generic navigation pathway should still move the
+                // selection cursor.
+                if rows.is_empty() {
+                    return false;
+                }
+                let len = rows.len() as i32;
+                let delta = match direction {
+                    NavigationDirection::Next => 1,
+                    NavigationDirection::Previous => -1,
+                };
+                *selected_index = ((*selected_index as i32 + delta).rem_euclid(len)) as usize;
+                self.needs_redraw = true;
+                true
+            }
         }
     }
 
@@ -731,6 +752,9 @@ impl ViewModel {
                 // Task info modals are read-only; filtered options are precomputed
                 // when the modal is opened and are not affected by input.
             }
+            // Wave D: Scheduled Tasks adoption owns its own row list;
+            // no filtered_options derivation.
+            ModalType::ScheduledTasks { .. } => {}
         }
     }
     /// Navigate to the next focusable control
@@ -932,6 +956,14 @@ impl ViewModel {
                     // Task info modals are read-only; ignore character input
                     return false;
                 }
+                ModalType::ScheduledTasks { .. } => {
+                    // Wave D: forward character keys to the dashboard's
+                    // dedicated Scheduled Tasks key-dispatch path
+                    // (`scheduled_tasks_key_to_action`).  Returning
+                    // `false` here lets the caller fall through to that
+                    // path.
+                    return false;
+                }
             }
         }
 
@@ -1064,6 +1096,11 @@ impl ViewModel {
                     // Task info modals are read-only; backspace has no effect
                     return false;
                 }
+                ModalType::ScheduledTasks { .. } => {
+                    // Wave D: backspace has no semantic effect inside
+                    // the Scheduled Tasks adoption view.
+                    return false;
+                }
             }
         }
 
@@ -1178,6 +1215,12 @@ impl ViewModel {
                 }
                 ModalType::TaskInfo => {
                     // Task info modals are read-only; delete has no effect
+                    return false;
+                }
+                ModalType::ScheduledTasks { .. } => {
+                    // Wave D: delete (`d`) is the dispatcher action,
+                    // handled by the dedicated Scheduled Tasks key
+                    // mapper; nothing to do here.
                     return false;
                 }
             }
@@ -2246,6 +2289,14 @@ pub enum ModalType {
     },
     /// Read-only task info modal backed by precomputed lines.
     TaskInfo,
+    /// Phase S.8 / Wave D: Scheduled Tasks view embedded in the
+    /// dashboard.  Holds the list-of-rows + selection cursor; the
+    /// dispatch trait + key handlers live in
+    /// [`crate::scheduled_tasks`].
+    ScheduledTasks {
+        rows: Vec<crate::scheduled_tasks::ScheduledTaskRow>,
+        selected_index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6105,7 +6156,8 @@ impl ViewModel {
             | (_, ModalState::BranchSearch)
             | (_, ModalState::ModelSearch)
             | (_, ModalState::Settings)
-            | (_, ModalState::LaunchOptions) => {
+            | (_, ModalState::LaunchOptions)
+            | (_, ModalState::ScheduledTasks) => {
                 modes.push(&minor_modes::SELECTION_PROMINENT_MODE);
             }
 
@@ -7884,6 +7936,20 @@ fn create_modal_view_model(
         // BranchCreation uses its own dedicated BranchCreationViewModel, not the generic
         // ModalViewModel pattern, so we return None here.
         ModalState::BranchCreation => None,
+        // Wave D: the Scheduled Tasks adoption modal.  Initialised
+        // with an empty row list; the production wiring layer feeds
+        // rows in via `ViewModel::set_scheduled_tasks_rows` after the
+        // REST round-trip completes.
+        ModalState::ScheduledTasks => Some(ModalViewModel {
+            title: "Scheduled Tasks".to_string(),
+            input_value: String::new(),
+            filtered_options: Vec::new(),
+            selected_index: 0,
+            modal_type: ModalType::ScheduledTasks {
+                rows: Vec::new(),
+                selected_index: 0,
+            },
+        }),
     }
 }
 
@@ -8006,6 +8072,48 @@ fn create_footer_view_model(
                 KeyboardOperation::MoveToNextLine,
                 vec![KeyMatcher::new(
                     KeyCode::Down,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::ActivateCurrentItem,
+                vec![KeyMatcher::new(
+                    KeyCode::Enter,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::DismissOverlay,
+                vec![KeyMatcher::new(
+                    KeyCode::Esc,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+        }
+        (_, ModalState::ScheduledTasks) => {
+            // Wave D: Scheduled Tasks adoption — surface the
+            // dispatcher actions (`p` / `r` / `t` / `d`) plus
+            // navigation + dismiss in the footer so operators can
+            // discover them without reading the help line.
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::MoveToNextLine,
+                vec![KeyMatcher::new(
+                    KeyCode::Down,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::MoveToPreviousLine,
+                vec![KeyMatcher::new(
+                    KeyCode::Up,
                     KeyModifiers::empty(),
                     KeyModifiers::empty(),
                     None,

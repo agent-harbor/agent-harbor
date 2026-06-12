@@ -190,7 +190,46 @@ pub fn render_modals(
                 }
             }
         }
+        ModalState::ScheduledTasks => {
+            if let Some(modal) = &view_model.active_modal {
+                if let crate::view_model::ModalType::ScheduledTasks {
+                    rows,
+                    selected_index,
+                } = &modal.modal_type
+                {
+                    render_scheduled_tasks_modal(frame, rows, *selected_index, area, theme);
+                }
+            }
+        }
     }
+}
+
+/// Render the Scheduled Tasks view as a near-fullscreen overlay
+/// using the public render helpers exposed by
+/// [`crate::scheduled_tasks`].
+fn render_scheduled_tasks_modal(
+    frame: &mut ratatui::Frame,
+    rows: &[crate::scheduled_tasks::ScheduledTaskRow],
+    selected_index: usize,
+    area: Rect,
+    _theme: &Theme,
+) {
+    // Centre a tall pane inside `area` with a help footer pinned to
+    // the bottom three rows.
+    let pane_width = area.width.saturating_sub(4);
+    let pane_height = area.height.saturating_sub(4);
+    if pane_width < 20 || pane_height < 6 {
+        return;
+    }
+    let pane = Rect::new(area.x + 2, area.y + 2, pane_width, pane_height);
+    frame.render_widget(Clear, pane);
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(pane);
+    let buf = frame.buffer_mut();
+    crate::scheduled_tasks::render_list(rows, selected_index, layout[0], buf);
+    crate::scheduled_tasks::render_help(layout[1], buf);
 }
 
 fn render_task_search_modal(frame: &mut Frame, view_model: &ViewModel, area: Rect, theme: &Theme) {

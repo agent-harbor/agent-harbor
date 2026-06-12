@@ -44,6 +44,7 @@ pub mod models;
 pub mod notification_routes;
 pub mod quic_recording_ingest;
 pub mod sandbox_defaults;
+pub mod scheduled_task_system_handlers;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;

@@ -38,6 +38,9 @@ pub mod runner;
 pub mod stubs;
 
 pub use clock::{Clock, SystemClock};
-pub use fire_dispatcher::{DispatchError, DispatchOutcome, FireDispatcher, RestFireDispatcher};
+pub use fire_dispatcher::{
+    DispatchError, DispatchOutcome, FireDispatcher, RestFireDispatcher, SystemTaskHandler,
+    SystemTaskOutcome,
+};
 pub use retention::{HistoryReaperStats, reap_history};
 pub use runner::{Runner, RunnerConfig, RunnerError, RunnerHandle};

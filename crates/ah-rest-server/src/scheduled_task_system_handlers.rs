@@ -1,0 +1,339 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! In-process system-task handlers for the Scheduled Tasks Runner.
+//!
+//! The Phase S [`ah_scheduled_tasks_runtime::RestFireDispatcher`] consults a
+//! [`SystemTaskHandler`] before POSTing each
+//! [`ScheduledTaskSpec::Task`] fire to `/api/v1/tasks`.  This module
+//! supplies the host-side handler that recognises Phase F.13's
+//! audit-log reaper sentinel payload and routes it to
+//! [`ah_delegated_agent_session::audit_log_reap_run_for_tenant`]
+//! instead of the regular REST round-trip.
+//!
+//! System tasks live alongside user-authored scheduled tasks in the
+//! `scheduled_tasks` table; the seeding helper in this module
+//! [`ensure_audit_log_reap_seeded`] inserts the canonical row on
+//! daemon startup (idempotent on restart).
+
+use ah_delegated_agent_session::{
+    AUDIT_LOG_REAP_DEFAULT_RETENTION_DAYS, AUDIT_LOG_REAP_TASK_ID, AUDIT_LOG_REAP_TASK_NAME,
+    audit_log_reap_build_payload, audit_log_reap_payload_matches,
+    audit_log_reap_payload_retention_days, audit_log_reap_run_for_tenant,
+};
+use ah_domain_types::scheduled_task::{
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, ScheduleSpec, ScheduleTrigger,
+    ScheduledTask, ScheduledTaskRun, ScheduledTaskSpec, ScheduledTaskStatus,
+};
+use ah_local_db::{DEFAULT_TENANT_ID, ScheduledTasksStore};
+use ah_scheduled_tasks_runtime::fire_dispatcher::{
+    DispatchError, SystemTaskHandler, SystemTaskOutcome,
+};
+use async_trait::async_trait;
+use chrono::Utc;
+use sqlx::AnyPool;
+
+/// In-process handler for the audit-log reaper sentinel
+/// (`{"kind": "system.audit_log_reap"}`).
+///
+/// Carries the database pool needed by the reaper.  Other system
+/// kinds added later can be composed into a multiplexing handler that
+/// dispatches by sentinel `kind`.
+#[derive(Clone)]
+pub struct AuditLogReapHandler {
+    pool: AnyPool,
+}
+
+impl AuditLogReapHandler {
+    /// Construct a new handler bound to the host's database pool.
+    pub fn new(pool: AnyPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl SystemTaskHandler for AuditLogReapHandler {
+    async fn try_handle(
+        &self,
+        task: &ScheduledTask,
+        _run: &ScheduledTaskRun,
+        task_payload_json: &serde_json::Value,
+    ) -> Result<SystemTaskOutcome, DispatchError> {
+        if !audit_log_reap_payload_matches(task_payload_json) {
+            return Ok(SystemTaskOutcome::NotHandled);
+        }
+        let retention_days = audit_log_reap_payload_retention_days(task_payload_json);
+        let now = Utc::now();
+        match audit_log_reap_run_for_tenant(&self.pool, &task.tenant_id, retention_days, now).await
+        {
+            Ok(stats) => {
+                let metadata = serde_json::json!({
+                    "kind": "system.audit_log_reap",
+                    "agents_visited": stats.agents_visited,
+                    "rows_deleted": stats.rows_deleted,
+                    "rows_redacted": stats.rows_redacted,
+                    "errors": stats.errors,
+                });
+                Ok(SystemTaskOutcome::Handled {
+                    metadata: Some(metadata),
+                })
+            }
+            Err(err) => Err(DispatchError::Rejected(format!(
+                "audit-log reaper failed: {err}"
+            ))),
+        }
+    }
+}
+
+/// Idempotently seed the canonical audit-log-reap scheduled task into
+/// the `scheduled_tasks` table.  Restarting the daemon does NOT
+/// duplicate the row -- the helper checks for an existing row keyed
+/// on [`AUDIT_LOG_REAP_TASK_ID`] before inserting.
+///
+/// The row is owned by the [`DEFAULT_TENANT_ID`].  Operators that
+/// want per-tenant retention sweeps can call this helper once per
+/// tenant during their own onboarding hook.
+pub async fn ensure_audit_log_reap_seeded(
+    pool: &AnyPool,
+    retention_days: u32,
+) -> Result<bool, String> {
+    ensure_audit_log_reap_seeded_for_tenant(pool, DEFAULT_TENANT_ID, retention_days).await
+}
+
+/// Tenant-aware variant of [`ensure_audit_log_reap_seeded`].
+pub async fn ensure_audit_log_reap_seeded_for_tenant(
+    pool: &AnyPool,
+    tenant_id: &str,
+    retention_days: u32,
+) -> Result<bool, String> {
+    let store = ScheduledTasksStore::new(pool);
+    // Check for an existing row keyed on the canonical id.  We swallow
+    // get_task errors as "not found" because a fresh database may not
+    // have the table yet during early-boot ordering.
+    match store.get_task(tenant_id, AUDIT_LOG_REAP_TASK_ID).await {
+        Ok(Some(_)) => return Ok(false),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "audit-log reaper seed: get_task failed; skipping seeding"
+            );
+            return Ok(false);
+        }
+    }
+    let now = Utc::now();
+    let task = ScheduledTask {
+        id: AUDIT_LOG_REAP_TASK_ID.to_string(),
+        tenant_id: tenant_id.to_string(),
+        name: AUDIT_LOG_REAP_TASK_NAME.to_string(),
+        description: Some(
+            "F.13 cost-budget daily reaper: prunes per-agent audit-log rows past audit_retention_days."
+                .to_string(),
+        ),
+        status: ScheduledTaskStatus::Enabled,
+        paused_until: None,
+        schedule: ScheduleSpec {
+            trigger: ScheduleTrigger::Cron {
+                expression: "@daily".to_string(),
+            },
+            timezone: "UTC".to_string(),
+            jitter_secs: 0,
+            natural_language_hint: Some("Daily audit-log retention sweep".to_string()),
+        },
+        target: ScheduledTaskSpec::Task {
+            task_payload_json: audit_log_reap_build_payload(retention_days),
+        },
+        concurrency_policy: ConcurrencyPolicy::Forbid,
+        misfire_policy: MisfirePolicy::RunOnce,
+        history_retention: HistoryRetention {
+            max_runs: Some(30),
+            max_age_days: Some(60),
+        },
+        next_fire_at: None,
+        last_fire_at: None,
+        last_run_state: None,
+        consecutive_failure_count: 0,
+        timeout_secs: Some(3600),
+        notify_on_failure: true,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .create_task(&task)
+        .await
+        .map_err(|e| format!("audit-log reaper seed: create_task failed: {e}"))?;
+    Ok(true)
+}
+
+/// Default retention window applied to the seeded row when the caller
+/// does not configure one explicitly.  Re-exported here as a thin
+/// adapter so the REST server doesn't have to import the reaper
+/// module just to seed the row.
+pub const DEFAULT_RETENTION_DAYS: u32 = AUDIT_LOG_REAP_DEFAULT_RETENTION_DAYS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_local_db::{Database, PoolConfig};
+    use tempfile::TempDir;
+
+    async fn setup_pool() -> (AnyPool, TempDir) {
+        let tempdir = TempDir::new().expect("tempdir");
+        let db_path = tempdir.path().join("ah.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let db = Database::open(&url, &PoolConfig::default()).await.expect("open");
+        (db.pool().clone(), tempdir)
+    }
+
+    #[tokio::test]
+    async fn audit_log_reaper_idempotent_on_restart() {
+        let (pool, _td) = setup_pool().await;
+        let inserted_first = ensure_audit_log_reap_seeded(&pool, 90).await.expect("seed1");
+        let inserted_second = ensure_audit_log_reap_seeded(&pool, 90).await.expect("seed2");
+        assert!(inserted_first, "first call must insert");
+        assert!(!inserted_second, "second call must be a no-op");
+        // Verify the row exists with the canonical id.
+        let store = ScheduledTasksStore::new(&pool);
+        let row = store
+            .get_task(DEFAULT_TENANT_ID, AUDIT_LOG_REAP_TASK_ID)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.name, AUDIT_LOG_REAP_TASK_NAME);
+        match row.target {
+            ScheduledTaskSpec::Task { task_payload_json } => {
+                assert!(audit_log_reap_payload_matches(&task_payload_json));
+                assert_eq!(
+                    audit_log_reap_payload_retention_days(&task_payload_json),
+                    90
+                );
+            }
+            _ => panic!("expected Task target"),
+        }
+        // And only ONE row exists for the audit-log reaper id.
+        let rows = store.list_tasks(DEFAULT_TENANT_ID, false).await.expect("list");
+        let reaper_rows: Vec<_> = rows.iter().filter(|t| t.id == AUDIT_LOG_REAP_TASK_ID).collect();
+        assert_eq!(reaper_rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_log_reaper_handler_recognises_sentinel_payload() {
+        let (pool, _td) = setup_pool().await;
+        let handler = AuditLogReapHandler::new(pool.clone());
+        let task = ScheduledTask {
+            id: "stk".into(),
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            name: "test".into(),
+            description: None,
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            schedule: ScheduleSpec {
+                trigger: ScheduleTrigger::Cron {
+                    expression: "@daily".into(),
+                },
+                timezone: "UTC".into(),
+                jitter_secs: 0,
+                natural_language_hint: None,
+            },
+            target: ScheduledTaskSpec::Task {
+                task_payload_json: audit_log_reap_build_payload(90),
+            },
+            concurrency_policy: ConcurrencyPolicy::Forbid,
+            misfire_policy: MisfirePolicy::RunOnce,
+            history_retention: HistoryRetention::default(),
+            next_fire_at: None,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let run = ScheduledTaskRun {
+            id: "run".into(),
+            scheduled_task_id: "stk".into(),
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            fire_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            state: ah_domain_types::scheduled_task::RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            failure_reason: None,
+            metadata_json: None,
+            created_at: Utc::now(),
+        };
+        let outcome = handler
+            .try_handle(&task, &run, &audit_log_reap_build_payload(90))
+            .await
+            .expect("handle ok");
+        let SystemTaskOutcome::Handled { metadata } = outcome else {
+            panic!("expected Handled");
+        };
+        let meta = metadata.expect("metadata");
+        assert_eq!(meta["kind"], "system.audit_log_reap");
+        // Without any agents seeded the sweep visits zero rows but is
+        // still a successful no-op.
+        assert_eq!(meta["agents_visited"], 0);
+    }
+
+    #[tokio::test]
+    async fn audit_log_reaper_handler_passes_through_non_sentinel_payload() {
+        let (pool, _td) = setup_pool().await;
+        let handler = AuditLogReapHandler::new(pool.clone());
+        let task = ScheduledTask {
+            id: "stk".into(),
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            name: "user".into(),
+            description: None,
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            schedule: ScheduleSpec {
+                trigger: ScheduleTrigger::Cron {
+                    expression: "0 0 * * *".into(),
+                },
+                timezone: "UTC".into(),
+                jitter_secs: 0,
+                natural_language_hint: None,
+            },
+            target: ScheduledTaskSpec::Task {
+                task_payload_json: serde_json::json!({"kind": "user.task"}),
+            },
+            concurrency_policy: ConcurrencyPolicy::Allow,
+            misfire_policy: MisfirePolicy::RunOnce,
+            history_retention: HistoryRetention::default(),
+            next_fire_at: None,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let run = ScheduledTaskRun {
+            id: "run".into(),
+            scheduled_task_id: "stk".into(),
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            fire_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            state: ah_domain_types::scheduled_task::RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            failure_reason: None,
+            metadata_json: None,
+            created_at: Utc::now(),
+        };
+        let outcome = handler
+            .try_handle(&task, &run, &serde_json::json!({"kind": "user.task"}))
+            .await
+            .expect("handle ok");
+        assert!(matches!(outcome, SystemTaskOutcome::NotHandled));
+    }
+}

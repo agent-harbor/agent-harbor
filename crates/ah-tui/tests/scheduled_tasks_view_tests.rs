@@ -15,10 +15,13 @@
 //! trait; the test wires a [`MockScheduledTasksApi`] that captures
 //! every call so a single test can verify the entire key-to-REST map.
 
+mod common;
+
 use ah_tui::scheduled_tasks::{
     ScheduledTaskAction, ScheduledTaskRow, ScheduledTasksApi, dispatch_action, key_to_action,
     render_list, stubs::MockScheduledTasksApi,
 };
+use ah_tui::view_model::ModalState;
 use ratatui::{buffer::Buffer, layout::Rect};
 use std::sync::Arc;
 
@@ -123,4 +126,123 @@ async fn tui_scheduled_tasks_view_pause_resume_trigger() {
         dump.contains("Paused"),
         "Paused status badge must render\n{dump}"
     );
+}
+
+// =====================================================================
+// Wave D: dashboard menu adoption coverage
+// =====================================================================
+//
+// The view module above ships in isolation; Wave D wires it into the
+// main dashboard's `ModalState` dispatch.  The tests below exercise
+// the public API the dashboard offers for opening / refreshing the
+// view + routing keys to the existing
+// [`crate::scheduled_tasks::dispatch_action`] flow.
+
+#[test]
+fn dashboard_menu_includes_scheduled_tasks() {
+    let mut vm = common::build_view_model();
+    // No modal active on a freshly-built ViewModel.
+    assert_eq!(vm.modal_state, ModalState::None);
+
+    // Open the Scheduled Tasks view with two seeded rows.
+    vm.open_scheduled_tasks(rows());
+
+    // Modal state flipped + the public accessors expose the row list.
+    assert_eq!(vm.modal_state, ModalState::ScheduledTasks);
+    assert_eq!(vm.scheduled_tasks_row_count(), Some(2));
+    let first = vm.scheduled_tasks_selected_row().expect("selected row");
+    assert_eq!(first.id, "stk-hourly");
+
+    // The footer-shortcut catalog must include the dismiss-overlay
+    // action so operators can leave the view.  Other modal states
+    // share the same Escape mapping; we assert the Scheduled Tasks
+    // route does not regress.
+    let dismiss_present = vm.footer.shortcuts.iter().any(|s| {
+        matches!(
+            s.operation,
+            ah_tui::settings::KeyboardOperation::DismissOverlay
+        )
+    });
+    assert!(
+        dismiss_present,
+        "ScheduledTasks footer must include DismissOverlay\nfooter={:?}",
+        vm.footer.shortcuts
+    );
+}
+
+#[test]
+fn dashboard_scheduled_tasks_key_dispatch_routes_to_action_enum() {
+    let mut vm = common::build_view_model();
+    vm.open_scheduled_tasks(rows());
+    // The highlighted row id is the first one in the snapshot.
+    let highlighted_id = vm.scheduled_tasks_selected_row().expect("selected row").id.clone();
+
+    // p -> Pause(highlighted_id) — the dashboard adoption reuses
+    // the existing `key_to_action` mapper.
+    assert_eq!(
+        vm.scheduled_tasks_key_to_action('p'),
+        Some(ScheduledTaskAction::Pause(highlighted_id.clone()))
+    );
+    assert_eq!(
+        vm.scheduled_tasks_key_to_action('r'),
+        Some(ScheduledTaskAction::Resume(highlighted_id.clone()))
+    );
+    assert_eq!(
+        vm.scheduled_tasks_key_to_action('t'),
+        Some(ScheduledTaskAction::Trigger(highlighted_id.clone()))
+    );
+    assert_eq!(
+        vm.scheduled_tasks_key_to_action('d'),
+        Some(ScheduledTaskAction::Delete(highlighted_id))
+    );
+
+    // Outside the ScheduledTasks modal the key dispatcher returns
+    // None so global handlers still see those keys.
+    vm.modal_state = ModalState::None;
+    assert_eq!(vm.scheduled_tasks_key_to_action('p'), None);
+}
+
+#[test]
+fn dashboard_scheduled_tasks_select_delta_moves_cursor() {
+    let mut vm = common::build_view_model();
+    vm.open_scheduled_tasks(rows());
+    assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-hourly");
+
+    vm.scheduled_tasks_select_delta(1);
+    assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-nightly");
+
+    // Wrap around back to the head.
+    vm.scheduled_tasks_select_delta(1);
+    assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-hourly");
+
+    // Backwards from the head wraps to the tail.
+    vm.scheduled_tasks_select_delta(-1);
+    assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-nightly");
+}
+
+#[test]
+fn dashboard_set_scheduled_tasks_rows_preserves_selection_when_possible() {
+    let mut vm = common::build_view_model();
+    vm.open_scheduled_tasks(rows());
+    vm.scheduled_tasks_select_delta(1); // select stk-nightly
+
+    // Refresh with a new snapshot that still contains stk-nightly.
+    let mut new_rows = rows();
+    new_rows.reverse(); // index 0 is now stk-nightly
+    vm.set_scheduled_tasks_rows(new_rows);
+
+    // Selection cursor moved to track the id, not the index.
+    assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-nightly");
+
+    // Now drop that row from the snapshot — selection falls back to 0.
+    let trimmed = vec![ScheduledTaskRow {
+        id: "stk-other".to_string(),
+        name: "other".to_string(),
+        status: "Enabled".to_string(),
+        next_fire_at: None,
+        last_fire_at: None,
+        last_run_state: None,
+    }];
+    vm.set_scheduled_tasks_rows(trimmed);
+    assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-other");
 }

@@ -285,12 +285,34 @@ impl Server {
         // gracefully on SIGTERM (per the S.4 follow-on -- previously
         // this sender was dropped at boot, relying on the tokio
         // runtime tear-down to abort the spawned Runner).
+        // Phase F.13 follow-on (Wave D): seed the canonical audit-log
+        // reaper scheduled task before constructing the Runner so the
+        // dispatcher's SystemTaskHandler short-circuit kicks in on the
+        // first daily fire.  Idempotent on restart.
+        if let Err(err) = crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
+            state.db.pool(),
+            crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "audit-log reaper seeding failed; daily sweep will not run until resolved");
+        }
+
         let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
             let pool = state.db.pool().clone();
+            // Phase F.13: attach the system-task handler so the
+            // dispatcher routes audit-log-reap sentinel payloads to the
+            // in-process reaper instead of POSTing to /api/v1/tasks.
+            let system_task_handler: std::sync::Arc<
+                dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
+            > = std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            );
             let dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
                 format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
                 None,
-            );
+            )
+            .with_system_task_handler(system_task_handler);
             let clock = ah_scheduled_tasks_runtime::SystemClock::new();
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),

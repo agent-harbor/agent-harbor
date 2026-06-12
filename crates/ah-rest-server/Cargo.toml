@@ -213,6 +213,16 @@ uuid = { workspace = true }
 # Validation
 validator = { workspace = true }
 
+# sqlx AnyPool reference for the F.13 audit-log reaper system-task
+# handler.  The handler takes a pool reference so it can call into
+# `ah_local_db::ScheduledTasksStore` + the reaper helper without
+# importing the binary's full Database wrapper.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "any",
+] }
+
 [dev-dependencies]
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }

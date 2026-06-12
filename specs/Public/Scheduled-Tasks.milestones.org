@@ -1175,8 +1175,29 @@
       browser-session pass that covers the Scheduled Tasks page.
 
     - WebUI dashboard "Scheduled Tasks" page (list + detail with
-      pause / resume / trigger / cancel-run controls).  Same
-      browser-session constraint; backend REST surface is complete.
+      pause / resume / trigger / cancel-run controls) [SHIPPED]:
+      Wave D of S.8 (June 2026) closed this entry.  The list page
+      lives at =/scheduled-tasks= and the detail page at
+      =/scheduled-tasks/:id=; both are driven by pure ViewModels
+      ([[file:../../webui/shared/src/viewmodel/scheduled-tasks-list-vm.ts][ScheduledTasksListVM]],
+      [[file:../../webui/shared/src/viewmodel/scheduled-task-detail-vm.ts][ScheduledTaskDetailVM]])
+      that wrap the extended
+      [[file:../../webui/shared/src/services/scheduled-tasks-client.ts][ScheduledTasksClient]]
+      surface (=listScheduledTasks=, =getScheduledTask=, =listRuns=,
+      =pauseScheduledTask=, =resumeScheduledTask=,
+      =triggerScheduledTask=, =deleteScheduledTask=, =cancelRun=).
+      Components ([[file:../../webui/shared/src/components/scheduled-tasks/ScheduledTasksList.tsx][ScheduledTasksList]],
+      [[file:../../webui/shared/src/components/scheduled-tasks/ScheduledTaskDetail.tsx][ScheduledTaskDetail]])
+      carry the =data-testid= attributes the eventual Playwright
+      pass keys on (=scheduled-tasks-list=,
+      =scheduled-task-row-{id}=, =pause-button-{id}=,
+      =resume-button-{id}=, =trigger-button-{id}=,
+      =delete-button-{id}=, =scheduled-task-detail=,
+      =run-history-panel=,
+      =scheduled-task-cancel-run-{run_id}=).  Vitest cases in
+      =webui/app/src/viewmodel/__tests__/scheduled-tasks-list-vm.test.ts=
+      and =scheduled-task-detail-vm.test.ts= drive 15 assertions
+      end-to-end against a mocked client.
 
     - Notification Routing wire for ScheduledTaskFailed.  The
       Runner emits a structured tracing event today when
@@ -1186,10 +1207,45 @@
       =specs/Public/Notification-Routing.md= §"Synthetic events".
 
     - Dashboard wiring of the TUI Scheduled Tasks view into the
-      main menu.  The view module + tests (=crates/ah-tui/src/
-      scheduled_tasks.rs=) ship in this milestone; the existing
-      dashboard's view-model + key-dispatch layer adopts them in
-      a follow-up without further runtime / REST changes.
+      main menu [SHIPPED]: Wave D of S.8 (June 2026) closed this
+      entry.  The =ModalState= enum gained a =ScheduledTasks=
+      variant; the dashboard ViewModel
+      ([[file:../../crates/ah-tui/src/view_model/agents_selector_model.rs][open_scheduled_tasks / set_scheduled_tasks_rows /
+      scheduled_tasks_key_to_action / scheduled_tasks_select_delta]])
+      exposes a small Wave-D-specific surface that delegates to the
+      existing [[file:../../crates/ah-tui/src/scheduled_tasks.rs][scheduled_tasks]] module's pure render helpers + key
+      mapper.  The modal renderer in
+      [[file:../../crates/ah-tui/src/view/modals.rs][view/modals.rs]] paints the list + help footer when
+      =ModalState::ScheduledTasks= is active; the dashboard's
+      footer-shortcut catalog gained an entry surfacing
+      DismissOverlay + navigation keys for the view.  Coverage:
+      =dashboard_menu_includes_scheduled_tasks=,
+      =dashboard_scheduled_tasks_key_dispatch_routes_to_action_enum=,
+      =dashboard_scheduled_tasks_select_delta_moves_cursor=,
+      =dashboard_set_scheduled_tasks_rows_preserves_selection_when_possible=
+      (integration: =crates/ah-tui/tests/scheduled_tasks_view_tests.rs=).
+
+    - F.13 cost-budget daily audit-log reaper cron [SHIPPED]:
+      Wave D of S.8 (June 2026) closed the F.13 deferred-cron entry
+      by following the "system-task sentinel" convention introduced
+      here.  Rather than adding a new =ScheduledTaskSpec= variant,
+      the reaper is registered as a regular =Task=-typed scheduled
+      task whose =task_payload_json= carries a sentinel
+      ={"kind": "system.audit_log_reap", "retention_days": 90}=.
+      The Phase S
+      [[file:../../crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs][RestFireDispatcher]] grew a new
+      =SystemTaskHandler= trait + =with_system_task_handler=
+      attachment point; the REST server installs an
+      [[file:../../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][AuditLogReapHandler]] that recognises the sentinel and
+      runs the reaper in-process via
+      [[file:../../crates/ah-delegated-agent-session/src/audit_log_reaper.rs][audit_log_reap_run_for_tenant]] (which loops the
+      tenant's agents and calls the F.13 store-layer helper).
+      The canonical row is seeded at server startup via
+      [[file:../../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][ensure_audit_log_reap_seeded]]; idempotent on restart
+      via the fixed id =system-audit-log-reap-daily=.  This
+      convention is open-ended: future system tasks register the
+      same way (sentinel payload kind + handler match), avoiding
+      schema churn on the =ScheduledTaskSpec= enum.
 
 * References
 - [[file:Scheduled-Tasks.md][Scheduled Tasks]]

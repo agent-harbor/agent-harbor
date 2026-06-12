@@ -39,6 +39,57 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------
+// SystemTaskHandler — pluggable in-process handler for sentinel payloads
+// ---------------------------------------------------------------------
+
+/// Pluggable trait the [`RestFireDispatcher`] consults BEFORE posting
+/// a `ScheduledTaskSpec::Task` fire to `/api/v1/tasks`.
+///
+/// This is how Phase F.13 wires the audit-log daily reaper without
+/// adding a heavyweight `SystemMaintenance` variant to
+/// [`ScheduledTaskSpec`].  The reaper is registered as a regular
+/// `Task`-typed scheduled task whose `task_payload_json` carries a
+/// sentinel `{"kind": "system.audit_log_reap", ...}`.  The REST
+/// server installs a [`SystemTaskHandler`] that recognises the
+/// sentinel and runs the reaper in-process; for every other payload
+/// the handler returns [`SystemTaskOutcome::NotHandled`] and the
+/// dispatcher falls back to the regular REST round-trip.
+///
+/// Multiple sentinel kinds can be multiplexed through a single
+/// handler implementation (one match per kind).  System tasks have no
+/// downstream `target_task_id`, so the
+/// [`SystemTaskOutcome::Handled`] outcome only carries an optional
+/// metadata bag for the run row.
+#[async_trait]
+pub trait SystemTaskHandler: Send + Sync + 'static {
+    /// Inspect `task_payload_json` and decide whether this handler
+    /// owns the payload.  Implementations MUST be cheap to call —
+    /// the dispatcher invokes this on every `Task`-variant fire.
+    async fn try_handle(
+        &self,
+        task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+        task_payload_json: &serde_json::Value,
+    ) -> Result<SystemTaskOutcome, DispatchError>;
+}
+
+/// Result of a [`SystemTaskHandler::try_handle`] call.
+#[derive(Debug, Clone, Default)]
+pub enum SystemTaskOutcome {
+    /// The payload was not a system-task sentinel; the dispatcher
+    /// should fall back to the regular REST dispatch.
+    #[default]
+    NotHandled,
+    /// The handler owned the payload and finished the dispatch
+    /// in-process.  The optional metadata bag is round-tripped onto
+    /// the run row.
+    Handled {
+        /// Optional metadata to persist on the run row.
+        metadata: Option<serde_json::Value>,
+    },
+}
+
+// ---------------------------------------------------------------------
 // DispatchOutcome
 // ---------------------------------------------------------------------
 
@@ -184,6 +235,14 @@ pub struct RestFireDispatcher {
     /// configured to accept localhost-originated requests without a
     /// token (the typical dev / single-host deployment).
     bearer_token: Option<Arc<String>>,
+
+    /// Optional in-process handler consulted before the regular REST
+    /// dispatch for [`ScheduledTaskSpec::Task`] variants.  When the
+    /// handler returns [`SystemTaskOutcome::Handled`], the dispatcher
+    /// short-circuits the round-trip.  Used by F.13's audit-log
+    /// daily reaper (see
+    /// `ah_delegated_agent_session::audit_log_reaper`).
+    system_task_handler: Option<Arc<dyn SystemTaskHandler>>,
 }
 
 impl RestFireDispatcher {
@@ -197,6 +256,7 @@ impl RestFireDispatcher {
             base_url: Arc::new(base_url.into()),
             http_client: reqwest::Client::new(),
             bearer_token: bearer_token.map(Arc::new),
+            system_task_handler: None,
         }
     }
 
@@ -212,7 +272,19 @@ impl RestFireDispatcher {
             base_url: Arc::new(base_url.into()),
             http_client: client,
             bearer_token: bearer_token.map(Arc::new),
+            system_task_handler: None,
         }
+    }
+
+    /// Attach a [`SystemTaskHandler`] that gets first crack at every
+    /// `ScheduledTaskSpec::Task` fire.  When the handler returns
+    /// [`SystemTaskOutcome::Handled`] the dispatcher short-circuits
+    /// the REST round-trip.  Used by the REST server boot path to
+    /// install the F.13 audit-log reaper handler.
+    #[must_use]
+    pub fn with_system_task_handler(mut self, handler: Arc<dyn SystemTaskHandler>) -> Self {
+        self.system_task_handler = Some(handler);
+        self
     }
 
     fn attach_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -332,10 +404,28 @@ impl FireDispatcher for RestFireDispatcher {
     async fn dispatch(
         &self,
         task: &ScheduledTask,
-        _run: &ScheduledTaskRun,
+        run: &ScheduledTaskRun,
     ) -> Result<DispatchOutcome, DispatchError> {
         match &task.target {
             ScheduledTaskSpec::Task { task_payload_json } => {
+                // F.13 / Phase S system-task short-circuit: when a
+                // SystemTaskHandler is installed and recognises the
+                // payload as a sentinel (e.g.
+                // `{"kind": "system.audit_log_reap"}`), the handler
+                // runs in-process and the dispatcher skips the
+                // /api/v1/tasks round-trip.
+                if let Some(handler) = self.system_task_handler.as_ref() {
+                    match handler.try_handle(task, run, task_payload_json).await? {
+                        SystemTaskOutcome::Handled { metadata } => {
+                            return Ok(DispatchOutcome {
+                                target_session_id: None,
+                                target_task_id: None,
+                                metadata,
+                            });
+                        }
+                        SystemTaskOutcome::NotHandled => {}
+                    }
+                }
                 self.dispatch_task(task_payload_json).await
             }
             ScheduledTaskSpec::DelegatedAgentInbound {
@@ -400,5 +490,141 @@ mod tests {
     #[test]
     fn rest_fire_dispatcher_can_be_constructed_without_token() {
         let _ = RestFireDispatcher::new("http://127.0.0.1:8080/api/v1", None);
+    }
+
+    // ---------------------------------------------------------------------
+    // SystemTaskHandler integration tests
+    // ---------------------------------------------------------------------
+
+    use ah_domain_types::scheduled_task::{
+        ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec,
+        ScheduleTrigger, ScheduledTaskStatus,
+    };
+    use chrono::Utc;
+    use std::sync::Mutex;
+
+    /// Test stub that returns `Handled` for any payload whose
+    /// `kind` field equals the configured sentinel.  Records every
+    /// `try_handle` call into a public `Vec` so the test can assert
+    /// the dispatcher delegated to it.
+    struct StubSystemTaskHandler {
+        sentinel: &'static str,
+        calls: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait]
+    impl SystemTaskHandler for StubSystemTaskHandler {
+        async fn try_handle(
+            &self,
+            _task: &ScheduledTask,
+            _run: &ScheduledTaskRun,
+            payload: &serde_json::Value,
+        ) -> Result<SystemTaskOutcome, DispatchError> {
+            self.calls.lock().unwrap().push(payload.clone());
+            let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == self.sentinel {
+                Ok(SystemTaskOutcome::Handled {
+                    metadata: Some(serde_json::json!({"reaped": true})),
+                })
+            } else {
+                Ok(SystemTaskOutcome::NotHandled)
+            }
+        }
+    }
+
+    fn make_task(payload: serde_json::Value) -> ScheduledTask {
+        ScheduledTask {
+            id: "stk-test".into(),
+            tenant_id: "t-test".into(),
+            name: "test".into(),
+            description: None,
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            schedule: ScheduleSpec {
+                trigger: ScheduleTrigger::Interval {
+                    every_secs: 60,
+                    anchor_at: None,
+                },
+                timezone: "UTC".into(),
+                jitter_secs: 0,
+                natural_language_hint: None,
+            },
+            target: ScheduledTaskSpec::Task {
+                task_payload_json: payload,
+            },
+            concurrency_policy: ConcurrencyPolicy::Allow,
+            misfire_policy: MisfirePolicy::RunOnce,
+            history_retention: HistoryRetention::default(),
+            next_fire_at: None,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn make_run() -> ScheduledTaskRun {
+        ScheduledTaskRun {
+            id: "run-test".into(),
+            scheduled_task_id: "stk-test".into(),
+            tenant_id: "t-test".into(),
+            fire_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            state: RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            failure_reason: None,
+            metadata_json: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_log_reaper_sentinel_dispatches_to_in_process_reaper_not_rest() {
+        // RestFireDispatcher points at a base URL that is intentionally
+        // unreachable.  When the handler claims the payload, the
+        // dispatcher MUST NOT touch the network.
+        let handler = Arc::new(StubSystemTaskHandler {
+            sentinel: "system.audit_log_reap",
+            calls: Mutex::new(Vec::new()),
+        });
+        let dispatcher = RestFireDispatcher::new("http://127.0.0.1:1/api/v1", None)
+            .with_system_task_handler(handler.clone() as Arc<dyn SystemTaskHandler>);
+        let task = make_task(serde_json::json!({
+            "kind": "system.audit_log_reap",
+            "retention_days": 90,
+        }));
+        let run = make_run();
+        let outcome = dispatcher.dispatch(&task, &run).await.expect("handler short-circuit");
+        assert_eq!(handler.calls.lock().unwrap().len(), 1);
+        assert_eq!(outcome.metadata.unwrap()["reaped"], true);
+        assert!(outcome.target_task_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_sentinel_task_payload_falls_through_to_rest() {
+        // When the handler returns NotHandled, the dispatcher tries
+        // the REST round-trip.  Point at an unreachable URL so the
+        // fallback path is observable as a Transport error.
+        let handler = Arc::new(StubSystemTaskHandler {
+            sentinel: "system.audit_log_reap",
+            calls: Mutex::new(Vec::new()),
+        });
+        let dispatcher = RestFireDispatcher::new("http://127.0.0.1:1/api/v1", None)
+            .with_system_task_handler(handler.clone() as Arc<dyn SystemTaskHandler>);
+        let task = make_task(serde_json::json!({"kind": "user.task"}));
+        let run = make_run();
+        let result = dispatcher.dispatch(&task, &run).await;
+        // Either way, the handler must have been consulted.
+        assert_eq!(handler.calls.lock().unwrap().len(), 1);
+        // And the dispatcher must have fallen through to the REST
+        // path (which fails because the URL is unreachable).
+        assert!(matches!(result, Err(DispatchError::Transport(_))));
     }
 }
