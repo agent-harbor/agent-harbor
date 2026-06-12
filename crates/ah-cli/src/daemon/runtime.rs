@@ -639,6 +639,41 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
     info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
 
+    // SC2 (B): write a backward-compat shim at the legacy
+    // `daemon.pid` location so pre-SC2 clients that hard-coded the
+    // path keep working. We only do this when the active PID file
+    // happens to be the new SC2 default location (i.e. the caller did
+    // not pass `--pid-file <custom>`). The shim is a regular file
+    // copy of the PID-file contents rather than a symlink so JSON
+    // readers that do not follow symlinks (e.g. some serde paths in
+    // older Windows clients) still see the data; the file is
+    // refreshed atomically every time the new PID file is written and
+    // removed on graceful shutdown.
+    let legacy_pid_path = ah_daemon::paths::legacy_default_pid_file_path();
+    let legacy_shim_written = if pid_file_path == ah_daemon::paths::default_pid_file_path()
+        && legacy_pid_path != pid_file_path
+    {
+        match write_pid_file_atomic(&legacy_pid_path, &contents) {
+            Ok(()) => {
+                info!(
+                    path = %legacy_pid_path.display(),
+                    "wrote legacy daemon.pid backward-compat shim"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    path = %legacy_pid_path.display(),
+                    error = %err,
+                    "failed to write legacy daemon.pid shim; old clients may fail discovery"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     // Install the PID-file cleanup guard only AFTER the PID file was
     // successfully written; otherwise a write failure would still leave
     // the guard trying to unlink a non-existent file (harmless, just
@@ -651,6 +686,21 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
     });
+    let legacy_cleanup = if legacy_shim_written {
+        Some(scopeguard::guard(legacy_pid_path.clone(), |p| {
+            if let Err(err) = fs::remove_file(&p) {
+                if err.kind() != ErrorKind::NotFound {
+                    warn!(
+                        path = %p.display(),
+                        error = %err,
+                        "failed to remove legacy daemon.pid shim"
+                    );
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     // Legacy `webui.pid` shim — only when REST is enabled, per the spec
     // (no shim should exist if no REST endpoint is being advertised).
@@ -728,6 +778,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     }
 
     drop(webui_cleanup);
+    drop(legacy_cleanup);
     drop(cleanup);
     result
 }

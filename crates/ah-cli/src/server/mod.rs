@@ -97,7 +97,15 @@ impl ServerArgs {
 /// per-mode hidden access-point alias (`ah agent access-point`) does
 /// NOT call this helper, so its existing fleet-less behavior is
 /// unchanged.
+///
+/// SC2 (B): the auto-daemonization spawner invokes
+/// `ah server start --no-access-point-loop` and explicitly does NOT
+/// want the fleet QUIC listener; that path skips the default to keep
+/// the spawned process identical to the legacy `ah daemon serve`.
 fn apply_server_start_defaults(mut args: AccessPointArgs) -> AccessPointArgs {
+    if args.no_access_point_loop {
+        return args;
+    }
     if args.fleet_listen.is_none() {
         // 127.0.0.1:0 lets the OS pick a free port. Production
         // deployments that want a stable fleet address still pass

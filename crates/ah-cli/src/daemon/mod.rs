@@ -109,6 +109,26 @@ pub fn resolve_pid_file_path(override_path: Option<&Path>) -> PathBuf {
     ah_daemon::paths::default_pid_file_path()
 }
 
+/// SC2 (B) discovery helper: prefer the new `server.pid` location;
+/// fall back to the legacy `daemon.pid` location when only that
+/// exists. Either path is honored via `AH_DAEMON_PID_FILE` so test
+/// setups (and the auto-daemonization spawner that forwards env vars
+/// from caller to child) keep working unchanged.
+pub fn resolve_active_pid_file_path() -> PathBuf {
+    if let Ok(p) = std::env::var("AH_DAEMON_PID_FILE") {
+        return PathBuf::from(p);
+    }
+    let new_path = ah_daemon::paths::default_pid_file_path();
+    if new_path.exists() {
+        return new_path;
+    }
+    let legacy = ah_daemon::paths::legacy_default_pid_file_path();
+    if legacy.exists() {
+        return legacy;
+    }
+    new_path
+}
+
 /// Resolve the control socket path: explicit override > `AH_DAEMON_CONTROL_SOCK`
 /// env > platform default.
 pub fn resolve_control_socket_path(override_path: Option<&Path>) -> PathBuf {

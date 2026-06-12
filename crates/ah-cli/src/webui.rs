@@ -23,7 +23,7 @@ use ah_daemon::client::EnsureDaemonOptions;
 use ah_daemon::pidfile::read_pid_file;
 use ah_logging::get_standard_log_path_for_component;
 
-use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
+use crate::daemon::{resolve_active_pid_file_path, resolve_control_socket_path};
 
 /// Arguments for the `ah webui` subcommand.
 #[derive(Args, Debug, Clone)]
@@ -51,7 +51,10 @@ impl WebuiArgs {
 
 /// Test-friendly entry that writes the URL to a caller-provided sink.
 pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<()> {
-    let pid_file_path = resolve_pid_file_path(None);
+    // SC2 (B): the default PID file is now `server.pid`; if a pre-SC2
+    // daemon left its `daemon.pid` behind we still want to discover it
+    // for the duration of the migration window.
+    let pid_file_path = resolve_active_pid_file_path();
     let control_sock_path = resolve_control_socket_path(None);
 
     let exe = std::env::current_exe().context("locating current executable")?;
@@ -60,13 +63,20 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         let _ = std::fs::create_dir_all(parent);
     }
 
+    // SC2 (B): the spawned process is now `ah server start --no-access-point-loop`
+    // (the unified server WITHOUT the access-point ACP loop, which is
+    // exactly what the legacy `ah daemon serve` payload covered).
+    // `ah daemon serve` itself is a deprecation alias for the same
+    // path — see Commit C — but we prefer the canonical name in the
+    // spawn argv so logs and process listings make it obvious which
+    // command is responsible.
     let spawn_args: Vec<std::ffi::OsString> = vec![
         exe.into(),
         "--log-file".into(),
         log_file.into(),
-        "daemon".into(),
-        "serve".into(),
-        "--daemon-child".into(),
+        "server".into(),
+        "start".into(),
+        "--no-access-point-loop".into(),
     ];
 
     let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
@@ -94,6 +104,13 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         .await
         .context("ensuring unified daemon is running")?;
     drop(stream);
+
+    // Re-resolve after `ensure_daemon_running` returns, since the
+    // spawned `ah server start` writes to `server.pid` first; the
+    // legacy `daemon.pid` shim is written immediately after, but our
+    // initial `resolve_active_pid_file_path` may have picked the
+    // legacy path if a stale `daemon.pid` was on disk at startup.
+    let pid_file_path = resolve_active_pid_file_path();
 
     let pid = read_pid_file(&pid_file_path)
         .with_context(|| format!("reading PID file {}", pid_file_path.display()))?;

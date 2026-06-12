@@ -1319,6 +1319,36 @@ pub struct AccessPointArgs {
     /// process.
     #[arg(long = "no-rest", hide = true)]
     pub no_rest: bool,
+
+    /// Skip the access-point ACP+fleet listener loops; run only the
+    /// unified server (REST + control socket + recording aggregator +
+    /// PID file + the daemon's ACP-bridge socket).
+    ///
+    /// SC2: the auto-daemonization spawn path (`webui`, `tui`, `acp`
+    /// fallbacks) needs the daemon-style services but NOT the
+    /// access-point ACP multi-agent listener (which requires
+    /// `--acp-agent-cmd` or standard agents on PATH). Setting this
+    /// flag makes `ah server start` behave the way the spawned daemon
+    /// used to: REST + control + recording, nothing else.
+    ///
+    /// Hidden because end users always want the full surface; this is
+    /// strictly an internal seam for the spawner.
+    #[arg(long = "no-access-point-loop", hide = true)]
+    pub no_access_point_loop: bool,
+
+    /// Idle-shutdown timer in seconds, forwarded to the unified
+    /// server's accept loop (matches `ah daemon serve --idle-timeout`).
+    /// Hidden — only the auto-daemonization spawner sets this; end
+    /// users hit the 24-hour default.
+    #[arg(long = "idle-timeout", default_value = "86400", hide = true)]
+    pub idle_timeout: u64,
+
+    /// Upstream URL the daemon's ACP gateway forwards to when
+    /// `--no-access-point-loop` is set (matches
+    /// `ah daemon serve --remote-server`). Hidden — only the
+    /// auto-daemonization spawner sets this.
+    #[arg(long = "remote-server", hide = true)]
+    pub remote_server: Option<String>,
 }
 
 impl AccessPointArgs {
@@ -1338,6 +1368,20 @@ impl AccessPointArgs {
                 println!("{json}");
             }
             return Ok(());
+        }
+
+        // SC2: when the auto-daemonization spawner invokes us with
+        // `--no-access-point-loop`, run ONLY the unified server
+        // (REST + control socket + recording aggregator + ACP-bridge
+        // socket + PID file). This is the spawn target used by the
+        // legacy `ah daemon serve` flow now that auto-daemonization
+        // routes through `ah server start`.
+        if self.no_access_point_loop {
+            // No shared in-process peer needs the CA in this mode —
+            // pass `None` so the REST stack keeps its existing
+            // fresh-CA-per-process default.
+            let config = self.unified_server_config_for_daemon_mode(None).await?;
+            return crate::daemon::runtime::run_unified_server(config).await;
         }
 
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
@@ -1584,9 +1628,66 @@ impl AccessPointArgs {
             no_rest: self.no_rest,
             webui_pid_file: None,
             recordings_dir: None,
-            remote_server: None,
+            remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: 86_400,
+            idle_timeout_secs: self.idle_timeout,
+            upgrade_from: None,
+            svid_issuer: shared_svid_issuer,
+        })
+    }
+
+    /// Build a [`crate::daemon::runtime::UnifiedServerConfig`] for the
+    /// "daemon-mode" invocation (`--no-access-point-loop`).
+    ///
+    /// This mode matches what `ah daemon serve` used to do: REST +
+    /// control socket + recording aggregator + the daemon's own
+    /// ACP-bridge socket (forwarded to `--remote-server` when set, or
+    /// to the inline ACP gateway otherwise). The access-point ACP
+    /// multi-agent listener and the fleet QUIC service are NOT bound.
+    async fn unified_server_config_for_daemon_mode(
+        &self,
+        shared_svid_issuer: Option<std::sync::Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
+    ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
+        use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
+
+        let pid_file_path = resolve_pid_file_path(None);
+        let control_sock_path = resolve_control_socket_path(None);
+        let task_manager_sock_path = Some(ah_core::task_manager_wire::task_manager_socket_path());
+        // In daemon-mode we DO bind the daemon's own ACP-bridge socket
+        // — that is what `ah daemon serve` always did, and consumers
+        // of the legacy auto-daemonization path expect it to be
+        // present.
+        let acp_sock_path = Some(ah_acp_bridge::default_uds_path());
+
+        let rest_host = if let Ok(s) = std::env::var("AH_REST_HOST") {
+            s.parse::<IpAddr>()
+                .with_context(|| format!("invalid AH_REST_HOST value: {s}"))?
+        } else {
+            self.rest_host
+        };
+        let rest_port_pref = if let Ok(s) = std::env::var("AH_REST_PORT") {
+            s.parse::<u16>().ok()
+        } else {
+            self.rest_port
+        };
+        let target_tokens_per_sec = std::env::var("AH_TARGET_TOKENS_PER_SEC")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        Ok(crate::daemon::runtime::UnifiedServerConfig {
+            pid_file_path,
+            control_sock_path,
+            acp_sock_path,
+            task_manager_sock_path,
+            rest_host,
+            rest_port_pref,
+            no_rest: self.no_rest,
+            webui_pid_file: None,
+            recordings_dir: None,
+            remote_server: self.remote_server.clone(),
+            target_tokens_per_sec,
+            idle_timeout_secs: self.idle_timeout,
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
         })
@@ -3719,6 +3820,9 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            no_access_point_loop: false,
+            idle_timeout: 86_400,
+            remote_server: None,
         };
 
         let result = args.load_fleet_config();
@@ -3753,6 +3857,9 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            no_access_point_loop: false,
+            idle_timeout: 86_400,
+            remote_server: None,
         };
 
         let result = args.load_fleet_config();

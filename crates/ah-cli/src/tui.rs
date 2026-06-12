@@ -2627,7 +2627,19 @@ controlling TTY is available for tmux.",
                 }
             };
 
-            let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
+            // SC2 (B): prefer the new `server.pid` location; fall back to
+            // `daemon.pid` if a pre-SC2 daemon is still running locally.
+            let pid_file_path = if std::env::var_os("AH_DAEMON_PID_FILE").is_some() {
+                ah_daemon::paths::pid_file_path_from_env_or_default()
+            } else {
+                let new_path = ah_daemon::paths::default_pid_file_path();
+                if new_path.exists() {
+                    new_path
+                } else {
+                    let legacy = ah_daemon::paths::legacy_default_pid_file_path();
+                    if legacy.exists() { legacy } else { new_path }
+                }
+            };
             let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
             let exe =
                 std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
@@ -2637,13 +2649,16 @@ controlling TTY is available for tmux.",
             if let Some(parent) = log_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // SC2 (B): spawn via `ah server start --no-access-point-loop`
+            // (the unified server payload; same code as the legacy
+            // `ah daemon serve`, surfaced under the canonical SC2 name).
             let spawn_args: Vec<std::ffi::OsString> = vec![
                 exe.into(),
                 "--log-file".into(),
                 log_file.into(),
-                "daemon".into(),
-                "serve".into(),
-                "--daemon-child".into(),
+                "server".into(),
+                "start".into(),
+                "--no-access-point-loop".into(),
             ];
             let spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 std::env::vars_os().collect();

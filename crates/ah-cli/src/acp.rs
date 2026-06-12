@@ -1083,7 +1083,19 @@ async fn ensure_unified_daemon(
     remote_server: Option<&str>,
     mode: DaemonizeMode,
 ) -> Result<PathBuf> {
-    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
+    // SC2 (B): prefer the new `server.pid` location; fall back to the
+    // legacy `daemon.pid` while migration is in flight.
+    let pid_file_path = if std::env::var_os("AH_DAEMON_PID_FILE").is_some() {
+        ah_daemon::paths::pid_file_path_from_env_or_default()
+    } else {
+        let new_path = ah_daemon::paths::default_pid_file_path();
+        if new_path.exists() {
+            new_path
+        } else {
+            let legacy = ah_daemon::paths::legacy_default_pid_file_path();
+            if legacy.exists() { legacy } else { new_path }
+        }
+    };
     let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
 
     if matches!(mode, DaemonizeMode::Disabled) {
@@ -1096,13 +1108,17 @@ async fn ensure_unified_daemon(
         let _ = std::fs::create_dir_all(parent);
     }
 
+    // SC2 (B): spawn via `ah server start --no-access-point-loop`
+    // (the unified server payload). `ah daemon serve` is now a
+    // deprecation alias (Commit C) for the same path; preferring the
+    // canonical command keeps process listings + logs honest.
     let mut spawn_args: Vec<std::ffi::OsString> = vec![
         exe.into(),
         "--log-file".into(),
         log_file.into(),
-        "daemon".into(),
-        "serve".into(),
-        "--daemon-child".into(),
+        "server".into(),
+        "start".into(),
+        "--no-access-point-loop".into(),
         "--idle-timeout".into(),
         idle_timeout.to_string().into(),
     ];

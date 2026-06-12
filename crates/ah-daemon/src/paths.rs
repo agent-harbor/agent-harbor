@@ -8,17 +8,37 @@
 
 use std::path::{Path, PathBuf};
 
-/// Returns the default path for the unified daemon PID file.
+/// Returns the default path for the unified daemon/server PID file.
 ///
 /// Honors the `AH_HOME` override (placing the file at
-/// `$AH_HOME/daemon.pid`); otherwise falls back to the documented
+/// `$AH_HOME/server.pid`); otherwise falls back to the documented
 /// platform-specific location.
+///
+/// SC2 (B): renamed from `daemon.pid` to `server.pid` to reflect
+/// that the long-lived process is now spawned by `ah server start`.
+/// `legacy_default_pid_file_path` returns the old `daemon.pid` path so
+/// consumers (reader-side helpers in `ah-cli`) can fall through to the
+/// pre-SC2 location during the migration window. The unified server
+/// also creates a symlink at the legacy path → the new path so old
+/// clients keep working unchanged.
 pub fn default_pid_file_path() -> PathBuf {
     if let Ok(ah_home) = std::env::var("AH_HOME") {
-        return PathBuf::from(ah_home).join("daemon.pid");
+        return PathBuf::from(ah_home).join("server.pid");
     }
 
     platform_default_pid_path()
+}
+
+/// Returns the pre-SC2 default PID file path (`<state>/daemon.pid`).
+///
+/// SC2 (B) renamed the PID file to `server.pid`; this helper exists so
+/// reader-side consumers can fall back to the old location while old
+/// daemons may still be running. New writers should NOT use this path.
+pub fn legacy_default_pid_file_path() -> PathBuf {
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        return PathBuf::from(ah_home).join("daemon.pid");
+    }
+    legacy_platform_default_pid_path()
 }
 
 /// Returns the daemon PID file path requested by the client environment.
@@ -34,7 +54,39 @@ pub fn pid_file_path_from_env_or_default() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn platform_default_pid_path() -> PathBuf {
-    // ${XDG_STATE_HOME:-~/.local/state}/agent-harbor/daemon.pid
+    // ${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid
+    let base = std::env::var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local")
+            .join("state")
+    });
+    base.join("agent-harbor").join("server.pid")
+}
+
+#[cfg(target_os = "macos")]
+fn platform_default_pid_path() -> PathBuf {
+    let base = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library")
+        .join("Application Support");
+    base.join("agent-harbor").join("server.pid")
+}
+
+#[cfg(target_os = "windows")]
+fn platform_default_pid_path() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
+    base.join("agent-harbor").join("server.pid")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn platform_default_pid_path() -> PathBuf {
+    let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join(".agent-harbor").join("server.pid")
+}
+
+#[cfg(target_os = "linux")]
+fn legacy_platform_default_pid_path() -> PathBuf {
     let base = std::env::var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -45,7 +97,7 @@ fn platform_default_pid_path() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_default_pid_path() -> PathBuf {
+fn legacy_platform_default_pid_path() -> PathBuf {
     let base = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library")
@@ -54,13 +106,13 @@ fn platform_default_pid_path() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_default_pid_path() -> PathBuf {
+fn legacy_platform_default_pid_path() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
     base.join("agent-harbor").join("daemon.pid")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn platform_default_pid_path() -> PathBuf {
+fn legacy_platform_default_pid_path() -> PathBuf {
     let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join(".agent-harbor").join("daemon.pid")
 }
@@ -127,7 +179,8 @@ pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// AH_HOME override resolves to `$AH_HOME/daemon.pid` on every platform.
+    /// AH_HOME override resolves to `$AH_HOME/server.pid` on every
+    /// platform (SC2 (B): renamed from `daemon.pid`).
     #[test]
     #[serial_test::serial]
     fn ah_home_overrides_pid_path() {
@@ -137,7 +190,9 @@ mod tests {
         std::env::remove_var("AH_DAEMON_PID_FILE");
         std::env::set_var("AH_HOME", dir.path());
         let p = default_pid_file_path();
-        assert_eq!(p, dir.path().join("daemon.pid"));
+        assert_eq!(p, dir.path().join("server.pid"));
+        let legacy = legacy_default_pid_file_path();
+        assert_eq!(legacy, dir.path().join("daemon.pid"));
         match prev {
             Some(v) => std::env::set_var("AH_HOME", v),
             None => std::env::remove_var("AH_HOME"),
