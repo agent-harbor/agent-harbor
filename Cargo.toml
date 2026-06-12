@@ -103,6 +103,8 @@ members = [
   # Agent loop detection for anti-halting system
   "crates/ah-loop-detector",
   "crates/ah-macos-launcher",
+  # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
+  "crates/ah-manager-agent",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",
@@ -326,6 +328,7 @@ ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
+ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }

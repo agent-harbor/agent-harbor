@@ -1043,23 +1043,45 @@
       description: When constructed with .with_wakeup(tx), create() sends a wake-up signal on the channel so the Runner re-polls the row immediately (parity with the REST surface's wake_runner helper).
       status: passing
 
-*** Deferred work
-    - **Manager-agent tool-registry shim.**  S.7 ships the
-      =ScheduledTaskTools= Rust API as a self-contained crate; the
-      thin shim that exposes each method as an addressable tool to
-      the manager-agent LLM runtime is deferred until the
-      manager-agent tool registry crate itself ships.  There is no
-      such crate as of S.7 (the closest equivalents are
-      [[file:../../crates/ah-rest-server/src/handlers/manager_agent.rs][=ah-rest-server::handlers::manager_agent=]]
-      for prompt building and
-      [[file:../../crates/ah-delegated-agent-session/src/tool_gateway.rs][=ah-delegated-agent-session::tool_gateway=]]
-      for the delegated-agent tool surface — neither is the
-      registration target the spec's "Manager-Agent tool surface"
-      section asks for).  The registration shim should be a thin
-      adapter that maps each tool name to the matching
-      =ScheduledTaskTools= method, with parameter / return marshalling
-      handled by the registry framework itself — no business logic
-      lives outside this crate.
+*** Deferred work (Wave-E closed the manager-agent registration shim, June 2026)
+    - **Manager-agent tool-registry shim** [SHIPPED]: Wave E of the
+      post-Phase-S follow-on (June 2026) closed this entry.  The
+      missing piece was the manager-agent tool runtime crate itself;
+      that crate now lives at
+      [[file:../../crates/ah-manager-agent/src/lib.rs][=ah-manager-agent=]]
+      (carrying the [[file:../../crates/ah-manager-agent/src/lib.rs][=Tool= trait, =ToolContext=,
+      =ManagerAgentToolRegistry=]] surface).  The companion shim that
+      registers every =manager.scheduled_task.*= tool against a
+      [[file:../../crates/ah-manager-agent/src/lib.rs][=ManagerAgentToolRegistry=]]
+      lives at
+      [[file:../../crates/ah-scheduled-tasks-tools/src/manager_shim.rs][=ah-scheduled-tasks-tools::manager_shim=]].
+      The shim exposes one [[file:../../crates/ah-manager-agent/src/lib.rs][=Tool=]] implementation per
+      method on [[file:../../crates/ah-scheduled-tasks-tools/src/lib.rs][=ScheduledTaskTools=]] plus a
+      [[file:../../crates/ah-scheduled-tasks-tools/src/manager_shim.rs][=register_all=]] helper that wires every tool into the registry
+      in one call; the shim contains no business logic (parameter +
+      return marshalling only).  Verification:
+      =registry_dispatch_routes_by_name=,
+      =registry_unknown_tool_returns_error=,
+      =registry_descriptors_lists_all_registered_tools=,
+      =registry_context_carries_optional_fields=,
+      =registry_propagates_tool_errors=,
+      =registry_context_accepts_notification_router=
+      ([[file:../../crates/ah-manager-agent/tests/registry_integration.rs][=crates/ah-manager-agent/tests/registry_integration.rs=]]);
+      =manager_create_tool_dispatches_to_underlying_api=,
+      =manager_list_tool_returns_descriptors_after_create=,
+      =manager_show_tool_bundles_config_and_recent_runs=,
+      =manager_pause_tool_flips_status=,
+      =manager_resume_tool_recomputes_next_fire_at=,
+      =manager_trigger_tool_inserts_pending_run=,
+      =manager_delete_tool_soft_deletes=,
+      =manager_show_runs_tool_paginates=,
+      =manager_cancel_run_tool_idempotent_on_terminal=,
+      =manager_parse_natural_tool_translates_phrase=,
+      =manager_update_tool_patches_in_place=,
+      =tools_registered_via_register_all_have_correct_names=,
+      =manager_show_unknown_id_returns_not_found=,
+      =manager_create_with_empty_name_returns_invalid_input=
+      ([[file:../../crates/ah-scheduled-tasks-tools/tests/manager_shim_integration.rs][=crates/ah-scheduled-tasks-tools/tests/manager_shim_integration.rs=]]).
 
 ** S.8: WebUI + TUI integration
    :PROPERTIES:

@@ -48,6 +48,8 @@
 //! | `manager.scheduled_task.cancel_run`   | [`ScheduledTaskTools::cancel_run`]   |
 //! | `manager.scheduled_task.parse_natural`| [`ScheduledTaskTools::parse_natural`]|
 
+pub mod manager_shim;
+
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
     ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus, TenantId,

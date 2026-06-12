@@ -13,7 +13,9 @@ repository.workspace = true
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
+ah-manager-agent = { workspace = true }
 ah-scheduled-tasks-parser = { workspace = true }
+async-trait = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

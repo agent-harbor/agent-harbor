@@ -933,6 +933,16 @@ These keep manager-agent prompts simple: the manager can author + run
 a marketing agent in a handful of chat turns without needing to
 construct workspace-template JSON by hand.
 
+The manager-agent tool runtime (the registry that holds the
+`manager.*` tools the LLM can call) lives in the in-tree
+`ah-manager-agent` crate. It exposes a `Tool` trait, a
+`ToolContext` carrying per-call state (tenant id, optional acting
+user, db pool, optional `NotificationRouter`), and a
+`ManagerAgentToolRegistry` that dispatches by name. Subsystems
+register their own tool families against this registry — see
+`ah-scheduled-tasks-tools::manager_shim::register_all` for the
+`manager.scheduled_task.*` family bridge.
+
 ## Database schema
 
 ```sql

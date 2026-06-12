@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-manager-agent"
+description = "Manager-agent tool runtime: the registry that exposes a callable surface (create / list / show / update scheduled tasks, manage drafts, etc.) to the manager-agent LLM. Wave-E of the post-Phase-S/F follow-on closes the manager-agent registration shim that previously remained deferred because no in-tree manager-agent tool-runtime crate existed."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-domain-types = { workspace = true }
+ah-local-db = { workspace = true }
+ah-notification-routing = { workspace = true }
+
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "any",
+] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ah-local-db = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "any",
+] }
+tempfile = { workspace = true }
+tokio = { workspace = true }

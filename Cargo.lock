@@ -1885,6 +1885,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-manager-agent"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-local-db",
+ "ah-notification-routing",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-mutagen-sync"
 version = "0.2.0"
 dependencies = [
@@ -2498,7 +2515,9 @@ version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
+ "ah-manager-agent",
  "ah-scheduled-tasks-parser",
+ "async-trait",
  "chrono",
  "serde",
  "serde_json",
