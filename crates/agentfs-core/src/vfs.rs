@@ -10079,17 +10079,32 @@ impl FsCore {
     fn times_to_kernel_timespec(
         times: Option<&(TimespecData, TimespecData)>,
     ) -> [libc::timespec; 2] {
+        // Map a wire `TimespecData` slot to a kernel `libc::timespec`.
+        // The daemon-wire format stores `tv_nsec` as a `u32`, so the
+        // macOS sentinels `UTIME_NOW`/`UTIME_OMIT` (which are `-1`/`-2`
+        // in a *signed* `tv_nsec`) arrive here as `0xFFFFFFFF` /
+        // `0xFFFFFFFE`.  A naive `as i64` widening turns those into
+        // `4294967295` / `4294967294`, which the kernel does *not*
+        // recognise as the NOW/OMIT sentinels — it would instead treat
+        // them as a literal (out-of-range) nanosecond count and store a
+        // bogus ~4 second timestamp.  Re-resolve the sentinels to the
+        // kernel's own `libc::UTIME_NOW` / `libc::UTIME_OMIT` values so
+        // the on-disk `utimensat(2)` honours them.
+        let to_kernel = |spec: &TimespecData| -> libc::timespec {
+            let tv_nsec = if spec.tv_nsec == platform::UTIME_NOW as u32 {
+                libc::UTIME_NOW
+            } else if spec.tv_nsec == platform::UTIME_OMIT as u32 {
+                libc::UTIME_OMIT
+            } else {
+                spec.tv_nsec as i64
+            };
+            libc::timespec {
+                tv_sec: spec.tv_sec as libc::time_t,
+                tv_nsec,
+            }
+        };
         match times {
-            Some((at, mt)) => [
-                libc::timespec {
-                    tv_sec: at.tv_sec as libc::time_t,
-                    tv_nsec: at.tv_nsec as i64,
-                },
-                libc::timespec {
-                    tv_sec: mt.tv_sec as libc::time_t,
-                    tv_nsec: mt.tv_nsec as i64,
-                },
-            ],
+            Some((at, mt)) => [to_kernel(at), to_kernel(mt)],
             None => [
                 libc::timespec {
                     tv_sec: 0,

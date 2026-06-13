@@ -72,6 +72,18 @@ vi.mock('../../contexts/FocusContext', () => ({
   useFocus: () => mockUseFocus,
 }));
 
+// SessionCard uses toast notifications for the share-task flow (M45). Provide a
+// test double matching ToastContextValue so the component can render outside a
+// real ToastProvider.
+vi.mock('../../contexts/ToastContext', () => ({
+  useToast: () => ({
+    toasts: () => [],
+    addToast: vi.fn(),
+    addToastWithActions: vi.fn(),
+    removeToast: vi.fn(),
+  }),
+}));
+
 // Test fixtures
 function createSession(overrides?: Partial<Session>): Session {
   return {

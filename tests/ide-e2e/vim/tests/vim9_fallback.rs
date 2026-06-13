@@ -50,7 +50,22 @@ async fn scenario_vim9_single_task() -> Result<()> {
     harness.health_check().await?;
 
     let posted = post_single_task(&harness).await?;
-    let state = run_vim9_json(
+    // The AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
+    // supervisor child sessions wrapping their events into the parent/selected
+    // session) into the daemon history for a while after the manager session
+    // flips to "completed". The terminal status and the "Review approved" /
+    // "Supervisor marked" snippets land before that drain finishes, so a single
+    // capture can pin the panel's `timelineEventCount` to a transient mid-drain
+    // value (e.g. 51) while the daemon's selected-session `total_count` keeps
+    // climbing to its settled value (e.g. 55). Re-drive the Vim panel until its
+    // `timelineEventCount` matches the (separately settled) daemon history of
+    // the selected session, mirroring the Emacs `scenario_single_task`
+    // convergence loop. Either side can momentarily lead the other; once the
+    // daemon truly quiesces and the panel has re-polled, both agree.
+    let convergence_deadline = Instant::now() + Duration::from_secs(180);
+    let (state, daemon) = loop {
+        let daemon = all_task_history(&harness, &posted.task_id).await?;
+        let state = run_vim9_json(
         &harness,
         &format!(
             r#"
@@ -64,8 +79,17 @@ let expected_file = {file_json}
 let g:agent_harbor_workspace_root = {workspace_json}
 let reached = 0
 let final_state = {{}}
+" Wait for the focused task to reach its terminal frame with the expected
+" snippets present, then keep polling until `timelineEventCount` stops growing
+" for a few consecutive ticks so the captured snapshot reflects the settled
+" selected-session history (the outer Rust loop re-runs us if the daemon
+" advanced again after we exited).
+let terminal_seen = 0
+let last_count = -1
+let stable = 0
+let stable_target = 3
 let start = reltime()
-while reltimefloat(reltime(start)) * 1000 < 15000
+while reltimefloat(reltime(start)) * 1000 < 30000
   let final_state = agent_harbor#select_task(task_id)
   let timeline_text = join(map(copy(get(final_state, 'timelineCards', [])), 'get(v:val, "text", "")'), "\n")
   if get(get(final_state, 'daemon', {{}}), 'state', '') ==# 'connected'
@@ -75,12 +99,25 @@ while reltimefloat(reltime(start)) * 1000 < 15000
         \ && index(get(final_state, 'daemonDiffModifiedFiles', []), expected_file) >= 0
         \ && timeline_text =~# 'Review approved'
         \ && timeline_text =~# 'Supervisor marked ide-task-single-001'
-    let reached = 1
-    break
+    let terminal_seen = 1
+    let cur_count = get(final_state, 'timelineEventCount', 0)
+    if cur_count == last_count
+      let stable += 1
+    else
+      let stable = 0
+    endif
+    let last_count = cur_count
+    if stable >= stable_target
+      let reached = 1
+      break
+    endif
   endif
   sleep 200m
 endwhile
-if !reached
+" Only fail outright if the terminal frame never appeared; if we reached the
+" completed/snippets frame but the count had not yet plateaued, write the best
+" state and let the outer Rust convergence loop re-settle the daemon and re-run.
+if !terminal_seen
   throw 'timed out waiting for Vim 9 panel state: ' .. json_encode(final_state)
 endif
 let reveal = agent_harbor#reveal_file(expected_file)
@@ -102,11 +139,17 @@ qa!
             workspace_json = serde_json::to_string(&posted.workspace)?,
         ),
         "vim9-single-task.vim",
-    )
-    .await?;
+        )
+        .await?;
+        let ui_count = state["state"]["timelineEventCount"].as_u64();
+        let selected_session_id = state["state"]["selectedSessionId"].as_str();
+        let selected_events = daemon.selected_session_events(selected_session_id) as u64;
+        if ui_count == Some(selected_events) || Instant::now() >= convergence_deadline {
+            break (state, daemon);
+        }
+    };
 
     let ui = &state["state"];
-    let daemon = all_task_history(&harness, &posted.task_id).await?;
     let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
     let daemon_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
     let cards = ui["timelineCards"].as_array().context("timelineCards should be an array")?;
@@ -132,10 +175,14 @@ qa!
         "focused title should come from daemon labels: {ui}"
     );
     assert_eq!(ui["focusedStatus"], "completed", "focused status: {ui}");
+    let selected_session_id = ui["selectedSessionId"].as_str();
+    let selected_session_events = daemon.selected_session_events(selected_session_id);
     assert_eq!(
         ui["timelineEventCount"].as_u64(),
-        Some(daemon.total_events as u64),
-        "timeline count should match daemon history: {ui}, daemon={daemon:?}"
+        Some(selected_session_events as u64),
+        "timeline count should match the daemon history of the selected session \
+         {selected_session_id:?} (the focused stream the sidebar renders), not the \
+         sum across sibling sub-agent sessions: {ui}, daemon={daemon:?}"
     );
     assert!(
         cards.iter().all(|card| card["sessionId"]
@@ -377,8 +424,29 @@ struct PostedTask {
 struct TaskHistory {
     session_ids: Vec<String>,
     total_events: usize,
+    /// Per-session `total_count` from `GET /sessions/<id>/events/history`.
+    ///
+    /// The sidebar timeline is scoped to the *selected* session (the focused
+    /// task's source-of-truth stream), so its `timelineEventCount` must be
+    /// compared against that one session's daemon history — never the sum
+    /// across sibling sub-agent sessions, which over-counts. See
+    /// `specs/Public/Editor-Support/Editor-Support.milestones.org` (M5
+    /// `vscode_wdio_single_task_runtime`): "compares the sidebar's selected
+    /// stream to GET /api/v1/sessions/<selectedSessionId>/history instead of
+    /// over-counting sibling sub-agent histories".
+    session_event_counts: std::collections::HashMap<String, usize>,
     statuses: Vec<String>,
     decoded_text: String,
+}
+
+impl TaskHistory {
+    /// The daemon `total_count` for the session the sidebar has selected.
+    /// This is the canonical count the editor's `timelineEventCount` mirrors.
+    fn selected_session_events(&self, selected_session_id: Option<&str>) -> usize {
+        selected_session_id
+            .and_then(|id| self.session_event_counts.get(id).copied())
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug)]
@@ -458,7 +526,19 @@ async fn post_single_task(harness: &ScenarioHarness) -> Result<PostedTask> {
 
 async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
     let client = http_client()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
+    // supervisor child sessions wrapping their events into the parent session)
+    // into the daemon history for a while after the first terminal status, so
+    // the per-session `total_count` keeps growing in short bursts. Returning on
+    // the first terminal frame would pin the comparison to a transient
+    // mid-drain count and race the panel snapshot (which converges on the
+    // settled final count). Require the per-session counts to hold steady across
+    // a few consecutive polls before treating the history as settled — mirrors
+    // the emacs `scenario_single_task` harness rationale.
+    const STABLE_POLLS: usize = 3;
+    let mut last_counts: Option<std::collections::HashMap<String, usize>> = None;
+    let mut stable_polls = 0usize;
     loop {
         let sessions: Value = client
             .get(format!(
@@ -479,6 +559,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let mut decoded_text_parts = Vec::new();
         let mut statuses = Vec::new();
         let mut total_events = 0usize;
+        let mut session_event_counts = std::collections::HashMap::new();
         let mut terminal = false;
         for session_id in &session_ids {
             let history: Value = client
@@ -491,7 +572,9 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 .error_for_status()?
                 .json()
                 .await?;
-            total_events += history["total_count"].as_u64().unwrap_or_default() as usize;
+            let session_count = history["total_count"].as_u64().unwrap_or_default() as usize;
+            session_event_counts.insert(session_id.clone(), session_count);
+            total_events += session_count;
             for event in history["events"].as_array().into_iter().flatten() {
                 collect_decoded_text(event, &mut decoded_text_parts);
                 if event["type"].as_str() == Some("status") {
@@ -505,13 +588,21 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 }
             }
         }
+        if terminal && last_counts.as_ref() == Some(&session_event_counts) {
+            stable_polls += 1;
+        } else {
+            stable_polls = 0;
+        }
+        last_counts = Some(session_event_counts.clone());
+
         let output = TaskHistory {
             session_ids,
             total_events,
+            session_event_counts,
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal {
+        if output.total_events > 0 && terminal && stable_polls >= STABLE_POLLS {
             return Ok(output);
         }
         if Instant::now() >= deadline {

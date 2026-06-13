@@ -6909,6 +6909,18 @@
           },
           "status": {
             "$ref": "#/components/schemas/SessionStatus"
+          },
+          "workingCopyMode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspacePath": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -8128,46 +8140,6 @@
               "null"
             ],
             "description": "Path on the `from` side when it differs from `path`, such as a rename."
-          },
-          "path": {
-            "type": "string",
-            "description": "Path on the `to` side of the diff. Deleted files use their former path."
-          },
-          "status": {
-            "type": "string",
-            "description": "Stable status label: `added`, `modified`, `deleted`, `renamed`, or `typeChanged`."
-          }
-        }
-      },
-      "SnapshotDiffFileStat": {
-        "type": "object",
-        "description": "Stable per-file statistics for snapshot-backed diff responses.",
-        "required": [
-          "path",
-          "status",
-          "linesAdded",
-          "linesRemoved",
-          "binary"
-        ],
-        "properties": {
-          "binary": {
-            "type": "boolean",
-            "description": "True when git reports binary numstat markers (`-`/`-`) for this file."
-          },
-          "linesAdded": {
-            "type": "integer",
-            "description": "Lines added in this file. Binary files report zero.",
-            "minimum": 0
-          },
-          "linesRemoved": {
-            "type": "integer",
-            "description": "Lines removed in this file. Binary files report zero.",
-            "minimum": 0
-          },
-          "oldPath": {
-            "type": "string",
-            "description": "Path on the `from` side when it differs from `path`, such as a rename.",
-            "nullable": true
           },
           "path": {
             "type": "string",

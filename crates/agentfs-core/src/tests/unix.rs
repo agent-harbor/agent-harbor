@@ -797,16 +797,37 @@ fn test_u18_fd_open_control_plane_logic() {
 
         let core = FsCore::new(config).unwrap();
 
-        // Test fd_open with require_reflink=true (should fail)
+        // Test fd_open with require_reflink=true.
+        //
+        // The outcome is filesystem-dependent and grounded in the documented
+        // `MaterializationMode::Eager` / `require_reflink` semantics
+        // (specs/Public/AgentFS/AgentFS-Core.md): on a reflink-capable
+        // backstore (APFS clonefile, Btrfs/XFS reflink, ReFS block-clone) the
+        // copy-up forwarding succeeds via reflink; on a non-reflink backstore
+        // the policy declines with "Reflink required but not supported". Probe
+        // the actual backstore filesystem the same way the implementation does
+        // (`HostFsBackstore::supports_native_reflink`) so the assertion holds
+        // on every host — e.g. APFS on macOS, ext4/tmpfs on Linux CI.
+        let backstore_supports_reflink =
+            crate::reflink::supports_reflink_cached(&temp_dir.path().join("backstore2"));
         let small_path = lower_dir.join("small.txt");
         let result = core.fd_open(1, &small_path, libc::O_RDONLY as u32, 0o644);
-        match result {
-            Ok(_) => panic!("fd_open should fail when reflink is required but not supported"),
-            Err(e) => assert!(
-                e.contains("Reflink required"),
-                "Should fail with reflink error: {}",
-                e
-            ),
+        if backstore_supports_reflink {
+            let fd = result.unwrap_or_else(|e| {
+                panic!("fd_open should forward via reflink on a reflink-capable backstore: {e}")
+            });
+            // Convert i64 from platform-agnostic core back to i32 for libc.
+            let raw_fd = fd as libc::c_int;
+            unsafe { libc::close(raw_fd) };
+        } else {
+            match result {
+                Ok(_) => panic!("fd_open should fail when reflink is required but not supported"),
+                Err(e) => assert!(
+                    e.contains("Reflink required"),
+                    "Should fail with reflink error: {}",
+                    e
+                ),
+            }
         }
     }
 

@@ -1638,9 +1638,19 @@ async fn legacy_workspace_task_diff(
     task_id: &str,
     workspace_path: &str,
 ) -> ServerResult<TaskDiffResponse> {
+    // The agent-harbor control directory `.ah/` (loop-state, memory, stash,
+    // process-observations, …) is internal bookkeeping the executor writes into
+    // the live workspace. It is never user-authored content, so it must not
+    // surface in the user-facing task diff / modified-files list (the same
+    // reason `.ah` is skipped by the milestone workspace scan). We exclude it
+    // from every git invocation below via a pathspec so the diff, stat, numstat,
+    // and untracked-file list all agree and stay stable as the executor drains
+    // its own observations after the agent's edits land.
+    const EXCLUDE_AH: &str = ":(exclude).ah/**";
+
     // Get untracked files.
     let untracked_output = tokio::process::Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard"])
+        .args(["ls-files", "--others", "--exclude-standard", "--", ".", EXCLUDE_AH])
         .current_dir(workspace_path)
         .output()
         .await
@@ -1665,7 +1675,7 @@ async fn legacy_workspace_task_diff(
 
     // Run `git diff HEAD` for the full unified diff.
     let diff_output = tokio::process::Command::new("git")
-        .args(["diff", "HEAD"])
+        .args(["diff", "HEAD", "--", ".", EXCLUDE_AH])
         .current_dir(workspace_path)
         .output()
         .await
@@ -1675,7 +1685,7 @@ async fn legacy_workspace_task_diff(
 
     // Run `git diff --stat HEAD` for the summary.
     let stat_output = tokio::process::Command::new("git")
-        .args(["diff", "--stat", "HEAD"])
+        .args(["diff", "--stat", "HEAD", "--", ".", EXCLUDE_AH])
         .current_dir(workspace_path)
         .output()
         .await
@@ -1685,7 +1695,7 @@ async fn legacy_workspace_task_diff(
 
     // Run `git diff --numstat HEAD` to get precise line counts.
     let numstat_output = tokio::process::Command::new("git")
-        .args(["diff", "--numstat", "HEAD"])
+        .args(["diff", "--numstat", "HEAD", "--", ".", EXCLUDE_AH])
         .current_dir(workspace_path)
         .output()
         .await

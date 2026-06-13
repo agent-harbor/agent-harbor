@@ -560,6 +560,118 @@ endpoints:
     scenarios: [complete-rest-m13-browser-open-ide-modes]
   - endpoint: POST /api/onboard/enable-fskit
     scenarios: [complete-rest-m13-browser-open-ide-modes]
+  # Scheduled Tasks — CRUD (Scheduled-Tasks.milestones.org S.2)
+  - endpoint: POST /api/v1/scheduled-tasks
+    scenarios: [complete-rest-scheduled-tasks-s2-rest-crud]
+  - endpoint: GET /api/v1/scheduled-tasks
+    scenarios: [complete-rest-scheduled-tasks-s2-rest-crud]
+  - endpoint: GET /api/v1/scheduled-tasks/{param}
+    scenarios: [complete-rest-scheduled-tasks-s2-rest-crud]
+  - endpoint: PATCH /api/v1/scheduled-tasks/{param}
+    scenarios: [complete-rest-scheduled-tasks-s2-rest-crud]
+  - endpoint: DELETE /api/v1/scheduled-tasks/{param}
+    scenarios: [complete-rest-scheduled-tasks-s2-rest-crud]
+  # Scheduled Tasks — schedule parser + next-fires (Scheduled-Tasks.milestones.org S.3)
+  - endpoint: POST /api/v1/scheduled-tasks/validate-schedule
+    scenarios: [complete-rest-scheduled-tasks-s3-validate-schedule]
+  - endpoint: GET /api/v1/scheduled-tasks/{param}/next-fires
+    scenarios: [complete-rest-scheduled-tasks-s3-validate-schedule]
+  # Scheduled Tasks — run history (Scheduled-Tasks.milestones.org S.5)
+  - endpoint: GET /api/v1/scheduled-tasks/{param}/runs
+    scenarios: [complete-rest-scheduled-tasks-s5-run-history]
+  - endpoint: GET /api/v1/scheduled-tasks/{param}/runs/{param}
+    scenarios: [complete-rest-scheduled-tasks-s5-run-history]
+  # Scheduled Tasks — pause/resume/trigger + cancellation (Scheduled-Tasks.milestones.org S.6)
+  - endpoint: POST /api/v1/scheduled-tasks/{param}/pause
+    scenarios: [complete-rest-scheduled-tasks-s6-pause-resume-trigger]
+  - endpoint: POST /api/v1/scheduled-tasks/{param}/resume
+    scenarios: [complete-rest-scheduled-tasks-s6-pause-resume-trigger]
+  - endpoint: POST /api/v1/scheduled-tasks/{param}/trigger
+    scenarios: [complete-rest-scheduled-tasks-s6-pause-resume-trigger]
+  - endpoint: POST /api/v1/scheduled-tasks/{param}/runs/{param}/cancel
+    scenarios: [complete-rest-scheduled-tasks-s6-pause-resume-trigger]
+  # Delegated Agents — CRUD + workspace templates (Delegated-Agent-Layer.milestones.org F.2)
+  - endpoint: POST /api/v1/delegated-agents
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: GET /api/v1/delegated-agents
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: GET /api/v1/delegated-agents/{param}
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: PATCH /api/v1/delegated-agents/{param}
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: DELETE /api/v1/delegated-agents/{param}
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: POST /api/v1/delegated-agents/workspace-templates
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: GET /api/v1/delegated-agents/workspace-templates
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: GET /api/v1/delegated-agents/workspace-templates/{param}
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: PATCH /api/v1/delegated-agents/workspace-templates/{param}
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  - endpoint: DELETE /api/v1/delegated-agents/workspace-templates/{param}
+    scenarios: [complete-rest-delegated-agents-f2-rest-crud]
+  # Delegated Agents — session lifecycle (Delegated-Agent-Layer.milestones.org F.4)
+  - endpoint: GET /api/v1/delegated-agents/{param}/sessions
+    scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
+  - endpoint: GET /api/v1/delegated-agents/{param}/sessions/{param}
+    scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
+  - endpoint: POST /api/v1/delegated-agents/{param}/sessions/{param}/terminate
+    scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
+  - endpoint: GET /api/v1/delegated-agents/{param}/sessions/{param}/audit-log
+    scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
+  - endpoint: GET /api/v1/delegated-agents/{param}/audit-log
+    scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
+  # Delegated Agents — DraftForApproval surface (Delegated-Agent-Layer.milestones.org F.9)
+  - endpoint: GET /api/v1/delegated-agents/{param}/drafts
+    scenarios: [complete-rest-delegated-agents-f9-draft-approval]
+  - endpoint: GET /api/v1/delegated-agents/{param}/drafts/{param}
+    scenarios: [complete-rest-delegated-agents-f9-draft-approval]
+  - endpoint: POST /api/v1/delegated-agents/{param}/drafts/{param}/approve
+    scenarios: [complete-rest-delegated-agents-f9-draft-approval]
+  - endpoint: POST /api/v1/delegated-agents/{param}/drafts/{param}/reject
+    scenarios: [complete-rest-delegated-agents-f9-draft-approval]
+  - endpoint: POST /api/v1/delegated-agents/{param}/drafts/{param}/edit-then-send
+    scenarios: [complete-rest-delegated-agents-f9-draft-approval]
+  # Delegated Agents — rate quotas + cost budget + health (Delegated-Agent-Layer.milestones.org F.13)
+  - endpoint: PUT /api/v1/delegated-agents/{param}/rate-quotas
+    scenarios: [complete-rest-delegated-agents-f13-quotas-and-cost-budget]
+  - endpoint: PUT /api/v1/delegated-agents/{param}/cost-budget
+    scenarios: [complete-rest-delegated-agents-f13-quotas-and-cost-budget]
+  - endpoint: GET /api/v1/delegated-agents/{param}/quota-status
+    scenarios: [complete-rest-delegated-agents-f13-quotas-and-cost-budget]
+  - endpoint: GET /api/v1/delegated-agents/{param}/cost-status
+    scenarios: [complete-rest-delegated-agents-f13-quotas-and-cost-budget]
+  - endpoint: GET /api/v1/delegated-agents/{param}/health
+    scenarios: [complete-rest-delegated-agents-f13-quotas-and-cost-budget]
+  # Executor Features — placement matcher dry-run (Executor-Enrollment.plan.org M8.f)
+  - endpoint: POST /api/v1/executor-features/placement-dryrun
+    scenarios: [complete-rest-executor-features-m8f-placement-dryrun]
+  # Executor Features — REST inventory endpoints (Executor-Enrollment.plan.org M8.g)
+  - endpoint: GET /api/v1/executors/{param}
+    scenarios: [complete-rest-executor-features-m8g-inventory]
+  - endpoint: GET /api/v1/executors/{param}/features
+    scenarios: [complete-rest-executor-features-m8g-inventory]
+  - endpoint: POST /api/v1/executors/{param}/features/reannounce
+    scenarios: [complete-rest-executor-features-m8g-inventory]
+  - endpoint: GET /api/v1/executor-features/catalog
+    scenarios: [complete-rest-executor-features-m8g-inventory]
+  - endpoint: GET /api/v1/executor-features/by-name/{param}
+    scenarios: [complete-rest-executor-features-m8g-inventory]
+  # Executor Presence — heartbeat ingest (Executor-Enrollment.plan.org M14)
+  - endpoint: POST /api/v1/executors/{param}/heartbeat
+    scenarios: [complete-rest-executor-enrollment-m14-presence-heartbeat]
+  # Executor Enrollment — Cloud-VM JWT enroll + bootstrap-pickup (Executor-Enrollment.plan.org M13)
+  - endpoint: POST /api/v1/executors/enroll
+    scenarios: [complete-rest-executor-enrollment-m13-cloud-vm-enroll]
+  - endpoint: POST /api/v1/executors/bootstrap-pickup/{param}
+    scenarios: [complete-rest-executor-enrollment-m13-cloud-vm-enroll]
+  # VM Session Launch (Legacy-Retirement-Integration.plan.org LR3)
+  - endpoint: POST /api/v1/vm-sessions/launch
+    scenarios: [complete-rest-legacy-retirement-lr3-vm-session-launch]
+  # Chat-install placement-info (AMPA-v1.1.milestones.org E.2)
+  - endpoint: GET /api/v1/chat-installs/{param}/placement-info
+    scenarios: [complete-rest-ampa-v1-1-e2-chat-install-placement-info]
 taskDetailsFeatures:
   - feature: task-details-session-dag-and-selected-leaf
     scenarios:

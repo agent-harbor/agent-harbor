@@ -66,9 +66,27 @@ async fn scenario_emacs_renders_single_task() -> Result<()> {
     // quiesces both agree. Mirrors the page-object
     // `parse_until_timeline_matches_daemon` convergence loop, sized under the
     // nextest `ide-editor-e2e` slow-timeout for this suite.
+    // The sidebar's `timelineEventCount` mirrors the daemon history of the
+    // *selected* session only (the focused task's source-of-truth stream), not
+    // the sum across the manager + implementation + coordinator + reviewer +
+    // supervisor sessions. Comparing against the summed `total_events` would
+    // over-count the sibling sub-agent histories (the exact bug the M5 VS Code
+    // runtime proof fixed by comparing against
+    // `GET /api/v1/sessions/<selectedSessionId>/history`). We therefore
+    // converge and assert against the selected session's `total_count`.
+    //
+    // The selected session id is only known once the panel has rendered, so the
+    // first iteration converges on the panel's own plateau (nil expected-count)
+    // to discover it; subsequent iterations re-settle the daemon and drive the
+    // panel to the selected session's settled count.
     let convergence_deadline = Instant::now() + Duration::from_secs(180);
+    let mut expected_count: Option<usize> = None;
     let (state, daemon) = loop {
         let daemon = all_task_history(&harness, &posted.task_id).await?;
+        let expected_arg = match expected_count {
+            Some(count) => count.to_string(),
+            None => "nil".to_string(),
+        };
         let state = run_emacs_json(
             &harness,
             &format!(
@@ -81,17 +99,25 @@ async fn scenario_emacs_renders_single_task() -> Result<()> {
                 task_id_json = serde_json::to_string(&posted.task_id)?,
                 file_json = serde_json::to_string(EXPECTED_FILE)?,
                 timeout = PANEL_CONVERGENCE_TIMEOUT_SECS,
-                expected_count = daemon.total_events,
+                expected_count = expected_arg,
             ),
         )
         .await?;
-        if state["timelineEventCount"].as_u64() == Some(daemon.total_events as u64)
+        let selected_session_id = state["selectedSessionId"].as_str();
+        let selected_events = daemon.selected_session_events(selected_session_id);
+        if state["timelineEventCount"].as_u64() == Some(selected_events as u64)
             || Instant::now() >= convergence_deadline
         {
             break (state, daemon);
         }
+        // Re-settle the daemon and drive the panel to the selected session's
+        // count on the next pass (a late sub-agent fan-out burst can advance the
+        // selected session's history after the first plateau).
+        expected_count = Some(selected_events);
     };
 
+    let selected_session_id = state["selectedSessionId"].as_str();
+    let selected_session_events = daemon.selected_session_events(selected_session_id);
     let daemon_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
     let cards = state["timelineCards"].as_array().context("timelineCards should be an array")?;
     let card_text = cards
@@ -141,8 +167,10 @@ async fn scenario_emacs_renders_single_task() -> Result<()> {
     );
     assert_eq!(
         state["timelineEventCount"].as_u64(),
-        Some(daemon.total_events as u64),
-        "timeline count should match daemon history: {state}, daemon={daemon:?}"
+        Some(selected_session_events as u64),
+        "timeline count should match the daemon history of the selected session \
+         {selected_session_id:?} (the focused stream the sidebar renders), not the \
+         sum across sibling sub-agent sessions: {state}, daemon={daemon:?}"
     );
     assert!(
         state["sseEventCount"].as_u64().unwrap_or_default() > 0,
@@ -463,8 +491,29 @@ struct PostedTask {
 struct TaskHistory {
     session_ids: Vec<String>,
     total_events: usize,
+    /// Per-session `total_count` from `GET /sessions/<id>/events/history`.
+    ///
+    /// The sidebar timeline is scoped to the *selected* session (the focused
+    /// task's source-of-truth stream), so its `timelineEventCount` must be
+    /// compared against that one session's daemon history — never the sum
+    /// across sibling sub-agent sessions, which over-counts. See
+    /// `specs/Public/Editor-Support/Editor-Support.milestones.org` (M5
+    /// `vscode_wdio_single_task_runtime`): "compares the sidebar's selected
+    /// stream to GET /api/v1/sessions/<selectedSessionId>/history instead of
+    /// over-counting sibling sub-agent histories".
+    session_event_counts: std::collections::HashMap<String, usize>,
     statuses: Vec<String>,
     decoded_text: String,
+}
+
+impl TaskHistory {
+    /// The daemon `total_count` for the session the sidebar has selected.
+    /// This is the canonical count the editor's `timelineEventCount` mirrors.
+    fn selected_session_events(&self, selected_session_id: Option<&str>) -> usize {
+        selected_session_id
+            .and_then(|id| self.session_event_counts.get(id).copied())
+            .unwrap_or(0)
+    }
 }
 
 async fn post_single_task(
@@ -612,6 +661,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let mut decoded_text_parts = Vec::new();
         let mut statuses = Vec::new();
         let mut total_events = 0usize;
+        let mut session_event_counts = std::collections::HashMap::new();
         for session_id in &session_ids {
             let history: Value = client
                 .get(format!(
@@ -627,7 +677,9 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 .json()
                 .await
                 .with_context(|| format!("parsing history for {session_id}"))?;
-            total_events += history["total_count"].as_u64().unwrap_or_default() as usize;
+            let session_count = history["total_count"].as_u64().unwrap_or_default() as usize;
+            session_event_counts.insert(session_id.clone(), session_count);
+            total_events += session_count;
             for event in history["events"].as_array().into_iter().flatten() {
                 collect_decoded_text(event, &mut decoded_text_parts);
                 if event["type"].as_str() == Some("status") {
@@ -663,6 +715,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let output = TaskHistory {
             session_ids,
             total_events,
+            session_event_counts,
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
