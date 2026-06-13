@@ -65,7 +65,18 @@ AH_BIN="$(command -v ah)"
 echo ">>> ah binary: $AH_BIN" >&2
 ah --version >&2
 
-# 5. Probe for agentic CLIs. Spec §3 says base image SHOULD have them,
+# 5. SC6: install codex from the per-stage tempdir if the driver scp'd it.
+# The recipe's `[[stage.host_file]] dest = "/tmp/codex"` lands the
+# host's `codex` binary here. Per the spec the agentic toolchain
+# belongs to the Layer-2 AH base; the LR3 dev base lacks it, so we
+# bake it into the Layer-3 image at this point.
+if [[ -f /tmp/codex ]]; then
+  echo ">>> SC6: installing codex from /tmp/codex -> /usr/local/bin/codex" >&2
+  sudo install -m 0755 /tmp/codex /usr/local/bin/codex
+  rm -f /tmp/codex
+fi
+
+# 6. Probe for agentic CLIs. Spec §3 says base image SHOULD have them,
 # but the LR3 dev image (`ah-test-runner-macos-v2`) does NOT — warn
 # only so the demo image still builds against the dev base.
 for tool in codex claude cursor-cli; do
@@ -76,7 +87,7 @@ for tool in codex claude cursor-cli; do
   fi
 done
 
-# 6. Summary.
+# 7. Summary.
 REPO_SIZE="$(du -sh "$REPO_DIR" 2>/dev/null | awk '{print $1}')"
 REPO_SHA="$(git -C "$REPO_DIR" rev-parse --short HEAD)"
 cat <<SUMMARY >&2

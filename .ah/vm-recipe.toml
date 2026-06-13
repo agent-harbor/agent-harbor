@@ -92,6 +92,23 @@ dest = "/tmp/apple-dev.p12"
 mode = "0600"
 optional = true
 
+# SC6: copy the host's `codex` binary into the per-stage tempdir at
+# /tmp/codex (the bootstrap script then sudo-installs it under
+# /usr/local/bin/). The convention per Cloud-VM-Base-Images.md §3 is
+# that the agentic toolchain lives in the Layer-2 AH base; the LR3
+# dev base (`ah-test-runner-macos-v2`) lacks it, so we bake codex into
+# the Layer-3 image here. The host path is supplied via the
+# `CODEX_HOST_PATH` env var (typically `readlink -f $(which codex)`)
+# so the literal nix-store path doesn't bake into the recipe TOML.
+# `optional = true` lets the recipe still build on hosts that don't
+# have codex installed — the image just won't be able to dispatch
+# `ah codex --sandbox vm` against it.
+[[stage.host_file]]
+source = "${CODEX_HOST_PATH}"
+dest = "/tmp/codex"
+mode = "0755"
+optional = true
+
 # Mount the host's repo root inside the VM. Stage 1 reads from the
 # mount point (Tart: `/Volumes/My Shared Files/host-ah`) to clone the
 # repo into ~/agent-harbor and to fetch the private `platform`
