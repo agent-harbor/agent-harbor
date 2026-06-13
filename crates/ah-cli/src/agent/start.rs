@@ -4557,14 +4557,56 @@ impl AgentStartArgs {
             let response = vm_provisioning::launch_vm_session_via_rest(&base_url, &req).await?;
             match response.status.as_str() {
                 "ready" => {
+                    // Pre-SC7 server: the enrollment succeeded but the
+                    // handler returned before dispatching ExecuteAgent.
+                    // Treat as success — the operator is on an older
+                    // daemon that doesn't yet stream agent output back.
                     tracing::info!(
                         vm_id = %vm_id,
                         session_id = %response.session_id,
                         executor_id = %response.executor_id,
                         bootstrap_jti = %response.bootstrap_jti,
-                        "LR3: VM enrolled and session ready"
+                        "LR3: VM enrolled and session ready (pre-SC7 daemon — no agent output streamed)"
                     );
                     return Ok(());
+                }
+                "agent_exited" => {
+                    // SC7: the daemon dispatched ExecuteAgent over the
+                    // in-VM pull-RPC channel and the agent process ran
+                    // to completion. Relay the captured streams to the
+                    // user's terminal and exit with the agent's status.
+                    tracing::info!(
+                        vm_id = %vm_id,
+                        session_id = %response.session_id,
+                        executor_id = %response.executor_id,
+                        bootstrap_jti = %response.bootstrap_jti,
+                        exit_code = ?response.exit_code,
+                        "SC7: VM agent run completed; relaying captured streams"
+                    );
+                    if let Some(stdout) = response.stdout.as_deref() {
+                        if !stdout.is_empty() {
+                            print!("{}", stdout);
+                            if !stdout.ends_with('\n') {
+                                println!();
+                            }
+                        }
+                    }
+                    if let Some(stderr) = response.stderr.as_deref() {
+                        if !stderr.is_empty() {
+                            eprint!("{}", stderr);
+                            if !stderr.ends_with('\n') {
+                                eprintln!();
+                            }
+                        }
+                    }
+                    let code = response.exit_code.unwrap_or(0);
+                    if code == 0 {
+                        return Ok(());
+                    }
+                    // Non-zero exit: surface as a process exit with the
+                    // same code so shell-pipelines see the agent's
+                    // verdict verbatim.
+                    std::process::exit(code);
                 }
                 "timeout" => {
                     return Err(anyhow::anyhow!(
@@ -4574,6 +4616,17 @@ impl AgentStartArgs {
                     ));
                 }
                 "error" => {
+                    // SC7: the dispatch path may also return error
+                    // here with captured stderr; surface it so the
+                    // user sees the agent diagnostic even on failure.
+                    if let Some(stderr) = response.stderr.as_deref() {
+                        if !stderr.is_empty() {
+                            eprint!("{}", stderr);
+                            if !stderr.ends_with('\n') {
+                                eprintln!();
+                            }
+                        }
+                    }
                     return Err(anyhow::anyhow!(
                         "VM session launch failed for '{}': {}",
                         vm_id,

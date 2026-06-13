@@ -793,6 +793,16 @@ pub struct VmSessionLaunchRestResponse {
     pub bootstrap_jti: String,
     #[serde(default)]
     pub detail: String,
+    /// SC7: agent exit code on `status="agent_exited"`. `None` for
+    /// the legacy `status="ready"` shape (pre-SC7 servers).
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// SC7: captured agent stdout.
+    #[serde(default)]
+    pub stdout: Option<String>,
+    /// SC7: captured agent stderr.
+    #[serde(default)]
+    pub stderr: Option<String>,
 }
 
 /// POST to the daemon's LR3 endpoint and wait for the response. The

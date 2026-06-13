@@ -38,6 +38,8 @@ use crate::executor_presence::ExecutorPresence;
 use crate::state::AppState;
 use crate::vm_session_launcher::VmLaunchSpec;
 
+use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
+
 /// How long the handler waits for the in-VM daemon to register in
 /// [`crate::executor_presence::ExecutorPresenceRegistry`] before
 /// returning `status = "timeout"`. The LR2 plan-spec calls out 60 s
@@ -120,15 +122,31 @@ pub struct VmSessionLaunchResponse {
     /// Executor id the in-VM daemon registered under — equal to
     /// `vm_name` per the LR2 convention.
     pub executor_id: String,
-    /// `"ready"` | `"timeout"` | `"error"`.
+    /// `"ready"` | `"timeout"` | `"error"` | `"agent_exited"`.
+    /// `"agent_exited"` means the in-VM dispatch ran the agent to
+    /// completion; the caller should read `exit_code`, `stdout`,
+    /// `stderr` to relay the outcome to the user.
     pub status: String,
     /// Echo of the JWT JTI so the caller can correlate the launch
     /// with the `/executors/enroll` redemption row.
     pub bootstrap_jti: String,
     /// On `"timeout"` / `"error"`, a human-readable detail. On
-    /// `"ready"` it is empty.
+    /// `"ready"` / `"agent_exited"` it is empty (or carries the
+    /// dispatch-error message when the agent ran but the RPC failed).
     #[serde(default)]
     pub detail: String,
+    /// SC7: agent's exit code from the in-VM dispatch. `None` when
+    /// the handler returned before reaching the ExecuteAgent step
+    /// (e.g. `status="timeout"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// SC7: agent stdout captured by the in-VM dispatcher. Bounded
+    /// by the dispatcher's tail cap (4 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// SC7: agent stderr captured by the in-VM dispatcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
 }
 
 /// Error body for 4xx / 5xx responses. Matches the existing
@@ -237,6 +255,9 @@ pub async fn launch(
             status: "error".to_string(),
             bootstrap_jti: minted.jti,
             detail,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
         };
         return (StatusCode::OK, Json(body)).into_response();
     }
@@ -253,19 +274,22 @@ pub async fn launch(
     let await_result = await_enrollment(&registry, &vm_id, timeout).await;
 
     let response = match await_result {
-        Ok(()) => VmSessionLaunchResponse {
-            session_id: format!("vm-session-{}", vm_id),
-            executor_id: vm_id.clone(),
-            status: "ready".to_string(),
-            bootstrap_jti: minted.jti,
-            detail: String::new(),
-        },
+        Ok(()) => {
+            // SC7: VM is enrolled and the in-VM daemon has a live
+            // pull-RPC dispatcher attached to its QUIC connection.
+            // Dispatch `ExecuteAgent` over that connection and return
+            // the captured stdout/stderr/exit_code synchronously.
+            dispatch_execute_agent(&state, &vm_id, &req, &minted.jti).await
+        }
         Err(detail) => VmSessionLaunchResponse {
             session_id: format!("vm-session-{}", vm_id),
             executor_id: vm_id.clone(),
             status: "timeout".to_string(),
             bootstrap_jti: minted.jti,
             detail,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
         },
     };
     debug!(
@@ -274,6 +298,129 @@ pub async fn launch(
         "vm-sessions/launch outcome"
     );
     (StatusCode::OK, Json(response)).into_response()
+}
+
+/// SC7: dispatch the `ExecuteAgent` pull-RPC into the just-enrolled
+/// in-VM daemon. The presence registry retained the QUIC connection
+/// after Hello/HelloAck; we open a fresh bidi stream on it, send the
+/// request, and decode the response.
+///
+/// All error paths return a `VmSessionLaunchResponse` rather than
+/// propagating an HTTP error, so the CLI sees a uniform 200-with-status
+/// envelope and can surface the dispatch failure inline with the
+/// agent's exit code.
+async fn dispatch_execute_agent(
+    state: &AppState,
+    vm_id: &str,
+    req: &VmSessionLaunchRequest,
+    bootstrap_jti: &str,
+) -> VmSessionLaunchResponse {
+    let session_id = format!("vm-session-{}", vm_id);
+    let conn = match state.executor_presence.get_connection(vm_id).await {
+        Some(c) => c,
+        None => {
+            warn!(
+                vm_id = %vm_id,
+                "vm-sessions/launch: executor enrolled but no QUIC connection retained — \
+                 cannot dispatch ExecuteAgent"
+            );
+            return VmSessionLaunchResponse {
+                session_id,
+                executor_id: vm_id.to_string(),
+                status: "error".to_string(),
+                bootstrap_jti: bootstrap_jti.to_string(),
+                detail: "executor enrolled but no QUIC connection retained on presence registry"
+                    .to_string(),
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+            };
+        }
+    };
+
+    let rpc_request = PullRpcRequest::ExecuteAgent {
+        agent: req.agent.clone(),
+        prompt: req.prompt.clone(),
+        cwd: req.cwd.clone(),
+        model: req.model.clone(),
+        non_interactive: true,
+        fs_snapshots: None,
+    };
+
+    debug!(
+        vm_id = %vm_id,
+        agent = %req.agent,
+        "vm-sessions/launch: dispatching ExecuteAgent over QUIC"
+    );
+
+    match ah_executor_control_proto::unary_call(&conn, &rpc_request).await {
+        Ok(PullRpcResponse::AgentExited(payload)) => VmSessionLaunchResponse {
+            session_id,
+            executor_id: vm_id.to_string(),
+            status: "agent_exited".to_string(),
+            bootstrap_jti: bootstrap_jti.to_string(),
+            detail: String::new(),
+            exit_code: Some(payload.exit_code),
+            stdout: Some(payload.stdout),
+            stderr: Some(payload.stderr),
+        },
+        Ok(PullRpcResponse::Error(err)) => {
+            warn!(
+                vm_id = %vm_id,
+                code = %err.code,
+                message = %err.message,
+                "vm-sessions/launch: ExecuteAgent dispatch returned RPC error"
+            );
+            VmSessionLaunchResponse {
+                session_id,
+                executor_id: vm_id.to_string(),
+                status: "error".to_string(),
+                bootstrap_jti: bootstrap_jti.to_string(),
+                detail: format!(
+                    "in-VM ExecuteAgent dispatch failed: [{}] {}",
+                    err.code, err.message
+                ),
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+            }
+        }
+        Ok(other) => {
+            warn!(
+                vm_id = %vm_id,
+                variant = ?std::mem::discriminant(&other),
+                "vm-sessions/launch: ExecuteAgent dispatch returned unexpected response variant"
+            );
+            VmSessionLaunchResponse {
+                session_id,
+                executor_id: vm_id.to_string(),
+                status: "error".to_string(),
+                bootstrap_jti: bootstrap_jti.to_string(),
+                detail: "in-VM ExecuteAgent dispatch returned an unexpected response variant"
+                    .to_string(),
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+            }
+        }
+        Err(err) => {
+            warn!(
+                vm_id = %vm_id,
+                error = %err,
+                "vm-sessions/launch: ExecuteAgent transport / decode error"
+            );
+            VmSessionLaunchResponse {
+                session_id,
+                executor_id: vm_id.to_string(),
+                status: "error".to_string(),
+                bootstrap_jti: bootstrap_jti.to_string(),
+                detail: format!("in-VM ExecuteAgent transport error: {err}"),
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+            }
+        }
+    }
 }
 
 /// Poll the registry for `vm_id` until it appears as `Available`
