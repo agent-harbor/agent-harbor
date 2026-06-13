@@ -908,9 +908,32 @@ async fn drive_connection(
     );
 
     // TODO(QC1): wire the AHR push uploader (channel → uni stream).
-    // TODO(M15): wire the pull-RPC dispatcher (bi stream accept loop).
+    // SC7 / M15: spawn the in-VM pull-RPC dispatcher. It accepts each
+    // inbound bidi stream (the host opens one per RPC, e.g.
+    // `ExecuteAgent` from the REST `/vm-sessions/launch` handler),
+    // decodes the request, runs the matching `LocalServices` method
+    // (here: spawns the agent CLI via `InVmLocalServices`), and writes
+    // back the response. The accept loop runs for the lifetime of the
+    // QUIC connection; on connection close `serve_connection` returns
+    // and the task exits naturally. The heartbeat ticker below runs
+    // alongside it.
+    let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
+        Arc::new(crate::server::in_vm_local_services::InVmLocalServices::new());
+    let dispatcher_conn = conn.clone();
+    let dispatcher_task = tokio::spawn(async move {
+        crate::server::pull_rpc_dispatcher::serve_connection(dispatcher_conn, dispatcher_services)
+            .await;
+    });
+
     let mut ticker = tokio::time::interval(heartbeat.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Wrap the heartbeat loop so every return path tears down the
+    // dispatcher task too — leaving it orphaned across reconnects would
+    // leak handles on the long-lived in-VM daemon.
+    let _dispatcher_guard = scopeguard::guard(dispatcher_task, |handle| {
+        handle.abort();
+    });
 
     loop {
         tokio::select! {
