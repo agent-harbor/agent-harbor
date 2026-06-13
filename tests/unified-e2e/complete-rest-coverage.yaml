@@ -612,6 +612,8 @@ endpoints:
   - endpoint: DELETE /api/v1/delegated-agents/workspace-templates/{param}
     scenarios: [complete-rest-delegated-agents-f2-rest-crud]
   # Delegated Agents — session lifecycle (Delegated-Agent-Layer.milestones.org F.4)
+  - endpoint: POST /api/v1/delegated-agents/{param}/inbound
+    scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
   - endpoint: GET /api/v1/delegated-agents/{param}/sessions
     scenarios: [complete-rest-delegated-agents-f4-session-lifecycle]
   - endpoint: GET /api/v1/delegated-agents/{param}/sessions/{param}
