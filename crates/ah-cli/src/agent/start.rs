@@ -4520,6 +4520,26 @@ impl AgentStartArgs {
             );
             let agent_label = agent_software.to_string().to_ascii_lowercase();
             let cwd_owned = args.cwd.as_ref().map(|p| p.display().to_string());
+            // SC6 / SC3: when the operator points the launcher at a
+            // non-loopback REST URL via `AH_VM_SESSION_LAUNCH_URL`
+            // (typically the Tart bridge IP for the in-VM daemon to dial
+            // back), also pick up `AH_FLEET_URL` so the in-VM daemon
+            // dials the fleet QUIC port (separate UDP port in the
+            // consolidated `ah server start` topology) instead of the
+            // REST port. Empty/unset leaves the server-side fallback to
+            // the legacy co-located behaviour.
+            let fleet_url = std::env::var("AH_FLEET_URL").ok();
+            // SC6: when the operator is running the consolidated `ah
+            // server start` in dev-identity mode, the in-process fleet
+            // QUIC service's `expected_tenant_id` comes from the fleet
+            // inventory's default (the all-zero UUID). The launch
+            // handler stamps `ah-local` onto the JWT unless told
+            // otherwise; the in-VM daemon then sends that as its
+            // `AuthzContext.tenant_id` and the access-point rejects it.
+            // `AH_VM_SESSION_TENANT_ID` lets the operator force a
+            // tenant_id that matches the fleet inventory.
+            let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
+            let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
@@ -4528,9 +4548,10 @@ impl AgentStartArgs {
                 cwd: cwd_owned.as_deref(),
                 model: args.model.as_deref(),
                 server_url: &base_url,
+                fleet_url: fleet_url.as_deref(),
                 server_ca_pin_sha256: "",
-                tenant_id: None,
-                project_id: None,
+                tenant_id: tenant_id_env.as_deref(),
+                project_id: project_id_env.as_deref(),
                 enrollment_timeout_ms: None,
             };
             let response = vm_provisioning::launch_vm_session_via_rest(&base_url, &req).await?;

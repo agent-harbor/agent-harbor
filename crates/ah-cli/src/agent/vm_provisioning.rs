@@ -769,6 +769,11 @@ pub struct VmSessionLaunchRestRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<&'a str>,
     pub server_url: &'a str,
+    /// SC3: explicit fleet QUIC URL for the in-VM daemon's mTLS dial.
+    /// When `None`, the daemon falls back to `server_url` (pre-SC3
+    /// co-located REST+QUIC topology).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_url: Option<&'a str>,
     pub server_ca_pin_sha256: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<&'a str>,
