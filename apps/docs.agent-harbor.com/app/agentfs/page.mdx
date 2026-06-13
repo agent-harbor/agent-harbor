@@ -44,10 +44,10 @@ AgentFS operates as an overlay over your existing workspace:
 
 AgentFS supports two strategies trading off between performance and isolation:
 
-| Mode               | Isolation         | Branch Creation                   | Storage                                  | Best For                                |
-| ------------------ | ----------------- | --------------------------------- | ---------------------------------------- | --------------------------------------- |
-| **Lazy** (default) | Conditional       | O(1)                              | Minimal                                  | CI, containers, controlled environments |
-| **Eager**          | Strong (ZFS-like) | O(n) metadata (reflink) or copy   | Minimal with reflink; full copy fallback | User machines with background activity  |
+| Mode               | Isolation         | Branch Creation                 | Storage                                  | Best For                                |
+| ------------------ | ----------------- | ------------------------------- | ---------------------------------------- | --------------------------------------- |
+| **Lazy** (default) | Conditional       | O(1)                            | Minimal                                  | CI, containers, controlled environments |
+| **Eager**          | Strong (ZFS-like) | O(n) metadata (reflink) or copy | Minimal with reflink; full copy fallback | User machines with background activity  |
 
 ### Lazy Mode
 

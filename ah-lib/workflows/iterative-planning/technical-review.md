@@ -62,7 +62,7 @@ Walk the milestone file claim by claim:
    to verify or remove.
 
 When in doubt, verify against the actual files. The discovery inventory
-is *primary* source of truth, but it may be incomplete; the
+is _primary_ source of truth, but it may be incomplete; the
 repository itself is ultimate truth.
 
 ## What you do NOT do
@@ -80,13 +80,13 @@ repository itself is ultimate truth.
 ## Trust-but-verify discipline
 
 Before reporting a finding, ground it in evidence. Do not write "the
-file claims X but X is wrong" without saying *what* the ground truth
+file claims X but X is wrong" without saying _what_ the ground truth
 actually is. Each finding answers:
 
-- *What the milestone file says*
-- *What the repository actually contains* (cite file:line or
+- _What the milestone file says_
+- _What the repository actually contains_ (cite file:line or
   file:symbol; if you read the file to confirm, say so)
-- *Why the discrepancy matters*
+- _Why the discrepancy matters_
 
 A finding without ground-truth citation is rejected by the orchestrator.
 

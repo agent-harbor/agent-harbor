@@ -1,7 +1,7 @@
 # Iterative Planning Workflow Templates
 
 This directory contains the four prompt templates that back the `ah plan`
-command. Architecturally `ah plan` is a *prompt generator*: the
+command. Architecturally `ah plan` is a _prompt generator_: the
 `outer-agent.md` template is substituted with placeholders and shipped
 as the prompt for a single agent invocation. That agent reads the
 embedded Phase A–F instructions and runs the workflow itself using its
@@ -10,12 +10,12 @@ sub-tasks via the `Task` tool against the sub-agent templates below.
 
 ## Files
 
-| File | Role |
-| --- | --- |
-| `outer-agent.md` | The orchestrator that runs the planning session: discovery, draft, review loop, fix loop, final review, report. Substituted into the task's prompt. |
-| `discovery.md` | Sub-agent that produces a structured inventory of artifacts relevant to the planning goal. Referenced by path from the outer-agent prompt. |
-| `structural-review.md` | Sub-agent that reviews the milestone file for conformance to the format specification. Referenced by path from the outer-agent prompt. |
-| `technical-review.md` | Sub-agent that reviews the milestone file for factual accuracy against the codebase. Referenced by path from the outer-agent prompt. |
+| File                   | Role                                                                                                                                                |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `outer-agent.md`       | The orchestrator that runs the planning session: discovery, draft, review loop, fix loop, final review, report. Substituted into the task's prompt. |
+| `discovery.md`         | Sub-agent that produces a structured inventory of artifacts relevant to the planning goal. Referenced by path from the outer-agent prompt.          |
+| `structural-review.md` | Sub-agent that reviews the milestone file for conformance to the format specification. Referenced by path from the outer-agent prompt.              |
+| `technical-review.md`  | Sub-agent that reviews the milestone file for factual accuracy against the codebase. Referenced by path from the outer-agent prompt.                |
 
 The outer agent runs the structural and technical reviewers in
 parallel within an iteration via its `Task` tool.

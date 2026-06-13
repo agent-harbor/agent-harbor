@@ -30,8 +30,8 @@ fi
 
 # --list: show all tracked images and their versions, exit
 if [[ "${1:-}" == "--list" ]]; then
-  jq -r '.images | to_entries[] | "\(.key)\t\(.value)"' "$versions_file" \
-    | column -t -s $'\t'
+  jq -r '.images | to_entries[] | "\(.key)\t\(.value)"' "$versions_file" |
+    column -t -s $'\t'
   exit 0
 fi
 
@@ -63,44 +63,51 @@ fi
 current="$(jq -r --arg img "$image" '.images[$img]' "$versions_file")"
 
 case "$mode" in
-  --show)
-    echo "$current"
-    exit 0
-    ;;
-  --set)
-    new="${3:-}"
-    if [[ -z "$new" ]]; then
-      echo "error: --set requires a <version> argument" >&2
-      exit 2
-    fi
-    # Validate semver shape (very rough — full SemVer 2.0 is more permissive
-    # but we only need the X.Y.Z core; pre-release / build-meta tags are
-    # not supported for image tags since they'd need URL-encoding for the
-    # ghcr.io tag namespace.)
-    if [[ ! "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      echo "error: '$new' is not a valid X.Y.Z semver" >&2
-      exit 1
-    fi
-    ;;
-  patch|minor|major)
-    IFS='.' read -r major minor patch <<<"$current"
-    case "$mode" in
-      patch) patch=$((patch + 1)) ;;
-      minor) minor=$((minor + 1)); patch=0 ;;
-      major) major=$((major + 1)); minor=0; patch=0 ;;
-    esac
-    new="${major}.${minor}.${patch}"
-    ;;
-  *)
-    echo "error: unknown mode '$mode'" >&2
+--show)
+  echo "$current"
+  exit 0
+  ;;
+--set)
+  new="${3:-}"
+  if [[ -z "$new" ]]; then
+    echo "error: --set requires a <version> argument" >&2
     exit 2
+  fi
+  # Validate semver shape (very rough — full SemVer 2.0 is more permissive
+  # but we only need the X.Y.Z core; pre-release / build-meta tags are
+  # not supported for image tags since they'd need URL-encoding for the
+  # ghcr.io tag namespace.)
+  if [[ ! "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: '$new' is not a valid X.Y.Z semver" >&2
+    exit 1
+  fi
+  ;;
+patch | minor | major)
+  IFS='.' read -r major minor patch <<<"$current"
+  case "$mode" in
+  patch) patch=$((patch + 1)) ;;
+  minor)
+    minor=$((minor + 1))
+    patch=0
     ;;
+  major)
+    major=$((major + 1))
+    minor=0
+    patch=0
+    ;;
+  esac
+  new="${major}.${minor}.${patch}"
+  ;;
+*)
+  echo "error: unknown mode '$mode'" >&2
+  exit 2
+  ;;
 esac
 
 # Write back atomically
 tmp="$(mktemp -t versions.json.XXXXXX)"
 trap 'rm -f "$tmp"' EXIT
-jq --arg img "$image" --arg v "$new" '.images[$img] = $v' "$versions_file" > "$tmp"
+jq --arg img "$image" --arg v "$new" '.images[$img] = $v' "$versions_file" >"$tmp"
 mv "$tmp" "$versions_file"
 
 echo "Bumped $image: $current -> $new"

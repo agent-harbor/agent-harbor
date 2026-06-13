@@ -713,7 +713,7 @@ When the Manager Agent selects the PLANNING strategy and the task
 requests milestone-file generation, the planning step is implemented
 by the `ah plan` workflow described in
 [Iterative-Planning.md](Iterative-Planning.md). Architecturally
-`ah plan` is a *prompt generator*: it substitutes a goal and an
+`ah plan` is a _prompt generator_: it substitutes a goal and an
 iterations setting (`auto`, `1`, or `N`) into the outer-agent prompt
 template and launches a single agent invocation against the standard
 task contract. The agent runs the discovery → draft → review → fix

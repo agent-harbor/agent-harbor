@@ -144,7 +144,7 @@ AH performs the following:
 
 1. Calls `POST <homeserver_url>/_matrix/client/v3/login` with the
    `m.login.password` flow, obtaining `(user_id, access_token,
-   device_id)`.
+device_id)`.
 2. Envelope-encrypts the access token under the tenant's DEK and
    persists it to `install_metadata.access_token_enc_ciphertext` +
    `access_token_enc_nonce`. The plaintext is held in
@@ -152,8 +152,8 @@ AH performs the following:
    deployments can rotate to encrypt-on-read by editing the
    `install_to_org` helper.
 3. Persists the `chat_org_installs` row with `channel_type =
-   "matrix"`, `platform_org_id = <bot_mxid>`, `platform_base_url =
-   <homeserver_url>`.
+"matrix"`, `platform_org_id = <bot_mxid>`, `platform_base_url =
+<homeserver_url>`.
 4. The supervisor's worker spawns immediately and begins long-polling
    `/sync`.
 
@@ -161,9 +161,9 @@ Expected response:
 
 ```json
 {
-    "install_id": 17,
-    "bot_mxid": "@ahbot:matrix.example.com",
-    "validated_at": "2026-06-07T12:34:56Z"
+  "install_id": 17,
+  "bot_mxid": "@ahbot:matrix.example.com",
+  "validated_at": "2026-06-07T12:34:56Z"
 }
 ```
 
@@ -180,11 +180,12 @@ error code (`M_FORBIDDEN`, `M_USER_DEACTIVATED`, etc.).
    `/sync` and auto-joins. You'll see Element flash the bot's
    join membership event.
 4. Once the bot is in the room, post `@ahbot:matrix.example.com
-   ping`. The bot's dispatcher will record the inbound event and
+ping`. The bot's dispatcher will record the inbound event and
    (depending on which production dispatcher you've wired up — the
    in-tree `ProductionMatrixDispatcher` or your custom one) reply.
 
 Expected timing:
+
 - `/sync` long-poll: typically 200-800 ms round-trip.
 - Bot auto-join: 1-5 s on matrix.org, sub-second on private
   homeservers.
@@ -218,7 +219,7 @@ For workspace operators who want to bind an existing project to a room:
 2. In the target Matrix room (any room the bot is already in), the
    operator posts `@ahbot:matrix.example.com /connect <token>`.
 3. The bot inserts a `chat_room_bindings` row with `platform_chat_id
-   = <room_id>` and replies "Room bound to workspace `<ws-id>`."
+= <room_id>` and replies "Room bound to workspace `<ws-id>`."
 
 ## 7. Bind a room (Flow B — picker)
 
@@ -292,13 +293,13 @@ To install in appservice mode:
    ```
 
 3. The AH-side scaffolding (M3):
-    - Persists the install row with `install_metadata.mode =
-      "appservice"`. The supervisor's worker for this row does NOT
-      run a /sync loop — it parks on its cancel token.
-    - The transactions endpoint validates incoming bearer tokens
-      against this stored `appservice_token` and dispatches each event
-      via the per-install dispatcher (same code path as /sync).
-    - 401 on token mismatch; 200 on success.
+   - Persists the install row with `install_metadata.mode =
+"appservice"`. The supervisor's worker for this row does NOT
+     run a /sync loop — it parks on its cancel token.
+   - The transactions endpoint validates incoming bearer tokens
+     against this stored `appservice_token` and dispatches each event
+     via the per-install dispatcher (same code path as /sync).
+   - 401 on token mismatch; 200 on success.
 
 4. M3 does NOT yet ship the per-tenant virtual-user surface
    (creating `@_ah_<tenant>_<user>:matrix.example.com` mxids and
@@ -333,21 +334,21 @@ homeserver, the tenant abandoned the integration):
    ```
 
    AH:
-    - Marks `chat_org_installs.revoked_at = NOW()`.
-    - Calls `POST <homeserver_url>/_matrix/client/v3/logout` to
-      invalidate the stored access token at the homeserver. This is
-      best-effort; the supervisor's worker is signalled to stop
-      independently so the deauth doesn't trigger a flood of
-      `M_UNKNOWN_TOKEN` retry attempts.
-    - Returns 204 No Content on success.
+   - Marks `chat_org_installs.revoked_at = NOW()`.
+   - Calls `POST <homeserver_url>/_matrix/client/v3/logout` to
+     invalidate the stored access token at the homeserver. This is
+     best-effort; the supervisor's worker is signalled to stop
+     independently so the deauth doesn't trigger a flood of
+     `M_UNKNOWN_TOKEN` retry attempts.
+   - Returns 204 No Content on success.
 
 2. Optionally: remove the bot from rooms it's in. Either:
-    - Have a privileged user kick `@ahbot:matrix.example.com` from
-      each affected room (the bot's access token is invalid so it
-      can't leave itself).
-    - Or, before revoking, have the bot leave each room via the
-      Client-Server API directly — but this requires admin tooling
-      AH doesn't expose by default.
+   - Have a privileged user kick `@ahbot:matrix.example.com` from
+     each affected room (the bot's access token is invalid so it
+     can't leave itself).
+   - Or, before revoking, have the bot leave each room via the
+     Client-Server API directly — but this requires admin tooling
+     AH doesn't expose by default.
 
 3. For appservice installs: edit the homeserver config to remove the
    `app_service_config_files` entry + restart the homeserver. AH's
@@ -381,6 +382,7 @@ AH caps concurrent /sync long-polls at
 `config.matrix_max_concurrent_syncs` (default 50). Each install
 consumes one permit while inside the /sync long-poll; releasing it
 on completion lets other installs proceed. Raise this if you operate
+
 > 50 simultaneous Matrix tenants and observe queueing.
 
 ### since-token persistence

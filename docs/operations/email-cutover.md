@@ -29,14 +29,13 @@ deployment.
   production target — cutover always lands on a fresh, dedicated
   production mailbox.
 - A DNS zone you control for `<ah-domain>` (the bot's mailbox
-  domain).  DKIM, SPF, and DMARC records are published here.
+  domain). DKIM, SPF, and DMARC records are published here.
 
 ## 2. Mailbox provisioning
 
 Three supported topologies — pick one.
 
-### 2.1 Managed mailbox provider (recommended for small / medium
-       deployments)
+### 2.1 Managed mailbox provider (recommended for small / medium deployments)
 
 Either **Fastmail** or **Migadu** is the lowest-friction option.
 
@@ -44,10 +43,10 @@ Steps (Fastmail; Migadu is analogous):
 
 1. Sign into the Fastmail admin console.
 2. Create a new mailbox at `agent@<ah-domain>` (e.g.
-   `agent@acme.com`).  Use a strong randomly-generated password —
+   `agent@acme.com`). Use a strong randomly-generated password —
    AH stores it envelope-encrypted but having a strong baseline never
    hurts.
-3. Enable IMAP **and** SMTP-submission access on the mailbox.  Note
+3. Enable IMAP **and** SMTP-submission access on the mailbox. Note
    the published endpoints:
    - IMAP: `imap.fastmail.com:993` (TLS).
    - SMTP: `smtp.fastmail.com:587` (STARTTLS).
@@ -57,7 +56,7 @@ Steps (Fastmail; Migadu is analogous):
 
 ### 2.2 Self-hosted Postfix + Dovecot
 
-For tenants who prefer infrastructure they own.  See
+For tenants who prefer infrastructure they own. See
 `docs/operations/email-self-hosted.md` for the full Postfix + Dovecot
 recipe; the relevant excerpt for AH:
 
@@ -72,18 +71,18 @@ recipe; the relevant excerpt for AH:
 When the AH server's network blocks outbound IMAP (corporate firewall,
 strict egress proxy), use a relay provider instead.
 
-- **SendGrid Inbound Parse.**  Sign into the SendGrid dashboard,
+- **SendGrid Inbound Parse.** Sign into the SendGrid dashboard,
   navigate to **Settings → Inbound Parse**, add a host
   `agent.<ah-domain>` and a destination URL of the form
   `https://<ah-instance>/api/v1/chat/email/relay-webhook/<install-webhook-secret>`.
   Enable "POST the raw, full MIME message" and "Check spam" (AH
   re-runs DKIM + DMARC verdict independently; the SendGrid spam
   signal is informational).
-- **Mailgun Routes.**  Sign into Mailgun, navigate to **Sending →
+- **Mailgun Routes.** Sign into Mailgun, navigate to **Sending →
   Routes**, add a route with the expression
   `match_recipient("agent@<ah-domain>")` and action
   `forward("https://<ah-instance>/api/v1/chat/email/relay-webhook/<install-webhook-secret>")`.
-- **Postmark Inbound stream.**  Sign into Postmark, create an inbound
+- **Postmark Inbound stream.** Sign into Postmark, create an inbound
   stream `ah-inbound`, set the webhook URL to
   `https://<user>:<pass>@<ah-instance>/api/v1/chat/email/relay-webhook/<install-webhook-secret>`
   (Postmark uses HTTP Basic auth).
@@ -94,7 +93,7 @@ returns it in the install response.
 
 ## 3. DKIM + SPF + DMARC setup at the MTA layer
 
-Per RFC 6376 §5.6, AH does **not** sign outbound — the MTA does.  The
+Per RFC 6376 §5.6, AH does **not** sign outbound — the MTA does. The
 AH adapter only constructs the RFC 5322 message; the MTA layer is
 responsible for DKIM signing.
 
@@ -120,6 +119,7 @@ responsible for DKIM signing.
 
 Publish a TXT record at `<ah-domain>` declaring the MTA's outbound
 IPs:
+
 ```
 <ah-domain>. IN TXT "v=spf1 ip4:198.51.100.0/24 include:_spf.fastmail.com -all"
 ```
@@ -129,6 +129,7 @@ The `-all` mechanism is strict; use `~all` (softfail) when staging.
 ### 3.3 DMARC
 
 Publish a TXT record at `_dmarc.<ah-domain>`:
+
 ```
 _dmarc.<ah-domain>. IN TXT "v=DMARC1; p=reject; rua=mailto:dmarc-reports@<ah-domain>; pct=100"
 ```
@@ -137,8 +138,7 @@ Start with `p=none` while validating the SPF + DKIM flow end-to-end;
 upgrade to `p=quarantine` once you've confirmed no legit mail is being
 mis-aligned; finally `p=reject` for production-strict.
 
-## 4. First install canary (manual `email_e2e_real_mailbox_canary`
-       verification)
+## 4. First install canary (manual `email_e2e_real_mailbox_canary` verification)
 
 This is the M3 manual verification the spec refers to.
 
@@ -163,7 +163,7 @@ curl -X POST https://<ah-instance>/api/v1/chat/email/install \
 ```
 
 Expected response: `200 OK` with a JSON body
-`{"install_id": <id>, "validated_at": "<rfc3339>"}`.  AH validated the
+`{"install_id": <id>, "validated_at": "<rfc3339>"}`. AH validated the
 IMAP LOGIN handshake + SMTP NOOP before persisting the row.
 
 Verify the row appeared:
@@ -193,7 +193,7 @@ The row should be present.
 
 ### 4.4 Verify the agent replied + threading is preserved
 
-Check the **sender's** inbox.  Within 30 seconds the agent's reply
+Check the **sender's** inbox. Within 30 seconds the agent's reply
 should arrive:
 
 - `From: agent@<ah-domain>`
@@ -203,7 +203,7 @@ should arrive:
 
 Open the message + verify the body is the agent's response (not the
 `/help` text — that would indicate the binding allowlist dropped the
-inbound).  If you see no reply, check `chat_user_bindings` for your
+inbound). If you see no reply, check `chat_user_bindings` for your
 personal address:
 
 ```sh
@@ -227,7 +227,7 @@ Verify the row's revoked timestamp is set:
 sqlite3 ah.db "SELECT id, revoked_at FROM chat_org_installs WHERE id=<install-id>;"
 ```
 
-The `revoked_at` column should be non-NULL.  The per-install
+The `revoked_at` column should be non-NULL. The per-install
 MailboxPollWorker spawned at boot will have received the
 cancellation signal from `Server::stop_install` and exited within
 ~1 second.
@@ -247,7 +247,7 @@ If the cutover surfaces a critical issue:
 2. **Reroute inbound** by updating the MTA's mailbox routing back to
    the previous destination (e.g. forwarding `agent@<ah-domain>` to
    a real human's inbox while you debug).
-3. **Capture diagnostics.**  AH logs every dispatch attempt at INFO;
+3. **Capture diagnostics.** AH logs every dispatch attempt at INFO;
    failed deliveries land in `chat_webhook_deliveries` with the
    `reason` column populated (`dmarc_reject` for DMARC drops, etc.).
 
@@ -288,7 +288,7 @@ AH enforces DMARC per the receiver-side semantics in RFC 7489:
   `reason=dmarc_reject`; logs land at WARN.
 - **DKIM Fail + DMARC `p=quarantine`:** message is buffered in the
   in-memory quarantine store (a follow-up milestone may promote this
-  to a `chat_quarantined_messages` table).  Admin REST surface:
+  to a `chat_quarantined_messages` table). Admin REST surface:
   ```sh
   curl https://<ah-instance>/api/v1/chat/email/quarantine?tenant_id=<tenant-uuid>
   ```
@@ -296,6 +296,7 @@ AH enforces DMARC per the receiver-side semantics in RFC 7489:
   M2 behavior; DMARC has been advisory only).
 
 Per-tenant override on the install row:
+
 - `dmarc_policy_override=enforce` (default) → use the domain's policy.
 - `dmarc_policy_override=monitor` → log the verdict but never drop.
   Useful while staging.
@@ -322,7 +323,7 @@ list the analogous channels):
 - `email_supervisor_active_workers` — gauge of currently-running
   poll workers.
 - `email_supervisor_consecutive_failures{install_id}` — per-install
-  failure counter.  Sustained `>= 3` raises the "mailbox degraded"
+  failure counter. Sustained `>= 3` raises the "mailbox degraded"
   alert; `>= 30` raises "mailbox unreachable".
 - `email_dispatcher_inbound_total{verdict}` — counter of inbound
   emails per DMARC verdict (`pass`, `quarantine`, `reject`,
@@ -349,6 +350,6 @@ Alerts:
 - RFC 6376 (DKIM)
 - RFC 7208 (SPF)
 - RFC 7489 (DMARC)
-- Mailpit (test fixture MTA): https://mailpit.axllent.org/
-- Fastmail IMAP/SMTP endpoints: https://www.fastmail.help/hc/en-us/articles/360060591153
-- Migadu IMAP/SMTP endpoints: https://www.migadu.com/guides/quickstart/
+- Mailpit (test fixture MTA): <https://mailpit.axllent.org/>
+- Fastmail IMAP/SMTP endpoints: <https://www.fastmail.help/hc/en-us/articles/360060591153>
+- Migadu IMAP/SMTP endpoints: <https://www.migadu.com/guides/quickstart/>

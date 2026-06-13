@@ -24,24 +24,24 @@ personal-developer Business Manager.
   hostname (Meta's webhook delivery requires a publicly-routable
   endpoint with a valid TLS cert; self-signed certs do **not** work
   for production cutover).
-- A Meta developer account in good standing.  Sign in at
+- A Meta developer account in good standing. Sign in at
   <https://developers.facebook.com> with the email that will own the
   WhatsApp Business app.
-- A Meta Business Manager account.  Open
+- A Meta Business Manager account. Open
   <https://business.facebook.com> and create one if it does not exist
   yet — this is where business verification + template approval
   happens.
-- The Business Account has completed **business verification**.  This
+- The Business Account has completed **business verification**. This
   is a one-time Meta-side review (legal-entity documents,
   authorised-representative verification) that may take 2-3 business
-  days the first time.  Until verified, the WhatsApp Business app is
+  days the first time. Until verified, the WhatsApp Business app is
   capped to 250 outbound messages / 24h and 50 unique recipients —
   enough for cutover canary, not enough for production.
 - The `chat_org_installs`, `chat_user_bindings`,
   `chat_webhook_deliveries`, and `start_token_uses` migrations have
   run on the AH database (sanity-check via `sqlite3` or `psql`).
 - A phone number that is **not** already registered to another
-  WhatsApp account.  Meta's account-linking flow refuses to claim a
+  WhatsApp account. Meta's account-linking flow refuses to claim a
   number that is in use elsewhere — if you have to reclaim one, log
   out of the personal WhatsApp app for the number first and wait the
   cooldown.
@@ -54,19 +54,19 @@ personal-developer Business Manager.
    WhatsApp product available; the Other / Consumer types do **not**
    expose WhatsApp).
 3. Fill in the app display name (e.g. `Agent Harbor — Acme Co.`) and
-   the contact email.  Pick the Business Manager account from §1 as
+   the contact email. Pick the Business Manager account from §1 as
    the business owner.
 4. From the app dashboard sidebar, click **Add product → WhatsApp →
-   Set up**.  Meta provisions a free **test phone number** ("From"
-   number) and a sandbox-style test WhatsApp account.  Keep the test
+   Set up**. Meta provisions a free **test phone number** ("From"
+   number) and a sandbox-style test WhatsApp account. Keep the test
    number for §6 below; the cutover happens against the real
    production number in §7.
 5. Note the **App Secret** (visible under **Settings → Basic →
-   Show**).  This is the HMAC-SHA256 secret AH uses to verify the
-   `X-Hub-Signature-256` header on every webhook delivery.  Copy it
+   Show**). This is the HMAC-SHA256 secret AH uses to verify the
+   `X-Hub-Signature-256` header on every webhook delivery. Copy it
    into your password manager — Meta does NOT show it again after
    the initial reveal.
-6. Note the **App ID** (also under Settings → Basic).  The Cloud
+6. Note the **App ID** (also under Settings → Basic). The Cloud
    API's webhook callback URL is namespaced under this ID; AH does
    not need the App ID directly but operators do for debugging the
    Meta-side delivery log.
@@ -75,26 +75,26 @@ personal-developer Business Manager.
 
 Outside the 24-hour session window (the M2 enforcement), the
 adapter falls back to a **pre-approved template message** named in
-the install's `install_metadata.agent_reply_template` field.  At
+the install's `install_metadata.agent_reply_template` field. At
 least one template must clear Meta's template-review queue before
 the install is production-ready.
 
 1. Sign into the WhatsApp Business Manager at
    <https://business.facebook.com/wa/manage/message-templates/>.
-2. Click **Create template**.  Pick the **Utility** category (Meta
+2. Click **Create template**. Pick the **Utility** category (Meta
    classifies templates into Marketing / Utility / Authentication —
    Utility is the right bucket for transactional agent replies).
 3. Name the template `agent_reply_template` (this is the default
    name AH's M2 dispatcher looks up; you can override via
-   `install_metadata.agent_reply_template`).  Pick a language code,
+   `install_metadata.agent_reply_template`). Pick a language code,
    typically `en_US`.
 4. In the **Body** section, write the placeholder copy:
    `Your Agent Harbor assistant has a response for you: {{1}}`.
    The `{{1}}` is a Meta-style positional parameter — AH's
    M2 dispatcher fills it with the agent's reply text at outbound
    time.
-5. Submit for review.  Most Utility templates clear review within
-   minutes; some take a few hours.  The dashboard reflects the
+5. Submit for review. Most Utility templates clear review within
+   minutes; some take a few hours. The dashboard reflects the
    status ("Approved" / "Rejected" / "Paused").
 6. Repeat for any localized variants you need (one approved
    template per language).
@@ -107,23 +107,23 @@ waiting on template review.
 ## 4. Permanent access token (System User token)
 
 The Cloud API authenticates outbound calls with a long-lived bearer
-token.  The development "user access token" Meta hands out by
-default expires every 24 hours — useless for production.  Generate
+token. The development "user access token" Meta hands out by
+default expires every 24 hours — useless for production. Generate
 a **System User token** instead:
 
 1. Open the Business Manager → **Business Settings → Users →
    System Users**.
 2. Click **Add** → name the system user `agent-harbor-cloud-api` →
    role **Admin**.
-3. Click the new system user → **Generate new token**.  Pick the
-   app from §2 in the dropdown.  Select the scopes
+3. Click the new system user → **Generate new token**. Pick the
+   app from §2 in the dropdown. Select the scopes
    `whatsapp_business_messaging` and `whatsapp_business_management`.
 4. **CRITICAL**: choose **No expiration** for the token validity.
    Tokens with an expiry will silently break the integration on the
    expiry date; the AH supervisor surfaces a 401 in
    `chat_org_installs.health.last_error` but the message-flow has
    already failed by then.
-5. Copy the token immediately.  Meta shows it once — there is no
+5. Copy the token immediately. Meta shows it once — there is no
    recovery path if you lose it.
 
 ## 5. Phone number registration
@@ -140,12 +140,12 @@ inbound webhook lands in the install attached to its
    - the **WhatsApp Business Account ID** (also numeric).
      Stored in `install_metadata.business_account_id`.
    - the **Display phone number** (E.164 form,
-     e.g. `+14155557777`).  Stored in
+     e.g. `+14155557777`). Stored in
      `install_metadata.display_phone_number` (used for the wa.me
      deep-link AH renders for user binding).
 2. For the cutover canary, the Meta-provisioned test number is fine
    (it can send up to 1,000 messages / 24h to a small set of
-   verified recipients).  Production cutover replaces this with the
+   verified recipients). Production cutover replaces this with the
    real registered number (§7 below).
 
 ## 6. Install canary
@@ -169,19 +169,18 @@ EOF
 ```
 
 The response carries the install row id + the canonical webhook
-URL.  Copy the webhook URL for §6 step 2.
+URL. Copy the webhook URL for §6 step 2.
 
 ```json
 {
   "install_id": 7,
-  "webhook_url":
-    "https://<ah-instance>/api/v1/chat/whatsapp/webhook/<webhook-secret>",
+  "webhook_url": "https://<ah-instance>/api/v1/chat/whatsapp/webhook/<webhook-secret>",
   "validated_at": "2026-06-07T12:34:56Z"
 }
 ```
 
 Internally AH calls `GET /v18.0/<phone_number_id>` with the bearer
-token to validate the credentials.  A 401 / 403 surfaces as a 400
+token to validate the credentials. A 401 / 403 surfaces as a 400
 response with a diagnostic — re-check §4 / §5 if you see that.
 
 ### 6.1 Wire the webhook with Meta
@@ -190,26 +189,26 @@ response with a diagnostic — re-check §4 / §5 if you see that.
 2. In the **Webhook** section click **Edit**.
 3. **Callback URL**: paste the `webhook_url` from §6 step 1.
 4. **Verify token**: paste the random string you used as
-   `verify_token` in the install body.  Meta calls AH's endpoint
+   `verify_token` in the install body. Meta calls AH's endpoint
    with a `hub.verify_token` query parameter and expects AH to echo
-   the challenge.  AH compares against
+   the challenge. AH compares against
    `install_metadata.verify_token`.
-5. Click **Verify and Save**.  Meta calls the endpoint; AH responds
+5. Click **Verify and Save**. Meta calls the endpoint; AH responds
    200 with the bare `hub.challenge` value.
 6. In the same **Configuration** page, subscribe the webhook to the
-   `messages` field.  Other fields (`message_template_status_update`,
+   `messages` field. Other fields (`message_template_status_update`,
    `account_update`, …) are out of scope for v1 but harmless to
    subscribe.
 
 ### 6.2 Send a test message from a personal phone
 
 1. From any personal WhatsApp client, message the test number from
-   §5.  Body: anything — e.g. `hello agent harbor`.
+   §5. Body: anything — e.g. `hello agent harbor`.
 2. Watch the AH logs: you should see
    `chat_webhook/whatsapp: dispatching parsed message` followed by
    the inner agent reply path firing.
 3. Within ~3 seconds the personal phone should receive the agent's
-   reply.  If you bound your phone to your AH user via
+   reply. If you bound your phone to your AH user via
    `/api/v1/chat/start-tokens` + the `wa.me` deep-link first, the
    reply is the real agent's response; if not, the reply is the
    `send_unbound_hint` text pointing you to the binding instructions.
@@ -221,21 +220,21 @@ response with a diagnostic — re-check §4 / §5 if you see that.
 
 Once §6 canary passes against the test phone number:
 
-1. **Register the real production phone number.**  From the app
-   dashboard → **WhatsApp → API Setup → Add phone number**.  Pick
+1. **Register the real production phone number.** From the app
+   dashboard → **WhatsApp → API Setup → Add phone number**. Pick
    the production number from §1; Meta sends a verification SMS / IVR
-   call.  Complete the verification flow.
-2. The new phone number gets its own **Phone number ID**.  Update
+   call. Complete the verification flow.
+2. The new phone number gets its own **Phone number ID**. Update
    `install_metadata.phone_number_id` (M3 ships a `PATCH` endpoint
    for in-place install updates; until that lands, the operator
    revokes the canary install via
    `DELETE /api/v1/chat/whatsapp/install/<id>` and re-creates it via
    `POST` with the production phone number id).
-3. **Move the App to Live mode.**  In the Meta app dashboard,
-   toggle **App Mode** from Development to Live.  Live mode unlocks
+3. **Move the App to Live mode.** In the Meta app dashboard,
+   toggle **App Mode** from Development to Live. Live mode unlocks
    the production message budget (1,000 → 100,000 unique recipients
    per 24h depending on quality rating) and the public webhook
-   delivery path.  This requires the business verification from §1
+   delivery path. This requires the business verification from §1
    to be complete.
 4. **Re-run the §6.2 canary** against the production phone number
    to confirm the round trip still works.
@@ -270,7 +269,7 @@ If a production install misbehaves and you need to disable it
 immediately:
 
 1. Open the Meta app dashboard → **Settings → Basic → Access
-   tokens** → **Revoke**.  This invalidates the System User token
+   tokens** → **Revoke**. This invalidates the System User token
    AH is using — Cloud API replies with 401 to every subsequent
    outbound call.
 2. AH's supervisor detects the 401 and records it in
@@ -278,7 +277,7 @@ immediately:
    gracefully (inbound deliveries are 200-acked + dedup-recorded,
    but no agent invocation fires until you re-issue a fresh token).
 3. To delete the install entirely, call
-   `DELETE /api/v1/chat/whatsapp/install/<install_id>`.  The row is
+   `DELETE /api/v1/chat/whatsapp/install/<install_id>`. The row is
    soft-revoked (`revoked_at` set) and the webhook URL stops
    resolving; subsequent Meta webhook calls return 404.
 4. Re-instate by repeating §6.
@@ -295,20 +294,20 @@ verification entry:
 3. **Cutover step 2**: wire the webhook with Meta (§6.1) — confirm
    the verification challenge succeeds.
 4. **Cutover step 3**: from a personal phone NOT bound to AH yet,
-   send `hello` to the test number.  Confirm the install records
+   send `hello` to the test number. Confirm the install records
    the inbound (the `chat_webhook_deliveries` row appears) AND the
    personal phone receives the `send_unbound_hint` reply within
    ~3 seconds.
 5. **Cutover step 4**: mint a `/bind` token via
    `POST /api/v1/chat/start-tokens` with `network=whatsapp` for an
-   AH user.  The response includes a `wa.me` deep-link.
+   AH user. The response includes a `wa.me` deep-link.
 6. **Cutover step 5**: open the deep-link on the same personal
-   phone (or copy the `/bind <token>` text manually).  Send the
-   `/bind <token>` to the test number.  Confirm AH inserts a
+   phone (or copy the `/bind <token>` text manually). Send the
+   `/bind <token>` to the test number. Confirm AH inserts a
    `chat_user_bindings` row keyed on the sender's phone AND the
    personal phone receives the confirmation reply.
 7. **Cutover step 6**: send another text message (anything; e.g.
-   `agent please respond`).  Confirm the agent's real reply lands
+   `agent please respond`). Confirm the agent's real reply lands
    within ~5 seconds.
 8. **Cutover step 7**: GET
    `/api/v1/chat/whatsapp/metrics?install_id=<id>` and confirm:
@@ -323,14 +322,14 @@ Cutover is complete.
 
 ## 11. Known limitations (v1)
 
-- **No group chats.**  WhatsApp's Cloud API does not generally
+- **No group chats.** WhatsApp's Cloud API does not generally
   expose multi-party room semantics yet (Meta's roadmap mentions a
-  Communities API).  AH ships a SlidingWindow per-recipient
+  Communities API). AH ships a SlidingWindow per-recipient
   abstraction — group chat would be a v2 milestone.
-- **No interactive Flows.**  Meta's WhatsApp Flows
+- **No interactive Flows.** Meta's WhatsApp Flows
   (form-builder) is not wired in v1; M3 ships the basic
   button + list interactive payload surface but not the Flows
-  envelope.  Follow-up milestone planned post-M3.
-- **In-memory metrics.**  The metrics counters reset on AH process
-  restart.  A follow-up milestone (M4) persists them in a
+  envelope. Follow-up milestone planned post-M3.
+- **In-memory metrics.** The metrics counters reset on AH process
+  restart. A follow-up milestone (M4) persists them in a
   per-install metrics column.

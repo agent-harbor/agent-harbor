@@ -2,8 +2,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Dev-VM-Sessions — Implementation status
 last_updated: 2026-06-10
+
 ---
 
 Status of each milestone defined in
@@ -33,7 +35,7 @@ before commit.
         Targeted nextest run (6 tests): all PASS.
 - **Verification**:
   - `ah agent start --sandbox --sandbox-type vm --vm-orchestrator tart
-    --vm-name <existing> --agent claude-code --prompt "echo hi" --dry-run`
+--vm-name <existing> --agent claude-code --prompt "echo hi" --dry-run`
     must succeed (dry-run flag may need adding if it doesn't exist).
   - `cargo nextest run -p ah-vm tart_integration` green in CI.
   - Auto-detect test: on macOS, `create_vm_orchestrator` with
@@ -56,7 +58,7 @@ before commit.
         same per-PID-file advisory lock that already converges
         concurrent spawns) plus a final PID-file → REST-port projection.
         `from_env()` builds the standard `ah daemon serve
-        --daemon-child` argv from `std::env::current_exe()`, matching
+    --daemon-child` argv from `std::env::current_exe()`, matching
         the existing `acp.rs::ensure_unified_daemon` and
         `webui.rs::run_thin` call sites so no other crate (e.g.
         `ah-logging`) needs to be pulled into `ah-daemon`.
@@ -66,22 +68,18 @@ before commit.
         can call `ah_daemon::current_port()` as planned in the status
         file's M2 wording.
   - [x] `crates/ah-daemon/tests/current_port.rs` (4 tests, all PASS in
-        the targeted nextest run below):
-        - `cold_start_spawns_daemon_and_returns_port` — no PID file →
-          one spawn → PID file written at the configured path → port
-          returned matches `pid.rest.port` and the recorded pid matches
-          the in-proc spawner's `std::process::id()`.
-        - `warm_hit_returns_same_port_without_respawn` — second call
-          reuses the existing daemon (spawn count stays at 1, returned
-          port and recorded pid are unchanged).
-        - `stale_pid_file_triggers_respawn` — plants a PID file
-          pointing at `u32::MAX - 1` (dead pid) and a bogus stale REST
-          port; primitive detects stale, cleans up, spawns once, and
-          returns a fresh non-stale port.
-        - `concurrent_callers_converge_on_single_spawn` — two
-          `tokio::join!`ed callers under the same options observe the
-          same port; exactly one spawn occurred (file-lock semantics
-          inherited from `ensure_daemon_running`).
+        the targeted nextest run below): - `cold_start_spawns_daemon_and_returns_port` — no PID file →
+        one spawn → PID file written at the configured path → port
+        returned matches `pid.rest.port` and the recorded pid matches
+        the in-proc spawner's `std::process::id()`. - `warm_hit_returns_same_port_without_respawn` — second call
+        reuses the existing daemon (spawn count stays at 1, returned
+        port and recorded pid are unchanged). - `stale_pid_file_triggers_respawn` — plants a PID file
+        pointing at `u32::MAX - 1` (dead pid) and a bogus stale REST
+        port; primitive detects stale, cleans up, spawns once, and
+        returns a fresh non-stale port. - `concurrent_callers_converge_on_single_spawn` — two
+        `tokio::join!`ed callers under the same options observe the
+        same port; exactly one spawn occurred (file-lock semantics
+        inherited from `ensure_daemon_running`).
   - [x] No new tests are `#[ignore]`d or env-gated; each test sets up
         its own tempdir + in-proc spawner and produces real PASS/FAIL
         based on the primitive's observable behaviour.
@@ -92,16 +90,16 @@ before commit.
     `Summary [   1.328s] 36 tests run: 36 passed (1 leaky), 0 skipped`.
   - Targeted `cargo nextest run -p ah-cli -p ah-vm` regression →
     `Summary [ 248.143s] 1573 tests run: 1550 passed, 23 failed, 7
-    skipped` — exactly the documented 23-failure baseline (env-setup
+skipped` — exactly the documented 23-failure baseline (env-setup
     and pre-existing Interpose/ACP issues; none in `ah-daemon` or
     introduced by M2).
   - Review re-run (2026-06-09, review-agent-M2):
     `cargo nextest run -p ah-daemon --no-fail-fast cold_start_… warm_hit_…
-    stale_pid_file_… concurrent_callers_…` → `Summary [   0.247s] 4
-    tests run: 4 passed, 32 skipped`; full `-p ah-daemon` → `Summary
-    [   1.346s] 36 tests run: 36 passed, 0 skipped`; full `-p ah-cli -p
-    ah-vm` → `Summary [ 250.740s] 1573 tests run: 1550 passed, 23
-    failed, 7 skipped` (same 23-failure baseline, no new categories).
+stale_pid_file_… concurrent_callers_…` → `Summary [   0.247s] 4
+tests run: 4 passed, 32 skipped`; full `-p ah-daemon` → `Summary
+[   1.346s] 36 tests run: 36 passed, 0 skipped`; full `-p ah-cli -p
+ah-vm` → `Summary [ 250.740s] 1573 tests run: 1550 passed, 23
+failed, 7 skipped` (same 23-failure baseline, no new categories).
 - **Notes for M3/M4**:
   - The primitive uses the existing `EnsureDaemonOptions` shape
     unchanged; any future flag the daemon learns (`--rest-port`,
@@ -127,7 +125,7 @@ before commit.
         `20260609000001_add_recordings_index`, schema version bumped
         to 14) with columns `session_id PK`, `events_ahr_path`,
         `acknowledged_seq`, `finalized`, `final_event_seq`,
-        `finalized_at`.  Exposed via `ah_local_db::RecordingsIndexStore`
+        `finalized_at`. Exposed via `ah_local_db::RecordingsIndexStore`
         (`get`, `ensure_row`, `bump_acknowledged_seq`,
         `mark_finalized`) and the value type
         `ah_local_db::RecordingsIndexRecord`.
@@ -136,61 +134,50 @@ before commit.
         now looks up `acknowledged_seq` from `recordings_index`, drops
         records whose `event_idx <= HWM` (silently, debug-logged),
         persists the survivors via `AhrEventWriterRegistry::write_raw_record`,
-        and bumps the HWM to the max `event_idx` written.  Response
-        body's `acknowledged_seq` reflects the post-batch HWM.  This
+        and bumps the HWM to the max `event_idx` written. Response
+        body's `acknowledged_seq` reflects the post-batch HWM. This
         makes overlapping re-posts idempotent without coordination at
         the daemon.
   - [x] **Gap 2 — 404 on unknown session id in both deployment modes.**
         `require_recording_session` (formerly `require_tenant_recording_session`)
         now performs the existence check uniformly: `SingleUser` uses
         `SessionStore::get_session`; `MultiTenant` uses
-        `get_session_for_tenant` for tenant scoping.  A missing
+        `get_session_for_tenant` for tenant scoping. A missing
         session yields 404 + the standard `SessionNotFound`
         problem-details body in both modes, with no `events.ahr`
         created.
   - [x] **Gap 3 — Finalize records state in `recordings_index`.**
         `finalize_recording` now sets `finalized=1`, `final_event_seq`,
         `finalized_at` on the row and stops writing the
-        `events.finalized` sidecar marker file.  The handler verifies
+        `events.finalized` sidecar marker file. The handler verifies
         `final_event_seq == acknowledged_seq` and 409s on mismatch
         (with `acknowledged_seq` + `received_final_event_seq` in the
-        body).  Repeating finalize with the same `final_event_seq` is
+        body). Repeating finalize with the same `final_event_seq` is
         idempotent (returns the original `finalized_at`).
   - [x] **Gap 4 — Post-finalize appends are rejected with 409.**
         Append checks `row.finalized` after validating the request
         body and returns
         `{"error":"session finalized","acknowledged_seq":N}` with
-        HTTP 409.  The `events.ahr` file is not mutated.
+        HTTP 409. The `events.ahr` file is not mutated.
   - [x] Tests: new file
         `crates/ah-rest-server/tests/recording_m3_contract.rs`
-        (9 tests, all PASS):
-        - `recording_append_persists_to_events_ahr_at_expected_path`
-        - `recording_repost_at_same_offset_is_idempotent_with_hwm`
-        - `recording_partial_resume_appends_only_new_suffix`
-        - `recording_unknown_session_id_returns_404_in_singleuser_mode`
-        - `recording_unknown_session_id_returns_404_in_multitenant_mode`
-        - `recording_bad_framing_returns_400`
-        - `recording_finalize_updates_index_row_and_blocks_further_appends`
-        - `recording_finalize_with_mismatched_final_event_seq_returns_409`
-        - `recording_finalize_unknown_session_returns_404`
+        (9 tests, all PASS): - `recording_append_persists_to_events_ahr_at_expected_path` - `recording_repost_at_same_offset_is_idempotent_with_hwm` - `recording_partial_resume_appends_only_new_suffix` - `recording_unknown_session_id_returns_404_in_singleuser_mode` - `recording_unknown_session_id_returns_404_in_multitenant_mode` - `recording_bad_framing_returns_400` - `recording_finalize_updates_index_row_and_blocks_further_appends` - `recording_finalize_with_mismatched_final_event_seq_returns_409` - `recording_finalize_unknown_session_returns_404`
         No test is `#[ignore]`d or env-gated; each test sets up its
         own tempdir + ephemeral server.
   - [x] Pre-existing tests updated to match the new contract (no
-        weakening of assertions):
-        - `crates/ah-rest-server/tests/recording_append_m4.rs` —
-          existing `test_recording_append_binary_and_json_are_byte_equivalent`
-          and `test_recording_append_rejects_malformed_binary_headers`
-          now `register_session_for_recording(&db, …)` (via
-          `ah_local_db::test_insert_minimal_session_row`) before
-          POSTing so the new "session must exist" gate lets the
-          baseline traffic through.  The 400-rejection assertions on
-          malformed framing are unchanged.
-        - `crates/ah-rest-server/tests/tenant_isolation.rs::test_recording_append_and_finalize_are_scoped_to_authenticated_tenant`
-          now asserts on the `recordings_index` row (`finalized=true`,
-          `final_event_seq=Some(2)`) and explicitly asserts the
-          legacy `events.finalized` sidecar is NOT recreated.  The
-          tenant-isolation gates (tenant B → 4xx, tenant A → 200) are
-          unchanged.
+        weakening of assertions): - `crates/ah-rest-server/tests/recording_append_m4.rs` —
+        existing `test_recording_append_binary_and_json_are_byte_equivalent`
+        and `test_recording_append_rejects_malformed_binary_headers`
+        now `register_session_for_recording(&db, …)` (via
+        `ah_local_db::test_insert_minimal_session_row`) before
+        POSTing so the new "session must exist" gate lets the
+        baseline traffic through. The 400-rejection assertions on
+        malformed framing are unchanged. - `crates/ah-rest-server/tests/tenant_isolation.rs::test_recording_append_and_finalize_are_scoped_to_authenticated_tenant`
+        now asserts on the `recordings_index` row (`finalized=true`,
+        `final_event_seq=Some(2)`) and explicitly asserts the
+        legacy `events.finalized` sidecar is NOT recreated. The
+        tenant-isolation gates (tenant B → 4xx, tenant A → 200) are
+        unchanged.
   - [x] `crates/ah-local-db` exposes the new types
         (`RecordingsIndexRecord`, `RecordingsIndexStore`) and a
         deliberately namespaced test helper
@@ -206,9 +193,9 @@ before commit.
     recording test).
 - **Notes for M4 / future iterations**:
   - The `recordings_index` row IS the canonical post-finalize index
-    entry.  Consumers should query
+    entry. Consumers should query
     `RecordingsIndexStore::get(session_id)` rather than stat-ing the
-    sidecar.  Legacy `events.finalized` files on disk remain readable
+    sidecar. Legacy `events.finalized` files on disk remain readable
     but the server no longer writes them.
   - The handler's append-time `event_idx <= HWM` filter only applies
     to `Record::AgentEvent` frames — PTY data / resize / snapshot
@@ -231,22 +218,17 @@ before commit.
     `AH_DAEMON_URL=http://127.0.0.1:${port}`.
 - **State (2026-06-10)**:
   - [x] **Added** `crates/ah-cli/src/agent/in_vm_tunnel.rs` (~330 LOC)
-        housing the host-daemon-driven runner. Public surface:
-        - `build_ssh_reverse_tunnel_args(&SshEndpoint, daemon_port)`
-          — builds an `ssh -R <port>:127.0.0.1:<port>` argv (foreground,
-          `ExitOnForwardFailure=yes`, identity + `user@host` resolved
-          from the orchestrator's `SshEndpoint`).
-        - `build_remote_agent_command(args, agent_software, daemon_port)`
-          — composes the shell one-liner
-          `export AH_DAEMON_URL=http://127.0.0.1:<port>; ah agent start …`,
-          with `shell_quote` handling embedded quotes / spaces.
-        - `build_ssh_agent_exec_options(&SshEndpoint)` /
-          `build_ssh_agent_exec_argv(&SshEndpoint, remote_cmd)` — argv
-          used to invoke the in-VM agent over the same SSH transport.
-        - `spawn_ssh_reverse_tunnel`, `run_agent_over_ssh`,
-          `run_vm_task_via_host_daemon` — async orchestration glue.
-        - `SshReverseTunnel` RAII guard that kills the tunnel child on
-          drop so a failing run never leaks an `ssh -R` process.
+        housing the host-daemon-driven runner. Public surface: - `build_ssh_reverse_tunnel_args(&SshEndpoint, daemon_port)`
+        — builds an `ssh -R <port>:127.0.0.1:<port>` argv (foreground,
+        `ExitOnForwardFailure=yes`, identity + `user@host` resolved
+        from the orchestrator's `SshEndpoint`). - `build_remote_agent_command(args, agent_software, daemon_port)`
+        — composes the shell one-liner
+        `export AH_DAEMON_URL=http://127.0.0.1:<port>; ah agent start …`,
+        with `shell_quote` handling embedded quotes / spaces. - `build_ssh_agent_exec_options(&SshEndpoint)` /
+        `build_ssh_agent_exec_argv(&SshEndpoint, remote_cmd)` — argv
+        used to invoke the in-VM agent over the same SSH transport. - `spawn_ssh_reverse_tunnel`, `run_agent_over_ssh`,
+        `run_vm_task_via_host_daemon` — async orchestration glue. - `SshReverseTunnel` RAII guard that kills the tunnel child on
+        drop so a failing run never leaks an `ssh -R` process.
   - [x] **Modified** `crates/ah-cli/src/agent/start.rs`: the in-method
         `run_vm_task` was reduced to a thin wrapper that delegates to
         `in_vm_tunnel::run_vm_task_via_host_daemon`. The pre-M4 helper
@@ -256,71 +238,52 @@ before commit.
         `crates/ah-cli/src/agent/mod.rs` exposes the new `in_vm_tunnel`
         module.
   - [x] **Modified** `crates/ah-vm/src/lib.rs`: dropped the `pub mod
-        bootstrap;` line and replaced it with a comment pointing future
+    bootstrap;` line and replaced it with a comment pointing future
         readers at `ah_cli::agent::in_vm_tunnel`.
-  - [x] **Deleted**:
-        - `crates/ah-vm/src/bootstrap.rs` (~950 LOC) — the pre-M4
-          `ah webui`-in-VM bootstrapper and its private helpers
-          (`start_access_point`, `wait_for_ready`, `resolve_access_url`,
-          `setup_ssh_tunnel`, `run_health_check`).
-        - `crates/ah-vm/tests/vm_bootstrap.rs` (~740 LOC) — tests for
-          the now-deleted bootstrapper.
+  - [x] **Deleted**: - `crates/ah-vm/src/bootstrap.rs` (~950 LOC) — the pre-M4
+        `ah webui`-in-VM bootstrapper and its private helpers
+        (`start_access_point`, `wait_for_ready`, `resolve_access_url`,
+        `setup_ssh_tunnel`, `run_health_check`). - `crates/ah-vm/tests/vm_bootstrap.rs` (~740 LOC) — tests for
+        the now-deleted bootstrapper.
   - [x] **5 deleted top-level item names** (asserted-deleted by
         `old_bootstrap_helpers_are_deleted` via a grep over
-        `crates/ah-cli/src/` and `crates/ah-vm/src/`):
-        1. `bootstrap_vm_access_point` (`ah_vm::bootstrap`)
-        2. `generate_vm_bootstrap_script` (`ah_vm::bootstrap`)
-        3. `VmBootstrapConfig` struct (`ah_vm::bootstrap`)
-        4. `create_task_via_rest_url` (`ah_cli::agent::start`)
-        5. `stream_task_output_url` (`ah_cli::agent::start`)
+        `crates/ah-cli/src/` and `crates/ah-vm/src/`): 1. `bootstrap_vm_access_point` (`ah_vm::bootstrap`) 2. `generate_vm_bootstrap_script` (`ah_vm::bootstrap`) 3. `VmBootstrapConfig` struct (`ah_vm::bootstrap`) 4. `create_task_via_rest_url` (`ah_cli::agent::start`) 5. `stream_task_output_url` (`ah_cli::agent::start`)
   - [x] **10 new tests** (no `#[ignore]`, no env-gating, no
-        smoke-only assertions):
-        - **5 integration tests** in
-          `crates/ah-cli/tests/agent_start_vm_host_daemon.rs`:
-          1. `run_vm_task_invokes_current_port` — drives
-             `run_vm_task_via_host_daemon` through an in-process
-             `current_port_with_options_for_tests` spawner that writes
-             a PID file at a tempdir path; asserts the runner reads
-             that port (via M2's primitive) instead of hard-coding a
-             value.
-          2. `run_vm_task_constructs_ssh_reverse_tunnel_with_correct_port`
-             — asserts `build_ssh_reverse_tunnel_args` produces an
-             argv containing `-R` immediately followed by
-             `<port>:127.0.0.1:<port>`, with `port` matching the
-             daemon REST port supplied.
-          3. `run_vm_task_sets_AH_DAEMON_URL_in_remote_env` — asserts
-             the remote shell command emitted by
-             `build_remote_agent_command` exports
-             `AH_DAEMON_URL=http://127.0.0.1:<port>` before exec'ing
-             `ah agent start`.
-          4. `run_vm_task_does_not_bootstrap_in_vm_webui` — asserts
-             the composed remote command never contains
-             `ah webui --host 0.0.0.0` (regression guard against
-             reviving the deleted in-VM `ah webui` bootstrap).
-          5. `old_bootstrap_helpers_are_deleted` — greps
-             `crates/ah-cli/src/` and `crates/ah-vm/src/` for
-             definition-shaped occurrences (`fn …`, `pub fn …`,
-             `async fn …`, `pub async fn …`, `pub struct …`) of the 5
-             deleted symbols and fails if any reappear.
-        - **5 unit tests** in the `tests` submodule of
-          `crates/ah-cli/src/agent/in_vm_tunnel.rs`:
-          6. `reverse_tunnel_argv_contains_R_flag_with_matching_ports`
-             — sanity check on the `-R <p>:127.0.0.1:<p>` substring.
-          7. `reverse_tunnel_argv_includes_identity_and_user_at_host`
-             — asserts `-i <key>` is present and the final positional
-             arg is `<user>@<host>` from `SshEndpoint`.
-          8. `reverse_tunnel_argv_is_foreground_no_dash_f` — asserts
-             the argv does not include `-f` (no fork-to-background;
-             the runner needs the tunnel child to live and die under
-             RAII control).
-          9. `reverse_tunnel_argv_sets_exit_on_forward_failure` —
-             asserts `-o ExitOnForwardFailure=yes` is present so a
-             port-collision aborts the tunnel rather than silently
-             losing the reverse forward.
-          10. `shell_quote_handles_embedded_quotes_and_spaces` —
-              pinning the quoting rules used to build the remote
-              one-liner so prompts with `'`, `"`, or spaces round-trip
-              safely.
+        smoke-only assertions): - **5 integration tests** in
+        `crates/ah-cli/tests/agent_start_vm_host_daemon.rs`: 1. `run_vm_task_invokes_current_port` — drives
+        `run_vm_task_via_host_daemon` through an in-process
+        `current_port_with_options_for_tests` spawner that writes
+        a PID file at a tempdir path; asserts the runner reads
+        that port (via M2's primitive) instead of hard-coding a
+        value. 2. `run_vm_task_constructs_ssh_reverse_tunnel_with_correct_port`
+        — asserts `build_ssh_reverse_tunnel_args` produces an
+        argv containing `-R` immediately followed by
+        `<port>:127.0.0.1:<port>`, with `port` matching the
+        daemon REST port supplied. 3. `run_vm_task_sets_AH_DAEMON_URL_in_remote_env` — asserts
+        the remote shell command emitted by
+        `build_remote_agent_command` exports
+        `AH_DAEMON_URL=http://127.0.0.1:<port>` before exec'ing
+        `ah agent start`. 4. `run_vm_task_does_not_bootstrap_in_vm_webui` — asserts
+        the composed remote command never contains
+        `ah webui --host 0.0.0.0` (regression guard against
+        reviving the deleted in-VM `ah webui` bootstrap). 5. `old_bootstrap_helpers_are_deleted` — greps
+        `crates/ah-cli/src/` and `crates/ah-vm/src/` for
+        definition-shaped occurrences (`fn …`, `pub fn …`,
+        `async fn …`, `pub async fn …`, `pub struct …`) of the 5
+        deleted symbols and fails if any reappear. - **5 unit tests** in the `tests` submodule of
+        `crates/ah-cli/src/agent/in_vm_tunnel.rs`: 6. `reverse_tunnel_argv_contains_R_flag_with_matching_ports`
+        — sanity check on the `-R <p>:127.0.0.1:<p>` substring. 7. `reverse_tunnel_argv_includes_identity_and_user_at_host`
+        — asserts `-i <key>` is present and the final positional
+        arg is `<user>@<host>` from `SshEndpoint`. 8. `reverse_tunnel_argv_is_foreground_no_dash_f` — asserts
+        the argv does not include `-f` (no fork-to-background;
+        the runner needs the tunnel child to live and die under
+        RAII control). 9. `reverse_tunnel_argv_sets_exit_on_forward_failure` —
+        asserts `-o ExitOnForwardFailure=yes` is present so a
+        port-collision aborts the tunnel rather than silently
+        losing the reverse forward. 10. `shell_quote_handles_embedded_quotes_and_spaces` —
+        pinning the quoting rules used to build the remote
+        one-liner so prompts with `'`, `"`, or spaces round-trip
+        safely.
   - [x] `crates/ah-cli/tests/agent_start_vm.rs` was adapted to the
         new entry point (no assertion weakening; the file shrank from
         repeated `bootstrap_*` mocking scaffolding to the M4-shaped
@@ -346,15 +309,15 @@ before commit.
     → `Summary [   0.141s] 3 tests run: 3 passed, 0 skipped`.
   - Full `cargo nextest run -p ah-cli --no-fail-fast` regression →
     `Summary [  56.503s] 1444 tests run: 1349 passed (1 leaky), 95
-    failed, 7 skipped`. Pre-M4 baseline on the same checkout (with
+failed, 7 skipped`. Pre-M4 baseline on the same checkout (with
     M4 work stashed) measured `1434 tests run: 1339 passed, 95
-    failed, 7 skipped`; `comm -3` between the two sorted failure
+failed, 7 skipped`; `comm -3` between the two sorted failure
     lists shows the **identical 95-test failure set** in both runs —
     M4 introduces no regressions and the +10 test delta matches
     exactly the 5 unit + 5 integration tests added above. (Note: the
     pre-M4 `-p ah-cli`-only baseline is 95, not 23; the 23 figure
     cited in the M2 status was measured against the wider `-p ah-cli
-    -p ah-vm` scope, which adds ~130 ah-vm tests that all pass.)
+-p ah-vm` scope, which adds ~130 ah-vm tests that all pass.)
   - The 5 unit tests are inside the `ah-cli` lib target and so are
     not exercised by the `--test agent_start_vm_host_daemon` binary
     run; they are covered by the lib-test invocation in the full
@@ -379,7 +342,7 @@ before commit.
     - `VmMount<'a>` gained two fields: `name: &'a str` (the
       orchestrator-specific mount tag — `--dir <name>:…` for Tart,
       9P tag for libvirt, SMB share name for Hyper-V) and `mode:
-      VmMountMode` (replaces the old `writable: bool`). The single
+VmMountMode` (replaces the old `writable: bool`). The single
       pre-existing test in `orchestrator.rs` was updated to construct
       the new shape and additionally pins both `VmMountMode` variants,
       `is_writable()`, and serde round-trip. All in-crate
@@ -387,12 +350,13 @@ before commit.
       callers were constructing `VmMount` directly).
   - [x] **Added** `crates/ah-cli/src/agent/cred_mounts.rs` (~290 LOC):
     - `pub struct CredentialMount { host_path, guest_mount_name,
-      guest_canonical_path, mode }`.
+guest_canonical_path, mode }`.
     - `pub struct CredentialMountManifest { entries:
-      Vec<CredentialMount> }` with `len`/`is_empty`/`find`.
+Vec<CredentialMount> }` with `len`/`is_empty`/`find`.
     - `pub fn standard_credential_manifest_with_home(home: &Path)`
       and `pub fn standard_credential_manifest()` — the canonical M5
       table:
+
       | Host path | Guest mount name | Mode |
       |---|---|---|
       | `$HOME/.config/agent-harbor` | `ah-config` | rw |
@@ -401,8 +365,9 @@ before commit.
       | `$HOME/.claude` | `claude-home` | rw |
       | `$HOME/.config/gemini-cli` | `gemini-config` | rw |
       | `$HOME/.config/github-copilot` | `copilot-config` | ro |
+
     - `pub fn filter_present` and `pub async fn ensure_credential_mounts(
-      orchestrator, vm_id, manifest)` — the latter validates the VM
+orchestrator, vm_id, manifest)` — the latter validates the VM
       exists via `get_vm`, partitions the manifest into `present` /
       `missing`, logs each (INFO for present, WARN for missing —
       "user doesn't use this agent" case), and returns the
@@ -418,12 +383,12 @@ before commit.
       `ensure_credential_mounts_skips_missing_host_paths`,
       `bootstrap_script_source_carries_all_six_mount_links`.
   - [x] **Added** `crates/ah-cli/scripts/ah-vm-cred-bootstrap` (POSIX
-    `/bin/sh`, mode 0755): symlinks `$SHARE/<mount-name>` →
-    `$HOME/<canonical-path>` for all six rows, idempotent (`rm -f`
-    before `ln -s`), silently skips missing entries. Honours
-    `AH_VM_MOUNT_BASE` env override (defaults to Tart's
-    `/Volumes/My Shared Files`) so the M5 shell test (and future
-    libvirt/Hyper-V) can repoint `$SHARE` to a tempdir.
+        `/bin/sh`, mode 0755): symlinks `$SHARE/<mount-name>` →
+        `$HOME/<canonical-path>` for all six rows, idempotent (`rm -f`
+        before `ln -s`), silently skips missing entries. Honours
+        `AH_VM_MOUNT_BASE` env override (defaults to Tart's
+        `/Volumes/My Shared Files`) so the M5 shell test (and future
+        libvirt/Hyper-V) can repoint `$SHARE` to a tempdir.
   - [x] **Extended** `crates/ah-cli/src/agent/in_vm_tunnel.rs`:
     - `pub fn build_scp_upload_args(ssh, local_source, remote_path)`
       — builds the `scp` argv (capital `-P` for the port, matching
@@ -436,7 +401,7 @@ before commit.
       finishes.
     - `build_remote_agent_command` was modified to prepend the
       bootstrap step: `chmod +x <path> && <path> && export
-      AH_DAEMON_URL=… && exec ah agent start …`. The bootstrap MUST
+AH_DAEMON_URL=… && exec ah agent start …`. The bootstrap MUST
       run before `AH_DAEMON_URL` is exported and before `ah` is
       `exec`'d so credentials are visible at agent startup.
     - `run_vm_task_via_host_daemon` now calls
@@ -444,11 +409,10 @@ before commit.
       reverse-tunnel spawn and the agent invocation (the temp file
       is held in `_bootstrap_local` for the lifetime of the call).
   - [x] **Added** `crates/ah-cli/tests/agent_cred_mounts.rs` (~480 LOC),
-    6 integration tests (5 mandated by M5 + 1 env-resolution sanity):
+        6 integration tests (5 mandated by M5 + 1 env-resolution sanity):
     1. `standard_credential_manifest_lists_six_entries` — pins the
-       6-row M5 table (host_path, guest_mount_name, mode) in
-       lexical/spec order; also maps each row through `VmMount<'_>`
-       to confirm the new `name` + `mode` fields round-trip.
+       6-row M5 table (host*path, guest_mount_name, mode) in
+       lexical/spec order; also maps each row through `VmMount<'*>`to confirm the new`name`+`mode` fields round-trip.
     2. `ensure_credential_mounts_skips_missing_host_paths` — uses a
        `tempfile::tempdir()` fake `$HOME` with only 2 of 6 source
        paths created (`~/.claude` + `~/.codex`); drives a
@@ -491,8 +455,8 @@ before commit.
     `*_AH_DAEMON_URL_*` M4 test name, plus an `unused import` warning
     on `AsyncWriteExt` in the doc-hidden helper — non-blocking).
   - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-    cargo nextest run -p ah-cli --no-fail-fast cred_mounts manifest
-    bootstrap'` →
+cargo nextest run -p ah-cli --no-fail-fast cred_mounts manifest
+bootstrap'` →
     `Summary [   1.724s] 16 tests run: 16 passed, 1445 skipped`
     (the 16 = 5 new integration tests + 1 sanity integration test +
     4 unit tests inside `cred_mounts.rs` + 2 M4 regression tests
@@ -502,13 +466,13 @@ before commit.
     `use_cmd::desktop::*manifest*`); zero failures and zero skipped
     among the 10 M5-introduced tests).
   - `nix develop --command cargo nextest run -p ah-cli --no-fail-fast
-    --test agent_start_vm_host_daemon` →
+--test agent_start_vm_host_daemon` →
     `Summary [   0.421s] 5 tests run: 5 passed, 0 skipped`
     (M4 contract unchanged: the bootstrap-prefix insertion did not
     break `run_vm_task_sets_AH_DAEMON_URL_in_remote_env` or
     `run_vm_task_does_not_bootstrap_in_vm_webui`).
   - `nix develop --command cargo nextest run -p ah-cli --no-fail-fast
-    --test agent_start_vm` →
+--test agent_start_vm` →
     `Summary [   0.129s] 3 tests run: 3 passed, 0 skipped`
     (M4 wrapper still works; `VmCreateOptions::mounts: vec![]` call
     sites unaffected).
@@ -541,8 +505,8 @@ before commit.
 ## M6 — Smoke test — **Completed (2026-06-10)**
 
 - **Goal**: `ah agent start --sandbox --sandbox-type vm
-  --vm-orchestrator tart --vm-name ah-test-runner-macos --agent
-  claude-code --prompt "echo hello > /tmp/hello"` succeeds end-to-end.
+--vm-orchestrator tart --vm-name ah-test-runner-macos --agent
+claude-code --prompt "echo hello > /tmp/hello"` succeeds end-to-end.
 - **Scope split for M6 (autonomous-execution adjustment)**:
   The literal "real Tart VM + real API credentials + real AHR file"
   smoke is blocked on external prerequisites (FSKit extension dev-mode
@@ -563,28 +527,25 @@ before commit.
      listing the six steps an operator runs once FSKit dev-mode is on
      and credentials are in place.
 - **State (2026-06-10)**:
-  - [x] **Wired** `standard_credential_manifest()` + `filter_present()`
-        + `credential_mounts_as_vm_mounts()` into
+  - [x] **Wired** `standard_credential_manifest()` + `filter_present()` + `credential_mounts_as_vm_mounts()` into
         `crates/ah-cli/src/agent/start.rs` (`run_in_vm`, around
         the construction of `VmCreateOptions` at the previously-empty
         `mounts: vec![]` line). The resolved manifest is computed once
-        per `run_in_vm` invocation and used in two branches:
-        - **Temporary VM** — the present-on-host `VmMount<'_>` slice is
-          passed to `orchestrator.create_vm(opts)` so the per-backend
-          translation (Tart `--dir <name>:<host_path>`, libvirt 9p tag,
-          Hyper-V SMB share) happens at create time.
-        - **Named VM** — the orchestrator surface does not expose the
-          VM's existing mounts via `VmInfo`, so M6 emits a single WARN
-          line via `warn_if_named_vm_may_lack_credential_mounts` listing
-          the present-on-host entries that *would* have been wired at
-          create time. This is the simplest sufficient behaviour for
-          M6: Tart does not allow hot-mounting `--dir` shares, the
-          long-lived `ah-test-runner-macos` VM is created out-of-band by
-          `prepare.sh`, and a reviewer can validate the WARN line ⇒
-          recreate flow without an automated reboot of the operator's
-          machine. A future revision can extend `VmInfo` (or add a
-          probe-over-SSH check) to verify mounts and conditionally
-          recreate; the WARN keeps the operator in the loop today.
+        per `run_in_vm` invocation and used in two branches: - **Temporary VM** — the present-on-host `VmMount<'_>` slice is
+        passed to `orchestrator.create_vm(opts)` so the per-backend
+        translation (Tart `--dir <name>:<host_path>`, libvirt 9p tag,
+        Hyper-V SMB share) happens at create time. - **Named VM** — the orchestrator surface does not expose the
+        VM's existing mounts via `VmInfo`, so M6 emits a single WARN
+        line via `warn_if_named_vm_may_lack_credential_mounts` listing
+        the present-on-host entries that _would_ have been wired at
+        create time. This is the simplest sufficient behaviour for
+        M6: Tart does not allow hot-mounting `--dir` shares, the
+        long-lived `ah-test-runner-macos` VM is created out-of-band by
+        `prepare.sh`, and a reviewer can validate the WARN line ⇒
+        recreate flow without an automated reboot of the operator's
+        machine. A future revision can extend `VmInfo` (or add a
+        probe-over-SSH check) to verify mounts and conditionally
+        recreate; the WARN keeps the operator in the loop today.
   - [x] **Added** `crates/ah-cli/src/agent/cred_mounts.rs::credential_mounts_as_vm_mounts`
         — the borrow-from-`&[CredentialMount]` → `Vec<VmMount<'_>>`
         helper that lets the wiring run without cloning every path.
@@ -592,61 +553,56 @@ before commit.
         — the named-VM WARN emitter (described above).
   - [x] **Added** `crates/ah-cli/tests/agent_start_vm_smoke.rs` (5
         smoke tests, no `#[ignore]`, no env-gating, no smoke-only
-        assertions; all 5 PASS in the targeted nextest run below):
-        1. `smoke_full_call_chain_with_stub_orchestrator` — drives the
-           full M2 → M5 → M6 chain: `current_port()` returns a non-zero
-           port (in-process spawner), `standard_credential_manifest_with_home`
-           against a fake `$HOME` with 2 of 6 dirs present yields a
-           2-entry `present` set, `credential_mounts_as_vm_mounts`
-           builds the borrowed slice, the stub orchestrator's
-           `create_vm` records `mounts=[claude-home=…, codex-home=…]`,
-           the reverse-tunnel argv contains `-R <port>:127.0.0.1:<port>`
-           with the daemon port, the scp argv ends at
-           `REMOTE_BOOTSTRAP_PATH`, and the remote shell command
-           sequences `chmod → bootstrap → AH_DAEMON_URL → exec ah agent
-           start` in that exact order.
-        2. `smoke_credentials_propagate_to_remote_env` — pins the
-           per-row mapping (`guest_mount_name`, in-guest canonical
-           path, mode) for all 6 manifest entries against both the
-           `VmMount<'_>` shape AND the embedded `BOOTSTRAP_SCRIPT_SOURCE`
-           bytes. Catches a future edit that drops a row from either
-           side (Rust manifest vs. shell script).
-        3. `smoke_temporary_vm_created_with_credential_mounts` —
-           reproduces the temp-VM branch of `run_in_vm` against a
-           `RecordingStubOrchestrator` that snapshots the
-           `VmCreateOptions::mounts` slice into owned form, then
-           asserts: 3 of 6 present-on-host paths land as 3 captured
-           mounts with the right names, the right modes (RW for
-           claude/codex, RO for copilot), and `host_path` actually
-           exists on disk (proves the runner passes operator-resolved
-           paths, not placeholders).
-        4. `smoke_named_vm_logs_warning_if_mounts_missing` — exercises
-           `warn_if_named_vm_may_lack_credential_mounts` with a custom
-           `tracing_subscriber::fmt` `MakeWriter` that captures the
-           log buffer; asserts WARN level, the VM name appears, both
-           mount names appear in the message, and NO WARN is emitted
-           when `present` is empty (no credentials = nothing to warn
-           about). Captures the M6 behaviour for the named-VM branch
-           directly so a regression that swallows the WARN (or
-           upgrades it to an ERROR that blocks the run) fails this
-           test.
-        5. `smoke_full_workflow_produces_expected_ssh_invocation` —
-           pins the FULL argv shape of every command the runner would
-           feed to `ssh`/`bash` (`-N`, `-T`, `-R 9911:127.0.0.1:9911`,
-           `-p 2222`, `StrictHostKeyChecking=no`,
-           `ExitOnForwardFailure=yes`, `ServerAliveInterval=30`,
-           identity file path, `admin@127.0.0.1` as final arg) plus
-           the strict ordering of `chmod → bootstrap → AH_DAEMON_URL
-           → exec ah → --agent claude → --prompt <text>` inside the
-           remote command. Banned-substring guard: `ah webui --host`
-           and `/api/v1/tasks` must NOT appear anywhere (regression
-           guard against reviving the deleted in-VM `ah webui`
-           bootstrap).
+        assertions; all 5 PASS in the targeted nextest run below): 1. `smoke_full_call_chain_with_stub_orchestrator` — drives the
+        full M2 → M5 → M6 chain: `current_port()` returns a non-zero
+        port (in-process spawner), `standard_credential_manifest_with_home`
+        against a fake `$HOME` with 2 of 6 dirs present yields a
+        2-entry `present` set, `credential_mounts_as_vm_mounts`
+        builds the borrowed slice, the stub orchestrator's
+        `create_vm` records `mounts=[claude-home=…, codex-home=…]`,
+        the reverse-tunnel argv contains `-R <port>:127.0.0.1:<port>`
+        with the daemon port, the scp argv ends at
+        `REMOTE_BOOTSTRAP_PATH`, and the remote shell command
+        sequences `chmod → bootstrap → AH_DAEMON_URL → exec ah agent
+       start` in that exact order. 2. `smoke_credentials_propagate_to_remote_env` — pins the
+        per-row mapping (`guest_mount_name`, in-guest canonical
+        path, mode) for all 6 manifest entries against both the
+        `VmMount<'_>` shape AND the embedded `BOOTSTRAP_SCRIPT_SOURCE`
+        bytes. Catches a future edit that drops a row from either
+        side (Rust manifest vs. shell script). 3. `smoke_temporary_vm_created_with_credential_mounts` —
+        reproduces the temp-VM branch of `run_in_vm` against a
+        `RecordingStubOrchestrator` that snapshots the
+        `VmCreateOptions::mounts` slice into owned form, then
+        asserts: 3 of 6 present-on-host paths land as 3 captured
+        mounts with the right names, the right modes (RW for
+        claude/codex, RO for copilot), and `host_path` actually
+        exists on disk (proves the runner passes operator-resolved
+        paths, not placeholders). 4. `smoke_named_vm_logs_warning_if_mounts_missing` — exercises
+        `warn_if_named_vm_may_lack_credential_mounts` with a custom
+        `tracing_subscriber::fmt` `MakeWriter` that captures the
+        log buffer; asserts WARN level, the VM name appears, both
+        mount names appear in the message, and NO WARN is emitted
+        when `present` is empty (no credentials = nothing to warn
+        about). Captures the M6 behaviour for the named-VM branch
+        directly so a regression that swallows the WARN (or
+        upgrades it to an ERROR that blocks the run) fails this
+        test. 5. `smoke_full_workflow_produces_expected_ssh_invocation` —
+        pins the FULL argv shape of every command the runner would
+        feed to `ssh`/`bash` (`-N`, `-T`, `-R 9911:127.0.0.1:9911`,
+        `-p 2222`, `StrictHostKeyChecking=no`,
+        `ExitOnForwardFailure=yes`, `ServerAliveInterval=30`,
+        identity file path, `admin@127.0.0.1` as final arg) plus
+        the strict ordering of `chmod → bootstrap → AH_DAEMON_URL
+       → exec ah → --agent claude → --prompt <text>` inside the
+        remote command. Banned-substring guard: `ah webui --host`
+        and `/api/v1/tasks` must NOT appear anywhere (regression
+        guard against reviving the deleted in-VM `ah webui`
+        bootstrap).
   - [x] **Added** `specs/Public/Dev-VM-Sessions.smoke-procedure.md`
         (~1200 words) — the operator-facing recipe for the manual
         half: prerequisites (FSKit dev-mode, base image, credentials,
         named VM), step-by-step procedure (daemon ensure → `ah agent
-        start` → AHR file check → `ah session view` → in-VM
+    start` → AHR file check → `ah session view` → in-VM
         side-effect check), expected output, and a diagnostics table
         covering the common failure modes (FSKit dev-mode off, port
         collision, AH_DAEMON_URL not propagating, named-VM mounts
@@ -656,31 +612,31 @@ before commit.
     (only the pre-existing non-snake-case warning on the M4
     `*_AH_DAEMON_URL_*` test name).
   - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-    cargo nextest run -p ah-cli --no-fail-fast --test agent_start_vm_smoke'`
+cargo nextest run -p ah-cli --no-fail-fast --test agent_start_vm_smoke'`
     → `Summary [   0.199s] 5 tests run: 5 passed, 0 skipped`.
   - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-    cargo nextest run -p ah-cli --no-fail-fast smoke'` →
+cargo nextest run -p ah-cli --no-fail-fast smoke'` →
     `Summary [   0.224s] 5 tests run: 5 passed, 1461 skipped` (the
     `smoke` substring filter matches only the 5 new M6 tests; no
     pre-existing test uses `smoke` in its name).
   - M4/M5 regression sweep:
     `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-    cargo nextest run -p ah-cli --no-fail-fast --test agent_cred_mounts
-    --test agent_start_vm_host_daemon --test agent_start_vm --test
-    agent_start_vm_smoke'` → `Summary [   0.997s] 19 tests run: 19
-    passed, 0 skipped` (M5's 6 cred-mount tests + M4's 5 host-daemon
+cargo nextest run -p ah-cli --no-fail-fast --test agent_cred_mounts
+--test agent_start_vm_host_daemon --test agent_start_vm --test
+agent_start_vm_smoke'` → `Summary [   0.997s] 19 tests run: 19
+passed, 0 skipped` (M5's 6 cred-mount tests + M4's 5 host-daemon
     tests + the 3 generic agent_start_vm tests + the 5 new M6 smoke
     tests — no regressions in the M4/M5 surface introduced by the M6
     wiring change).
   - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-    cargo nextest run -p ah-cli --no-fail-fast --lib cred_mounts'` →
+cargo nextest run -p ah-cli --no-fail-fast --lib cred_mounts'` →
     `Summary [   0.148s] 4 tests run: 4 passed, 1006 skipped`
     (the in-file `cred_mounts.rs` unit tests still pass after the
     addition of `credential_mounts_as_vm_mounts` +
     `warn_if_named_vm_may_lack_credential_mounts`).
 - **Spec verification gates covered by this M6**:
   - [x] The `current_port → manifest → mounts → ssh tunnel → bootstrap
-        script → remote agent invocation` call chain is exercised end
+    script → remote agent invocation` call chain is exercised end
         to end against a stub orchestrator and an in-process daemon.
   - [x] `VmCreateOptions::mounts` carries the present-on-host
         manifest entries at temp-VM create time (the M5-deferred
@@ -722,6 +678,7 @@ The patch was extracted and applied to the host workspace as commit
 `61e7aa4b1`.
 
 **Fix shape** (deeper than the original prompt suggested):
+
 1. Widened `mode_t` → `c_int` in `open/openat/openat64/creat` hook
    signatures in `crates/agentfs-interpose-shim/src/unix/mod.rs`,
    narrowing back to `mode_t` only at syscall/daemon forwarding
@@ -732,6 +689,7 @@ The patch was extracted and applied to the host workspace as commit
    from the caller stack with the correct ABI.
 
 **Verified in VM by codex itself**:
+
 - `cargo build -p agentfs-interpose-shim` — clean.
 - `cargo nextest run -p agentfs --test shared_fs_tests test_basic_open::case_1_interpose` — **PASS** (the target test).
 - `just test-rust-package stackable-hooks` — 26 tests pass.
@@ -772,7 +730,7 @@ single-use semantics:
    independent runs in the VM) causes the issuer to invalidate the
    shared refresh token — the second refresh attempt fails with
    `Your access token could not be refreshed because your refresh token
-   was already used`. Observed on 2026-06-10 with all three of the
+was already used`. Observed on 2026-06-10 with all three of the
    user's codex auth profiles (`auth.json`,
    `blocksense.auth.json`, `eli.auth.json`) after scp'ing each into
    the VM.
@@ -820,8 +778,8 @@ itself.
   presence, named-VM running state, FSKit dev-mode, host
   `~/.claude/.credentials.json`, `ah daemon port`, and SSH identity
   before invoking `ah agent start --sandbox --sandbox-type vm
-  --vm-orchestrator tart --vm-name ah-test-runner-macos --agent
-  claude-code --prompt "<dogfood-prompt>"`. The exact prompt text
+--vm-orchestrator tart --vm-name ah-test-runner-macos --agent
+claude-code --prompt "<dogfood-prompt>"`. The exact prompt text
   lives between `EOF_DOGFOOD_PROMPT_BEGIN` markers and is asserted-on
   by the dry-run test below so the two never drift. After the agent
   exits the script locates the newest session under
@@ -861,14 +819,14 @@ itself.
      test for the heredoc-parser helper used by tests (1) and (2).
      Catches a parser regression that would silently return the
      wrong slice.
-  Plus `dogfood_script_path_resolves_to_existing_file` (path-
-  resolution sanity for `dogfood_script_path()`).
+     Plus `dogfood_script_path_resolves_to_existing_file` (path-
+     resolution sanity for `dogfood_script_path()`).
 
 **Verification of M7 artifacts (this milestone, autonomous):**
 
 - `nix develop --command cargo build -p ah-cli --tests` → green.
 - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-  cargo nextest run -p ah-cli --no-fail-fast dogfood'` →
+cargo nextest run -p ah-cli --no-fail-fast dogfood'` →
   `Summary [   0.216s] 4 tests run: 4 passed, 1467 skipped`
   (the 4 = `dogfood_prompt_validates`,
   `dogfood_invocation_constructs_correctly`,
@@ -880,11 +838,11 @@ itself.
   invoked).
 - M4/M5/M6/M7 regression sweep:
   `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-  cargo nextest run -p ah-cli --no-fail-fast --test
-  agent_start_vm_dogfood_dry_run --test agent_start_vm_host_daemon
-  --test agent_start_vm_smoke --test agent_cred_mounts --test
-  agent_start_vm'` → `Summary [   1.038s] 24 tests run: 24 passed, 0
-  skipped` (M7's 5 new + M6's 5 smoke + M5's 6 cred-mounts + M4's 5
+cargo nextest run -p ah-cli --no-fail-fast --test
+agent_start_vm_dogfood_dry_run --test agent_start_vm_host_daemon
+--test agent_start_vm_smoke --test agent_cred_mounts --test
+agent_start_vm'` → `Summary [   1.038s] 24 tests run: 24 passed, 0
+skipped` (M7's 5 new + M6's 5 smoke + M5's 6 cred-mounts + M4's 5
   host-daemon + 3 generic agent_start_vm — no regressions in the
   M4/M5/M6 surface introduced by the M7 work).
 
@@ -893,7 +851,7 @@ itself.
 - `ah session view <id>` shows the agent's trajectory (file edits,
   tool calls, LLM rounds, command-trace records).
 - `cargo nextest run -p agentfs --test shared_fs_tests
-  test_basic_open::case_1_interpose` passes after the agent's commit
+test_basic_open::case_1_interpose` passes after the agent's commit
   lands on branch `m7-dogfood-interpose-mode-t-fix` inside the VM.
 - The fix is reviewed by a human before merging.
 

@@ -46,7 +46,7 @@ Check the file against the format specification. Things in scope:
 Things NOT in scope (do not report on them, even if you notice):
 
 - Whether a deliverable is factually achievable
-- Whether a milestone's dependencies are *strategically* right
+- Whether a milestone's dependencies are _strategically_ right
 - Whether the test set is comprehensive
 - Whether file paths cited in the milestone exist in the repository
 - Whether a deliverable references a real code symbol

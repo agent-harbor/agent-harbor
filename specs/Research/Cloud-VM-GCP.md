@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — GCP (Compute Engine + Image Families) research
 status: Draft, Research
 milestone: CV2
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -32,18 +34,18 @@ Unlike EC2, GCE is **zonal**: every instance lives in exactly one zone
 (e.g. `us-central1-a`), and the call is scoped accordingly. The request
 body the AH adapter assembles has a small required subset:
 
-| Field | Required | Notes for AH |
-|-------|----------|--------------|
-| `name` | yes | DNS-1123 label, unique within the (project, zone). AH uses `ah-<session_id>-<short_rand>`. |
-| `machineType` | yes | A zonal URL: `zones/us-central1-a/machineTypes/e2-small`. AH `size_class` maps to a list, e.g. `small → e2-small`, `medium → n2-standard-2`, `gpu → g2-standard-4` (with attached `acceleratorConfig`). |
-| `disks[]` | yes | At least one with `boot=true`. `initializeParams.sourceImage` accepts a family URL (see §2.3) like `projects/agent-harbor-public/global/images/family/ah-base-x86_64`. `autoDelete=true` is the AH default. |
-| `networkInterfaces[]` | yes | At least one; `network=global/networks/default` plus an `accessConfigs` entry to get an ephemeral external IPv4. AH normally leaves `accessConfigs` empty (no public IP) and relies on the reverse-SSH model. |
-| `metadata.items[]` | no | Where AH injects `ssh-keys`, `startup-script`, `shutdown-script`, and custom `ah-session-id` keys. Replaces EC2 `UserData` + tags-for-metadata. |
-| `serviceAccounts[]` | no | The default Compute Engine SA gets attached unless overridden. Set `scopes` (legacy) **or** rely on IAM roles bound to the SA (modern). |
-| `labels` | no | Key/value map applied at create time — the GCP analog of EC2 tags for cost attribution. Keys/values lower-case, limited charset. |
-| `tags.items[]` | no | **Network** tags only — these are firewall-rule targets, not free-form labels. Different concept from EC2 tags. |
-| `scheduling` | no | `preemptible=true` or `provisioningModel=SPOT` for Spot VMs; `automaticRestart`, `onHostMaintenance` (`MIGRATE` vs `TERMINATE`), `instanceTerminationAction`. |
-| `shieldedInstanceConfig` | no | `enableSecureBoot`, `enableVtpm`, `enableIntegrityMonitoring`. AH should enable all three by default. |
+| Field                    | Required | Notes for AH                                                                                                                                                                                                  |
+| ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                   | yes      | DNS-1123 label, unique within the (project, zone). AH uses `ah-<session_id>-<short_rand>`.                                                                                                                    |
+| `machineType`            | yes      | A zonal URL: `zones/us-central1-a/machineTypes/e2-small`. AH `size_class` maps to a list, e.g. `small → e2-small`, `medium → n2-standard-2`, `gpu → g2-standard-4` (with attached `acceleratorConfig`).       |
+| `disks[]`                | yes      | At least one with `boot=true`. `initializeParams.sourceImage` accepts a family URL (see §2.3) like `projects/agent-harbor-public/global/images/family/ah-base-x86_64`. `autoDelete=true` is the AH default.   |
+| `networkInterfaces[]`    | yes      | At least one; `network=global/networks/default` plus an `accessConfigs` entry to get an ephemeral external IPv4. AH normally leaves `accessConfigs` empty (no public IP) and relies on the reverse-SSH model. |
+| `metadata.items[]`       | no       | Where AH injects `ssh-keys`, `startup-script`, `shutdown-script`, and custom `ah-session-id` keys. Replaces EC2 `UserData` + tags-for-metadata.                                                               |
+| `serviceAccounts[]`      | no       | The default Compute Engine SA gets attached unless overridden. Set `scopes` (legacy) **or** rely on IAM roles bound to the SA (modern).                                                                       |
+| `labels`                 | no       | Key/value map applied at create time — the GCP analog of EC2 tags for cost attribution. Keys/values lower-case, limited charset.                                                                              |
+| `tags.items[]`           | no       | **Network** tags only — these are firewall-rule targets, not free-form labels. Different concept from EC2 tags.                                                                                               |
+| `scheduling`             | no       | `preemptible=true` or `provisioningModel=SPOT` for Spot VMs; `automaticRestart`, `onHostMaintenance` (`MIGRATE` vs `TERMINATE`), `instanceTerminationAction`.                                                 |
+| `shieldedInstanceConfig` | no       | `enableSecureBoot`, `enableVtpm`, `enableIntegrityMonitoring`. AH should enable all three by default.                                                                                                         |
 
 References: [`instances.insert` REST](https://cloud.google.com/compute/docs/reference/rest/v1/instances/insert),
 [`gcloud compute instances create`](https://cloud.google.com/sdk/gcloud/reference/compute/instances/create),
@@ -89,7 +91,7 @@ Callers either:
   `Operation` future, or `gcloud … --async=false` (the CLI default,
   which polls for you), or
 - **Poll `zoneOperations.get`** and read `status` (`PENDING → RUNNING →
-  DONE`) plus `error.errors[]`.
+DONE`) plus `error.errors[]`.
 
 Two-stage waiting is therefore: (a) wait for the `instances.insert`
 Operation to be `DONE`, then (b) poll `instances.get` until
@@ -99,12 +101,12 @@ of EC2's `instance-status-ok` health check.
 
 ### 1.3 Stop vs suspend vs reset vs delete
 
-| Op | gcloud | Billing effect | Disks retained? |
-|----|--------|----------------|------------------|
-| **STOP** (`instances.stop`) | `gcloud compute instances stop` | No vCPU/RAM charges; PD storage still billed | yes |
-| **SUSPEND** (`instances.suspend`) | `gcloud compute instances suspend` | A small fee for the suspended-memory snapshot, plus PD storage | yes |
-| **RESET** (`instances.reset`) | `gcloud compute instances reset` | Unchanged (hard reboot) | yes |
-| **DELETE** (`instances.delete`) | `gcloud compute instances delete` | None thereafter | only if `autoDelete=false` on a disk |
+| Op                                | gcloud                             | Billing effect                                                 | Disks retained?                      |
+| --------------------------------- | ---------------------------------- | -------------------------------------------------------------- | ------------------------------------ |
+| **STOP** (`instances.stop`)       | `gcloud compute instances stop`    | No vCPU/RAM charges; PD storage still billed                   | yes                                  |
+| **SUSPEND** (`instances.suspend`) | `gcloud compute instances suspend` | A small fee for the suspended-memory snapshot, plus PD storage | yes                                  |
+| **RESET** (`instances.reset`)     | `gcloud compute instances reset`   | Unchanged (hard reboot)                                        | yes                                  |
+| **DELETE** (`instances.delete`)   | `gcloud compute instances delete`  | None thereafter                                                | only if `autoDelete=false` on a disk |
 
 For AH the default at session end is **DELETE**. `STOP` is the
 "pause overnight" affordance. `SUSPEND` is rarely the right answer for
@@ -119,7 +121,7 @@ should pick from them in priority order:
 
 1. **`scheduling.maxRunDuration` + `instanceTerminationAction=DELETE`.**
    Native field on the instance; Compute Engine itself enforces it
-   even if the caller dies. *This is the AWS-orphan-fix done right.*
+   even if the caller dies. _This is the AWS-orphan-fix done right._
    Available for all VMs (Spot and on-demand). The AH adapter should
    set this for **every** provisioned VM as a backstop.
 2. **Spot VM (`provisioningModel=SPOT`) with 24-hour implicit cap.**
@@ -181,7 +183,7 @@ region → AMI-id lookup table either.
 - **GCP Marketplace** (paid, partner onboarding) — overkill for AH's
   open base images.
 - **Cross-project copy**: `gcloud compute images create … --source-image
-  projects/SRC/global/images/IMG`; caller needs `compute.imageUser` on
+projects/SRC/global/images/IMG`; caller needs `compute.imageUser` on
   the source.
 
 Images are **global resources** — no per-region copy is needed. (Image
@@ -211,8 +213,8 @@ Endpoints the in-VM AH agent cares about:
 - `instance/service-accounts/default/token` — short-lived OAuth2
   access token for the attached SA.
 - `instance/service-accounts/default/identity?audience=…` — signed
-  **OIDC ID token** with the SA as subject. *More flexible than EC2's
-  IMDS STS creds*: the audience field lets the in-VM agent identify
+  **OIDC ID token** with the SA as subject. _More flexible than EC2's
+  IMDS STS creds_: the audience field lets the in-VM agent identify
   itself to the AH daemon with a Google-signed JWT the daemon can
   verify offline via Google's JWKS — no per-session shared secret
   needed. **Flag for CV13.**
@@ -225,15 +227,15 @@ Endpoints the in-VM AH agent cares about:
 Four credential shapes, in increasing maturity:
 
 1. **Application Default Credentials (ADC)** — `gcloud auth
-   application-default login` lands a user refresh token in
+application-default login` lands a user refresh token in
    `~/.config/gcloud/application_default_credentials.json`; every
    Google client library auto-discovers it. Best for workstations.
 2. **Service-account key file (JSON)** — long-lived bearer credentials;
-   the GCP analog of AWS access keys. *Discouraged*; many orgs disable
+   the GCP analog of AWS access keys. _Discouraged_; many orgs disable
    creation via the `constraints/iam.disableServiceAccountKeyCreation`
    Org Policy.
 3. **Service-account impersonation** — `gcloud auth
-   application-default login --impersonate-service-account SA@…`. SDK
+application-default login --impersonate-service-account SA@…`. SDK
    calls [`iamcredentials.generateAccessToken`](https://cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken)
    transparently; user needs `roles/iam.serviceAccountTokenCreator`.
    Best audit trail (human actor named in logs).
@@ -261,7 +263,7 @@ is the standard way to bound blast radius.
 Recommended **custom role** (project-scoped):
 
 ```yaml
-title: "AH Adapter (GCE)"
+title: 'AH Adapter (GCE)'
 includedPermissions:
   # instances
   - compute.instances.{create,delete,get,list,start,stop,suspend,resume}
@@ -276,7 +278,7 @@ includedPermissions:
   # networking + ops + SA pass-through
   - compute.subnetworks.{use,useExternalIp}
   - compute.{zoneOperations,globalOperations}.get
-  - iam.serviceAccounts.actAs   # PassRole-equivalent
+  - iam.serviceAccounts.actAs # PassRole-equivalent
 ```
 
 (Expand the `{a,b}` shorthand into one permission per line when
@@ -339,7 +341,7 @@ GCP exposes **three** capture primitives where AWS has two:
 ### Restore paths
 
 - **PD snapshot → new disk → new VM:** `disks.insert
-  --source-snapshot` then `instances.insert`.
+--source-snapshot` then `instances.insert`.
 - **PD snapshot → existing VM:** `disks.insert --source-snapshot` →
   `instances.attachDisk` → in-VM mount.
 - **Machine image:** `instances.insert --source-machine-image=…`
@@ -400,11 +402,11 @@ containers in parallel" affordance.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| **Rust + [`google-cloud-compute-v1`](https://crates.io/crates/google-cloud-compute-v1)** | Single static binary, fits AH's Rust-first stack and the `ah-cloud-*` PATH-discovery model. Async-native via `google-cloud-gax`. | Smaller community than `aws-sdk-ec2`; the Google Rust SDK only reached GA in 2025 and surface coverage is occasionally one minor behind Python/Go. |
-| **Python + `google-cloud-compute`** | Most idiomatic SDK; richest examples; pairs with Vera and httpreplay easily. | Requires Python on the user's workstation; per-platform packaging (PyInstaller / shiv / Nix) is the same headache as in CV1. |
-| **Shell + `gcloud compute`** | Zero SDK dependency beyond `gcloud`; trivially auditable. | Per-call latency dominates (~700 ms cold for `gcloud`; the Python entry-point is slower to start than `aws` v2); error handling is JSON-parsing strings; the `gcloud` install footprint is ~400 MB. |
+| Tech                                                                                     | Pros                                                                                                                             | Cons                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Rust + [`google-cloud-compute-v1`](https://crates.io/crates/google-cloud-compute-v1)** | Single static binary, fits AH's Rust-first stack and the `ah-cloud-*` PATH-discovery model. Async-native via `google-cloud-gax`. | Smaller community than `aws-sdk-ec2`; the Google Rust SDK only reached GA in 2025 and surface coverage is occasionally one minor behind Python/Go.                                                  |
+| **Python + `google-cloud-compute`**                                                      | Most idiomatic SDK; richest examples; pairs with Vera and httpreplay easily.                                                     | Requires Python on the user's workstation; per-platform packaging (PyInstaller / shiv / Nix) is the same headache as in CV1.                                                                        |
+| **Shell + `gcloud compute`**                                                             | Zero SDK dependency beyond `gcloud`; trivially auditable.                                                                        | Per-call latency dominates (~700 ms cold for `gcloud`; the Python entry-point is slower to start than `aws` v2); error handling is JSON-parsing strings; the `gcloud` install footprint is ~400 MB. |
 
 **Recommendation: Rust + `google-cloud-compute-v1`.** Same rationale
 as CV1 — AH already ships Rust binaries, the `ah-cloud-gcp` single-binary
@@ -431,9 +433,9 @@ supported. Watch out for the SDK churn surface (the crate is still on
   error or accept a `network`/`subnetwork` URL in the request.
 - **Firewalls are project-global and tag-targeted.** Unlike EC2
   security groups (instance-attached), GCE firewall rules apply to
-  `tags` (the *network* tags from §1.1). The adapter should create a
+  `tags` (the _network_ tags from §1.1). The adapter should create a
   tag like `ah-vm` and rely on the operator to ensure an `allow-ssh
-  → ah-vm` firewall exists, rather than creating per-session
+→ ah-vm` firewall exists, rather than creating per-session
   firewalls (which the SA may not have rights to do).
 - **OS Login vs metadata SSH keys.** Project metadata `enable-oslogin=TRUE`
   makes Compute Engine ignore user-provided `ssh-keys` and instead
@@ -451,7 +453,7 @@ supported. Watch out for the SDK churn surface (the crate is still on
   must flush AHR events faster than its EC2 counterpart.
 - **Service account scopes vs IAM roles.** The legacy `--scopes`
   model (e.g. `--scopes=cloud-platform`) gates what the in-VM SA
-  can do *in addition to* its IAM roles. Modern guidance is to
+  can do _in addition to_ its IAM roles. Modern guidance is to
   always set `--scopes=cloud-platform` and rely on IAM to bound
   access; explicitly narrowing scopes is a footgun (silently breaks
   SDK calls).
@@ -463,16 +465,16 @@ supported. Watch out for the SDK churn surface (the crate is still on
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | GCP API call(s) | Notes |
-|-------|-----------------|-------|
-| `version` | none | Adapter returns `{adapter_name: "ah-cloud-gcp", adapter_version: "0.1.0", protocol_version: 1}` from compiled-in constants. |
-| `provision` | Resolve image family → image name (`compute.images.getFromFamily`) → `compute.instances.insert` with labels + metadata in one call → wait `zoneOperations.get` to `DONE` → `compute.instances.get` to read external/internal IPs. Set `scheduling.maxRunDuration` from `ttl_seconds`. | Labels applied at create avoid the orphan-label race. `expires_at` is GCE-native via `maxRunDuration` — no out-of-band reaper required. |
-| `attach_disk` | If `disk_ref` is `{size_gb,...}`: `compute.disks.insert` → wait → `compute.instances.attachDisk` → wait. If `disk_ref` is an existing disk id: skip create. The in-VM agent mounts at `mount_path`. | Same CV1 protocol gap: `mount_path` belongs to the in-VM agent, not the adapter. Suggested clarification — split into `device_hint` (adapter-side) and a callback the in-VM agent listens for to mount. |
-| `snapshot` | For boot-disk only: `compute.snapshots.insert` → wait. For whole-VM: `compute.machineImages.insert` → wait. | Same CV1 recommendation: split into `snapshot_disk` and `snapshot_vm`; GCE makes this even more important because `machineImages` carry config the snapshot path drops. |
-| `restore` | From snapshot, into new disk → new VM: `compute.disks.insert --sourceSnapshot` → `compute.instances.insert`. From machine image: `compute.instances.insert --sourceMachineImage`. | Two-shape response (`vm_id` vs `disk_handle`) issue is identical to CV1. |
-| `destroy` | `compute.instances.delete` → wait `zoneOperations.get` to `DONE`. Adapter computes `billing_seconds` from `creationTimestamp` to now. | For `force=false`, refuse if label `ah_protected=true` is set. Disks marked `autoDelete=true` are removed by the delete cascade; explicitly-attached extra disks must be deleted separately. |
-| `list` | `compute.instances.aggregatedList --filter="labels.ah_managed=true"`. | `aggregatedList` returns instances across **all zones** in one paginated call — nicer than CV1's per-region fan-out. |
-| `get_console` | `compute.instances.getSerialPortOutput` (text, up to 1 MB, multiple ports). For screenshot: `compute.instances.getScreenshot` returns base64 PNG. There is also a browser console via Cloud Console + IAP but no stable URL the SDK can return. | Same CV1 `console_url_or_text` protocol gap — text vs image media types should be distinct fields; the screenshot endpoint requires `compute.instances.getScreenshot` perm and Shielded VM enabled. |
+| AH op         | GCP API call(s)                                                                                                                                                                                                                                                                       | Notes                                                                                                                                                                                                   |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                                                  | Adapter returns `{adapter_name: "ah-cloud-gcp", adapter_version: "0.1.0", protocol_version: 1}` from compiled-in constants.                                                                             |
+| `provision`   | Resolve image family → image name (`compute.images.getFromFamily`) → `compute.instances.insert` with labels + metadata in one call → wait `zoneOperations.get` to `DONE` → `compute.instances.get` to read external/internal IPs. Set `scheduling.maxRunDuration` from `ttl_seconds`. | Labels applied at create avoid the orphan-label race. `expires_at` is GCE-native via `maxRunDuration` — no out-of-band reaper required.                                                                 |
+| `attach_disk` | If `disk_ref` is `{size_gb,...}`: `compute.disks.insert` → wait → `compute.instances.attachDisk` → wait. If `disk_ref` is an existing disk id: skip create. The in-VM agent mounts at `mount_path`.                                                                                   | Same CV1 protocol gap: `mount_path` belongs to the in-VM agent, not the adapter. Suggested clarification — split into `device_hint` (adapter-side) and a callback the in-VM agent listens for to mount. |
+| `snapshot`    | For boot-disk only: `compute.snapshots.insert` → wait. For whole-VM: `compute.machineImages.insert` → wait.                                                                                                                                                                           | Same CV1 recommendation: split into `snapshot_disk` and `snapshot_vm`; GCE makes this even more important because `machineImages` carry config the snapshot path drops.                                 |
+| `restore`     | From snapshot, into new disk → new VM: `compute.disks.insert --sourceSnapshot` → `compute.instances.insert`. From machine image: `compute.instances.insert --sourceMachineImage`.                                                                                                     | Two-shape response (`vm_id` vs `disk_handle`) issue is identical to CV1.                                                                                                                                |
+| `destroy`     | `compute.instances.delete` → wait `zoneOperations.get` to `DONE`. Adapter computes `billing_seconds` from `creationTimestamp` to now.                                                                                                                                                 | For `force=false`, refuse if label `ah_protected=true` is set. Disks marked `autoDelete=true` are removed by the delete cascade; explicitly-attached extra disks must be deleted separately.            |
+| `list`        | `compute.instances.aggregatedList --filter="labels.ah_managed=true"`.                                                                                                                                                                                                                 | `aggregatedList` returns instances across **all zones** in one paginated call — nicer than CV1's per-region fan-out.                                                                                    |
+| `get_console` | `compute.instances.getSerialPortOutput` (text, up to 1 MB, multiple ports). For screenshot: `compute.instances.getScreenshot` returns base64 PNG. There is also a browser console via Cloud Console + IAP but no stable URL the SDK can return.                                       | Same CV1 `console_url_or_text` protocol gap — text vs image media types should be distinct fields; the screenshot endpoint requires `compute.instances.getScreenshot` perm and Shielded VM enabled.     |
 
 ### Protocol gaps flagged (additive to CV1)
 
@@ -484,8 +486,8 @@ additions:
 - **(GCP-1) Cloud-enforced TTL is a stronger guarantee.** GCE's
   `maxRunDuration` + `instanceTerminationAction=DELETE` lets the cloud
   itself enforce the TTL even if the adapter and AH daemon both die.
-  The protocol should distinguish *daemon-enforced* TTL (CV1 default)
-  from *cloud-enforced* TTL so the daemon can prefer the latter where
+  The protocol should distinguish _daemon-enforced_ TTL (CV1 default)
+  from _cloud-enforced_ TTL so the daemon can prefer the latter where
   available (GCP, newer Azure deployment policies).
 - **(GCP-2) Async-by-default operations.** Every GCE mutation returns
   an Operation handle. An optional `async: true` request returning
@@ -496,14 +498,14 @@ additions:
   `service-accounts/default/identity?audience=…` produces a
   Google-signed JWT identifying the VM. Expose this in the in-VM
   agent → daemon handshake (`auth: {kind: "oidc", issuer: …,
-  audience: …}`) as an alternative to per-session shared secrets;
+audience: …}`) as an alternative to per-session shared secrets;
   equivalent constructs exist on AWS (IMDSv2 → STS
   `GetCallerIdentity`) and Azure (IMDS managed identity), so the
   generic modelling pays off across CV2–CV4.
 - **(GCP-4) Zonal/regional/global locality.** The protocol's `region`
   field is too coarse — GCE needs `zone`; networks are global, subnets
   regional, instances zonal. A `{region, zone, network_uri,
-  subnet_uri}` bundle is more faithful (Azure/OCI have similar nested
+subnet_uri}` bundle is more faithful (Azure/OCI have similar nested
   locality).
 - **(GCP-5) Image family vs concrete image.** `image_ref` should carry
   a resolution mode (`"family"` vs `"concrete"`) **and** the resolved

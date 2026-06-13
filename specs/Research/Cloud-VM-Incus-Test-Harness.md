@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Incus integration test harness (local-cloud lanes)
 status: Draft, Research
 milestone: CV12
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -80,22 +82,22 @@ workstation. §7 elaborates.
 
 A condensed map of the Incus surface CV12 touches:
 
-| Capability | Surface | CV12 use |
-|------------|---------|----------|
-| **Profiles** | `incus profile create` / `edit`; YAML doc with `config`, `devices`, `description` keys; instances inherit one or more profiles in order | One profile per adapter (`ah-cv-k8s`, `ah-cv-nomad`, `ah-cv-openstack`); inherits from a common base `ah-cv-base` (network, ssh key, sccache mount) |
-| **Image server** | Built-in `https://images.linuxcontainers.org` + custom servers via `incus remote add`; images cached locally; can be aliased | AH publishes pre-baked DevStack / k3s / nomad images to `ghcr.io/agent-harbor/incus-images/` and adds the registry once per runner |
-| **Storage pools** | `dir`, `btrfs`, `zfs`, `lvm`, `ceph` | ZFS pool `default` (`incus storage create default zfs source=tank/incus`) for cheap snapshots; falls back to `dir` on stock GH runners |
-| **Snapshots** | `incus snapshot create <inst> <name>`; `restore`; `delete`; stateful or stateless | Workload pattern §6 — snapshot DevStack post-`stack.sh`, restore per test |
-| **`raw.qemu`** | Pass arbitrary qemu CLI args into the VM launch | `-cpu host` (nested KVM), `-machine accel=kvm:tcg` (allow-emulation fallback) |
-| **`security.nesting`** | Allow nested containers inside a system container | k3s-in-container fallback when KVM is unavailable |
-| **`limits.cpu` / `limits.memory`** | Cgroup-based resource caps | Per-lane budgets §3 |
-| **Bridge networking** | `incusbr0` default bridge, NAT to host | All lanes default; DevStack's Neutron is given its own `incusbr1` to avoid double-NAT confusion |
-| **Disk devices** | Attach host paths, custom pools, ISO images | Mount AH source repo read-only into the VM (`incus config device add … src readonly`) for live-build loops |
-| **`cloud-init`** | Pass `user.user-data` / `user.network-config` to images that include `cloud-init` | DevStack and Ubuntu-based k3s/nomad images consume this for first-boot setup |
-| **Clusters** | Multi-host `incus cluster init` | Out of scope for CV12 (CI uses single-host); noted for future multi-region tests |
+| Capability                         | Surface                                                                                                                                 | CV12 use                                                                                                                                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Profiles**                       | `incus profile create` / `edit`; YAML doc with `config`, `devices`, `description` keys; instances inherit one or more profiles in order | One profile per adapter (`ah-cv-k8s`, `ah-cv-nomad`, `ah-cv-openstack`); inherits from a common base `ah-cv-base` (network, ssh key, sccache mount) |
+| **Image server**                   | Built-in `https://images.linuxcontainers.org` + custom servers via `incus remote add`; images cached locally; can be aliased            | AH publishes pre-baked DevStack / k3s / nomad images to `ghcr.io/agent-harbor/incus-images/` and adds the registry once per runner                  |
+| **Storage pools**                  | `dir`, `btrfs`, `zfs`, `lvm`, `ceph`                                                                                                    | ZFS pool `default` (`incus storage create default zfs source=tank/incus`) for cheap snapshots; falls back to `dir` on stock GH runners              |
+| **Snapshots**                      | `incus snapshot create <inst> <name>`; `restore`; `delete`; stateful or stateless                                                       | Workload pattern §6 — snapshot DevStack post-`stack.sh`, restore per test                                                                           |
+| **`raw.qemu`**                     | Pass arbitrary qemu CLI args into the VM launch                                                                                         | `-cpu host` (nested KVM), `-machine accel=kvm:tcg` (allow-emulation fallback)                                                                       |
+| **`security.nesting`**             | Allow nested containers inside a system container                                                                                       | k3s-in-container fallback when KVM is unavailable                                                                                                   |
+| **`limits.cpu` / `limits.memory`** | Cgroup-based resource caps                                                                                                              | Per-lane budgets §3                                                                                                                                 |
+| **Bridge networking**              | `incusbr0` default bridge, NAT to host                                                                                                  | All lanes default; DevStack's Neutron is given its own `incusbr1` to avoid double-NAT confusion                                                     |
+| **Disk devices**                   | Attach host paths, custom pools, ISO images                                                                                             | Mount AH source repo read-only into the VM (`incus config device add … src readonly`) for live-build loops                                          |
+| **`cloud-init`**                   | Pass `user.user-data` / `user.network-config` to images that include `cloud-init`                                                       | DevStack and Ubuntu-based k3s/nomad images consume this for first-boot setup                                                                        |
+| **Clusters**                       | Multi-host `incus cluster init`                                                                                                         | Out of scope for CV12 (CI uses single-host); noted for future multi-region tests                                                                    |
 
 The "Incus VMs" used below are always **single-instance, single-host,
-single-network** — we are using Incus as a *test fixture orchestrator*,
+single-network** — we are using Incus as a _test fixture orchestrator_,
 not a production hypervisor. Multi-node Incus clusters are interesting
 for future scale-out testing but not for the adapter contract battery.
 
@@ -117,7 +119,7 @@ Per the [CV8 §7.2 / Conclusion notes](Cloud-VM-Kubernetes.md):
 - **Sizing**: ~**3–5 GB RAM**, ~**10 GB disk**, 2 vCPU. Pinned to a
   KubeVirt-supported K8s minor.
 - **Nested virt**: `raw.qemu: "-cpu host"`, `limits.kernel_modules:
-  kvm_intel,kvm_amd`, host `/dev/kvm` exposed. Without these the
+kvm_intel,kvm_amd`, host `/dev/kvm` exposed. Without these the
   KubeVirt guest VMI falls back to TCG (10–30× slowdown).
 - **Cycle time**: ~**3–5 min per provision-snapshot-restore-destroy
   battery** with KVM; ~**30 min with TCG / `--allow-emulation`**.
@@ -178,7 +180,7 @@ Per the [CV10 §7 notes](Cloud-VM-OpenStack.md):
 
 ### 3.4 Concurrency budgets
 
-A 32 GB / 16-vCPU Linux CI host can run, *concurrently*: 1 OpenStack
+A 32 GB / 16-vCPU Linux CI host can run, _concurrently_: 1 OpenStack
 lane + 1 K8s lane + 1 Nomad lane + ~10 GB headroom. **Or**: 1 K8s + 2
 Nomad lanes (~9 GB total) for the cheaper "K8s and Nomad only" PR
 gates that skip OpenStack. **Or**: 6 Nomad lanes for high-parallelism
@@ -268,7 +270,7 @@ install. AH publishes **pre-baked Incus VM images** to
   KubeVirt + CDI pre-installed, ready to `incus launch` and start
   serving the API in ~30 s.
 - `ah-cv-nomad-v1.9-ubuntu-2404-amd64.tar.gz` — Ubuntu base + Nomad
-  + firecracker-task-driver + Alpine qcow2 + firecracker rootfs.
+  - firecracker-task-driver + Alpine qcow2 + firecracker rootfs.
 - `ah-cv-openstack-2026.1-ubuntu-2404-amd64.tar.gz` — post-`stack.sh`
   DevStack snapshot. ~6–8 GB compressed.
 
@@ -288,8 +290,8 @@ strategy:
     adapter: [k8s, nomad, openstack]
     accel: [kvm, tcg]
     exclude:
-      - { adapter: openstack, accel: tcg }   # too slow
-      - { adapter: nomad,    accel: tcg, driver: firecracker }
+      - { adapter: openstack, accel: tcg } # too slow
+      - { adapter: nomad, accel: tcg, driver: firecracker }
 runs-on: >-
   ${{ matrix.accel == 'kvm'
       && (matrix.adapter == 'openstack' && 'self-hosted-linux-nestedvirt'
@@ -307,7 +309,7 @@ For every adapter, the per-test loop is:
 
 1. **Acquire the Incus instance**:
    - First test of the run: `incus launch ah-cv-images:ah-cv-<adapter>
-     test-<run-id> --profile ah-cv-base --profile ah-cv-<adapter>`;
+test-<run-id> --profile ah-cv-base --profile ah-cv-<adapter>`;
      wait for ssh; for OpenStack, wait for Keystone health endpoint.
    - Subsequent tests: `incus restore test-<run-id> base` — restores
      the named snapshot taken right after substrate-ready. **Seconds,
@@ -324,9 +326,9 @@ For every adapter, the per-test loop is:
      services); assert adapter returns retryable errors and AH
      reconciles when the substrate recovers.
    - Network-partition the adapter from the substrate (`incus exec
-     test-<run-id> -- nft … drop`); assert timeout handling.
+test-<run-id> -- nft … drop`); assert timeout handling.
 4. **Snapshot rollback** between tests: `incus snapshot restore
-   test-<run-id> base` is the *teardown*. The Incus instance is
+test-<run-id> base` is the _teardown_. The Incus instance is
    long-lived per CI run; per-test state is shed by snapshot rollback.
 5. **Tear down at run end**: `incus delete test-<run-id> --force`.
 
@@ -335,7 +337,7 @@ optimisation** alongside the pre-baked image (§5.2). Without it,
 tearing down and recreating the Incus VM per test would re-pay the
 30 s–5 min boot cost for each of the ~50 contract-battery tests; with
 it, total per-adapter runtime for the full battery is dominated by
-the *adapter operations under test*, not the harness scaffolding.
+the _adapter operations under test_, not the harness scaffolding.
 
 ## 7. Local-dev workflow
 
@@ -378,16 +380,16 @@ out of the box, narrowing option (3) into a one-command experience.
 
 ## 8. Alternatives considered
 
-| Tool | Why not |
-|------|---------|
-| **Docker-in-Docker (DinD)** | No nested KVM; the K8s lane works with k3d (k3s-in-Docker) but KubeVirt needs `/dev/kvm` and DinD does not expose it. Fine for *containerised* parts of the contract battery but cannot host the VM-creation ops the campaign exists to test. |
-| **VirtualBox** | Slow (TCG-flavoured nested virt), Oracle-licensed, deprecated on macOS Apple Silicon, no first-class snapshot CLI, no profile abstraction. CI integration is awkward. |
-| **Bare QEMU + scripts** | Works but requires reimplementing everything Incus already does: storage pools, snapshots, profiles, image caching, networking, exec/file APIs. The Nomad team's own CI used this for years and migrated off. |
-| **Vagrant** | Heavier than Incus (Ruby + plugin ecosystem); image distribution is per-provider and inconsistent; snapshot ergonomics weaker than ZFS-backed Incus. Vagrantfile-as-config is more verbose than Incus profiles. Was AH's first instinct circa M2 and got replaced. |
-| **libvirt directly** | No profile system — every VM definition is a hand-rolled XML doc. No image-server abstraction (you `wget` the qcow2 yourself). Snapshots are storage-pool-driver dependent. Incus uses `qemu-kvm` (not libvirt) and gives us all of this for free. |
-| **Firecracker directly (host-level)** | Single-purpose microVMs, no system-container fallback for the no-KVM case, no profile abstraction. Right for *what the Nomad firecracker driver tests inside the lane*; wrong for the lane orchestrator itself. |
-| **k3d / kind directly (no Incus wrap)** | Removes one layer but loses the uniform abstraction across the three lanes — we would have a different harness for OpenStack anyway. Keeping all three in Incus profiles is cheaper than maintaining two harnesses. |
-| **systemd-nspawn** | Linux-only (same as Incus), no first-class VM mode, no profile system, no image server. Subset of what Incus does. |
+| Tool                                    | Why not                                                                                                                                                                                                                                                            |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Docker-in-Docker (DinD)**             | No nested KVM; the K8s lane works with k3d (k3s-in-Docker) but KubeVirt needs `/dev/kvm` and DinD does not expose it. Fine for _containerised_ parts of the contract battery but cannot host the VM-creation ops the campaign exists to test.                      |
+| **VirtualBox**                          | Slow (TCG-flavoured nested virt), Oracle-licensed, deprecated on macOS Apple Silicon, no first-class snapshot CLI, no profile abstraction. CI integration is awkward.                                                                                              |
+| **Bare QEMU + scripts**                 | Works but requires reimplementing everything Incus already does: storage pools, snapshots, profiles, image caching, networking, exec/file APIs. The Nomad team's own CI used this for years and migrated off.                                                      |
+| **Vagrant**                             | Heavier than Incus (Ruby + plugin ecosystem); image distribution is per-provider and inconsistent; snapshot ergonomics weaker than ZFS-backed Incus. Vagrantfile-as-config is more verbose than Incus profiles. Was AH's first instinct circa M2 and got replaced. |
+| **libvirt directly**                    | No profile system — every VM definition is a hand-rolled XML doc. No image-server abstraction (you `wget` the qcow2 yourself). Snapshots are storage-pool-driver dependent. Incus uses `qemu-kvm` (not libvirt) and gives us all of this for free.                 |
+| **Firecracker directly (host-level)**   | Single-purpose microVMs, no system-container fallback for the no-KVM case, no profile abstraction. Right for _what the Nomad firecracker driver tests inside the lane_; wrong for the lane orchestrator itself.                                                    |
+| **k3d / kind directly (no Incus wrap)** | Removes one layer but loses the uniform abstraction across the three lanes — we would have a different harness for OpenStack anyway. Keeping all three in Incus profiles is cheaper than maintaining two harnesses.                                                |
+| **systemd-nspawn**                      | Linux-only (same as Incus), no first-class VM mode, no profile system, no image server. Subset of what Incus does.                                                                                                                                                 |
 
 The shortlist that remained after this filter was **Incus, Vagrant,
 and bare-libvirt+scripts**; Incus won on three dimensions (single
@@ -416,7 +418,7 @@ sub-campaigns (CV16+):
    model wins on speed but co-mingles `incusbr0` for all three lanes.
    Validate during CV13 contract-battery bring-up.
 3. **Snapshot retention policy for cached substrate snapshots**:
-   the `base` snapshot taken right after `stack.sh` /  k3s startup
+   the `base` snapshot taken right after `stack.sh` / k3s startup
    needs invalidation when the substrate is upgraded. Tie to the
    image version in `ghcr.io/agent-harbor/incus-images/` — each image
    tag has a canonical `base` snapshot built once at image-publish
@@ -474,7 +476,7 @@ sub-campaigns (CV16+):
   image-distribution conventions.
 - **Top open question for Phase 2 (CV13)**: the macOS / Windows
   contributor dev-loop. Recommend a 2-day spike on a `nix-shell -p
-  ah-cv-darwin-microvm` flake (Orbstack/Lima/WSL2-hosted Linux
+ah-cv-darwin-microvm` flake (Orbstack/Lima/WSL2-hosted Linux
   microVM with Incus + AH image cache preinstalled) before locking
   CV13's contract-battery driver design — it's the difference
   between "Linux-only AH contribution to cloud adapters" and "any-OS

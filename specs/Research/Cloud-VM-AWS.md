@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — AWS (EC2 + AMI) research
 status: Draft, Research
 milestone: CV1
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -24,20 +26,20 @@ LocalStack `2026.05.0`, moto `5.2.x`.
 `RunInstances` turns a request into a running VM. The call surface is
 the same JSON shape across SDKs; the AH adapter needs a small subset:
 
-| Field | Required | Notes for AH |
-|-------|----------|--------------|
-| `ImageId` | yes | The AMI to boot. AH adapter resolves an `image_ref` (e.g. `agent-harbor-base-x86_64-2026.06`) to a region-specific AMI id via a lookup table or `DescribeImages` filter. |
-| `InstanceType` | yes | AH `size_class` maps to a list, e.g. `small → t3.small`, `medium → m6i.large`, `gpu → g5.xlarge`. |
-| `MinCount` / `MaxCount` | yes | Always `1`/`1` for AH (one VM per request). |
-| `KeyName` | no | Optional; AH prefers to inject its own ed25519 pubkey via `user-data` and skip `KeyName` entirely so no SSH key needs to exist in EC2's key-pair store. |
-| `SecurityGroupIds` | no | Adapter creates a per-session SG (egress-all, ingress nothing) or uses a pre-created `ah-default` SG; outbound reverse-SSH from the VM to the host daemon does not need ingress rules. |
-| `SubnetId` | no | Defaults to the default-VPC subnet; AH adapter should let the caller override. |
-| `UserData` | no | Base64-encoded cloud-init / shell script that injects the host's pubkey, sets `AH_DAEMON_URL`, and starts the in-VM `ah agent` over the reverse tunnel. Up to 16 KB after base64. |
-| `IamInstanceProfile` | no | Profile name or ARN. Used so the in-VM agent can pull from S3 / write CloudWatch logs without static credentials. |
-| `TagSpecifications` | no | Apply tags at creation atomically: `ah:session_id`, `ah:created_by`, `ah:ttl_at` (ISO-8601), `ah:cost-center`. Tagging at `RunInstances` time avoids the orphan-tag race that `CreateTags` introduces. |
-| `InstanceMarketOptions` | no | Set `MarketType=spot` with `SpotOptions.InstanceInterruptionBehavior=terminate` for cheap ephemeral VMs. |
-| `MetadataOptions` | no | **Always set `HttpTokens=required`** to force IMDSv2. |
-| `BlockDeviceMappings` | no | Override root-volume size, type (`gp3` is the cost-optimal default), and `DeleteOnTermination=true` (default for root, **not** for additional volumes). |
+| Field                   | Required | Notes for AH                                                                                                                                                                                           |
+| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ImageId`               | yes      | The AMI to boot. AH adapter resolves an `image_ref` (e.g. `agent-harbor-base-x86_64-2026.06`) to a region-specific AMI id via a lookup table or `DescribeImages` filter.                               |
+| `InstanceType`          | yes      | AH `size_class` maps to a list, e.g. `small → t3.small`, `medium → m6i.large`, `gpu → g5.xlarge`.                                                                                                      |
+| `MinCount` / `MaxCount` | yes      | Always `1`/`1` for AH (one VM per request).                                                                                                                                                            |
+| `KeyName`               | no       | Optional; AH prefers to inject its own ed25519 pubkey via `user-data` and skip `KeyName` entirely so no SSH key needs to exist in EC2's key-pair store.                                                |
+| `SecurityGroupIds`      | no       | Adapter creates a per-session SG (egress-all, ingress nothing) or uses a pre-created `ah-default` SG; outbound reverse-SSH from the VM to the host daemon does not need ingress rules.                 |
+| `SubnetId`              | no       | Defaults to the default-VPC subnet; AH adapter should let the caller override.                                                                                                                         |
+| `UserData`              | no       | Base64-encoded cloud-init / shell script that injects the host's pubkey, sets `AH_DAEMON_URL`, and starts the in-VM `ah agent` over the reverse tunnel. Up to 16 KB after base64.                      |
+| `IamInstanceProfile`    | no       | Profile name or ARN. Used so the in-VM agent can pull from S3 / write CloudWatch logs without static credentials.                                                                                      |
+| `TagSpecifications`     | no       | Apply tags at creation atomically: `ah:session_id`, `ah:created_by`, `ah:ttl_at` (ISO-8601), `ah:cost-center`. Tagging at `RunInstances` time avoids the orphan-tag race that `CreateTags` introduces. |
+| `InstanceMarketOptions` | no       | Set `MarketType=spot` with `SpotOptions.InstanceInterruptionBehavior=terminate` for cheap ephemeral VMs.                                                                                               |
+| `MetadataOptions`       | no       | **Always set `HttpTokens=required`** to force IMDSv2.                                                                                                                                                  |
+| `BlockDeviceMappings`   | no       | Override root-volume size, type (`gp3` is the cost-optimal default), and `DeleteOnTermination=true` (default for root, **not** for additional volumes).                                                |
 
 Reference: [`RunInstances` API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html),
 [`aws ec2 run-instances`](https://docs.aws.amazon.com/cli/latest/reference/ec2/run-instances.html),
@@ -198,7 +200,7 @@ Four AWS auth shapes, in increasing maturity:
 2. **Assumed IAM role** — the user has a base profile (long-lived
    key, SSO session, or instance role) and an `~/.aws/credentials`
    entry like `[ah-adapter] role_arn = arn:aws:iam::…:role/ah-adapter
-   source_profile = default`. The SDK transparently calls
+source_profile = default`. The SDK transparently calls
    `sts:AssumeRole` to get 1-hour credentials.
 3. **AWS IAM Identity Center (formerly AWS SSO)** — `aws configure sso`
    sets up a profile; `aws sso login` opens a browser; the SDK uses the
@@ -233,10 +235,14 @@ resources, all scoped by the `ah:session_id` tag. Sketch:
       "Sid": "ReadEC2",
       "Effect": "Allow",
       "Action": [
-        "ec2:DescribeInstances", "ec2:DescribeImages",
-        "ec2:DescribeSnapshots", "ec2:DescribeVolumes",
-        "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets",
-        "ec2:DescribeKeyPairs", "ec2:GetConsoleOutput",
+        "ec2:DescribeInstances",
+        "ec2:DescribeImages",
+        "ec2:DescribeSnapshots",
+        "ec2:DescribeVolumes",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeSubnets",
+        "ec2:DescribeKeyPairs",
+        "ec2:GetConsoleOutput",
         "ec2:GetConsoleScreenshot"
       ],
       "Resource": "*"
@@ -247,21 +253,25 @@ resources, all scoped by the `ah:session_id` tag. Sketch:
       "Action": ["ec2:RunInstances", "ec2:CreateTags"],
       "Resource": "*",
       "Condition": {
-        "StringEquals": {"aws:RequestTag/ah:managed": "true"}
+        "StringEquals": { "aws:RequestTag/ah:managed": "true" }
       }
     },
     {
       "Sid": "MutateOnlyOwnTagged",
       "Effect": "Allow",
       "Action": [
-        "ec2:TerminateInstances", "ec2:StopInstances",
-        "ec2:StartInstances", "ec2:CreateImage",
-        "ec2:CreateSnapshot", "ec2:DeleteSnapshot",
-        "ec2:DeregisterImage", "ec2:DeleteVolume"
+        "ec2:TerminateInstances",
+        "ec2:StopInstances",
+        "ec2:StartInstances",
+        "ec2:CreateImage",
+        "ec2:CreateSnapshot",
+        "ec2:DeleteSnapshot",
+        "ec2:DeregisterImage",
+        "ec2:DeleteVolume"
       ],
       "Resource": "*",
       "Condition": {
-        "StringEquals": {"aws:ResourceTag/ah:managed": "true"}
+        "StringEquals": { "aws:ResourceTag/ah:managed": "true" }
       }
     }
   ]
@@ -320,14 +330,14 @@ console (or via the [Billing API](https://docs.aws.amazon.com/awsaccountbilling/
   is the right unit. If you only need to restore the data without
   re-launching, a bare EBS snapshot is cheaper (no AMI metadata
   overhead, no per-AMI fees) and faster — `CreateVolume
-  --snapshot-id …` then attach.
+--snapshot-id …` then attach.
 
 ### Restore paths
 
 - **From AMI**: `RunInstances --image-id ami-…` — restored VM has a
   new instance id, new private IP, new ENI.
 - **From snapshot, attaching to existing VM**: `CreateVolume
-  --snapshot-id snap-… --availability-zone …` →
+--snapshot-id snap-… --availability-zone …` →
   `AttachVolume --instance-id i-… --device /dev/sdf` → inside the VM,
   mount.
 - **From snapshot, new VM**: `RegisterImage` first, then
@@ -406,11 +416,11 @@ release, not on every PR.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| **Rust + `aws-sdk-ec2`** | Single static binary, no runtime deps, fast cold start, shares AH's existing Rust toolchain, fits the `ah-cloud-*` PATH-discovery model cleanly. | `aws-sdk-ec2` compiles ~50 k lines of generated code; binary size ~30 MB; long cold compile. |
-| **Python + `boto3`** | Fastest iteration, batteries-included SDK, large mock ecosystem (moto). | Requires Python on every end-user workstation; per-platform packaging gets messy (PyInstaller, shiv, conda). |
-| **Shell + `aws` CLI** | Zero SDK dep beyond `aws`, every operation is a CLI command, trivial to read/audit. | Per-call latency dominates (~500 ms cold for `aws` v2); error handling is JSON-parsing strings; auth state is the CLI's, harder to plumb config from stdin JSON. |
+| Tech                     | Pros                                                                                                                                             | Cons                                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Rust + `aws-sdk-ec2`** | Single static binary, no runtime deps, fast cold start, shares AH's existing Rust toolchain, fits the `ah-cloud-*` PATH-discovery model cleanly. | `aws-sdk-ec2` compiles ~50 k lines of generated code; binary size ~30 MB; long cold compile.                                                                     |
+| **Python + `boto3`**     | Fastest iteration, batteries-included SDK, large mock ecosystem (moto).                                                                          | Requires Python on every end-user workstation; per-platform packaging gets messy (PyInstaller, shiv, conda).                                                     |
+| **Shell + `aws` CLI**    | Zero SDK dep beyond `aws`, every operation is a CLI command, trivial to read/audit.                                                              | Per-call latency dominates (~500 ms cold for `aws` v2); error handling is JSON-parsing strings; auth state is the CLI's, harder to plumb config from stdin JSON. |
 
 **Recommendation: Rust + `aws-sdk-ec2`.** AH already ships a Rust
 binary, has Rust build infrastructure, and benefits from the single-binary
@@ -447,16 +457,16 @@ problem.
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | AWS API call(s) | Notes |
-|-------|-----------------|-------|
-| `version` | none | Adapter returns `{adapter_name: "ah-cloud-aws", adapter_version: "0.1.0", protocol_version: 1}` from compiled-in constants. |
-| `provision` | `ec2:RunInstances` (+ optional `ec2:CreateSecurityGroup`, `ec2:AuthorizeSecurityGroupEgress`, `iam:PassRole` for instance profile) → wait `instance-running` → `ec2:DescribeInstances` to read `PublicIpAddress`/`PrivateIpAddress`. | All tags applied via `TagSpecifications` in the `RunInstances` call (not a follow-up `CreateTags`) to avoid orphan-tag race. `expires_at` computed from caller's `ttl_seconds` and returned for the daemon's reaper. |
-| `attach_disk` | `ec2:CreateVolume` (or `ec2:DescribeVolumes` if `disk_ref` is an existing volume id) → wait `volume-available` → `ec2:AttachVolume` → wait `volume-in-use`. The in-VM agent then mounts at `mount_path` (the adapter cannot run mount commands inside the guest). | Protocol gap: `mount_path` implies the adapter mounts; really it can only hot-attach the block device. Either rename to `device_hint`, or specify that the in-VM agent (not the adapter) mounts based on a callback. |
-| `snapshot` | If snapshotting a single volume: `ec2:CreateSnapshot`. If snapshotting the whole VM (root + data) as a re-launchable unit: `ec2:CreateImage` (preferred for restoration semantics). Wait `snapshot-completed`. | Suggest splitting into `snapshot_volume` and `snapshot_vm` — they have different cost and restore semantics. |
-| `restore` | If restoring a snapshot into a new VM: `ec2:RegisterImage` (if needed) → `ec2:RunInstances --image-id …` (essentially a re-provision). If restoring into an existing VM: `ec2:CreateVolume --snapshot-id …` → `ec2:AttachVolume`. | The two paths return different shapes — protocol should allow `{vm_id}` (new VM) **or** `{disk_handle}` (attached volume). |
-| `destroy` | `ec2:TerminateInstances` → wait `instance-terminated` → (optional) `ec2:DeleteSecurityGroup`, `ec2:DeleteVolume` for any non-root volumes the adapter created. Compute `billing_seconds` from `LaunchTime` to now. | For `force=false`, refuse if any tag `ah:protected=true` is set. |
-| `list` | `ec2:DescribeInstances --filters Name=tag:ah:managed,Values=true` (plus optional caller filters). | Pagination — `NextToken` loop. |
-| `get_console` | `ec2:GetConsoleOutput` returns base64-encoded text of the last ~64 KB of serial console. `ec2:GetConsoleScreenshot` returns a base64 JPEG (works for HVM instances). | Protocol field `console_url_or_text` is too narrow: text **and** image are distinct media types, and AWS provides **no** stable console URL (the EC2 web console works through internal APIs not exposed to SDK callers). Suggest `{console_text?: base64, console_image?: base64, console_url?: string}` with at least one populated. |
+| AH op         | AWS API call(s)                                                                                                                                                                                                                                                   | Notes                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                              | Adapter returns `{adapter_name: "ah-cloud-aws", adapter_version: "0.1.0", protocol_version: 1}` from compiled-in constants.                                                                                                                                                                                                            |
+| `provision`   | `ec2:RunInstances` (+ optional `ec2:CreateSecurityGroup`, `ec2:AuthorizeSecurityGroupEgress`, `iam:PassRole` for instance profile) → wait `instance-running` → `ec2:DescribeInstances` to read `PublicIpAddress`/`PrivateIpAddress`.                              | All tags applied via `TagSpecifications` in the `RunInstances` call (not a follow-up `CreateTags`) to avoid orphan-tag race. `expires_at` computed from caller's `ttl_seconds` and returned for the daemon's reaper.                                                                                                                   |
+| `attach_disk` | `ec2:CreateVolume` (or `ec2:DescribeVolumes` if `disk_ref` is an existing volume id) → wait `volume-available` → `ec2:AttachVolume` → wait `volume-in-use`. The in-VM agent then mounts at `mount_path` (the adapter cannot run mount commands inside the guest). | Protocol gap: `mount_path` implies the adapter mounts; really it can only hot-attach the block device. Either rename to `device_hint`, or specify that the in-VM agent (not the adapter) mounts based on a callback.                                                                                                                   |
+| `snapshot`    | If snapshotting a single volume: `ec2:CreateSnapshot`. If snapshotting the whole VM (root + data) as a re-launchable unit: `ec2:CreateImage` (preferred for restoration semantics). Wait `snapshot-completed`.                                                    | Suggest splitting into `snapshot_volume` and `snapshot_vm` — they have different cost and restore semantics.                                                                                                                                                                                                                           |
+| `restore`     | If restoring a snapshot into a new VM: `ec2:RegisterImage` (if needed) → `ec2:RunInstances --image-id …` (essentially a re-provision). If restoring into an existing VM: `ec2:CreateVolume --snapshot-id …` → `ec2:AttachVolume`.                                 | The two paths return different shapes — protocol should allow `{vm_id}` (new VM) **or** `{disk_handle}` (attached volume).                                                                                                                                                                                                             |
+| `destroy`     | `ec2:TerminateInstances` → wait `instance-terminated` → (optional) `ec2:DeleteSecurityGroup`, `ec2:DeleteVolume` for any non-root volumes the adapter created. Compute `billing_seconds` from `LaunchTime` to now.                                                | For `force=false`, refuse if any tag `ah:protected=true` is set.                                                                                                                                                                                                                                                                       |
+| `list`        | `ec2:DescribeInstances --filters Name=tag:ah:managed,Values=true` (plus optional caller filters).                                                                                                                                                                 | Pagination — `NextToken` loop.                                                                                                                                                                                                                                                                                                         |
+| `get_console` | `ec2:GetConsoleOutput` returns base64-encoded text of the last ~64 KB of serial console. `ec2:GetConsoleScreenshot` returns a base64 JPEG (works for HVM instances).                                                                                              | Protocol field `console_url_or_text` is too narrow: text **and** image are distinct media types, and AWS provides **no** stable console URL (the EC2 web console works through internal APIs not exposed to SDK callers). Suggest `{console_text?: base64, console_image?: base64, console_url?: string}` with at least one populated. |
 
 ### Protocol gaps flagged
 

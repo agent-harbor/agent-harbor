@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Public-cloud mocking strategies (meta-research)
 status: Draft, Research
 milestone: CV11
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -92,16 +94,16 @@ The CV13 contract battery requires the mock to support, **at
 minimum**, the following workloads. These are the success criteria
 for any tool we recommend in §3.
 
-| # | Workload | Why |
-|---|----------|-----|
-| **A** | `provision → wait_ready → destroy` | The minimum happy path; verifies all 8 ops round-trip the protocol JSON. |
-| **B** | `provision → throttled (429) → adapter backoff → success` | Exercises CV1's "exit-code-1 lumping" fix and the retry-hint contract. |
-| **C** | `provision → partial-failure → adapter cleanup` | Network created, SG created, `RunInstances` returns `InsufficientInstanceCapacity`; adapter must reap orphans. |
-| **D** | `provision → adapter SIGKILL → daemon restart → reconcile orphan` | CV14 lifecycle persistence; requires the mock to remember state across adapter processes. |
-| **E** | All 8 protocol ops (`version`, `provision`, `attach_disk`, `snapshot`, `restore`, `destroy`, `list`, `get_console`) | Coverage matrix per op × cloud. |
-| **F** | Error-code mapping | Each error class (`quota`, `capacity`, `auth`, `not_found`, `conflict`, `rate_limit`, `permanent`, `transient`) must be triggerable. |
-| **G** | Cost-signal smoke | `destroy` returns a `billing_seconds` value the contract can assert on. Authoritative for Hetzner/DO (HC-3); estimated elsewhere. |
-| **H** | TTL enforcement claim verification | Adapter reports `achieved_enforcement` (`cloud_delete` / `cloud_deallocate` / `in_vm` / `daemon_reaper` / `cluster_cronjob` / `heat_stack`); contract asserts the claim is honest. |
+| #     | Workload                                                                                                            | Why                                                                                                                                                                                |
+| ----- | ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A** | `provision → wait_ready → destroy`                                                                                  | The minimum happy path; verifies all 8 ops round-trip the protocol JSON.                                                                                                           |
+| **B** | `provision → throttled (429) → adapter backoff → success`                                                           | Exercises CV1's "exit-code-1 lumping" fix and the retry-hint contract.                                                                                                             |
+| **C** | `provision → partial-failure → adapter cleanup`                                                                     | Network created, SG created, `RunInstances` returns `InsufficientInstanceCapacity`; adapter must reap orphans.                                                                     |
+| **D** | `provision → adapter SIGKILL → daemon restart → reconcile orphan`                                                   | CV14 lifecycle persistence; requires the mock to remember state across adapter processes.                                                                                          |
+| **E** | All 8 protocol ops (`version`, `provision`, `attach_disk`, `snapshot`, `restore`, `destroy`, `list`, `get_console`) | Coverage matrix per op × cloud.                                                                                                                                                    |
+| **F** | Error-code mapping                                                                                                  | Each error class (`quota`, `capacity`, `auth`, `not_found`, `conflict`, `rate_limit`, `permanent`, `transient`) must be triggerable.                                               |
+| **G** | Cost-signal smoke                                                                                                   | `destroy` returns a `billing_seconds` value the contract can assert on. Authoritative for Hetzner/DO (HC-3); estimated elsewhere.                                                  |
+| **H** | TTL enforcement claim verification                                                                                  | Adapter reports `achieved_enforcement` (`cloud_delete` / `cloud_deallocate` / `in_vm` / `daemon_reaper` / `cluster_cronjob` / `heat_stack`); contract asserts the claim is honest. |
 
 Workload **D** is the most demanding: the mock must run **as a
 separate process** that outlives the adapter, with persistent state.
@@ -115,15 +117,15 @@ Consolidated from the §7 sections of CV1–CV7. Each entry: license,
 language, latest activity, coverage of the eight Compute ops AH
 needs, ability to host workloads A–H above.
 
-| Cloud | First-party emulator | Open-source mock | Commercial mock | Record-replay path |
-|-------|----------------------|------------------|-----------------|---------------------|
-| **AWS** | None for Compute (only [SAM Local](https://github.com/aws/aws-sam-cli) for Lambda) | **LocalStack Community** (Apache-2.0, Python, active), **moto** (Apache-2.0, Python, active) | **LocalStack Pro** (~$30/mo/seat, ~$140/mo team) | `aws-sdk-rust` + `httpmock`/`wiremock`; `boto3` + VCR.py / `responses` |
-| **GCP** | `gcloud emulators` covers **Pub/Sub, Bigtable, Datastore, Firestore, Spanner — and only those**. **NO Compute emulator.** Community [`gce_metadata_server`](https://github.com/salrashid123/gce_metadata_server) for in-VM IMDS only. | **Project Vera** (Apache-2.0, Go, partial GCE coverage incl. instances/disks/snapshots/firewalls), `gcp-mocker` (small, abandoned 2023) | None significant | `google-cloud-go` `httpreplay`; `wiremock`/`httpmock` against `compute.googleapis.com` |
-| **Azure** | **Azurite** (Storage-only — Blob/Queue/Table; **no Compute control plane**) | Project Vera (partial Azure Compute claims) | None significant; [Microsoft Learn sandbox](https://learn.microsoft.com/en-us/training/modules/intro-to-azure-sandbox/) is interactive-only | `azure-sdk-for-rust` middleware + `wiremock`/`httpmock`; Python SDK + `responses`/`VCR.py` |
-| **Oracle (OCI)** | None | None viable (Vera explicitly excludes OCI) | None | `oci` Python SDK + `responses`/`VCR.py`; Rust `httpmock` against OCI OpenAPI |
-| **Hetzner Cloud** | None | **`hcloud-mock`** (MIT, Go, single-maintainer, ~0.4.x, partial — covers `servers`/`actions`/`ssh_keys`/`volumes`/`images`; gaps in `load_balancers`/`certificates`) | None | `wiremock`/`httpmock`/`responses`/`VCR.py` against `docs.hetzner.cloud/spec.yml` |
-| **OVH** | None | None for the OVH wrapper; OpenStack subset via DevStack | None | `python-ovh` test fixtures; `wiremock`/`httpmock` against the OVH OpenAPI; DevStack-in-Incus for the Nova/Glance/Cinder layer |
-| **DigitalOcean** | None | **`godo`'s built-in httptest mux** (Go in-process only) | None | `wiremock`/`httpmock`/`responses`/`VCR.py` against [the published DO OpenAPI](https://developers.digitalocean.com/documentation/v2/) |
+| Cloud             | First-party emulator                                                                                                                                                                                                                  | Open-source mock                                                                                                                                                    | Commercial mock                                                                                                                             | Record-replay path                                                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| **AWS**           | None for Compute (only [SAM Local](https://github.com/aws/aws-sam-cli) for Lambda)                                                                                                                                                    | **LocalStack Community** (Apache-2.0, Python, active), **moto** (Apache-2.0, Python, active)                                                                        | **LocalStack Pro** (~$30/mo/seat, ~$140/mo team)                                                                                            | `aws-sdk-rust` + `httpmock`/`wiremock`; `boto3` + VCR.py / `responses`                                                               |
+| **GCP**           | `gcloud emulators` covers **Pub/Sub, Bigtable, Datastore, Firestore, Spanner — and only those**. **NO Compute emulator.** Community [`gce_metadata_server`](https://github.com/salrashid123/gce_metadata_server) for in-VM IMDS only. | **Project Vera** (Apache-2.0, Go, partial GCE coverage incl. instances/disks/snapshots/firewalls), `gcp-mocker` (small, abandoned 2023)                             | None significant                                                                                                                            | `google-cloud-go` `httpreplay`; `wiremock`/`httpmock` against `compute.googleapis.com`                                               |
+| **Azure**         | **Azurite** (Storage-only — Blob/Queue/Table; **no Compute control plane**)                                                                                                                                                           | Project Vera (partial Azure Compute claims)                                                                                                                         | None significant; [Microsoft Learn sandbox](https://learn.microsoft.com/en-us/training/modules/intro-to-azure-sandbox/) is interactive-only | `azure-sdk-for-rust` middleware + `wiremock`/`httpmock`; Python SDK + `responses`/`VCR.py`                                           |
+| **Oracle (OCI)**  | None                                                                                                                                                                                                                                  | None viable (Vera explicitly excludes OCI)                                                                                                                          | None                                                                                                                                        | `oci` Python SDK + `responses`/`VCR.py`; Rust `httpmock` against OCI OpenAPI                                                         |
+| **Hetzner Cloud** | None                                                                                                                                                                                                                                  | **`hcloud-mock`** (MIT, Go, single-maintainer, ~0.4.x, partial — covers `servers`/`actions`/`ssh_keys`/`volumes`/`images`; gaps in `load_balancers`/`certificates`) | None                                                                                                                                        | `wiremock`/`httpmock`/`responses`/`VCR.py` against `docs.hetzner.cloud/spec.yml`                                                     |
+| **OVH**           | None                                                                                                                                                                                                                                  | None for the OVH wrapper; OpenStack subset via DevStack                                                                                                             | None                                                                                                                                        | `python-ovh` test fixtures; `wiremock`/`httpmock` against the OVH OpenAPI; DevStack-in-Incus for the Nova/Glance/Cinder layer        |
+| **DigitalOcean**  | None                                                                                                                                                                                                                                  | **`godo`'s built-in httptest mux** (Go in-process only)                                                                                                             | None                                                                                                                                        | `wiremock`/`httpmock`/`responses`/`VCR.py` against [the published DO OpenAPI](https://developers.digitalocean.com/documentation/v2/) |
 
 **Headline finding**: LocalStack Community is the **only** broad
 out-of-the-box Compute-API fake in the entire matrix, and it
@@ -288,7 +290,7 @@ seven clouds covered:
   hand-written "fail next N requests" middleware.
 - **DigitalOcean** publishes [its v2 OpenAPI](https://developers.digitalocean.com/documentation/v2/)
   (~7k lines, Droplets ~900). Same story as Hetzner — Prism
-  + middleware.
+  - middleware.
 - **OVH** publishes [an OpenAPI spec](https://api.ovh.com/console/),
   but the spec is auto-generated from internal IDL and **frequently
   has discrepancies with the live API** (CV6 §7 notes this — the
@@ -317,15 +319,15 @@ year-2 maintenance.
 The "no mock at all — just use the real cloud and clean up
 afterwards" pattern is unusually viable across this matrix:
 
-| Cloud | Cheapest VM | Full provision→destroy cycle | Per-PR CI cost (50 cycles/day) |
-|-------|-------------|-------------------------------|--------------------------------|
-| AWS | t4g.nano $0.0042/h | ~$0.0007 (10 min) | ~$1/day, ~$30/mo |
-| GCP | e2-micro $0.008/h | ~$0.0013 | ~$2/day, ~$60/mo |
-| Azure | B1ls $0.0052/h | ~$0.0009 | ~$1.4/day, ~$42/mo |
-| Oracle | A1.Flex 1 OCPU **free tier** | $0 | $0 |
-| Hetzner | cx22 €0.0061/h IPv4-inc | €0.001 (5 min) | ~€0.05/day, ~€1.5/mo |
-| OVH | s1-2 €0.008/h | €0.0004 (3 min) | ~€0.02/day, ~€0.6/mo |
-| DigitalOcean | s-1vcpu-512mb $0.0059/h | <$0.01 | ~$0.50/day, ~$15/mo |
+| Cloud        | Cheapest VM                  | Full provision→destroy cycle | Per-PR CI cost (50 cycles/day) |
+| ------------ | ---------------------------- | ---------------------------- | ------------------------------ |
+| AWS          | t4g.nano $0.0042/h           | ~$0.0007 (10 min)            | ~$1/day, ~$30/mo               |
+| GCP          | e2-micro $0.008/h            | ~$0.0013                     | ~$2/day, ~$60/mo               |
+| Azure        | B1ls $0.0052/h               | ~$0.0009                     | ~$1.4/day, ~$42/mo             |
+| Oracle       | A1.Flex 1 OCPU **free tier** | $0                           | $0                             |
+| Hetzner      | cx22 €0.0061/h IPv4-inc      | €0.001 (5 min)               | ~€0.05/day, ~€1.5/mo           |
+| OVH          | s1-2 €0.008/h                | €0.0004 (3 min)              | ~€0.02/day, ~€0.6/mo           |
+| DigitalOcean | s-1vcpu-512mb $0.0059/h      | <$0.01                       | ~$0.50/day, ~$15/mo            |
 
 **Total real-cloud CI lane spend, 7 public clouds, 50 cycles/day**:
 ~**$150/month** (~€140/month) at heavy-merge-velocity; ~**$50/month**
@@ -359,8 +361,8 @@ free**.
    PagerDuty-equivalent (or `gh issue create` against the AH
    repo) at €20/month, €50/month, €100/month thresholds. AWS
    AnomalyDetector + Azure Cost Management + GCP Billing Budgets
-   + Hetzner project email; OCI Budgets; OVH `cloud.vrack` cost
-   alerts; DO `/v2/customers/my/balance` polled hourly.
+   - Hetzner project email; OCI Budgets; OVH `cloud.vrack` cost
+     alerts; DO `/v2/customers/my/balance` polled hourly.
 
 The real-cloud lane is the **highest-fidelity** test path and the
 right CI gate for adapter releases. Its weakness is **workload D**
@@ -374,15 +376,15 @@ The right answer for each cloud is **two layers**: a fast/cheap
 inner loop and a slow/high-fidelity outer loop. The two layers
 together satisfy workloads A–H.
 
-| Cloud | Inner loop (per-commit) | Outer loop (per-PR / release) |
-|-------|--------------------------|---------------------------------|
-| **AWS** | LocalStack Community + moto for `boto3`-shape unit tests | LocalStack Pro for IAM-condition + Spot fleet + workload C/D; real-cloud `--real-cloud` smoke on every adapter release |
-| **GCP** | Record-replay cassettes (`wiremock-rs` + `httpmock`); Project Vera as secondary backend | Real-cloud smoke on `e2-micro` in `us-central1`, daemon reaper after 1 h |
-| **Azure** | Record-replay cassettes (`wiremock-rs` + `httpmock` / `responses` / VCR.py) | Real-cloud smoke on B1ls in `northeurope`, Automation runbook cleanup after 1 h |
-| **Oracle** | `httpmock`/VCR.py cassettes for signing-behaviour | **Always-Free real-cloud as the default** — cheaper than any mock for OCI specifically |
-| **Hetzner** | `hcloud-mock` for state-machine round-trips + custom `httpmock` cassettes | Real-cloud smoke every PR — €0.001/cycle is below any mock-maintenance budget |
-| **OVH** | DevStack-in-Incus (shared with CV10 OpenStack lane) for the Nova/Glance/Cinder subset + custom `httpmock` cassettes for the OVH wrapper | Real-cloud smoke on s1-2 in `GRA11`, manual cleanup runbook (no native TTL) |
-| **DigitalOcean** | `godo` httptest mux + custom `httpmock` cassettes | Real-cloud smoke on s-1vcpu-512mb in `nyc3`, daemon reaper after 1 h |
+| Cloud            | Inner loop (per-commit)                                                                                                                 | Outer loop (per-PR / release)                                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **AWS**          | LocalStack Community + moto for `boto3`-shape unit tests                                                                                | LocalStack Pro for IAM-condition + Spot fleet + workload C/D; real-cloud `--real-cloud` smoke on every adapter release |
+| **GCP**          | Record-replay cassettes (`wiremock-rs` + `httpmock`); Project Vera as secondary backend                                                 | Real-cloud smoke on `e2-micro` in `us-central1`, daemon reaper after 1 h                                               |
+| **Azure**        | Record-replay cassettes (`wiremock-rs` + `httpmock` / `responses` / VCR.py)                                                             | Real-cloud smoke on B1ls in `northeurope`, Automation runbook cleanup after 1 h                                        |
+| **Oracle**       | `httpmock`/VCR.py cassettes for signing-behaviour                                                                                       | **Always-Free real-cloud as the default** — cheaper than any mock for OCI specifically                                 |
+| **Hetzner**      | `hcloud-mock` for state-machine round-trips + custom `httpmock` cassettes                                                               | Real-cloud smoke every PR — €0.001/cycle is below any mock-maintenance budget                                          |
+| **OVH**          | DevStack-in-Incus (shared with CV10 OpenStack lane) for the Nova/Glance/Cinder subset + custom `httpmock` cassettes for the OVH wrapper | Real-cloud smoke on s1-2 in `GRA11`, manual cleanup runbook (no native TTL)                                            |
+| **DigitalOcean** | `godo` httptest mux + custom `httpmock` cassettes                                                                                       | Real-cloud smoke on s-1vcpu-512mb in `nyc3`, daemon reaper after 1 h                                                   |
 
 **Cross-cutting**:
 
@@ -429,14 +431,15 @@ store, mirrored in maintainer's `age`-encrypted local store):
 AWS uses `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` +
 `AWS_TEST_REGION`; GCP uses `GCP_SERVICE_ACCOUNT_KEY` (JSON) +
 `GCP_TEST_PROJECT` + `GCP_TEST_ZONE`; Azure uses `AZURE_CLIENT_ID`
-+ `AZURE_CLIENT_SECRET` + `AZURE_TENANT_ID` + `AZURE_SUBSCRIPTION_ID`
-+ `AZURE_TEST_RG`; Oracle uses a full `OCI_CONFIG_FILE` +
-`OCI_TEST_COMPARTMENT` + `OCI_TEST_AD`; Hetzner uses `HCLOUD_TOKEN`
-+ `HCLOUD_TEST_PROJECT`; OVH uses `OVH_AK` + `OVH_AS` + `OVH_CK` +
-`OVH_TEST_PROJECT`; DO uses `DIGITALOCEAN_TOKEN` + `DO_TEST_REGION`;
-LocalStack uses `LOCALSTACK_AUTH_TOKEN`. Fork-PR lanes don't see
-these — the `default` (cassette) profile covers them; `integration`
-skips with a friendly message; `real-cloud` is never fork-available.
+
+- `AZURE_CLIENT_SECRET` + `AZURE_TENANT_ID` + `AZURE_SUBSCRIPTION_ID`
+- `AZURE_TEST_RG`; Oracle uses a full `OCI_CONFIG_FILE` +
+  `OCI_TEST_COMPARTMENT` + `OCI_TEST_AD`; Hetzner uses `HCLOUD_TOKEN`
+- `HCLOUD_TEST_PROJECT`; OVH uses `OVH_AK` + `OVH_AS` + `OVH_CK` +
+  `OVH_TEST_PROJECT`; DO uses `DIGITALOCEAN_TOKEN` + `DO_TEST_REGION`;
+  LocalStack uses `LOCALSTACK_AUTH_TOKEN`. Fork-PR lanes don't see
+  these — the `default` (cassette) profile covers them; `integration`
+  skips with a friendly message; `real-cloud` is never fork-available.
 
 **Cost budget** (per-cloud monthly alert / hard cap): AWS $50/$100;
 GCP $50/$100; Azure $50/$100; OCI $5/$20 (Always Free should mean
@@ -532,6 +535,6 @@ See also:
 - CV12 — Incus harness — for the OpenStack/KubeVirt/Nomad "local
   cloud" lane that complements this milestone.
 - CV13 — Adapter protocol design — consumes the `--backend` switch
-  + workload taxonomy proposed here.
+  - workload taxonomy proposed here.
 - CV14 — Lifecycle persistence + crash recovery — consumes the
   stateful-mock recommendations in §3.

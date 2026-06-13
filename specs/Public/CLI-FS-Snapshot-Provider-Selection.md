@@ -17,7 +17,7 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
 - ZFS provider (feature: `zfs`)
 - Btrfs provider (feature: `btrfs`)
-- AgentFS provider — production-ready on **Windows (WinFSP)** and **macOS 15.4+ (FSKit)**; experimental on Linux (FUSE) and earlier macOS (interpose / macFUSE).  Wraps the cross-platform FsCore overlay with the appropriate per-OS kernel↔user dispatch — see [AgentFS.md](AgentFS/AgentFS.md) § "Conceptual Model".
+- AgentFS provider — production-ready on **Windows (WinFSP)** and **macOS 15.4+ (FSKit)**; experimental on Linux (FUSE) and earlier macOS (interpose / macFUSE). Wraps the cross-platform FsCore overlay with the appropriate per-OS kernel↔user dispatch — see [AgentFS.md](AgentFS/AgentFS.md) § "Conceptual Model".
 - Git provider (shadow commits / in‑place capture semantics)
 
 ### Algorithm
@@ -41,14 +41,14 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
   Per-platform default scoring (relevant when `--fs-snapshots auto`):
 
-  | Platform          | AgentFS score | Git score | `auto` picks |
-  |-------------------|---------------|-----------|--------------|
-  | **Windows**       | 80 (WinFSP, host lazy-spawned on first use) | 10 | **AgentFS / WinFSP** |
-  | **macOS 15.4+**   | 80 (FSKit, native Apple framework) | 10 | **AgentFS / FSKit** |
-  | macOS (earlier)   | 70 (interpose via DYLD_INSERT_LIBRARIES) | 10 | AgentFS / interpose |
-  | Linux             | 80 if AgentFS FUSE mount already discovered, else 5 | 10 | AgentFS if mount exists, else Git |
+  | Platform        | AgentFS score                                       | Git score | `auto` picks                      |
+  | --------------- | --------------------------------------------------- | --------- | --------------------------------- |
+  | **Windows**     | 80 (WinFSP, host lazy-spawned on first use)         | 10        | **AgentFS / WinFSP**              |
+  | **macOS 15.4+** | 80 (FSKit, native Apple framework)                  | 10        | **AgentFS / FSKit**               |
+  | macOS (earlier) | 70 (interpose via DYLD_INSERT_LIBRARIES)            | 10        | AgentFS / interpose               |
+  | Linux           | 80 if AgentFS FUSE mount already discovered, else 5 | 10        | AgentFS if mount exists, else Git |
 
-  AgentFS wins by default on Windows and macOS because the platform-native overlay path is production-ready and runs at parity with vanilla wall-clock on the bench-nim measurements (see `crates/agentfs-microbench` and the bench-nim cell results in `agent-dev`).  On Linux the AgentFS FUSE path still requires the daemon to be pre-mounted, so Git remains the auto-selected default there.
+  AgentFS wins by default on Windows and macOS because the platform-native overlay path is production-ready and runs at parity with vanilla wall-clock on the bench-nim measurements (see `crates/agentfs-microbench` and the bench-nim cell results in `agent-dev`). On Linux the AgentFS FUSE path still requires the daemon to be pre-mounted, so Git remains the auto-selected default there.
 
 4. Working copy strategy
 

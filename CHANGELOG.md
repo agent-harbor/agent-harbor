@@ -13,7 +13,7 @@ view of the same history going forward.
 
 - `ah plan` iterative mode — `ah plan` now drives a discovery →
   draft → review → fix loop instead of the prior single-pass
-  generation. Architecturally the feature is a *prompt generator*:
+  generation. Architecturally the feature is a _prompt generator_:
   the CLI / TUI / WebUI substitute the goal and the iterations setting
   into the outer-agent prompt template
   (`ah-lib/workflows/iterative-planning/outer-agent.md`) and submit a

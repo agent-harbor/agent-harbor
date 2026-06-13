@@ -2,9 +2,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Dev-VM-Sessions — Manual smoke procedure
 status: Draft, Needs-Operator-Run
 last_updated: 2026-06-10
+
 ---
 
 ## Purpose
@@ -114,8 +116,8 @@ Internally this executes the M2 → M3 → M4 → M5 → M6 chain end-to-end:
    for each present-on-host row.
 5. **M4 — Agent invocation.** The composed remote shell command is
    `chmod +x /tmp/ah-vm-cred-bootstrap && /tmp/ah-vm-cred-bootstrap
-    && AH_DAEMON_URL=http://127.0.0.1:<port> exec ah agent start --agent
-    claude-code --prompt 'create a file at /tmp/hello.txt …'`. The
+ && AH_DAEMON_URL=http://127.0.0.1:<port> exec ah agent start --agent
+ claude-code --prompt 'create a file at /tmp/hello.txt …'`. The
    in-VM `ah` reads the standard ah-agents per-session HOME from the
    mounted source paths the bootstrap script symlinked into place.
 
@@ -200,15 +202,15 @@ only sees the recording events flowing back over the AH daemon URL).
 
 ## Diagnostics
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| `failed to start VM` at Step 2 | FSKit dev-mode not on | See [layered-image-architecture.md §FSKit dev-mode](https://github.com/agent-harbor/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md) |
-| Agent exits with `auth: no credentials found` | Host has no credentials at the M5 paths | Run the agent's native auth flow on the host first (`claude auth login`, `codex login`, …) |
-| `events.ahr` not created on host | Reverse tunnel never bound (port collision on the daemon REST port) | `lsof -iTCP:<port>` on the host; restart the daemon |
-| `events.ahr` empty after run | `AH_DAEMON_URL` not propagated into the in-VM agent | Check the daemon log for `recording append` 404s; the VM's `bash -lc` may not have inherited the env (try `--no-record=false` and re-run with `RUST_LOG=ah_cli::agent::in_vm_tunnel=debug`) |
-| `ah session view` panels empty but `events.ahr` non-empty | Dashboard decoder lagging behind the AHR format | Inspect raw frames via `ah session inspect --raw` |
-| WARN line "named VM is being reused as-is" but credentials reach VM anyway | The named VM was previously created by `prepare.sh` Stages 1+2 with the right `--dir` shares — the WARN is precautionary, not an error | None |
-| WARN line + agent reports missing credentials | The named VM was created before the M5 manifest existed | Recreate the VM via `prepare.sh` (or delete + let `ah agent start` create a temporary VM with the right mounts) |
+| Symptom                                                                    | Likely cause                                                                                                                           | Fix                                                                                                                                                                                         |
+| -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `failed to start VM` at Step 2                                             | FSKit dev-mode not on                                                                                                                  | See [layered-image-architecture.md §FSKit dev-mode](https://github.com/agent-harbor/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md)                                     |
+| Agent exits with `auth: no credentials found`                              | Host has no credentials at the M5 paths                                                                                                | Run the agent's native auth flow on the host first (`claude auth login`, `codex login`, …)                                                                                                  |
+| `events.ahr` not created on host                                           | Reverse tunnel never bound (port collision on the daemon REST port)                                                                    | `lsof -iTCP:<port>` on the host; restart the daemon                                                                                                                                         |
+| `events.ahr` empty after run                                               | `AH_DAEMON_URL` not propagated into the in-VM agent                                                                                    | Check the daemon log for `recording append` 404s; the VM's `bash -lc` may not have inherited the env (try `--no-record=false` and re-run with `RUST_LOG=ah_cli::agent::in_vm_tunnel=debug`) |
+| `ah session view` panels empty but `events.ahr` non-empty                  | Dashboard decoder lagging behind the AHR format                                                                                        | Inspect raw frames via `ah session inspect --raw`                                                                                                                                           |
+| WARN line "named VM is being reused as-is" but credentials reach VM anyway | The named VM was previously created by `prepare.sh` Stages 1+2 with the right `--dir` shares — the WARN is precautionary, not an error | None                                                                                                                                                                                        |
+| WARN line + agent reports missing credentials                              | The named VM was created before the M5 manifest existed                                                                                | Recreate the VM via `prepare.sh` (or delete + let `ah agent start` create a temporary VM with the right mounts)                                                                             |
 
 ## What this procedure does NOT verify
 

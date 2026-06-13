@@ -179,7 +179,9 @@
         if isDarwin then
           pkgs.ergochat.overrideAttrs (old: {
             doCheck = false;
-            meta = old.meta // { platforms = pkgs.lib.platforms.unix; };
+            meta = old.meta // {
+              platforms = pkgs.lib.platforms.unix;
+            };
           })
         else
           pkgs.ergochat;

@@ -191,6 +191,7 @@ Their reports are independent. Do not feed one reviewer's report to the
 other.
 
 ### Phase D — Fix (runs once per iteration in modes `auto` and `<N>` when
+
 the prior review reported findings)
 
 Synthesise both reports. For each finding:

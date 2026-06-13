@@ -1,25 +1,25 @@
 # Email-Channel M1 test fixture: Mailpit
 
 The Email-Channel M1 integration tests run against a real `mailpit`
-subprocess.  There is intentionally no `MockEmailApiClient`.
+subprocess. There is intentionally no `MockEmailApiClient`.
 
 ## Installing Mailpit
 
 The fixture (`mod.rs::MailpitFixture::start`) finds the binary via
-`which::which("mailpit")`.  If the binary is not on `PATH` the
+`which::which("mailpit")`. If the binary is not on `PATH` the
 fixture `panic!`s with a clear install hint — tests are **not**
 silently skipped.
 
-- **Nix devshell**: enter the ah devshell.  `mailpit` is bundled.
+- **Nix devshell**: enter the ah devshell. `mailpit` is bundled.
 - **macOS**: `brew install mailpit`.
 - **Ubuntu/Debian**: download the latest release from
-  https://mailpit.axllent.org/ (or
+  <https://mailpit.axllent.org/> (or
   `apt-get install mailpit` on newer Debian/Ubuntu).
 
 ## Mailpit version + IMAP support
 
-Mailpit ≤ 1.30 ships SMTP + HTTP API + POP3 listeners.  It does
-**NOT** include an IMAP listener.  The Email-Channel M1 integration
+Mailpit ≤ 1.30 ships SMTP + HTTP API + POP3 listeners. It does
+**NOT** include an IMAP listener. The Email-Channel M1 integration
 tests therefore exercise the
 `ah_bot_manager::MailpitHttpEmailApiClient` (which polls Mailpit's
 HTTP API for inbound) rather than the production
@@ -37,7 +37,7 @@ for the HTTP API; tests are safe to run in parallel.
 ## Lifecycle
 
 `MailpitFixture::start` spawns the subprocess + waits up to 10 s
-for `/api/v1/info` to respond.  `Drop` kills the child + reaps it.
+for `/api/v1/info` to respond. `Drop` kills the child + reaps it.
 
 ## Test list
 

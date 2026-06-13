@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — OVHcloud Public Cloud research
 milestone: CV6
 status: Draft, Research
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -56,18 +58,18 @@ The OVH-branded instance-creation call is
 `serviceName` = **OVH project ID** (32-char hex; analogous to a
 Hetzner project, GCP project, OCI compartment). Fields AH cares about:
 
-| Field | Required | Notes for AH |
-|-------|----------|--------------|
-| `name` | yes | Hostname; project-unique. AH: `ah-<session_id>-<short_uuid>`. |
-| `flavorId` | yes | Flavor UUID (per-region, not global). Lookup via `GET /cloud/project/{sn}/flavor?region=GRA11`. e.g. `s1-2 → small`, `b3-8 → medium`, `t2-le-45 → gpu-A100-small`. |
-| `imageId` | yes | Glance image UUID. Catalog via `GET /cloud/project/{sn}/image?region=GRA11`; snapshots appear with `visibility: "private"`. |
-| `region` | yes | OVH region code (`GRA11`, `SBG5`, `BHS5`, `WAW1`, `SGP1`, `SYD1`, …). ~16 regions as of 2026-06. |
-| `sshKeyId` | no | Pre-uploaded SSH key id (§9). No inline pubkey field. |
-| `userData` | no | Plain cloud-init (wrapper base64-encodes for Nova). ~64 KB. |
-| `monthlyBilling` | no | `true` → monthly billing (~36–45% cheaper, locked to calendar month). AH default `false` (hourly). See §5. |
-| `networks` | no | Array of `{networkId, ip?}`; defaults to one public + one private. |
-| `groupId` | no | Anti/affinity group id. |
-| `autobackup` | no | `{cron, rotation}`. AH does **not** enable; the AH snapshot policy applies. |
+| Field            | Required | Notes for AH                                                                                                                                                       |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`           | yes      | Hostname; project-unique. AH: `ah-<session_id>-<short_uuid>`.                                                                                                      |
+| `flavorId`       | yes      | Flavor UUID (per-region, not global). Lookup via `GET /cloud/project/{sn}/flavor?region=GRA11`. e.g. `s1-2 → small`, `b3-8 → medium`, `t2-le-45 → gpu-A100-small`. |
+| `imageId`        | yes      | Glance image UUID. Catalog via `GET /cloud/project/{sn}/image?region=GRA11`; snapshots appear with `visibility: "private"`.                                        |
+| `region`         | yes      | OVH region code (`GRA11`, `SBG5`, `BHS5`, `WAW1`, `SGP1`, `SYD1`, …). ~16 regions as of 2026-06.                                                                   |
+| `sshKeyId`       | no       | Pre-uploaded SSH key id (§9). No inline pubkey field.                                                                                                              |
+| `userData`       | no       | Plain cloud-init (wrapper base64-encodes for Nova). ~64 KB.                                                                                                        |
+| `monthlyBilling` | no       | `true` → monthly billing (~36–45% cheaper, locked to calendar month). AH default `false` (hourly). See §5.                                                         |
+| `networks`       | no       | Array of `{networkId, ip?}`; defaults to one public + one private.                                                                                                 |
+| `groupId`        | no       | Anti/affinity group id.                                                                                                                                            |
+| `autobackup`     | no       | `{cron, rotation}`. AH does **not** enable; the AH snapshot policy applies.                                                                                        |
 
 References:
 [OVH API console](https://api.ovh.com/console/#/cloud/project/%7BserviceName%7D/instance~POST),
@@ -123,14 +125,14 @@ Poll the wrapper at 1–2 Hz, or use `openstacksdk`'s
 
 ### 1.3 Stop semantics — the OVH-specific billing trap
 
-| Action | Wrapper call | Underlying Nova | Billing |
-|--------|--------------|-----------------|---------|
-| **Reboot** | `POST .../instance/{id}/reboot {type: soft\|hard}` | `os-reboot` | full hourly rate continues |
-| **Stop** | `POST .../instance/{id}/stop` | `os-stop` | **flavor still billed at full rate** (see below) |
-| **Start** | `POST .../instance/{id}/start` | `os-start` | resumes |
-| **Rescue** | `POST .../instance/{id}/rescue` | `rescue` | full rate; mounts rescue image |
-| **Snapshot** | `POST .../instance/{id}/snapshot` | `createImage` | brief task_state=image_snapshot |
-| **Delete** | `DELETE .../instance/{id}` | `DELETE /servers/{id}` | stops billing on next minute boundary |
+| Action       | Wrapper call                                       | Underlying Nova        | Billing                                          |
+| ------------ | -------------------------------------------------- | ---------------------- | ------------------------------------------------ |
+| **Reboot**   | `POST .../instance/{id}/reboot {type: soft\|hard}` | `os-reboot`            | full hourly rate continues                       |
+| **Stop**     | `POST .../instance/{id}/stop`                      | `os-stop`              | **flavor still billed at full rate** (see below) |
+| **Start**    | `POST .../instance/{id}/start`                     | `os-start`             | resumes                                          |
+| **Rescue**   | `POST .../instance/{id}/rescue`                    | `rescue`               | full rate; mounts rescue image                   |
+| **Snapshot** | `POST .../instance/{id}/snapshot`                  | `createImage`          | brief task_state=image_snapshot                  |
+| **Delete**   | `DELETE .../instance/{id}`                         | `DELETE /servers/{id}` | stops billing on next minute boundary            |
 
 OVH's public docs say "stopped instances are not billed", which is
 **misleading** for AH: stopping an **hourly-billed** instance pauses
@@ -226,8 +228,8 @@ Two equivalent flavours:
   "hostname": "ah-s42-7f3a.novalocal",
   "availability_zone": "nova",
   "project_id": "<ovh project hex>",
-  "public_keys": {"ah-host": "ssh-ed25519 AAAA..."},
-  "meta": {"ah_session_id": "s-42", "ah_managed": "true"}
+  "public_keys": { "ah-host": "ssh-ed25519 AAAA..." },
+  "meta": { "ah_session_id": "s-42", "ah_managed": "true" }
 }
 ```
 
@@ -327,7 +329,7 @@ for **bootstrap** (creating an OpenStack user; querying pricing).
    mint → `POST /cloud/project/{sn}/user` to create an OpenStack user
    with `compute_operator` + `image_operator` + `volume_operator`
    roles → store `{ovh_ak, ovh_as, ovh_ck, openstack_user,
-   openstack_password, keystone_url, region}` in the host secret store.
+openstack_password, keystone_url, region}` in the host secret store.
 2. **Per-op runtime**: OpenStack auth for every lifecycle call
    (Nova/Glance/Cinder/Neutron). Three-token creds kept only for
    refreshing the pricing cache and re-minting OpenStack passwords.
@@ -336,13 +338,13 @@ for **bootstrap** (creating an OpenStack user; querying pricing).
 
 Auth-surface comparison:
 
-| Cloud | Auth shapes | Granularity | Federation |
-|-------|-------------|-------------|------------|
-| AWS (CV1) | 4 | Per-action × per-resource × tag conditions | Full |
-| GCP (CV2) | 4 | Per-method × per-resource IAM | Full |
-| Azure (CV3) | 5 | Per-action × per-RG via custom roles | Full |
-| OCI (CV4) | 4 | Per-verb × per-compartment policy DSL | Partial |
-| Hetzner (CV5) | 1 | read vs read-write, per-project | None |
+| Cloud         | Auth shapes                        | Granularity                                                              | Federation                                   |
+| ------------- | ---------------------------------- | ------------------------------------------------------------------------ | -------------------------------------------- |
+| AWS (CV1)     | 4                                  | Per-action × per-resource × tag conditions                               | Full                                         |
+| GCP (CV2)     | 4                                  | Per-method × per-resource IAM                                            | Full                                         |
+| Azure (CV3)   | 5                                  | Per-action × per-RG via custom roles                                     | Full                                         |
+| OCI (CV4)     | 4                                  | Per-verb × per-compartment policy DSL                                    | Partial                                      |
+| Hetzner (CV5) | 1                                  | read vs read-write, per-project                                          | None                                         |
 | **OVH (CV6)** | **2 (3-token signed + OpenStack)** | **Per-method-path rule list (3-token) or per-OpenStack-role (Keystone)** | **Limited (OIDC for console only, not API)** |
 
 The **3-token signed-request scheme is the most exotic auth shape in
@@ -470,13 +472,13 @@ tests in a dedicated `ah_test=true` project**.
 
 ## 8. Adapter binary candidate technologies
 
-| Strategy | Tech | Pros | Cons |
-|----------|------|------|------|
-| **(a) Wrapper-first, Rust** | `ovhcloud-rs` (community) | Single binary, OVH-native UX. | Community 0.x; OpenStack subset duplicates CV10. |
-| **(a') Wrapper-first, Python** | `ovh-python` (official) | First-party; ~50 lines covers AH. | Python on every workstation. |
-| **(a'') Wrapper-first, CLI** | `ovh-cli` (community) | Quick prototype. | Per-call ~200 ms; same Python dep. |
-| **(b) OpenStack-first** | Rust `openstack-sdk` or Python `openstacksdk` | **Shares code with CV10.** Same CV13 contract. | Still needs an OVH bootstrap + pricing helper. |
-| **(c) Hybrid (recommended)** | Rust shim: lifecycle via `openstack-sdk`, pricing+project via thin `ovh` HTTP client | Best of both — code share + OVH-only where needed. | Two auth contexts in one binary. |
+| Strategy                       | Tech                                                                                 | Pros                                               | Cons                                             |
+| ------------------------------ | ------------------------------------------------------------------------------------ | -------------------------------------------------- | ------------------------------------------------ |
+| **(a) Wrapper-first, Rust**    | `ovhcloud-rs` (community)                                                            | Single binary, OVH-native UX.                      | Community 0.x; OpenStack subset duplicates CV10. |
+| **(a') Wrapper-first, Python** | `ovh-python` (official)                                                              | First-party; ~50 lines covers AH.                  | Python on every workstation.                     |
+| **(a'') Wrapper-first, CLI**   | `ovh-cli` (community)                                                                | Quick prototype.                                   | Per-call ~200 ms; same Python dep.               |
+| **(b) OpenStack-first**        | Rust `openstack-sdk` or Python `openstacksdk`                                        | **Shares code with CV10.** Same CV13 contract.     | Still needs an OVH bootstrap + pricing helper.   |
+| **(c) Hybrid (recommended)**   | Rust shim: lifecycle via `openstack-sdk`, pricing+project via thin `ovh` HTTP client | Best of both — code share + OVH-only where needed. | Two auth contexts in one binary.                 |
 
 ### Recommendation
 
@@ -540,30 +542,31 @@ OpenStack surface for everything except billing.
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | OVH API call(s) | Notes |
-|-------|-----------------|-------|
-| `version` | none | Compiled-in `{adapter_name: "ah-cloud-ovh", adapter_version: "0.1.0", protocol_version: 1}`. |
-| `provision` | If pubkey not uploaded: `POST /me/sshKey` (look up by name first; `409` returns existing id). → If OpenStack-only path: `POST /cloud/project/{sn}/user` (one-time bootstrap, stored), then `openstack server create` (Nova). → Else `POST /cloud/project/{sn}/instance` with `name, flavorId, imageId, region, sshKeyId, userData, monthlyBilling: false`. → Poll `GET .../instance/{id}` until `status == "ACTIVE"`. → Read public + private IPs from `ipAddresses[]`. → Register daemon-reaper entry from `ttl_seconds`. | Labels go in `userData` cloud-init `meta_data` (the wrapper has **no first-class metadata K/V** on the instance object — only what cloud-init writes). `achieved_enforcement` ∈ `{in_vm, daemon_reaper}` (OVH-2); never `cloud_*`. |
-| `attach_disk` | If spec: `POST /cloud/project/{sn}/volume` (region must match instance). → Poll. → `POST /cloud/project/{sn}/volume/{id}/attach` with `instanceId`. → Poll. → In-VM agent mounts `/dev/disk/by-id/virtio-...`. | Same CV1–CV5 gap: `mount_path` belongs to the in-VM agent. OVH volumes are **region-scoped**; protocol must surface or adapter must validate. |
-| `snapshot` | `POST /cloud/project/{sn}/instance/{id}/snapshot` with `snapshotName`. → Poll `GET /cloud/project/{sn}/snapshot/{snap_id}` until `status == "active"`. → Return `snapshot_id` (Glance image UUID). | **Non-destructive** (live snapshot, instance stays `ACTIVE`). Volume snapshots use the parallel `POST /cloud/project/{sn}/volume/{id}/snapshot` path. |
-| `restore` | New-vm: `POST /cloud/project/{sn}/instance` with `imageId=<snapshot uuid>`. In-place: `POST /cloud/project/{sn}/instance/{id}/reinstall` with same. **Matches AZ-2 / HC-restore shape.** | Two-shape response. OVH is the **third cloud** after Azure and Hetzner to support clean in-place rebuild — single API call, single round-trip. |
-| `destroy` | `DELETE /cloud/project/{sn}/instance/{id}`. → If per-session volumes were attached: `DELETE /cloud/project/{sn}/volume/{vid}`. → If per-session snapshots are not retained: `DELETE /cloud/project/{sn}/snapshot/{snap_id}`. `billing_hours = ceil((destroyed_at - created_at)/3600); billing_cost = billing_hours * hourly_rate + volume_hours * volume_rate`. | `force=false` refuses if instance carries `ah_protected=true` cloud-init metadata. For `monthlyBilling=true` instances, `billing_cost = monthly_rate` regardless of `destroyed_at`. Billing figure is **not authoritative** (OVH-3) for hourly; **is authoritative** for monthly. |
-| `list` | `GET /cloud/project/{sn}/instance` (no server-side label filter; the wrapper returns the full list and the adapter filters by cloud-init metadata returned in `/instance/{id}` detail, which means N+1 queries — or by `name=` prefix `ah-*` which the wrapper supports). | Server-side **filtering is weak** (vs Hetzner's label_selector). Adapter must page + filter client-side. |
-| `get_console` | `POST /cloud/project/{sn}/instance/{id}/vnc` returns `{type: "novnc", url: "https://..."}` — a noVNC web console URL with a session token embedded, ~5-minute TTL. **No text console, no screenshot endpoint via the wrapper.** Nova-direct `/servers/{id}/action {"os-getConsoleOutput": {"length": 65535}}` returns the boot text log. | Populates `console_url` + `console_url_expires_at`. AZ-4 TTL semantics apply. Adapter exposes both noVNC (wrapper) and text-log (Nova-direct) when available. |
+| AH op         | OVH API call(s)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Notes                                                                                                                                                                                                                                                                             |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Compiled-in `{adapter_name: "ah-cloud-ovh", adapter_version: "0.1.0", protocol_version: 1}`.                                                                                                                                                                                      |
+| `provision`   | If pubkey not uploaded: `POST /me/sshKey` (look up by name first; `409` returns existing id). → If OpenStack-only path: `POST /cloud/project/{sn}/user` (one-time bootstrap, stored), then `openstack server create` (Nova). → Else `POST /cloud/project/{sn}/instance` with `name, flavorId, imageId, region, sshKeyId, userData, monthlyBilling: false`. → Poll `GET .../instance/{id}` until `status == "ACTIVE"`. → Read public + private IPs from `ipAddresses[]`. → Register daemon-reaper entry from `ttl_seconds`. | Labels go in `userData` cloud-init `meta_data` (the wrapper has **no first-class metadata K/V** on the instance object — only what cloud-init writes). `achieved_enforcement` ∈ `{in_vm, daemon_reaper}` (OVH-2); never `cloud_*`.                                                |
+| `attach_disk` | If spec: `POST /cloud/project/{sn}/volume` (region must match instance). → Poll. → `POST /cloud/project/{sn}/volume/{id}/attach` with `instanceId`. → Poll. → In-VM agent mounts `/dev/disk/by-id/virtio-...`.                                                                                                                                                                                                                                                                                                             | Same CV1–CV5 gap: `mount_path` belongs to the in-VM agent. OVH volumes are **region-scoped**; protocol must surface or adapter must validate.                                                                                                                                     |
+| `snapshot`    | `POST /cloud/project/{sn}/instance/{id}/snapshot` with `snapshotName`. → Poll `GET /cloud/project/{sn}/snapshot/{snap_id}` until `status == "active"`. → Return `snapshot_id` (Glance image UUID).                                                                                                                                                                                                                                                                                                                         | **Non-destructive** (live snapshot, instance stays `ACTIVE`). Volume snapshots use the parallel `POST /cloud/project/{sn}/volume/{id}/snapshot` path.                                                                                                                             |
+| `restore`     | New-vm: `POST /cloud/project/{sn}/instance` with `imageId=<snapshot uuid>`. In-place: `POST /cloud/project/{sn}/instance/{id}/reinstall` with same. **Matches AZ-2 / HC-restore shape.**                                                                                                                                                                                                                                                                                                                                   | Two-shape response. OVH is the **third cloud** after Azure and Hetzner to support clean in-place rebuild — single API call, single round-trip.                                                                                                                                    |
+| `destroy`     | `DELETE /cloud/project/{sn}/instance/{id}`. → If per-session volumes were attached: `DELETE /cloud/project/{sn}/volume/{vid}`. → If per-session snapshots are not retained: `DELETE /cloud/project/{sn}/snapshot/{snap_id}`. `billing_hours = ceil((destroyed_at - created_at)/3600); billing_cost = billing_hours * hourly_rate + volume_hours * volume_rate`.                                                                                                                                                            | `force=false` refuses if instance carries `ah_protected=true` cloud-init metadata. For `monthlyBilling=true` instances, `billing_cost = monthly_rate` regardless of `destroyed_at`. Billing figure is **not authoritative** (OVH-3) for hourly; **is authoritative** for monthly. |
+| `list`        | `GET /cloud/project/{sn}/instance` (no server-side label filter; the wrapper returns the full list and the adapter filters by cloud-init metadata returned in `/instance/{id}` detail, which means N+1 queries — or by `name=` prefix `ah-*` which the wrapper supports).                                                                                                                                                                                                                                                  | Server-side **filtering is weak** (vs Hetzner's label_selector). Adapter must page + filter client-side.                                                                                                                                                                          |
+| `get_console` | `POST /cloud/project/{sn}/instance/{id}/vnc` returns `{type: "novnc", url: "https://..."}` — a noVNC web console URL with a session token embedded, ~5-minute TTL. **No text console, no screenshot endpoint via the wrapper.** Nova-direct `/servers/{id}/action {"os-getConsoleOutput": {"length": 65535}}` returns the boot text log.                                                                                                                                                                                   | Populates `console_url` + `console_url_expires_at`. AZ-4 TTL semantics apply. Adapter exposes both noVNC (wrapper) and text-log (Nova-direct) when available.                                                                                                                     |
 
 ### Protocol gaps flagged
 
 All five CV1 issues apply (no callback channel, narrow console
 field, `snapshot` split, exit-code-1 lumping, `attach_disk.mount_path`
-+ `disk_ref` polymorphism + no `build_image`). OVH-specifics:
 
-- No async event channel at all (poll only; same as Hetzner).
-- Console is noVNC web URL (not SSH-tunneled, not captured text via
+- `disk_ref` polymorphism + no `build_image`). OVH-specifics:
+
+* No async event channel at all (poll only; same as Hetzner).
+* Console is noVNC web URL (not SSH-tunneled, not captured text via
   wrapper).
-- `snapshot_vm` (non-destructive) and `snapshot_volume` (Cinder)
+* `snapshot_vm` (non-destructive) and `snapshot_volume` (Cinder)
   are both supported — closer to GCP/Azure than to Hetzner's
   vm-only.
-- Server-side label filtering is **absent** at the wrapper layer
+* Server-side label filtering is **absent** at the wrapper layer
   (Nova-direct supports `metadata` filtering; wrapper does not).
 
 Cross-reference with prior items (compressed):
@@ -610,7 +613,7 @@ Hetzner-shape gaps.
 
 - **(OVH-1) Shared-secret in-VM auth** (restates HC-1) — OVH has no
   in-VM cloud-signed identity (§3). The protocol's `auth.kind =
-  "shared_secret"` fallback applies. Cross-cuts CV5, CV6, likely CV7.
+"shared_secret"` fallback applies. Cross-cuts CV5, CV6, likely CV7.
 - **(OVH-2) Stop-pause billing is monthly-vs-hourly dependent**
   (extends HC-2). Hetzner's bool `stop_pauses_billing` is
   insufficient; CV13 should expose a string enum

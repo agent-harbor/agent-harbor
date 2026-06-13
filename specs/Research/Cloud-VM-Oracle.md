@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Oracle Cloud (OCI Compute) research
 status: Draft, Research
 milestone: CV4
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -29,22 +31,22 @@ The OCI Compute equivalent of EC2's `RunInstances` is
 [`LaunchInstance`](https://docs.oracle.com/en-us/iaas/api/#/en/iaas/20160918/Instance/LaunchInstance)
 under the Core Services API. Unlike EC2 (regional) and Azure
 (regional + zonal), OCI introduces a **third locality dimension**:
-every instance lives in a region's **availability domain** (AD) *and*
+every instance lives in a region's **availability domain** (AD) _and_
 in a mandatory **compartment** (the OCI-unique IAM scoping unit). The
 call surface the AH adapter needs:
 
-| Field | Required | Notes for AH |
-|-------|----------|--------------|
-| `compartmentId` | yes | OCID of the target compartment (`ocid1.compartment.oc1..aaaa…`). No analog in AWS/GCP/Azure — see §9 gotchas. |
-| `availabilityDomain` | yes | Per-region name, e.g. `Uocm:PHX-AD-1`. Not all shapes available in all ADs. |
-| `shape` | yes | Maps AH `size_class` to a shape, e.g. `small → VM.Standard.E4.Flex` (1 OCPU/8 GB), `medium → VM.Standard.E4.Flex` (2 OCPU/16 GB), `gpu → VM.GPU.A10.1`. Flexible shapes accept `shapeConfig.ocpus` + `memoryInGBs`. |
-| `sourceDetails` | yes | `{sourceType: "image", imageId: "ocid1.image…"}` for a custom/Oracle image, or `{sourceType: "bootVolume", bootVolumeId: …}` to attach an existing boot volume. |
-| `subnetId` (legacy) / `createVnicDetails` | yes | OCID of the subnet. `createVnicDetails.assignPublicIp = false` is the AH default — reverse-SSH from the VM. |
-| `metadata` | no | Flat string map. Reserved keys `ssh_authorized_keys` (newline-separated pubkeys; replaces EC2 `KeyName`) and `user_data` (base64 cloud-init, 16 KB cap). AH writes both plus `ah_session_id`, `ah_managed`, `ah_ttl_at`. |
-| `freeformTags` | no | K/V map for cost attribution; OCI analog of EC2 tags. |
-| `definedTags` | no | Namespaced governance tags `{ns: {k: v}}` enforced by compartment policy. |
-| `instanceOptions.areLegacyImdsEndpointsDisabled` | no | Set `true` to force IMDSv2 (§3). AH default: `true`. |
-| `preemptibleInstanceConfig` | no | `{preemptionAction: {type: "TERMINATE", preserveBootVolume: false}}` (§9). |
+| Field                                            | Required | Notes for AH                                                                                                                                                                                                             |
+| ------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `compartmentId`                                  | yes      | OCID of the target compartment (`ocid1.compartment.oc1..aaaa…`). No analog in AWS/GCP/Azure — see §9 gotchas.                                                                                                            |
+| `availabilityDomain`                             | yes      | Per-region name, e.g. `Uocm:PHX-AD-1`. Not all shapes available in all ADs.                                                                                                                                              |
+| `shape`                                          | yes      | Maps AH `size_class` to a shape, e.g. `small → VM.Standard.E4.Flex` (1 OCPU/8 GB), `medium → VM.Standard.E4.Flex` (2 OCPU/16 GB), `gpu → VM.GPU.A10.1`. Flexible shapes accept `shapeConfig.ocpus` + `memoryInGBs`.      |
+| `sourceDetails`                                  | yes      | `{sourceType: "image", imageId: "ocid1.image…"}` for a custom/Oracle image, or `{sourceType: "bootVolume", bootVolumeId: …}` to attach an existing boot volume.                                                          |
+| `subnetId` (legacy) / `createVnicDetails`        | yes      | OCID of the subnet. `createVnicDetails.assignPublicIp = false` is the AH default — reverse-SSH from the VM.                                                                                                              |
+| `metadata`                                       | no       | Flat string map. Reserved keys `ssh_authorized_keys` (newline-separated pubkeys; replaces EC2 `KeyName`) and `user_data` (base64 cloud-init, 16 KB cap). AH writes both plus `ah_session_id`, `ah_managed`, `ah_ttl_at`. |
+| `freeformTags`                                   | no       | K/V map for cost attribution; OCI analog of EC2 tags.                                                                                                                                                                    |
+| `definedTags`                                    | no       | Namespaced governance tags `{ns: {k: v}}` enforced by compartment policy.                                                                                                                                                |
+| `instanceOptions.areLegacyImdsEndpointsDisabled` | no       | Set `true` to force IMDSv2 (§3). AH default: `true`.                                                                                                                                                                     |
+| `preemptibleInstanceConfig`                      | no       | `{preemptionAction: {type: "TERMINATE", preserveBootVolume: false}}` (§9).                                                                                                                                               |
 
 References:
 [`LaunchInstance` REST](https://docs.oracle.com/en-us/iaas/api/#/en/iaas/20160918/Instance/LaunchInstance),
@@ -89,12 +91,12 @@ the daemon over reverse-SSH for the boot-complete check.
 
 ### 1.3 Stop vs reset vs terminate
 
-| Op | Action | Lifecycle | Billing | Boot vol |
-|----|--------|-----------|---------|----------|
-| **Stop (soft)** | `--action SOFTSTOP` | `STOPPED` | no vCPU/RAM; boot+block volumes still billed | yes |
-| **Reset (soft/hard)** | `--action SOFTRESET` / `RESET` | unchanged | unchanged | yes |
-| **Start** | `--action START` | `RUNNING` | resumes | yes |
-| **Terminate** | `instance terminate` | `TERMINATED` | none thereafter | `--preserve-boot-volume` (CLI default **true**, SDK false) |
+| Op                    | Action                         | Lifecycle    | Billing                                      | Boot vol                                                   |
+| --------------------- | ------------------------------ | ------------ | -------------------------------------------- | ---------------------------------------------------------- |
+| **Stop (soft)**       | `--action SOFTSTOP`            | `STOPPED`    | no vCPU/RAM; boot+block volumes still billed | yes                                                        |
+| **Reset (soft/hard)** | `--action SOFTRESET` / `RESET` | unchanged    | unchanged                                    | yes                                                        |
+| **Start**             | `--action START`               | `RUNNING`    | resumes                                      | yes                                                        |
+| **Terminate**         | `instance terminate`           | `TERMINATED` | none thereafter                              | `--preserve-boot-volume` (CLI default **true**, SDK false) |
 
 OCI behaviour is **closer to GCE than Azure**: a stopped instance
 genuinely releases the compute reservation (no Azure-style "stopped
@@ -116,7 +118,7 @@ No first-class `maxRunDuration` analog. Three options:
    AH default. Requires a dynamic group + policy for self-termination.
 3. **[OCI Resource Scheduler](https://docs.oracle.com/en-us/iaas/Content/resource-scheduler/home.htm)**
    (GA late 2025) — cron-driven start/stop/terminate. Heavyweight but
-   the only *cloud-enforced* path.
+   the only _cloud-enforced_ path.
 
 Recommendation: **(2) default, (3) backstop**. Like Azure (AZ-1), OCI
 lacks a native "delete-after-N-hours" knob — captured as OCI-1.
@@ -201,11 +203,11 @@ Four shapes:
 1. **User API key (`~/.oci/config`)** — PEM key-pair + tenancy/user
    OCIDs + fingerprint, written by `oci setup config`. SDK signs each
    request (HTTP Signatures). Long-lived shared secret; OCI analog of
-   AWS access keys / GCP SA key files. *Discouraged but ubiquitous.*
+   AWS access keys / GCP SA key files. _Discouraged but ubiquitous._
 2. **Session token (`oci session authenticate`)** — browser-based
    login → short-lived (60 min, refreshable to 24 h) token in
    `~/.oci/sessions/<profile>/`. OCI analog of AWS SSO / `gcloud auth
-   login`. *Recommended for workstations.*
+login`. _Recommended for workstations._
 3. **Instance Principal** — for callers inside an OCI VM: SDK fetches
    the X.509 chain from IMDS, gets a federated token from Identity.
    No key material on disk. Matches AWS instance role / GCP attached
@@ -302,8 +304,8 @@ Two capture primitives plus a hybrid:
 ### Restore paths
 
 - **Backup → new instance:** `bv boot-volume create --source-details
-  '{"type":"bootVolumeBackup","id":…}'` → `compute instance launch
-  --source-details '{"sourceType":"bootVolume",…}'`.
+'{"type":"bootVolumeBackup","id":…}'` → `compute instance launch
+--source-details '{"sourceType":"bootVolume",…}'`.
 - **Backup → existing instance (replace boot volume):** **no clean
   in-place equivalent of Azure's disk-swap (AZ-2)**. Workaround
   requires `instances.update --boot-volume-id` after `STOPPED`. Most
@@ -350,11 +352,11 @@ of mock tooling but materially de-risked by the durable free tier.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| **Rust + community [`oci-sdk-rust`](https://github.com/oracle/oci-sdk-rust)** | Single static binary, fits AH's Rust-first stack and `ah-cloud-*` PATH model. Oracle-hosted GitHub org. | Not first-party-supported (no SLA), surface coverage lags Python/Java ~6 months, 0.x breaking changes. **Highest implementation risk of the four clouds.** |
-| **Python + official [`oci`](https://docs.oracle.com/en-us/iaas/tools/python/latest/) SDK** | Idiomatic, richest examples, Oracle-supported; bundled signer handles HTTP Signatures + instance/resource principals. | Requires Python on every workstation; ~80 MB install; packaging headache. |
-| **Shell + `oci` CLI** | Zero SDK dep; auditable; first-class everywhere. | Cold start ~600–900 ms; JSON-string error parsing; shared `~/.oci/config`. ~250 MB install. |
+| Tech                                                                                       | Pros                                                                                                                  | Cons                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Rust + community [`oci-sdk-rust`](https://github.com/oracle/oci-sdk-rust)**              | Single static binary, fits AH's Rust-first stack and `ah-cloud-*` PATH model. Oracle-hosted GitHub org.               | Not first-party-supported (no SLA), surface coverage lags Python/Java ~6 months, 0.x breaking changes. **Highest implementation risk of the four clouds.** |
+| **Python + official [`oci`](https://docs.oracle.com/en-us/iaas/tools/python/latest/) SDK** | Idiomatic, richest examples, Oracle-supported; bundled signer handles HTTP Signatures + instance/resource principals. | Requires Python on every workstation; ~80 MB install; packaging headache.                                                                                  |
+| **Shell + `oci` CLI**                                                                      | Zero SDK dep; auditable; first-class everywhere.                                                                      | Cold start ~600–900 ms; JSON-string error parsing; shared `~/.oci/config`. ~250 MB install.                                                                |
 
 **Recommendation: Python + official `oci` SDK** — the only one of the
 four covered clouds where the recommendation **diverges from
@@ -411,16 +413,16 @@ reaches 1.0 GA (likely 2027).
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | OCI API call(s) | Notes |
-|-------|-----------------|-------|
-| `version` | none | Compiled-in `{adapter_name: "ah-cloud-oracle", adapter_version: "0.1.0", protocol_version: 1}`. |
-| `provision` | Validate compartment + AD + shape compatibility → optionally create per-session VCN/subnet (or use caller-provided) → `LaunchInstance` with `freeformTags` + `metadata` set atomically → poll `GetWorkRequest` until `SUCCEEDED` → `GetInstance` until `lifecycleState=RUNNING` → `ListVnicAttachments` + `GetVnic` to read private/public IP → optionally attach an in-VM self-terminate hook (or Resource Scheduler entry) from `ttl_seconds`. | Tags + metadata at create avoid orphan-tag race. `expires_at` is **not cloud-enforced natively** (see OCI-1); adapter reports `achieved_enforcement: "in_vm"` or `"resource_scheduler"`. |
-| `attach_disk` | `volumes.create` (if `disk_ref` is a spec, not OCID) → wait work request → `computeClient.attachVolume` (iSCSI or paravirtualized) → wait. In-VM agent runs `iscsiadm` for iSCSI volumes (paravirtualized just appears as `/dev/oracleoci/oraclevd*`). | Same CV1/CV2/CV3 gap: `mount_path` belongs to the in-VM agent. Split `device_hint` (adapter) from `mount_path` (in-VM). OCI adds an `attachment_type` field (`iscsi` vs `paravirtualized`) the protocol should surface. |
-| `snapshot` | Boot-volume only: `bootVolumeBackups.create --type INCREMENTAL`. Block volumes: `volumeBackups.create`. Whole-VM-as-image: `images.create --instance-id` (non-destructive, unlike Azure). | Same CV1+ recommendation: split `snapshot_volume` vs `snapshot_vm`. OCI's `snapshot_vm` is **non-destructive** (no `generalize` step), simpler than Azure AZ-5. |
-| `restore` | From boot volume backup → new instance: `bootVolumes.create --source-details bootVolumeBackup` → `LaunchInstance --source-details bootVolume`. From custom image: normal `provision`. From block volume backup → existing instance: `volumes.create --source-details volumeBackup` → `attachVolume`. | Two-shape response (`vm_id` vs `disk_handle`) from CV1/CV2/CV3 applies. OCI has **no first-class in-place disk-swap** equivalent to Azure AZ-2; adapter returns `not_supported_for_existing_vm` for that path. |
-| `destroy` | `instances.terminate --preserve-boot-volume false` (override CLI default) → poll work request → optional `vcn.delete` if adapter created a per-session VCN. `billing_seconds` from `timeCreated` to now. | `force=false` refuses if freeform tag `ah_protected=true`. The per-session VCN cleanup is similar to Azure's RG cascade pattern (AZ-3) but is **per-VCN, not whole-compartment** — compartment cascade-delete exists (`compartments.delete`) but takes much longer and is risky for shared compartments. |
-| `list` | `instances.listInstances --compartment-id $COMP --lifecycleState RUNNING` plus client-side filter on `freeformTags["ah_managed"] == "true"`. | OCI's `ListInstances` does not support server-side tag filtering — client-side filter required. Pagination via `opc-next-page` header. |
-| `get_console` | `instanceConsoleConnections.create` returns a console-connection OCID; the actual console is **SSH-tunneled** (`ssh -o ProxyCommand='ssh -W %h:%p <connection-ocid>@instance-console.<region>.oci.oraclecloud.com'`) rather than HTTP-fetchable text/image. There is no `GetConsoleOutput` analog. | Major protocol gap: OCI consoles are **interactive SSH only**; there is no captured-text or screenshot endpoint. Adapter must either expose `{console_ssh_command: "ssh …"}` (new shape) or wrap the connection in an HTTP proxy. See OCI-3 below. |
+| AH op         | OCI API call(s)                                                                                                                                                                                                                                                                                                                                                                                                                                  | Notes                                                                                                                                                                                                                                                                                                    |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                                                                                                                                                                                                             | Compiled-in `{adapter_name: "ah-cloud-oracle", adapter_version: "0.1.0", protocol_version: 1}`.                                                                                                                                                                                                          |
+| `provision`   | Validate compartment + AD + shape compatibility → optionally create per-session VCN/subnet (or use caller-provided) → `LaunchInstance` with `freeformTags` + `metadata` set atomically → poll `GetWorkRequest` until `SUCCEEDED` → `GetInstance` until `lifecycleState=RUNNING` → `ListVnicAttachments` + `GetVnic` to read private/public IP → optionally attach an in-VM self-terminate hook (or Resource Scheduler entry) from `ttl_seconds`. | Tags + metadata at create avoid orphan-tag race. `expires_at` is **not cloud-enforced natively** (see OCI-1); adapter reports `achieved_enforcement: "in_vm"` or `"resource_scheduler"`.                                                                                                                 |
+| `attach_disk` | `volumes.create` (if `disk_ref` is a spec, not OCID) → wait work request → `computeClient.attachVolume` (iSCSI or paravirtualized) → wait. In-VM agent runs `iscsiadm` for iSCSI volumes (paravirtualized just appears as `/dev/oracleoci/oraclevd*`).                                                                                                                                                                                           | Same CV1/CV2/CV3 gap: `mount_path` belongs to the in-VM agent. Split `device_hint` (adapter) from `mount_path` (in-VM). OCI adds an `attachment_type` field (`iscsi` vs `paravirtualized`) the protocol should surface.                                                                                  |
+| `snapshot`    | Boot-volume only: `bootVolumeBackups.create --type INCREMENTAL`. Block volumes: `volumeBackups.create`. Whole-VM-as-image: `images.create --instance-id` (non-destructive, unlike Azure).                                                                                                                                                                                                                                                        | Same CV1+ recommendation: split `snapshot_volume` vs `snapshot_vm`. OCI's `snapshot_vm` is **non-destructive** (no `generalize` step), simpler than Azure AZ-5.                                                                                                                                          |
+| `restore`     | From boot volume backup → new instance: `bootVolumes.create --source-details bootVolumeBackup` → `LaunchInstance --source-details bootVolume`. From custom image: normal `provision`. From block volume backup → existing instance: `volumes.create --source-details volumeBackup` → `attachVolume`.                                                                                                                                             | Two-shape response (`vm_id` vs `disk_handle`) from CV1/CV2/CV3 applies. OCI has **no first-class in-place disk-swap** equivalent to Azure AZ-2; adapter returns `not_supported_for_existing_vm` for that path.                                                                                           |
+| `destroy`     | `instances.terminate --preserve-boot-volume false` (override CLI default) → poll work request → optional `vcn.delete` if adapter created a per-session VCN. `billing_seconds` from `timeCreated` to now.                                                                                                                                                                                                                                         | `force=false` refuses if freeform tag `ah_protected=true`. The per-session VCN cleanup is similar to Azure's RG cascade pattern (AZ-3) but is **per-VCN, not whole-compartment** — compartment cascade-delete exists (`compartments.delete`) but takes much longer and is risky for shared compartments. |
+| `list`        | `instances.listInstances --compartment-id $COMP --lifecycleState RUNNING` plus client-side filter on `freeformTags["ah_managed"] == "true"`.                                                                                                                                                                                                                                                                                                     | OCI's `ListInstances` does not support server-side tag filtering — client-side filter required. Pagination via `opc-next-page` header.                                                                                                                                                                   |
+| `get_console` | `instanceConsoleConnections.create` returns a console-connection OCID; the actual console is **SSH-tunneled** (`ssh -o ProxyCommand='ssh -W %h:%p <connection-ocid>@instance-console.<region>.oci.oraclecloud.com'`) rather than HTTP-fetchable text/image. There is no `GetConsoleOutput` analog.                                                                                                                                               | Major protocol gap: OCI consoles are **interactive SSH only**; there is no captured-text or screenshot endpoint. Adapter must either expose `{console_ssh_command: "ssh …"}` (new shape) or wrap the connection in an HTTP proxy. See OCI-3 below.                                                       |
 
 ### Protocol gaps flagged
 
@@ -442,7 +444,7 @@ answers:
   `audience`-parameterised signed token endpoint. Captured as OCI-4.
 - **(GCP-4) Locality bundle.** OCI adds a **fifth layer** beyond
   Azure's: `{tenancy_ocid, compartment_ocid, region,
-  availability_domain, vcn_ocid, subnet_ocid}`.
+availability_domain, vcn_ocid, subnet_ocid}`.
 - **(GCP-5) Image-family vs concrete.** OCI has **no image-family
   abstraction** — every image is a concrete OCID, no `latest`
   convention. Rolling-pointer semantics must be emulated by the AH

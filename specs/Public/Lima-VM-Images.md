@@ -8,7 +8,7 @@
 > `ah executor provision` and optional pre-built ZFS images.
 >
 > **Scope note (2026-05-31)**: Lima remains the recommended backend for
-> *Linux guests on macOS hosts*. For *macOS guests on macOS hosts* Agent
+> _Linux guests on macOS hosts_. For _macOS guests on macOS hosts_ Agent
 > Harbor uses [Tart](../Research/Tart-Based-macOS-VM-Provisioning.md)
 > instead — Lima's v2.1 macOS-guest mode is still experimental, whereas
 > Tart has mature upstream golden images, OCI-based distribution, and no

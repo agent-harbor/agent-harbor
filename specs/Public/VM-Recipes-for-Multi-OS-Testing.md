@@ -18,11 +18,11 @@ This document was written assuming a single Nix-centric VM-recipes pipeline. Sub
 - **Audience 2 — Agent Harbor production users**. End users install AH via `curl | sh` and expect VM spawning to work without Nix. Tools: Tart on Mac hosts, libvirt/QEMU on Linux hosts, Hyper-V on Windows hosts — all installable via the host's native package manager, no Nix.
 - **Audience 3 — Nix-managed desktop users**. Long-lived performance-tuned guests with CPU pinning, hugepages, GPU passthrough. Tool: `metacraft/nixos-modules/modules/virtualisation/desktop-vms.nix` libvirt module.
 
-**Scope of the recipes documented in *this* file** (post-2026-05-31): primarily Audience 3, plus the macOS-on-Linux-host CI case (which still needs the OCR/OpenCore path because Apple Virtualization.framework requires an Apple Silicon host). The macOS-on-macOS-host pipeline is *not* in this document — it is tracked in [Multi-OS-VM-Automation-Campaign.milestones.org](./Multi-OS-VM-Automation-Campaign.milestones.org) (M8–M9), which uses Tart's CLI + a fork of [cirruslabs/macos-image-templates](https://github.com/cirruslabs/macos-image-templates) and has *no* Nix surface for the end user.
+**Scope of the recipes documented in _this_ file** (post-2026-05-31): primarily Audience 3, plus the macOS-on-Linux-host CI case (which still needs the OCR/OpenCore path because Apple Virtualization.framework requires an Apple Silicon host). The macOS-on-macOS-host pipeline is _not_ in this document — it is tracked in [Multi-OS-VM-Automation-Campaign.milestones.org](./Multi-OS-VM-Automation-Campaign.milestones.org) (M8–M9), which uses Tart's CLI + a fork of [cirruslabs/macos-image-templates](https://github.com/cirruslabs/macos-image-templates) and has _no_ Nix surface for the end user.
 
 **What stays valid in this file:** the Ubuntu/Linux recipes (Audience 2 + 3), the Windows recipes (Audience 2 + 3 — libvirt-backed in NixOS, also consumable without Nix on other hosts via Hyper-V/QEMU directly), and the macOS-on-Linux-host recipes (NixThePlanet/Apple-Vision-OCR — Audience 2 CI runners with Linux executors).
 
-**What is reframed:** the macOS-on-macOS-host sections below describe a *Linux-host* pipeline that does not run on Apple Silicon. They are not the recommended path for Audience 1 or for Audience 2 users on Mac hosts. See the Tart research doc for the recommended path.
+**What is reframed:** the macOS-on-macOS-host sections below describe a _Linux-host_ pipeline that does not run on Apple Silicon. They are not the recommended path for Audience 1 or for Audience 2 users on Mac hosts. See the Tart research doc for the recommended path.
 
 ## Requirements Analysis
 

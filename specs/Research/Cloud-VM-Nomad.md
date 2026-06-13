@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Nomad (qemu / firecracker drivers) research
 milestone: CV9
 status: Draft, Research
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -232,7 +234,7 @@ and KS-4:
 
 1. **Nomad Workload Identity (1.7+)** — Nomad signs a per-task JWT
    identifying job + namespace + task. Available at
-   `${NOMAD_TOKEN_FILE}` *on the client node*, not inside the guest;
+   `${NOMAD_TOKEN_FILE}` _on the client node_, not inside the guest;
    the adapter relays it via cloud-init. Per-boot secret, not
    continuously refreshable — coarser than KS-4's projected SA token.
 2. **Per-session shared secret** via cloud-init (HC-1 fallback).
@@ -246,12 +248,12 @@ Recommend (1) on Nomad ≥ 1.7, (2) otherwise. Captured as **NM-4**.
 The adapter speaks to the Nomad HTTP API at `https://nomad.<dc>:4646`.
 Auth shapes:
 
-| Auth shape | When |
-|------------|------|
-| **ACL token** (`X-Nomad-Token` / `NOMAD_TOKEN`) | Default for ACL-enabled clusters. Per-policy, namespace-scoped. |
-| **mTLS client cert** (`NOMAD_CLIENT_CERT`, `NOMAD_CLIENT_KEY`, `NOMAD_CACERT`) | Mandatory in production; complements ACL tokens. |
-| **OIDC / SSO** (1.5+) | `nomad login -method` exchanges an OIDC ID token for an ACL token. |
-| **JWT login** (1.7+) | Third-party JWT bound to a `nomad-auth-method`, useful for CI runners with GHA OIDC. |
+| Auth shape                                                                     | When                                                                                 |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| **ACL token** (`X-Nomad-Token` / `NOMAD_TOKEN`)                                | Default for ACL-enabled clusters. Per-policy, namespace-scoped.                      |
+| **mTLS client cert** (`NOMAD_CLIENT_CERT`, `NOMAD_CLIENT_KEY`, `NOMAD_CACERT`) | Mandatory in production; complements ACL tokens.                                     |
+| **OIDC / SSO** (1.5+)                                                          | `nomad login -method` exchanges an OIDC ID token for an ACL token.                   |
+| **JWT login** (1.7+)                                                           | Third-party JWT bound to a `nomad-auth-method`, useful for CI runners with GHA OIDC. |
 
 The adapter consumes whatever's on disk (`NOMAD_ADDR`, `NOMAD_TOKEN`,
 `NOMAD_CACERT`, …) — the standard `nomad` CLI environment. Go SDK and
@@ -263,7 +265,7 @@ Namespace-scoped policy:
 
 - `namespace "ah-sessions"`: `policy = "write"` on jobs matching
   `ah-*`; `capabilities = ["submit-job", "dispatch-job", "read-job",
-  "list-jobs", "read-logs", "alloc-exec"]`.
+"list-jobs", "read-logs", "alloc-exec"]`.
 - `node { policy = "read" }` for client/driver probing (NM-1).
 - `quota { policy = "read" }` where quotas are used.
 
@@ -271,9 +273,9 @@ Policies compose on `(namespace, capabilities, name-glob)`. Coarser
 than K8s RBAC (no per-verb-per-resource axis), finer than Hetzner's
 read/read-write binary. Closer to AWS IAM resource-arn-with-wildcards.
 
-| Cloud | Auth shapes | Granularity | Federation |
-|-------|-------------|-------------|------------|
-| **Nomad (CV9)** | **4+** | **Per-capability × per-namespace × per-job-glob** | **Full (any OIDC / JWT)** |
+| Cloud           | Auth shapes | Granularity                                       | Federation                |
+| --------------- | ----------- | ------------------------------------------------- | ------------------------- |
+| **Nomad (CV9)** | **4+**      | **Per-capability × per-namespace × per-job-glob** | **Full (any OIDC / JWT)** |
 
 ## 5. Cost signals
 
@@ -353,11 +355,11 @@ testing is plausible in CI without a paid account.
 Bring up a single-node Nomad agent (server + client merged) in an
 Incus VM with nested KVM.
 
-| Layout | RAM | Startup | Driver support |
-|--------|-----|---------|----------------|
-| `nomad agent -dev` in Incus VM | 0.5–1 GB | ~5 s | qemu (TCG fallback) |
-| `nomad agent -dev` in Incus VM with KVM | 1.5–2 GB | ~5 s | qemu (KVM); firecracker after plugin install |
-| Full Nomad cluster in Incus | 4–6 GB | ~60 s | qemu + firecracker; closest to production |
+| Layout                                  | RAM      | Startup | Driver support                               |
+| --------------------------------------- | -------- | ------- | -------------------------------------------- |
+| `nomad agent -dev` in Incus VM          | 0.5–1 GB | ~5 s    | qemu (TCG fallback)                          |
+| `nomad agent -dev` in Incus VM with KVM | 1.5–2 GB | ~5 s    | qemu (KVM); firecracker after plugin install |
+| Full Nomad cluster in Incus             | 4–6 GB   | ~60 s   | qemu + firecracker; closest to production    |
 
 **Recommendation: single-node `nomad agent -dev` inside an Incus VM
 with nested KVM**, firecracker plugin pre-installed under
@@ -379,13 +381,13 @@ Free. Full provision-snapshot-restore-destroy is ~2 min (qemu KVM),
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| **Rust + [`nomad-rust-api`](https://crates.io/crates/nomad-rust-api)** | Pure-Rust, fits AH's stack. | Community-maintained, lags 6–12 months; missing 1.9 Workload Identity endpoints (0.3.x). |
-| **Rust + hand-rolled `reqwest`** | Tight control; ~8 endpoints; matches CV1 style. | Reimplements pagination, retries, Wait-Index long-poll. |
-| **Go + `hashicorp/nomad/api`** | First-party; identical types to the CLI; first SDK for new fields. | Adds Go toolchain (cf. CV5/CV8). |
-| **Shell + `nomad` CLI** | Official, mature, single static binary; operators recognise its semantics. | Pagination + long-poll awkward; per-op fork overhead; needs `-json` + `jq`. |
-| **Python + `python-nomad`** | Easiest to prototype. | Slowest cold start; community lib in maintenance-mode. |
+| Tech                                                                   | Pros                                                                       | Cons                                                                                     |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| **Rust + [`nomad-rust-api`](https://crates.io/crates/nomad-rust-api)** | Pure-Rust, fits AH's stack.                                                | Community-maintained, lags 6–12 months; missing 1.9 Workload Identity endpoints (0.3.x). |
+| **Rust + hand-rolled `reqwest`**                                       | Tight control; ~8 endpoints; matches CV1 style.                            | Reimplements pagination, retries, Wait-Index long-poll.                                  |
+| **Go + `hashicorp/nomad/api`**                                         | First-party; identical types to the CLI; first SDK for new fields.         | Adds Go toolchain (cf. CV5/CV8).                                                         |
+| **Shell + `nomad` CLI**                                                | Official, mature, single static binary; operators recognise its semantics. | Pagination + long-poll awkward; per-op fork overhead; needs `-json` + `jq`.              |
+| **Python + `python-nomad`**                                            | Easiest to prototype.                                                      | Slowest cold start; community lib in maintenance-mode.                                   |
 
 ### Recommendation
 
@@ -453,16 +455,16 @@ polls or long-polls until the desired state lands). Shape closer to
 CV1 than CV8 — KS-1's watch-loop inversion does not apply; Wait-Index
 long-poll is compatible with synchronous adapter ops.
 
-| AH op | Nomad API call(s) | Notes |
-|-------|-------------------|-------|
-| `version` | none | Compiled-in IDs. Probes cluster at startup: `GET /v1/agent/self` (version), `GET /v1/nodes` + per-node `GET /v1/node/<id>` (per-driver capability), `GET /v1/plugins` (CSI) — surfaced as `capabilities`. Populates NM-1 / NM-5. |
-| `provision` | `PUT /v1/jobs` with JSON jobspec → poll `GET /v1/evaluation/<id>` until `complete` → `GET /v1/job/<id>/allocations` → poll allocation until `ClientStatus == "running"` and a port is published. Register `stop_after` (1.7+) or schedule NM-3 reaper. | `vm_id = namespace/job-id`. Returns host port + client-node IP. KS-7 network-kind applies (`host`, `bridge`, `cni`, Consul Connect Service). |
-| `attach_disk` | `PATCH` jobspec adding `volume` + `volume_mount` → `PUT /v1/jobs` → Nomad **restarts the allocation** (cold-plug). | **No hot-plug for either driver.** `hot_plug_supported: false` unconditionally; qemu plugin has no hot-plug RPC, firecracker plugin does not expose it. Under NM-5. |
-| `snapshot` | qemu: out-of-band CSI `VolumeSnapshot` (if CSI volume attached); else `not_supported`. firecracker: `POST /v1/client/allocation/<alloc-id>/exec` invoking plugin's `snapshot` command → `vmstate` + `memfile` to persistent path. | Driver-discriminated per NM-5. |
-| `restore` | qemu: CSI `VolumeRestore` + job re-submit. firecracker: `PUT /v1/jobs` with a new job referencing snapshot artifacts + `RestoreFromSnapshot = true`. | **Always a new job** — no in-place restore for either driver. Different from AZ-2, KubeVirt §6, Hetzner. Captured as **NM-7**. |
-| `destroy` | `DELETE /v1/job/<id>?purge=true` → poll until 404 and all allocations terminal. | `billing_seconds = (destroyed_at - alloc.StartedAt)/60` — alloc-level, not job-level. `is_authoritative: false`. |
-| `list` | `GET /v1/jobs?meta=true&prefix=ah-` + filter `meta.ah.managed == "true"` client-side. Optionally join with allocations. | Nomad's prefix filter is name-only; meta filtering is client-side. Less rich than K8s selectors. |
-| `get_console` | qemu: serial console is a UNIX socket in alloc-dir; AH uses `nomad alloc exec <alloc-id> -- socat - /alloc/serial.sock` for headless capture. firecracker: same pattern via plugin's `console` exec. | `console_url` = the exec invocation, `console_kind: serial`, `expires_at` = alloc lifetime. No VNC, no persistent log resource. |
+| AH op         | Nomad API call(s)                                                                                                                                                                                                                                      | Notes                                                                                                                                                                                                                            |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                   | Compiled-in IDs. Probes cluster at startup: `GET /v1/agent/self` (version), `GET /v1/nodes` + per-node `GET /v1/node/<id>` (per-driver capability), `GET /v1/plugins` (CSI) — surfaced as `capabilities`. Populates NM-1 / NM-5. |
+| `provision`   | `PUT /v1/jobs` with JSON jobspec → poll `GET /v1/evaluation/<id>` until `complete` → `GET /v1/job/<id>/allocations` → poll allocation until `ClientStatus == "running"` and a port is published. Register `stop_after` (1.7+) or schedule NM-3 reaper. | `vm_id = namespace/job-id`. Returns host port + client-node IP. KS-7 network-kind applies (`host`, `bridge`, `cni`, Consul Connect Service).                                                                                     |
+| `attach_disk` | `PATCH` jobspec adding `volume` + `volume_mount` → `PUT /v1/jobs` → Nomad **restarts the allocation** (cold-plug).                                                                                                                                     | **No hot-plug for either driver.** `hot_plug_supported: false` unconditionally; qemu plugin has no hot-plug RPC, firecracker plugin does not expose it. Under NM-5.                                                              |
+| `snapshot`    | qemu: out-of-band CSI `VolumeSnapshot` (if CSI volume attached); else `not_supported`. firecracker: `POST /v1/client/allocation/<alloc-id>/exec` invoking plugin's `snapshot` command → `vmstate` + `memfile` to persistent path.                      | Driver-discriminated per NM-5.                                                                                                                                                                                                   |
+| `restore`     | qemu: CSI `VolumeRestore` + job re-submit. firecracker: `PUT /v1/jobs` with a new job referencing snapshot artifacts + `RestoreFromSnapshot = true`.                                                                                                   | **Always a new job** — no in-place restore for either driver. Different from AZ-2, KubeVirt §6, Hetzner. Captured as **NM-7**.                                                                                                   |
+| `destroy`     | `DELETE /v1/job/<id>?purge=true` → poll until 404 and all allocations terminal.                                                                                                                                                                        | `billing_seconds = (destroyed_at - alloc.StartedAt)/60` — alloc-level, not job-level. `is_authoritative: false`.                                                                                                                 |
+| `list`        | `GET /v1/jobs?meta=true&prefix=ah-` + filter `meta.ah.managed == "true"` client-side. Optionally join with allocations.                                                                                                                                | Nomad's prefix filter is name-only; meta filtering is client-side. Less rich than K8s selectors.                                                                                                                                 |
+| `get_console` | qemu: serial console is a UNIX socket in alloc-dir; AH uses `nomad alloc exec <alloc-id> -- socat - /alloc/serial.sock` for headless capture. firecracker: same pattern via plugin's `console` exec.                                                   | `console_url` = the exec invocation, `console_kind: serial`, `expires_at` = alloc lifetime. No VNC, no persistent log resource.                                                                                                  |
 
 ### Protocol gaps flagged
 
@@ -484,7 +486,7 @@ Most CV1–CV8 issues apply. New or Nomad-specific:
 
 - **(NM-3) `achieved_enforcement: nomad_periodic`.** A fifth value
   alongside `cloud_delete | cloud_deallocate | in_vm | daemon_reaper |
-  cluster_cronjob`. CV13 should accept periodic-dispatch as a
+cluster_cronjob`. CV13 should accept periodic-dispatch as a
   first-class TTL mechanism.
 
 - **(NM-4) Identity via Nomad Workload Identity.** Extends KS-4 with

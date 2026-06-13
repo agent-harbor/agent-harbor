@@ -7,7 +7,7 @@ real goal in the agent-harbor repository, so a future engineer can
 execute it once LLM provider credentials are available.
 
 Architecture note (2026-06-05): the iterative-planning feature is a
-*prompt generator* driving a single agent invocation — the agent runs
+_prompt generator_ driving a single agent invocation — the agent runs
 once with the substituted outer-agent prompt and orchestrates the
 Discovery → Draft → Review → Fix → FinalReview → Report flow itself
 using its built-in tools (Read, Edit, Write, Bash, Task). There is no
@@ -72,10 +72,10 @@ rounds can ground their findings on real files.
 
 ## 3. Expected outputs
 
-| Artefact       | Path                                                                              | Notes                                                                                |
-| -------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Milestone file | `specs/Public/CLI-FS-Snapshot-Provider-Selection.milestones.org`                  | Inferred from the goal text (kebab-cased per the IP-M3 rule).                        |
-| Exit code      | `0` when the agent reports a clean milestone file                                 | A non-zero exit indicates the agent itself failed (provider error, abort, or crash). |
+| Artefact       | Path                                                             | Notes                                                                                |
+| -------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Milestone file | `specs/Public/CLI-FS-Snapshot-Provider-Selection.milestones.org` | Inferred from the goal text (kebab-cased per the IP-M3 rule).                        |
+| Exit code      | `0` when the agent reports a clean milestone file                | A non-zero exit indicates the agent itself failed (provider error, abort, or crash). |
 
 If the agent decides to record outstanding concerns it does so in the
 produced milestone file's `Known issues` section; that decision lives

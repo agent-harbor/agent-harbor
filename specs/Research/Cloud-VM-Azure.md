@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Azure (Virtual Machines + Compute Gallery) research
 status: Draft, Research
 milestone: CV3
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -39,20 +41,20 @@ must exist before the VM PUT succeeds. `az vm create` quietly authors
 replicate that or PUT a single
 [ARM/Bicep template](https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/overview).
 
-| Field (VM resource body) | Required | Notes for AH |
-|--------------------------|----------|--------------|
-| `location` | yes | Azure region, e.g. `westeurope`. Add `zones: ["1"]` for zonal VMs. |
-| `properties.hardwareProfile.vmSize` | yes | E.g. `Standard_B2s`, `Standard_D2s_v5`. AH `size_class` maps per region. |
-| `properties.storageProfile.imageReference` | yes | Marketplace tuple `{publisher, offer, sku, version}` **or** ACG version id `/subscriptions/{sub}/.../galleries/{g}/images/{i}/versions/{v}` (use `latest` for image-family semantics; §2). |
-| `properties.osProfile` | yes | `computerName`, `adminUsername`, `linuxConfiguration.ssh.publicKeys[]`. AH injects an ed25519 pubkey, bypassing any KeyVault dance. |
-| `properties.osProfile.customData` | no | Base64-encoded cloud-init. **64 KB cap** (vs EC2's 16 KB). AH uses this to set `AH_DAEMON_URL` and start the reverse-SSH tunnel. |
-| `properties.networkProfile.networkInterfaces[]` | yes | ARM ids of pre-created NICs. Unlike EC2/GCE, the NIC is a separate resource. |
-| `properties.diagnosticsProfile.bootDiagnostics` | no | `enabled=true` for managed boot diagnostics (serial console + screenshot, §10). AH default: on. |
-| `properties.securityProfile` | no | `securityType=TrustedLaunch` (default for V2 since 2025) plus `uefiSettings`. AH default: all on. |
-| `properties.priority` + `evictionPolicy` | no | `Spot` + `Delete` for cheap ephemeral VMs (§9). |
-| `properties.scheduledEventsProfile` | no | `terminateNotificationProfile.notBeforeTimeout = "PT15M"` extends the 30 s eviction notice to 15 min. |
-| `identity` | no | `{type: "SystemAssigned"}` enables IMDS-issued OAuth2 tokens (§3). |
-| `tags` | no | Free-form K/V map applied atomically at PUT. Azure analog of EC2 tags / GCE labels. |
+| Field (VM resource body)                        | Required | Notes for AH                                                                                                                                                                               |
+| ----------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `location`                                      | yes      | Azure region, e.g. `westeurope`. Add `zones: ["1"]` for zonal VMs.                                                                                                                         |
+| `properties.hardwareProfile.vmSize`             | yes      | E.g. `Standard_B2s`, `Standard_D2s_v5`. AH `size_class` maps per region.                                                                                                                   |
+| `properties.storageProfile.imageReference`      | yes      | Marketplace tuple `{publisher, offer, sku, version}` **or** ACG version id `/subscriptions/{sub}/.../galleries/{g}/images/{i}/versions/{v}` (use `latest` for image-family semantics; §2). |
+| `properties.osProfile`                          | yes      | `computerName`, `adminUsername`, `linuxConfiguration.ssh.publicKeys[]`. AH injects an ed25519 pubkey, bypassing any KeyVault dance.                                                        |
+| `properties.osProfile.customData`               | no       | Base64-encoded cloud-init. **64 KB cap** (vs EC2's 16 KB). AH uses this to set `AH_DAEMON_URL` and start the reverse-SSH tunnel.                                                           |
+| `properties.networkProfile.networkInterfaces[]` | yes      | ARM ids of pre-created NICs. Unlike EC2/GCE, the NIC is a separate resource.                                                                                                               |
+| `properties.diagnosticsProfile.bootDiagnostics` | no       | `enabled=true` for managed boot diagnostics (serial console + screenshot, §10). AH default: on.                                                                                            |
+| `properties.securityProfile`                    | no       | `securityType=TrustedLaunch` (default for V2 since 2025) plus `uefiSettings`. AH default: all on.                                                                                          |
+| `properties.priority` + `evictionPolicy`        | no       | `Spot` + `Delete` for cheap ephemeral VMs (§9).                                                                                                                                            |
+| `properties.scheduledEventsProfile`             | no       | `terminateNotificationProfile.notBeforeTimeout = "PT15M"` extends the 30 s eviction notice to 15 min.                                                                                      |
+| `identity`                                      | no       | `{type: "SystemAssigned"}` enables IMDS-issued OAuth2 tokens (§3).                                                                                                                         |
+| `tags`                                          | no       | Free-form K/V map applied atomically at PUT. Azure analog of EC2 tags / GCE labels.                                                                                                        |
 
 References:
 [`virtualMachines.createOrUpdate` REST](https://learn.microsoft.com/en-us/rest/api/compute/virtual-machines/create-or-update),
@@ -77,11 +79,11 @@ az vm create -g ah-rg-s42 -n ah-s42-abc -l westeurope \
 Azure exposes **two** state axes per VM:
 
 - **Provisioning state** (the ARM control-plane view): `Creating →
-  Updating → Succeeded | Failed | Canceled`.
+Updating → Succeeded | Failed | Canceled`.
 - **Power state** (the runtime view, returned by
   `instanceView`): `PowerState/starting → PowerState/running →
-  PowerState/stopping → PowerState/stopped → PowerState/deallocating
-  → PowerState/deallocated`.
+PowerState/stopping → PowerState/stopped → PowerState/deallocating
+→ PowerState/deallocated`.
 
 Every mutating call is **asynchronous** (like GCE, unlike EC2's
 mostly-synchronous EC2 control plane). The HTTP response is `202
@@ -102,12 +104,12 @@ the in-VM agent itself signal the daemon.
 
 ### 1.3 Stop vs deallocate vs delete — the single biggest VM-lifecycle gotcha on Azure
 
-| Op | CLI | Power state | Billing effect | Disks retained? |
-|----|-----|-------------|----------------|------------------|
-| **Stop** (`virtualMachines.powerOff`) | `az vm stop` | `stopped` | **Still charged** for vCPU/RAM (host reservation held). | yes |
-| **Deallocate** (`virtualMachines.deallocate`) | `az vm deallocate` | `deallocated` | No vCPU/RAM; disks + reserved public IP still billed. | yes |
-| **Restart** (`virtualMachines.restart`) | `az vm restart` | unchanged | unchanged | yes |
-| **Delete** (`virtualMachines.delete`) | `az vm delete` | gone | None for the VM record itself. | **OS disk retained by default** unless `--delete-os-disk` / `--delete-data-disks` is passed. |
+| Op                                            | CLI                | Power state   | Billing effect                                          | Disks retained?                                                                              |
+| --------------------------------------------- | ------------------ | ------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| **Stop** (`virtualMachines.powerOff`)         | `az vm stop`       | `stopped`     | **Still charged** for vCPU/RAM (host reservation held). | yes                                                                                          |
+| **Deallocate** (`virtualMachines.deallocate`) | `az vm deallocate` | `deallocated` | No vCPU/RAM; disks + reserved public IP still billed.   | yes                                                                                          |
+| **Restart** (`virtualMachines.restart`)       | `az vm restart`    | unchanged     | unchanged                                               | yes                                                                                          |
+| **Delete** (`virtualMachines.delete`)         | `az vm delete`     | gone          | None for the VM record itself.                          | **OS disk retained by default** unless `--delete-os-disk` / `--delete-data-disks` is passed. |
 
 The canonical Azure newcomer mistake: a guest-initiated `shutdown -h`
 lands the VM in `stopped` but the host reservation is **not** released
@@ -128,8 +130,8 @@ Azure has more first-class TTL paths than AWS but fewer than GCE:
 1. **Auto-shutdown** (DevTest Labs feature, available on any VM): a
    `Microsoft.DevTestLab/schedules` resource attached by id sets a
    daily local-time shutdown that **deallocates** (not deletes) the
-   VM. Free, native, enforced by Azure itself. *No native "delete
-   after N hours" — only "deallocate at clock time T"*.
+   VM. Free, native, enforced by Azure itself. _No native "delete
+   after N hours" — only "deallocate at clock time T"_.
 2. **Spot VM** (`priority: Spot, evictionPolicy: Delete`). Cheap but
    non-deterministic — useless as a TTL.
 3. **Azure Automation runbook / Logic App / Function timer.**
@@ -260,8 +262,8 @@ Five credential shapes; the 2026-recommended ones are (1), (4), and (5):
    `DefaultAzureCredential`. Best for workstations.
 2. **Service Principal with client secret.** Env vars
    `AZURE_TENANT_ID`/`AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET`. Picked up
-   by `EnvironmentCredential`. *Long-lived shared secret — discouraged
-   but ubiquitous in CI.*
+   by `EnvironmentCredential`. _Long-lived shared secret — discouraged
+   but ubiquitous in CI._
 3. **Service Principal with certificate.** Env var
    `AZURE_CLIENT_CERTIFICATE_PATH` (PEM/PFX). Better than (2);
    rotation is operational pain.
@@ -403,9 +405,10 @@ session" use case.
 Snapshot lifecycle is **not first-class** — no
 `Microsoft.Compute/snapshotLifecyclePolicies`. Standard pattern:
 [Azure Policy](https://learn.microsoft.com/en-us/azure/governance/policy/overview)
-+ a scheduled Automation/Logic App runbook calling `snapshots.delete`
-on tag-matched aged snapshots. AH should tag every snapshot
-`ah:expire_after=<ISO>` and reap in `list`/`destroy` reconciliation.
+
+- a scheduled Automation/Logic App runbook calling `snapshots.delete`
+  on tag-matched aged snapshots. AH should tag every snapshot
+  `ah:expire_after=<ISO>` and reap in `list`/`destroy` reconciliation.
 
 ## 7. Mocking strategies (cross-reference CV11)
 
@@ -433,7 +436,7 @@ Azure, mirroring GCP's "no first-party Compute emulator" gap from CV2.
   coverage (VMs, disks, NICs, NSGs). Not Microsoft-supported; pin
   versions.
 - **[Microsoft Learn sandbox](https://learn.microsoft.com/en-us/training/modules/intro-to-azure-sandbox/)**
-  — interactive only, *not useful for CI*.
+  — interactive only, _not useful for CI_.
 - **[Azure free account](https://azure.microsoft.com/en-us/pricing/free-services)**
   — $200 credit / 30 days + 12 months of free B1S VMs. Per-subscription
   quotas blow up fast under parallel CI; closer to GCP's 90-day trial
@@ -448,11 +451,11 @@ record-replay fixtures + real-cloud smoke. Budget for this in CV11.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
+| Tech                                                                                   | Pros                                                                                                                                                            | Cons                                                                                                                                                                                                                                              |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Rust + official Azure SDK (`azure_core` + `azure_identity` + `azure_mgmt_compute`)** | Single static binary; fits AH's Rust-first stack and the `ah-cloud-*` PATH-discovery model. Microsoft-official Rust SDK shipped GA milestones across 2025–2026. | Official SDK focuses on data-plane crates (Storage, Key Vault); management-plane `azure_mgmt_*` crates remain on older auto-generated code. Some surface gaps — see [release notes](https://azure.github.io/azure-sdk/releases/latest/rust.html). |
-| **Python + `azure-mgmt-compute` + `azure-identity`** | Most idiomatic; richest examples; pairs cleanly with `responses` / VCR.py. | Requires Python on every workstation; per-platform packaging is the same headache as CV1/CV2. Install ~150 MB. |
-| **Shell + `az` CLI** | Zero SDK dep beyond `az`; trivially auditable; first-class for every resource. | Slowest CLI cold start (~800–1200 ms); JSON-string error parsing; `~/.azure/` auth state is shared with interactive use (CI footgun); install ~600 MB. |
+| **Python + `azure-mgmt-compute` + `azure-identity`**                                   | Most idiomatic; richest examples; pairs cleanly with `responses` / VCR.py.                                                                                      | Requires Python on every workstation; per-platform packaging is the same headache as CV1/CV2. Install ~150 MB.                                                                                                                                    |
+| **Shell + `az` CLI**                                                                   | Zero SDK dep beyond `az`; trivially auditable; first-class for every resource.                                                                                  | Slowest CLI cold start (~800–1200 ms); JSON-string error parsing; `~/.azure/` auth state is shared with interactive use (CI footgun); install ~600 MB.                                                                                            |
 
 **Recommendation: Rust + `azure_mgmt_compute` (+ `azure_identity`).**
 Same rationale as CV1 + CV2. Use `azure_core` and `azure_identity`
@@ -507,16 +510,16 @@ re-evaluate every six months.
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | Azure API call(s) | Notes |
-|-------|-------------------|-------|
-| `version` | none | Compiled-in `{adapter_name: "ah-cloud-azure", adapter_version, protocol_version}`. |
-| `provision` | `resourceGroups.createOrUpdate` (per-session RG) → resolve `image_ref` (ACG `latest` → concrete) → `networkSecurityGroups.createOrUpdate` (egress-only) → `virtualNetworks.createOrUpdate` → `networkInterfaces.createOrUpdate` → `virtualMachines.createOrUpdate` (with `identity.SystemAssigned`, `customData`, `tags`) → poll `Azure-AsyncOperation` until `Succeeded` → `virtualMachines.instanceView` until `PowerState/running` → optional auto-shutdown schedule from `ttl_seconds`. | Tags applied at create avoid orphan-tag race. Cloud-side TTL via auto-shutdown is *deallocate* only — see AZ-1. |
-| `attach_disk` | `disks.createOrUpdate` (if spec, not id) → wait → `virtualMachines` PUT with appended `dataDisks[]` (no first-class attach verb in ARM; SDK wraps the round-trip). | CV1/CV2 gap: `mount_path` belongs to the in-VM agent. Split `device_hint` (adapter) from `mount_path` (in-VM). |
-| `snapshot` | OS-disk only: `snapshots.createOrUpdate` with `incremental: true`. Whole-VM with config: generalize → `galleries/images/versions.createOrUpdate`. | Split protocol into `snapshot_disk` and `snapshot_vm`; VM-as-image is **destructive** (generalize) — see AZ-5. |
-| `restore` | Snapshot → new VM: `disks.createOrUpdate --sourceResource` → `virtualMachines.createOrUpdate`. Snapshot → in-place: `virtualMachines.deallocate` → `update --osDisk <new>` → `start`. ACG image: normal `provision`. | Two-shape response (`vm_id` vs `disk_handle`) issue from CV1/CV2. Azure's in-place disk-swap is unique — see AZ-2. |
-| `destroy` | Default: `resourceGroups.delete --no-wait` (cascade). Alternative (shared RG): per-resource delete. `billing_seconds` from VM `timeCreated`. | `force=false` refuses if tag `ah:protected=true`. RG-delete vs per-resource is a protocol choice — see AZ-3. |
-| `list` | `virtualMachines.listAll` (sub-wide) with server-side tag filter `tagName eq 'ah:managed' and tagValue eq 'true'`. | Prefer server-side filtering; `list` (RG-scoped) is client-filter only. |
-| `get_console` | `virtualMachines.retrieveBootDiagnosticsData` returns SAS URLs for serial-console blob (text) and screenshot blob (PNG). Requires `bootDiagnostics.enabled=true`. | URLs are time-limited — see AZ-4. Suggested protocol shape: `{console_text_url?, console_image_url?, console_text?, console_image?, expires_at?}`. |
+| AH op         | Azure API call(s)                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Notes                                                                                                                                              |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Compiled-in `{adapter_name: "ah-cloud-azure", adapter_version, protocol_version}`.                                                                 |
+| `provision`   | `resourceGroups.createOrUpdate` (per-session RG) → resolve `image_ref` (ACG `latest` → concrete) → `networkSecurityGroups.createOrUpdate` (egress-only) → `virtualNetworks.createOrUpdate` → `networkInterfaces.createOrUpdate` → `virtualMachines.createOrUpdate` (with `identity.SystemAssigned`, `customData`, `tags`) → poll `Azure-AsyncOperation` until `Succeeded` → `virtualMachines.instanceView` until `PowerState/running` → optional auto-shutdown schedule from `ttl_seconds`. | Tags applied at create avoid orphan-tag race. Cloud-side TTL via auto-shutdown is _deallocate_ only — see AZ-1.                                    |
+| `attach_disk` | `disks.createOrUpdate` (if spec, not id) → wait → `virtualMachines` PUT with appended `dataDisks[]` (no first-class attach verb in ARM; SDK wraps the round-trip).                                                                                                                                                                                                                                                                                                                          | CV1/CV2 gap: `mount_path` belongs to the in-VM agent. Split `device_hint` (adapter) from `mount_path` (in-VM).                                     |
+| `snapshot`    | OS-disk only: `snapshots.createOrUpdate` with `incremental: true`. Whole-VM with config: generalize → `galleries/images/versions.createOrUpdate`.                                                                                                                                                                                                                                                                                                                                           | Split protocol into `snapshot_disk` and `snapshot_vm`; VM-as-image is **destructive** (generalize) — see AZ-5.                                     |
+| `restore`     | Snapshot → new VM: `disks.createOrUpdate --sourceResource` → `virtualMachines.createOrUpdate`. Snapshot → in-place: `virtualMachines.deallocate` → `update --osDisk <new>` → `start`. ACG image: normal `provision`.                                                                                                                                                                                                                                                                        | Two-shape response (`vm_id` vs `disk_handle`) issue from CV1/CV2. Azure's in-place disk-swap is unique — see AZ-2.                                 |
+| `destroy`     | Default: `resourceGroups.delete --no-wait` (cascade). Alternative (shared RG): per-resource delete. `billing_seconds` from VM `timeCreated`.                                                                                                                                                                                                                                                                                                                                                | `force=false` refuses if tag `ah:protected=true`. RG-delete vs per-resource is a protocol choice — see AZ-3.                                       |
+| `list`        | `virtualMachines.listAll` (sub-wide) with server-side tag filter `tagName eq 'ah:managed' and tagValue eq 'true'`.                                                                                                                                                                                                                                                                                                                                                                          | Prefer server-side filtering; `list` (RG-scoped) is client-filter only.                                                                            |
+| `get_console` | `virtualMachines.retrieveBootDiagnosticsData` returns SAS URLs for serial-console blob (text) and screenshot blob (PNG). Requires `bootDiagnostics.enabled=true`.                                                                                                                                                                                                                                                                                                                           | URLs are time-limited — see AZ-4. Suggested protocol shape: `{console_text_url?, console_image_url?, console_text?, console_image?, expires_at?}`. |
 
 ### Protocol gaps flagged
 

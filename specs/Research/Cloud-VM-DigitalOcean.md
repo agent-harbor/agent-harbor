@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — DigitalOcean research
 milestone: CV7
 status: Draft, Research
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -45,18 +47,18 @@ creation is one
 [`POST /v2/droplets`](https://docs.digitalocean.com/reference/api/api-reference/#operation/droplets_create)
 call. Fields the AH adapter needs:
 
-| Field | Required | Notes for AH |
-|-------|----------|--------------|
-| `name` | yes | DNS-valid; account-uniqueness **not** enforced. AH uses `ah-<session_id>-<short_uuid>`. |
-| `size` | yes | Slug: `s-1vcpu-2gb`, `s-2vcpu-4gb`, `c-2` (CPU-opt), `g-2vcpu-8gb` (general-purpose). |
-| `image` | yes | Distribution slug (`ubuntu-24-04-x64`) or **numeric id** for snapshots/custom images/backups. |
-| `region` | yes | `nyc3`, `sfo3`, `ams3`, `fra1`, `lon1`, `sgp1`, `blr1`, `tor1`, `syd1`. Default `nyc3`. |
-| `ssh_keys` | no | Array of **DO-side fingerprints or ids** — keys must be uploaded via `POST /v2/account/keys` first (no inline pubkey; §9). |
-| `user_data` | no | Plain cloud-init (not base64); **64 KB limit**. |
-| `tags` | no | `Array<String>`, ~32 max. **Flat strings, not key/value** (cf. Hetzner labels). AH writes `ah:session:<id>`, `ah:managed`, `ah:ttl:<iso>`. |
-| `vpc_uuid` | no | Default VPC for region if omitted. |
-| `volumes` | no | Pre-created volume ids; same region required. |
-| `backups`, `monitoring`, `ipv6`, `with_droplet_agent` | no | Booleans. AH sets `ipv6: true`, others `false`. |
+| Field                                                 | Required | Notes for AH                                                                                                                               |
+| ----------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`                                                | yes      | DNS-valid; account-uniqueness **not** enforced. AH uses `ah-<session_id>-<short_uuid>`.                                                    |
+| `size`                                                | yes      | Slug: `s-1vcpu-2gb`, `s-2vcpu-4gb`, `c-2` (CPU-opt), `g-2vcpu-8gb` (general-purpose).                                                      |
+| `image`                                               | yes      | Distribution slug (`ubuntu-24-04-x64`) or **numeric id** for snapshots/custom images/backups.                                              |
+| `region`                                              | yes      | `nyc3`, `sfo3`, `ams3`, `fra1`, `lon1`, `sgp1`, `blr1`, `tor1`, `syd1`. Default `nyc3`.                                                    |
+| `ssh_keys`                                            | no       | Array of **DO-side fingerprints or ids** — keys must be uploaded via `POST /v2/account/keys` first (no inline pubkey; §9).                 |
+| `user_data`                                           | no       | Plain cloud-init (not base64); **64 KB limit**.                                                                                            |
+| `tags`                                                | no       | `Array<String>`, ~32 max. **Flat strings, not key/value** (cf. Hetzner labels). AH writes `ah:session:<id>`, `ah:managed`, `ah:ttl:<iso>`. |
+| `vpc_uuid`                                            | no       | Default VPC for region if omitted.                                                                                                         |
+| `volumes`                                             | no       | Pre-created volume ids; same region required.                                                                                              |
+| `backups`, `monitoring`, `ipv6`, `with_droplet_agent` | no       | Booleans. AH sets `ipv6: true`, others `false`.                                                                                            |
 
 References:
 [`POST /v2/droplets`](https://docs.digitalocean.com/reference/api/api-reference/#operation/droplets_create),
@@ -148,7 +150,7 @@ CV15 options match Hetzner:
    Cheaper UX than Hetzner (no rescue boot). **Recommended.**
 2. **Per-account Packer build**.
 3. **Boot upstream + cloud-init** to pull `ah` from a release server.
-   Right default for the *first* AH-on-DO experience.
+   Right default for the _first_ AH-on-DO experience.
 
 ### 2.4 Per-region image replication
 
@@ -222,15 +224,15 @@ scoping. Essentially Hetzner's API-token model + scoped-PAT preview.
 
 Auth-surface comparison:
 
-| Cloud | Auth shapes | Granularity | Federation |
-|-------|-------------|-------------|------------|
-| AWS (CV1) | 4 | Per-action × per-resource × tag conditions | Full |
-| GCP (CV2) | 4 | Per-method × per-resource IAM | Full |
-| Azure (CV3) | 5 | Per-action × per-RG via custom roles | Full |
-| OCI (CV4) | 4 | Per-verb × per-compartment policy DSL | Partial |
-| Hetzner (CV5) | 1 | read vs read-write, per-project | None |
-| OVH (CV6) | 2 | per-API-route on the OVH wrapper | None |
-| **DigitalOcean (CV7)** | **2** | **read vs read-write, account-wide (+resource-class preview)** | **None** |
+| Cloud                  | Auth shapes | Granularity                                                    | Federation |
+| ---------------------- | ----------- | -------------------------------------------------------------- | ---------- |
+| AWS (CV1)              | 4           | Per-action × per-resource × tag conditions                     | Full       |
+| GCP (CV2)              | 4           | Per-method × per-resource IAM                                  | Full       |
+| Azure (CV3)            | 5           | Per-action × per-RG via custom roles                           | Full       |
+| OCI (CV4)              | 4           | Per-verb × per-compartment policy DSL                          | Partial    |
+| Hetzner (CV5)          | 1           | read vs read-write, per-project                                | None       |
+| OVH (CV6)              | 2           | per-API-route on the OVH wrapper                               | None       |
+| **DigitalOcean (CV7)** | **2**       | **read vs read-write, account-wide (+resource-class preview)** | **None**   |
 
 This is **roughly tied with Hetzner as the simplest auth model in
 the campaign**. The adapter has no profile-discovery, no credential
@@ -352,13 +354,13 @@ velocity.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| Rust + community [`digitalocean-rs`](https://github.com/pandaman64/digitalocean-rs) | Single static binary; ~80% v2 coverage. | Community, no SLA, lags spec by months; less coverage than `hcloud-rust`. |
-| Rust + custom thin client | ~600 lines covers AH needs; zero supply-chain risk. | Adapter maintains wire types. |
-| Go + official [`godo`](https://github.com/digitalocean/godo) | First-party (DO CLI, Terraform, k8s CCM); spec-current. | Go toolchain in release pipeline. |
-| Python + official [`pydo`](https://github.com/digitalocean/pydo) | First-party, OpenAPI-generated. | Python in binary. |
-| Shell + official [`doctl`](https://github.com/digitalocean/doctl) | First-party Go binary, ~30 MB, `-o json`. | ~80–150 ms per-call overhead. |
+| Tech                                                                                | Pros                                                    | Cons                                                                      |
+| ----------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Rust + community [`digitalocean-rs`](https://github.com/pandaman64/digitalocean-rs) | Single static binary; ~80% v2 coverage.                 | Community, no SLA, lags spec by months; less coverage than `hcloud-rust`. |
+| Rust + custom thin client                                                           | ~600 lines covers AH needs; zero supply-chain risk.     | Adapter maintains wire types.                                             |
+| Go + official [`godo`](https://github.com/digitalocean/godo)                        | First-party (DO CLI, Terraform, k8s CCM); spec-current. | Go toolchain in release pipeline.                                         |
+| Python + official [`pydo`](https://github.com/digitalocean/pydo)                    | First-party, OpenAPI-generated.                         | Python in binary.                                                         |
+| Shell + official [`doctl`](https://github.com/digitalocean/doctl)                   | First-party Go binary, ~30 MB, `-o json`.               | ~80–150 ms per-call overhead.                                             |
 
 ### Recommendation
 
@@ -401,16 +403,16 @@ is recommended for v0**.
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | DigitalOcean API call(s) | Notes |
-|-------|--------------------------|-------|
-| `version` | none | Compiled-in `{adapter_name: "ah-cloud-digitalocean", adapter_version: "0.1.0", protocol_version: 1}`. |
-| `provision` | If pubkey missing: `POST /v2/account/keys`. → `POST /v2/droplets`. → Poll `action` via `GET /v2/actions/{id}`. → `GET /v2/droplets/{id}` for IPs. → Register daemon-reaper from `ttl_seconds`. | Tags atomic at create. `achieved_enforcement` ∈ `{in_vm, daemon_reaper}` (HC-2/DO-2). |
-| `attach_disk` | `POST /v2/volumes` (region-matched). → `POST /v2/volumes/actions` `type: "attach"`. → Poll. → In-VM agent mounts `/dev/disk/by-id/scsi-0DO_Volume_<name>`. | `mount_path` is in-VM (CV1 gap). Volumes are region-scoped; by-id path uses volume **name**, not id. |
-| `snapshot` | `snapshot_vm`: `POST /v2/droplets/{id}/actions` `type: "snapshot"`. → Poll. → `image_id` from action `resources`. **Powers off during capture (DO-3).** `snapshot_volume`: `POST /v2/volumes/{id}/snapshots` — synchronous, no power-off. | Both shapes (DO-9 in §10). CV13 needs `snapshot_disrupts_uptime: bool`. |
-| `restore` | New-droplet: `POST /v2/droplets` with `image: <snapshot_id>`. In-place: `POST /v2/droplets/{id}/actions` `type: "restore"`. **Third cloud with single-call in-place restore** (after Azure, Hetzner). Volume in-place: detach + delete + recreate + reattach (DO-10). | Two-shape response (`vm_id` new vs same). |
-| `destroy` | `DELETE /v2/droplets/{id}`. → Reserved IP: `DELETE /v2/reserved_ips/{ip}`. → Per-session volumes: `DELETE /v2/volumes/{id}`. Billing = `min(ceil(h)*hourly_rate, monthly_rate)`. | `force=false` refuses if tag `ah:protected`. No work-request (204). Authoritative billing per HC-3. |
-| `list` | `GET /v2/droplets?tag_name=ah:managed` + caller filters. | Server filters **one tag only** (narrower than Hetzner). Pagination `page`+`per_page` (default 25, max 200). |
-| `get_console` | `POST /v2/droplets/{id}/console` returns `{url, type: "vnc"}` — **WebSocket noVNC URL** through DO's recovery console. Token ~5 min. | Same major gap as Hetzner: WebSocket VNC, not SSH-tunneled (OCI), not captured text (AWS). Populates `console_url` + `console_url_expires_at`; no password (URL is the secret). |
+| AH op         | DigitalOcean API call(s)                                                                                                                                                                                                                                              | Notes                                                                                                                                                                           |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`     | none                                                                                                                                                                                                                                                                  | Compiled-in `{adapter_name: "ah-cloud-digitalocean", adapter_version: "0.1.0", protocol_version: 1}`.                                                                           |
+| `provision`   | If pubkey missing: `POST /v2/account/keys`. → `POST /v2/droplets`. → Poll `action` via `GET /v2/actions/{id}`. → `GET /v2/droplets/{id}` for IPs. → Register daemon-reaper from `ttl_seconds`.                                                                        | Tags atomic at create. `achieved_enforcement` ∈ `{in_vm, daemon_reaper}` (HC-2/DO-2).                                                                                           |
+| `attach_disk` | `POST /v2/volumes` (region-matched). → `POST /v2/volumes/actions` `type: "attach"`. → Poll. → In-VM agent mounts `/dev/disk/by-id/scsi-0DO_Volume_<name>`.                                                                                                            | `mount_path` is in-VM (CV1 gap). Volumes are region-scoped; by-id path uses volume **name**, not id.                                                                            |
+| `snapshot`    | `snapshot_vm`: `POST /v2/droplets/{id}/actions` `type: "snapshot"`. → Poll. → `image_id` from action `resources`. **Powers off during capture (DO-3).** `snapshot_volume`: `POST /v2/volumes/{id}/snapshots` — synchronous, no power-off.                             | Both shapes (DO-9 in §10). CV13 needs `snapshot_disrupts_uptime: bool`.                                                                                                         |
+| `restore`     | New-droplet: `POST /v2/droplets` with `image: <snapshot_id>`. In-place: `POST /v2/droplets/{id}/actions` `type: "restore"`. **Third cloud with single-call in-place restore** (after Azure, Hetzner). Volume in-place: detach + delete + recreate + reattach (DO-10). | Two-shape response (`vm_id` new vs same).                                                                                                                                       |
+| `destroy`     | `DELETE /v2/droplets/{id}`. → Reserved IP: `DELETE /v2/reserved_ips/{ip}`. → Per-session volumes: `DELETE /v2/volumes/{id}`. Billing = `min(ceil(h)*hourly_rate, monthly_rate)`.                                                                                      | `force=false` refuses if tag `ah:protected`. No work-request (204). Authoritative billing per HC-3.                                                                             |
+| `list`        | `GET /v2/droplets?tag_name=ah:managed` + caller filters.                                                                                                                                                                                                              | Server filters **one tag only** (narrower than Hetzner). Pagination `page`+`per_page` (default 25, max 200).                                                                    |
+| `get_console` | `POST /v2/droplets/{id}/console` returns `{url, type: "vnc"}` — **WebSocket noVNC URL** through DO's recovery console. Token ~5 min.                                                                                                                                  | Same major gap as Hetzner: WebSocket VNC, not SSH-tunneled (OCI), not captured text (AWS). Populates `console_url` + `console_url_expires_at`; no password (URL is the secret). |
 
 ### Protocol gaps flagged
 
@@ -501,18 +503,18 @@ real-cloud CI under €/¢ per run, in-place restore in one call). The
 gating differences favour Hetzner for **v0** and DigitalOcean for
 **CV15 image distribution**:
 
-| Axis | Hetzner | DigitalOcean | v0 winner |
-|------|---------|--------------|-----------|
-| API surface size | Smallest | ~30% larger | **Hetzner** |
-| Real-cloud CI cost | €0.0061/h | $0.0059/h | Tie |
-| Custom image upload | Community rescue-mode tool | First-party URL upload | **DO** |
-| Snapshot downtime | ~30 s | 60–180 s | **Hetzner** |
-| Volume snapshots | Not GA | First-party | **DO** |
-| Per-region image replication | Not required | Required, per-GB-mo billed | **Hetzner** |
-| In-place restore | `rebuild` (one call) | `restore` (one call) | Tie |
-| Metadata exposes tags | No | Yes (DO-6) | **DO** |
-| Rate limit | 3600/h | 5000/h | **DO** |
-| Marketplace overhead | None | Free 1-Click (skippable) + paid (irrelevant) | **Hetzner** (simpler) |
+| Axis                         | Hetzner                    | DigitalOcean                                 | v0 winner             |
+| ---------------------------- | -------------------------- | -------------------------------------------- | --------------------- |
+| API surface size             | Smallest                   | ~30% larger                                  | **Hetzner**           |
+| Real-cloud CI cost           | €0.0061/h                  | $0.0059/h                                    | Tie                   |
+| Custom image upload          | Community rescue-mode tool | First-party URL upload                       | **DO**                |
+| Snapshot downtime            | ~30 s                      | 60–180 s                                     | **Hetzner**           |
+| Volume snapshots             | Not GA                     | First-party                                  | **DO**                |
+| Per-region image replication | Not required               | Required, per-GB-mo billed                   | **Hetzner**           |
+| In-place restore             | `rebuild` (one call)       | `restore` (one call)                         | Tie                   |
+| Metadata exposes tags        | No                         | Yes (DO-6)                                   | **DO**                |
+| Rate limit                   | 3600/h                     | 5000/h                                       | **DO**                |
+| Marketplace overhead         | None                       | Free 1-Click (skippable) + paid (irrelevant) | **Hetzner** (simpler) |
 
 Net: Hetzner narrowly wins v0 simplicity (smaller surface, no
 region-replication bookkeeping, briefer snapshot downtime). DO wins

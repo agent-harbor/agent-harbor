@@ -29,7 +29,7 @@ operation on the target network.
   production target - cutover always lands on a real IRC network or a
   hardened private ergo deployment.
 - A reasonably stable nick for the bot (3-9 ASCII alphanumerics on
-  most legacy networks; up to 32 on ergo).  Many networks reserve
+  most legacy networks; up to 32 on ergo). Many networks reserve
   nicks suffixed with `-bot`, `Bot`, `[bot]` or similar so other users
   can recognize automation; check the network's policy.
 
@@ -51,13 +51,14 @@ before SASL PLAIN authentication will accept the bot's credentials.
    ```
 
 5. Confirm registration via the verification email NickServ sends to
-   `ops@<ah-domain>`.  Click the verification link OR send the
+   `ops@<ah-domain>`. Click the verification link OR send the
    `VERIFY` command NickServ instructs you to run.
 6. Disconnect the temporary client.
 
 Notes:
+
 - Libera.Chat has a [network policy for bots](https://libera.chat/guides/bots) that
-  AH operators MUST read before installing.  Specifically: declare the
+  AH operators MUST read before installing. Specifically: declare the
   bot in the realname, set `+B` (see below), avoid joining `#libera`
   with the bot account.
 - Channel-specific bot policy is set per channel; ask the channel ops
@@ -65,7 +66,8 @@ Notes:
 
 ### 2.2 OFTC
 
-OFTC's NickServ flow is similar.  Differences:
+OFTC's NickServ flow is similar. Differences:
+
 - Network address: `irc.oftc.net:6697`.
 - OFTC's NickServ uses `REGISTER <password> <email>` followed by
   `IDENTIFY <password>` rather than email verification.
@@ -74,7 +76,7 @@ OFTC's NickServ flow is similar.  Differences:
 ### 2.3 EsperNet, Rizon, and similar legacy networks
 
 For older / smaller networks the exact NickServ syntax may differ.
-Consult the network's `/msg NickServ HELP REGISTER` output.  Some
+Consult the network's `/msg NickServ HELP REGISTER` output. Some
 networks do not implement SASL at all - in which case AH falls back
 to legacy NickServ identification (NOT recommended for production;
 the credential is sent in the clear over the IRC channel rather than
@@ -102,14 +104,14 @@ config.
 ## 3. SASL PLAIN configuration
 
 AH's `RealIrcApiClient` always prefers SASL PLAIN over legacy
-NickServ identification.  The credential pair used is:
+NickServ identification. The credential pair used is:
 
 - `sasl_username` - the registered NickServ account name (often
   equal to the bot's nick).
 - `sasl_password` - the password supplied during registration.
 
 These are written to `install_metadata` in `chat_org_installs` and
-envelope-encrypted by the install handler.  Plain-text is NEVER
+envelope-encrypted by the install handler. Plain-text is NEVER
 persisted at rest.
 
 If the target network supports SASL EXTERNAL (TLS client-cert
@@ -121,8 +123,8 @@ M3 ships PLAIN only.
 Most IRCv3 networks expose user-mode flags the bot SHOULD set so
 other clients can render its messages with a "bot" marker.
 
-- `+B` - "I am a bot."  Supported on Libera.Chat, ergo,
-  Inspircd-based networks.  AH's `RealIrcConnection` does NOT
+- `+B` - "I am a bot." Supported on Libera.Chat, ergo,
+  Inspircd-based networks. AH's `RealIrcConnection` does NOT
   auto-set this on M3 - run it post-handshake from a temporary
   admin client:
 
@@ -134,7 +136,7 @@ other clients can render its messages with a "bot" marker.
   command on Libera.Chat.
 
 - `+i` - "invisible" (don't appear in /WHO from outside joined
-  channels).  Optional; recommended for compliance.
+  channels). Optional; recommended for compliance.
 
 These flags persist across reconnects when registered to the
 NickServ account.
@@ -161,6 +163,7 @@ Authorization: Bearer <ah-api-key>
 ```
 
 The handler:
+
 1. Opens a real TCP connection to `(server_host, server_port)`.
 2. Runs CAP LS 302 + SASL PLAIN against the live network.
 3. On 903 RPL_SASLSUCCESS, inserts the `chat_org_installs` row with
@@ -198,7 +201,7 @@ The canary verifies the round-trip works on the live network.
    ```
 4. If the PM does not arrive in 10s, check:
    - The `IrcGatewaySupervisor` log for `irc supervisor: connect
-     failed` errors (typical cause: SASL re-auth failure if the
+failed` errors (typical cause: SASL re-auth failure if the
      NickServ password was rotated since install).
    - `chat_org_installs.install_metadata.last_error` - the
      supervisor writes `"irc degraded"` after 3 consecutive reconnect
@@ -225,7 +228,7 @@ The canary verifies the round-trip works on the live network.
    ```
    <bot-nick>: please summarize what's in this channel.
    ```
-   The agent should reply within ~30s with a summary.  If it does
+   The agent should reply within ~30s with a summary. If it does
    not, check the AH server's `chat_messages` table for the inbound
    row + the agent-task-spawn logs.
 
@@ -233,10 +236,10 @@ The canary verifies the round-trip works on the live network.
 
 M3 ships a per-target token-bucket flood limiter:
 
-- Default: **2 lines / 2s**, burst 2.  Configurable per AH server
+- Default: **2 lines / 2s**, burst 2. Configurable per AH server
   process via `ServerConfig::irc_flood_rate` +
   `ServerConfig::irc_flood_burst`.
-- Bursts beyond the limit are **queued**, not dropped.  Long replies
+- Bursts beyond the limit are **queued**, not dropped. Long replies
   the agent generates are split across multiple PRIVMSGs (IRC has a
   ~510-byte line limit) and the limiter paces them.
 - Per-target means the limiter tracks each `(install_id, target)`
@@ -245,14 +248,15 @@ M3 ships a per-target token-bucket flood limiter:
   without the two competing for tokens.
 
 Operator guidance:
+
 - Libera.Chat tolerates ~4 lines / 4s before its flood-kicker
   triggers; the AH default of 2/2s leaves headroom.
 - Aggressive-flood networks (some legacy Rizon-derived ones)
-  enforce 1 line / 3s.  For those, set
+  enforce 1 line / 3s. For those, set
   `irc_flood_rate=0.33`, `irc_flood_burst=1.0` at the server level.
 - If the bot is kicked for flooding despite the limiter, capture the
   kick reason from the `IrcEvent::Other(...)` log line + tighten the
-  limiter further.  The limiter is the LAST line of defense; agent
+  limiter further. The limiter is the LAST line of defense; agent
   prompts that produce 100-line replies should be answered via a
   pastebin link instead.
 
@@ -265,7 +269,7 @@ row, each driven by its own `IrcGatewayWorker` task.
 
 Concurrency is capped globally via
 `ServerConfig::irc_max_concurrent_connections` (default 50) - the
-supervisor holds a semaphore permit per active TCP connection.  At
+supervisor holds a semaphore permit per active TCP connection. At
 the 50-permit default this comfortably handles a 50-tenant
 deployment; raise for larger fleets.
 
@@ -298,6 +302,7 @@ Authorization: Bearer <ah-api-key>
 ```
 
 The handler:
+
 1. Marks the `chat_org_installs` row revoked.
 2. Calls `supervisor.stop_install(install_id)` so the worker exits
    and releases its concurrent-connection permit.
@@ -316,16 +321,16 @@ The following are intentionally out of scope for M3 and may land in
 later milestones:
 
 - **SASL EXTERNAL** (TLS client-cert auth) - requires a per-install
-  certificate-management story.  Operators who need this today can
+  certificate-management story. Operators who need this today can
   drive a sidecar `inspircd`-style auth bridge in front of AH.
 - **IRCv3 chathistory** - on reconnect the worker re-JOINs every
   configured channel but does NOT request the chat history covering
-  the disconnect window.  Networks supporting CAP `chathistory` MAY
+  the disconnect window. Networks supporting CAP `chathistory` MAY
   surface unseen messages on the next AH-internal inbound poll, but
   this is best-effort.
 - **STARTTLS opportunistic upgrade** - M3 requires TLS at install
   time when `use_tls = true`; opportunistic STARTTLS on a plain port
   is not negotiated.
 - **mIRC color stripping in outbound** - the agent's outbound is
-  posted verbatim.  Operators wiring agents that emit ANSI / mIRC
+  posted verbatim. Operators wiring agents that emit ANSI / mIRC
   control codes should strip them upstream of the dispatcher.

@@ -138,6 +138,7 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
 **Commits:** `5f4d44eb5`
 
 **Review summary (2026-06-01).** Acceptance criteria walk-through:
+
 - `agentfs-core::types::MetadataOnlyFd`: ✓ wraps `RawFd`, exposes only
   `fstat`/`fchmod`/`fchown`/`ftruncate`/`fsync`. `Drop` closes.
   `unsafe fn into_raw_for_scm_rights(self) -> RawFd` is the only exit
@@ -146,13 +147,13 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
 - `fd_open` create branch: ✓ opens the workspace path TWICE — one fd
   ships to the caller via SCM_RIGHTS, the other is wrapped in a
   `MetadataOnlyFd` and stashed on `passthrough_fd:
-  Option<Arc<MetadataOnlyFd>>`. Two independent OFDs.
+Option<Arc<MetadataOnlyFd>>`. Two independent OFDs.
 - `lstat`/`stat`: ✓ check `passthrough_fd` first; fall back to the
   existing `overlay_workspace_size_if_passthrough` probe.
 - Close-session per-node hook: ✓ `evict_session_resources` calls
   `FsCore::take_passthrough_fd(node_id)`.
 - Regression tests: ✓ three new tests in `crates/agentfs-core/src/
-  tests/unix.rs`: `test_passthrough_fd_caching_answers_stat`,
+tests/unix.rs`: `test_passthrough_fd_caching_answers_stat`,
   `test_passthrough_fd_does_not_share_offset`,
   `test_passthrough_fd_evicted_by_drop_branch_with_hook`. All pass.
 - Broader test suite: 200/203 pass — same 3 pre-existing failures.
@@ -192,13 +193,14 @@ the FUSE backend. Interpose mode stays metadata-only by design.
 **Commits:** _populated after commit_
 
 **Review summary (2026-06-02).** Acceptance criteria walk-through:
+
 - `agentfs-proto`: ✓ `Request::SnapshotInfo((Vec<u8>,
-  SnapshotInfoRequest))` + `Response::SnapshotInfo(SnapshotInfoResponse
-  { used_bytes, referenced_bytes })` at end of unions.
+SnapshotInfoRequest))` + `Response::SnapshotInfo(SnapshotInfoResponse
+{ used_bytes, referenced_bytes })` at end of unions.
 - `agentfs-core`: ✓ `FsCore::snapshot_info` walks tree post-order,
   builds store-wide ContentId refcount table across union of branch
-  + snapshot subtrees, sums `referenced_bytes` always, `used_bytes`
-  only when refcount == 1.
+  - snapshot subtrees, sums `referenced_bytes` always, `used_bytes`
+    only when refcount == 1.
 - `agentfs-daemon`: ✓ dispatch + `handle_snapshot_info`.
 - `agentfs-client`: ✓ `snapshot_info(&str)`.
 - `AgentFsProvider::snapshot_usage`: ✓ FUSE calls the new RPC via
@@ -241,6 +243,7 @@ Status: PASS — proceeding to commit.
 **Commits:** _populated after commit_
 
 **Review summary (2026-06-02).** Acceptance criteria walk-through:
+
 - `crates/ah-fs-snapshots/src/btrfs.rs`: ✓ `snapshot_usage` override
   shells out to `btrfs qgroup show -e --raw -f <subvol>`, parses
   `excl` → `used_bytes` and `rfer` → `referenced_bytes`. Falls back
@@ -248,10 +251,10 @@ Status: PASS — proceeding to commit.
   `None` + note when qgroups aren't enabled or output shape is
   unexpected.
 - `crates/ah-fs-snapshots-daemon/`: ✓ new `QgroupShowBtrfs` request
-  + `BtrfsQgroupUsage` response wired through types/server/client/
-  operations. Daemon runs `btrfs qgroup show` under root.
+  - `BtrfsQgroupUsage` response wired through types/server/client/
+    operations. Daemon runs `btrfs qgroup show` under root.
 - `scripts/create-test-filesystems.sh`: ✓ adds `btrfs quota enable
-  <mount>` + `btrfs quota rescan -w` after the test subvol comes
+<mount>` + `btrfs quota rescan -w` after the test subvol comes
   up. Idempotent (re-enable on already-enabled fs is a no-op).
 - Tests: ✓ five new unit tests in
   `crates/ah-fs-snapshots/src/btrfs.rs::qgroup_parse_tests`:
@@ -269,7 +272,7 @@ Status: PASS — proceeding to commit.
   additive (new RPC + override; existing snapshot_now flow is
   unchanged), so no regression is plausible. Re-running the
   full matrix manually after `just clean-restart-ah-fs-
-  snapshots-daemon` (interactive sudo for fs-bootstrap) will
+snapshots-daemon` (interactive sudo for fs-bootstrap) will
   surface the non-`None` btrfs `phase_snap_usage` values that
   Milestone 5's renderer column will display.
 

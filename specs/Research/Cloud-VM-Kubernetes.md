@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Kubernetes (KubeVirt) research
 milestone: CV8
 status: Draft, Research
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -45,7 +47,7 @@ the cluster, the adapter just speaks to it. Three contrasts dominate:
    on the VMI. Closest analog is **Azure's `provisioningState` vs
    `powerState`** (AZ-1) — but split across two resources rather than
    two axes on one.
-3. **The cluster *is* the cloud account.** Auth, quota, region,
+3. **The cluster _is_ the cloud account.** Auth, quota, region,
    billing, IAM, image distribution, and networking are all properties
    of the user's cluster, not of a global service. No global endpoint,
    no marketplace, no native cost API, no spot tier. Capability
@@ -84,13 +86,13 @@ kind: VirtualMachine
 metadata:
   name: ah-s42-7f3a
   namespace: ah-sessions
-  labels: { ah.session-id: s-42, ah.managed: "true", ah.ttl-at: "2026-06-10T01-00Z" }
+  labels: { ah.session-id: s-42, ah.managed: 'true', ah.ttl-at: '2026-06-10T01-00Z' }
 spec:
   runStrategy: Always
   dataVolumeTemplates:
     - metadata: { name: ah-s42-7f3a-root }
       spec:
-        source: { registry: { url: "docker://ghcr.io/agent-harbor/k8s-vm-x86_64:v1" } }
+        source: { registry: { url: 'docker://ghcr.io/agent-harbor/k8s-vm-x86_64:v1' } }
         storage: { resources: { requests: { storage: 30Gi } } }
   template:
     spec:
@@ -152,7 +154,7 @@ No native `delete-after-N-hours`. Options:
 1. **`activeDeadlineSeconds`** on the `virt-launcher` pod — kills the
    VMI but not the VM object; needs `runStrategy: Manual`.
 2. **An in-namespace `CronJob`** running `kubectl delete vm -l
-   ah.ttl-before=<now>`. Idiomatic; gets cleaned up with the namespace.
+ah.ttl-before=<now>`. Idiomatic; gets cleaned up with the namespace.
 3. **Daemon-side reaper** (the no-cloud-TTL default).
 
 (2) fits the cluster-native model — it survives total adapter loss.
@@ -238,13 +240,13 @@ fall back to (2). Captured as **KS-4**.
 KubeVirt **dramatically outperforms every public cloud** here. The
 adapter speaks to the standard K8s API server, which exposes:
 
-| Auth shape | When |
-|------------|------|
+| Auth shape                             | When                                                                                                                                      |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | **Kubeconfig file** (`~/.kube/config`) | Workstation default. The exec/credential plugin protocol federates with **any** OIDC/SAML provider — Dex, Keycloak, Okta, GitHub, Google. |
-| **Service Account token** | Adapter runs in-cluster. Token mounted at `/var/run/secrets/kubernetes.io/serviceaccount/token`. |
-| **OIDC** | Cluster admin configures any provider; the adapter needs the JWT. |
-| **Client cert** | Legacy but supported. |
-| **Token exec** plugin | Kubeconfig delegates to a binary printing a token (used by EKS/GKE/AKS to call cloud STS). |
+| **Service Account token**              | Adapter runs in-cluster. Token mounted at `/var/run/secrets/kubernetes.io/serviceaccount/token`.                                          |
+| **OIDC**                               | Cluster admin configures any provider; the adapter needs the JWT.                                                                         |
+| **Client cert**                        | Legacy but supported.                                                                                                                     |
+| **Token exec** plugin                  | Kubeconfig delegates to a binary printing a token (used by EKS/GKE/AKS to call cloud STS).                                                |
 
 The adapter consumes whatever kubeconfig is on disk — `kube-rs` and
 `kubernetes-python` handle the full discovery chain. **No
@@ -273,9 +275,9 @@ and finer than AWS IAM at the resource-instance level (via
 
 Comparison row for the auth-shape table:
 
-| Cloud | Auth shapes | Granularity | Federation |
-|-------|-------------|-------------|------------|
-| **Kubernetes (CV8)** | **5+** | **Per-verb × per-resource × per-namespace × per-name** | **Full (any OIDC/SAML)** |
+| Cloud                | Auth shapes | Granularity                                            | Federation               |
+| -------------------- | ----------- | ------------------------------------------------------ | ------------------------ |
+| **Kubernetes (CV8)** | **5+**      | **Per-verb × per-resource × per-namespace × per-name** | **Full (any OIDC/SAML)** |
 
 ## 5. Cost signals
 
@@ -351,12 +353,12 @@ genuinely viable in CI**. Two surfaces:
 
 Bring up single-node Kubernetes in an Incus VM and install KubeVirt.
 
-| K8s flavour | RAM | Startup | KubeVirt fit |
-|-------------|-----|---------|--------------|
-| **kind** | 2–3 GB | ~60 s | Native; widely used in KubeVirt's own CI |
-| **k3s** | 0.5–1 GB | ~20 s | Native; smaller; needs `--disable=traefik` |
-| **k0s** | 0.7–1.2 GB | ~30 s | Native; less commonly tested with KubeVirt |
-| **minikube** | 3+ GB | ~90 s | Native + KubeVirt addon; heaviest |
+| K8s flavour  | RAM        | Startup | KubeVirt fit                               |
+| ------------ | ---------- | ------- | ------------------------------------------ |
+| **kind**     | 2–3 GB     | ~60 s   | Native; widely used in KubeVirt's own CI   |
+| **k3s**      | 0.5–1 GB   | ~20 s   | Native; smaller; needs `--disable=traefik` |
+| **k0s**      | 0.7–1.2 GB | ~30 s   | Native; less commonly tested with KubeVirt |
+| **minikube** | 3+ GB      | ~90 s   | Native + KubeVirt addon; heaviest          |
 
 **Recommendation: k3s inside an Incus VM** as CV12's K8s lane. Ships a
 working CSI provisioner (`local-path`) — sufficient for everything
@@ -386,13 +388,13 @@ KVM, ~30 min with TCG. Cheap enough for per-PR.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| **Rust + [`kube-rs`](https://kube.rs/)** | Mature CNCF-Sandbox-adjacent crate; idiomatic typed CRDs via `kube-derive`; full watch/informer support; same binary across all CVs. | Compile-time CRD types require keeping `kubevirt.io` schemas in sync (mitigated by `CustomResource` derive). |
-| **Rust + `k8s-openapi` + hand-rolled CRD types** | Tighter control. | Reimplements what `kube-rs` already does. |
-| **Go + `kubevirt.io/client-go`** | First-party; identical types to KubeVirt's own controllers; first SDK to see new fields. | Adds Go toolchain to AH release pipeline (cf. CV5 Go option). |
-| **Python + `kubernetes` + `kubevirt-py`** | Easiest to prototype; `kubectl` parity. | Slowest cold start, hardest to ship as single static binary. |
-| **Shell + `kubectl` + `virtctl`** | Both binaries are first-party; trivial CI. | `watch` semantics awkward in shell; per-op fork overhead. |
+| Tech                                             | Pros                                                                                                                                 | Cons                                                                                                         |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| **Rust + [`kube-rs`](https://kube.rs/)**         | Mature CNCF-Sandbox-adjacent crate; idiomatic typed CRDs via `kube-derive`; full watch/informer support; same binary across all CVs. | Compile-time CRD types require keeping `kubevirt.io` schemas in sync (mitigated by `CustomResource` derive). |
+| **Rust + `k8s-openapi` + hand-rolled CRD types** | Tighter control.                                                                                                                     | Reimplements what `kube-rs` already does.                                                                    |
+| **Go + `kubevirt.io/client-go`**                 | First-party; identical types to KubeVirt's own controllers; first SDK to see new fields.                                             | Adds Go toolchain to AH release pipeline (cf. CV5 Go option).                                                |
+| **Python + `kubernetes` + `kubevirt-py`**        | Easiest to prototype; `kubectl` parity.                                                                                              | Slowest cold start, hardest to ship as single static binary.                                                 |
+| **Shell + `kubectl` + `virtctl`**                | Both binaries are first-party; trivial CI.                                                                                           | `watch` semantics awkward in shell; per-op fork overhead.                                                    |
 
 ### Recommendation
 
@@ -451,16 +453,16 @@ per active VM — there is no fire-and-forget RPC equivalent. This
 section is therefore longer than CV1–CV7's, and several new protocol
 items emerge.
 
-| AH op | KubeVirt API call(s) | Notes |
-|-------|----------------------|-------|
-| `version` | none | Compiled-in `{adapter_name, adapter_version, protocol_version}`. Probes cluster at startup: KubeVirt version, CDI presence, snapshot class, KVM-capable nodes — surfaced as `capabilities`. |
-| `provision` | `POST .../datavolumes` (if needed) → `POST .../virtualmachines` `runStrategy: Always` → **watch VM + VMI** until `VMI.phase == Running` and `interfaces[0].ipAddress` populated → register in-cluster `CronJob` for TTL or daemon-reaper entry. | `vm_id = namespace/name`. Returns pod IP by default; LoadBalancer/NodePort optional (KS-7). |
-| `attach_disk` | Reference or create PVC → `PATCH` VM (add `volume` + `disk`) → either `restart` (cold-plug) or `addvolume` subresource (hot-plug) → watch VMI for device. | `mount_path` is in-VM-agent's job (CV1 gap; same answer). Hot-plug bit (KS-8). |
-| `snapshot` | `POST .../virtualmachinesnapshots` `source.name: <vm>` → watch until `status.readyToUse`. | CSI driver must support `VolumeSnapshot`. Online if CSI supports it; else brief VM pause. |
-| `restore` | `POST .../virtualmachinerestores` with `target.name`. → Watch until `complete`. In-place if `target.name == source`. | Third campaign cloud after Azure (AZ-2) and Hetzner with clean in-place restore. |
-| `destroy` | `DELETE .../virtualmachines/<name>` (cascades to VMI) → optionally `DELETE` DataVolumes → watch until both 404 → `compute_minutes = (destroyed_at - vmi.startedAt)/60`. | `billing_seconds` is VMI runtime, not VM existence (stopped VMs contribute 0). `is_authoritative: false`. |
-| `list` | `GET .../virtualmachines?labelSelector=ah.managed=true` (+ filters). Optionally join with VMI list to surface `phase`. | Server-side label selectors are richer than Hetzner (`in`, `notin`, set-based). KubeVirt has labels only, no flat tags. |
-| `get_console` | Headless: `GET .../virtualmachineinstances/<name>/console` as WebSocket-upgraded HTTP/2 stream → serial buffer. Interactive: returns `wss://` URL + exec token for `virtctl console`. Also `/vnc` for VNC. | **No persistent console-log resource** like AWS/Azure/GCE. Populate `console_url`, `console_kind: serial | vnc`, `expires_at`. |
+| AH op         | KubeVirt API call(s)                                                                                                                                                                                                                            | Notes                                                                                                                                                                                       |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `version`     | none                                                                                                                                                                                                                                            | Compiled-in `{adapter_name, adapter_version, protocol_version}`. Probes cluster at startup: KubeVirt version, CDI presence, snapshot class, KVM-capable nodes — surfaced as `capabilities`. |
+| `provision`   | `POST .../datavolumes` (if needed) → `POST .../virtualmachines` `runStrategy: Always` → **watch VM + VMI** until `VMI.phase == Running` and `interfaces[0].ipAddress` populated → register in-cluster `CronJob` for TTL or daemon-reaper entry. | `vm_id = namespace/name`. Returns pod IP by default; LoadBalancer/NodePort optional (KS-7).                                                                                                 |
+| `attach_disk` | Reference or create PVC → `PATCH` VM (add `volume` + `disk`) → either `restart` (cold-plug) or `addvolume` subresource (hot-plug) → watch VMI for device.                                                                                       | `mount_path` is in-VM-agent's job (CV1 gap; same answer). Hot-plug bit (KS-8).                                                                                                              |
+| `snapshot`    | `POST .../virtualmachinesnapshots` `source.name: <vm>` → watch until `status.readyToUse`.                                                                                                                                                       | CSI driver must support `VolumeSnapshot`. Online if CSI supports it; else brief VM pause.                                                                                                   |
+| `restore`     | `POST .../virtualmachinerestores` with `target.name`. → Watch until `complete`. In-place if `target.name == source`.                                                                                                                            | Third campaign cloud after Azure (AZ-2) and Hetzner with clean in-place restore.                                                                                                            |
+| `destroy`     | `DELETE .../virtualmachines/<name>` (cascades to VMI) → optionally `DELETE` DataVolumes → watch until both 404 → `compute_minutes = (destroyed_at - vmi.startedAt)/60`.                                                                         | `billing_seconds` is VMI runtime, not VM existence (stopped VMs contribute 0). `is_authoritative: false`.                                                                                   |
+| `list`        | `GET .../virtualmachines?labelSelector=ah.managed=true` (+ filters). Optionally join with VMI list to surface `phase`.                                                                                                                          | Server-side label selectors are richer than Hetzner (`in`, `notin`, set-based). KubeVirt has labels only, no flat tags.                                                                     |
+| `get_console` | Headless: `GET .../virtualmachineinstances/<name>/console` as WebSocket-upgraded HTTP/2 stream → serial buffer. Interactive: returns `wss://` URL + exec token for `virtctl console`. Also `/vnc` for VNC.                                      | **No persistent console-log resource** like AWS/Azure/GCE. Populate `console_url`, `console_kind: serial                                                                                    | vnc`, `expires_at`. |
 
 ### Protocol gaps flagged
 

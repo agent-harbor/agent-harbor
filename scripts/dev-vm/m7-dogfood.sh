@@ -150,7 +150,10 @@ EOF_DOGFOOD_PROMPT_BEGIN
 
 log() { printf '\033[1;36m[m7-dogfood]\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m[m7-dogfood] WARN:\033[0m %s\n' "$*" >&2; }
-die() { printf '\033[1;31m[m7-dogfood] FATAL:\033[0m %s\n' "$*" >&2; exit 1; }
+die() {
+  printf '\033[1;31m[m7-dogfood] FATAL:\033[0m %s\n' "$*" >&2
+  exit 1
+}
 
 # ---------------------------------------------------------------------------
 # Step 1 — Prereq validation.
@@ -306,11 +309,11 @@ if [[ ! -s "$HOST_AHR" ]]; then
     # The guest path is computed at agent runtime; we try the same
     # location the host uses.
     scp -i "$SSH_KEY" \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        "admin@${VM_IP}:Library/Caches/agent-harbor/sessions/${SESSION_ID}/events.ahr" \
-        "$HOST_AHR" \
-      || warn "scp fallback failed — the agent may not have produced an AHR record under that session id"
+      -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      "admin@${VM_IP}:Library/Caches/agent-harbor/sessions/${SESSION_ID}/events.ahr" \
+      "$HOST_AHR" ||
+      warn "scp fallback failed — the agent may not have produced an AHR record under that session id"
   fi
 fi
 

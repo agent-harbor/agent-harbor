@@ -2,11 +2,13 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud-VM-Adapters — Implementation status
 last_updated: 2026-06-10
+
 ---
 
-**Phase 1 (CV1-CV12) complete as of 2026-06-10.** Aggregate: 12 research docs in specs/Research/Cloud-VM-*.md totalling ~46k words. Protocol-design items: 55 (5 CV1 AWS, 5 GCP, 5 AZ, 5 OCI, 3 HC, 5 OVH, 6 DO, 9 KS, 7 NM, 5 OS). Mocking strategies per cloud + Incus harness per local cloud established. Phase 2 (CV13-CV15 design) ready to start.
+**Phase 1 (CV1-CV12) complete as of 2026-06-10.** Aggregate: 12 research docs in specs/Research/Cloud-VM-\*.md totalling ~46k words. Protocol-design items: 55 (5 CV1 AWS, 5 GCP, 5 AZ, 5 OCI, 3 HC, 5 OVH, 6 DO, 9 KS, 7 NM, 5 OS). Mocking strategies per cloud + Incus harness per local cloud established. Phase 2 (CV13-CV15 design) ready to start.
 
 Status of each milestone defined in
 [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md). Implementation agents
@@ -67,9 +69,9 @@ checks completeness.
   async Operations + waiters, four TTL paths headed by
   `scheduling.maxRunDuration` + `instanceTerminationAction=DELETE`),
   custom image build (Packer `googlecompute`, `gcloud compute images
-  create`, image families as rolling pointers, cross-project IAM +
+create`, image families as rolling pointers, cross-project IAM +
   global image distribution), metadata server (`Metadata-Flavor:
-  Google` header, OIDC ID token via
+Google` header, OIDC ID token via
   `service-accounts/default/identity?audience=…`, Spot
   `instance/preempted`), auth (ADC, SA key files (discouraged), SA
   impersonation, Workload Identity Federation; minimal project-scoped
@@ -88,7 +90,7 @@ checks completeness.
   1. **GCP-1: Cloud-enforced TTL.** GCE's `maxRunDuration` +
      `instanceTerminationAction=DELETE` lets the cloud itself enforce
      the TTL even if the adapter and daemon both die. Protocol should
-     distinguish *daemon-enforced* TTL from *cloud-enforced* TTL so
+     distinguish _daemon-enforced_ TTL from _cloud-enforced_ TTL so
      the daemon can prefer the latter where available.
   2. **GCP-2: Async-by-default operations.** Every GCE mutation
      returns an Operation handle. An optional `async: true` request
@@ -104,7 +106,7 @@ checks completeness.
   4. **GCP-4: Zonal/regional/global locality bundle.** The protocol's
      `region` field is too coarse — GCE needs `zone`; networks are
      global, subnets regional, instances zonal. A `{region, zone,
-     network_uri, subnet_uri}` bundle is more faithful (Azure/OCI
+network_uri, subnet_uri}` bundle is more faithful (Azure/OCI
      have similar nested locality).
   5. **GCP-5: Image family vs concrete image.** `image_ref` should
      carry a resolution mode (`"family"` vs `"concrete"`) **and** the
@@ -129,27 +131,27 @@ checks completeness.
   `azure-arm` builder, Managed Image legacy vs Azure Compute Gallery
   (formerly Shared Image Gallery) current, `latest` as the image-family
   analog, ACG `2026-03-03` deletion-protection defaults, RBAC + direct
-  + community + Marketplace sharing, cross-region replication at
-  version-create time), IMDS (`169.254.169.254` with mandatory
-  `Metadata: true` header, no PUT-token dance, managed-identity OAuth2
-  endpoint, attested-document endpoint, scheduledevents for Spot),
-  auth (5 shapes: interactive `az login`, SP-with-secret,
-  SP-with-certificate, Managed Identity, Workload Identity Federation;
-  per-RG scoping pattern + custom-role JSON), cost (Retail Prices API
-  + Cost Management API + Azure Monitor; tag inheritance is opt-in;
-  Azure tags are `:`-friendly so `ah:session_id` passes through),
-  snapshot/restore (managed disk snapshots with `incremental: true`,
-  VM-as-image capture, Azure Backup; in-place disk-swap as the
-  restore-into-existing-VM primitive; no first-class snapshot
-  lifecycle policy), mocking (Azurite is storage-only; **no
-  first-party Compute emulator**, biggest mocking gap; record-replay
-  via wiremock/httpmock/responses/VCR.py; Project Vera; real-cloud
-  smoke), adapter binary (Rust + `azure_core` + `azure_identity` +
-  auto-generated `azure_mgmt_compute` recommended), gotchas (RG as
-  lifecycle unit, auto-NSG opening port 22, stop vs deallocate billing,
-  vCPU quotas per-region per-subscription per-family, Spot 30 s notice,
-  ephemeral OS disks, Entra propagation lag), and a full op-by-op
-  protocol mapping for all 8 draft ops.
+  - community + Marketplace sharing, cross-region replication at
+    version-create time), IMDS (`169.254.169.254` with mandatory
+    `Metadata: true` header, no PUT-token dance, managed-identity OAuth2
+    endpoint, attested-document endpoint, scheduledevents for Spot),
+    auth (5 shapes: interactive `az login`, SP-with-secret,
+    SP-with-certificate, Managed Identity, Workload Identity Federation;
+    per-RG scoping pattern + custom-role JSON), cost (Retail Prices API
+  - Cost Management API + Azure Monitor; tag inheritance is opt-in;
+    Azure tags are `:`-friendly so `ah:session_id` passes through),
+    snapshot/restore (managed disk snapshots with `incremental: true`,
+    VM-as-image capture, Azure Backup; in-place disk-swap as the
+    restore-into-existing-VM primitive; no first-class snapshot
+    lifecycle policy), mocking (Azurite is storage-only; **no
+    first-party Compute emulator**, biggest mocking gap; record-replay
+    via wiremock/httpmock/responses/VCR.py; Project Vera; real-cloud
+    smoke), adapter binary (Rust + `azure_core` + `azure_identity` +
+    auto-generated `azure_mgmt_compute` recommended), gotchas (RG as
+    lifecycle unit, auto-NSG opening port 22, stop vs deallocate billing,
+    vCPU quotas per-region per-subscription per-family, Spot 30 s notice,
+    ephemeral OS disks, Entra propagation lag), and a full op-by-op
+    protocol mapping for all 8 draft ops.
 - **Protocol feedback for CV13** (additive to CV1+CV2 — all five CV1
   issues and all five GCP-1..GCP-5 issues apply with Azure-flavored
   answers; five Azure-specific additions):
@@ -158,7 +160,7 @@ checks completeness.
      natively; AWS delivers none. The `ttl` shape should let callers
      request an enforcement level and adapters report the achieved
      level (`{seconds, requested_enforcement, achieved_enforcement,
-     reason}`).
+reason}`).
   2. **AZ-2: Restore-into-existing-VM is a first-class Azure flow.**
      Disk swap (`deallocate` → `update --os-disk <new>` → `start`)
      preserves VM identity (NIC, IP, MI, SSH host keys). Neither AWS
@@ -239,7 +241,7 @@ checks completeness.
      console; no `GetConsoleOutput`-style text dump or screenshot.
      `get_console` response needs an extra variant
      (`{console_ssh_command?, console_text?, console_image?,
-     console_url?}`); OCI populates `console_ssh_command` only.
+console_url?}`); OCI populates `console_ssh_command` only.
   4. **OCI-4: In-VM identity is X.509-cert-based, not OIDC.** GCE/Azure
      (and AWS via STS) expose an OIDC-style signed JWT; OCI exposes a
      cert chain at `/opc/v2/identity/cert.pem`. The GCP-3 handshake
@@ -287,7 +289,7 @@ checks completeness.
   API** but the adapter's figure is **authoritative**, not estimated),
   snapshot+restore (whole-server only, volume snapshots not GA;
   in-place `actions/rebuild` — second cloud after Azure with a clean
-  in-place restore, *one* API call vs Azure's three-step disk-swap),
+  in-place restore, _one_ API call vs Azure's three-step disk-swap),
   mocking (no first-party emulator; community `hcloud-mock` partial; the
   big lever is real-cloud CI at **~€0.001 per full create→snapshot→
   restore→delete run** — by far the cheapest real-cloud CI lane in
@@ -362,8 +364,8 @@ checks completeness.
   3. **OVH-3 (authoritative-billing varies per-instance, inverts HC-3)**:
      `cost_report.is_authoritative` is `true` for `monthly`
      (single flat prepaid charge) but `false` for `hourly` (rounding
-     + egress + voucher reconciliation at month-end). CV13 should make
-     the flag per-resource, not per-cloud.
+     - egress + voucher reconciliation at month-end). CV13 should make
+       the flag per-resource, not per-cloud.
   4. **OVH-4 (bootstrap-is-interactive)**: OVH is the **first cloud
      in CV1–CV6 where adapter bootstrap requires human browser
      consent** — the `/auth/credential` flow returns a `validationUrl`
@@ -382,6 +384,7 @@ checks completeness.
   Five additions; three are extensions of prior Hetzner items. OVH
   adds little truly new capability surface beyond CV1–CV5 — the
   expected outcome of "OVH Public Cloud is OpenStack underneath".
+
 - **Code-share recommendation**: lifecycle ops (provision, start,
   stop, snapshot, restore, destroy, attach_disk, list, get_console)
   are implementable entirely via OpenStack APIs (Nova/Glance/Cinder/
@@ -429,13 +432,13 @@ checks completeness.
   3. **DO-3 (custom-image upload from URL)**: unlike Hetzner, DO
      accepts `POST /v2/images` from a public HTTPS URL. The
      `build_image` op (CV1 protocol gap) should expose `from_url:
-     bool`; DO and AWS (`import-image`) `true`, Hetzner `false`. Lets
+bool`; DO and AWS (`import-image`) `true`, Hetzner `false`. Lets
      CV15 pick the cheapest publish path per cloud.
   4. **DO-4 (per-region image replication is explicit and billed)**:
      custom images + snapshots are region-bound; cross-region requires
      `POST /v2/images/{id}/actions` `type: "transfer"` at per-region
      per-GB-month rates. Capability bit `images_are_region_scoped:
-     bool` — `true` for DO/AWS/GCE/Azure, `false` for Hetzner.
+bool` — `true` for DO/AWS/GCE/Azure, `false` for Hetzner.
   5. **DO-5 (tags are flat strings; one-tag server filter)**: not
      key/value; AH encodes KV via `:` separator. Server-side filtering
      supports **one tag** per query. Capability bit
@@ -452,6 +455,7 @@ checks completeness.
   capability bit). DO mostly mirrors Hetzner's shape; the new surface
   comes from first-party URL upload, real volume snapshots, region
   replication, marketplace, and tag-in-metadata.
+
 - **First implementation target verdict**: **confirm Hetzner first,
   DigitalOcean a strong second.** The two are uncannily similar (one
   auth shape, no cloud-enforced TTL, no billing-pause on stop, no
@@ -496,11 +500,11 @@ checks completeness.
      "VM running, VMI Failed" edge cases.
   3. **KS-3 (`achieved_enforcement: cluster_cronjob`)**: a fourth TTL
      enforcement value alongside `cloud_delete | cloud_deallocate |
-     in_vm | daemon_reaper`. Durable like `cloud_delete` without
+in_vm | daemon_reaper`. Durable like `cloud_delete` without
      cloud-side TTL; also applies to CV9, CV10.
   4. **KS-4 (projected ServiceAccount token identity)**: extends HC-1
      with `auth: {kind: "k8s_projected_token", audience,
-     service_account}`. In-VM agent treats it like an OIDC token.
+service_account}`. In-VM agent treats it like an OIDC token.
      Cross-cuts CV6+CV7+CV9+CV10.
   5. **KS-5 (cost is non-authoritative by definition)**: KubeVirt
      cannot quote a price; `cost: null` is a valid response shape. CV13
@@ -586,7 +590,7 @@ checks completeness.
      "allocation lost, rescheduling" edge cases.
   3. **NM-3 (`achieved_enforcement: nomad_periodic`)**: a fifth value
      alongside `cloud_delete | cloud_deallocate | in_vm |
-     daemon_reaper | cluster_cronjob`. CV13 should accept periodic-
+daemon_reaper | cluster_cronjob`. CV13 should accept periodic-
      dispatch as a first-class TTL mechanism.
   4. **NM-4 (Nomad Workload Identity)**: extends KS-4 with
      `auth: {kind: "nomad_workload_identity", audience}`. Distinct
@@ -639,7 +643,7 @@ checks completeness.
   preserves UUID, ports, floating IPs, MAC, SSH host keys — maps
   cleanly to AZ-2 `restore.target_vm_id`. Image distribution via
   Glance with **four-state visibility** (`private | shared |
-  community | public`), Packer-OpenStack as cross-cloud build path.
+community | public`), Packer-OpenStack as cross-cloud build path.
   Auth is Keystone v3 with four shapes (password / application
   credential / token re-scope / federation); recommended adapter
   profile is **application credentials with optional `access_rules`**
@@ -649,24 +653,24 @@ checks completeness.
   unmaintained, Panko removed, CloudKitty niche — `cost: null` is the
   default response; operator-supplied price map is the portable path.
   Boot-from-volume is the AH default (unlocks Cinder snapshot/restore
-  + live migration). Mocking is the **richest in the campaign**:
-  DevStack inside Incus with nested KVM (~8 GB RAM, ~40 GB disk, ~30
-  min first boot, ~3 min per battery) is the CV12 primary integration
-  backend; cassette-based `responses`/`vcr.py` for fast unit tests.
-  Shell + `openstack` CLI v0 (~700–900 LoC), migration to a shared
-  `ah-cloud-openstack-lib` Python package consumed by both
-  `ah-cloud-openstack` and `ah-cloud-ovh`. **OpenStack is the only
-  CV1–CV10 cloud where the official Python SDK is unambiguously the
-  right runtime** (AWS/GCE/Azure/OCI all have strong Rust stories).
-  Sequencing: CV44+ before OVH at CV52+ confirmed; **85% code-share
-  with OVH re-confirmed**, with OVH's remaining ~15% being three-token
-  signing (~150 LoC), bootstrap TUI (~200 LoC), `GET /cloud/price`
-  (~50 LoC), and wrapper niceties.
+  - live migration). Mocking is the **richest in the campaign**:
+    DevStack inside Incus with nested KVM (~8 GB RAM, ~40 GB disk, ~30
+    min first boot, ~3 min per battery) is the CV12 primary integration
+    backend; cassette-based `responses`/`vcr.py` for fast unit tests.
+    Shell + `openstack` CLI v0 (~700–900 LoC), migration to a shared
+    `ah-cloud-openstack-lib` Python package consumed by both
+    `ah-cloud-openstack` and `ah-cloud-ovh`. **OpenStack is the only
+    CV1–CV10 cloud where the official Python SDK is unambiguously the
+    right runtime** (AWS/GCE/Azure/OCI all have strong Rust stories).
+    Sequencing: CV44+ before OVH at CV52+ confirmed; **85% code-share
+    with OVH re-confirmed**, with OVH's remaining ~15% being three-token
+    signing (~150 LoC), bootstrap TUI (~200 LoC), `GET /cloud/price`
+    (~50 LoC), and wrapper niceties.
 - **Protocol issues raised** — all CV1 issues apply (no async event
   channel, narrow console field, `snapshot_vm`/`snapshot_volume`
   split, exit-code-1 lumping, `attach_disk.mount_path` polymorphism).
   OpenStack-specific additions (five — small count because OpenStack
-  is the *prototype* several prior items copied; distinctiveness is
+  is the _prototype_ several prior items copied; distinctiveness is
   intra-cloud variance, not new capability surface):
   1. **OS-1 (shared-secret in-VM auth)**: restates HC-1 / OVH-1 — no
      cloud-signed in-VM identity (Nova metadata mints neither JWTs nor
@@ -688,7 +692,7 @@ checks completeness.
      field. Cross-cuts CV1 (AWS AZ) and CV2 (GCE zone).
   5. **OS-5 (four-state image visibility)**: DO-4 captured "images
      are region-scoped"; OpenStack adds the `private | shared |
-     community | public` visibility axis. CV13's
+community | public` visibility axis. CV13's
      `build_image`/`publish_image` op needs a `visibility` enum;
      AWS/GCP/Azure map to a subset; OpenStack populates all four.
 - **CV12 (Incus harness) notes**: DevStack-in-Incus is the flagship
@@ -787,7 +791,7 @@ checks completeness.
 - **CV14 inputs**: workload D is the binding constraint — in-process
   mocks (moto, `godo` mux) cannot satisfy it; CV14 uses LocalStack
   for AWS, Vera for GCP/Azure (best available), `hcloud-mock
-  --state-file` for Hetzner; OCI's free tier covers it natively; OVH
+--state-file` for Hetzner; OCI's free tier covers it natively; OVH
   and DO use the local mock with a `wiremock`-injected `503` at
   request-N+1.
 - **Suspect claim flagged**: **Project Vera 0.7.x** is described as
@@ -818,18 +822,18 @@ checks completeness.
   ~3 min/cycle), host requirements (Linux x86_64/ARM64 with
   `/dev/kvm`; ZFS for snapshots; ≥16 GB serial / ≥32 GB concurrent),
   CI integration (recommend `ubuntu-latest-nestedvirt` GA for K8s+Nomad
-  + self-hosted Linux runner with persistent ZFS pool for OpenStack;
-  pre-baked Incus VM images published to
-  `ghcr.io/agent-harbor/incus-images/`), test workload pattern
-  (snapshot-restore between tests as the second load-bearing
-  optimisation alongside pre-baked images), local-dev workflow
-  (Linux-native via `nix-shell -p incus zfs`; macOS/Windows have three
-  options: push-to-CI, remote Linux dev box, or Orbstack/Lima/WSL2
-  Linux microVM with TCG-emulated nested KVM), alternatives
-  (DinD, VirtualBox, bare QEMU, Vagrant, libvirt directly, Firecracker
-  directly, k3d/kind directly, systemd-nspawn — all rejected with
-  reasons), roadmap (8 open questions seeded for Phase 2/3, headed by
-  the macOS/Windows dev-loop spike).
+  - self-hosted Linux runner with persistent ZFS pool for OpenStack;
+    pre-baked Incus VM images published to
+    `ghcr.io/agent-harbor/incus-images/`), test workload pattern
+    (snapshot-restore between tests as the second load-bearing
+    optimisation alongside pre-baked images), local-dev workflow
+    (Linux-native via `nix-shell -p incus zfs`; macOS/Windows have three
+    options: push-to-CI, remote Linux dev box, or Orbstack/Lima/WSL2
+    Linux microVM with TCG-emulated nested KVM), alternatives
+    (DinD, VirtualBox, bare QEMU, Vagrant, libvirt directly, Firecracker
+    directly, k3d/kind directly, systemd-nspawn — all rejected with
+    reasons), roadmap (8 open questions seeded for Phase 2/3, headed by
+    the macOS/Windows dev-loop spike).
 - **CI runner recommendation**: adopt `ubuntu-latest-nestedvirt` once
   GA (target 2026-Q3) for K8s and Nomad lanes; keep a self-hosted
   Linux runner with persistent ZFS pool for the OpenStack lane so the
@@ -838,7 +842,7 @@ checks completeness.
   gap.
 - **Top open question for Phase 2 (CV13)**: macOS/Windows contributor
   dev-loop. Recommend a 2-day spike on a `nix-shell -p
-  ah-cv-darwin-microvm` flake (Orbstack/Lima/WSL2-hosted Linux microVM
+ah-cv-darwin-microvm` flake (Orbstack/Lima/WSL2-hosted Linux microVM
   with Incus + AH image cache preinstalled) before locking CV13's
   contract-battery driver design.
 - **Closes Phase 1**: CV1-CV7 mapped the seven public clouds; CV8-CV10
@@ -891,7 +895,7 @@ checks completeness.
   `internal_error`.
 - **Verification (Deliverable 3 + tests)**:
   - 62 tests run via `cargo nextest run -p ah-cloud-adapter-proto -p
-    ah-cloud-adapter-noop --no-fail-fast` —
+ah-cloud-adapter-noop --no-fail-fast` —
     **`Summary [0.852s] 62 tests run: 62 passed, 0 skipped`**.
   - 61 unit tests cover JSON round-trip for every request/response
     type, the `Request` discriminator, the error-code enum, all 8
@@ -906,7 +910,7 @@ checks completeness.
     negative "unknown op → protocol_error" probe — and asserts every
     op-row passes (`ContractTestReport::all_passed`).
   - `pub fn contract_test_battery(adapter_binary: &Path) ->
-    ContractTestReport` is the public entry point CV14+/per-adapter
+ContractTestReport` is the public entry point CV14+/per-adapter
     M's will reuse.
 - **Deferred**:
   - **KS-1 streaming `provision`** → protocol_version 2.
@@ -997,9 +1001,9 @@ checks completeness.
   - All tests use real SQLite (`open_in_memory_cv14_only`), real
     serde JSON round-trip, real `ah_cloud_adapter_proto::ErrorCode`.
   - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
-    cargo nextest run -p ah-vm-lifecycle -p ah-local-db
-    --no-fail-fast -E "package(ah-vm-lifecycle) | (package(ah-local-db)
-    & test(vm_lifecycle))"'` →
+cargo nextest run -p ah-vm-lifecycle -p ah-local-db
+--no-fail-fast -E "package(ah-vm-lifecycle) | (package(ah-local-db)
+& test(vm_lifecycle))"'` →
     **`Summary [0.196s] 11 tests run: 11 passed, 131 skipped`**.
 - **Deferred** (intentionally):
   - **`run_vm_task` / `run_in_vm` rewrite** (the natural caller of
@@ -1051,11 +1055,11 @@ checks completeness.
     sops for self-hosted forks); (4) release-cadence integration
     (tag-triggered fan-out, partial-success allowed, rollback via
     alias re-pointing); (5) local-dev `make cloud-publish CLOUD=…
-    LOCAL_AH_VERSION=…` flow with four guard-rails (local- prefix,
+LOCAL_AH_VERSION=…` flow with four guard-rails (local- prefix,
     no alias promote, no retention sweep, `ah-channel=local`).
 
 - **Cross-cloud distribution challenges surfaced**:
-  1. **No uniform sharing model.** Hetzner has *no* cross-tenant
+  1. **No uniform sharing model.** Hetzner has _no_ cross-tenant
      image sharing at all — every user account must re-import via
      `hcloud-upload-image`. AWS/GCP/Azure/OCI all have public
      visibility but with different RBAC. K8s and Nomad need none of
@@ -1081,7 +1085,7 @@ checks completeness.
     verification protocol is a Phase 3 per-adapter design.)
   - Should the `build_image` op's `replicate_to_regions` block until
     replication completes, or return immediately with `replicated_to:
-    []` and surface progress via `watch_events`? Default chosen here
+[]` and surface progress via `watch_events`? Default chosen here
     is "block until complete" but AWS's per-region copy can take
     10–30 minutes — may need an async variant via `wait_operation`.
   - When `cloud-publish/<cloud>.sh` returns exit code 4 (partial:
@@ -1103,15 +1107,15 @@ integration verification. Numbering allocated when Phase 2 ships.
 Tentative order of implementation (prioritizing the highest-value
 combinations first):
 
-| Order | Adapter | Notes |
-|-------|---------|-------|
-| CV16+ | **Hetzner** | Simplest public cloud API; no marketplace overhead; good first public-cloud target. |
-| CV20+ | **Kubernetes (KubeVirt)** | Highest leverage for self-hosted users; can be tested with Incus. |
-| CV24+ | **DigitalOcean** | Simple API, well-documented. |
-| CV28+ | **AWS** | Highest market share; most complex auth + image flow. |
-| CV32+ | **GCP** | Second-highest market share. |
-| CV36+ | **Azure** | Third public-cloud target. |
-| CV40+ | **Nomad** | Self-hosted alternative. |
-| CV44+ | **OpenStack** | Larger surface than Kubernetes but well-specified. |
-| CV48+ | **Oracle** | Smaller market but free-tier is attractive. |
-| CV52+ | **OVH** | Public-cloud is OpenStack-based; share code with CV44. |
+| Order | Adapter                   | Notes                                                                               |
+| ----- | ------------------------- | ----------------------------------------------------------------------------------- |
+| CV16+ | **Hetzner**               | Simplest public cloud API; no marketplace overhead; good first public-cloud target. |
+| CV20+ | **Kubernetes (KubeVirt)** | Highest leverage for self-hosted users; can be tested with Incus.                   |
+| CV24+ | **DigitalOcean**          | Simple API, well-documented.                                                        |
+| CV28+ | **AWS**                   | Highest market share; most complex auth + image flow.                               |
+| CV32+ | **GCP**                   | Second-highest market share.                                                        |
+| CV36+ | **Azure**                 | Third public-cloud target.                                                          |
+| CV40+ | **Nomad**                 | Self-hosted alternative.                                                            |
+| CV44+ | **OpenStack**             | Larger surface than Kubernetes but well-specified.                                  |
+| CV48+ | **Oracle**                | Smaller market but free-tier is attractive.                                         |
+| CV52+ | **OVH**                   | Public-cloud is OpenStack-based; share code with CV44.                              |

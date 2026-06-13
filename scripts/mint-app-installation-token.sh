@@ -38,27 +38,27 @@ pem_file=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --app-id)
-      app_id="$2"
-      shift 2
-      ;;
-    --installation-id)
-      installation_id="$2"
-      shift 2
-      ;;
-    -h|--help)
-      sed -n '4,28p' "$0" >&2
-      exit 0
-      ;;
-    *)
-      if [[ -z "$pem_file" ]]; then
-        pem_file="$1"
-        shift
-      else
-        echo "error: unexpected argument '$1'" >&2
-        exit 2
-      fi
-      ;;
+  --app-id)
+    app_id="$2"
+    shift 2
+    ;;
+  --installation-id)
+    installation_id="$2"
+    shift 2
+    ;;
+  -h | --help)
+    sed -n '4,28p' "$0" >&2
+    exit 0
+    ;;
+  *)
+    if [[ -z "$pem_file" ]]; then
+      pem_file="$1"
+      shift
+    else
+      echo "error: unexpected argument '$1'" >&2
+      exit 2
+    fi
+    ;;
   esac
 done
 
@@ -83,8 +83,8 @@ base64url() { openssl base64 -e -A | tr '+/' '-_' | tr -d '='; }
 
 # Step 1: RS256-signed JWT (10-min validity).
 now="$(date +%s)"
-iat=$(( now - 60 ))   # backdate to absorb clock skew
-exp=$(( now + 600 ))  # 10 min (GitHub's max)
+iat=$((now - 60))  # backdate to absorb clock skew
+exp=$((now + 600)) # 10 min (GitHub's max)
 header="$(printf '{"alg":"RS256","typ":"JWT"}' | base64url)"
 payload="$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$iat" "$exp" "$app_id" | base64url)"
 signing_input="${header}.${payload}"

@@ -80,7 +80,7 @@ Reviewer reports are inputs, not commands. Reviewers occasionally:
 - Misread the surrounding context of a quoted line
 - Apply a rule the format spec does not actually state
 
-The orchestrator must verify any *load-bearing* factual claim before
+The orchestrator must verify any _load-bearing_ factual claim before
 propagating it into the milestone file. The cost of a five-second grep is
 much lower than the cost of writing a wrong citation into an artifact that
 twelve implementers will read. Disagreements with a reviewer are recorded
@@ -172,11 +172,11 @@ hostage.
   bottleneck is the slowest reviewer. Discovery is sequential; the file
   is updated between iterations.
 - **Failure modes**:
-  - *Reviewer hallucination* — mitigated by trust-but-verify discipline
+  - _Reviewer hallucination_ — mitigated by trust-but-verify discipline
     and by the structural reviewer being grounded in a hard format
     spec.
-  - *Planner overconfidence* — mitigated by discovery-first.
-  - *Loop non-termination* — mitigated by safety cap + same-finding-twice
+  - _Planner overconfidence_ — mitigated by discovery-first.
+  - _Loop non-termination_ — mitigated by safety cap + same-finding-twice
     stop.
 - **Recovery**: If the orchestrator crashes mid-session, the iteration
   log on disk (alongside the milestone file) lets a fresh orchestrator

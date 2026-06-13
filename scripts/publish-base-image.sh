@@ -52,28 +52,31 @@ token_source=""
 also_tags=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --token-file)
-      [[ -f "$2" ]] || { echo "error: --token-file '$2' not readable" >&2; exit 1; }
-      token="$(cat "$2")"
-      token_source="file:$2"
-      shift 2
-      ;;
-    --token-stdin)
-      token="$(cat)"
-      token_source="stdin"
-      shift
-      ;;
-    --also-tag)
-      also_tags+=("$2")
-      shift 2
-      ;;
-    -h|--help)
-      usage 0
-      ;;
-    *)
-      echo "error: unknown flag '$1'" >&2
-      usage
-      ;;
+  --token-file)
+    [[ -f "$2" ]] || {
+      echo "error: --token-file '$2' not readable" >&2
+      exit 1
+    }
+    token="$(cat "$2")"
+    token_source="file:$2"
+    shift 2
+    ;;
+  --token-stdin)
+    token="$(cat)"
+    token_source="stdin"
+    shift
+    ;;
+  --also-tag)
+    also_tags+=("$2")
+    shift 2
+    ;;
+  -h | --help)
+    usage 0
+    ;;
+  *)
+    echo "error: unknown flag '$1'" >&2
+    usage
+    ;;
   esac
 done
 

@@ -513,9 +513,9 @@
             }
             const snapSummary = snapHasNumeric
               ? `<div class="phase-disk-delta" style="display:block;color:var(--green);margin:0" title="Σ per-phase snapshot used bytes (real CoW cost)">snap=${fmtBytes(snapSum)}</div>`
-              : (snapCaptures
-                  ? `<div class="phase-disk-delta" style="display:block;color:var(--text-dim);margin:0" title="Provider returned no numeric data">snap=--</div>`
-                  : '');
+              : snapCaptures
+                ? `<div class="phase-disk-delta" style="display:block;color:var(--text-dim);margin:0" title="Provider returned no numeric data">snap=--</div>`
+                : '';
 
             const rowClass = isVanilla ? 'vanilla-row' : isInPlace ? 'inplace-row' : '';
             rows += `<tr class="${rowClass}">
@@ -623,9 +623,7 @@
                     return `<td class="num phase-snap-cell" title="${title}">${usedStr}<span class="phase-disk-delta" style="color:var(--text-dim)"> ${refStr}</span></td>`;
                   })
                   .join('');
-                const labelText = anyCaptures
-                  ? '↳ snap (used · ref)'
-                  : '↳ snap (metadata only)';
+                const labelText = anyCaptures ? '↳ snap (used · ref)' : '↳ snap (metadata only)';
                 const labelTitle = anyCaptures
                   ? 'Per-phase snapshot byte counts reported by the provider.'
                   : 'Session captures metadata only (e.g. AgentFS interpose) — no byte cost to report.';

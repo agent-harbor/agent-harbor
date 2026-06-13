@@ -18,14 +18,14 @@ closed), **Decision** (the verdict, in one sentence), and **Rationale**
 
 ## D1. Execution-mode placement
 
-*(SUPERSEDED 2026-06-05 — see Architecture revision in
-[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)*
+_(SUPERSEDED 2026-06-05 — see Architecture revision in
+[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)_
 
 The original decision extended `taskExecutor` with a `mode =
 "iterative-planning"` discriminator and a matching
 `iterativePlanning` property bundle. The architecture revision
-removed both: the iterative-planning feature is now a *prompt
-generator* driving a single agent invocation. The standard
+removed both: the iterative-planning feature is now a _prompt
+generator_ driving a single agent invocation. The standard
 task-launch path applies; no special `mode` is required.
 
 The substituted outer-agent prompt carries the entire planning
@@ -123,18 +123,18 @@ Introduction (fifth bullet).
 
 ## D6. Loop Driver implementation target
 
-*(SUPERSEDED 2026-06-05 — see Architecture revision in
-[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)*
+_(SUPERSEDED 2026-06-05 — see Architecture revision in
+[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)_
 
-The iterative-planning feature is a *prompt generator*, not a Loop
+The iterative-planning feature is a _prompt generator_, not a Loop
 Driver execution mode. No special target is needed; the standard
 task-launch path applies, and the agent (whatever the user picks) runs
 the planning workflow itself from the substituted outer-agent prompt.
 
 ## D7. `taskExecutor.mode` field shape
 
-*(SUPERSEDED 2026-06-05 — see Architecture revision in
-[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)*
+_(SUPERSEDED 2026-06-05 — see Architecture revision in
+[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)_
 
 No `mode` field is introduced. The architecture revision dropped the
 REST-level discriminator entirely; the iterative-planning feature is

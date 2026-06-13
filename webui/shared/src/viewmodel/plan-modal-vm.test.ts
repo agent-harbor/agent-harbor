@@ -182,7 +182,9 @@ describe('PlanModalVM — request body shape', () => {
     const prompt = body['prompt'] as string;
     expect(prompt.startsWith('/plan ')).toBe(true);
     expect(prompt).toContain('iterations=3');
-    expect(prompt).toContain('output=specs/Public/per-tenant-postgres-sharding-billing.milestones.org');
+    expect(prompt).toContain(
+      'output=specs/Public/per-tenant-postgres-sharding-billing.milestones.org',
+    );
     expect(prompt).toContain('directory=specs/Public');
     expect(prompt).toContain('Add per-tenant Postgres sharding to billing');
 

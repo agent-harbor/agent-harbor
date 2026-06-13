@@ -73,23 +73,24 @@ find_real_binary() {
 
 cmd_exec() {
   if [ "$#" -lt 1 ]; then usage; fi
-  outdir="$1"; shift
+  outdir="$1"
+  shift
   mkdir -p "$outdir"
   env_args=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --env)
-        shift
-        env_args="$env_args $1"
-        shift
-        ;;
-      --)
-        shift
-        break
-        ;;
-      *)
-        break
-        ;;
+    --env)
+      shift
+      env_args="$env_args $1"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
     esac
   done
   if [ "$#" -lt 1 ]; then
@@ -108,27 +109,28 @@ cmd_exec() {
     printf '# cmd:'
     for a in "$@"; do printf ' %s' "$a"; done
     printf '\n'
-  } > "$outfile"
+  } >"$outfile"
   # shellcheck disable=SC2086
   if [ -n "$env_args" ]; then
-    /usr/bin/env $env_args "$@" >> "$outfile" 2>&1 || rc=$?
+    /usr/bin/env $env_args "$@" >>"$outfile" 2>&1 || rc=$?
   else
-    "$@" >> "$outfile" 2>&1 || rc=$?
+    "$@" >>"$outfile" 2>&1 || rc=$?
   fi
   rc=${rc:-0}
   end_ns=$(date +%s%N 2>/dev/null || echo 0)
   if [ "$start_ns" -ne 0 ] && [ "$end_ns" -ne 0 ]; then
-    elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+    elapsed_ms=$(((end_ns - start_ns) / 1000000))
   else
     elapsed_ms=-1
   fi
-  printf '# exit_code: %s\n# elapsed_ms: %s\n' "$rc" "$elapsed_ms" >> "$outfile"
+  printf '# exit_code: %s\n# elapsed_ms: %s\n' "$rc" "$elapsed_ms" >>"$outfile"
   exit "$rc"
 }
 
 cmd_install_trace_shim() {
   if [ "$#" -lt 2 ]; then usage; fi
-  name="$1"; logpath="$2"
+  name="$1"
+  logpath="$2"
   real=$(find_real_binary "$name") || {
     echo "install-trace-shim: cannot find $name on PATH" >&2
     exit 1
@@ -139,11 +141,11 @@ cmd_install_trace_shim() {
   tmp="${real}.shim.tmp.$$"
   printf '%s' "$VM_HARNESS_SHIM_TEMPLATE" |
     sed "s#@TRACE_LOG_PATH@#$logpath#g; s#@REAL_BIN_PATH@#${real}.real#g" \
-      > "$tmp"
+      >"$tmp"
   chmod +x "$tmp"
   mv -f "$tmp" "$real"
   # Ensure log path is writable before first invocation.
-  : > "$logpath" 2>/dev/null || true
+  : >"$logpath" 2>/dev/null || true
 }
 
 cmd_uninstall_trace_shim() {
@@ -168,31 +170,36 @@ cmd_uninstall_trace_shim() {
 
 cmd_write_result() {
   if [ "$#" -lt 3 ]; then usage; fi
-  outdir="$1"; step="$2"; status="$3"; elapsed="${4:-}"
+  outdir="$1"
+  step="$2"
+  status="$3"
+  elapsed="${4:-}"
   mkdir -p "$outdir"
   if [ -n "$elapsed" ]; then
     printf 'step: %s  status: %s  elapsed_ms: %s\n' "$step" "$status" "$elapsed" \
-      >> "$outdir/RESULT.txt"
+      >>"$outdir/RESULT.txt"
   else
-    printf 'step: %s  status: %s\n' "$step" "$status" >> "$outdir/RESULT.txt"
+    printf 'step: %s  status: %s\n' "$step" "$status" >>"$outdir/RESULT.txt"
   fi
 }
 
 cmd_finalize() {
   if [ "$#" -lt 2 ]; then usage; fi
-  outdir="$1"; verdict="$2"
+  outdir="$1"
+  verdict="$2"
   mkdir -p "$outdir"
-  printf 'verdict: %s\n' "$verdict" >> "$outdir/RESULT.txt"
-  printf '%s\n' "$verdict" > "$outdir/DONE"
+  printf 'verdict: %s\n' "$verdict" >>"$outdir/RESULT.txt"
+  printf '%s\n' "$verdict" >"$outdir/DONE"
 }
 
 if [ "$#" -lt 1 ]; then usage; fi
-sub="$1"; shift
+sub="$1"
+shift
 case "$sub" in
-  exec) cmd_exec "$@" ;;
-  install-trace-shim) cmd_install_trace_shim "$@" ;;
-  uninstall-trace-shim) cmd_uninstall_trace_shim "$@" ;;
-  write-result) cmd_write_result "$@" ;;
-  finalize) cmd_finalize "$@" ;;
-  *) usage ;;
+exec) cmd_exec "$@" ;;
+install-trace-shim) cmd_install_trace_shim "$@" ;;
+uninstall-trace-shim) cmd_uninstall_trace_shim "$@" ;;
+write-result) cmd_write_result "$@" ;;
+finalize) cmd_finalize "$@" ;;
+*) usage ;;
 esac

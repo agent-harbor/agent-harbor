@@ -14,11 +14,11 @@ The same two-piece abstraction underlies every supported OS:
 
 The overlay-implementation and the worldview-swap mechanism are both OS-specific, but interchangeable within the conceptual model:
 
-| OS      | Overlay (kernel-level) implementation | Worldview-swap mechanism      | Spec                                                                                                                                     |
-| ------- | ------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux   | FUSE                                  | User + mount namespaces       | [AgentFS-FUSE-Adapter.md](AgentFS-FUSE-Adapter.md), [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)           |
-| macOS   | FSKit (FUSE-T fallback)               | `chroot(2)` (root-privileged) | [AgentFS-FsKit-Adapter.md](AgentFS-FsKit-Adapter.md), [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)         |
-| Windows | WinFsp                                | `subst` / `DefineDosDevice`   | [AgentFS-WinFsp-Adapter.md](AgentFS-WinFsp-Adapter.md), [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)   |
+| OS      | Overlay (kernel-level) implementation | Worldview-swap mechanism      | Spec                                                                                                                                   |
+| ------- | ------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | FUSE                                  | User + mount namespaces       | [AgentFS-FUSE-Adapter.md](AgentFS-FUSE-Adapter.md), [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)         |
+| macOS   | FSKit (FUSE-T fallback)               | `chroot(2)` (root-privileged) | [AgentFS-FsKit-Adapter.md](AgentFS-FsKit-Adapter.md), [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)       |
+| Windows | WinFsp                                | `subst` / `DefineDosDevice`   | [AgentFS-WinFsp-Adapter.md](AgentFS-WinFsp-Adapter.md), [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) |
 
 **Implication for callers and benchmarks:** the source repository being launched into AgentFS does not need to "live inside" any platform's mount. The launcher applies the worldview-swap so the process sees the same path it would on the host, served by the branch overlay. See [AgentFS-Per-process-FS-mounts.md](AgentFS-Per-process-FS-mounts.md) for the per-platform mechanism details and [Auto-Daemonization.md](../Auto-Daemonization.md) for how the user-mode filesystem host (FUSE/FSKit/WinFsp) is launched on demand.
 
@@ -112,10 +112,10 @@ See [Branch-Directory-Architecture.md](AgentFS/Branch-Directory-Architecture.md)
 
 AgentFS supports multiple materialization strategies that trade off between performance and isolation strength. The choice is configured via `FsConfig.overlay.materialization` (see [AgentFS-Core.md](AgentFS-Core.md)):
 
-| Mode               | Isolation                                            | Branch Creation Cost                                       | Storage Overhead                                | When to Use                                                                                  |
-| ------------------ | ---------------------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| **Lazy** (default) | Conditional: base changes visible until first access | O(1)                                                       | Minimal                                         | Controlled environments (CI, containers, dedicated runners)                                  |
-| **Eager**          | Strong: ZFS-like snapshot semantics                  | O(n) metadata ops with reflink; O(n) full copy without it  | Minimal with reflink; full copy as fallback     | User machines where user or background activity may lead to modifications to the lower layer |
+| Mode               | Isolation                                            | Branch Creation Cost                                      | Storage Overhead                            | When to Use                                                                                  |
+| ------------------ | ---------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| **Lazy** (default) | Conditional: base changes visible until first access | O(1)                                                      | Minimal                                     | Controlled environments (CI, containers, dedicated runners)                                  |
+| **Eager**          | Strong: ZFS-like snapshot semantics                  | O(n) metadata ops with reflink; O(n) full copy without it | Minimal with reflink; full copy as fallback | User machines where user or background activity may lead to modifications to the lower layer |
 
 **Lazy mode** provides classic overlay filesystem behavior: reads pass through to the lower layer, and only writes trigger copy-up. This is fast and memory-efficient but means that if the underlying host filesystem changes after a branch is created, those changes may become visible to sandbox processes that haven't yet accessed the affected files.
 

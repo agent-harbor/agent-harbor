@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — Hetzner Cloud research
 status: Draft, Research
 milestone: CV5
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -42,18 +44,18 @@ creation is one
 [`POST /v1/servers`](https://docs.hetzner.cloud/#servers-create-a-server)
 call. Fields the AH adapter needs:
 
-| Field | Required | Notes for AH |
-|-------|----------|--------------|
-| `name` | yes | DNS-valid, project-unique. AH uses `ah-<session_id>-<short_uuid>`. |
-| `server_type` | yes | Name or numeric id. `small → cx22`, `medium → cpx21`, `arm-small → cax11`, `dedicated → ccx13`. |
-| `image` | yes | Name (`ubuntu-24.04`) for system images, or numeric id for tenant snapshots/backups. |
-| `location` / `datacenter` | no (one of) | `fsn1`, `nbg1`, `hel1`, `ash`, `hil`, `sin`. AH default `fsn1`. |
-| `ssh_keys` | no | Array of **Hetzner-side SSH-key resource ids** — keys must be uploaded via `POST /v1/ssh_keys` *before* server create (no inline pubkey field; see §9). |
-| `user_data` | no | Plain cloud-init (not base64); ~32 KB after gzip. Drops AH host pubkey, sets `AH_DAEMON_URL`, starts in-VM `ah agent` reverse tunnel. |
-| `labels` | no | `Map<String,String>`, ~64 max. AH writes `ah/session_id`, `ah/managed=true`, `ah/ttl_at`. |
-| `public_net` | no | `{enable_ipv4, enable_ipv6, ipv4, ipv6}`. **IPv4 costs €0.50/mo extra**; AH may set `enable_ipv4: false` if the host is dual-stack. |
-| `firewalls` | no | AH default: no ingress (reverse-SSH); outbound open by default. |
-| `volumes`, `networks`, `placement_group`, `automount` | no | Standard attachments; `automount: false` because the in-VM agent mounts. |
+| Field                                                 | Required    | Notes for AH                                                                                                                                            |
+| ----------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                                                | yes         | DNS-valid, project-unique. AH uses `ah-<session_id>-<short_uuid>`.                                                                                      |
+| `server_type`                                         | yes         | Name or numeric id. `small → cx22`, `medium → cpx21`, `arm-small → cax11`, `dedicated → ccx13`.                                                         |
+| `image`                                               | yes         | Name (`ubuntu-24.04`) for system images, or numeric id for tenant snapshots/backups.                                                                    |
+| `location` / `datacenter`                             | no (one of) | `fsn1`, `nbg1`, `hel1`, `ash`, `hil`, `sin`. AH default `fsn1`.                                                                                         |
+| `ssh_keys`                                            | no          | Array of **Hetzner-side SSH-key resource ids** — keys must be uploaded via `POST /v1/ssh_keys` _before_ server create (no inline pubkey field; see §9). |
+| `user_data`                                           | no          | Plain cloud-init (not base64); ~32 KB after gzip. Drops AH host pubkey, sets `AH_DAEMON_URL`, starts in-VM `ah agent` reverse tunnel.                   |
+| `labels`                                              | no          | `Map<String,String>`, ~64 max. AH writes `ah/session_id`, `ah/managed=true`, `ah/ttl_at`.                                                               |
+| `public_net`                                          | no          | `{enable_ipv4, enable_ipv6, ipv4, ipv6}`. **IPv4 costs €0.50/mo extra**; AH may set `enable_ipv4: false` if the host is dual-stack.                     |
+| `firewalls`                                           | no          | AH default: no ingress (reverse-SSH); outbound open by default.                                                                                         |
+| `volumes`, `networks`, `placement_group`, `automount` | no          | Standard attachments; `automount: false` because the in-VM agent mounts.                                                                                |
 
 References:
 [`POST /v1/servers`](https://docs.hetzner.cloud/#servers-create-a-server),
@@ -95,7 +97,7 @@ OCI/GCE work-request layer. Poll `GET /v1/servers/{id}` until
 `DELETE /v1/servers/{id}`. **Critical billing trap**: a stopped Hetzner
 server **continues to accrue the full hourly rate** because the CPU/RAM
 reservation is held in the DC. There is **no "pause billing" state** —
-this is the OCI/GCE-stop trap *without* the GCE/OCI cure.
+this is the OCI/GCE-stop trap _without_ the GCE/OCI cure.
 
 The right AH default at session end is therefore `DELETE`, not
 `actions/shutdown`. A `stop` op should be a narrow affordance only, and
@@ -172,7 +174,7 @@ options for CV15:
    Packer locally.
 3. **Boot upstream + cloud-init** to pull `ah` from the AH release
    server. Simplest, ~2 min cold start vs ~30 s for a pre-baked
-   snapshot. Right default for the *first* AH-on-Hetzner experience.
+   snapshot. Right default for the _first_ AH-on-Hetzner experience.
 
 Snapshots persist independently of source server (CV1-AMI-like, not
 CV3-managed-image-like) and have their own per-GB-month cost.
@@ -236,13 +238,13 @@ only programmatic-access primitive is an API token. Stored in
 
 Auth-surface comparison:
 
-| Cloud | Auth shapes | Granularity | Federation |
-|-------|-------------|-------------|------------|
-| AWS (CV1) | 4 | Per-action × per-resource × tag conditions | Full |
-| GCP (CV2) | 4 | Per-method × per-resource IAM | Full |
-| Azure (CV3) | 5 | Per-action × per-RG via custom roles | Full |
-| OCI (CV4) | 4 | Per-verb × per-compartment policy DSL | Partial |
-| **Hetzner (CV5)** | **1** | **read vs read-write, per-project** | **None** |
+| Cloud             | Auth shapes | Granularity                                | Federation |
+| ----------------- | ----------- | ------------------------------------------ | ---------- |
+| AWS (CV1)         | 4           | Per-action × per-resource × tag conditions | Full       |
+| GCP (CV2)         | 4           | Per-method × per-resource IAM              | Full       |
+| Azure (CV3)       | 5           | Per-action × per-RG via custom roles       | Full       |
+| OCI (CV4)         | 4           | Per-verb × per-compartment policy DSL      | Partial    |
+| **Hetzner (CV5)** | **1**       | **read vs read-write, per-project**        | **None**   |
 
 This is **by far the simplest auth model in the campaign**. The adapter
 has no profile-discovery, no credential chain, no token refresh, no
@@ -300,7 +302,7 @@ For AH:
 - At provision: report the **exact** hourly rate and **exact** monthly
   cap from the cached pricing response. No "estimated" caveats.
 - At destroy: `billing_hours = ceil((destroyed_at - created_at)/3600);
-  billing_cost = min(billing_hours * hourly_rate, monthly_rate)`. **The
+billing_cost = min(billing_hours * hourly_rate, monthly_rate)`. **The
   adapter's figure is authoritative**; there is no later-arriving
   reconciliation delta, unlike CV1–CV4. Captured as HC-3.
 
@@ -366,13 +368,13 @@ of euros per month even at high merge velocity.
 
 ## 8. Adapter binary candidate technologies
 
-| Tech | Pros | Cons |
-|------|------|------|
-| **Rust + community [`hcloud-rust`](https://github.com/HenningHolmDE/hcloud-rust)** | Single static binary; OpenAPI-codegen so coverage is mechanical. | Community-maintained, no SLA, 0.x breaking changes, lags spec by weeks. |
-| **Rust + custom thin client** | Trivial — plain REST + Bearer + JSON; ~500 lines covers AH needs. Zero supply-chain risk. | Adapter author maintains wire types. |
-| **Go + official [`hcloud-go`](https://github.com/hetznercloud/hcloud-go)** | First-party, used by Hetzner's own CLI/Terraform provider/k8s CCM. | Adds a Go toolchain to AH release pipeline. |
-| **Python + official [`hcloud-python`](https://github.com/hetznercloud/hcloud-python)** | First-party, tiny, easy to `shiv`/PyInstaller. | Requires Python on every workstation. |
-| **Shell + official `hcloud` CLI** | First-party Go binary, ~20 MB, every op is a CLI command. **Fast and reliable** — "the API made executable". `-o json`. | Per-call ~80–150 ms overhead. |
+| Tech                                                                                   | Pros                                                                                                                    | Cons                                                                    |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Rust + community [`hcloud-rust`](https://github.com/HenningHolmDE/hcloud-rust)**     | Single static binary; OpenAPI-codegen so coverage is mechanical.                                                        | Community-maintained, no SLA, 0.x breaking changes, lags spec by weeks. |
+| **Rust + custom thin client**                                                          | Trivial — plain REST + Bearer + JSON; ~500 lines covers AH needs. Zero supply-chain risk.                               | Adapter author maintains wire types.                                    |
+| **Go + official [`hcloud-go`](https://github.com/hetznercloud/hcloud-go)**             | First-party, used by Hetzner's own CLI/Terraform provider/k8s CCM.                                                      | Adds a Go toolchain to AH release pipeline.                             |
+| **Python + official [`hcloud-python`](https://github.com/hetznercloud/hcloud-python)** | First-party, tiny, easy to `shiv`/PyInstaller.                                                                          | Requires Python on every workstation.                                   |
+| **Shell + official `hcloud` CLI**                                                      | First-party Go binary, ~20 MB, every op is a CLI command. **Fast and reliable** — "the API made executable". `-o json`. | Per-call ~80–150 ms overhead.                                           |
 
 ### Recommendation
 
@@ -436,16 +438,16 @@ CV5 picks the CLI for the v0 adapter.
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | Hetzner API call(s) | Notes |
-|-------|---------------------|-------|
-| `version` | none | Compiled-in `{adapter_name: "ah-cloud-hetzner", adapter_version: "0.1.0", protocol_version: 1}`. |
-| `provision` | If pubkey not uploaded: `POST /v1/ssh_keys` (or look up by fingerprint). → `POST /v1/servers` with name, type, image, location, ssh_keys, user_data, labels, optionally `enable_ipv4: false`. → Poll returned `action` via `GET /v1/actions/{id}` until `success`. → `GET /v1/servers/{id}` to read public/private IPs. → Register daemon-reaper entry from `ttl_seconds`. | Labels atomic at creation. `achieved_enforcement` is `"in_vm"` or `"daemon_reaper"` (HC-2); never `cloud_*`. |
-| `attach_disk` | If spec: `POST /v1/volumes` (location must match server). → Poll. → `POST /v1/volumes/{id}/actions/attach`. → Poll. → In-VM agent mounts `/dev/disk/by-id/scsi-0HC_Volume_<id>`. | Same CV1–CV4 gap: `mount_path` belongs to the in-VM agent. Hetzner volumes are **location-scoped**; protocol must surface or adapter must validate. |
-| `snapshot` | `POST /v1/servers/{id}/actions/create_image` with `type: "snapshot"`, `description`, `labels`. → Poll action. → Read `image_id` from action `resources`. | **Only `snapshot_vm` supported**; `snapshot_volume` returns `not_supported`. Non-destructive (server briefly `off`, then resumes). |
-| `restore` | New-server: `POST /v1/servers` with `image: <snapshot_id>`. In-place: `POST /v1/servers/{id}/actions/rebuild` with same. **Matches AZ-2 in-place-restore shape.** | Two-shape response (`vm_id` new vs same `vm_id` in-place). Hetzner is the only cloud other than Azure with a clean in-place restore — a *single API call*, cleaner than Azure's three-step disk-swap. |
-| `destroy` | `DELETE /v1/servers/{id}`. → If adapter created per-session primary IP: `DELETE /v1/primary_ips/{id}`. → If per-session volumes: `DELETE /v1/volumes/{id}`. `billing_hours = ceil((destroyed_at - created_at)/3600); billing_cost = min(billing_hours * hourly_rate, monthly_rate)`. | `force=false` refuses if label `ah/protected=true`. **No work-request to poll.** Billing figure is **authoritative** (HC-3). |
-| `list` | `GET /v1/servers?label_selector=ah/managed=true` (+ caller filters). | Server-side label filtering **is** supported (vs OCI). Pagination via `page` + `per_page`. |
-| `get_console` | `POST /v1/servers/{id}/actions/request_console` returns `{wss_url, password}` — a **WebSocket noVNC URL** with one-time password, 60-min lifetime. **No text endpoint, no screenshot endpoint.** | Major gap: Hetzner consoles are **WebSocket VNC**, not SSH-tunneled (OCI) and not captured text (AWS). Populates `console_url` + `console_url_expires_at` + `console_password`. AZ-4 `expires_at` semantics apply. |
+| AH op         | Hetzner API call(s)                                                                                                                                                                                                                                                                                                                                                        | Notes                                                                                                                                                                                                              |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `version`     | none                                                                                                                                                                                                                                                                                                                                                                       | Compiled-in `{adapter_name: "ah-cloud-hetzner", adapter_version: "0.1.0", protocol_version: 1}`.                                                                                                                   |
+| `provision`   | If pubkey not uploaded: `POST /v1/ssh_keys` (or look up by fingerprint). → `POST /v1/servers` with name, type, image, location, ssh_keys, user_data, labels, optionally `enable_ipv4: false`. → Poll returned `action` via `GET /v1/actions/{id}` until `success`. → `GET /v1/servers/{id}` to read public/private IPs. → Register daemon-reaper entry from `ttl_seconds`. | Labels atomic at creation. `achieved_enforcement` is `"in_vm"` or `"daemon_reaper"` (HC-2); never `cloud_*`.                                                                                                       |
+| `attach_disk` | If spec: `POST /v1/volumes` (location must match server). → Poll. → `POST /v1/volumes/{id}/actions/attach`. → Poll. → In-VM agent mounts `/dev/disk/by-id/scsi-0HC_Volume_<id>`.                                                                                                                                                                                           | Same CV1–CV4 gap: `mount_path` belongs to the in-VM agent. Hetzner volumes are **location-scoped**; protocol must surface or adapter must validate.                                                                |
+| `snapshot`    | `POST /v1/servers/{id}/actions/create_image` with `type: "snapshot"`, `description`, `labels`. → Poll action. → Read `image_id` from action `resources`.                                                                                                                                                                                                                   | **Only `snapshot_vm` supported**; `snapshot_volume` returns `not_supported`. Non-destructive (server briefly `off`, then resumes).                                                                                 |
+| `restore`     | New-server: `POST /v1/servers` with `image: <snapshot_id>`. In-place: `POST /v1/servers/{id}/actions/rebuild` with same. **Matches AZ-2 in-place-restore shape.**                                                                                                                                                                                                          | Two-shape response (`vm_id` new vs same `vm_id` in-place). Hetzner is the only cloud other than Azure with a clean in-place restore — a _single API call_, cleaner than Azure's three-step disk-swap.              |
+| `destroy`     | `DELETE /v1/servers/{id}`. → If adapter created per-session primary IP: `DELETE /v1/primary_ips/{id}`. → If per-session volumes: `DELETE /v1/volumes/{id}`. `billing_hours = ceil((destroyed_at - created_at)/3600); billing_cost = min(billing_hours * hourly_rate, monthly_rate)`.                                                                                       | `force=false` refuses if label `ah/protected=true`. **No work-request to poll.** Billing figure is **authoritative** (HC-3).                                                                                       |
+| `list`        | `GET /v1/servers?label_selector=ah/managed=true` (+ caller filters).                                                                                                                                                                                                                                                                                                       | Server-side label filtering **is** supported (vs OCI). Pagination via `page` + `per_page`.                                                                                                                         |
+| `get_console` | `POST /v1/servers/{id}/actions/request_console` returns `{wss_url, password}` — a **WebSocket noVNC URL** with one-time password, 60-min lifetime. **No text endpoint, no screenshot endpoint.**                                                                                                                                                                           | Major gap: Hetzner consoles are **WebSocket VNC**, not SSH-tunneled (OCI) and not captured text (AWS). Populates `console_url` + `console_url_expires_at` + `console_password`. AZ-4 `expires_at` semantics apply. |
 
 ### Protocol gaps flagged
 
@@ -459,7 +461,7 @@ GCP-1..GCP-5, AZ-1..AZ-5, OCI-1..OCI-5 cross-reference:
 
 - **(GCP-1 cloud-enforced TTL)** **NO** — neither `cloud_delete` nor
   `cloud_deallocate`. `achieved_enforcement` ∈ `{in_vm, daemon_reaper,
-  none}`; HC-2 below adds that `cloud_deallocate` would not save money
+none}`; HC-2 below adds that `cloud_deallocate` would not save money
   anyway.
 - **(GCP-2 async-by-default)** Partial. Every mutation returns an
   `action`; the adapter chooses whether to wait. The
@@ -468,7 +470,7 @@ GCP-1..GCP-5, AZ-1..AZ-5, OCI-1..OCI-5 cross-reference:
 - **(GCP-3 OIDC in-VM identity)** **NO** — Hetzner has no identity
   endpoint (§3). Captured as HC-1.
 - **(GCP-4 locality bundle)** Smaller than GCE's: `{location,
-  datacenter, network_id?}` suffices; no region/zone/subnet/compartment
+datacenter, network_id?}` suffices; no region/zone/subnet/compartment
   hierarchy.
 - **(GCP-5 image-family vs concrete)** **No image families.** Hetzner
   public images use mutable names that resolve to "latest patched";
@@ -505,7 +507,7 @@ GCP-1..GCP-5, AZ-1..AZ-5, OCI-1..OCI-5 cross-reference:
   handshake needs `auth: {kind: "shared_secret", value: <opaque>}` as
   a documented fallback. Adapters that cannot produce a signed token
   (Hetzner today; likely DigitalOcean, OVH) set `auth.kind =
-  "shared_secret"` in `provision` so the daemon does not attempt
+"shared_secret"` in `provision` so the daemon does not attempt
   cert/JWT validation. Cross-cuts CV6+CV7.
 - **(HC-2) No cloud-side billing pause.** Stopping a Hetzner server
   does **not** pause billing (§1.3). The per-cloud capability report

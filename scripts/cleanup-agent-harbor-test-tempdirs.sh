@@ -28,8 +28,8 @@ fi
 # Detect the host OS once: Git Bash / MSYS2 report `MINGW*` / `MSYS*`
 # from `uname -s`, native macOS reports `Darwin`, Linux reports `Linux`.
 case "$(uname -s 2>/dev/null || echo unknown)" in
-  MINGW*|MSYS*|CYGWIN*|Windows_NT) is_windows=1 ;;
-  *) is_windows=0 ;;
+MINGW* | MSYS* | CYGWIN* | Windows_NT) is_windows=1 ;;
+*) is_windows=0 ;;
 esac
 
 path_is_referenced() {
@@ -43,7 +43,7 @@ path_is_referenced() {
   # noise into the test-run log. The age filter (min_age_minutes,
   # default 2 h) is the actual safety net here — a 2 h-old tmp dir
   # belongs to a crashed test, not a live one.
-  if (( is_windows )); then
+  if ((is_windows)); then
     return 1
   fi
 

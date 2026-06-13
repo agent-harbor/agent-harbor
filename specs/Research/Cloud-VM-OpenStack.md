@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Cloud VM Adapter — OpenStack (Nova + Glance) research
 milestone: CV10
 status: Draft, Research
 last_updated: 2026-06-09
+
 ---
 
 Research input for the [Cloud-VM-Adapters](../Public/Cloud-VM-Adapters.md)
@@ -201,9 +203,10 @@ openstack image create ah-base-x86_64-v1 \
 **`qcow2`** is the AH primary for CV15 publishing — qemu-native,
 sparse, supports backing files; default for KVM-backed deployments.
 **`raw`** is required by some Cinder backends (Ceph RBD prefers raw
-+ clone-on-write); convert in CV15 per-target only if the backend
-demands. **`vmdk`**, **`vhd`/`vhdx`**, **`iso`**, and legacy
-`aki`/`ari`/`ami` are out of scope.
+
+- clone-on-write); convert in CV15 per-target only if the backend
+  demands. **`vmdk`**, **`vhd`/`vhdx`**, **`iso`**, and legacy
+  `aki`/`ari`/`ami` are out of scope.
 
 Some operators (notably Ceph-backed) enable **automatic image
 conversion at upload**: Glance's `[image_conversion]` task
@@ -335,16 +338,25 @@ and `openstacksdk`:
 ```yaml
 clouds:
   ah-devstack:
-    auth: { auth_url: http://192.168.42.10/identity/v3,
-            project_name: ah, project_domain_name: Default,
-            username: ah-svc, user_domain_name: Default, password: "..." }
+    auth:
+      {
+        auth_url: http://192.168.42.10/identity/v3,
+        project_name: ah,
+        project_domain_name: Default,
+        username: ah-svc,
+        user_domain_name: Default,
+        password: '...',
+      }
     region_name: RegionOne
     interface: public
     identity_api_version: 3
   ah-ovh:
-    auth: { auth_url: https://auth.cloud.ovh.net/v3/,
-            application_credential_id: "...",
-            application_credential_secret: "..." }
+    auth:
+      {
+        auth_url: https://auth.cloud.ovh.net/v3/,
+        application_credential_id: '...',
+        application_credential_secret: '...',
+      }
     region_name: GRA11
     auth_type: v3applicationcredential
 ```
@@ -548,7 +560,7 @@ runtime** — AWS/GCE/Azure/OCI all have strong Rust stories.
 - **Security group + floating IP are separate concerns** — Neutron
   managed, not part of the Nova create call. A new VM may launch
   with only a private IP; adapter must `openstack floating ip
-  create` + `server add floating ip` to expose SSH. Operators vary
+create` + `server add floating ip` to expose SSH. Operators vary
   on whether public IPv4 attaches by default (OVH does; private
   clouds typically do not). Capability bit `requires_floating_ip`.
 - **Image format vs Cinder backend mismatch.** Uploading qcow2 to
@@ -579,47 +591,48 @@ runtime** — AWS/GCE/Azure/OCI all have strong Rust stories.
 
 ## 10. Map to the AH adapter protocol
 
-| AH op | OpenStack API call(s) | Notes |
-|-------|-----------------------|-------|
-| `version` | none | Compiled-in `{adapter_name: "ah-cloud-openstack", adapter_version: "0.1.0", protocol_version: 1}`. The `probe` op (KS-9) is mandatory here: returns `{nova_microversion, glance_version, cinder_version, neutron_version, has_heat, has_octavia, has_swift, supports_tags, supports_app_creds, supports_app_cred_access_rules, supports_web_download, supports_shelve, requires_floating_ip, stop_pauses_billing: "unknown"}`. |
-| `provision` | If pubkey not uploaded: `POST /v2.1/os-keypairs` (look up by name first; `409` → reuse existing). → If session network missing: `POST /v2.0/networks`, `POST /v2.0/subnets`, `POST /v2.0/routers` + attach. → `POST /v2.1/servers` with `{name, flavorRef, imageRef, networks, key_name, user_data, metadata, tags, block_device_mapping_v2}`. → Poll `GET /servers/{id}` until `status == "ACTIVE"` and `task_state == null`. → If `requires_floating_ip`: `POST /v2.0/floatingips` + `POST /servers/{id}/action {addFloatingIp}`. → Read public + private IPs from `addresses[net_name]`. → Register daemon-reaper entry from `ttl_seconds`. | `achieved_enforcement` ∈ `{in_vm, daemon_reaper, heat_stack}` (OS-2); never `cloud_*`. The `in-place rebuild` capability is captured here for the eventual `restore` call. |
-| `attach_disk` | If spec: `POST /v3/{project}/volumes {size, image_id?, snapshot_id?, source_volid?}`. → Poll `GET /v3/{project}/volumes/{id}` until `status == "available"`. → `POST /v2.1/servers/{id}/os-volume_attachments {volumeId, device?}`. → Poll until `status == "in-use"`. → In-VM agent mounts `/dev/disk/by-id/virtio-...`. | Same CV1–CV9 gap: `mount_path` belongs to the in-VM agent. OS volumes are **project-AZ-scoped**; the volume's AZ must match the instance's AZ or attach fails with `400`. Capability bit `hot_plug_supported: true` for KVM-backed Nova, `false` for some Ironic/PowerVM drivers (per-flavor probe). |
-| `snapshot` | `POST /v2.1/servers/{id}/action {"createImage": {"name": "ah-snap-<session>-<ts>", "metadata": {"ah_session_id": ..., "ah_kind": "vm-snapshot", "ah_source_vm": <id>}}}`. → Poll `GET /v2/images/{snap_id}` until `status == "active"`. → Return `snapshot_id` (Glance image UUID). For boot-from-volume instances: optionally also `POST /v3/{project}/snapshots {volume_id}`. | **Non-destructive** live snapshot (instance stays ACTIVE). Volume snapshots use the parallel Cinder path. CV1 protocol split into `snapshot_vm` / `snapshot_volume` is supported natively; same shape as GCP/Azure. |
-| `restore` | New-vm: `POST /v2.1/servers` with `imageRef=<snapshot uuid>`. New-vm-from-volume-snapshot: `POST /v3/volumes {snapshot_id}` then `POST /v2.1/servers` with `block_device_mapping_v2`. In-place: `POST /v2.1/servers/{id}/action {"rebuild": {"imageRef": "<snapshot>"}}`. **Matches AZ-2 shape.** | Three-shape response. OpenStack is the **fourth cloud** after Azure, Hetzner, OVH to support clean in-place rebuild. For boot-from-volume + Cinder snapshot, the volume-swap variant additionally preserves Cinder identity. |
-| `destroy` | `DELETE /v2.1/servers/{id}`. → If operator has `reclaim_instance_interval > 0` and `force=true`: `POST /v2.1/servers/{id}/action {"forceDelete": null}`. → If per-session volumes attached without `delete_on_termination`: `DELETE /v3/{project}/volumes/{vid}`. → If session network created by adapter: `DELETE /v2.0/routers/{rid}/interfaces`, `DELETE /v2.0/subnets/{sid}`, `DELETE /v2.0/networks/{nid}`. → If floating IP created by adapter: `DELETE /v2.0/floatingips/{fid}`. → If per-session snapshots not retained: `DELETE /v2/images/{snap_id}`. `billing_hours = ceil((destroyed_at - created_at)/3600)`; **`billing_cost = null` by default** (no first-party pricing — §5). | `force=false` refuses if instance carries `ah_protected=true` metadata. `is_authoritative = false` always for native OpenStack; per-resource when wrapped by an operator with a pricing API (OVH-3). |
-| `list` | `GET /v2.1/servers/detail?tags=ah-managed` (microversion ≥ 2.26). → On older microversions: `GET /v2.1/servers/detail?metadata={"ah_managed":"true"}` (slower; some deployments do not index metadata). → Augment with `GET /v3/{project}/volumes/detail` for per-VM volume state if needed. | Server-side filtering via `tags` is fast on Stein+; metadata filter is the universal fallback. Adapter probes once at startup and picks the right path. |
-| `get_console` | `POST /v2.1/servers/{id}/action {"os-getConsoleOutput": {"length": 65535}}` → returns boot-log text. **Plus** `POST /v2.1/servers/{id}/remote-consoles {"remote_console": {"protocol": "vnc", "type": "novnc"}}` (microversion ≥ 2.6) → returns `{url, type, protocol}` with a noVNC URL valid for **~5 minutes**. | Populates both `console_text` (from `os-getConsoleOutput`) and `console_url` + `console_url_expires_at` (from `remote-consoles`). AZ-4 TTL semantics apply. OCI-3 multi-shape applies. No screenshot endpoint. |
+| AH op         | OpenStack API call(s)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Notes                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `version`     | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Compiled-in `{adapter_name: "ah-cloud-openstack", adapter_version: "0.1.0", protocol_version: 1}`. The `probe` op (KS-9) is mandatory here: returns `{nova_microversion, glance_version, cinder_version, neutron_version, has_heat, has_octavia, has_swift, supports_tags, supports_app_creds, supports_app_cred_access_rules, supports_web_download, supports_shelve, requires_floating_ip, stop_pauses_billing: "unknown"}`. |
+| `provision`   | If pubkey not uploaded: `POST /v2.1/os-keypairs` (look up by name first; `409` → reuse existing). → If session network missing: `POST /v2.0/networks`, `POST /v2.0/subnets`, `POST /v2.0/routers` + attach. → `POST /v2.1/servers` with `{name, flavorRef, imageRef, networks, key_name, user_data, metadata, tags, block_device_mapping_v2}`. → Poll `GET /servers/{id}` until `status == "ACTIVE"` and `task_state == null`. → If `requires_floating_ip`: `POST /v2.0/floatingips` + `POST /servers/{id}/action {addFloatingIp}`. → Read public + private IPs from `addresses[net_name]`. → Register daemon-reaper entry from `ttl_seconds`.                                                | `achieved_enforcement` ∈ `{in_vm, daemon_reaper, heat_stack}` (OS-2); never `cloud_*`. The `in-place rebuild` capability is captured here for the eventual `restore` call.                                                                                                                                                                                                                                                     |
+| `attach_disk` | If spec: `POST /v3/{project}/volumes {size, image_id?, snapshot_id?, source_volid?}`. → Poll `GET /v3/{project}/volumes/{id}` until `status == "available"`. → `POST /v2.1/servers/{id}/os-volume_attachments {volumeId, device?}`. → Poll until `status == "in-use"`. → In-VM agent mounts `/dev/disk/by-id/virtio-...`.                                                                                                                                                                                                                                                                                                                                                                     | Same CV1–CV9 gap: `mount_path` belongs to the in-VM agent. OS volumes are **project-AZ-scoped**; the volume's AZ must match the instance's AZ or attach fails with `400`. Capability bit `hot_plug_supported: true` for KVM-backed Nova, `false` for some Ironic/PowerVM drivers (per-flavor probe).                                                                                                                           |
+| `snapshot`    | `POST /v2.1/servers/{id}/action {"createImage": {"name": "ah-snap-<session>-<ts>", "metadata": {"ah_session_id": ..., "ah_kind": "vm-snapshot", "ah_source_vm": <id>}}}`. → Poll `GET /v2/images/{snap_id}` until `status == "active"`. → Return `snapshot_id` (Glance image UUID). For boot-from-volume instances: optionally also `POST /v3/{project}/snapshots {volume_id}`.                                                                                                                                                                                                                                                                                                               | **Non-destructive** live snapshot (instance stays ACTIVE). Volume snapshots use the parallel Cinder path. CV1 protocol split into `snapshot_vm` / `snapshot_volume` is supported natively; same shape as GCP/Azure.                                                                                                                                                                                                            |
+| `restore`     | New-vm: `POST /v2.1/servers` with `imageRef=<snapshot uuid>`. New-vm-from-volume-snapshot: `POST /v3/volumes {snapshot_id}` then `POST /v2.1/servers` with `block_device_mapping_v2`. In-place: `POST /v2.1/servers/{id}/action {"rebuild": {"imageRef": "<snapshot>"}}`. **Matches AZ-2 shape.**                                                                                                                                                                                                                                                                                                                                                                                             | Three-shape response. OpenStack is the **fourth cloud** after Azure, Hetzner, OVH to support clean in-place rebuild. For boot-from-volume + Cinder snapshot, the volume-swap variant additionally preserves Cinder identity.                                                                                                                                                                                                   |
+| `destroy`     | `DELETE /v2.1/servers/{id}`. → If operator has `reclaim_instance_interval > 0` and `force=true`: `POST /v2.1/servers/{id}/action {"forceDelete": null}`. → If per-session volumes attached without `delete_on_termination`: `DELETE /v3/{project}/volumes/{vid}`. → If session network created by adapter: `DELETE /v2.0/routers/{rid}/interfaces`, `DELETE /v2.0/subnets/{sid}`, `DELETE /v2.0/networks/{nid}`. → If floating IP created by adapter: `DELETE /v2.0/floatingips/{fid}`. → If per-session snapshots not retained: `DELETE /v2/images/{snap_id}`. `billing_hours = ceil((destroyed_at - created_at)/3600)`; **`billing_cost = null` by default** (no first-party pricing — §5). | `force=false` refuses if instance carries `ah_protected=true` metadata. `is_authoritative = false` always for native OpenStack; per-resource when wrapped by an operator with a pricing API (OVH-3).                                                                                                                                                                                                                           |
+| `list`        | `GET /v2.1/servers/detail?tags=ah-managed` (microversion ≥ 2.26). → On older microversions: `GET /v2.1/servers/detail?metadata={"ah_managed":"true"}` (slower; some deployments do not index metadata). → Augment with `GET /v3/{project}/volumes/detail` for per-VM volume state if needed.                                                                                                                                                                                                                                                                                                                                                                                                  | Server-side filtering via `tags` is fast on Stein+; metadata filter is the universal fallback. Adapter probes once at startup and picks the right path.                                                                                                                                                                                                                                                                        |
+| `get_console` | `POST /v2.1/servers/{id}/action {"os-getConsoleOutput": {"length": 65535}}` → returns boot-log text. **Plus** `POST /v2.1/servers/{id}/remote-consoles {"remote_console": {"protocol": "vnc", "type": "novnc"}}` (microversion ≥ 2.6) → returns `{url, type, protocol}` with a noVNC URL valid for **~5 minutes**.                                                                                                                                                                                                                                                                                                                                                                            | Populates both `console_text` (from `os-getConsoleOutput`) and `console_url` + `console_url_expires_at` (from `remote-consoles`). AZ-4 TTL semantics apply. OCI-3 multi-shape applies. No screenshot endpoint.                                                                                                                                                                                                                 |
 
 ### Protocol gaps flagged
 
 All five CV1 issues apply (no callback channel, narrow console
 field, `snapshot` split, exit-code-1 lumping, `attach_disk.mount_path`
-+ `disk_ref` polymorphism + no `build_image`). OpenStack-specifics:
 
-- **No async event channel at all** (poll only; same as Hetzner /
+- `disk_ref` polymorphism + no `build_image`). OpenStack-specifics:
+
+* **No async event channel at all** (poll only; same as Hetzner /
   OVH / Nomad). Some operators run Zaqar (notifications service)
   but it is rarely enabled; not portable enough for the adapter to
   rely on.
-- Console is **dual-mode**: text log (boot log only — does not stream)
-  + noVNC URL (interactive, ~5 min TTL). The OCI-3 multi-shape
-  console response covers this cleanly.
-- `snapshot_vm` (non-destructive instance snapshot) and
+* Console is **dual-mode**: text log (boot log only — does not stream)
+  - noVNC URL (interactive, ~5 min TTL). The OCI-3 multi-shape
+    console response covers this cleanly.
+* `snapshot_vm` (non-destructive instance snapshot) and
   `snapshot_volume` (Cinder) are **both first-class** — closest
   match in CV1–CV10 to GCP's three-way image / disk-snapshot /
   machine-image split.
-- Server-side filtering via `tags` is fast on Stein+; otherwise
+* Server-side filtering via `tags` is fast on Stein+; otherwise
   metadata-filter is the fallback.
 
 Cross-reference with prior items (compressed):
 
 - **GCP-1 / AZ-1 / OCI-1 (TTL)**: `in_vm | daemon_reaper |
-  heat_stack` — no `cloud_*` primitive.
+heat_stack` — no `cloud_*` primitive.
 - **GCP-2 (async-by-default)**: partial; no op handle —
   `task_state` polling substitutes.
 - **GCP-3 / OCI-4 (signed in-VM identity)**: **NO** — shared-secret
   fallback (OS-1).
 - **GCP-4 (locality bundle)**: `{region, availability_zone,
-  network_uuid, subnet_uuid}` — the cleanest four-tuple in CV1–CV10.
+network_uuid, subnet_uuid}` — the cleanest four-tuple in CV1–CV10.
 - **GCP-5 (image-family)**: no image families; record concrete UUID.
 - **AZ-1 (two-axis state)**: **YES** — Nova invented this shape.
 - **AZ-2 (restore-into-existing-VM)**: **YES, via `rebuild`** —
@@ -627,7 +640,7 @@ Cross-reference with prior items (compressed):
 - **AZ-3 (session group cascade)**: closest is Heat stack when
   present; name-prefix sweep otherwise.
 - **AZ-4 / OCI-3 (console TTL + multi-shape)**: YES — `console_text`
-  + `console_url` (~5 min TTL).
+  - `console_url` (~5 min TTL).
 - **AZ-5 (generalize destructive)**: **NO**.
 - **OCI-2 (percentComplete)**: **NO** — task_state is enum.
 - **OCI-5 (compartment)**: OpenStack `project` is the analog.
@@ -651,7 +664,7 @@ OS-specific additions are **small in number** because OpenStack is
 the prototype several prior cloud-specific items copied (Nova
 invented the two-axis state machine, the metadata service shape,
 the rebuild-in-place primitive). OpenStack's distinctiveness is
-*intra-cloud variance*, not new capability surface.
+_intra-cloud variance_, not new capability surface.
 
 - **(OS-1) Shared-secret in-VM auth** (restates HC-1 / OVH-1) — no
   in-VM cloud-signed identity. `auth.kind = "shared_secret"` is the

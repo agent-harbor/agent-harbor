@@ -118,7 +118,7 @@ review):
 2. IP-M1 "composes with" prose rewritten to "third independent
    surface"
 3. IP-M5 iteration field now states `≥1; integer 0 and string "0" both
-   rejected`
+rejected`
 4. IP-M0 decision (g) extended with `manager-harness` and `native`
    carve-out reasoning
 5. IP-M14 deliverable extended to banner both legacy single-pass
@@ -161,11 +161,11 @@ pattern. Observations worth feeding back into the prompt templates:
 
 4. **Same-finding-twice did not fire.** The executive_summary length
    was flagged in both review passes (~586 chars in iter 1, 157 chars
-   in iter 2). Since the iter-2 finding was a *new* finding (different
+   in iter 2). Since the iter-2 finding was a _new_ finding (different
    character count and different fix proposal) rather than a verbatim
    re-flag, the orchestrator did not treat it as a contested decision.
    The pattern's same-finding-twice rule should probably hash on the
-   *rule violated* rather than the *exact wording*; worth a follow-up
+   _rule violated_ rather than the _exact wording_; worth a follow-up
    refinement.
 
 5. **Two iterations was sufficient** for a milestone file of this
