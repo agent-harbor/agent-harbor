@@ -109,37 +109,102 @@ Executor enrolled successfully executor_id=ah-macos-tahoe-agent-harbor tenant_id
 vm-sessions/launch outcome vm_id=ah-macos-tahoe-agent-harbor status=ready
 ```
 
-## Known limitation — `ExecuteAgent` is not yet wired
+## SC7 — `ExecuteAgent` end-to-end dispatch
 
-The `vm-sessions/launch` handler returns `status="ready"` once the in-VM
-daemon's Hello is acked, but the launcher (`run_vm_task`) currently
-returns `Ok(())` immediately at that point. The host-side
-`QuicExecuteAgentDispatcher` is defined in
-`crates/ah-cli/src/agent/vm_provisioning.rs` but never instantiated:
+As of SC7 the `vm-sessions/launch` handler does NOT stop at
+`status="ready"`. Once the in-VM daemon enrolls, the host immediately
+dispatches an `ExecuteAgent` pull-RPC over the same QUIC connection
+into the in-VM `LocalServices::execute_agent`, which spawns the agent
+CLI (`/usr/local/bin/codex`), captures stdout/stderr, and ships the
+captured payload back. The CLI relays both streams to the user
+terminal and exits with the agent's exit code.
 
-- `executor_presence::ExecutorPresenceRegistry` records the row but
-  does not retain the `quinn::Connection` handle the access-point
-  established;
-- the in-VM `enrollment_pool::drive_connection` loop has a
-  `TODO(M15)` for the pull-RPC accept side, so even if the host had the
-  connection there would be no `serve_connection` listening;
-- `LocalServices::execute_agent` is the default `not_implemented`.
+On success you'll see the agent's reply land on the host's terminal
+and the launch handler emit a final `status="agent_exited"` in the
+JSON envelope. On a non-zero agent exit, the host CLI exits with the
+same code so shell-pipelines see the agent's verdict verbatim.
 
-What works end-to-end today: VM clone + boot + JWT redemption + mTLS
-QUIC handshake + Hello/HelloAck + session-ready response. What does NOT
-work today: actually invoking codex inside the VM and streaming its
-stdout back over QUIC.
+### Verified end-to-end log markers
 
-Until those three gaps land you can still manually verify the codex
-binary inside the running session VM:
+In the in-VM enrollment-daemon log
+(`/var/lib/ah/enrollment-daemon-internal.log`):
 
-```sh
-SESS=$(tart list 2>&1 | awk '/ah-macos-tahoe-agent-harbor-s-/{print $2; exit}')
-IP=$(tart ip "$SESS")
-sshpass -p admin ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-  admin@"$IP" '/usr/local/bin/codex --version'
-# expected: codex-cli 0.139.0
+```text
+pull-rpc-dispatcher: dispatching pull-RPC method=execute_agent
+in-vm-local-services: execute_agent: spawning agent agent=/usr/local/bin/codex …
+in-vm-local-services: agent process exited exit_code=… stdout_bytes=… stderr_bytes=…
 ```
+
+In the host server log:
+
+```text
+vm-sessions/launch: dispatching ExecuteAgent over QUIC vm_id=ah-macos-tahoe-agent-harbor
+vm-sessions/launch outcome vm_id=ah-macos-tahoe-agent-harbor status=agent_exited
+```
+
+### `OPENAI_API_KEY` forwarding
+
+The host-side env is NOT auto-forwarded into the VM — the in-VM
+LaunchDaemon environment is fixed by the LR3 enrollment bootstrap.
+For a smoke test that actually calls the OpenAI API, set the key on
+the running session VM directly (or bake it into the image at build
+time, but that's a security anti-pattern). Without a key, codex
+exits with its own "no API key" stderr and the host CLI exits with
+the same non-zero code; this is still a successful demo of the
+dispatch wiring (the agent process was spawned inside the VM and its
+stderr came back to the host).
+
+### `--cwd` and the `ah-enroll` user
+
+The in-VM `enrollment-daemon` LaunchDaemon runs as the dedicated
+`ah-enroll` system user (not as `admin`), so the agent process inherits
+that uid when spawned. `/Users/admin/agent-harbor` is owned by
+`admin:staff` with mode `0750` plus an ACL that excludes other users
+— `ah-enroll` cannot enter it.
+Pass `--cwd` only when the target directory is world-readable, or omit
+the flag entirely (the agent then inherits the daemon's CWD).
+Granting `ah-enroll` ACL access to `/Users/admin/agent-harbor` is the
+follow-up image change that lets the agent run inside the project
+checkout.
+
+The `ah-enroll` user has `$HOME=/var/empty` (the standard macOS
+system-account home). Agent CLIs that try to create state under
+`$HOME/.codex/`, `$HOME/.claude/` etc. fail with `Permission denied`
+until either (a) the image grows a dedicated home directory for
+`ah-enroll`, or (b) the dispatcher forwards `HOME` from the
+ExecuteAgent request. Either way the dispatch itself succeeds — the
+agent's stderr lands on the host terminal exactly as a real run would.
+
+### Verified end-to-end (June 2026)
+
+After the SC7 work landed, a smoke run with `--non-interactive` and
+no `--cwd` reached codex inside the VM and shipped its stderr back to
+the host:
+
+```
+$ ah codex --sandbox-type vm --vm-orchestrator tart \
+    --vm-name ah-macos-tahoe-agent-harbor \
+    --non-interactive --no-record "say hello"
+WARNING: proceeding, even though we could not create PATH aliases: Permission denied (os error 13)
+Codex couldn't start because its local database appears to be damaged.
+…
+Technical details:
+  Location: /var/empty/.codex/state_5.sqlite
+  Cause: failed to initialize state runtime at /var/empty/.codex: Permission denied (os error 13)
+$ echo $?
+1
+```
+
+The in-VM `/var/lib/ah/enrollment-daemon-internal.log` shows the
+matching dispatcher trace:
+
+```
+pull-rpc-dispatcher: dispatching pull-RPC method=execute_agent
+in-vm-local-services: execute_agent: spawning agent agent=/usr/local/bin/codex …
+in-vm-local-services: agent process exited exit_code=1 stdout_bytes=0 stderr_bytes=995
+```
+
+The host CLI prints the captured 995 bytes verbatim and exits 1.
 
 ## Troubleshooting
 

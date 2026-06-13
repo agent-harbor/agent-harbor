@@ -74,14 +74,32 @@ const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 /// PATH-prepends that directory. Falling through to the bare name lets
 /// operators drop a wrapper script onto PATH without rebuilding the
 /// image.
+///
+/// On the macOS LaunchDaemon path, the daemon inherits the system
+/// default `PATH=/usr/bin:/bin:/usr/sbin:/sbin` from launchd —
+/// `/usr/local/bin` is NOT included. We therefore probe the canonical
+/// `/usr/local/bin/<kind>` path explicitly before falling back to a
+/// bare name (which would rely on `Command::new` doing a `PATH` lookup
+/// the daemon can't satisfy by default).
 fn resolve_agent_binary(agent_kind: &str) -> String {
     // Defensive: strip any path components that may have slipped into
-    // the request — we only execute the basename to avoid spawning a
-    // path-traversed binary.
-    std::path::Path::new(agent_kind)
+    // the request — we only execute the basename (or the canonical
+    // installation path) to avoid spawning a path-traversed binary.
+    let basename = std::path::Path::new(agent_kind)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| agent_kind.to_string())
+        .unwrap_or_else(|| agent_kind.to_string());
+
+    // Try the canonical install path first (works for the SC5 image
+    // layout where every agent lives under /usr/local/bin/<kind>).
+    // When the path resolves we return it; otherwise fall through to
+    // the bare name so an operator who PATH-prepends a wrapper script
+    // still wins.
+    let canonical = format!("/usr/local/bin/{}", basename);
+    if std::path::Path::new(&canonical).exists() {
+        return canonical;
+    }
+    basename
 }
 
 /// Truncate `s` to the last `max_bytes` bytes on a UTF-8 char boundary.
