@@ -19,6 +19,9 @@ pub mod enrollment_pool;
 pub mod perm_setup;
 // M15 — executor-resident pull-RPC dispatcher.
 pub mod pull_rpc_dispatcher;
+// SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
+// dispatcher routes an `ExecuteAgent` request to it.
+pub mod in_vm_local_services;
 // LR1 — production ServiceActivator implementations.
 pub mod service_activator;
 

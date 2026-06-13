@@ -352,6 +352,14 @@ pub struct ExecutorPresenceRegistry {
     /// cancelled. `None` means "no activation attempt" — production
     /// wiring installs the same activator as `AppState::executor_activator`.
     activator: RwLock<Option<Arc<dyn crate::service_activator::ServiceActivator>>>,
+    /// SC7: live `quinn::Connection` handles for currently-enrolled
+    /// executors, indexed by `executor_id`. Populated by the
+    /// access-point's `handle_executor_connection` immediately after a
+    /// successful Hello/HelloAck handshake; consulted by REST handlers
+    /// (notably `POST /api/v1/vm-sessions/launch`) that want to dispatch
+    /// pull-RPC calls (e.g. `ExecuteAgent`) into the executor over the
+    /// existing QUIC channel.
+    connections: RwLock<HashMap<String, quinn::Connection>>,
 }
 
 impl ExecutorPresenceRegistry {
@@ -361,7 +369,38 @@ impl ExecutorPresenceRegistry {
             rows: RwLock::new(HashMap::new()),
             db: None,
             activator: RwLock::new(None),
+            connections: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// SC7: stash the live QUIC connection for `executor_id` so REST
+    /// handlers can dispatch pull-RPC calls against it. Replaces any
+    /// existing entry (a fresh Hello on the same executor_id supersedes
+    /// the prior connection). Called by the access point's
+    /// `handle_executor_connection` after a successful HelloAck.
+    pub async fn set_connection(&self, executor_id: &str, conn: quinn::Connection) {
+        self.connections.write().await.insert(executor_id.to_string(), conn);
+    }
+
+    /// SC7: drop the live QUIC connection for `executor_id` (on
+    /// disconnect / Goodbye). Called by the access point's
+    /// `handle_executor_connection` after the connection tear-down loop
+    /// exits.
+    pub async fn forget_connection(&self, executor_id: &str) {
+        self.connections.write().await.remove(executor_id);
+    }
+
+    /// SC7: look up the live QUIC connection for `executor_id`.
+    /// Returns `None` when no executor has registered with that id or
+    /// when its connection has already been forgotten. Callers should
+    /// also check the presence FSM via [`snapshot`] before using the
+    /// connection — the connection may still appear here briefly after
+    /// the peer has closed it.
+    ///
+    /// `quinn::Connection` is cheap to clone (refcounted handle), so
+    /// returning a clone is fine.
+    pub async fn get_connection(&self, executor_id: &str) -> Option<quinn::Connection> {
+        self.connections.read().await.get(executor_id).cloned()
     }
 
     pub fn with_database(mut self, db: Arc<Database>) -> Self {

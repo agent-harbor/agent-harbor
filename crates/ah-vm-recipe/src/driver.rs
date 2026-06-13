@@ -409,10 +409,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             let stderr = String::from_utf8_lossy(&outcome.stderr);
             if outcome.exit_code != 0 || opts.verbose {
                 if !stdout.is_empty() {
-                    eprintln!("--- stage '{}' stdout ---\n{}", stage.name, stdout);
+                    tracing::info!(stage = %stage.name, stdout = %stdout, "stage stdout");
                 }
                 if !stderr.is_empty() {
-                    eprintln!("--- stage '{}' stderr ---\n{}", stage.name, stderr);
+                    tracing::info!(stage = %stage.name, stderr = %stderr, "stage stderr");
                 }
             }
 

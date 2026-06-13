@@ -2754,9 +2754,14 @@ pub async fn handle_executor_connection(
     if let Some(presence_registry) = presence.as_ref() {
         let now = Instant::now();
         presence_registry.register(&executor_id, &executor_id, now).await;
+        // SC7: stash the live `quinn::Connection` so REST handlers
+        // (notably `POST /api/v1/vm-sessions/launch`) can dispatch
+        // pull-RPC calls (e.g. `ExecuteAgent`) into the in-VM daemon
+        // without having to re-establish a QUIC connection.
+        presence_registry.set_connection(&executor_id, connection.clone()).await;
         debug!(
             executor_id = %executor_id,
-            "Mirrored executor into REST ExecutorPresenceRegistry"
+            "Mirrored executor into REST ExecutorPresenceRegistry (with connection)"
         );
     }
 
@@ -2900,6 +2905,11 @@ pub async fn handle_executor_connection(
     // immediately.
     if let Some(presence_registry) = presence.as_ref() {
         presence_registry.forget(&executor_id).await;
+        // SC7: also forget the live QUIC connection. The connection
+        // itself has already torn down by the time we get here, but
+        // we still want to drop the registry's reference so subsequent
+        // `get_connection` calls return `None`.
+        presence_registry.forget_connection(&executor_id).await;
     }
 
     // M8.d wire-up: clear the executor's persisted feature inventory
