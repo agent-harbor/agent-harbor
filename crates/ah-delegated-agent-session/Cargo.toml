@@ -62,5 +62,11 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
+
+# Wave F production sandbox provisioner shells out to bwrap on
+# Linux hosts.  Built unconditionally on Linux; non-Linux callers
+# simply never construct LinuxBwrapSandboxProvisioner.
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-sandbox-linux = { workspace = true }
 # Lifecycle integration test opens an on-disk sqlite database via
 # ah-local-db; that dependency is already in `[dependencies]`.

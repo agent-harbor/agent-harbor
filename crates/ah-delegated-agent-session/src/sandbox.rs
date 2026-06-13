@@ -161,6 +161,127 @@ pub(crate) fn encode_handle(handle: &SandboxHandle) -> Result<Vec<u8>, SandboxEr
         .map_err(|e| SandboxError::new(format!("encode SandboxHandle as JSON: {e}")))
 }
 
+// ---------------------------------------------------------------------
+// Production bwrap-backed provisioner (Linux only).
+// ---------------------------------------------------------------------
+
+/// Production [`SandboxProvisioner`] for Linux hosts.
+///
+/// Wraps an [`ah_sandbox_linux::BwrapSandboxProvider`] and translates
+/// `sandbox_profile_id` strings into [`SandboxPolicy`] payloads.  Wave
+/// F ships two hard-coded profiles:
+///
+/// - `"default-tight"` — no network egress, the workspace mounted
+///   read-write, everything else read-only.  This is the default for
+///   a delegated agent without a curated egress allowlist.
+/// - `"mastodon-egress"` — network egress allowlist containing
+///   `"mastodon.social"`, workspace read-write.  Used by the
+///   Mastodon-channel agents the Phase F integration suite ships.
+///
+/// Once the production sandbox-profile catalog (Phase F.1 §"Sandbox
+/// profile") lands, the constructor will take a profile resolver
+/// instead of hard-coding the two profiles inline; the trait surface
+/// the [`SessionManager`](crate::SessionManager) depends on does not
+/// change.
+///
+/// The provisioner stores no per-session state on disk — the
+/// `bwrap` process is short-lived (one per
+/// `BwrapSandboxProvider::execute_in_sandbox` call) and the
+/// per-session workspace is owned by the
+/// [`Materializer`](ah_delegated_agent_workspace::Materializer).
+/// `teardown()` is therefore mostly bookkeeping: we record that the
+/// handle was retired and return `Ok(())` on every subsequent call
+/// for the same id (idempotency).
+#[cfg(target_os = "linux")]
+pub struct LinuxBwrapSandboxProvisioner {
+    bwrap: std::sync::Arc<ah_sandbox_linux::BwrapSandboxProvider>,
+    handles_retired: Mutex<std::collections::BTreeSet<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxBwrapSandboxProvisioner {
+    /// Construct a new provisioner wrapping the supplied bwrap
+    /// provider.
+    pub fn new(bwrap: std::sync::Arc<ah_sandbox_linux::BwrapSandboxProvider>) -> Self {
+        Self {
+            bwrap,
+            handles_retired: Mutex::new(std::collections::BTreeSet::new()),
+        }
+    }
+
+    /// Borrow the underlying bwrap provider — useful for callers
+    /// that want to run a command inside the same sandbox after
+    /// provisioning (e.g. the F.13 verification tests).
+    pub fn bwrap(&self) -> &ah_sandbox_linux::BwrapSandboxProvider {
+        &self.bwrap
+    }
+
+    /// Resolve a `sandbox_profile_id` into a
+    /// [`SandboxPolicy`](ah_sandbox_linux::SandboxPolicy).  Public
+    /// so tests can drive the provider directly with the same
+    /// policy shape the provisioner would synthesize.
+    pub fn policy_for_profile(
+        profile_id: &str,
+        workspace_root: &std::path::Path,
+    ) -> Result<ah_sandbox_linux::SandboxPolicy, SandboxError> {
+        use ah_sandbox_linux::SandboxPolicy;
+        match profile_id {
+            "default-tight" => Ok(SandboxPolicy {
+                read_write_paths: vec![workspace_root.to_path_buf()],
+                read_only_paths_extra: Vec::new(),
+                // Empty allowlist => no name resolves, --unshare-net
+                // is set.
+                network_egress_allowlist: Some(Vec::new()),
+            }),
+            "mastodon-egress" => Ok(SandboxPolicy {
+                read_write_paths: vec![workspace_root.to_path_buf()],
+                read_only_paths_extra: Vec::new(),
+                network_egress_allowlist: Some(vec!["mastodon.social".into()]),
+            }),
+            other => Err(SandboxError::new(format!(
+                "unknown sandbox profile id: {other:?} (Wave F supports \"default-tight\" + \"mastodon-egress\")"
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl SandboxProvisioner for LinuxBwrapSandboxProvisioner {
+    async fn provision(
+        &self,
+        sandbox_profile_id: &str,
+        workspace: &MaterializedWorkspace,
+    ) -> Result<SandboxHandle, SandboxError> {
+        // Validate the profile up front: an unknown profile id must
+        // surface as a `SandboxError`, not as a "command failed"
+        // burial inside the first `execute_in_sandbox` call.
+        let _policy = Self::policy_for_profile(sandbox_profile_id, &workspace.root)?;
+
+        // We deliberately do NOT spawn a long-lived sandbox process
+        // here: bwrap sandboxes are per-command, and the session
+        // runtime will call `execute_in_sandbox` (via the provider
+        // borrowed through `bwrap()`) for every step of the
+        // delegated-agent loop.  The handle's `kind` tag records
+        // the resolved profile so callers downstream can identify
+        // the policy.
+        let id = uuid::Uuid::now_v7().to_string();
+        Ok(SandboxHandle {
+            id,
+            workspace_path: workspace.root.clone(),
+            kind: format!("linux-bwrap:{sandbox_profile_id}"),
+        })
+    }
+
+    async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        // Idempotent: a repeat teardown for the same handle returns
+        // Ok(()).  Per the trait contract.
+        let mut retired = self.handles_retired.lock().unwrap();
+        retired.insert(handle.id.clone());
+        Ok(())
+    }
+}
+
 /// Decode a [`SandboxHandle`] from JSON bytes (the inverse of
 /// [`encode_handle`]).
 pub(crate) fn decode_handle(bytes: &[u8]) -> Result<SandboxHandle, SandboxError> {

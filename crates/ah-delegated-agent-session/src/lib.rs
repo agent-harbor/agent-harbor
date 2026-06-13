@@ -103,6 +103,8 @@ pub use quota_gate::{
     per_target_day_bucket_key,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper, reap_idle_sessions};
+#[cfg(target_os = "linux")]
+pub use sandbox::LinuxBwrapSandboxProvisioner;
 pub use sandbox::{
     ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
     TeardownCall,
