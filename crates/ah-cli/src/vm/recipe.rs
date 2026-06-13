@@ -259,9 +259,24 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         Some(p) => p.clone(),
         None => discover_recipe(start_dir)?,
     };
+    // `recipe_root` is the directory that stage scripts, `host = "."`
+    // shares, and `cache_key_inputs` globs are resolved against. Per
+    // spec §"Recipe discovery rules" the canonical recipe location is
+    // `<project_root>/.ah/vm-recipe.toml`; when that's where we found
+    // the recipe, the relevant root is the `.ah/` parent — not `.ah/`
+    // itself (otherwise `script = "scripts/..."` would resolve to
+    // `.ah/scripts/...` which doesn't exist). For ad-hoc recipes
+    // outside an `.ah/` directory we fall back to the recipe's
+    // immediate parent.
     let recipe_root = recipe_path
         .parent()
-        .map(Path::to_path_buf)
+        .map(|parent| {
+            if parent.file_name().and_then(|n| n.to_str()) == Some(".ah") {
+                parent.parent().map(Path::to_path_buf).unwrap_or_else(|| parent.to_path_buf())
+            } else {
+                parent.to_path_buf()
+            }
+        })
         .unwrap_or_else(|| PathBuf::from("."));
     let recipe_bytes = std::fs::read(&recipe_path)
         .with_context(|| format!("read recipe {}", recipe_path.display()))?;
@@ -557,10 +572,10 @@ tags = ["latest"]
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
-        write_file(
-            &root.join(".ah").join("first.sh"),
-            "#!/bin/sh\necho first\n",
-        );
+        // With the canonical `.ah/vm-recipe.toml` layout, `script =
+        // "first.sh"` resolves against the project root (the parent
+        // of `.ah/`), not against `.ah/` itself.
+        write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
 
         let mock = Arc::new(MockOrchestrator::new());
         let args = VmBuildArgs {
