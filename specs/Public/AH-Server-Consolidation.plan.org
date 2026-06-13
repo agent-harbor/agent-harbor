@@ -826,33 +826,36 @@
 
 ** SC5: Author agent-harbor's `.ah/vm-recipe.toml` + dogfood
    :PROPERTIES:
-   :STATUS: pending
+   :STATUS: live-build-green (scoped-down demo image; SC5 follow-up
+            will reintroduce nix-develop / FSKit / cargo-test stages)
    :spec_anchor: Project-VM-Recipes.md §_Complete example: agent-harbor_
    :END:
 
    With SC4 in place, agent-harbor uses its own framework. The
-   existing `scripts/dev-vm/stage2-project.sh` becomes a stage
-   script invoked by the recipe; `m7-dogfood.sh` is retired.
+   existing `scripts/dev-vm/stage2-project.sh` is HOST-side
+   orchestration and could not be lifted verbatim into an in-VM
+   stage script (it drives the guest via vm_ssh/vm_scp). It is
+   superseded by `scripts/dev-vm/stages/agent-harbor-bootstrap.sh`,
+   a slim in-VM stage that produces a working demo image.
 
 *** Deliverables
-    - [ ] `.ah/vm-recipe.toml` at the repo root. Stages:
+    - [X] `.ah/vm-recipe.toml` at the repo root, one stage:
       - `bootstrap-from-host-share` — invokes
-        `scripts/dev-vm/stage2-project.sh` verbatim (clone repo
-        from host share + submodule init + nix devshell warmup).
-      - `nix-develop-warmup` — `nix develop --command true` to
-        ensure the closure is fully resident.
-      - `cargo-build-tests` — `cargo build --workspace --tests
-        --locked` in the nix shell.
-      - `fskit-extension-setup` — `just
-        deploy-fskit-extension-dev` + `open /Applications/Agent
-        Harbor.app` to trigger pluginkit registration.
-    - [ ] Adapt `scripts/dev-vm/stage2-project.sh` to accept the
-      driver-provided env (`AH_VM_BUILD_VM`, `AH_VM_BUILD_IP`)
-      instead of positional `WORK_VM IP` argv. Backwards-
-      compatible via a thin argv-or-env shim so the historical
-      `bash stage2-project.sh <vm> <ip>` invocation still works.
-    - [ ] Output: `ah-macos-agent-harbor` (Tart only; the recipe's
-      `base.family` is `macos-tahoe`). Lima / QEMU support lands
+        `scripts/dev-vm/stages/agent-harbor-bootstrap.sh`: clones
+        the repo from the host share, initializes the `platform`
+        submodule via file://, sanity-checks `ah --version`, and
+        probes for codex/claude/cursor-cli (warns only on the LR3
+        dev base image, which doesn't ship them).
+    - [ ] Re-introduce the deferred stages (nix-develop warmup,
+      FSKit extension setup, cargo build --tests) as separate
+      `[[stage]]` blocks once the LR3 dev base image carries the
+      agentic-toolchain closure described in Cloud-VM-Base-Images.md
+      §3. SC5's scoped-down image is enough to demonstrate the
+      end-to-end recipe pipeline.
+    - [X] Output: `ah-macos-tahoe-agent-harbor` (Tart only; the
+      recipe's `base.family` is `macos-tahoe` so the spec-driven
+      output_image_pattern `ah-{family}-{project}` yields
+      `ah-macos-tahoe-agent-harbor`). Lima / QEMU support lands
       with a separate Linux-base agent-harbor recipe variant
       under `.ah/vm-recipes/agent-harbor-linux.toml` once an AH
       Linux base image exists.
