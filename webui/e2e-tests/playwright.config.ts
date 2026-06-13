@@ -177,6 +177,7 @@ export default defineConfig({
         '**/complete-rest-m17-custom-form-feedback.spec.ts',
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
+        '**/scheduled-tasks-dashboard.spec.ts',
       ],
     },
     {

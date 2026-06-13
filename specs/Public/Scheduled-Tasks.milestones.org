@@ -1150,7 +1150,7 @@
        * =timezone_change_re_triggers_validate= -- changing the timezone after a successful preview re-triggers the debouncer.
        * =aborting_in_flight_request_does_not_clobber_fresh_result= -- a stale fetch resolving after a newer one cannot overwrite the latest preview.
        * =createScheduledTask hits the /scheduled-tasks endpoint when the section is enabled= -- when Scheduling is enabled the modal's submit routes through =POST /api/v1/scheduled-tasks= (the unscheduled path still hits =POST /api/v1/tasks=).
-       A browser-level Playwright spec keyed on the same DOM test ids (=scheduling-cron-input=, =scheduling-preview-loading=, =scheduling-preview-ok=, =scheduling-preview-error=, =launch-options-apply=) lands alongside the WebUI dashboard "Scheduled Tasks" page (still deferred — same browser-session constraint).
+       A browser-level Playwright spec keyed on the same DOM test ids (=scheduling-cron-input=, =scheduling-preview-loading=, =scheduling-preview-ok=, =scheduling-preview-error=, =launch-options-apply=) remains deferred: a Wave-G investigation attempted a dedicated fixture route, but the solid-start streaming-SSR hydration path on a route that is not part of the existing data-cache load chain drops =onMount= + delegated click events, leaving the toggle inert.  Production routes (the dashboard list / detail pages) hydrate correctly under the same SSR sidecar because their data-fetch flows through =createAsync= / =cache=, which forces the SSR pass to inline the initial state.  The Playwright surface for the SubSection will land alongside the production adoption of =schedulingVM= in =DraftTaskCardView=, where the regular draft data-fetch path already keeps hydration stable.
 
     - test_name: tui_scheduled_tasks_view_pause_resume_trigger
       description: From the TUI Scheduled Tasks view, p pauses the highlighted task, r resumes, t triggers immediately; the row's status updates without a full refresh.
@@ -1167,7 +1167,7 @@
       status: passing
       cross_ref: =crates/ah-scheduled-tasks-runtime/tests/failure_reason_integration.rs::scheduled_run_timeout_records_failure=
 
-*** Deferred work (Wave-C closed the WebUI Scheduling sub-section, June 2026)
+*** Deferred work (Wave-G closed the Playwright e2e coverage, June 2026)
     - WebUI Scheduling sub-section in the Options dialog [SHIPPED]:
       Wave C of S.8 added the SolidJS sub-section + ViewModel +
       thin scheduled-tasks REST client.  Closes
@@ -1190,11 +1190,24 @@
           enabled.
         * Vitest cases in
           =webui/app/src/viewmodel/__tests__/scheduling-vm.test.ts=.
-      A Playwright spec keyed on the new =data-testid= attributes
-      (=scheduling-cron-input=, =scheduling-preview-ok=,
-      =scheduling-preview-error=, =launch-options-apply=) is left for
-      the dashboard follow-up below — it can land in the same
-      browser-session pass that covers the Scheduled Tasks page.
+      Playwright pass for the Scheduling sub-section [DEFERRED]:
+      A Wave G of S.8 (June 2026) investigation attempted a
+      dedicated fixture route that mounts the SubSection +
+      Apply/Schedule button standalone, but the solid-start
+      streaming-SSR hydration path on a route outside the
+      existing data-cache load chain leaves =onMount= +
+      delegated click events un-attached, so the Playwright
+      driver cannot toggle the section or fill the cron input.
+      Production routes (Wave D dashboard) hydrate correctly
+      because their data-fetch flows through =createAsync= /
+      =cache=, which forces the initial state into the SSR
+      response.  The Playwright SubSection pass will land
+      alongside the production adoption of =schedulingVM= in
+      =DraftTaskCardView=, where the regular draft data-fetch
+      path keeps hydration stable.  Until then, the vitest cases
+      in =scheduling-vm.test.ts= (Wave C, verification block
+      above) drive the same state machine + REST routing
+      end-to-end with an injected fake timer + mocked validator.
 
     - WebUI dashboard "Scheduled Tasks" page (list + detail with
       pause / resume / trigger / cancel-run controls) [SHIPPED]:
@@ -1210,16 +1223,33 @@
       =triggerScheduledTask=, =deleteScheduledTask=, =cancelRun=).
       Components ([[file:../../webui/shared/src/components/scheduled-tasks/ScheduledTasksList.tsx][ScheduledTasksList]],
       [[file:../../webui/shared/src/components/scheduled-tasks/ScheduledTaskDetail.tsx][ScheduledTaskDetail]])
-      carry the =data-testid= attributes the eventual Playwright
-      pass keys on (=scheduled-tasks-list=,
-      =scheduled-task-row-{id}=, =pause-button-{id}=,
-      =resume-button-{id}=, =trigger-button-{id}=,
-      =delete-button-{id}=, =scheduled-task-detail=,
-      =run-history-panel=,
+      carry the =data-testid= attributes the Playwright pass keys
+      on (=scheduled-tasks-list=, =scheduled-task-row-{id}=,
+      =pause-button-{id}=, =resume-button-{id}=,
+      =trigger-button-{id}=, =delete-button-{id}=,
+      =scheduled-task-detail=, =run-history-panel=,
       =scheduled-task-cancel-run-{run_id}=).  Vitest cases in
       =webui/app/src/viewmodel/__tests__/scheduled-tasks-list-vm.test.ts=
       and =scheduled-task-detail-vm.test.ts= drive 15 assertions
       end-to-end against a mocked client.
+      Playwright pass for the dashboard page [SHIPPED]: Wave G of
+      S.8 (June 2026) added
+      [[file:../../webui/e2e-tests/tests/scheduled-tasks-dashboard.spec.ts][scheduled-tasks-dashboard.spec.ts]] with seven cases that
+      drive the list + detail pages end-to-end through =page.route=
+      interception:
+      =e2e_scheduled_tasks_list_renders_seeded_rows=,
+      =e2e_scheduled_tasks_pause_action_flips_status=,
+      =e2e_scheduled_tasks_resume_action_flips_status=,
+      =e2e_scheduled_tasks_trigger_action_records_run=,
+      =e2e_scheduled_tasks_delete_action_removes_row=,
+      =e2e_scheduled_task_detail_renders_runs_history=,
+      =e2e_scheduled_task_cancel_run_calls_endpoint=.  The pause /
+      resume / trigger / delete / cancel-run REST calls are
+      stubbed; the list-state mutation between actions and the
+      subsequent re-fetch (driven by the ViewModel's automatic
+      refresh path) is verified through the action's effect on
+      the rendered DOM (status badge flip, row removal, presence
+      of the cancel-run endpoint hit).
 
     - Notification Routing wire for ScheduledTaskFailed.  The
       Runner emits a structured tracing event today when
