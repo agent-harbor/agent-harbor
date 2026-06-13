@@ -1,0 +1,117 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# .ah/vm-recipe.toml — agent-harbor's own Layer-3 dogfood image recipe.
+#
+# Consumed by `ah vm build` (SC4) to produce `ah-macos-agent-harbor` on
+# top of the AH base image. See
+# `specs/Public/Project-VM-Recipes.md §"Complete example: agent-harbor"`
+# for the authoritative shape — this file is the live application of
+# that example to the real repo.
+#
+# Layer model:
+#   Layer 1 (upstream cloud base, cirruslabs golden) →
+#   Layer 2 (AH base image: ah-test-runner-macos-v2 today, ah-macos-tahoe
+#            once the released base image lands) →
+#   Layer 3 (THIS recipe's output: ah-macos-agent-harbor) →
+#   Layer 4 (per-commit starting points; out of scope for SC5).
+
+[recipe]
+name = "agent-harbor"
+description = "Agent Harbor dogfood image: Nix devshell + FSKit ext + pre-built test binaries on top of the AH base"
+output_image_pattern = "ah-{family}-{project}"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+# Use the LR3 dev base image as the parent. In a future release this
+# becomes the released AH base image (`ah-macos-tahoe`); for now we
+# layer on top of the dev image produced by
+# scripts/dev-vm/build-tart-image.sh.
+image = "ah-test-runner-macos-v2"
+family = "macos-tahoe"
+min_ah_version = "1.6.0"
+
+# Stage 1 — clone the repo from the host share, warm `nix develop`,
+# build + sign the FSKit extension, register it with pluginkit, populate
+# the workspace's test helper binaries, and verify everything landed.
+# This is exactly what scripts/dev-vm/stage2-project.sh does today.
+[[stage]]
+name = "bootstrap-from-host-share"
+script = "scripts/dev-vm/stage2-project.sh"
+user = "admin"
+only_if = "platform == \"macos\""
+timeout_secs = 7200
+
+# Cache-key inputs MUST appear before any sub-table (env / secret /
+# host_file / share) so the strict-TOML reader attaches them to the
+# enclosing [[stage]], not to the most recent sub-table.
+#
+# Helpers `source`d by stage2-project.sh (scripts/dev-vm/lib/**) are
+# listed transitively per the spec's "Transitive script dependencies"
+# rule — without them, edits to vm-exec.sh would silently reuse a
+# stale image's cache key.
+cache_key_inputs = [
+  "flake.lock",
+  "flake.nix",
+  "Cargo.lock",
+  "yarn.lock",
+  "scripts/dev-vm/stage2-project.sh",
+  "scripts/dev-vm/lib/**",
+  "crates/agentfs-fskit-extension/**",
+]
+
+[stage.env]
+APPLE_DEVELOPMENT_TEAM = "22N368X833"
+APPLE_PROVISIONING_PROFILE = "Agent_Harbor_Development"
+
+# Codesign-shim env: read from the developer's shell so the literal
+# values never land in the recipe (and never bake into the image).
+# `optional = true` lets CI and first-time users run the recipe without
+# Apple codesign creds set; stage2-project.sh's deploy step degrades
+# gracefully when the codesign-shim variables are absent.
+[[stage.secret]]
+host_env = "CODESIGN_IDENTITY"
+expose_as = "CODESIGN_IDENTITY"
+optional = true
+
+[[stage.secret]]
+host_env = "CSC_NAME"
+expose_as = "CSC_NAME"
+optional = true
+
+[[stage.secret]]
+host_file = "~/.ah-codesign-p12-password"
+expose_as = "AH_CODESIGN_P12_PASSWORD"
+optional = true
+
+# The Apple developer .p12 cert blob: scp'd into the per-stage tempdir
+# at /tmp/apple-dev.p12, mode 0600, removed when the stage exits.
+# Stage 1 (FSKit extension deploy) reads it through the codesign-shim.
+# The `${AH_CODESIGN_P12}` substitution resolves to the host path the
+# developer set in their shell env (see `just user-setup`).
+# `optional = true` lets contributors and CI run the recipe without
+# Apple signing creds (the unsigned dev image is still useful for
+# everything except FSKit extension activation).
+[[stage.host_file]]
+source = "${AH_CODESIGN_P12}"
+dest = "/tmp/apple-dev.p12"
+mode = "0600"
+optional = true
+
+# Mount the host's repo root inside the VM. Stage 1 reads from the
+# mount point (Tart: `/Volumes/My Shared Files/host-ah`) to clone the
+# repo into ~/agent-harbor and to fetch the private `platform`
+# submodule without needing in-VM github.com credentials.
+[[stage.share]]
+host = "."
+tag = "host-ah"
+mode = "ro"
+
+[output]
+# `dirty` tag tracks builds against an unclean working tree; `latest`
+# tracks green builds. Retention keeps the last 3 revisions per tag.
+tags = ["dirty", "latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 60

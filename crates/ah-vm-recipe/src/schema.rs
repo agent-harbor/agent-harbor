@@ -190,6 +190,16 @@ pub struct StageHostFile {
     /// chmod octal applied to the destination after scp. Default `"0600"`.
     #[serde(default = "default_mode")]
     pub mode: String,
+
+    /// When `true`, a missing or unresolvable `source` is silently
+    /// skipped rather than aborting the build. Mirrors the
+    /// `[[stage.secret]].optional` semantics for blob inputs (e.g. an
+    /// Apple `.p12` cert that may not exist on a contributor's machine).
+    /// When the source resolves but the file is unreadable the driver
+    /// still aborts — `optional` only covers "the operator chose not
+    /// to set this up", not "the file is broken".
+    #[serde(default)]
+    pub optional: bool,
 }
 
 fn default_mode() -> String {

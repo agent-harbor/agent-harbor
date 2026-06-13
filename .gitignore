@@ -229,7 +229,14 @@ out/
 # definition in specs/Public/Glossary.md).  The new default config
 # from `FsConfig::for_workspace` puts HostFs upper-layer writes
 # under `<workspace>/.ah/backstore/`.
-.ah/
+#
+# Ignore the contents of .ah/ (backstore, runtime state) but keep the
+# Project VM recipe — `.ah/vm-recipe.toml` is the AH-managed Layer-3
+# build descriptor (see specs/Public/Project-VM-Recipes.md) and MUST
+# be checked in.
+.ah/*
+!.ah/vm-recipe.toml
+!.ah/vm-recipes/
 
 # Packages for third-party agent evals
 .venv-evals

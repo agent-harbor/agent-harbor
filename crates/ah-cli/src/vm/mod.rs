@@ -418,8 +418,11 @@ fn pick_primary_for_recipe(
     // only exercises Tart in production; everywhere else we surface a
     // clear `NotAvailable` error from the driver.
     let id = target.id();
+    // The Tart backend's `id()` is `"tart-macos"` (or `"tart-linux-arm"`),
+    // not the spec-level family name `"tart"`. Match on the prefix so the
+    // recipe driver works whichever guest variant the auto-detect picked.
     let arc: Arc<dyn VmOrchestrator> = match id {
-        "tart" => Arc::new(
+        "tart" | "tart-macos" | "tart-linux-arm" => Arc::new(
             ah_vm::backends::tart::TartOrchestrator::new_macos()
                 .context("re-init tart orchestrator")?,
         ),

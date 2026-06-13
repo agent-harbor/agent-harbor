@@ -68,8 +68,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ah_cloud_bootstrap::{BootstrapPayload, stage_tart_bootstrap, tart_mount_argv};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
-    VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmMountMode,
+    VmOrchestrator, VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -164,6 +164,12 @@ pub struct TartOrchestrator {
     /// `tart run`. Surfaced for tests so they can assert on the wire
     /// command without booting a VM.
     bootstrap_argv: Mutex<HashMap<String, String>>,
+    /// VM name → user-declared `--dir <tag>:<host_path>:<mode>` fragments
+    /// captured at `create_vm` time and attached to `tart run` in
+    /// `run_tart_vm_in_background`. Populated from `VmCreateOptions.mounts`
+    /// so SC4 `[[stage.share]]` works on Tart. See
+    /// `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`.
+    user_mount_argv: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl TartOrchestrator {
@@ -214,6 +220,7 @@ impl TartOrchestrator {
             bootstrap_stage_parent: Mutex::new(std::env::temp_dir()),
             bootstrap_share_dirs: Mutex::new(HashMap::new()),
             bootstrap_argv: Mutex::new(HashMap::new()),
+            user_mount_argv: Mutex::new(HashMap::new()),
         })
     }
 
@@ -249,6 +256,7 @@ impl TartOrchestrator {
             bootstrap_stage_parent: Mutex::new(std::env::temp_dir()),
             bootstrap_share_dirs: Mutex::new(HashMap::new()),
             bootstrap_argv: Mutex::new(HashMap::new()),
+            user_mount_argv: Mutex::new(HashMap::new()),
         }
     }
 
@@ -409,6 +417,17 @@ impl TartOrchestrator {
             // `ah-bootstrap` and mount point `/Volumes/My Shared
             // Files/ah-bootstrap/`.
             cmd.arg(format!("ah-bootstrap:{}:ro", dir.display()));
+        }
+        // SC4 [[stage.share]] fragments captured during `create_vm` — one
+        // `--dir tag:host:mode` flag per declared user mount. See
+        // `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`.
+        if let Ok(map) = self.user_mount_argv.lock() {
+            if let Some(frags) = map.get(name) {
+                for frag in frags {
+                    cmd.arg("--dir");
+                    cmd.arg(frag);
+                }
+            }
         }
         cmd.arg(name);
         let child = cmd
@@ -652,13 +671,47 @@ impl VmOrchestrator for TartOrchestrator {
         }
         // The image field is interpreted as the OCI reference of the
         // golden. If empty/default, use the backend's configured golden.
+        // Treat the image as an alias if it's already in the local Tart
+        // store — `tart pull` would error on a non-OCI alias, so we
+        // probe the local list first and only pull on a miss. This lets
+        // recipes name an Ah-built local image (e.g. `ah-test-runner-macos-v2`)
+        // without requiring a remote pull.
         let golden = if opts.image.is_empty() {
             self.golden_image()
         } else {
             opts.image.to_string()
         };
-        self.pull_tart_image(&golden)?;
+        let local_hit = existing.iter().any(|v| v == &golden);
+        if !local_hit {
+            self.pull_tart_image(&golden)?;
+        }
         self.clone_tart_vm(&golden, &name)?;
+
+        // Capture user-declared shares (SC4 [[stage.share]]) so the
+        // start path attaches them as `--dir tag:host:mode`. Tart's
+        // virtio-fs share host path must exist; we surface a clear
+        // error if it doesn't rather than letting `tart run` fail
+        // opaquely.
+        if !opts.mounts.is_empty() {
+            let mut fragments: Vec<String> = Vec::with_capacity(opts.mounts.len());
+            for m in &opts.mounts {
+                let host_str = m.host_path.to_string_lossy().into_owned();
+                if !m.host_path.exists() {
+                    return Err(VmError::OperationFailed(format!(
+                        "tart share '{}' host path not found: {}",
+                        m.name, host_str
+                    )));
+                }
+                let mode = match m.mode {
+                    VmMountMode::ReadOnly => "ro",
+                    VmMountMode::ReadWrite => "rw",
+                };
+                fragments.push(format!("{}:{}:{}", m.name, host_str, mode));
+            }
+            if let Ok(mut map) = self.user_mount_argv.lock() {
+                map.insert(name.clone(), fragments);
+            }
+        }
         Ok(name)
     }
 
@@ -714,6 +767,9 @@ impl VmOrchestrator for TartOrchestrator {
         }
         if let Ok(mut argv) = self.bootstrap_argv.lock() {
             argv.remove(vm);
+        }
+        if let Ok(mut um) = self.user_mount_argv.lock() {
+            um.remove(vm);
         }
         Ok(())
     }
@@ -993,6 +1049,67 @@ impl VmOrchestrator for TartOrchestrator {
             .into_iter()
             .filter_map(|v| v.strip_prefix(&prefix).map(|s| s.to_string()))
             .collect())
+    }
+
+    // -----------------------------------------------------------------------
+    // SC4 Project VM Recipes extension hooks
+    //
+    // Implements `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`
+    // for the Tart row of the backend table (Tart = FULL).
+    // -----------------------------------------------------------------------
+
+    fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
+        // Per the spec table: "Tart: `tart stop` (clean) then the stopped VM
+        // is itself the image". We `tart clone <vm> <image_name>` so the
+        // working-VM name (with the build timestamp) remains queryable for
+        // debugging, while a clean alias points at the finalized content.
+        // If a previous image with `image_name` is in the way, replace it
+        // (matches Tart's own `tart push --replace` semantics).
+        let existing = self.list_tart_vms();
+        if existing.iter().any(|v| v == image_name) {
+            self.delete_tart_vm(image_name);
+        }
+        self.clone_tart_vm(vm, image_name)?;
+        // The working VM is now redundant — drop it so the user's
+        // `tart list` doesn't accumulate `*-build-<ts>` litter. Matches
+        // the spec's "Finalize: Tart `tart stop` (clean) then the stopped
+        // VM is itself the image" — we elevate `clone+delete` to give the
+        // same end state while preserving the spec'd image name.
+        self.delete_tart_vm(vm);
+        if let Ok(mut ips) = self.ephemeral_ips.lock() {
+            ips.remove(vm);
+        }
+        if let Ok(mut pids) = self.ephemeral_pids.lock() {
+            pids.remove(vm);
+        }
+        if let Ok(mut um) = self.user_mount_argv.lock() {
+            um.remove(vm);
+        }
+        Ok(image_name.to_string())
+    }
+
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        // `tart` doesn't expose a public content-digest subcommand, but
+        // the local VM bundle's config + disk are addressable on disk.
+        // Until a richer API lands, surface the image's manifest path or
+        // — failing that — fall back to the alias string itself. The
+        // `RecipeDriver` (see `crates/ah-vm-recipe/src/driver.rs`) tolerates
+        // `NotAvailable` here and uses the alias string as the cache-key
+        // contributor, so we surface a NotAvailable for unknown aliases
+        // and a stable string for known ones. This keeps the cache key
+        // sensitive to "is this image present?" without misleadingly
+        // claiming content-addressability.
+        let present = self.list_tart_vms().iter().any(|v| v == image);
+        if present {
+            // Stable alias-derived label until `tart` exposes a content
+            // digest subcommand. Marking it `tart-alias:<image>` (vs the
+            // bare image name) keeps the cache-key composition explicit
+            // about the trust level and is distinguishable from a real
+            // content digest in build reports.
+            Ok(format!("tart-alias:{image}"))
+        } else {
+            Err(VmError::NotFound(image.to_string()))
+        }
     }
 }
 

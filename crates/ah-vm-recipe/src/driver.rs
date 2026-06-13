@@ -273,6 +273,15 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 let src = match resolve_env_path(&hf.source) {
                     Some(p) => p,
                     None => {
+                        if hf.optional {
+                            // Operator chose not to set up the env var
+                            // that drives this host_file's source path
+                            // (e.g. the Apple codesign .p12 on a
+                            // contributor machine with no Apple Dev
+                            // account). Skip silently so the recipe
+                            // still runs without dropping the blob.
+                            continue;
+                        }
                         return Err(anyhow::anyhow!(
                             "stage '{}': host_file source '{}' has unresolved ${{VAR}} substitution",
                             stage.name,
@@ -280,6 +289,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         ));
                     }
                 };
+                if hf.optional && !src.exists() {
+                    // Optional + resolvable but the file doesn't exist —
+                    // same "operator chose not to set this up" path.
+                    continue;
+                }
                 self.orch
                     .copy_to_vm(&vm_id, &src, &hf.dest)
                     .map_err(|e| anyhow::anyhow!("stage '{}': scp host_file: {e}", stage.name))?;
