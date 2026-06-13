@@ -19,6 +19,14 @@
 
 set -euo pipefail
 
+# Tart's non-interactive ssh exec lands with the bare default macOS
+# PATH `/usr/bin:/bin:/usr/sbin:/sbin` — /usr/local/bin (where the AH
+# base image installs `ah` per Cloud-VM-Base-Images.md §3 and where
+# the agentic toolchain symlinks live) is NOT on it. Prepend it so
+# `command -v ah` / `command -v codex` works without callers having
+# to set PATH themselves.
+export PATH="/usr/local/bin:$PATH"
+
 SHARE="/Volumes/My Shared Files/host-ah"
 REPO_DIR="$HOME/agent-harbor"
 
