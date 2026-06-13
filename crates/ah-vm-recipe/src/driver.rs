@@ -401,12 +401,31 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 .map_err(|e| anyhow::anyhow!("stage '{}': exec: {e}", stage.name))?;
             let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-            // Clean up host_file blobs + tempdir.
-            let _ = self.orch.exec(
-                &vm_id,
-                &["rm", "-rf", tempdir.as_str()],
-                &ExecOptions::default(),
-            );
+            // Surface stage stdout/stderr — both on failure (always
+            // useful for debugging) and on success when verbose.
+            // Without this, stage scripts are black boxes from the
+            // operator's POV.
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            let stderr = String::from_utf8_lossy(&outcome.stderr);
+            if outcome.exit_code != 0 || opts.verbose {
+                if !stdout.is_empty() {
+                    eprintln!("--- stage '{}' stdout ---\n{}", stage.name, stdout);
+                }
+                if !stderr.is_empty() {
+                    eprintln!("--- stage '{}' stderr ---\n{}", stage.name, stderr);
+                }
+            }
+
+            // Clean up host_file blobs + tempdir UNLESS we're keeping
+            // the build VM around for post-mortem (so the operator
+            // can re-run the materialized script + inspect blobs).
+            if !(opts.keep_on_failure && outcome.exit_code != 0) {
+                let _ = self.orch.exec(
+                    &vm_id,
+                    &["rm", "-rf", tempdir.as_str()],
+                    &ExecOptions::default(),
+                );
+            }
 
             stage_outcomes.push(StageOutcome {
                 name: stage.name.clone(),
