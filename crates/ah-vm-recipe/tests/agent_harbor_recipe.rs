@@ -52,12 +52,17 @@ fn agent_harbor_recipe_parses_and_keys() {
     );
     let bootstrap = &recipe.stages[0];
     assert_eq!(bootstrap.name, "bootstrap-from-host-share");
-    assert_eq!(bootstrap.script, "scripts/dev-vm/stage2-project.sh");
+    assert_eq!(
+        bootstrap.script,
+        "scripts/dev-vm/stages/agent-harbor-bootstrap.sh"
+    );
     assert_eq!(bootstrap.user.as_deref(), Some("admin"));
     assert!(
-        bootstrap.cache_key_inputs.iter().any(|g| g == "scripts/dev-vm/lib/**"),
-        "transitive helper deps (scripts/dev-vm/lib/**) MUST appear in cache_key_inputs \
-         per spec §'Transitive script dependencies'"
+        bootstrap
+            .cache_key_inputs
+            .iter()
+            .any(|g| g == "scripts/dev-vm/stages/agent-harbor-bootstrap.sh"),
+        "stage script path MUST appear in cache_key_inputs so edits invalidate the cache"
     );
     assert!(
         bootstrap.shares.iter().any(|s| s.host == "." && s.tag == "host-ah"),

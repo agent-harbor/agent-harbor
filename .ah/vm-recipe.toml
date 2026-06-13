@@ -31,34 +31,27 @@ image = "ah-test-runner-macos-v2"
 family = "macos-tahoe"
 min_ah_version = "1.6.0"
 
-# Stage 1 — clone the repo from the host share, warm `nix develop`,
-# build + sign the FSKit extension, register it with pluginkit, populate
-# the workspace's test helper binaries, and verify everything landed.
-# This is exactly what scripts/dev-vm/stage2-project.sh does today.
+# Stage 1 — SC5 scoped-down in-VM bootstrap. Clones agent-harbor from
+# the host share, inits the platform submodule via file://, and probes
+# for the agentic CLIs (codex/claude/cursor-cli) that the AH base image
+# is supposed to ship. No nix-develop warmup, no FSKit ext build/sign,
+# no rust test-binary build — those land in later milestones.
 [[stage]]
 name = "bootstrap-from-host-share"
-script = "scripts/dev-vm/stage2-project.sh"
+script = "scripts/dev-vm/stages/agent-harbor-bootstrap.sh"
 user = "admin"
 only_if = "platform == \"macos\""
-timeout_secs = 7200
+timeout_secs = 1800
 
 # Cache-key inputs MUST appear before any sub-table (env / secret /
 # host_file / share) so the strict-TOML reader attaches them to the
 # enclosing [[stage]], not to the most recent sub-table.
 #
-# Helpers `source`d by stage2-project.sh (scripts/dev-vm/lib/**) are
-# listed transitively per the spec's "Transitive script dependencies"
-# rule — without them, edits to vm-exec.sh would silently reuse a
-# stale image's cache key.
-cache_key_inputs = [
-  "flake.lock",
-  "flake.nix",
-  "Cargo.lock",
-  "yarn.lock",
-  "scripts/dev-vm/stage2-project.sh",
-  "scripts/dev-vm/lib/**",
-  "crates/agentfs-fskit-extension/**",
-]
+# The SC5 bootstrap only depends on the stage script itself plus the
+# repo metadata that determines what a clone produces. No FSKit ext
+# sources (we don't build it); no lib/ helpers (the script is
+# self-contained, no `source`s).
+cache_key_inputs = ["scripts/dev-vm/stages/agent-harbor-bootstrap.sh"]
 
 [stage.env]
 APPLE_DEVELOPMENT_TEAM = "22N368X833"
@@ -67,8 +60,9 @@ APPLE_PROVISIONING_PROFILE = "Agent_Harbor_Development"
 # Codesign-shim env: read from the developer's shell so the literal
 # values never land in the recipe (and never bake into the image).
 # `optional = true` lets CI and first-time users run the recipe without
-# Apple codesign creds set; stage2-project.sh's deploy step degrades
-# gracefully when the codesign-shim variables are absent.
+# Apple codesign creds set. The SC5 bootstrap stage doesn't currently
+# use them, but the secrets stay declared so later milestones that
+# re-introduce FSKit build/sign can light up without recipe churn.
 [[stage.secret]]
 host_env = "CODESIGN_IDENTITY"
 expose_as = "CODESIGN_IDENTITY"
