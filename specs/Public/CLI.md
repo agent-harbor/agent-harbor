@@ -80,6 +80,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--overlay-materialization <lazy|eager>`: Control when files are copied from the base layer to the overlay layer (default: `lazy`). Only applies when `--fs-snapshots agentfs` is active. See [AgentFS Overlay Materialization](AgentFS/AgentFS.md#overlay-materialization-modes) for details on isolation guarantees. Use `lazy` in controlled environments (CI, containers); use `eager` on user machines where user or background activity may modify the base layer. `eager` automatically uses reflink/clonefile/block-clone when the backstore supports it and falls back to byte-copy otherwise.
   - `--working-copy <auto|cow-overlay|worktree|in-place>`: Select how the agent's workspace is presented (default: `auto`).
   - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
+  - `--self-digest`: Print the SHA-256 of the running `ah` binary to stdout and exit. Used internally by the recipe driver's cache-key composition (SC4, see [Project-VM-Recipes.md §"Cache key composition"](Project-VM-Recipes.md#cache-key-composition) field 4). Prints the literal string `unknown` when the binary path cannot be resolved on this platform.
 
 ### Subcommands
 
@@ -1807,29 +1808,55 @@ Notes:
 
 - In `repo init` and `repo instructions create`, this symlink step is executed automatically after [AGENTS.md](../AGENTS.md) exists.
 
-#### ah repo check
+#### ah repo check (SC11)
 
 ```text
-ah repo check [OPTIONS]
+ah repo check [OPTIONS] [PATH]
 
 DESCRIPTION
-  Validate repository state against configuration and best practices.
+  Run the project's `.devcontainer/ah-healthcheck` script and report
+  its outcome. Per [Devcontainer-User-Setup.md §"Health Check
+  Entrypoint (Contract)"](Nix-Devcontainer/Devcontainer-User-Setup.md):
+  if a project ships a `.devcontainer/ah-healthcheck`, this command
+  prefers running it via `devcontainer exec --workspace-folder <repo>`
+  when the Dev Containers CLI is on PATH; otherwise it invokes the
+  script directly on the host. When no healthcheck script is present,
+  the command falls back to `just health` / `make health` in the repo
+  root.
+
+ARGUMENTS
+  PATH                    Repository path (default: current directory).
 
 OPTIONS
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
-                                  Supported agent types (default: all)
+  --host                  Skip the `devcontainer exec` path and run
+                          the healthcheck directly on the host. Useful
+                          when iterating on the script itself without
+                          rebuilding the container.
+  --json                  Forward `--json` to the underlying
+                          healthcheck script and echo its structured
+                          output verbatim.
+
+BEHAVIOR
+  Resolution strategy (in order):
+    1. Look for `<repo>/.devcontainer/ah-healthcheck`.
+    2. If present AND `--host` was passed (or the `devcontainer` CLI
+       is not on PATH), run it directly.
+    3. If present AND `devcontainer exec` is available, invoke
+       `devcontainer exec --workspace-folder <repo> --
+       .devcontainer/ah-healthcheck [--json]`.
+    4. If absent, try `just health` / `make health` in the repo root.
+    5. If none of the above are available, exit with an error.
+
+  Stdout from the healthcheck is echoed verbatim so JSON consumers
+  can parse the structured output. The function returns the script's
+  exit code (Ok for 0, error for non-zero).
+
+See also:
+  - [Nix-Devcontainer/Devcontainer-User-Setup.md](Nix-Devcontainer/Devcontainer-User-Setup.md) — the healthcheck contract.
+  - [Nix-Devcontainer/Devcontainer-Design.md](Nix-Devcontainer/Devcontainer-Design.md) — devcontainer image layering and design.
+```
+
 ````
-
-Behavior:
-
-- Validates repository state against configuration and best practices:
-  - Instruction files: verify that [AGENTS.md](../AGENTS.md) (or chosen source) exists and that symlinks for the configured `supported-agents` are present. Report any mismatches or missing links and suggest `ah repo instructions link` to fix.
-  - Devcontainer: check for presence of `.devcontainer/` and run its health‑check procedure (documented in [Nix-Devcontainer/Devcontainer-User-Setup](Nix-Devcontainer/Devcontainer-User-Setup.md) and [Nix-Devcontainer/Devcontainer-Design](Nix-Devcontainer/Devcontainer-Design.md)). Report status and hints to fix.
-  - Dev environment: check `--devenv` (from config/flags) coherence with project files (e.g., Nix flake, direnv). Report inconsistencies.
-
-Output and exit codes:
-
-- Human‑readable summary with per‑check status; `--json` emits a structured report: `{ instructions: { ok, missing:[], extra:[] }, devcontainer: { ok, health: { passed, details } }, devenv: { ok, details } }`. Non‑zero exit if any critical check fails.
 
 #### ah health
 
@@ -2887,35 +2914,221 @@ ah cloud-agent --service claude | ah acp --stdin
 
 ### 10) Server & Executor
 
-#### ah server
+The `ah server` command group hosts the single per-host long-lived Agent
+Harbor server. As of SC2 (see [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org)),
+the historically separate `ah daemon serve` and `ah server start` processes
+have been collapsed into ONE process that owns:
+
+- the REST/SSE API (for UIs, the local CLI, and remote `ah` invocations);
+- the fleet QUIC service (executors enrol via this endpoint per
+  [Executor-Enrollment.md](Executor-Enrollment.md));
+- the ACP gateway (the daemon's UDS bridge to ACP clients);
+- the recording aggregator (AHR upload + task-manager UDS);
+- the daemon control socket;
+- the auto-daemonization PID file.
+
+Every subsystem anchors at the SAME in-process SVID CA, so executors that
+enrol via the fleet QUIC port can dial back through any of the listeners
+without a second trust-root negotiation. The single-topology architecture
+is the contract documented in [REST-Service/API.md §"Single-topology
+architecture"](REST-Service/API.md#single-topology-architecture); SC2
+makes the host topology match.
+
+See also: [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org),
+[Project-VM-Recipes.md](Project-VM-Recipes.md),
+[Auto-Daemonization.md](Auto-Daemonization.md).
+
+#### ah server start
 
 ```text
-ah server [OPTIONS]
+ah server start [OPTIONS]
 
 DESCRIPTION
-  Run the Agent Harbor server. The server accepts QUIC control connections from
-  executors, exposes an HTTP CONNECT handler for SSH/Mutagen tunneling, and provides
-  the REST/SSE API for UIs and CLI. When `--max-concurrent-tasks > 0`, the server also
-  acts as an executor on the same host (dual role).
+  Boot the unified Agent Harbor server. With no flags, this brings up a
+  complete loopback workstation: REST listener on 127.0.0.1:<auto-port>
+  + fleet QUIC service on 127.0.0.1:<auto-port> + ACP UDS + recording
+  aggregator + control socket + PID file. SC2 made `ah server start` the
+  canonical way to launch the host server; the legacy flat form
+  `ah server <access-point-flags>` (without `start`) is preserved as a
+  backwards-compatibility shim and routes through the same handler.
 
-OPTIONS
-  --bind <ADDRESS>            Bind address (default: 0.0.0.0)
-  --port <P>                  Port to listen on
-  --db <URL|PATH>             Database URL or path
-  --max-concurrent-tasks <N>  Maximum concurrent tasks (default: 0)
-  --idle-timeout <DURATION>   Stop the daemon after this idle period (default: 24h; used by acp-daemonize=auto)
-  --acp-uds <PATH>            Enable ACP over Unix socket at PATH (default platform path)
-  --acp-ws <yes|no>           Enable ACP over WebSocket (/acp/v1/connect) (default: no; experimental)
+OPTIONS (REST listener — SC2)
+  --rest-host <IpAddr>        Bind address for the REST/SSE listener.
+                              Honors AH_REST_HOST. Default: 127.0.0.1.
+  --rest-port <u16>           REST listener port. Honors AH_REST_PORT.
+                              When unset, the unified server allocates
+                              the first free port starting at 3001.
+  --no-rest                   (hidden) Disable the REST listener. The
+                              process still binds the ACP UDS and, when
+                              `--fleet-listen` is set, the fleet QUIC
+                              service. The legacy `webui.pid` shim is
+                              NOT written. Intended for test/dev
+                              configurations only.
+
+OPTIONS (fleet QUIC service)
+  --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
+                              endpoint that enrolled executors dial.
+                              When `ah server start` is invoked without
+                              `--no-access-point-loop`, SC2 fills in
+                              `127.0.0.1:0` (OS-allocated port on
+                              loopback) if the flag is omitted. Pass an
+                              explicit `0.0.0.0:4433` for production
+                              deployments that need a stable fleet
+                              address.
+  --fleet-name <NAME>         Fleet name reported in inventory responses.
+  --fleet-config <PATH>       YAML/JSON file with follower definitions
+                              used for inventory resolution.
+  --fleet-connect-listen <ADDR>
+                              HTTP CONNECT listener for SSH/Mutagen
+                              tunnels to enrolled executors (e.g.
+                              `0.0.0.0:8443`). When set, clients can
+                              use `ssh -o ProxyCommand="nc -X connect
+                              -x <addr> %h %p" executor-hostname`.
+  --db-path <PATH>            SQLite file for fleet state persistence
+                              (executor feature inventory; feature-set
+                              hashes; per-feature health updates). When
+                              omitted, the server runs in-memory only —
+                              suitable for short-lived ACP-only
+                              deployments.
+
+OPTIONS (server identity — fleet QUIC TLS)
+  --server-identity <MODE>    Identity provider for the fleet QUIC
+                              service. Values: `dev` (self-signed +
+                              ephemeral CA — default), `files`, `spiffe`.
+  --server-cert <PATH>        [files] PEM server certificate.
+                              Requires --server-key.
+  --server-key <PATH>         [files] PEM private key.
+                              Requires --server-cert.
+  --server-ca <PATH>          [files] PEM CA bundle to verify enrolled
+                              executors against.
+  --server-spiffe-socket <PATH>
+                              [spiffe] Path to the SPIFFE Workload API
+                              Unix socket.
+  --server-spiffe-id <SPIFFE> [spiffe] Expected SPIFFE ID for the
+                              access point's own SVID (e.g.
+                              `spiffe://example.org/ah/serve`).
+  --executor-san-dns <NAME>   DNS-SAN entry permitted in executor
+                              certificates (repeatable; wildcards OK).
+  --executor-san-uri <URI>    URI-SAN entry permitted in executor
+                              certificates (repeatable; `*` suffix
+                              supported).
+  --executor-spiffe-prefix <PREFIX>
+                              Convenience: appends `/*` automatically
+                              when forming an allowed URI SAN.
+
+OPTIONS (ACP access-point)
+  --acp-uds <PATH>            Unix-domain socket for ACP clients
+                              (default: platform-specific).
+  --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
+                              process (repeatable, shell-split).
+  --acp-standard-agents <BOOL>
+                              Auto-discover well-known ACP agents
+                              (`opencode-local`, `goose`) on PATH and
+                              add them to the launch list. Default: true.
+
+OPTIONS (filesystem snapshots / agents)
+  --fs-snapshots <PROVIDER>   Filesystem snapshot provider for workspace
+                              isolation (see global flag for values).
+                              Default: auto.
+  --default-llm-provider-url <URL>
+                              Default LLM provider URL forwarded to all
+                              spawned agents that omit `llmProvider`.
+                              Used in E2E tests to route every agent
+                              through the LlmMockServer.
+
+OPTIONS (developer aids)
+  --dump-openapi              Render the OpenAPI 3.x JSON for the
+                              ah-rest-api-contract types to stdout
+                              and exit. Useful for publishing the API
+                              spec or for client codegen.
+
+OPTIONS (hidden / internal — used by the auto-daemonization spawner)
+  --no-access-point-loop      Skip the ACP+fleet listener loops; run
+                              only the daemon-style services (REST +
+                              control socket + recording aggregator +
+                              ACP-bridge socket + PID file). Set by the
+                              auto-daemonization spawn target so the
+                              spawned process behaves identically to
+                              the pre-SC2 `ah daemon serve`.
+  --idle-timeout <SECS>       Idle-shutdown timer forwarded to the
+                              unified server's accept loop.
+                              Default: 86400 (24 h).
+  --remote-server <URL>       Upstream URL the daemon's ACP gateway
+                              forwards to when `--no-access-point-loop`
+                              is set. Matches `ah daemon serve
+                              --remote-server`.
 ```
 
 BEHAVIOR:
 
-- QUIC control plane per Executor‑Enrollment; validates executor identities.
-- HTTP CONNECT handler for SSH to connected executors.
-- If `--max-concurrent-tasks > 0`, schedules tasks locally as an executor.
+- The SC2 default path runs the access-point loop AND fills in
+  `--fleet-listen 127.0.0.1:0` when the flag is omitted, so a bare
+  `ah server start` boots BOTH the REST listener and the fleet QUIC
+  service. Production deployments that want a stable fleet address must
+  pass `--fleet-listen <addr>` explicitly.
+- The auto-daemonization spawner (used by `ah webui`, `ah tui`, and the
+  ACP fallback path) invokes `ah server start --no-access-point-loop`
+  to opt into the legacy daemon shape — REST + control socket +
+  recording aggregator + ACP-bridge socket, no fleet QUIC.
+- The PID file's canonical name is `server.pid` (SC2 (B)). A
+  backward-compatible `daemon.pid` shim is written next to it with
+  identical contents and removed atomically on graceful shutdown so
+  pre-SC2 clients that hard-coded the legacy path keep working.
+- All advertised UDS paths (ACP, control socket, task-manager) must be
+  bound before the PID file is written.
+- When `--server-identity dev` is in effect, dev-mode TLS bypass on the
+  client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
 
-NOTE: The following command is part of the same daemon code path; flags select
-identity provider and optional embedded REST API.
+Backward-compatible flat form:
+
+```text
+ah server [OPTIONS]
+```
+
+When invoked without a subcommand, `ah server` accepts the same flag set
+as `ah server start` and applies the SC2 unified-server defaults. This
+preserves every pre-SC2 invocation in scripts and the E2E test harness.
+
+ENVIRONMENT (set on the client side):
+
+- `AH_REST_HOST` / `AH_REST_PORT` — REST host/port overrides honoured
+  by the `--rest-host` / `--rest-port` flags.
+- `AH_INSECURE_TLS=1` — dev-mode TLS bypass for REST and fleet
+  listeners. Only honoured when the server is started in
+  `--server-identity dev` mode. Used by SC8 demos against the local
+  dev server.
+- `AH_FLEET_SERVER_HOST_HINT` — overrides the hostname embedded in the
+  fleet QUIC server's SPIFFE leaf SVID. Useful when the access point
+  binds `0.0.0.0` and clients dial it by a non-default name.
+- `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
+  names to attach as Subject Alt Names on the fleet QUIC leaf cert.
+
+#### ah daemon serve (deprecated alias)
+
+```text
+ah daemon serve [OPTIONS]
+```
+
+DESCRIPTION
+
+> **Deprecated since SC2 (C).** `ah daemon serve` is now an alias for
+> `ah server start --no-access-point-loop`. The binary prints a
+> deprecation warning to stderr on startup and forwards every argument
+> through the unified server runtime. The alias will be removed in the
+> next release; migrate scripts to `ah server start` directly.
+
+The full pre-SC2 flag set (`--pid-file`, `--control-sock`, `--acp-sock`,
+`--no-acp`, `--task-manager-sock`, `--no-recording`, `--recordings-dir`,
+`--webui-pid-file`, `--upgrade-from`, `--remote-server`,
+`--target-tokens-per-sec`, `--idle-timeout`, `--rest-host`, `--rest-port`,
+`--no-rest`) is preserved verbatim and re-mapped onto the SC2
+`UnifiedServerConfig`. The daemon's `webui.pid` shim is still written
+when REST is enabled, for backward compatibility with older webui
+clients.
+
+NOTE: Legacy ACP transport flags (`--acp-uds`, `--acp-ws`) that
+historically appeared on `ah server` directly are preserved on the
+access-point handler; see `ah server start` above.
 
 #### ah server enrollment-agent
 
@@ -3348,7 +3561,23 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
 
 **Devcontainer Sandbox (`--sandbox devcontainer`):**
 
-When `--sandbox-type devcontainer` is specified together with `--sandbox`, the agent execution follows a container-based isolation path:
+When `--sandbox-type devcontainer` is specified together with `--sandbox`,
+the agent execution follows a container-based isolation path. As of SC10
+(see [Project-VM-Recipes.md §"In-container bootstrap"](Project-VM-Recipes.md#in-container-bootstrap)),
+the default path is **unified** with the VM-sandbox path: both substrates
+route through the host server's `POST /api/v1/vm-sessions/launch`
+endpoint, which mints a BI1 bootstrap payload (JWT + enrollment details),
+base64-encodes it into `AH_BOOTSTRAP_PAYLOAD_BASE64`, and starts the
+container with that env var set. The in-container `bootstrap-from-carrier`
+reads the env var, seeds the enrollment registry, dials the host's fleet
+QUIC port, and runs the agent under `PassthroughRecorder` with AHR
+uploads streaming back to the host (SC8). The launch token `devcontainer`
+appears alongside `tart`, `lima`, and `qemu` on the
+`POST /api/v1/vm-sessions/launch` request body's `vm_orchestrator` field.
+
+For backward compatibility, the pre-SC10 dual-REST-hop devcontainer path
+is preserved as an escape hatch: setting `AH_DEVCONTAINER_LEGACY_REST_HOP=1`
+re-enables it. The legacy path:
 
 1. **Locate devcontainer.json**: Searches for a `devcontainer.json` in the workspace directory and its parent directories, checking these paths in order:
    - `.devcontainer/devcontainer.json` (recommended by the devcontainer specification)
@@ -3363,13 +3592,30 @@ When `--sandbox-type devcontainer` is specified together with `--sandbox`, the a
 
 5. **Stream output**: Polls the container's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
 
+The legacy path is deprecated and will be removed once SC10's unified
+path has soaked. New scripts should not depend on
+`AH_DEVCONTAINER_LEGACY_REST_HOP=1`.
+
 Requirements:
 
 - Docker or Podman must be installed and accessible on the host
-- A `devcontainer.json` file must exist in the workspace or a parent directory
-- The `ah` binary must be available inside the container (typically via image or volume mount)
+- A `devcontainer.json` file must exist in the workspace or a parent directory (legacy path only; unified path uses the image reference resolved against the project recipe)
+- The `ah` binary must be available inside the container (typically via image or volume mount). For unified-path containers, the project image is built via `ah vm build` against `.ah/devcontainer-recipe.toml` and already includes `ah`.
 
-Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently.
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently. The unified path additionally accepts the Layer-4 starting-point images produced by `ah vm starting-point` (SC11) via the `--from-image` field on the launch request.
+
+Layered image names (SC11):
+
+- `agent-harbor-nix-base` — Layer-2: Nix + dev shell.
+- `agent-harbor-agents-base` — Layer-2.5: Layer-2 + Codex, Claude, Gemini,
+  Cursor CLIs.
+- `ah-linux-<distro>-agent-harbor` — Layer-3: project-specific overlay.
+- `ah-linux-<distro>-agent-harbor:startingpoint-<sha>` — Layer-4: per-
+  commit starting point (output of `ah vm starting-point`).
+
+See also: [Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"](Nix-Devcontainer/Devcontainer-Design.md#layered-images)
+for image construction; [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md)
+for the in-container AHR upload path.
 
 Example:
 
@@ -3468,6 +3714,33 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
   - Other agents → OpenRouter fallback
 - **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
 - **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
+
+**Environment Variables (VM / devcontainer launch — SC6–SC10):**
+
+When `--sandbox vm` or `--sandbox devcontainer` is in effect, the
+launcher honours the following env vars to override defaults that the
+host server otherwise resolves from its in-process fleet inventory:
+
+- `AH_VM_SESSION_LAUNCH_URL` — REST endpoint the launcher posts to.
+  When unset, uses the local loopback `ah server start`. SC6 sets this
+  to the Tart bridge IP so the in-VM daemon can dial back to the host's
+  fleet QUIC port.
+- `AH_FLEET_URL` — Fleet QUIC URL the in-VM daemon dials back to. When
+  unset, the server-side fallback co-locates the fleet port with REST.
+  Required when `AH_VM_SESSION_LAUNCH_URL` points at a non-loopback
+  host (consolidated `ah server start` splits REST and fleet UDP onto
+  separate ports).
+- `AH_VM_SESSION_TENANT_ID` — Tenant ID stamped onto the JWT minted by
+  the launch handler. Defaults to `ah-local`. Override when the
+  fleet inventory expects a different tenant.
+- `AH_VM_SESSION_PROJECT_ID` — Project ID stamped onto the JWT.
+- `AH_INSECURE_TLS=1` — Bypass TLS verification when dialing the
+  host's REST and fleet listeners. Only honoured by SC8 demos against
+  the dev REST server; never set this in production.
+- `AH_BOOTSTRAP_PAYLOAD_BASE64` — (SC10 carrier) Base64-encoded JSON
+  payload the in-container `bootstrap-from-carrier` reads to seed
+  the enrollment registry. Set automatically by the unified
+  devcontainer launcher; documented for diagnostic reproduction.
 
 **MCP Configuration (Model Context Protocol):**
 
@@ -4453,9 +4726,26 @@ TODO: Use the consistent style used in the rest of the document when describing 
 
 ### 11) VM Management (`ah vm ...`)
 
-VM management commands for listing and controlling virtual machines across all available orchestrator backends (Lima, QEMU/KVM, Hyper-V).
+VM management commands for listing and controlling virtual machines across
+all available orchestrator backends (Tart, Lima, QEMU/KVM, Hyper-V) and
+for driving the **project VM recipe** pipeline that produces Layer-3
+project images.
 
-The `ah vm` subcommand auto-detects available orchestrators based on the current platform. Use `--orchestrator` to explicitly select a backend.
+The `ah vm` subcommand auto-detects available orchestrators based on the
+current platform. Use `--orchestrator` to explicitly select a backend.
+Recipe-driven commands (`build`, `rebuild`, `gc`, `promote`, `inspect`,
+`shell`, `import`, `starting-point`) additionally honour `--backend` to
+override which backend the recipe targets.
+
+GLOBAL FLAGS (apply to every `ah vm` subcommand):
+
+- `--orchestrator <auto|tart|lima|qemu|hyperv>`: Select backend
+  (default: `auto`).
+- `--json`: Emit machine-readable JSON instead of a table.
+
+See also: [Project-VM-Recipes.md](Project-VM-Recipes.md),
+[AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org),
+[Session-Starting-Points.md](Session-Starting-Points.md).
 
 #### ah vm list
 
@@ -4537,13 +4827,261 @@ OPTIONS
   --force                 Force-delete: stop a running VM before deleting.
 ```
 
+#### ah vm build (SC4)
+
+```text
+ah vm build [OPTIONS]
+
+DESCRIPTION
+  Execute a project VM recipe (`.ah/vm-recipe.toml` or
+  `.ah/devcontainer-recipe.toml`) and produce a Layer-3 image. When no
+  `--recipe` is given the CLI walks up from the current working
+  directory looking for an `.ah/` directory containing one. On Linux
+  hosts that find BOTH a VM recipe and a devcontainer recipe at the
+  same ancestor, the devcontainer recipe is preferred; on macOS, the
+  VM recipe wins. Override either default with `--recipe PATH`.
+
+OPTIONS
+  --recipe <PATH>         Path to the recipe TOML file. Default:
+                          discover by walking up from cwd.
+  --backend <NAME>        Override the auto-selected backend
+                          (`tart`, `lima`, `qemu`, `kubevirt`).
+                          Auto-selection: `macos-*` family → `tart`;
+                          `linux-*` family → `lima` (macOS host) or
+                          `qemu` (Linux host).
+  --tag <NAME>            Override the output image tag.
+  --cache-from <IMAGE>    Seed the stage cache with another image's
+                          results. Useful for warming cold builds in CI.
+  --from-stage <NAME>     Bypass the cache for the named stage and
+                          every stage after it. Earlier stages still
+                          honour cached results.
+  --no-cache              Force every stage to re-run (bypass cache).
+  --keep-on-failure       Leave the build VM around for debugging
+                          when a stage fails.
+  --auto                  Non-interactive: assume "yes" for all
+                          prompts.
+
+OUTPUT
+  Prints either:
+    "cache hit: image <name> (key <cache_key>)"            (full cache hit)
+  or:
+    "built image: <name> (key <cache_key>)" followed by    (cache miss)
+    "  stage <name>: exit <code> in <ms> ms"   per stage
+    "  stage <name>: skipped (only_if=false)"  for filtered stages
+```
+
+See [Project-VM-Recipes.md](Project-VM-Recipes.md) for the full recipe
+file format, cache key composition, stage DSL (`only_if`), retention
+policy, base lineage, and per-substrate behaviour.
+
+#### ah vm rebuild (SC4)
+
+```text
+ah vm rebuild [RECIPE] [OPTIONS]
+
+DESCRIPTION
+  Convenience alias for `ah vm build --no-cache`. Re-builds the recipe
+  from scratch, bypassing every cached stage. Useful when a base image
+  has been rotated or when the recipe driver's content-addressed cache
+  is corrupted.
+
+ARGUMENTS
+  RECIPE                  Optional recipe path (same default as
+                          `ah vm build`).
+
+OPTIONS
+  --backend <NAME>        Override the auto-selected backend.
+  --tag <NAME>            Override the output image tag.
+```
+
+#### ah vm gc (SC4)
+
+```text
+ah vm gc [OPTIONS]
+
+DESCRIPTION
+  Apply the recipe's retention policy to locally cached images. Walks
+  every available orchestrator's image store, filters for entries that
+  match the `ah-*` naming pattern, and deletes anything beyond the
+  retention thresholds.
+
+OPTIONS
+  --keep <N>              Override the recipe's `keep_count`: retain
+                          the N most recent images per family.
+  --older-than <DUR>      Override the recipe's `keep_for` (e.g. `30d`,
+                          `2h`). NOTE: not yet enforced — the
+                          orchestrator surface does not yet expose
+                          per-image creation timestamps. The command
+                          prints a warning when this flag is passed.
+  --dry-run               Print what would be deleted; do not actually
+                          delete anything. Exit 0.
+
+OUTPUT
+  Either "Nothing to GC.\n" or:
+    "Deleted <name> (<backend>)."   per image, or
+    "Would delete:\n  <name> (<backend>)"  in --dry-run mode.
+```
+
+#### ah vm promote (SC4)
+
+```text
+ah vm promote <IMAGE> --to <TAG>
+
+DESCRIPTION
+  Repoint a rolling alias (e.g. `:latest`) at a specific image. Useful
+  for promoting a candidate build to the rolling tag downstream
+  consumers reference. Per-backend semantics: re-tags the named image
+  in-place.
+
+ARGUMENTS
+  <IMAGE>                 The image whose alias should be re-pointed.
+
+OPTIONS
+  --to <TAG>              The new tag to make point at IMAGE.
+                          Required.
+
+STATUS
+  Stubbed in SC4: prints "ah vm promote not yet implemented for any
+  backend; would repoint <image> → <tag>". The full implementation
+  lands when the orchestrator surface gains a generic "tag" primitive.
+```
+
+#### ah vm inspect (SC4)
+
+```text
+ah vm inspect <IMAGE> [OPTIONS]
+
+DESCRIPTION
+  Print provenance, cache key, and base lineage for a locally cached
+  image. Walks every available orchestrator's image store; the first
+  one that knows the image wins.
+
+ARGUMENTS
+  <IMAGE>                 The image to inspect.
+
+OPTIONS
+  --recipe                Print only the recipe TOML embedded in the
+                          image.
+  --cache-key             Print only the cache key.
+
+OUTPUT
+  image:   <name>
+  backend: <orchestrator-id>
+  digest:  <sha256>
+
+  or "image '<name>' not found in any orchestrator's image store" when
+  no backend knows the image.
+```
+
+#### ah vm shell (SC4)
+
+```text
+ah vm shell <IMAGE> [OPTIONS]
+
+DESCRIPTION
+  Boot the named image into a debug VM, open an interactive SSH shell,
+  and shut the VM down on exit. Intended for interactively debugging
+  recipe stage failures.
+
+ARGUMENTS
+  <IMAGE>                 Image name (`<name>:<tag>` or `<name>`).
+
+OPTIONS
+  --user <USER>           User to SSH in as.
+  --tag <TAG>             Override the tag part of IMAGE.
+
+STATUS
+  Stubbed in SC4: prints "ah vm shell <image> not yet implemented; use
+  `tart run` / `limactl shell` directly". The full implementation
+  arrives alongside the SC4 deferred backend-shell helpers.
+```
+
+#### ah vm import (SC4)
+
+```text
+ah vm import <PATH> --as <NAME> [OPTIONS]
+
+DESCRIPTION
+  Sideload a prebuilt artifact (qcow2, OVF, Tart bundle, KubeVirt
+  export) into the local image store under the chosen name. Useful for
+  shipping golden images out-of-band from CI artifact stores.
+
+ARGUMENTS
+  <PATH>                  Path to the artifact on disk.
+
+OPTIONS
+  --as <NAME>             The in-store name the import lands under.
+                          Required.
+  --backend <NAME>        Choose which backend's store receives the
+                          import.
+
+STATUS
+  Stubbed in SC4: prints "ah vm import <path> --as <name> not yet
+  implemented; for Tart use `tart import` directly". The full
+  implementation lands once the orchestrator surface exposes a generic
+  `image_import()` primitive.
+```
+
+#### ah vm starting-point (SC11)
+
+```text
+ah vm starting-point [OPTIONS]
+
+DESCRIPTION
+  Materialize a Layer-4 per-commit / per-dirty-state image on top of a
+  Layer-3 project image. The output image is tagged
+  `<recipe.name>:startingpoint-<short-sha>` (clean mode) or
+  `<recipe.name>:startingpoint-<short-sha>-dirty` (dirty mode) so
+  multiple per-commit starting points can co-exist locally without
+  name collisions. Internally the command re-uses the `ah vm build`
+  driver with a tag override, so cache-key + per-substrate dispatch
+  semantics are identical to a normal Layer-3 build.
+
+OPTIONS
+  --from-recipe <PATH>    Path to `.ah/devcontainer-recipe.toml` or
+                          `.ah/vm-recipe.toml`. Auto-discovered when
+                          unset (same walk-up rules as `ah vm build`).
+  --clean                 (default) Check out HEAD (or the ref given
+                          by `--ref`) on top of the Layer-3 image and
+                          run the project's build command. Any local
+                          uncommitted changes are dropped inside the
+                          image.
+  --dirty                 Rsync the host's uncommitted worktree into
+                          the image and skip the checkout. Useful for
+                          iterating on an in-progress patch.
+                          Mutually exclusive with `--clean`.
+  --ref <REF>             Commit ref to materialize in `--clean` mode.
+                          Default: `HEAD`.
+  --backend <NAME>        Override the auto-selected backend.
+  --dry-run               Render the plan and exit without invoking
+                          the build.
+
+BEHAVIOR
+  - `--dirty` forces `--no-cache` on the underlying build so the
+    rsync'd worktree actually ends up in the image (cache hits would
+    skip the bootstrap stage entirely).
+  - The in-container starting-point stage receives mode + ref via
+    `AH_STARTING_POINT_MODE` and `AH_STARTING_POINT_REF` env vars.
+  - When `--dry-run` is set, prints the recipe path, base image,
+    base kind (`devcontainer` or `vm`), mode, ref, short SHA, and
+    derived tag.
+
+See also: [Session-Starting-Points.md](Session-Starting-Points.md)
+§"Starting Point Lifecycle" for the Layer-4 model;
+[Project-VM-Recipes.md §"In-container bootstrap"](Project-VM-Recipes.md#in-container-bootstrap)
+for the devcontainer carrier.
+```
+
 ORCHESTRATOR AUTO-DETECTION:
 
-- **macOS**: Lima (requires `limactl` in `$PATH`)
-- **Linux**: QEMU/KVM (requires `qemu-system-*` and `/dev/kvm`)
-- **Windows**: Hyper-V (requires Hyper-V feature and PowerShell module)
+- **macOS**: Tart (requires `tart` and `sshpass` in `$PATH`) for macOS
+  and Linux-ARM guests; Lima (requires `limactl`) for Linux guests.
+- **Linux**: QEMU/KVM (requires `qemu-system-*` and `/dev/kvm`).
+- **Windows**: Hyper-V (requires Hyper-V feature and PowerShell module).
 
-When `--orchestrator auto` (the default), all backends available on the current platform are queried. If no orchestrators are available, the command fails with a descriptive error listing installation options.
+When `--orchestrator auto` (the default), all backends available on the
+current platform are queried. If no orchestrators are available, the
+command fails with a descriptive error listing installation options.
 
 ### 12) Executor Management (`ah executor ...`)
 
