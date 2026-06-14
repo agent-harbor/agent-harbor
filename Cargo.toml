@@ -55,6 +55,8 @@ members = [
   "crates/ah-cloud-adapter-proto",
   # Per-platform first-boot bootstrap-payload renderer (BI1 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-cloud-bootstrap",
+  # Cloud VM adapters implementing VmOrchestrator for public + local clouds (SC13)
+  "crates/ah-cloud-vm",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   # Command trace shim
@@ -289,6 +291,7 @@ ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
 ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
+ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
 ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }
 ah-command-trace-proto = { path = "./crates/ah-command-trace-proto" }
@@ -567,7 +570,6 @@ tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", bra
   "search",
 ] }
 vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
-
 # NOTE: Use vendored copies of dependencies to keep versions in sync and enable offline builds
 # [patch."https://github.com/blocksense-network/tui-textarea"]
 # tui-textarea = { path = "./vendor/tui-textarea" }

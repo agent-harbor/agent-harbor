@@ -1107,6 +1107,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cloud-vm"
+version = "0.2.0"
+dependencies = [
+ "ah-cloud-bootstrap",
+ "ah-vm",
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "mockall 0.13.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-command-trace-client"
 version = "0.2.0"
 dependencies = [
