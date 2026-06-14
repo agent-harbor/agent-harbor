@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC11 — Layer-2.5 `agent-harbor-agents-base` recipe.
+#
+# Builds on top of Commit 1's Layer-2 image
+# (`agent-harbor-nix-base:latest`) and adds the agentic CLIs via Nix
+# plus per-agent hook bridges. See `Dockerfile` (canonical body) and
+# `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Images" item 2` for the design.
+
+[recipe]
+name = "agent-harbor-agents-base"
+description = "Layer-2.5 SC11 image: nix-base + Nix-installed agentic CLIs (claude/codex/gemini/cursor/opencode/...) + hook bridges"
+output_image_pattern = "agent-harbor-agents-base"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-nix-base:latest"
+family = "linux-ubuntu-24.04"
+
+[[stage]]
+name = "probe-agents-installed"
+script = "scripts/probe.sh"
+user = "vscode"
+timeout_secs = 60
+
+cache_key_inputs = [
+  "Dockerfile",
+  "scripts/install-agents.sh",
+  "scripts/probe.sh",
+  "hooks/ah-emit-session-moment.sh",
+  "hooks/README.md",
+]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 10
