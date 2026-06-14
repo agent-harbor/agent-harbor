@@ -206,6 +206,106 @@ in-vm-local-services: agent process exited exit_code=1 stdout_bytes=0 stderr_byt
 
 The host CLI prints the captured 995 bytes verbatim and exits 1.
 
+## SC8 — full recording stack inside the VM (June 2026)
+
+SC8 replaces the SC7 raw `tokio::process::Command::new(<agent>)` spawn
+inside the in-VM daemon with the same `PassthroughRecorder` pipeline
+`ah agent start` uses on the host. The recorder writes a local AHR file
+under `/var/lib/ah/recordings/<session_id>/events.ahr` (with a `$TMPDIR`
+fallback when the canonical path isn't writable) and streams every
+captured record to the host's
+`POST /api/v1/sessions/{session_id}/recording/append` endpoint via the
+same `ah_daemon::uploader::AhrUploader` machinery the host's daemon uses
+for upstream AHR replication.
+
+### What changed at the wire level
+
+- The host's `vm-sessions/launch` handler now pre-registers a session
+  row in its local DB (id = `vm-session-<vm_id>`) immediately before
+  dispatching `ExecuteAgent`, so the in-VM uploader's first
+  `recording/append` POST finds an existing session row instead of
+  bouncing with `404`.
+- The in-VM daemon's `InVmLocalServices` carries the host REST URL
+  (`enrollment.server_url` from `bootstrap.json`) and the VM id; on
+  every `ExecuteAgent` it builds an `AhrUploader` pointed at the host
+  and replays the just-written AHR records up.
+- After the agent process exits, `InVmLocalServices` returns a short
+  summary line in the `stdout` field pointing at the host session id
+  instead of the full captured output — the canonical record now
+  lives on the host as `events.ahr`.
+- `ah codex --sandbox-type vm` subscribes to the host's existing
+  `GET /api/v1/sessions/{id}/events` SSE endpoint after the launch
+  returns `agent_exited` so any `SessionEvent` payloads land in the
+  user's terminal exactly like a local recording.
+
+### Direct in-process verification
+
+The full SC8 demo wants a real VM enrollment chain (SC3 enrollment +
+QUIC + ExecuteAgent dispatch). When that path is unavailable (CI / fresh
+dev hosts), the SC8 recorder + upload contract can be verified directly
+via the in-process integration test:
+
+```sh
+AH_TEST_RESOURCE_GUARD=1 \
+  cargo test -p ah-cli --test sc8_in_vm_recording -- --nocapture
+```
+
+The test brings up an in-process REST server with the recording-append
+endpoint enabled, pre-registers a session id (the same step the
+`vm-sessions/launch` handler now performs in production), calls
+`InVmLocalServices::execute_agent` against the in-process URL with
+`agent = "echo"`, and asserts the host's `recordings_dir/<session>/events.ahr`
+file appears with the recorded bytes.
+
+Expected output:
+
+```text
+test sc8_in_vm_local_services_uploads_recording_to_host ... [ah-rest-server] Server listening on port <port>
+ok
+
+test result: ok. 1 passed; 0 failed; ...
+```
+
+### Live VM demo — current status
+
+Running the full live demo against the project image still requires the
+SC3 in-VM enrollment chain to work end to end. As of this commit the
+cached `ah-macos-tahoe-agent-harbor` image carries the pre-SC8 `ah`
+binary; the in-VM daemon's `drive_connection` loop in that binary does
+not always reach `ControlMessage::Hello`, so launch can time out at the
+60s `await_enrollment` step.
+
+Refreshing the image with the post-SC8 binary requires a full image
+rebuild (the recipe's bootstrap stage runs in seconds when the cache
+hits, so the cache key needs the binary digest forced via
+`ah vm rebuild --force-cache-bust`). Until the rebuild lands, the in-
+process integration test above is the canonical SC8 verification.
+
+When the full chain works, the in-VM `LocalServices::execute_agent`
+emits these markers in `/var/lib/ah/enrollment-daemon-internal.log`:
+
+```text
+in-vm-local-services: SC8: execute_agent — spawning agent under PassthroughRecorder
+in-vm-local-services: SC8: PassthroughRecorder started on dedicated thread
+in-vm-local-services: SC8: recorder finished; agent process exited
+in-vm-local-services: SC8: uploading recorded AHR records to host
+```
+
+And the host's `~/Library/Logs/agent-harbor.log` should show:
+
+```text
+recording append: persisted batch session_id=vm-session-... acknowledged_seq=N
+```
+
+After a successful run, the host's recordings directory carries the
+in-VM session's AHR file:
+
+```sh
+ls /tmp/sc8/data/recordings/vm-session-<vm_id>/
+# events.ahr
+curl -fsS http://127.0.0.1:4111/api/v1/sessions | jq '.sessions[] | select(.id | startswith("vm-session-"))'
+```
+
 ## Troubleshooting
 
 | Symptom                                                                           | Likely cause                                                                                                           | Fix                                                                                                                                                                                 |
