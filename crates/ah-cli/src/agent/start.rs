@@ -4581,7 +4581,7 @@ impl AgentStartArgs {
                         executor_id = %response.executor_id,
                         bootstrap_jti = %response.bootstrap_jti,
                         exit_code = ?response.exit_code,
-                        "SC7: VM agent run completed; relaying captured streams"
+                        "SC8: VM agent run completed; relaying captured streams + host SSE replay"
                     );
                     if let Some(stdout) = response.stdout.as_deref() {
                         if !stdout.is_empty() {
@@ -4599,6 +4599,25 @@ impl AgentStartArgs {
                             }
                         }
                     }
+
+                    // SC8: the in-VM recorder has streamed AHR records to
+                    // the host's `recording/append` endpoint. Subscribe
+                    // to the host's session-events SSE so any AgentEvent
+                    // payloads recorded inside the VM render here exactly
+                    // like a local session. The endpoint reconstructs
+                    // events from the AHR file even after the recorder
+                    // has finished streaming, so this works whether the
+                    // CLI subscribes during or after the agent run.
+                    if let Err(err) =
+                        render_host_sse_session_events(&base_url, &response.session_id).await
+                    {
+                        tracing::warn!(
+                            session_id = %response.session_id,
+                            error = %err,
+                            "SC8: failed to render host SSE for VM session (recording was still uploaded)"
+                        );
+                    }
+
                     let code = response.exit_code.unwrap_or(0);
                     if code == 0 {
                         return Ok(());
@@ -5035,6 +5054,119 @@ pub fn build_devcontainer_task_request(
 
 /// Create a task via the devcontainer's REST access point.
 ///
+/// SC8: render the host's session-events SSE stream to stdout for a
+/// VM-resident recorder session.
+///
+/// After `vm-sessions/launch` returns `agent_exited`, the in-VM
+/// recorder has already streamed AHR records to the host's
+/// `recording/append` endpoint. This helper opens the host's existing
+/// SSE endpoint (`GET /api/v1/sessions/{id}/events`), pulls the
+/// historical `SessionEvent` replay reconstructed from the AHR file,
+/// renders each event as a single line on stdout, and returns when the
+/// stream closes (which happens once the history is exhausted because
+/// no live broadcaster is registered for VM sessions on the host).
+///
+/// The renderer is intentionally minimal: it surfaces the same
+/// `SessionEvent` payloads the local-session renderer would show. PTY
+/// byte streams captured by the recorder do NOT travel through this
+/// endpoint; the canonical record for them is the AHR file the host
+/// just ingested under `recordings_dir/<session_id>/events.ahr`,
+/// inspectable via `ah session show <id>` and `ah ahr`-style tools.
+async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let url = format!(
+        "{}/api/v1/sessions/{}/events",
+        base_url.trim_end_matches('/'),
+        session_id
+    );
+    // The same insecure-TLS toggle the rest of the in-VM pool honors —
+    // SC8 demos against the dev REST server use `AH_INSECURE_TLS=1`,
+    // and the SSE endpoint runs on the same listener as
+    // `vm-sessions/launch`, so reusing the toggle keeps the demo
+    // ergonomic without leaking the option into production builds.
+    let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+    if std::env::var_os("AH_INSECURE_TLS").is_some() {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    let client = builder.build().context("build SSE reqwest client")?;
+
+    tracing::debug!(url = %url, session_id, "SC8: opening host SSE session-events stream");
+    let resp = client
+        .get(&url)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("SSE {url} returned HTTP {status}: {body}");
+    }
+
+    // The events endpoint emits the history first then would block on
+    // the live broadcaster — we hard-cap our subscription window so a
+    // missing broadcaster (no live writer registered for VM sessions
+    // on the host) doesn't deadlock the CLI. The in-VM upload is
+    // already complete by the time we get here, so the history alone
+    // is sufficient.
+    //
+    // We parse SSE frames by hand instead of pulling in a reqwest-
+    // sse crate: SSE is a line-based protocol where each event is a
+    // run of lines terminated by a blank line; the line we render is
+    // the `data: <payload>` line(s).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut event_count: usize = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut resp = resp;
+    loop {
+        let chunk = tokio::select! {
+            chunk = resp.chunk() => chunk,
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(
+                    session_id,
+                    event_count,
+                    "SC8: SSE renderer hit 5s deadline; exiting"
+                );
+                break;
+            }
+        };
+        match chunk {
+            Ok(Some(bytes)) => {
+                buf.extend_from_slice(&bytes);
+                // Consume complete lines (LF-terminated).
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line_str = String::from_utf8_lossy(&line);
+                    let trimmed = line_str.trim_end_matches(['\n', '\r']);
+                    if let Some(rest) = trimmed.strip_prefix("data: ") {
+                        event_count += 1;
+                        // Render the raw JSON payload; users can pipe
+                        // the CLI through `jq` for structured output.
+                        // Many SC8 demos will produce zero rows here
+                        // because the agent ran headless and the AHR
+                        // only contains PTY data — no SessionEvent
+                        // payloads. The path still proves the SSE
+                        // subscription is reaching the right session.
+                        println!("[session-event] {rest}");
+                    }
+                }
+            }
+            Ok(None) => break, // stream closed cleanly
+            Err(err) => {
+                tracing::debug!(error = %err, "SC8 SSE read error; closing renderer");
+                break;
+            }
+        }
+    }
+    tracing::info!(
+        session_id,
+        event_count,
+        "SC8: host SSE session-events render complete"
+    );
+    Ok(())
+}
+
 /// Sends a POST request to `/api/v1/tasks` on the container's REST server,
 /// converting the [`DevcontainerTaskRequest`] into the format expected by
 /// the access point's task creation endpoint.
