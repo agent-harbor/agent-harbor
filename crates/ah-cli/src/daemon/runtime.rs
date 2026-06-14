@@ -384,6 +384,24 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         state.executor_activator = activator.clone();
         state.executor_presence.set_activator(activator).await;
 
+        // SC9: install a process-local `StaticExecutorRouter` so the
+        // `/vm-sessions/launch` handler can register routes for the
+        // sessions it dispatches `ExecuteAgent` against. Without this
+        // the router is `None` and `GET /sessions/{id}/diff` falls back
+        // to the host's local AgentFS / git worktree instead of pulling
+        // the live workspace state over the executor's enrollment QUIC
+        // channel. The router is read by the REST handler via the
+        // `dyn ExecutorSessionRouter` cast; the trait's new
+        // `register_executor_route` default is a no-op, so the in-tree
+        // `StaticExecutorRouter` is the implementation that actually
+        // accepts writes.
+        let session_router =
+            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+        state.executor_session_router = Some(
+            session_router
+                as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
+        );
+
         // LR3: install the production Tart-backed VM session launcher
         // so the new `POST /api/v1/vm-sessions/launch` endpoint can
         // stage the BI1 share + boot a Tart VM in-process. The

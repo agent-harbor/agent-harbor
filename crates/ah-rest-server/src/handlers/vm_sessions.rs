@@ -362,6 +362,25 @@ async fn dispatch_execute_agent(
         }
     };
 
+    // SC9: register the session in the executor-session router so subsequent
+    // pull-RPC-backed REST endpoints (notably
+    // `GET /api/v1/sessions/{id}/diff`) route the request over THIS QUIC
+    // connection instead of falling back to the host's local AgentFS state.
+    // The route stays installed for the lifetime of the session id; on
+    // executor disconnect the connection drops and any in-flight RPC will
+    // surface a transport error, which the REST handler maps to the
+    // `503 executor_unreachable` envelope via the presence check.
+    if let Some(router) = state.executor_session_router.as_ref() {
+        let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
+        router.register_executor_route(&session_id, vm_id, client).await;
+        debug!(
+            vm_id = %vm_id,
+            session_id = %session_id,
+            "SC9: registered session in executor router for pull-RPC dispatch"
+        );
+    }
+
     let rpc_request = PullRpcRequest::ExecuteAgent {
         agent: req.agent.clone(),
         prompt: req.prompt.clone(),

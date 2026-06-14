@@ -87,6 +87,26 @@ pub trait ExecutorSessionRouter: Send + Sync {
     async fn route_branch(&self, branch_id: &str) -> Option<ExecutorRoute> {
         self.route_session(branch_id).await
     }
+
+    /// SC9: register `session_id` as executor-resident on `executor_id`,
+    /// bound to the supplied pull-RPC client. The default impl is a
+    /// no-op so router implementations that don't support registration
+    /// (e.g. a read-only DB-backed router that derives routes from a
+    /// `sessions.executor_id` column) can ignore the call without
+    /// breaking the production wiring. The
+    /// [`StaticExecutorRouter`] used by the in-tree production wiring
+    /// overrides this to forward the call into its in-memory map.
+    async fn register_executor_route(
+        &self,
+        _session_id: &str,
+        _executor_id: &str,
+        _client: Arc<dyn ExecutorPullClient>,
+    ) {
+    }
+
+    /// SC9: drop any registered route for `session_id`. Companion to
+    /// [`register_executor_route`] — default no-op for the same reason.
+    async fn forget_session_route(&self, _session_id: &str) {}
 }
 
 /// Errors from the pull-client transport. The REST handlers map these
@@ -349,6 +369,20 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
             }),
             _ => Some(ExecutorRoute::Local),
         }
+    }
+
+    async fn register_executor_route(
+        &self,
+        session_id: &str,
+        executor_id: &str,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
+        self.set_executor_route(session_id.to_string(), executor_id.to_string(), client)
+            .await;
+    }
+
+    async fn forget_session_route(&self, session_id: &str) {
+        self.routes.write().await.remove(session_id);
     }
 }
 
