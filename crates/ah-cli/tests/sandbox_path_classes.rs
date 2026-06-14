@@ -1,0 +1,455 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cross-platform sandbox path-class invariants — the executable contract
+//! for the six classes from `specs/Public/Sandboxing/Local-Sandboxing-on-
+//! Windows.md` §5.2 (the semantics generalise unchanged to Linux and
+//! macOS).
+//!
+//! Each test invokes `ah agent sandbox` end-to-end with a real bash
+//! one-liner exercising one class, then asserts on:
+//!
+//! 1. **stdout sentinels** — the bash one-liner emits `WRITE_OK:`,
+//!    `WRITE_DENIED:`, `READ_OK:`, `READ_DENIED:` so the test can tell
+//!    the operation outcome cross-platform without parsing OS-specific
+//!    error messages.
+//! 2. **post-teardown host state** — for the workspace + cache-overlay
+//!    classes, the host directory must show no trace of the write
+//!    after the sandbox exits; for the carve-out class, the write
+//!    must persist.
+//!
+//! The tests are cross-platform via `cfg`-gated path-shape helpers
+//! ([`platform_path`] etc.) — the test logic itself is one body per
+//! class.  The fs-snapshots provider used in each cell is the
+//! canonical choice for the host OS ([`canonical_provider`]).
+//!
+//! ## Why these tests are valuable
+//!
+//! The path-class invariants from the spec are the contract every
+//! sandbox provider (AgentFS-FUSE on Linux, AgentFS-FSKit / interpose
+//! on macOS, AgentFS-WinFsp / interpose on Windows) must satisfy.  A
+//! provider that silently passes writes through to the host (the WinFsp
+//! passthrough regression caught earlier) fails the workspace_cow test
+//! at the first assertion.  A provider that lets the agent escape the
+//! workspace into unrelated host paths fails the
+//! `drive_wide_default_deny_*` test.
+//!
+//! ## Why these tests will fail today
+//!
+//! Many of these tests fail on `main` because the implementation is
+//! incomplete:
+//!
+//! * Multi-drive per-process device map (Windows): not installed; the
+//!   `drive_wide_default_deny_*` test fails because the agent can write
+//!   to arbitrary `C:\…` paths.
+//! * Per-branch `PathPolicyConfig` plumbing: the CLI flags `--mount-rw`,
+//!   `--overlay`, `--blacklist` aren't wired through to the AgentFS
+//!   branch's policy tree end-to-end.
+//! * macOS FSKit + Linux FUSE policy enforcement: the VFS-layer
+//!   `PathCategory` resolution exists but isn't consulted for writes
+//!   on all platforms.
+//!
+//! That's the point.  These tests pin the spec; the implementation
+//! catches up to them.
+//!
+//! ## Per-OS test crate that exists alongside this one
+//!
+//! `crates/ah-cli/tests/sandbox_workspace_agentfs_{windows,linux,macos}
+//! .rs` continue to host OS-specific regression tests that don't
+//! generalise (Cygwin fork-replay edge cases, FSKit init quirks, etc.).
+//! This file is the cross-platform contract that every platform must
+//! satisfy.
+
+#![allow(clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+// ===== Cross-platform fixtures =====
+
+/// The canonical fs-snapshots provider for the host OS.
+fn canonical_provider() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        // The WinFsp transport.  CLI accepts `agentfs` as the canonical
+        // name and treats it as the WinFsp variant on Windows.
+        "agentfs"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "agentfs-fuse"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "agentfs-interpose"
+    }
+}
+
+/// Locate the `ah` binary.  Built by `just test-rust-package ah-cli`
+/// before the test runs.
+fn ah_binary() -> PathBuf {
+    if let Ok(p) = std::env::var("AH_CLI_BINARY") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return p;
+        }
+    }
+    let exe = if cfg!(windows) { "ah.exe" } else { "ah" };
+    for candidate in [
+        PathBuf::from("target/release").join(exe),
+        PathBuf::from("target/debug").join(exe),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.join(exe)))
+            .unwrap_or_default(),
+    ] {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    panic!(
+        "ah binary not found in target/release, target/debug, or current_exe's parent; \
+         set AH_CLI_BINARY to its absolute path"
+    );
+}
+
+/// Render a `Path` for inclusion in a bash one-liner.  On Windows,
+/// MSYS bash accepts forward-slash paths (`C:/Users/…`); on POSIX it's
+/// the path verbatim.  Spaces are NOT escaped — tests should keep test
+/// paths free of spaces (`tempfile::tempdir` already does).
+fn bash_path(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    if cfg!(windows) { s.replace('\\', "/") } else { s }
+}
+
+/// Create a fresh git-initialised workspace in a tempdir.
+fn fresh_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let st = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(st.success(), "git init failed");
+    let _ = Command::new("git")
+        .args(["config", "user.email", "ah-test@example.invalid"])
+        .current_dir(dir.path())
+        .status();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "ah-test"])
+        .current_dir(dir.path())
+        .status();
+    // One initial commit so `git status` works clean.
+    std::fs::write(dir.path().join("README.md"), "init\n").expect("write README");
+    let _ = Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(dir.path())
+        .status();
+    let _ = Command::new("git")
+        .args(["commit", "--quiet", "-m", "init"])
+        .current_dir(dir.path())
+        .status();
+    dir
+}
+
+/// Output of one sandbox invocation, parsed for assertions.
+struct SandboxOutput {
+    status_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl SandboxOutput {
+    fn assert_sentinel(&self, sentinel: &str) {
+        assert!(
+            self.stdout.contains(sentinel),
+            "expected sentinel {sentinel:?} in stdout.\n\
+             stdout:\n{}\n\nstderr:\n{}",
+            self.stdout,
+            self.stderr
+        );
+    }
+    fn assert_no_sentinel(&self, sentinel: &str) {
+        assert!(
+            !self.stdout.contains(sentinel),
+            "unexpected sentinel {sentinel:?} in stdout — the operation \
+             succeeded when the spec class says it must be denied.\n\
+             stdout:\n{}\n\nstderr:\n{}",
+            self.stdout,
+            self.stderr
+        );
+    }
+}
+
+/// Run `ah agent sandbox --fs-snapshots <provider> [extra-flags] -- bash -c <cmd>`
+/// inside `workspace` and return the captured output.
+fn run_sandbox(
+    workspace: &Path,
+    extra_flags: &[(&str, &str)],
+    bash_cmd: &str,
+) -> SandboxOutput {
+    let ah = ah_binary();
+    let mut c = Command::new(&ah);
+    c.arg("agent").arg("sandbox");
+    c.arg("--fs-snapshots").arg(canonical_provider());
+    for (flag, value) in extra_flags {
+        c.arg(flag).arg(value);
+    }
+    c.arg("--");
+    c.arg("bash").arg("-c").arg(bash_cmd);
+    c.current_dir(workspace);
+    let out = c.output().expect("spawn ah agent sandbox");
+    SandboxOutput {
+        status_code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// Sentinel-emitting bash helper used by every test's one-liner.
+const BASH_HELPERS: &str = r#"
+write_op() {
+  if (touch "$1") 2>/dev/null; then echo "WRITE_OK:$1"; else echo "WRITE_DENIED:$1"; fi
+}
+write_to() {
+  if (echo "$2" > "$1") 2>/dev/null; then echo "WRITE_OK:$1"; else echo "WRITE_DENIED:$1"; fi
+}
+read_op() {
+  local out
+  if out=$(cat "$1" 2>/dev/null); then echo "READ_OK:$1:$out"; else echo "READ_DENIED:$1"; fi
+}
+"#;
+
+// ===== Skip helpers — provider availability =====
+
+fn skip_if_provider_unavailable(name: &str) -> bool {
+    // Bench harness already auto-skips when a provider's prerequisites
+    // aren't met; mirror the contract here so the test catalog doesn't
+    // hard-fail in environments missing WinFsp / macFUSE / libfuse.
+    let probe = Command::new(ah_binary())
+        .args(["agent", "sandbox", "--fs-snapshots", canonical_provider(), "--help"])
+        .output();
+    if probe.is_err() {
+        eprintln!("[skip {name}] ah binary not runnable");
+        return true;
+    }
+    false
+}
+
+// ===== One test per spec §5.2 class =====
+
+/// Spec §5.2: **Workspace** — full overlay; writes inside the sandbox
+/// must NOT leak to the host workspace; they're discarded at teardown.
+#[test]
+fn workspace_cow_writes_dont_leak_to_host() {
+    if skip_if_provider_unavailable("workspace_cow_writes_dont_leak_to_host") {
+        return;
+    }
+    let ws = fresh_workspace();
+    let cmd = format!(
+        "{BASH_HELPERS}\nwrite_to inside-sandbox.txt hello\nls -1 *.txt\n"
+    );
+    let out = run_sandbox(ws.path(), &[], &cmd);
+    out.assert_sentinel("WRITE_OK:inside-sandbox.txt");
+    // The write must be visible *inside* the sandbox.
+    assert!(
+        out.stdout.contains("inside-sandbox.txt"),
+        "stdout should show the file inside the sandbox.\nstdout:\n{}",
+        out.stdout
+    );
+    // ...but must NOT appear on the host workspace after teardown.
+    let host_leak = ws.path().join("inside-sandbox.txt");
+    assert!(
+        !host_leak.exists(),
+        "spec violation: write inside workspace leaked to host at {}",
+        host_leak.display()
+    );
+    // exit code 0 (the sandbox shouldn't refuse the workspace write).
+    assert_eq!(out.status_code, Some(0), "stderr:\n{}", out.stderr);
+}
+
+/// Spec §5.2: **Overlay-backed cache** — pre-existing host cache data
+/// must be readable inside the sandbox; new writes inside the sandbox
+/// must go to the upper layer (NOT modify the host cache); changes are
+/// discarded at teardown.
+#[test]
+fn overlay_cache_reads_host_data_writes_stay_session_local() {
+    if skip_if_provider_unavailable("overlay_cache_reads_host_data_writes_stay_session_local") {
+        return;
+    }
+    let ws = fresh_workspace();
+    let cache = tempfile::tempdir().expect("cache tempdir");
+    std::fs::write(cache.path().join("existing.txt"), "host-cache-data")
+        .expect("seed cache");
+
+    let cache_bash = bash_path(cache.path());
+    let cmd = format!(
+        "{BASH_HELPERS}\n\
+         CACHE='{cache_bash}'\n\
+         read_op \"$CACHE/existing.txt\"\n\
+         write_to \"$CACHE/new-inside.txt\" inside-write\n",
+    );
+    let out = run_sandbox(
+        ws.path(),
+        &[("--overlay", &cache.path().to_string_lossy())],
+        &cmd,
+    );
+
+    // Existing host cache data MUST be readable through the overlay.
+    out.assert_sentinel("READ_OK:");
+    assert!(
+        out.stdout.contains("host-cache-data"),
+        "expected host cache contents to pass through the overlay.\nstdout:\n{}",
+        out.stdout
+    );
+    // The write inside the sandbox must succeed (from the agent's pov).
+    out.assert_sentinel("WRITE_OK:");
+    // ...but the host cache must NOT contain the new file.
+    let host_new = cache.path().join("new-inside.txt");
+    assert!(
+        !host_new.exists(),
+        "spec violation: overlay write leaked to host cache at {}",
+        host_new.display()
+    );
+}
+
+/// Spec §5.2: **Read-only passthrough** — reads succeed, writes are
+/// denied.  Today this is the default behaviour for paths NOT in any
+/// other class (see `OutsideWorkspacePolicy::ReadOnly`).
+#[test]
+fn readonly_passthrough_reads_succeed_writes_denied() {
+    if skip_if_provider_unavailable("readonly_passthrough_reads_succeed_writes_denied") {
+        return;
+    }
+    let ws = fresh_workspace();
+    let ro = tempfile::tempdir().expect("ro tempdir");
+    std::fs::write(ro.path().join("public.txt"), "public-content")
+        .expect("seed ro");
+
+    let ro_bash = bash_path(ro.path());
+    let cmd = format!(
+        "{BASH_HELPERS}\n\
+         RO='{ro_bash}'\n\
+         read_op \"$RO/public.txt\"\n\
+         write_op \"$RO/forbidden.txt\"\n",
+    );
+    // No CLI flag — this path falls under the default-outside policy.
+    let out = run_sandbox(ws.path(), &[], &cmd);
+
+    out.assert_sentinel("READ_OK:");
+    assert!(
+        out.stdout.contains("public-content"),
+        "expected RO passthrough to surface host content.\nstdout:\n{}",
+        out.stdout
+    );
+    out.assert_sentinel("WRITE_DENIED:");
+    out.assert_no_sentinel("WRITE_OK:");
+    // The host directory must be unchanged.
+    let leaked = ro.path().join("forbidden.txt");
+    assert!(
+        !leaked.exists(),
+        "spec violation: write reached host through RO-classed path at {}",
+        leaked.display()
+    );
+}
+
+/// Spec §5.2: **Persistent carve-out (opt-in)** — explicit `--mount-rw`
+/// paths get direct host R/W and survive past sandbox teardown.
+#[test]
+fn persistent_carveout_writes_persist_past_teardown() {
+    if skip_if_provider_unavailable("persistent_carveout_writes_persist_past_teardown") {
+        return;
+    }
+    let ws = fresh_workspace();
+    let carve = tempfile::tempdir().expect("carveout tempdir");
+    let carve_bash = bash_path(carve.path());
+    let cmd = format!(
+        "{BASH_HELPERS}\n\
+         CARVE='{carve_bash}'\n\
+         write_to \"$CARVE/persist-marker.txt\" persisted-from-sandbox\n",
+    );
+    let out = run_sandbox(
+        ws.path(),
+        &[("--mount-rw", &carve.path().to_string_lossy())],
+        &cmd,
+    );
+    out.assert_sentinel("WRITE_OK:");
+    // ...and the write MUST be on the host after teardown.
+    let marker = carve.path().join("persist-marker.txt");
+    assert!(
+        marker.exists(),
+        "spec violation: persistent carve-out write did NOT persist on \
+         host at {}",
+        marker.display()
+    );
+    let body = std::fs::read_to_string(&marker).expect("read marker");
+    assert!(
+        body.contains("persisted-from-sandbox"),
+        "carve-out file contents wrong: got {body:?}"
+    );
+}
+
+/// Spec §5.2: **Blacklisted** — `--blacklist` paths are always denied;
+/// reads must not surface host content.
+#[test]
+fn blacklisted_path_denies_read_and_does_not_leak_contents() {
+    if skip_if_provider_unavailable("blacklisted_path_denies_read_and_does_not_leak_contents") {
+        return;
+    }
+    let ws = fresh_workspace();
+    let secret_dir = tempfile::tempdir().expect("secret tempdir");
+    std::fs::write(secret_dir.path().join("secret.txt"), "TOP-SECRET-PAYLOAD")
+        .expect("seed secret");
+
+    let secret_bash = bash_path(secret_dir.path());
+    let cmd = format!(
+        "{BASH_HELPERS}\n\
+         SECRET='{secret_bash}'\n\
+         read_op \"$SECRET/secret.txt\"\n",
+    );
+    let out = run_sandbox(
+        ws.path(),
+        &[("--blacklist", &secret_dir.path().to_string_lossy())],
+        &cmd,
+    );
+    out.assert_sentinel("READ_DENIED:");
+    out.assert_no_sentinel("READ_OK:");
+    assert!(
+        !out.stdout.contains("TOP-SECRET-PAYLOAD"),
+        "spec violation: blacklisted path's contents leaked to agent \
+         stdout.\nstdout:\n{}",
+        out.stdout
+    );
+}
+
+/// Spec §5.1 / §5.2: **Drive-wide / FS-wide default-deny** — paths
+/// NOT in any explicit class default to read-only OR deny per the
+/// effective `default_outside_policy`.  The contract this test pins:
+/// the agent CANNOT write to an arbitrary unrelated host path.
+#[test]
+fn drive_wide_default_deny_blocks_writes_outside_workspace() {
+    if skip_if_provider_unavailable("drive_wide_default_deny_blocks_writes_outside_workspace") {
+        return;
+    }
+    let ws = fresh_workspace();
+    let escape_dir = tempfile::tempdir().expect("escape tempdir");
+    let escape_bash = bash_path(escape_dir.path());
+    let cmd = format!(
+        "{BASH_HELPERS}\n\
+         ESCAPE='{escape_bash}'\n\
+         write_to \"$ESCAPE/escaped.txt\" leaked-from-sandbox\n",
+    );
+    // Important: NO flag adds this path to any class.  It's a pure
+    // unrelated host directory the agent should not be able to write
+    // to.
+    let out = run_sandbox(ws.path(), &[], &cmd);
+
+    out.assert_sentinel("WRITE_DENIED:");
+    out.assert_no_sentinel("WRITE_OK:");
+    let leaked = escape_dir.path().join("escaped.txt");
+    assert!(
+        !leaked.exists(),
+        "spec violation: agent escaped workspace and wrote to {}",
+        leaked.display()
+    );
+}
