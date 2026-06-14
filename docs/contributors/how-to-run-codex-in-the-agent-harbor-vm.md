@@ -306,6 +306,88 @@ ls /tmp/sc8/data/recordings/vm-session-<vm_id>/
 curl -fsS http://127.0.0.1:4111/api/v1/sessions | jq '.sessions[] | select(.id | startswith("vm-session-"))'
 ```
 
+## SC9 — session diff forwarded over the enrollment channel (June 2026)
+
+`GET /api/v1/sessions/{id}/diff` is now wired all the way through for
+VM-resident sessions. The host's REST handler routes the request as a
+pull-RPC over the in-VM daemon's enrollment QUIC channel, which serves
+the response from `git diff` against the session's working directory.
+
+The three SC9 wiring gaps that landed in this change:
+
+- The launch handler registers the new session id in
+  `state.executor_session_router` (a `StaticExecutorRouter` installed
+  at daemon-boot time) when it dispatches `ExecuteAgent`. Subsequent
+  `/sessions/{id}/diff` reads find the route and dispatch the
+  pull-RPC over the same QUIC connection.
+- `InVmLocalServices::get_session_diff` was a stub that returned
+  `not_implemented`; it now shells out to `git -C <cwd> diff HEAD`
+  against the working directory `execute_agent` recorded for the
+  session, summarizes the unified diff into `files_changed`,
+  `lines_added`, `lines_removed`, and returns the full diff text in
+  the `SessionDiffPayload`.
+- The REST handler already had the executor-routing path in place; it
+  no longer falls through to `local_session_diff` when the router
+  resolves the session to an executor.
+
+### Direct in-process verification
+
+The full live demo against the project image is still gated by the
+same SC3 enrollment timeout the SC8 section documents. The canonical
+SC9 verification is the in-process integration test
+`crates/ah-cli/tests/sc9_session_diff_forwarding.rs`, which:
+
+1. Stands up a real `ah_rest_server::Server`.
+2. Installs an `InProcessPullClient` that hands `PullRpcRequest`s
+   directly to a production `InVmLocalServices` (bypassing only the
+   QUIC bytes — the dispatcher's encode/route/respond logic still
+   runs).
+3. Pre-seeds a git repo in a tempdir, registers it under a fake
+   session id, and HTTP-GETs `/api/v1/sessions/{id}/diff`.
+4. Asserts the response carries the unified diff (proving the REST
+   handler routed through the pull-RPC path and **did not** fall back
+   to the host's local AgentFS state).
+
+Run it standalone:
+
+```sh
+direnv exec . scripts/run-test-suite.sh cargo nextest run \
+  -p ah-cli --test sc9_session_diff_forwarding
+```
+
+### Live VM demo — current status
+
+The live demo requires the SC3 enrollment chain to complete inside the
+VM. As of this commit, repeated attempts against
+`ah-macos-tahoe-agent-harbor` time out at the 180s
+`await_enrollment` step in `POST /api/v1/vm-sessions/launch`. The
+in-process integration test above is the canonical SC9 verification
+until the SC3 reliability work lands. The launch + diff response shapes
+the live demo would produce look like:
+
+```jsonc
+// POST /api/v1/vm-sessions/launch
+{
+  "session_id": "vm-session-<vm_id>",
+  "executor_id": "<vm_id>",
+  "status": "agent_exited",
+  "exit_code": 0,
+  ...
+}
+
+// GET /api/v1/sessions/<session_id>/diff
+{
+  "subject": { "kind": "session", "id": "vm-session-<vm_id>" },
+  "from":    { "kind": "snapshot", "id": "git-head",      "contentId": "git-head" },
+  "to":      { "kind": "snapshot", "id": "git-worktree",  "contentId": "git-worktree" },
+  "diff":    "diff --git a/sc9-test.txt b/sc9-test.txt\n...+new-content...",
+  "stat":    " sc9-test.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+  "filesChanged": 1,
+  "linesAdded": 1,
+  "linesRemoved": 1
+}
+```
+
 ## Troubleshooting
 
 | Symptom                                                                           | Likely cause                                                                                                           | Fix                                                                                                                                                                                 |
