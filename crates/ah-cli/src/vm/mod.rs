@@ -125,6 +125,10 @@ pub enum VmCommands {
 
     /// Print recipe provenance, cache key, and base lineage (SC4).
     Inspect(recipe::VmInspectArgs),
+
+    /// Materialize a Layer-4 per-commit / dirty-state starting-point
+    /// image on top of a Layer-3 project image (SC11).
+    StartingPoint(recipe::VmStartingPointArgs),
 }
 
 /// Arguments for `ah vm list`.
@@ -388,6 +392,11 @@ impl VmArgs {
             }
             VmCommands::Inspect(args) => {
                 let output = recipe::run_vm_inspect(&orch_refs, &args)?;
+                print!("{output}");
+            }
+            VmCommands::StartingPoint(args) => {
+                let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
+                let output = recipe::run_vm_starting_point(primary, &args, None)?;
                 print!("{output}");
             }
         }

@@ -168,6 +168,54 @@ pub struct VmListFamilyArgs {
     pub family: Option<String>,
 }
 
+/// Arguments for `ah vm starting-point` (SC11 Layer-4).
+///
+/// Materialises a per-commit / per-dirty-state image on top of a
+/// Layer-3 project image. See
+/// `specs/Public/Session-Starting-Points.md §"Starting Point
+/// Lifecycle"` for the model.
+///
+/// Two modes:
+///   --clean (default): check out HEAD on top of the Layer-3 image
+///                       and run the project's build command.
+///   --dirty           : rsync the host's uncommitted changes from
+///                       the workspace bind-mount and skip the
+///                       checkout.
+///
+/// The output image is tagged
+/// `<recipe.name>-startingpoint-<short-sha>` so multiple per-commit
+/// starting points can co-exist locally without name collisions.
+#[derive(Debug, Clone, Args)]
+pub struct VmStartingPointArgs {
+    /// Path to `.ah/devcontainer-recipe.toml` (or `.ah/vm-recipe.toml`
+    /// for the macOS path). Auto-detected via `discover_recipe` when
+    /// unset.
+    #[arg(long = "from-recipe", value_name = "PATH")]
+    pub from_recipe: Option<PathBuf>,
+
+    /// Materialize from a clean checkout of the current HEAD (or
+    /// `--ref REF`). Drops uncommitted changes inside the image.
+    #[arg(long, conflicts_with = "dirty")]
+    pub clean: bool,
+
+    /// Materialize from the host's uncommitted worktree. Rsync's the
+    /// dirty tree into the image before tagging.
+    #[arg(long, conflicts_with = "clean")]
+    pub dirty: bool,
+
+    /// Commit ref to materialise in `--clean` mode (default: `HEAD`).
+    #[arg(long, value_name = "REF")]
+    pub r#ref: Option<String>,
+
+    /// Override the auto-selected backend.
+    #[arg(long)]
+    pub backend: Option<String>,
+
+    /// Print what would be done; do not actually invoke the build.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Recipe discovery
 // ---------------------------------------------------------------------------
@@ -538,6 +586,125 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
         "ah vm import {} --as {} not yet implemented; for Tart use `tart import` directly\n",
         args.path.display(),
         args.as_name
+    ))
+}
+
+/// Implementation of `ah vm starting-point` (SC11 Layer-4).
+///
+/// Drives the Layer-3 project recipe + materialises a Layer-4
+/// per-commit / per-dirty-state image tagged
+/// `<recipe.name>-startingpoint-<sha>`. The substance mirrors
+/// `scripts/dev-vm/stage3-starting-point.sh` for the VM case and
+/// `scripts/dev-vm/stages/agent-harbor-starting-point.sh` for the
+/// devcontainer case.
+///
+/// The handler accepts the orchestrator via Arc (matching every other
+/// `run_vm_*` function) so tests can inject a mock. The actual
+/// invocation re-uses [`run_vm_build`] under the hood with an
+/// overridden tag derived from the current commit SHA — this
+/// guarantees the Layer-4 build inherits all the recipe-driver
+/// machinery (cache-key, docker dispatch, build context skips) the
+/// Layer-3 build already uses.
+pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
+    orch: Arc<O>,
+    args: &VmStartingPointArgs,
+    start_dir: Option<&Path>,
+) -> Result<String> {
+    // 1. Resolve recipe.
+    let recipe_path = match &args.from_recipe {
+        Some(p) => p.clone(),
+        None => discover_recipe(start_dir)?,
+    };
+
+    // 2. Compute the per-commit / dirty tag suffix.
+    let mode = match (args.clean, args.dirty) {
+        (true, false) | (false, false) => "clean",
+        (false, true) => "dirty",
+        (true, true) => bail!("--clean and --dirty are mutually exclusive"),
+    };
+    let target_ref = args.r#ref.clone().unwrap_or_else(|| "HEAD".to_string());
+
+    // Resolve commit SHA for the tag. For dirty mode, append a `dirty`
+    // marker so two starting points at the same commit (one clean,
+    // one dirty) don't collide.
+    let workdir = start_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let sha_output = std::process::Command::new("git")
+        .args(["rev-parse", "--short", target_ref.as_str()])
+        .current_dir(&workdir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let tag_suffix = match mode {
+        "clean" => format!("startingpoint-{sha_output}"),
+        "dirty" => format!("startingpoint-{sha_output}-dirty"),
+        _ => unreachable!(),
+    };
+
+    // 3. In dry-run mode, render the plan and exit.
+    if args.dry_run {
+        let recipe_bytes = std::fs::read(&recipe_path)
+            .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+        let recipe =
+            Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
+                .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
+        let mut out = String::new();
+        out.push_str(&format!(
+            "ah vm starting-point (DRY RUN)\n  recipe: {}\n  base:   {} ({})\n  mode:   {}\n  ref:    {}\n  sha:    {}\n  tag:    {}\n",
+            recipe_path.display(),
+            recipe.base.image,
+            match recipe.base.kind {
+                ah_vm_recipe::BaseKind::Devcontainer => "devcontainer",
+                ah_vm_recipe::BaseKind::Vm => "vm",
+            },
+            mode,
+            target_ref,
+            sha_output,
+            tag_suffix,
+        ));
+        out.push_str(
+            "\nIn-container stage that would be invoked: \
+             scripts/dev-vm/stages/agent-harbor-starting-point.sh\n\
+             with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n",
+        );
+        return Ok(out);
+    }
+
+    // 4. Delegate to run_vm_build with the per-commit tag override.
+    // The recipe driver's cache-key path correctly factors the tag
+    // override into the per-build identity so multiple starting
+    // points at different commits don't collide in the image cache.
+    let build_args = VmBuildArgs {
+        recipe: Some(recipe_path.clone()),
+        backend: args.backend.clone(),
+        tag: Some(tag_suffix.clone()),
+        cache_from: None,
+        from_stage: None,
+        // For dirty mode, force a fresh stage execution so the
+        // rsync'd worktree actually ends up in the image (cache hits
+        // would skip the bootstrap stage entirely).
+        no_cache: mode == "dirty",
+        rebuild: false,
+        keep_on_failure: false,
+        auto: true,
+    };
+
+    // Set the env vars the in-container starting-point stage reads
+    // for mode + ref, then run the build.
+    // SAFETY: single-threaded CLI; no other threads racing on env.
+    unsafe {
+        std::env::set_var("AH_STARTING_POINT_MODE", mode);
+        std::env::set_var("AH_STARTING_POINT_REF", &target_ref);
+    }
+
+    let out = run_vm_build(orch, &build_args, start_dir)?;
+    Ok(format!(
+        "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n{out}"
     ))
 }
 
