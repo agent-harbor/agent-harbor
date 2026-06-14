@@ -28,6 +28,7 @@
     "pathspecs",
     "redactions",
     "resaving",
+    "startingpoint",
     "TOTP",
     "unresponded",
     "configurator",

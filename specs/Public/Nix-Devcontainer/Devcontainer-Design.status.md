@@ -18,31 +18,35 @@ References:
 
 ### Deliverables
 
-1. `agent-harbor-nix-base` image (GHCR)
+1. `agent-harbor-nix-base` image (GHCR) — **shipped (SC11 Commit 1)**
 
 - Nix with flakes enabled, substituters/cachix configured.
 - Declared persistent volumes for `/nix` and common caches.
 - Minimal init and entrypoint that sources project devshell if present.
+- Location: `packaging/devcontainers/nix-base/{Dockerfile,vm-recipe.toml}`. Buildable via `docker build packaging/devcontainers/nix-base` or `ah vm build --recipe packaging/devcontainers/nix-base/vm-recipe.toml`. GHCR publication: TODO (CI pipeline, deliverable 5 below).
 
-2. `agent-harbor-agents-base` image (GHCR)
+2. `agent-harbor-agents-base` image (GHCR) — **shipped (SC11 Commit 2)**
 
-- FROM nix base, installs supported agentic CLIs via Nix; aligns versions with repository’s Nix package set.
-- Integrations with agent‑provided hook mechanisms (e.g., Claude Code hooks) to emit SessionMoments and trigger FsSnapshots. Shell‑level hooks are out of scope.
+- FROM nix base, installs supported agentic CLIs via Nix; aligns versions with repository's Nix package set (the canonical list is `aiCodingAgents` in `nix/package-sets/tools.nix`).
+- Integrations with agent‑provided hook mechanisms (e.g., Claude Code hooks) to emit SessionMoments and trigger FsSnapshots. Shell‑level hooks are out of scope. **STUB scaffolding only** — per-agent hook directories created; `ah-emit-session-moment` helper installed; full wiring lands when AHR Event Fusion migrates from the recorder (`specs/Public/AHR-Event-Fusion.md`).
 - Credential bridges via env pass‑through and read‑only mounts; no secrets in layers.
+- Location: `packaging/devcontainers/agents-base/{Dockerfile,vm-recipe.toml,hooks/,scripts/}`.
 
-3. Reference project devcontainer
+3. Reference project devcontainer — **shipped (SC11 Commit 3 + Commit 5)**
 
-- `devcontainer.json` consuming Agents Base; named volumes for caches; `postCreateCommand` hooks.
-- `.devcontainer/ah-healthcheck` implementing the health contract with `--json` output.
+- `devcontainer.json` consuming Agents Base via `build.dockerfile` + `AGENTS_BASE_IMAGE` arg; named volumes for npm/yarn/pnpm/pip/go-build/go-mod (plus the pre-existing nix-store + cargo cache); `postCreateCommand` calls `ah-devshell-warmup` (single source of truth shared with the in-container bootstrap stage).
+- `.devcontainer/ah-healthcheck` implementing the health contract with `--json` output (Commit 5). Probes nix + flakes, devshell, task-runner (just/make), git, disk free space, and an optional `ah` check. Exit codes: 0 (passed), 1 (failed), 2 (misconfiguration).
+- Layer-3 recipe at `.ah/devcontainer-recipe.toml` (sibling to `.ah/vm-recipe.toml`); `ah vm build` auto-detects the right one by host platform (Tart on macOS, devcontainer on Linux), with `--recipe PATH` override.
+- Layer-4 starting-point materialization via `ah vm starting-point [--clean | --dirty] [--ref REF]` (Commit 4); driven by `scripts/dev-vm/stages/agent-harbor-starting-point.sh` and tagged `<recipe>-startingpoint-<sha>` (or `<recipe>-startingpoint-<sha>-dirty` in dirty mode).
 
-4. AH CLI integration
+4. AH CLI integration — **shipped (SC11 Commit 5)**
 
-- `ah repo check` invokes `.devcontainer/ah-healthcheck` via Dev Containers CLI when available; falls back to `just health`/`make health` on host.
-- `ah health --caches` prints configured cache mounts and sizes.
+- `ah repo check` invokes `.devcontainer/ah-healthcheck` via Dev Containers CLI when available; falls back to `just health`/`make health` on host. With `--host`, runs the script directly on the host (useful for iterating without rebuilding the container).
+- `ah health --caches` prints configured cache mounts and sizes. **Not yet implemented** — separate follow-up.
 
-5. CI pipeline
+5. CI pipeline — **deferred**
 
-- Image builds, cache benchmarks (cold vs warm), credential probes, hook smoke tests, and cross‑platform matrix.
+- Image builds, cache benchmarks (cold vs warm), credential probes, hook smoke tests, and cross‑platform matrix. The SC11 work landed the buildable Dockerfiles + recipes; CI orchestration (build + publish + scan) is the next milestone.
 
 ### Success criteria (acceptance)
 
@@ -125,15 +129,17 @@ M9. Documentation and examples (1–2d)
 
 ### Status tracking
 
-- M0: pending
-- M1: pending
-- M2: pending
-- M3: pending
-- M4: pending
-- M5: pending
-- M6: pending
-- M7: pending
-- M8: pending
-- M9: pending
+- M0: shipped (SC11 — layered image scaffolding lands at packaging/devcontainers/)
+- M1: shipped (SC11 Commit 1 — `agent-harbor-nix-base` Dockerfile + recipe + Docker dispatch in ah-vm-recipe)
+- M2: shipped (SC11 Commit 2 — `agent-harbor-agents-base` Dockerfile + recipe; agentic CLIs installed via Nix from `aiCodingAgents`)
+- M3: shipped (SC11 Commit 3 — `containerEnv` allowlist expanded in devcontainer.json: OPENAI/ANTHROPIC/OPENROUTER/HUGGING_FACE_HUB_TOKEN + GITHUB/GITLAB/BITBUCKET tokens)
+- M4: shipped (SC11 Commit 3 — per-language cache volumes added: npm/yarn/pnpm/pip/go-build/go-mod, on top of the pre-existing nix-store + cargo caches)
+- M5: shipped (SC11 Commit 5 — `.devcontainer/ah-healthcheck` + `ah repo check` with `--json` and `--host` fallback paths)
+- M6: stub (SC11 Commit 2 — hook directories + `ah-emit-session-moment` helper; full AHR fusion wiring deferred)
+- M7: pending (cross-platform CI matrix)
+- M8: pending (GHCR publication + SBOM)
+- M9: pending (docs site updates)
 
 ### Change log
+
+- 2026-06-15: SC11 Commits 1–5 land the four-layer base image set (Layer-2 nix-base, Layer-2.5 agents-base, Layer-3 project, Layer-4 starting-point) plus the `ah vm starting-point` and `ah repo check` CLI integrations.
