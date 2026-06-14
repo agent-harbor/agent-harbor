@@ -409,23 +409,62 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // (it builds the orchestrator lazily); other platforms keep
         // the default unconfigured launcher and surface a clear
         // 200+status="error" REST response.
-        #[cfg(target_os = "macos")]
-        {
-            match ah_vm::backends::tart::TartOrchestrator::new_macos() {
-                Ok(orch) => {
-                    let launcher = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
-                        std::sync::Arc::new(orch),
-                    );
-                    state.vm_session_launcher = launcher;
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "LR3: TartOrchestrator unavailable; vm-sessions/launch will surface a configuration error"
-                    );
+        //
+        // SC10: in addition to the Tart-backed VM launcher, install a
+        // Docker/Podman-backed devcontainer launcher when one of the
+        // container runtimes is on PATH. The two launchers are wrapped
+        // in a `RoutingVmSessionLauncher` that dispatches per request
+        // by the `vm_orchestrator` token (`"devcontainer"` / `"docker"`
+        // / `"podman"` → container; anything else → VM). The endpoint
+        // shape stays identical so existing callers don't break.
+        let vm_launcher: std::sync::Arc<
+            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+        > = {
+            #[cfg(target_os = "macos")]
+            {
+                match ah_vm::backends::tart::TartOrchestrator::new_macos() {
+                    Ok(orch) => {
+                        let l = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
+                            std::sync::Arc::new(orch),
+                        );
+                        l as std::sync::Arc<
+                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                        >
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "LR3: TartOrchestrator unavailable; falling back to \
+                             UnconfiguredVmSessionLauncher for VM requests"
+                        );
+                        state.vm_session_launcher.clone()
+                    }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            {
+                state.vm_session_launcher.clone()
+            }
+        };
+
+        let dc_launcher: Option<
+            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+        > = crate::agent::devcontainer_session_launcher::DevcontainerSessionLauncher::detect().map(
+            |l| l as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+        );
+
+        if dc_launcher.is_some() {
+            tracing::info!(
+                "SC10: DevcontainerSessionLauncher available; vm-sessions/launch \
+                 routes container requests to docker/podman"
+            );
         }
+
+        state.vm_session_launcher =
+            crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::new(
+                vm_launcher,
+                dc_launcher,
+            );
 
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await

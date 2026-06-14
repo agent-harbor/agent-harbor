@@ -4283,6 +4283,33 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<()> {
+        // SC10: by default, route the devcontainer dispatch through the
+        // same unified `POST /api/v1/vm-sessions/launch` pipeline that
+        // VMs use after SC2-SC9. The in-container enrollment-daemon
+        // dials the host's fleet QUIC port and the server dispatches
+        // `ExecuteAgent` over the retained QUIC connection — identical
+        // to the in-VM case, only the substrate differs.
+        //
+        // Operators on a deployment that still depends on the OLD
+        // dual-REST hop (host daemon → in-container `ah webui` →
+        // in-container `POST /api/v1/agents/sessions`) can opt out by
+        // setting `AH_DEVCONTAINER_LEGACY_REST_HOP=1` while they
+        // migrate. The legacy path is slated for removal after SC10
+        // ships and any remaining callers have moved.
+        if std::env::var("AH_DEVCONTAINER_LEGACY_REST_HOP").is_err() {
+            tracing::info!(
+                "SC10: dispatching devcontainer session via unified vm-sessions/launch \
+                 (set AH_DEVCONTAINER_LEGACY_REST_HOP=1 to use the legacy path)"
+            );
+            return self.run_in_devcontainer_via_unified_launcher(config, agent_software).await;
+        }
+
+        tracing::warn!(
+            "SC10: AH_DEVCONTAINER_LEGACY_REST_HOP=1 — using the pre-SC10 dual-REST-hop \
+             devcontainer path; this path is deprecated and will be removed"
+        );
+
+        // ---- Legacy pre-SC10 path follows ----
         // Step 1: Locate devcontainer.json in the workspace.
         let dc_json_path = find_devcontainer_json(&config.working_dir)
             .context("failed to find devcontainer.json in workspace")?;
@@ -4375,6 +4402,82 @@ impl AgentStartArgs {
             AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
+        }
+    }
+
+    /// SC10: dispatch a `--sandbox-type devcontainer` invocation
+    /// through the same unified `POST /api/v1/vm-sessions/launch`
+    /// pipeline that `--sandbox-type vm` uses. The handler then drives
+    /// the JWT mint + bootstrap-carrier stage + container boot +
+    /// enrollment-await + `ExecuteAgent` dispatch identically — only
+    /// the launcher implementation on the server side differs
+    /// (`DevcontainerSessionLauncher` instead of
+    /// `TartVmSessionLauncher`).
+    ///
+    /// This is the SC10 replacement for the pre-SC10
+    /// [`Self::run_in_devcontainer`] dual-REST-hop path. The OLD path
+    /// remains accessible via `AH_DEVCONTAINER_LEGACY_REST_HOP=1` for
+    /// one release while remaining callers migrate.
+    ///
+    /// Concretely: this method is a thin wrapper around
+    /// [`Self::run_vm_task`] that overrides the
+    /// `vm_orchestrator` token the launcher sees on the server side
+    /// to `"devcontainer"`, so the routing launcher
+    /// (`RoutingVmSessionLauncher`) dispatches to the Docker/Podman
+    /// implementation rather than the VM one.
+    async fn run_in_devcontainer_via_unified_launcher(
+        &self,
+        config: AgentLaunchConfig,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<()> {
+        // The "vm_name" we pass into the unified launcher IS the
+        // project image's OCI reference. The VM-side code interprets
+        // it as a base-image alias; the devcontainer-side launcher
+        // interprets it as a Docker image reference. The user supplies
+        // the image either via `--vm-name <oci-ref>` (reused verbatim)
+        // or via the `AH_DEVCONTAINER_IMAGE_OVERRIDE` env var the
+        // `DevcontainerSessionLauncher` honours.
+        let image_ref = self
+            .vm_name
+            .clone()
+            .or_else(|| std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE").ok())
+            .unwrap_or_else(|| {
+                // Fall back to a well-known dev image so the SC10
+                // happy-path doesn't immediately error out on the
+                // operator's first try. The dispatched container will
+                // fail to enroll without the in-container `ah` binary
+                // baked in; the operator then sets the image
+                // explicitly.
+                "mcr.microsoft.com/devcontainers/base:ubuntu-24.04".to_string()
+            });
+
+        let mut overridden = self.clone();
+        overridden.vm_orchestrator = "devcontainer".to_string();
+
+        tracing::info!(
+            image = %image_ref,
+            "SC10: dispatching devcontainer session via unified vm-sessions/launch"
+        );
+
+        // We don't need a real `VmOrchestrator` here — the launcher on
+        // the server side does the container boot. We pass a typed
+        // image reference as the `vm_id` argument so the REST request
+        // body's `vm_name` field carries the OCI reference.
+        let dummy_orch = overridden.create_vm_orchestrator().ok();
+        let vm_id: ah_vm::VmId = image_ref.clone();
+        match dummy_orch {
+            Some(orch) => {
+                Self::run_vm_task(&*orch, &vm_id, &config, agent_software, &overridden).await
+            }
+            None => {
+                // No host-side VmOrchestrator available — that's fine
+                // for the devcontainer path because all the
+                // substrate-specific work happens on the server side.
+                // Construct a noop orchestrator so the trait object
+                // requirement of `run_vm_task` is satisfied.
+                let noop = ah_vm::mock::MockVmOrchestrator::new();
+                Self::run_vm_task(&noop, &vm_id, &config, agent_software, &overridden).await
+            }
         }
     }
 
