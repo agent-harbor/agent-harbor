@@ -275,6 +275,30 @@ pub async fn launch(
 
     let response = match await_result {
         Ok(()) => {
+            // SC8: register the session id in the host's local DB so the
+            // in-VM recorder's AHR uploads to
+            // `POST /api/v1/sessions/{id}/recording/append` find an
+            // existing session row (the append handler 404s on unknown
+            // session ids). The session id is the canonical
+            // `vm-session-<vm_id>` shape `dispatch_execute_agent`
+            // returns so the CLI's later SSE subscription against the
+            // same id sees the records the in-VM daemon streams up.
+            let session_id = format!("vm-session-{}", vm_id);
+            if let Err(err) = ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                &session_id,
+                &tenant_id,
+            )
+            .await
+            {
+                warn!(
+                    vm_id = %vm_id,
+                    session_id = %session_id,
+                    error = %err,
+                    "vm-sessions/launch: failed to pre-register session row for in-VM recording uploads"
+                );
+            }
+
             // SC7: VM is enrolled and the in-VM daemon has a live
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return

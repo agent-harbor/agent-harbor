@@ -38,6 +38,36 @@ impl AhrReader {
         Ok(events)
     }
 
+    /// Read all raw records from the AHR file in file order.
+    ///
+    /// Unlike [`read_all_events`], this does NOT convert records to the
+    /// higher-level `AhrEvent` model — every record (including snapshot
+    /// blobs, manifests, marks, …) is returned verbatim. This is the
+    /// shape SC8's in-VM uploader uses to forward records to the host
+    /// over `POST /api/v1/sessions/{id}/recording/append`.
+    pub fn read_all_records(&mut self) -> io::Result<Vec<Record>> {
+        let mut records = Vec::new();
+        loop {
+            match self.read_block_header() {
+                Ok(header) => {
+                    let mut compressed = vec![0u8; header.compressed_len as usize];
+                    self.file.read_exact(&mut compressed)?;
+                    let decompressed =
+                        self.decompress_block(&compressed, header.uncompressed_len as usize)?;
+                    let mut offset = 0;
+                    while offset < decompressed.len() {
+                        let (record, consumed) = Record::parse_from_bytes(&decompressed[offset..])?;
+                        offset += consumed;
+                        records.push(record);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(records)
+    }
+
     /// Read the next block and return all events from it
     pub fn read_next_block(&mut self) -> io::Result<Option<Vec<AhrEvent>>> {
         // Try to read the next block header

@@ -1650,7 +1650,14 @@ async fn legacy_workspace_task_diff(
 
     // Get untracked files.
     let untracked_output = tokio::process::Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard", "--", ".", EXCLUDE_AH])
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+            EXCLUDE_AH,
+        ])
         .current_dir(workspace_path)
         .output()
         .await

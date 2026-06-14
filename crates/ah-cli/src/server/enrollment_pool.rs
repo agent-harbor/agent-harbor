@@ -907,7 +907,6 @@ async fn drive_connection(
         "Hello acknowledged; entering heartbeat loop"
     );
 
-    // TODO(QC1): wire the AHR push uploader (channel → uni stream).
     // SC7 / M15: spawn the in-VM pull-RPC dispatcher. It accepts each
     // inbound bidi stream (the host opens one per RPC, e.g.
     // `ExecuteAgent` from the REST `/vm-sessions/launch` handler),
@@ -917,8 +916,16 @@ async fn drive_connection(
     // QUIC connection; on connection close `serve_connection` returns
     // and the task exits naturally. The heartbeat ticker below runs
     // alongside it.
+    //
+    // SC8: thread the host REST URL (entry.remote_server) and the
+    // vm_id from the Hello identity into the LocalServices instance
+    // so its recorder can stream AHR frames back to the same host
+    // session row that vm-sessions/launch pre-registered.
+    let in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
+        .with_server_url(entry.remote_server.clone())
+        .with_vm_id(hello_ident.executor_id.clone());
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
-        Arc::new(crate::server::in_vm_local_services::InVmLocalServices::new());
+        Arc::new(in_vm_services);
     let dispatcher_conn = conn.clone();
     let dispatcher_task = tokio::spawn(async move {
         crate::server::pull_rpc_dispatcher::serve_connection(dispatcher_conn, dispatcher_services)
