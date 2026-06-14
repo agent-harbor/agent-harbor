@@ -170,8 +170,45 @@ pub fn build_devcontainer_image(
     // Mirror every entry under the recipe root into the build
     // context so any `COPY <path>` directive in the (sibling or
     // generated) Dockerfile resolves. We skip the recipe TOML
-    // itself (avoids leaking the recipe into every image layer)
-    // and a few well-known noise paths that bloat layers.
+    // itself (avoids leaking the recipe into every image layer),
+    // dotdirs, the sibling Dockerfile (synthesized into the
+    // context separately), and a curated set of noisy build-output
+    // / dependency-cache directories that have no business in the
+    // image layer (they would bloat the build context by tens of
+    // GBs for any project recipe whose `recipe_root` is the
+    // project root, the common Layer-3 case).
+    //
+    // The skip list is intentionally narrow: it covers the
+    // ubiquitous build/dependency caches across the language
+    // ecosystems agent-harbor cares about. Projects that need
+    // bespoke ignore patterns should ship a `.dockerignore` in
+    // their recipe root (Docker honours it transparently); the
+    // skips here are belt-and-suspenders for the common case.
+    const SKIP_TOP_LEVEL: &[&str] = &[
+        // Recipe metadata + sibling Dockerfile (handled
+        // separately above).
+        "vm-recipe.toml",
+        "devcontainer-recipe.toml",
+        "Dockerfile",
+        // Language toolchain build outputs.
+        "target",
+        "node_modules",
+        "build",
+        ".build",
+        "dist",
+        ".dist",
+        "out",
+        "_build",
+        // Per-tool caches we never want in an image layer.
+        ".cargo",
+        ".gradle",
+        ".m2",
+        ".yarn",
+        ".pnpm-store",
+        // Editor / OS / VCS-state noise.
+        ".vscode",
+        ".idea",
+    ];
     for entry in std::fs::read_dir(recipe_root).map_err(|e| DockerBuildError::Io {
         message: format!("read recipe root: {e}"),
     })? {
@@ -180,15 +217,14 @@ pub fn build_devcontainer_image(
         })?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        // Skip recipe TOMLs, dotdirs, the sibling Dockerfile
-        // (synthesized into the context separately), and the
-        // tempdir we materialise into when it overlaps the recipe
-        // root (unlikely but defensive).
-        if name_str == "vm-recipe.toml"
-            || name_str == "devcontainer-recipe.toml"
-            || name_str == "Dockerfile"
-            || name_str.starts_with(".")
-        {
+        // Skip dotdirs (`.git`, `.direnv`, `.ah`, `.envrc`, etc.)
+        // and the explicit skip list above. Dot-files OTHER than
+        // dotdirs (e.g. `.editorconfig`) are still copied because
+        // a project's Dockerfile may legitimately reference them.
+        if name_str.starts_with('.') && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if SKIP_TOP_LEVEL.iter().any(|s| *s == name_str.as_ref()) {
             continue;
         }
         let src = entry.path();

@@ -1,7 +1,10 @@
 {
   "name": "agent-harbor",
   "build": {
-    "dockerfile": "Dockerfile"
+    "dockerfile": "Dockerfile",
+    "args": {
+      "AGENTS_BASE_IMAGE": "agent-harbor-agents-base:latest"
+    }
   },
   "features": {},
   "initializeCommand": "",
@@ -44,45 +47,52 @@
     }
   },
   "remoteUser": "vscode",
-  "postCreateCommand": "nix develop",
+  "postCreateCommand": "WORKSPACE_DIR=/workspaces/agent-harbor /home/vscode/.local/bin/ah-devshell-warmup",
   "postStartCommand": "sync-cargo-caches",
   "forwardPorts": [],
   "mounts": [
     // Mount host Nix store as read-only to share existing packages
-    // This allows the container to access packages already built on the host
+    // (Layer-2 enables this via setup-nix-substituters when /nix/host-store is populated)
     "source=/nix/store,target=/nix/host-store,type=bind,readonly",
 
-    // Persistent Nix store using named volume - preserves build-time content
-    // Named volumes retain the initial directory structure from the Docker image
-    // unlike bind mounts which always overlay empty host directories
+    // Persistent Nix store using named volume — preserves Layer-2 + Layer-2.5 build content
     "source=agent-harbor-nix-store,target=/nix/store,type=volume",
 
     // Mount host Cargo cache as read-only for sharing downloaded crates
-    // This allows reusing .crate files and registry index from the host
     "source=${localEnv:HOME}/.cargo,target=/host-cargo,type=bind,readonly",
 
-    // Persistent Cargo cache using named volume - preserves build-time directory structure
-    // Named volumes retain the initial directory structure from the Docker image
-    // and provide persistence for container-specific compiled artifacts
-    "source=agent-harbor-cargo-cache,target=/home/vscode/.cargo,type=volume"
+    // Persistent Cargo cache using named volume — preserves Layer-2 directory structure
+    "source=agent-harbor-cargo-cache,target=/home/vscode/.cargo,type=volume",
+
+    // Per-language cache volumes (per Devcontainer-Cache-Guidelines.md)
+    "source=agent-harbor-npm-cache,target=/home/vscode/.npm,type=volume",
+    "source=agent-harbor-yarn-cache,target=/home/vscode/.yarn,type=volume",
+    "source=agent-harbor-pnpm-cache,target=/home/vscode/.cache/pnpm,type=volume",
+    "source=agent-harbor-pip-cache,target=/home/vscode/.cache/pip,type=volume",
+    "source=agent-harbor-go-build-cache,target=/home/vscode/.cache/go-build,type=volume",
+    "source=agent-harbor-go-mod-cache,target=/home/vscode/go/pkg/mod,type=volume"
   ],
 
   // Propagate environment variables from host for API keys and credentials
-  // Add any API keys or secrets you need from your host environment
+  // Per Devcontainer-Design.md §"Credential Propagation Framework"
   "containerEnv": {
-    // OpenAI API configuration
+    // OpenAI / Anthropic / generic LLM API keys
     "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}",
     "OPENAI_ORG_ID": "${localEnv:OPENAI_ORG_ID}",
+    "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}",
+    "OPENROUTER_API_KEY": "${localEnv:OPENROUTER_API_KEY}",
+    "HUGGING_FACE_HUB_TOKEN": "${localEnv:HUGGING_FACE_HUB_TOKEN}",
 
-    // GitHub API for Copilot and repository access
+    // Git hosting tokens
     "GITHUB_TOKEN": "${localEnv:GITHUB_TOKEN}",
-
-    // Generic API key patterns - uncomment and modify as needed
-    // "API_KEY": "${localEnv:API_KEY}",
-    // "SECRET_KEY": "${localEnv:SECRET_KEY}",
+    "GITLAB_TOKEN": "${localEnv:GITLAB_TOKEN}",
+    "BITBUCKET_TOKEN": "${localEnv:BITBUCKET_TOKEN}",
 
     // Development environment indicators
     "DEVELOPMENT": "true",
-    "CONTAINER_ENV": "devcontainer"
+    "CONTAINER_ENV": "devcontainer",
+
+    // Layer-2 / Layer-2.5 standard env hints
+    "NIX_CONFIG": "experimental-features = nix-command flakes"
   }
 }

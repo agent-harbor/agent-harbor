@@ -176,25 +176,48 @@ pub struct VmListFamilyArgs {
 ///
 /// Stops at the first ancestor that contains `.git/`, `.hg/`, `.jj/`, or
 /// `.ah/vm-recipe.toml` (per spec §"Recipe discovery rules").
+///
+/// SC11 extension: when an ancestor carries BOTH `.ah/vm-recipe.toml`
+/// (Tart/macOS) and `.ah/devcontainer-recipe.toml` (Docker/Linux), the
+/// dispatcher prefers the recipe whose substrate matches the host
+/// platform — Tart on macOS, devcontainer on Linux. The user can always
+/// override with `--recipe PATH`.
 pub fn discover_recipe(start_dir: Option<&Path>) -> Result<PathBuf> {
     let mut cur: PathBuf = match start_dir {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().context("get cwd")?,
     };
+    let prefer_devcontainer = cfg!(target_os = "linux");
     loop {
-        let candidate = cur.join(".ah").join("vm-recipe.toml");
-        if candidate.is_file() {
-            return Ok(candidate);
+        let dc_candidate = cur.join(".ah").join("devcontainer-recipe.toml");
+        let vm_candidate = cur.join(".ah").join("vm-recipe.toml");
+        let dc_exists = dc_candidate.is_file();
+        let vm_exists = vm_candidate.is_file();
+        if dc_exists && vm_exists {
+            return Ok(if prefer_devcontainer {
+                dc_candidate
+            } else {
+                vm_candidate
+            });
+        }
+        if dc_exists {
+            return Ok(dc_candidate);
+        }
+        if vm_exists {
+            return Ok(vm_candidate);
         }
         if cur.join(".git").exists() || cur.join(".hg").exists() || cur.join(".jj").exists() {
             bail!(
-                "no .ah/vm-recipe.toml found between cwd and the nearest VCS root ({})",
+                "no .ah/vm-recipe.toml or .ah/devcontainer-recipe.toml found between cwd and the nearest VCS root ({})",
                 cur.display()
             );
         }
         match cur.parent() {
             Some(p) => cur = p.to_path_buf(),
-            None => bail!("no .ah/vm-recipe.toml found above {}", cur.display()),
+            None => bail!(
+                "no .ah/vm-recipe.toml or .ah/devcontainer-recipe.toml found above {}",
+                cur.display()
+            ),
         }
     }
 }
@@ -272,7 +295,16 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         .parent()
         .map(|parent| {
             if parent.file_name().and_then(|n| n.to_str()) == Some(".ah") {
-                parent.parent().map(Path::to_path_buf).unwrap_or_else(|| parent.to_path_buf())
+                // Walk one more level up so `script = "scripts/..."`
+                // resolves against the project root, not against `.ah/`.
+                // Handle both `Some("")` (relative path) and `None`
+                // (absolute path with no further parent) by falling
+                // back to `.`.
+                match parent.parent() {
+                    Some(grand) if grand.as_os_str().is_empty() => PathBuf::from("."),
+                    Some(grand) => grand.to_path_buf(),
+                    None => PathBuf::from("."),
+                }
             } else {
                 parent.to_path_buf()
             }

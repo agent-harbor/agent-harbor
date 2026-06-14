@@ -236,6 +236,7 @@ out/
 # be checked in.
 .ah/*
 !.ah/vm-recipe.toml
+!.ah/devcontainer-recipe.toml
 !.ah/vm-recipes/
 
 # Packages for third-party agent evals
