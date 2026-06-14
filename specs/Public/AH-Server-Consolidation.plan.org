@@ -953,6 +953,137 @@
     - docs/demos/codex-in-vm-via-recipe.md (NEW)
     - crates/ah-harness-vm/tests/codex_in_vm_demo.rs (NEW)
 
+** SC10: Unify devcontainers under the pull-RPC topology
+   :PROPERTIES:
+   :STATUS: in-progress
+   :spec_anchor: Project-VM-Recipes.md §"In-container bootstrap" + REST-Service/API.md §"Single-topology architecture"
+   :END:
+
+   Collapse the old `ah agent start --sandbox-type devcontainer`
+   path (dual REST hop: host daemon → container REST → in-container
+   task creation) onto the same `/api/v1/vm-sessions/launch` +
+   pull-RPC pipeline that VMs use after SC2-SC9. The architectural
+   simplification: the in-container enrollment-agent is IDENTICAL
+   to the in-VM enrollment-agent; the in-container ExecuteAgent
+   dispatcher is IDENTICAL to the in-VM one; the recording stack
+   is IDENTICAL; only the substrate (Docker container vs Tart VM)
+   differs. After SC10, `--sandbox-type vm` and `--sandbox-type
+   devcontainer` share one CLI dispatch path that branches only at
+   the orchestrator-construction step.
+
+*** Deliverables — spec
+
+    - [X] Extend `[base]` in Project-VM-Recipes.md with `kind = "vm"
+      | "devcontainer"` (default `"vm"`).
+    - [X] Add a "Devcontainer" row to the §"Interaction with
+      backends" status table.
+    - [X] Add a §"In-container bootstrap" section covering the
+      carrier shape (`AH_BOOTSTRAP_PAYLOAD_BASE64` env var first;
+      `/var/lib/ah/bootstrap.json` bind-mount fallback), the
+      enrollment-daemon trigger inside a container, and the
+      `docker commit`-based image build flow.
+    - [X] Plan-file SC10 row (this entry).
+
+*** Deliverables — recipe schema + driver
+
+    - [X] `crates/ah-vm-recipe/src/schema.rs`: add
+      `BaseKind { Vm, Devcontainer }` enum (default `Vm`) and a
+      `kind: BaseKind` field on `BaseRef`. Recipes without a
+      `[base].kind` field parse as `Vm` so all existing recipes are
+      unaffected.
+    - [X] Schema unit tests round-trip a `kind = "devcontainer"`
+      recipe.
+    - [ ] `crates/ah-vm-recipe/src/driver.rs`: dispatch by
+      `BaseKind`. The Vm path is unchanged; the Devcontainer path
+      uses a `DockerOrchestrator` (a new
+      `crates/ah-vm/src/backends/docker.rs`) that implements the
+      shared `VmOrchestrator` trait. The driver's per-stage logic
+      (cache key, secret resolution, host_file scp, env merging)
+      is reused verbatim.
+
+*** Deliverables — in-container bootstrap
+
+    - [X] `crates/ah-cli/src/server/bootstrap_from_carrier.rs`: add
+      `CarrierKind::ContainerEnv` and read the
+      `AH_BOOTSTRAP_PAYLOAD_BASE64` env var BEFORE scanning the
+      canonical §4 carrier paths. Base64-decode → JSON → existing
+      `parse_carrier` pipeline. The downstream processing
+      (`/var/lib/ah/bootstrap.json`, enrollments.toml seed,
+      enrollment-agent trigger) is unchanged.
+    - [X] `trigger_enrollment_daemon` gains a Linux-side fallback
+      for the container case: when `systemctl` is unavailable but
+      `/.dockerenv` (or a container cgroup) is detected, exec
+      `ah server enrollment-agent` as a child process.
+
+*** Deliverables — launcher + REST handler
+
+    - [X] `crates/ah-rest-server/src/handlers/vm_sessions.rs`:
+      accept `vm_orchestrator = "devcontainer"` (or
+      `"docker"`/`"podman"`) on the existing `/api/v1/vm-sessions/
+      launch` payload. The handler routing is unchanged —
+      `state.vm_session_launcher.launch(&spec)` dispatches to the
+      installed launcher impl, which is now substrate-aware.
+    - [X] `crates/ah-cli/src/agent/devcontainer_session_launcher.rs`
+      (NEW): implements `VmSessionLauncher` against the
+      `DockerOrchestrator`. Mirrors `TartVmSessionLauncher` step
+      for step: builds the BI1 BootstrapPayload, base64-encodes it,
+      starts the container with `AH_BOOTSTRAP_PAYLOAD_BASE64=…`
+      set, returns the session id. The await-enrollment +
+      ExecuteAgent dispatch steps live in the shared handler.
+    - [X] `crates/ah-cli/src/agent/start.rs::run_in_devcontainer`:
+      retired (or shrunk to a deprecated alias that re-dispatches
+      through `run_in_vm` after constructing a Docker-backed
+      orchestrator). The OLD dual-REST hop (`ah webui` inside the
+      container + `POST /api/v1/agents/sessions` against it) is
+      gone.
+
+*** Deliverables — image build stage
+
+    - [X] `scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh`
+      (NEW): a recipe stage that installs `ah` into
+      `/usr/local/bin/ah` and either drops a systemd unit OR a
+      tini/supervisor config that auto-starts `ah server
+      bootstrap-from-carrier` at container boot.
+
+*** Verification
+    - test_name: devcontainer_recipe_parses_with_base_kind
+      file: crates/ah-vm-recipe/src/schema.rs (unit test)
+      description: |
+        Round-trips a recipe with `[base] kind = "devcontainer",
+        image = "debian:12-slim", family = "linux-debian-12"` and
+        asserts the parsed `BaseKind::Devcontainer` round-trips
+        through TOML re-serialization.
+      status: passing
+    - test_name: bootstrap_from_carrier_reads_env_var
+      file: crates/ah-cli/src/server/bootstrap_from_carrier.rs (unit test)
+      description: |
+        With `AH_BOOTSTRAP_PAYLOAD_BASE64` set to a base64-encoded
+        canonical payload, `locate_carrier` returns a
+        `ContainerEnv` carrier and the downstream parse pipeline
+        produces the same `BootstrapPayload` as the canonical §4
+        paths.
+      status: passing
+    - test_name: devcontainer_launcher_routes_via_unified_endpoint
+      file: crates/ah-cli/src/agent/devcontainer_session_launcher.rs (unit test)
+      description: |
+        REGRESSION TEST. With a `VmLaunchSpec` carrying
+        `vm_orchestrator = "devcontainer"`, the launcher base64-
+        encodes the BI1 payload and constructs a `docker run`
+        invocation with `AH_BOOTSTRAP_PAYLOAD_BASE64=…` set. No
+        host-side REST port-forward, no in-container `ah webui`.
+      status: in-process-only
+
+*** Key source files
+    - specs/Public/Project-VM-Recipes.md (§[base] kind, §Interaction with backends, §In-container bootstrap)
+    - crates/ah-vm-recipe/src/schema.rs (BaseKind enum + BaseRef.kind)
+    - crates/ah-vm-recipe/src/driver.rs (dispatch on BaseKind)
+    - crates/ah-vm/src/backends/docker.rs (NEW; DockerOrchestrator)
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (ContainerEnv carrier)
+    - crates/ah-rest-server/src/handlers/vm_sessions.rs (accept "devcontainer")
+    - crates/ah-cli/src/agent/devcontainer_session_launcher.rs (NEW)
+    - crates/ah-cli/src/agent/start.rs (retire run_in_devcontainer)
+    - scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh (NEW)
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
@@ -988,6 +1119,9 @@
   | SC5       | agent_harbor_recipe_parses_and_keys             | crates/ah-vm-recipe/tests/agent_harbor_recipe.rs                       | not-yet-implemented |
   | SC5       | dogfood_image_boots_and_runs_nix_develop_check  | crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs                       | not-yet-implemented |
   | SC6       | codex_in_vm_against_recipe_image                | crates/ah-harness-vm/tests/codex_in_vm_demo.rs                         | not-yet-implemented |
+  | SC10      | devcontainer_recipe_parses_with_base_kind       | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
+  | SC10      | bootstrap_from_carrier_reads_env_var            | crates/ah-cli/src/server/bootstrap_from_carrier.rs                     | passing             |
+  | SC10      | devcontainer_launcher_routes_via_unified_endpoint | crates/ah-cli/src/agent/devcontainer_session_launcher.rs             | in-process-only     |
 
 * Open questions
 

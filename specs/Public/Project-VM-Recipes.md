@@ -139,10 +139,42 @@ recipe produces `ah-macos-agent-harbor` on a Tart host and
 
 ```toml
 [base]
+# Optional (SC10). Substrate kind for the build + run path.
+#
+#   "vm"           — (default) the recipe targets a virtual-machine
+#                    backend (Tart, Lima, QEMU, KubeVirt). `image` is
+#                    a VM image alias or a pinned digest understood by
+#                    that backend's image registry.
+#   "devcontainer" — the recipe targets a Docker / Podman container.
+#                    `image` is an OCI image reference (e.g.
+#                    `mcr.microsoft.com/devcontainers/base:ubuntu-24.04`
+#                    or `debian:12-slim`). `family` is a `linux-*`
+#                    identifier (e.g. `linux-debian-12`,
+#                    `linux-ubuntu-24.04`). Stages run as `docker
+#                    exec` invocations; `[[stage.share]]` blocks become
+#                    bind-mounts; `[[stage.host_file]]` blobs are
+#                    `docker cp`'d into a per-stage tempdir;
+#                    `[[stage.secret]]` values are injected via
+#                    `docker exec --env`.
+#
+# After SC10, the `ah <agent> --sandbox-type devcontainer` runtime
+# path uses the SAME pull-RPC topology as `--sandbox-type vm`: the
+# server mints a JWT, materializes the BI1 BootstrapPayload, starts a
+# container from the project image, and waits for the in-container
+# enrollment-daemon to dial back via QUIC. See §"Interaction with
+# backends" for the status row and §"In-container bootstrap" for the
+# carrier shape.
+kind = "vm"
+
 # Required. Either a rolling alias (resolved at build time via the
 # backend's image registry) or a pinned digest. Use the alias for
 # day-to-day development; CI pipelines pin to digests for full
 # reproducibility.
+#
+# When `kind = "devcontainer"`, this is an OCI reference instead of a
+# VM-image alias (e.g. `debian:12-slim`,
+# `mcr.microsoft.com/devcontainers/base:ubuntu-24.04`, or a pinned
+# `repo@sha256:…` digest).
 image = "ah-macos-tahoe-latest"
 # image = "sha256:91d4…ce2a"   # pinned form
 
@@ -833,12 +865,13 @@ form of stopped-VM-to-image finalization. Tart and QEMU support the
 full shape; Lima and KubeVirt have structural limitations called out
 inline.
 
-| Backend  | Status      | Share primitive                                                                                                                                                                                            | Finalize                                                                                                                                                                      | `-running` variant                                            |
-| -------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Tart     | **FULL**    | `tart run --dir tag:<host>:<mode>` (virtio-fs); driver creates the host dir under `~/.cache/ah-vm/build-shares/<vm>/` and removes it post-build                                                            | `tart stop` (clean) then the stopped VM is itself the image                                                                                                                   | `tart suspend` after agentic services are up                  |
-| QEMU     | **FULL**    | `-virtfs local,path=<host>,mount_tag=<tag>,security_model=mapped-xattr`; in-guest 9p mount                                                                                                                 | `qemu-img convert -c -O qcow2` snapshot of the base disk after each stage; final stage's snapshot is the published image                                                      | `virsh save` to a managed-save file used as a hot-start image |
-| Lima     | **PARTIAL** | `mounts:` block injected into the generated `lima.yaml` at recipe-resolution time, before the VM boots. Lima's `mounts:` is YAML-only and read at boot; the driver CANNOT add or change a mount mid-build. | `limactl stop` + capture the disk image; no per-stage snapshot.                                                                                                               | Not supported (Lima has no suspend-to-image).                 |
-| KubeVirt | **PARTIAL** | Per-build `DataVolume`-backed PVC; `ConfigMap` for small text-only inputs. KubeVirt `containerDisk`s are immutable at runtime, so the build model requires a `DataVolume` per build.                       | `VirtualMachineExport` of the final `DataVolume`; the export is repackaged as a `containerDisk` image during the publish step. Intermediate stages do NOT snapshot per-stage. | Not yet supported.                                            |
+| Backend      | Status      | Share primitive                                                                                                                                                                                            | Finalize                                                                                                                                                                      | `-running` variant                                            |
+| ------------ | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Tart         | **FULL**    | `tart run --dir tag:<host>:<mode>` (virtio-fs); driver creates the host dir under `~/.cache/ah-vm/build-shares/<vm>/` and removes it post-build                                                            | `tart stop` (clean) then the stopped VM is itself the image                                                                                                                   | `tart suspend` after agentic services are up                  |
+| QEMU         | **FULL**    | `-virtfs local,path=<host>,mount_tag=<tag>,security_model=mapped-xattr`; in-guest 9p mount                                                                                                                 | `qemu-img convert -c -O qcow2` snapshot of the base disk after each stage; final stage's snapshot is the published image                                                      | `virsh save` to a managed-save file used as a hot-start image |
+| Lima         | **PARTIAL** | `mounts:` block injected into the generated `lima.yaml` at recipe-resolution time, before the VM boots. Lima's `mounts:` is YAML-only and read at boot; the driver CANNOT add or change a mount mid-build. | `limactl stop` + capture the disk image; no per-stage snapshot.                                                                                                               | Not supported (Lima has no suspend-to-image).                 |
+| KubeVirt     | **PARTIAL** | Per-build `DataVolume`-backed PVC; `ConfigMap` for small text-only inputs. KubeVirt `containerDisk`s are immutable at runtime, so the build model requires a `DataVolume` per build.                       | `VirtualMachineExport` of the final `DataVolume`; the export is repackaged as a `containerDisk` image during the publish step. Intermediate stages do NOT snapshot per-stage. | Not yet supported.                                            |
+| Devcontainer | **FULL**    | `docker run --mount type=bind,source=<host>,target=/mnt/<tag>,readonly` per `[[stage.share]]`; host paths are mounted at container creation (or attached via `docker create` + `docker start`).            | `docker commit <container> <tag>` after the last stage runs; the committed image carries the recipe's content-addressed cache key in an `org.agent-harbor.cache-key` label.   | Not applicable (containers have no suspend-to-image).         |
 
 Backend-specific caveats the recipe author must keep in mind:
 
@@ -868,6 +901,90 @@ The driver chooses the backend based on `base.family` (Tart for
 with `--backend`. Family + backend combinations the driver can't
 satisfy (e.g. `macos-tahoe` on a Linux host) fail with a clear
 explanation rather than silently dispatching to the wrong backend.
+
+When `[base].kind = "devcontainer"`, the driver IGNORES the
+family-derived backend selection and uses the Docker/Podman backend
+unconditionally. The same unified pull-RPC topology applies at
+session-launch time (see §"In-container bootstrap" below).
+
+## In-container bootstrap
+
+After SC10, devcontainers share the SAME pull-RPC topology with VMs:
+the server mints a JWT, materializes the BI1 `BootstrapPayload`, the
+sandbox boots, the in-sandbox enrollment-daemon dials back over QUIC,
+and the server dispatches `ExecuteAgent` over the retained QUIC
+connection. Only the substrate differs.
+
+### Carrier shape for devcontainers
+
+The §4 carrier-path discovery in
+[`Cloud-VM-Bootstrap-Wire.md`](Cloud-VM-Bootstrap-Wire.md) is
+VM-centric (cloud-init NoCloud, QEMU `fw_cfg`, Tart virtio-fs,
+Windows `ProgramData`). For devcontainers, the carrier is one of:
+
+1. **`AH_BOOTSTRAP_PAYLOAD_BASE64` environment variable** — base64-
+   encoded JSON of the canonical [`BootstrapPayload`]. Set on the
+   container via `docker run --env AH_BOOTSTRAP_PAYLOAD_BASE64=…`.
+   This is the default for SC10: it is the simplest carrier, requires
+   no bind-mount setup, and survives `docker exec` invocations on
+   already-running containers.
+2. **`/var/lib/ah/bootstrap.json` bind-mount** — the host writes the
+   canonical payload to a tempdir on the host and bind-mounts it
+   read-only at `/var/lib/ah/bootstrap.json` inside the container.
+   This matches the canonical install path used by the VM-side
+   bootstrap and is appropriate for containers built from a base
+   image that EXPECTS to read the file at that exact path.
+
+`ah server bootstrap-from-carrier` is extended to scan
+`AH_BOOTSTRAP_PAYLOAD_BASE64` BEFORE the canonical §4 paths. The
+in-container heuristic is the presence of `/.dockerenv` or a
+container cgroup; when detected and the env var is set, the
+in-container path takes priority. The downstream processing
+(`/var/lib/ah/bootstrap.json` write, enrollment registry seed,
+enrollment-daemon launch) is IDENTICAL to the VM path.
+
+### Trigger semantics inside a container
+
+VMs rely on systemd (Linux) or `launchctl` (macOS) to bring the
+enrollment-daemon up after the bootstrap oneshot exits. Containers
+typically run a single PID-1 and do not ship a service supervisor.
+For SC10 the bootstrap binary, when running inside a container,
+falls back to `exec`ing `ah server enrollment-agent` as a child
+process (or as PID-1 in the single-supervisor model). The
+enrollment-daemon then dials the host's fleet QUIC endpoint exactly
+as the in-VM daemon does.
+
+### Image build for devcontainers
+
+The recipe driver's devcontainer path builds the project image as
+follows (per `docker commit` model, mirroring the VM `clone + boot +
+stages + finalize` shape):
+
+1. `docker pull <base.image>` (resolves the OCI manifest digest used
+   for cache-key field 1).
+2. `docker create --name <session>-build-<ts> <base.image>` with all
+   `[[stage.share]]` bind-mounts attached at `/mnt/<tag>`.
+3. `docker start <name>`.
+4. For each stage:
+   - `docker cp <host-script> <name>:/tmp/ah-vm-build-<stage>/script.sh`
+   - `docker cp` any `[[stage.host_file]]` blobs into the per-stage
+     tempdir.
+   - `docker exec --user <user> --env KEY=value … <name>
+/tmp/ah-vm-build-<stage>/script.sh`.
+   - `docker exec <name> rm -rf /tmp/ah-vm-build-<stage>/` on stage
+     completion (success or failure).
+5. `docker stop <name>` (or `docker kill` on timeout).
+6. `docker commit --change 'LABEL org.agent-harbor.cache-key=<key>'
+<name> <output_image>:<tag>` for each `[output.tags]` entry.
+7. `docker rm <name>`.
+
+The resulting image carries the same `ah` binary, the
+`AH_BOOTSTRAP_PAYLOAD_BASE64`-aware `bootstrap-from-carrier`
+entrypoint, and any project-specific layers the recipe stages
+contributed. Subsequent `ah <agent> --sandbox-type devcontainer`
+launches start a fresh container from the image, set the
+`AH_BOOTSTRAP_PAYLOAD_BASE64` env var, and the in-container
+enrollment-daemon dials back.
 
 ## Examples
 
