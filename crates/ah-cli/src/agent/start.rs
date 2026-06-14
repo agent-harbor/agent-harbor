@@ -4688,17 +4688,26 @@ impl AgentStartArgs {
                     );
                     if let Some(stdout) = response.stdout.as_deref() {
                         if !stdout.is_empty() {
-                            print!("{}", stdout);
-                            if !stdout.ends_with('\n') {
-                                println!();
+                            // CLI relay of the in-VM agent's captured stdout
+                            // — this is user-facing terminal output, not
+                            // structured logging.
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                print!("{}", stdout);
+                                if !stdout.ends_with('\n') {
+                                    println!();
+                                }
                             }
                         }
                     }
                     if let Some(stderr) = response.stderr.as_deref() {
                         if !stderr.is_empty() {
-                            eprint!("{}", stderr);
-                            if !stderr.ends_with('\n') {
-                                eprintln!();
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                eprint!("{}", stderr);
+                                if !stderr.ends_with('\n') {
+                                    eprintln!();
+                                }
                             }
                         }
                     }
@@ -4743,9 +4752,12 @@ impl AgentStartArgs {
                     // user sees the agent diagnostic even on failure.
                     if let Some(stderr) = response.stderr.as_deref() {
                         if !stderr.is_empty() {
-                            eprint!("{}", stderr);
-                            if !stderr.ends_with('\n') {
-                                eprintln!();
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                eprint!("{}", stderr);
+                                if !stderr.ends_with('\n') {
+                                    eprintln!();
+                                }
                             }
                         }
                     }
@@ -5251,7 +5263,10 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
                         // only contains PTY data — no SessionEvent
                         // payloads. The path still proves the SSE
                         // subscription is reaching the right session.
-                        println!("[session-event] {rest}");
+                        #[allow(clippy::disallowed_methods)]
+                        {
+                            println!("[session-event] {rest}");
+                        }
                     }
                 }
             }

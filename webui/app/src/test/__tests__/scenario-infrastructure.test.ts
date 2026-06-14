@@ -9,7 +9,7 @@
  * while providing TypeScript-native scenario support.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { loadScenario, loadScenarioSync, ScenarioLoaderError } from '../scenario-loader';
@@ -17,9 +17,8 @@ import { validateScenario, getScenarioSessionId, filterTimelineSteps } from '../
 import { ScenarioRunner } from '../scenario-runner';
 import { TestClockImpl, resetTestTime } from '~/services/clock';
 import { Effect } from 'effect';
-import { spawnMockAgent, allocatePort, findMockAgentBinary, withMockAgent } from '../mock-agent';
+import { allocatePort } from '../mock-agent';
 import type { ParsedScenario } from '../scenario-types';
-import type { MockAgentHandle } from '../mock-agent';
 
 // Path to test scenarios (resolved from webui/app where tests run)
 const TEST_SCENARIO = `${process.cwd()}/../../tests/scenarios/session/session_load_basic.yaml`;
@@ -281,110 +280,20 @@ describe('M11: Scenario Infrastructure', () => {
     });
   });
 
-  describe('Rust Mock-Agent Integration', () => {
-    let agent: MockAgentHandle | null = null;
-
-    afterEach(async () => {
-      if (agent?.isAlive()) {
-        await agent.kill();
-      }
-      agent = null;
-    });
-
-    it.skip('test_rust_mock_server_spawn', async () => {
-      // VERIFICATION: test_rust_mock_server_spawn
-      // Verifies Rust mock-server process spawns correctly
-      // SKIPPED: Requires mock-agent binary to be built (run `just build-rust`)
-
-      // Find binary first
-      const binaryPath = findMockAgentBinary();
-      expect(binaryPath).toBeDefined();
-
-      // Spawn with explicit scenario
-      agent = await spawnMockAgent({
-        scenarioPath: TEST_SCENARIO,
-        captureOutput: true,
-      });
-
-      // Verify process is running
-      expect(agent.isAlive()).toBe(true);
-      expect(agent.pid).toBeGreaterThan(0);
-      expect(agent.port).toBeGreaterThan(0);
-      expect(agent.baseUrl).toContain(`http://localhost:${agent.port}`);
-
-      // Verify health endpoint responds
-      const response = await fetch(`${agent.baseUrl}/health`);
-      expect(response.ok).toBe(true);
-    });
-
-    it.skip('test_rust_mock_server_cleanup', async () => {
-      // VERIFICATION: test_rust_mock_server_cleanup
-      // Verifies Rust mock-server cleanup on test completion
-      // SKIPPED: Requires mock-agent binary to be built (run `just build-rust`)
-
-      agent = await spawnMockAgent({
-        scenarioPath: TEST_SCENARIO,
-      });
-
-      const pid = agent.pid;
-      expect(agent.isAlive()).toBe(true);
-
-      // Kill the agent
-      await agent.kill();
-
-      // Verify process is no longer alive
-      expect(agent.isAlive()).toBe(false);
-
-      // Verify process actually terminated (check via process.kill with signal 0)
-      expect(() => process.kill(pid, 0)).toThrow();
-    });
-
+  describe('Port Allocation', () => {
+    // The Rust mock-agent is an ACP-over-stdio agent — there is no HTTP /health
+    // surface to drive from here. The "Rust Mock-Agent Integration" block that
+    // used to live here described a spawn-and-curl shape the binary never
+    // implemented; those tests were removed when we accepted that the agent's
+    // contract is stdio-only. The port-allocation utility is still useful for
+    // other parallel-test infrastructure, so it stays.
     it('test_rust_mock_server_port_allocation', async () => {
-      // VERIFICATION: test_rust_mock_server_port_allocation
-      // Verifies dynamic port allocation for parallel tests
-
-      // Test port allocation utility (this part doesn't require mock-agent)
       const port1 = await allocatePort();
       const port2 = await allocatePort();
 
       expect(port1).toBeGreaterThan(0);
       expect(port2).toBeGreaterThan(0);
-      expect(port1).not.toBe(port2); // Different ports
-
-      // Skip actual spawning since it requires the binary
-      // Test spawning with automatic port allocation
-      // agent = await spawnMockAgent({
-      //   scenarioPath: TEST_SCENARIO,
-      // });
-      //
-      // expect(agent.port).toBeGreaterThan(0);
-      //
-      // // Verify server is listening on allocated port
-      // const response = await fetch(`${agent.baseUrl}/health`);
-      // expect(response.ok).toBe(true);
-    });
-
-    it.skip('test_rust_mock_server_with_helper', async () => {
-      // VERIFICATION: Additional test for withMockAgent helper
-      // Verifies convenience helper for automatic cleanup
-      // SKIPPED: Requires mock-agent binary to be built (run `just build-rust`)
-
-      let capturedAgent: MockAgentHandle | null = null;
-
-      await withMockAgent({ scenarioPath: TEST_SCENARIO }, async agent => {
-        capturedAgent = agent;
-
-        // Verify agent is running
-        expect(agent.isAlive()).toBe(true);
-
-        // Make a test request
-        const response = await fetch(`${agent.baseUrl}/health`);
-        expect(response.ok).toBe(true);
-      });
-
-      // Verify agent was cleaned up automatically
-      expect(capturedAgent).not.toBeNull();
-      expect(capturedAgent!.isAlive()).toBe(false);
+      expect(port1).not.toBe(port2);
     });
   });
 

@@ -293,11 +293,23 @@ impl SessionStore for MockControlSessionStore {
         tenant_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Vec<Session>> {
+        // In mock mode the tenant supplied by the request's URL query
+        // (FilterQuery.tenant_id) is the source of truth for test
+        // isolation — parallel Playwright tests each seed a distinct
+        // mock tenant via __mock__/state and expect THAT tenant's
+        // data back. The middleware-resolved `tenant_id` argument is
+        // always "default" in SingleUser mode (the deployment mode the
+        // mock_server binary runs in), so honouring it instead would
+        // collapse all tests into one tenant and break isolation.
+        // We therefore prefer filters.tenant_id when present, falling
+        // back to the middleware-resolved value only when the URL has
+        // no tenant_id at all.
         let mut tenant_filters = filters.clone();
-        tenant_filters.tenant_id = Some(tenant_id.to_string());
+        let effective_tenant = filters.tenant_id.clone().unwrap_or_else(|| tenant_id.to_string());
+        tenant_filters.tenant_id = Some(effective_tenant.clone());
         let mut sessions = self.list_sessions(&tenant_filters).await?;
 
-        if allow_unscoped && tenant_id != "default" {
+        if allow_unscoped && effective_tenant != "default" {
             let mut default_filters = filters.clone();
             default_filters.tenant_id = Some("default".to_string());
             sessions.extend(self.list_sessions(&default_filters).await?);
