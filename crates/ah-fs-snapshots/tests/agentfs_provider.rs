@@ -340,6 +340,38 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_winfsp() -> Result<()> {
         workspace.exec_path.display()
     );
 
+    // CoW-isolation canary — required because the earlier provider matrix
+    // tests on Windows asserted only that the mount lifecycle worked
+    // (mount → snapshot → branch → cleanup), never that writes through
+    // `workspace.exec_path` stayed inside the overlay. The WinFSP host's
+    // `CowOverlay` was passthrough in practice; writes landed at the host
+    // source path. Write a unique sentinel through the WinFSP workspace
+    // and require it does NOT appear at the same relative path inside the
+    // host source repo at `temp_repo.path()`.
+    let canary_rel = format!(
+        "winfsp_isolation_canary_{}.txt",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let canary_in_workspace = workspace.exec_path.join(&canary_rel);
+    std::fs::write(&canary_in_workspace, "wrote-from-inside-WinFSP-overlay")?;
+    assert!(
+        canary_in_workspace.exists(),
+        "isolation canary missing from inside WinFSP workspace at {}",
+        canary_in_workspace.display()
+    );
+    let canary_at_host = temp_repo.path().join(&canary_rel);
+    assert!(
+        !canary_at_host.exists(),
+        "WinFSP AgentFS overlay leaked write to host source repo: \
+         canary written through {} appeared at host path {}. \
+         The advertised `CowOverlay` mode is currently passthrough.",
+        canary_in_workspace.display(),
+        canary_at_host.display()
+    );
+
     let snapshot = provider.snapshot_now(&workspace, Some("initial-checkpoint"))?;
     assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(snapshot.label.as_deref(), Some("initial-checkpoint"));

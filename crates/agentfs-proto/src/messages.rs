@@ -476,6 +476,17 @@ pub struct SnapshotInfo {
 pub struct BranchCreateRequest {
     pub from: Vec<u8>,
     pub name: Option<Vec<u8>>,
+    /// Workspace's drive-relative POSIX prefix, used by the AgentFS
+    /// WinFsp host to lay out this branch with the workspace files at
+    /// the prefix path (e.g. `/ah/dev/agent-harbor/foo.txt` inside the
+    /// branch).  The Windows sandbox needs the workspace exposed at its
+    /// original drive-shaped path so the per-process device map can
+    /// redirect the drive letter to the branch root and the child sees
+    /// its CWD at the original host path.  `None` preserves the legacy
+    /// "workspace at branch root" behavior (used by non-Windows hosts
+    /// and by tests that don't go through the sandbox).  See
+    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+    pub workspace_prefix: Option<Vec<u8>>,
 }
 
 /// Branch creation response payload
@@ -2009,11 +2020,20 @@ impl Request {
     }
 
     pub fn branch_create(from: String, name: Option<String>) -> Self {
+        Self::branch_create_with_prefix(from, name, None)
+    }
+
+    pub fn branch_create_with_prefix(
+        from: String,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+    ) -> Self {
         Self::BranchCreate((
             b"1".to_vec(),
             BranchCreateRequest {
                 from: from.into_bytes(),
                 name: name.map(|s| s.into_bytes()),
+                workspace_prefix: workspace_prefix.map(|s| s.into_bytes()),
             },
         ))
     }

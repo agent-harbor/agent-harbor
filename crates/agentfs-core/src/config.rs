@@ -4,7 +4,7 @@
 //! Configuration types for AgentFS Core
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Case sensitivity modes
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -236,6 +236,94 @@ impl FsConfig {
             },
             ..Self::default()
         }
+    }
+
+    /// The workspace's drive-relative POSIX prefix, derived from
+    /// `overlay.lower_root`.  Used by the WinFsp host to lay out the
+    /// workspace inside a branch at its drive-shaped path — see
+    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` for the
+    /// architectural rationale.
+    ///
+    /// Examples:
+    ///
+    /// | Platform | lower_root                  | workspace_prefix()                 |
+    /// | -------- | --------------------------- | ---------------------------------- |
+    /// | Windows  | `D:\ah\dev\agent-harbor`    | `Some("/ah/dev/agent-harbor")`    |
+    /// | Windows  | `C:\Users\u\code\proj`      | `Some("/Users/u/code/proj")`      |
+    /// | Linux    | `/home/u/proj`              | `Some("/home/u/proj")`            |
+    /// | Linux    | `/`                         | `Some("/")`                        |
+    ///
+    /// Returns `None` when overlay is disabled or `lower_root` is unset.
+    pub fn workspace_prefix(&self) -> Option<String> {
+        let root = self.overlay.lower_root.as_ref()?;
+        Some(workspace_prefix_for_path(root))
+    }
+}
+
+/// Compute the drive-relative POSIX prefix for a workspace root path.
+///
+/// On Windows: strips the drive-letter prefix (`D:`) and the backslash
+/// root, normalizes separators to `/`, and prepends `/`.  Trailing
+/// separator is stripped; the empty prefix becomes `/`.
+///
+/// On Unix: returns the path as-is (assumed already POSIX-shaped).
+pub fn workspace_prefix_for_path(root: &Path) -> String {
+    use std::path::Component;
+    let mut out = String::new();
+    for c in root.components() {
+        match c {
+            // Drop drive-letter (Prefix) and root-separator components — the
+            // drive lives in the device-map binding, not the VFS.
+            Component::Prefix(_) | Component::RootDir => {}
+            Component::Normal(s) => {
+                out.push('/');
+                out.push_str(&s.to_string_lossy());
+            }
+            Component::CurDir | Component::ParentDir => {
+                // for_workspace is documented to receive an absolute path;
+                // skip the misuse silently rather than panic.
+            }
+        }
+    }
+    if out.is_empty() { "/".to_string() } else { out }
+}
+
+#[cfg(test)]
+mod workspace_prefix_tests {
+    use super::workspace_prefix_for_path;
+    use std::path::Path;
+
+    #[test]
+    fn windows_drive_letter_path() {
+        let p = Path::new(r"D:\ah\dev\agent-harbor");
+        assert_eq!(workspace_prefix_for_path(p), "/ah/dev/agent-harbor");
+    }
+
+    #[test]
+    fn windows_root_only() {
+        let p = Path::new(r"D:\");
+        assert_eq!(workspace_prefix_for_path(p), "/");
+    }
+
+    #[test]
+    fn windows_with_verbatim_prefix() {
+        let p = Path::new(r"\\?\C:\Users\u\code");
+        let s = workspace_prefix_for_path(p);
+        // The verbatim prefix encodes the drive; both prefix and rootdir
+        // are dropped, leaving the in-tree components.
+        assert_eq!(s, "/Users/u/code");
+    }
+
+    #[test]
+    fn posix_absolute_path() {
+        let p = Path::new("/home/u/proj");
+        assert_eq!(workspace_prefix_for_path(p), "/home/u/proj");
+    }
+
+    #[test]
+    fn posix_root_returns_root() {
+        let p = Path::new("/");
+        assert_eq!(workspace_prefix_for_path(p), "/");
     }
 }
 

@@ -138,6 +138,50 @@ The WinFsp adapter can expose branches as:
 - Separate drive letters per branch (stronger isolation)
 - Volume mount points for container integration
 
+#### Drive-Shaped Branch Layout (per-process device map)
+
+The implementation today uses the **per-process DOS device map** mechanism
+(`NtSetInformationProcess(ProcessDeviceMap)`) to redirect the workspace's
+original drive letter inside the launched sandbox child, so the child
+sees its CWD at the **same path it had outside the sandbox** while every
+I/O routes through the AgentFS overlay.
+
+Each branch records its workspace's drive-relative POSIX prefix at
+creation time (e.g. `D:\ah\dev\agent-harbor` → `/ah/dev/agent-harbor`).
+The WinFsp host uses this prefix to expose the branch contents at
+their drive-shaped path:
+
+| `<mount>` path                                                | Resolves to (in branch VFS)        |
+| ------------------------------------------------------------- | ---------------------------------- |
+| `<mount>\branches\<id>\`                                      | Ghost directory: lists `[ah]`      |
+| `<mount>\branches\<id>\ah\`                                   | Ghost directory: lists `[dev]`     |
+| `<mount>\branches\<id>\ah\dev\`                               | Ghost directory: lists `[agent-harbor]` |
+| `<mount>\branches\<id>\ah\dev\agent-harbor\`                  | Workspace root (real overlay)      |
+| `<mount>\branches\<id>\ah\dev\agent-harbor\Cargo.toml`        | Workspace file                     |
+
+The sandbox launcher then installs a per-process device map that
+redirects the workspace's drive letter to the branch root in NT-object
+form (e.g. `D:` → `\??\<mount>\branches\<id>`), and sets the child's
+CWD to `D:\ah\dev\agent-harbor`. The chain:
+
+```
+Child opens   D:\ah\dev\agent-harbor\Cargo.toml
+   │
+   ├── per-process device map     D: → \??\<mount>\branches\<id>
+   ├── NTFS / WinFsp path         <mount>\branches\<id>\ah\dev\agent-harbor\Cargo.toml
+   ├── resolve_winfsp_path        prefix walk → BranchPath(id, /Cargo.toml)
+   └── AgentFS overlay            branch's CoW view of Cargo.toml
+```
+
+Each branch carries its OWN prefix, so a single shared WinFsp host
+process can serve overlays for many different workspaces concurrently
+without the per-host-prefix limitation that an earlier design hit.
+
+The branch creation API surface: `Request::branch_create_with_prefix`
+on the control protocol; `FsCore::branch_create_from_snapshot_with_prefix`
+on the core; `WinFspOverlayDeviceMap` + `run_in_job_object_with_dlls_and_winfsp_overlay`
+on the sandbox launcher.
+
 ## Workflow Example
 
 ```bash

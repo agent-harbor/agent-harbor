@@ -196,6 +196,31 @@ language = "cpp"
 category = "monorepo-build"
 description = "Build a single Chromium target (base_unittests by default) via depot_tools/gclient. Phases: depot_tools bootstrap, fetch --no-history, gclient runhooks, gn gen, autoninja."
 
+# Most-ambitious Chromium benchmark: a multi-target ensemble that builds
+# the entire shippable browser plus the install, automation and headless
+# variants in a single pristine source tree. Designed to stress AH's
+# sandbox/AgentFS layers under the heaviest realistic developer workload
+# (full chrome.exe link, installer packaging, chromedriver, content_shell).
+#
+# Per-target phases: build-chrome, build-content_shell, build-mini_installer,
+# build-chromedriver. ninja's incremental linker shares object files across
+# targets, so later phases are faster than building each in isolation —
+# this matches the real "one tree, many outputs" workflow.
+#
+# Expect 2–5 hours per cold cell on a fast multicore and 80–150 GB of disk
+# per worktree. Use AH_BENCH_CHROMIUM_TARGETS to override the target list
+# (comma-separated) or AH_BENCH_CHROMIUM_OUT_ARGS to retune gn args.
+[projects.chromium-multi-target]
+tier = "full"
+repo_url = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
+commit_sha = "main"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "AH_BENCH_CHROMIUM_TARGETS=chrome,content_shell,mini_installer,chromedriver bash bench/scripts/builtin/bench-chromium.sh"
+language = "cpp"
+category = "monorepo-build-ensemble"
+description = "Build the Chromium ensemble: chrome.exe, content_shell, mini_installer, chromedriver from one pristine source tree. Phases: depot_tools bootstrap, fetch --no-history, gclient runhooks, gn gen, then one build-<target> phase per target."
+
 # Self-hosting benchmark: build and test agent-harbor itself under the sandbox.
 # Validates that AH's sandbox/AgentFS doesn't introduce compatibility issues
 # when agent-harbor is built and tested from inside its own isolation layers.

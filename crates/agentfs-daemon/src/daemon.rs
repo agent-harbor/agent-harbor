@@ -2300,13 +2300,23 @@ impl AgentFsDaemon {
         name: Option<String>,
         session_id: &str,
     ) -> Result<ProtoBranchInfo, String> {
+        self.handle_branch_create_with_prefix(snapshot_id, name, None, session_id)
+    }
+
+    pub fn handle_branch_create_with_prefix(
+        &mut self,
+        snapshot_id: SnapshotId,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+        session_id: &str,
+    ) -> Result<ProtoBranchInfo, String> {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
 
         let branch_id = self
             .core
             .lock()
             .unwrap()
-            .branch_create_from_snapshot(snapshot_id, name.as_deref())
+            .branch_create_from_snapshot_with_prefix(snapshot_id, name.as_deref(), workspace_prefix)
             .map_err(|e| format!("branch_create failed: {:?}", e))?;
 
         debug!(
@@ -4573,6 +4583,11 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 // interpose-mode workspace prep that must
                                 // not inherit ghost nodes from a
                                 // previously-polluted default branch.
+                                let workspace_prefix = branch_req
+                                    .workspace_prefix
+                                    .as_ref()
+                                    .and_then(|p| decode_string(p).ok());
+
                                 let result = if branch_req.from.is_empty() {
                                     daemon
                                         .lock()
@@ -4588,9 +4603,10 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                                 break 'dispatch;
                                             }
                                         };
-                                    daemon.lock().unwrap().handle_branch_create(
+                                    daemon.lock().unwrap().handle_branch_create_with_prefix(
                                         snapshot_id,
                                         name,
+                                        workspace_prefix,
                                         "unused-session",
                                     )
                                 };

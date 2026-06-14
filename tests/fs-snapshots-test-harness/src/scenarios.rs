@@ -491,6 +491,41 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
         workspace.exec_path.display()
     );
 
+    // CoW-isolation canary: write a sentinel through `workspace.exec_path`
+    // and assert it does NOT appear at the same relative path inside the
+    // host source repo. The earlier WinFSP-passthrough regression that
+    // shipped (overlay advertised `CowOverlay` mode but the WinFSP host
+    // forwarded writes straight to the lower_root) would have been caught
+    // at this step. Use a uniquely-named canary so a stale leftover from a
+    // previous run never gives a false negative.
+    let canary_rel = format!(
+        "winfsp_isolation_canary_{}.txt",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let canary_in_workspace = workspace.exec_path.join(&canary_rel);
+    std::fs::write(
+        &canary_in_workspace,
+        "wrote-from-inside-WinFSP-overlay",
+    )
+    .context("failed to write isolation canary through WinFSP workspace")?;
+    ensure!(
+        canary_in_workspace.exists(),
+        "canary not visible inside the WinFSP workspace at {}",
+        canary_in_workspace.display()
+    );
+    let canary_at_host = repo.path().join(&canary_rel);
+    ensure!(
+        !canary_at_host.exists(),
+        "WinFSP AgentFS overlay leaked write to host source repo: \
+         canary written through {} appeared at host path {}. \
+         The advertised `CowOverlay` mode is currently passthrough.",
+        canary_in_workspace.display(),
+        canary_at_host.display()
+    );
+
     let snapshot = provider
         .snapshot_now(&workspace, Some("agentfs-matrix"))
         .context("failed to snapshot AgentFS WinFSP workspace")?;
@@ -700,17 +735,25 @@ where
         marker_path.exists(),
         "matrix marker not created inside workspace"
     );
-    if provider_name != "AgentFS" {
-        ensure!(
-            !repo_path.join(&marker_name).exists(),
-            "matrix marker should not appear in the base repository"
-        );
-    } else {
-        tracing::info!(
-            "AgentFS base repo marker present? {}",
-            repo_path.join(&marker_name).exists()
-        );
-    }
+    // CoW-isolation invariant: any write through `workspace.exec_path` MUST
+    // NOT mutate the underlying host source tree at `repo_path`. This is the
+    // load-bearing property that the AgentFS / ZFS / Btrfs / Git providers
+    // all advertise via WorkingCopyMode::CowOverlay (or equivalent). A
+    // passthrough provider that silently forwards writes to `repo_path`
+    // breaks it; that's the regression that shipped because this assertion
+    // used to be downgraded to `tracing::info!` exclusively for AgentFS
+    // ("AgentFS base repo marker present? <bool>"). The carve-out has been
+    // removed — if any provider, AgentFS included, leaks the marker to the
+    // base repo, that's a fatal test failure on every platform.
+    ensure!(
+        !repo_path.join(&marker_name).exists(),
+        "{} matrix marker should not appear in the base repository at {} \
+         (CoW isolation violated — writes through the workspace overlay \
+         leaked through to the underlying source tree, indicating the \
+         provider is passthrough instead of CoW)",
+        provider_name,
+        repo_path.join(&marker_name).display()
+    );
 
     let snapshot = provider
         .snapshot_now(&workspace, Some("matrix-snapshot"))

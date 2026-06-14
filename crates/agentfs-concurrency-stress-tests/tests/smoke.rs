@@ -436,7 +436,11 @@ fn test_basic_concurrent_operations() {
 #[test]
 #[serial_test::file_serial(agentfs)]
 fn test_branch_isolation() {
-    use agentfs_concurrency_stress_tests::check_daemon_binaries_available;
+    use agentfs_concurrency_stress_tests::{
+        BranchIsolationTest, DaemonHarness, DaemonHarnessConfig, IsolationTestConfig,
+        check_daemon_binaries_available,
+    };
+    use std::path::PathBuf;
 
     // Initialize tracing for debugging
     let _ = tracing_subscriber::fmt()
@@ -444,29 +448,95 @@ fn test_branch_isolation() {
         .with_test_writer()
         .try_init();
 
-    // Check if daemon binaries are available
     if let Some(reason) = check_daemon_binaries_available() {
         skip_void!(&reason);
     }
 
-    tracing::info!("Creating branch isolation test with managed daemon");
+    // Spawn (or attach to) the AgentFS daemon. Mirrors the skip-on-missing-
+    // infrastructure logic from `test_basic_concurrent_operations`: any
+    // failure that traces back to "the platform's AgentFS daemon mode isn't
+    // available here" downgrades to skip; everything else panics.
+    let daemon = match DaemonHarness::new(DaemonHarnessConfig::default()) {
+        Ok(d) => d,
+        Err(err) => {
+            skip_void!(&format!(
+                "Skipping test_branch_isolation: failed to create DaemonHarness: {:?}",
+                err
+            ));
+        }
+    };
+    let setup = match daemon.start() {
+        Ok(s) => s,
+        Err(err) => {
+            let err_debug = format!("{:?}", err);
+            if err_debug.contains("ah-fs-snapshots-daemon")
+                || err_debug.contains("daemon not available")
+                || err_debug.contains("FUSE mode requires")
+                || err_debug.contains("failed to start managed daemon")
+                || err_debug.contains("failed to prepare AgentFS FUSE workspace")
+                || err_debug.contains("WinFsp-backed harness not yet implemented")
+            {
+                skip_void!(&format!(
+                    "Skipping test_branch_isolation: daemon infrastructure not available: {}",
+                    err_debug
+                ));
+            }
+            panic!("Failed to start AgentFS daemon: {}", err);
+        }
+    };
 
-    // Create the branch isolation test with auto-managed daemon
-    // Note: BranchIsolationTest will need to be updated to support managed daemon
-    // For now, we'll create a placeholder that uses the same pattern as test_basic_concurrent_operations
-    //
-    // TODO: Update BranchIsolationTest to use with_managed_daemon pattern
+    // Test config: two branches × one worker each × 30 ops, with two
+    // OVERLAP paths. Overlap paths are written by every branch's worker, so
+    // a passthrough provider that aliases branches will end up with the
+    // last writer's content visible to all branches — exactly what
+    // `verify_isolation` is designed to flag.
+    let config = IsolationTestConfig {
+        num_branches: 2,
+        ops_per_branch: 30,
+        workers_per_branch: 1,
+        file_overlap_paths: vec![
+            PathBuf::from("/shared.txt"),
+            PathBuf::from("/dirA/inner.txt"),
+        ],
+        ..IsolationTestConfig::default()
+    };
 
-    tracing::warn!("BranchIsolationTest needs to be updated to support managed daemon");
-    tracing::warn!("Skipping test until BranchIsolationTest is updated");
+    let mut test =
+        BranchIsolationTest::new(setup.socket_path.clone(), setup.working_dir.clone(), config)
+            .expect("failed to construct BranchIsolationTest")
+            .with_mode(setup.mode);
 
-    // Note: Detailed file-level verification (checking that files in branch A
-    // don't exist in branch B) would require mounting each branch separately
-    // and inspecting the filesystem. This is left as a future enhancement.
-    // For M3, the key success criteria are:
-    // 1. Test completes without deadlocks
-    // 2. Workers on all branches made independent progress
-    // 3. No cross-branch blocking detected
+    test.setup().expect("failed to set up branch isolation test environment");
+    let result = test.run().expect("branch isolation workers failed to execute");
+
+    // The semantic invariant: writes to branch A must not be visible at
+    // the same paths on branch B (and vice versa). The earlier suppressed
+    // version of this test never reached this assertion — `verify_isolation`
+    // is the real gate that catches a passthrough overlay.
+    test.verify_isolation(&result).expect(
+        "branch isolation invariant violated — a write that should have been confined \
+         to one branch leaked to another (canonical CoW violation)",
+    );
+
+    assert!(
+        !result.deadlock_detected,
+        "deadlock detected during branch isolation test"
+    );
+    assert!(
+        !result.corruption_detected,
+        "data corruption detected during branch isolation test"
+    );
+    assert!(
+        result.successful_ops > 0,
+        "branch isolation test ran zero successful ops — workers never exercised either branch, \
+         so the isolation assertion above wasn't meaningfully tested"
+    );
+
+    tracing::info!(
+        successful_ops = result.successful_ops,
+        failed_ops = result.failed_ops,
+        "branch isolation invariant held"
+    );
 }
 
 // ============================================================================
