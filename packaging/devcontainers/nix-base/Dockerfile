@@ -1,0 +1,151 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC11 — Layer-2 `agent-harbor-nix-base` image.
+#
+# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Images"` item 1: standardize Nix, declare cache mount points, ship
+# `ah` + the enrollment-agent supervisor as ENTRYPOINT-recommended.
+#
+# Layer plan:
+#   Layer-1 = upstream OCI base (mcr.microsoft.com/devcontainers/base:ubuntu-24.04)
+#   Layer-2 = THIS image (nix installed, caches declared, ah baked in)
+#   Layer-2.5 = `agent-harbor-agents-base` (Nix-installed agentic CLIs)
+#   Layer-3 = project image (project devshell warmup, FSKit, etc.)
+#   Layer-4 = per-commit starting point (Session-Starting-Points.md)
+#
+# This Dockerfile can be built directly with `docker build` OR consumed
+# by `ah vm build` via packaging/devcontainers/nix-base/vm-recipe.toml
+# (which materialises the same stage as a `RUN` block when the recipe
+# driver dispatches `BaseKind::Devcontainer` via Dockerfile generation).
+
+ARG BASE_IMAGE=mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04
+FROM ${BASE_IMAGE}
+
+# ─── 1. System dependencies ─────────────────────────────────────────────────
+# tini → PID-1 supervisor for the enrollment-agent (SC10 ENTRYPOINT shim).
+# xz-utils + curl → Nix installer.
+# git, sudo, build-essential, pkg-config → minimum a project devshell needs
+#   to bootstrap before `nix develop` itself is available.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    git \
+    sudo \
+    tini \
+    xz-utils \
+    ca-certificates \
+    build-essential \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# ─── 2. Non-root user (`vscode`) at UID 1000 ────────────────────────────────
+# Matches the devcontainers base image convention so bind mounts of the
+# host's $HOME work without UID remapping headaches.
+RUN if ! id -u vscode > /dev/null 2>&1; then \
+        groupadd --gid 1000 vscode && \
+        useradd --uid 1000 --gid vscode --shell /bin/bash --create-home vscode && \
+        echo 'vscode ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers; \
+    fi
+
+USER vscode
+WORKDIR /home/vscode
+
+# ─── 3. Nix (single-user) ───────────────────────────────────────────────────
+# Single-user install is preferred in containers — see the rationale in
+# `.devcontainer/Dockerfile` (containers already provide process isolation;
+# no systemd daemon to manage; faster startup; simpler permissions).
+RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
+
+ENV PATH="/home/vscode/.nix-profile/bin:${PATH}"
+RUN echo 'source /home/vscode/.nix-profile/etc/profile.d/nix.sh' | \
+    sudo tee /etc/profile.d/nix.sh
+
+# ─── 4. Nix configuration ──────────────────────────────────────────────────
+# Copy the canonical nix.conf (substituters, parallelism, keep-outputs).
+RUN mkdir -p /home/vscode/.config/nix
+COPY --chown=vscode:vscode scripts/nix.conf /home/vscode/.config/nix/nix.conf
+
+# Helper utilities mirrored from `.devcontainer/scripts/` so projects
+# downstream of this image can reuse them without re-declaring them.
+RUN mkdir -p /home/vscode/.local/bin
+COPY --chmod=755 --chown=vscode:vscode \
+    scripts/setup-nix-substituters.sh /home/vscode/.local/bin/setup-nix-substituters
+COPY --chmod=755 --chown=vscode:vscode \
+    scripts/sync-cargo-caches.sh /home/vscode/.local/bin/sync-cargo-caches
+COPY --chmod=755 --chown=vscode:vscode \
+    scripts/efficient-copy.sh /home/vscode/.local/bin/efficient-copy
+
+# Wire the host-store substituter at build time so subsequent stages /
+# project images benefit from a pre-populated cache when the operator
+# bind-mounts `/nix/store:/nix/host-store:ro`.
+RUN /home/vscode/.local/bin/setup-nix-substituters
+
+# ─── 5. Pre-create per-package-manager cache directories ────────────────────
+# Per `Devcontainer-Cache-Guidelines.md §"Package Manager Patterns"`:
+# these are the canonical paths agent-harbor's devcontainer.json mounts
+# as named volumes; creating them at image build time guarantees the
+# initial directory structure is preserved when volumes attach (Docker
+# named-volume "preserve initial contents" semantics).
+RUN mkdir -p \
+    /home/vscode/.cargo/bin \
+    /home/vscode/.cargo/registry \
+    /home/vscode/.cargo/git \
+    /home/vscode/.cache \
+    /home/vscode/.cache/go-build \
+    /home/vscode/.cache/pip \
+    /home/vscode/.cache/pnpm \
+    /home/vscode/.cache/sccache \
+    /home/vscode/.npm \
+    /home/vscode/.yarn \
+    /home/vscode/go/pkg/mod \
+    /home/vscode/.m2 \
+    /home/vscode/.gradle
+
+# ─── 6. ah binary install (SC10 carrier entrypoint) ─────────────────────────
+# Per SC10 (`scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh`):
+# install the `ah` binary so the container can run
+# `ah server bootstrap-from-carrier` + `ah server enrollment-agent`
+# under tini as PID-1.
+#
+# The binary itself is layered on by Layer-3 / runtime mount in this base
+# image (we deliberately do NOT bake a specific `ah` binary here — the
+# project recipe at `.ah/devcontainer-recipe.toml` is the one that copies
+# the freshly-built host binary in via `[[stage.host_file]]`). What we DO
+# bake here is the tini-wrapped entrypoint shim so downstream images don't
+# have to redeclare it.
+USER root
+COPY --chmod=755 scripts/ah-container-entrypoint.sh /usr/local/bin/ah-container-entrypoint.sh
+USER vscode
+
+# ─── 7. Declared volumes ────────────────────────────────────────────────────
+# Per `Devcontainer-Cache-Guidelines.md` + devcontainer.json mounts:
+# Nix store + per-package-manager caches. These declarations are advisory
+# (Docker `VOLUME` ≠ a hard requirement on consumers), but they preserve
+# the build-time directory structure when a named volume is mounted.
+VOLUME /nix/store
+VOLUME /nix/host-store
+VOLUME /home/vscode/.cache
+VOLUME /home/vscode/.cargo
+VOLUME /home/vscode/.npm
+VOLUME /home/vscode/.yarn
+VOLUME /home/vscode/.cache/pnpm
+VOLUME /home/vscode/.cache/pip
+VOLUME /home/vscode/.cache/go-build
+VOLUME /home/vscode/go/pkg/mod
+
+# Environment hints for downstream images. These mirror the canonical
+# devcontainer.json `containerEnv` block in the design doc.
+ENV NIX_CONFIG="experimental-features = nix-command flakes"
+ENV ZDOTDIR=/home/vscode/.zsh
+ENV AH_CACHE_HOME=/home/vscode/.cache
+
+WORKDIR /workspaces
+
+# ─── 8. Entrypoint ──────────────────────────────────────────────────────────
+# Per Devcontainer-Design.md §"Layered Images" item 1: a "thin entrypoint
+# that sources the project devshell when present". The shim is generic —
+# it runs the SC10 `bootstrap-from-carrier` once when the carrier env is
+# set, then execs whatever CMD or `ah server enrollment-agent` it was
+# handed. Downstream images may override CMD without losing the supervisor.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ah-container-entrypoint.sh"]
+CMD ["bash", "-l"]

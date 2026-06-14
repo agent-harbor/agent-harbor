@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC11 — Layer-2 `agent-harbor-nix-base` recipe.
+#
+# Consumed by `ah vm build --recipe packaging/devcontainers/nix-base/vm-recipe.toml`.
+# Per the SC10 "in-container bootstrap" semantics, the recipe driver
+# treats `[base] kind = "devcontainer"` as a Docker build:
+#   1. Generate a Dockerfile that pins the base image + a single
+#      `WORKDIR /tmp/ah-vm-build` line.
+#   2. For each `[[stage]]`, COPY the stage script + RUN it.
+#   3. `docker build -t <output_image_pattern> .`
+#
+# The body of this image is already encoded in
+# `packaging/devcontainers/nix-base/Dockerfile`; the recipe's stage is a
+# thin sanity-probe so a successful `ah vm build` against this recipe
+# yields the same image with the same provenance metadata as a manual
+# `docker build packaging/devcontainers/nix-base`.
+
+[recipe]
+name = "agent-harbor-nix-base"
+description = "Layer-2 SC11 image: ubuntu-24.04 + Nix (flakes) + cache volume declarations + ah-container-entrypoint shim"
+output_image_pattern = "agent-harbor-nix-base"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+image = "mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04"
+family = "linux-ubuntu-24.04"
+
+# Stage 1 — sanity probe. The recipe driver's devcontainer path treats
+# this as a RUN block on top of an image that ALREADY embeds the body
+# of `Dockerfile` (the driver reads the sibling Dockerfile as the
+# canonical body when present; see crates/ah-vm-recipe/src/driver.rs).
+[[stage]]
+name = "probe-nix-installed"
+script = "scripts/probe.sh"
+user = "vscode"
+timeout_secs = 60
+
+cache_key_inputs = [
+  "Dockerfile",
+  "scripts/nix.conf",
+  "scripts/setup-nix-substituters.sh",
+  "scripts/sync-cargo-caches.sh",
+  "scripts/efficient-copy.sh",
+  "scripts/ah-container-entrypoint.sh",
+  "scripts/probe.sh",
+]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 10
