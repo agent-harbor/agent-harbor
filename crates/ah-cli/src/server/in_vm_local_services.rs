@@ -44,10 +44,12 @@
 //! workspace dependency (`ah-cli` -> X -> `ah-cli`'s in-VM seam), so
 //! the impl sits next to the dispatcher.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
@@ -79,6 +81,11 @@ pub struct InVmLocalServices {
     /// `vm-session-<vm_id>` so it matches the id the host's
     /// `vm-sessions/launch` handler generates.
     pub vm_id: Option<String>,
+    /// SC9: per-session working-directory map populated by
+    /// `execute_agent`. `get_session_diff` consults this so its
+    /// `git diff` runs against the same workspace the agent ran in.
+    /// Sessions not in the map fall back to `default_cwd`.
+    pub session_workdirs: Arc<RwLock<HashMap<String, PathBuf>>>,
 }
 
 impl InVmLocalServices {
@@ -229,9 +236,78 @@ async fn upload_ahr_to_host(
 #[async_trait]
 impl LocalServices for InVmLocalServices {
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
-        Err(PullRpcError::not_implemented(format!(
-            "in-VM AgentFS branch service not wired yet (session_id={session_id})"
-        )))
+        // SC9: resolve the session's working directory. The map is
+        // populated by `execute_agent`; sessions that never invoked
+        // execute_agent on THIS dispatcher (e.g. an SC8 host-side
+        // session that uploaded recordings only) fall back to the
+        // daemon's configured default cwd.
+        let cwd = {
+            let guard = self.session_workdirs.read().await;
+            guard.get(session_id).cloned()
+        }
+        .or_else(|| self.default_cwd.clone())
+        .ok_or_else(|| {
+            PullRpcError::not_found(format!(
+                "in-VM diff: no working directory registered for session_id={session_id} \
+                 and no default_cwd configured"
+            ))
+        })?;
+
+        info!(
+            component = "in-vm-local-services",
+            session_id,
+            cwd = %cwd.display(),
+            "SC9: get_session_diff via `git diff` against session cwd"
+        );
+
+        let diff_text = match run_git_diff(&cwd).await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id,
+                    cwd = %cwd.display(),
+                    error = %err,
+                    "SC9: `git diff` failed; returning empty diff payload"
+                );
+                String::new()
+            }
+        };
+        let stat = match run_git_diff_stat(&cwd).await {
+            Ok(s) => s,
+            Err(err) => {
+                debug!(
+                    component = "in-vm-local-services",
+                    session_id,
+                    cwd = %cwd.display(),
+                    error = %err,
+                    "SC9: `git diff --stat` failed; leaving stat empty"
+                );
+                String::new()
+            }
+        };
+
+        // Tiny parser: split on `diff --git` boundaries to count
+        // files and `+` / `-` lines (skip the +++ / --- header
+        // lines).  Per-file structured entries are intentionally not
+        // synthesized here — the REST handler renders the whole
+        // unified diff verbatim, which the existing CLI / web UI
+        // consume directly.  TODO(SC9-followup): emit
+        // `SnapshotDiffFileStat` shaped entries so
+        // `GET /api/v1/sessions/{id}/files` can paginate.
+        let (files_changed, lines_added, lines_removed) = summarize_unified_diff(&diff_text);
+
+        Ok(SessionDiffPayload {
+            session_id: session_id.to_string(),
+            from_snapshot_id: "git-head".to_string(),
+            to_snapshot_id: "git-worktree".to_string(),
+            diff: diff_text,
+            stat,
+            files_changed,
+            lines_added,
+            lines_removed,
+            files: Vec::new(),
+        })
     }
 
     async fn read_branch_file(
@@ -275,6 +351,21 @@ impl LocalServices for InVmLocalServices {
         );
 
         let cwd_override = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
+
+        // SC9: register the session's working directory so a later
+        // `get_session_diff` call can run `git diff` against the
+        // same path the agent ran in. We record `cwd_override` (the
+        // post-default path) so even an inherited-cwd run is still
+        // resolvable as long as `default_cwd` was configured.
+        if let Some(ref cwd) = cwd_override {
+            self.session_workdirs.write().await.insert(session_id.clone(), cwd.clone());
+            debug!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                cwd = %cwd.display(),
+                "SC9: recorded session working directory for later get_session_diff"
+            );
+        }
 
         // Build the recorder config. Most fields are inherited from
         // `PassthroughRecorderConfig::default()`; only the agent-shape
@@ -461,6 +552,124 @@ impl LocalServices for InVmLocalServices {
     }
 }
 
+// =============================================================================
+// SC9 git-diff helpers
+// =============================================================================
+
+/// Run `git -C <cwd> diff HEAD` and return the captured stdout.
+///
+/// When `HEAD` is unborn (a brand-new `git init` with no commits) we
+/// fall back to `git diff` against an empty tree so a session that
+/// just made its first change still produces a meaningful diff.
+async fn run_git_diff(cwd: &Path) -> Result<String, String> {
+    // Probe HEAD: rev-parse exits non-zero on unborn HEAD.
+    let head_present = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .await
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(cwd);
+    if head_present {
+        cmd.args(["diff", "HEAD"]);
+    } else {
+        // Diff every tracked-or-untracked file against the empty tree.
+        // `git ls-files --others --exclude-standard` lists untracked
+        // files; we add them with `--no-index` per file. For SC9's
+        // single-file demo this keeps the implementation focused —
+        // an `init && touch a` workflow still surfaces `a` in the diff.
+        let ls = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .output()
+            .await
+            .map_err(|e| format!("`git ls-files` spawn failed: {e}"))?;
+        if !ls.status.success() {
+            return Err(format!(
+                "`git ls-files` failed (status={:?}): {}",
+                ls.status,
+                String::from_utf8_lossy(&ls.stderr).trim()
+            ));
+        }
+        let untracked = String::from_utf8_lossy(&ls.stdout);
+        let mut combined = String::new();
+        for path in untracked.lines().filter(|l| !l.is_empty()) {
+            let out = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["diff", "--no-index", "--", "/dev/null", path])
+                .output()
+                .await
+                .map_err(|e| format!("`git diff --no-index` spawn failed: {e}"))?;
+            // `git diff` exits 1 when there are differences; that's
+            // expected — we only treat >1 as an actual error.
+            if out.status.code().unwrap_or(0) > 1 {
+                return Err(format!(
+                    "`git diff --no-index -- /dev/null {path}` failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            combined.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+        return Ok(combined);
+    }
+
+    let out = cmd.output().await.map_err(|e| format!("`git diff HEAD` spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git diff HEAD` failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Run `git -C <cwd> diff --stat HEAD` to produce the summary line.
+async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--stat", "HEAD"])
+        .output()
+        .await
+        .map_err(|e| format!("`git diff --stat HEAD` spawn failed: {e}"))?;
+    if !out.status.success() {
+        // Unborn HEAD or other benign case — return empty rather than
+        // bubbling the error; the diff text itself is the source of
+        // truth.
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Count `diff --git` boundaries and `+` / `-` lines (excluding
+/// `+++` / `---` headers) in a unified diff. Used to populate
+/// [`SessionDiffPayload::files_changed`] / `lines_added` /
+/// `lines_removed` without bringing in a full unified-diff parser.
+fn summarize_unified_diff(diff: &str) -> (u32, u32, u32) {
+    let mut files_changed = 0u32;
+    let mut lines_added = 0u32;
+    let mut lines_removed = 0u32;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files_changed += 1;
+        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
+            // header — skip
+        } else if line.starts_with('+') {
+            lines_added += 1;
+        } else if line.starts_with('-') {
+            lines_removed += 1;
+        }
+    }
+    (files_changed, lines_added, lines_removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +723,101 @@ mod tests {
             "dir = {}",
             dir.display()
         );
+    }
+
+    #[test]
+    fn summarize_unified_diff_counts_files_and_line_deltas() {
+        let diff = "\
+diff --git a/x b/x
+--- a/x
++++ b/x
+@@ -1 +1 @@
+-old
++new
+diff --git a/y b/y
+--- a/y
++++ b/y
+@@ -0,0 +1,2 @@
++hello
++world
+";
+        let (files, added, removed) = summarize_unified_diff(diff);
+        assert_eq!(files, 2);
+        // `+new`, `+hello`, `+world` = 3 added; `-old` = 1 removed.
+        assert_eq!(added, 3);
+        assert_eq!(removed, 1);
+    }
+
+    /// SC9 contract: `get_session_diff` shells out to `git diff`
+    /// against the working directory recorded by `execute_agent`. We
+    /// stand up a tempdir, `git init` it, make an initial commit, and
+    /// then modify the file. The returned payload's `diff` must
+    /// mention both the path and the new content; `files_changed`
+    /// must be 1.
+    #[tokio::test]
+    async fn get_session_diff_reports_changes_against_session_cwd() {
+        // Skip the test when git isn't on PATH — the in-VM image ships
+        // git, but dev sandboxes may not.
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true)
+        {
+            eprintln!("skipping: git not available on PATH");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let cwd = tmp.path().to_path_buf();
+
+        // Initialize a repo with an initial commit so HEAD is born.
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "sc9@test"]);
+        run(&["config", "user.name", "SC9 Test"]);
+        std::fs::write(cwd.join("sc9-test.txt"), "before\n").expect("seed file");
+        run(&["add", "sc9-test.txt"]);
+        run(&["commit", "-q", "-m", "seed"]);
+
+        // Now modify the file — this is the change `get_session_diff`
+        // must surface.
+        std::fs::write(cwd.join("sc9-test.txt"), "after\n").expect("modify file");
+
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc9-unit";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+
+        let payload = services.get_session_diff(session_id).await.expect("diff ok");
+        assert!(
+            payload.diff.contains("sc9-test.txt"),
+            "diff should mention the modified path; got:\n{}",
+            payload.diff
+        );
+        assert!(
+            payload.diff.contains("+after"),
+            "diff should include the new content; got:\n{}",
+            payload.diff
+        );
+        assert_eq!(payload.files_changed, 1, "exactly one file changed");
+        assert_eq!(payload.lines_added, 1, "one line added");
+        assert_eq!(payload.lines_removed, 1, "one line removed");
+        assert_eq!(payload.session_id, session_id);
     }
 }
