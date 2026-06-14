@@ -680,11 +680,32 @@ impl SandboxRunArgs {
         let workspace_path =
             std::env::current_dir().context("Failed to get current working directory")?;
 
+        // Compile the spec §5.2 path classes for this session.  The
+        // policy is attached to the new branch by the AgentFS provider
+        // and consulted by agentfs-core at every VFS access (workspace
+        // CoW, overlay-backed caches discarded at teardown, blacklisted
+        // paths denied).  See
+        // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
+        let session_path_policy = {
+            let mut builder = ah_sandbox::PathPolicyBuilder::new().workspace(&workspace_path);
+            for rw in &effective_config.rw_paths {
+                builder = builder.carveout(rw);
+            }
+            for ovl in &effective_config.overlay_paths {
+                builder = builder.overlay(ovl);
+            }
+            for bl in &effective_config.blacklist_paths {
+                builder = builder.blacklist(bl);
+            }
+            builder.build()
+        };
+
         let mut prepared_workspace = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
             agentfs_socket.as_deref(),
             branch_id.as_deref(),
+            Some(session_path_policy),
         )
         .await
         .context("Failed to prepare writable workspace with any provider")?;
@@ -1612,7 +1633,29 @@ impl SandboxRunArgs {
             let use_winfsp_overlay_redirect = provider_kind == SnapshotProviderKind::AgentFs
                 && matches!(fs_snapshots, FsSnapshotsType::Agentfs);
             let winfsp_overlay_map = if use_winfsp_overlay_redirect {
-                build_winfsp_overlay_device_map(&workspace_path, &exec_dir, &cleanup_token)
+                // Gather every drive letter referenced by an explicit
+                // policy entry so the device map covers each one — the
+                // workspace drive is mandatory; additional drives
+                // appear when carve-outs / overlays / blacklist entries
+                // live elsewhere.  See task #39 and
+                // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+                // §5.1.
+                let mut policy_paths: Vec<PathBuf> = Vec::new();
+                policy_paths.extend(
+                    effective_config.rw_paths.iter().map(PathBuf::from),
+                );
+                policy_paths.extend(
+                    effective_config.overlay_paths.iter().map(PathBuf::from),
+                );
+                policy_paths.extend(
+                    effective_config.blacklist_paths.iter().map(PathBuf::from),
+                );
+                build_winfsp_overlay_device_map(
+                    &workspace_path,
+                    &exec_dir,
+                    &cleanup_token,
+                    &policy_paths,
+                )
             } else {
                 None
             };
@@ -1823,13 +1866,17 @@ impl SandboxRunArgs {
                 None
             };
             if let Some(ref plan) = winfsp_overlay_map {
+                let drives: Vec<String> = plan
+                    .drives
+                    .iter()
+                    .map(|d| format!("{}→{}", d.drive, d.overlay_target))
+                    .collect();
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
-                    drive = %plan.drive,
-                    target = %plan.overlay_target,
+                    drives = ?drives,
                     sandbox_cwd = %sandbox_working_dir.display(),
                     "Installing AgentFS WinFsp overlay device map (drive \
-                     letter → branch root); child will see workspace at \
+                     letters → branch root); child will see workspace at \
                      its original host path"
                 );
             }
@@ -1936,6 +1983,7 @@ pub async fn prepare_workspace_with_fallback(
         fs_snapshots,
         agentfs_socket,
         branch_id,
+        None,
     )
     .await?
     .into_workspace())
@@ -1946,6 +1994,7 @@ async fn prepare_workspace_with_fallback_owned(
     fs_snapshots: FsSnapshotsType,
     agentfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
+    path_policy: Option<agentfs_core::PathPolicyConfig>,
 ) -> Result<SandboxPreparedWorkspace> {
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
@@ -1971,7 +2020,13 @@ async fn prepare_workspace_with_fallback_owned(
                 "AgentFS provider explicitly requested for sandbox"
             );
 
-            let provider = ah_fs_snapshots::AgentFsProvider::new();
+            let provider = {
+                let p = ah_fs_snapshots::AgentFsProvider::new();
+                match path_policy.clone() {
+                    Some(policy) => p.with_path_policy(policy),
+                    None => p,
+                }
+            };
 
             // Hint the interpose daemon to place its runtime/socket inside the prepared
             // Create a workspace-local runtime directory for any auxiliary files, but do NOT
@@ -4612,23 +4667,33 @@ fn build_winfsp_overlay_device_map(
     workspace_path: &std::path::Path,
     exec_path: &std::path::Path,
     cleanup_token: &str,
+    extra_policy_paths: &[std::path::PathBuf],
 ) -> Option<ah_sandbox_windows::WinFspOverlayDeviceMap> {
-    let raw = workspace_path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
-    let bytes = stripped.as_bytes();
-    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-        tracing::warn!(
-            target: "ah::sandbox::agentfs",
-            workspace = %workspace_path.display(),
-            "Workspace path has no DOS drive letter; skipping WinFsp overlay \
-             device map.  The child will be launched at the WinFsp backing \
-             path instead — this is a spec violation but the only safe path \
-             when no drive-letter redirection is possible."
-        );
-        return None;
+    fn drive_letter_for(p: &std::path::Path) -> Option<String> {
+        let raw = p.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+        let bytes = stripped.as_bytes();
+        if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+            None
+        } else {
+            Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+        }
     }
-    let drive_letter = bytes[0].to_ascii_uppercase() as char;
-    let drive = format!("{drive_letter}:");
+
+    let drive = match drive_letter_for(workspace_path) {
+        Some(d) => d,
+        None => {
+            tracing::warn!(
+                target: "ah::sandbox::agentfs",
+                workspace = %workspace_path.display(),
+                "Workspace path has no DOS drive letter; skipping WinFsp overlay \
+                 device map.  The child will be launched at the WinFsp backing \
+                 path instead — this is a spec violation but the only safe path \
+                 when no drive-letter redirection is possible."
+            );
+            return None;
+        }
+    };
 
     // Count drive-relative path components of the workspace.  For
     // `D:\ah\dev\agent-harbor` that's `["ah","dev","agent-harbor"]` →
@@ -4662,9 +4727,34 @@ fn build_winfsp_overlay_device_map(
         ah_sandbox_windows::nt_symbolic_link_target_for_win32_path(&branch_root);
     let session_id = format!("winfsp-overlay-{cleanup_token}-{}", std::process::id());
 
+    // Build the drive map.  The workspace drive is first
+    // (conventionally — order is not semantic).  Every additional
+    // drive surfaced by the spec §5.2 path classes (`--mount-rw`,
+    // `--overlay`, `--blacklist`) gets its own symlink in the device
+    // map so the kernel's recursive `\??\<path>` resolution finds the
+    // target's underlying NT volume.  All drives point at the same
+    // branch root — per-path policy enforcement happens inside the
+    // AgentFS branch via `agentfs_core::PathPolicyConfig`.
+    let mut drives: Vec<ah_sandbox_windows::WinFspOverlayDriveRedirect> = Vec::new();
+    drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
+        drive: drive.clone(),
+        overlay_target: overlay_target.clone(),
+    });
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(drive.clone());
+    for path in extra_policy_paths {
+        if let Some(d) = drive_letter_for(path) {
+            if seen.insert(d.clone()) {
+                drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
+                    drive: d,
+                    overlay_target: overlay_target.clone(),
+                });
+            }
+        }
+    }
+
     Some(ah_sandbox_windows::WinFspOverlayDeviceMap {
-        drive,
-        overlay_target,
+        drives,
         session_id,
     })
 }

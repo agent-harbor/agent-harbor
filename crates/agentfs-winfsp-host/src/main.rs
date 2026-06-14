@@ -510,10 +510,25 @@ impl AgentFsWinFsp {
                     .workspace_prefix
                     .as_ref()
                     .map(|p| String::from_utf8_lossy(p).to_string());
-                match self.core.branch_create_from_snapshot_with_prefix(
+                let path_policy: Option<agentfs_core::PathPolicyConfig> = req
+                    .path_policy_json
+                    .as_ref()
+                    .and_then(|bytes| match serde_json::from_slice(bytes) {
+                        Ok(p) => Some(p),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "branch_create: path_policy_json decode failed; \
+                                 ignoring per-branch policy override"
+                            );
+                            None
+                        }
+                    });
+                match self.core.branch_create_from_snapshot_with_policy(
                     snapshot_id,
                     name.as_deref(),
                     workspace_prefix,
+                    path_policy,
                 ) {
                     Ok(branch_id) => {
                         let branches = self.core.branch_list();

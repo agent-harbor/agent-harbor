@@ -291,6 +291,19 @@ pub(crate) struct Branch {
     /// don't go through the sandbox.  See
     /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
     pub workspace_prefix: Option<String>,
+    /// Optional per-branch `PathPolicyConfig`.  When `Some`, every VFS
+    /// access in this branch consults THIS policy tree first (workspace
+    /// / writable-carveout / blacklisted lists, default-outside).
+    /// When `None`, the host's `FsConfig.overlay.path_policy` applies
+    /// (legacy behaviour for non-sandbox use).
+    ///
+    /// The sandbox always supplies a per-branch policy compiled from
+    /// its CLI flags (`--mount-rw`, `--overlay`, `--blacklist`) plus
+    /// platform-default sensitive paths so distinct sandbox sessions
+    /// served by the same WinFsp host don't share a single host-wide
+    /// policy.  See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+    /// §5.2.
+    pub path_policy: Option<crate::config::PathPolicyConfig>,
 }
 
 /// Active byte-range lock
@@ -663,6 +676,7 @@ impl FsCore {
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
             workspace_prefix: None,
+            path_policy: None,
         };
 
         self.nodes.lock().unwrap().insert(root_node_id, root_node);
@@ -1892,18 +1906,29 @@ impl FsCore {
         }
     }
 
-    /// Classify a path to determine access policy
+    /// Classify a path to determine access policy.
     ///
-    /// This method determines which category a path falls into for access control:
+    /// Consults the per-branch [`Branch::path_policy`] first if `branch_id`
+    /// has one set; otherwise falls back to the host-level
+    /// `FsConfig.overlay.path_policy`.  This is the per-branch
+    /// enforcement point that makes
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// classes operative across concurrent sandbox sessions served by a
+    /// single shared WinFsp host.
+    ///
+    /// Categories:
     /// - Workspace: Inside any of the configured workspace_roots (full overlay semantics)
     /// - WritableCarveout: Outside workspace but in writable carve-outs list
     /// - Blacklisted: In the blacklist (all access denied)
     /// - ReadOnlyPassthrough: Outside workspace, not blacklisted (read-only access)
-    fn classify_path(&self, path: &Path) -> PathCategory {
+    fn classify_path(&self, branch_id: BranchId, path: &Path) -> PathCategory {
         let path = Self::lexically_normalize_path(path);
+        let host_policy = &self.config.overlay.path_policy;
+        let branch_policy = self.branch_path_policy(branch_id);
+        let policy = branch_policy.as_ref().unwrap_or(host_policy);
 
         // Check blacklist first (highest priority)
-        for blacklisted in &self.config.overlay.path_policy.blacklisted_paths {
+        for blacklisted in &policy.blacklisted_paths {
             let blacklisted = Self::lexically_normalize_path(blacklisted);
             if path == blacklisted || path.starts_with(&blacklisted) {
                 return PathCategory::Blacklisted;
@@ -1911,7 +1936,7 @@ impl FsCore {
         }
 
         // Check if inside any workspace root
-        for workspace_root in &self.config.overlay.path_policy.workspace_roots {
+        for workspace_root in &policy.workspace_roots {
             let workspace_root = Self::lexically_normalize_path(workspace_root);
             if path == workspace_root || path.starts_with(&workspace_root) {
                 return PathCategory::Workspace;
@@ -1920,7 +1945,7 @@ impl FsCore {
 
         // Also check lower_root for backward compatibility
         // (if workspace_roots is empty, lower_root acts as the workspace)
-        if self.config.overlay.path_policy.workspace_roots.is_empty() {
+        if policy.workspace_roots.is_empty() {
             if let Some(ref lower_root) = self.config.overlay.lower_root {
                 let lower_root = Self::lexically_normalize_path(lower_root);
                 if path == lower_root || path.starts_with(&lower_root) {
@@ -1930,7 +1955,7 @@ impl FsCore {
         }
 
         // Check writable carve-outs
-        for carveout in &self.config.overlay.path_policy.writable_carveouts {
+        for carveout in &policy.writable_carveouts {
             let carveout = Self::lexically_normalize_path(carveout);
             if path == carveout || path.starts_with(&carveout) {
                 return PathCategory::WritableCarveout;
@@ -3624,6 +3649,21 @@ impl FsCore {
         name: Option<&str>,
         workspace_prefix: Option<String>,
     ) -> FsResult<BranchId> {
+        self.branch_create_from_snapshot_with_policy(snapshot_id, name, workspace_prefix, None)
+    }
+
+    /// Like [`branch_create_from_snapshot_with_prefix`] but also records
+    /// the branch's per-branch [`crate::config::PathPolicyConfig`].
+    /// When the policy is `Some`, every VFS access in this branch
+    /// consults the per-branch policy first (falling back to the host's
+    /// policy when the branch doesn't override).
+    pub fn branch_create_from_snapshot_with_policy(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+        workspace_prefix: Option<String>,
+        path_policy: Option<crate::config::PathPolicyConfig>,
+    ) -> FsResult<BranchId> {
         let snapshots = self.snapshots.lock().unwrap();
         let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
             warn!(
@@ -3760,6 +3800,7 @@ impl FsCore {
             sealed_from_lower,
             whiteouts: HashSet::new(),
             workspace_prefix,
+            path_policy,
         };
 
         self.branches.lock().unwrap().insert(branch_id, branch);
@@ -3778,6 +3819,15 @@ impl FsCore {
     /// See [`Branch::workspace_prefix`].
     pub fn branch_workspace_prefix(&self, branch_id: BranchId) -> Option<String> {
         self.branches.lock().ok()?.get(&branch_id)?.workspace_prefix.clone()
+    }
+
+    /// Return the per-branch `PathPolicyConfig` recorded for `branch_id`,
+    /// if any.  See [`Branch::path_policy`].
+    pub fn branch_path_policy(
+        &self,
+        branch_id: BranchId,
+    ) -> Option<crate::config::PathPolicyConfig> {
+        self.branches.lock().ok()?.get(&branch_id)?.path_policy.clone()
     }
 
     /// Create a branch with a fresh empty upper-VFS root.
@@ -3834,6 +3884,7 @@ impl FsCore {
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
             workspace_prefix: None,
+            path_policy: None,
         };
         self.branches.lock().unwrap().insert(branch_id, branch);
 
@@ -3886,6 +3937,7 @@ impl FsCore {
             sealed_from_lower,
             whiteouts: HashSet::new(),
             workspace_prefix: None,
+            path_policy: None,
         };
 
         self.branches.lock().unwrap().insert(branch_id, new_branch);
@@ -6450,7 +6502,8 @@ impl FsCore {
             }
             Err(FsError::PathOutsideWorkspace) => {
                 // Path is outside the workspace - handle according to path category
-                let category = self.classify_path(path);
+                let branch_id = self.branch_for_process(&PID::new(pid));
+                let category = self.classify_path(branch_id, path);
 
                 match category {
                     PathCategory::Blacklisted => {
@@ -6580,7 +6633,8 @@ impl FsCore {
     ) -> Result<PathBuf, FsError> {
         // 1. Blacklist enforcement.  Done first so a blacklisted path never
         //    reaches the lower-FS / backstore code at all.
-        let category = self.classify_path(path);
+        let branch_id = self.branch_for_process(&PID::new(pid));
+        let category = self.classify_path(branch_id, path);
         if category == PathCategory::Blacklisted {
             return Err(FsError::AccessDenied);
         }
@@ -7596,7 +7650,8 @@ impl FsCore {
         // registry mkdir, etc. work the same as they do without
         // interpose.
         if self.config.interpose.enabled {
-            match self.classify_path(path) {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
                 PathCategory::WritableCarveout => {
                     // POSIX-only ownership/perm setup.  On Windows the
@@ -8256,7 +8311,8 @@ impl FsCore {
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
         if self.config.interpose.enabled {
-            let category = self.classify_path(path);
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
 
             match category {
                 PathCategory::Blacklisted => {
@@ -9643,7 +9699,8 @@ impl FsCore {
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
         if self.config.interpose.enabled {
-            let category = self.classify_path(path);
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
 
             match category {
                 PathCategory::Blacklisted => {
@@ -9846,7 +9903,8 @@ impl FsCore {
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
         if self.config.interpose.enabled {
-            let category = self.classify_path(path);
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
 
             match category {
                 PathCategory::Blacklisted => {

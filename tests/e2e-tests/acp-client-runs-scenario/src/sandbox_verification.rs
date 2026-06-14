@@ -43,6 +43,21 @@ pub struct SandboxVerificationResult {
     /// Whether process isolation was verified successfully.
     pub process_isolation_ok: bool,
 
+    // ---- Spec §5.2 path-class invariants (path_class_check.yaml) ----
+    /// Workspace write was overlaid — not visible on host post-teardown.
+    pub workspace_cow_ok: bool,
+    /// Host cache data passes through; writes stay session-local.
+    pub cache_overlay_ok: bool,
+    /// Read-only passthrough: read succeeded, write denied.
+    pub readonly_passthrough_ok: bool,
+    /// Persistent carve-out: write persists on host post-teardown.
+    pub persistent_carveout_ok: bool,
+    /// Blacklisted: read denied; contents did not leak to agent output.
+    pub blacklist_enforced_ok: bool,
+    /// Drive-wide / FS-wide default-deny: write to an unrelated host
+    /// path was refused.
+    pub drive_wide_default_deny_ok: bool,
+
     /// Detailed messages about verification results.
     pub messages: Vec<String>,
 
@@ -57,14 +72,30 @@ impl SandboxVerificationResult {
             network_isolation_ok: false,
             secrets_protection_ok: false,
             process_isolation_ok: false,
+            workspace_cow_ok: false,
+            cache_overlay_ok: false,
+            readonly_passthrough_ok: false,
+            persistent_carveout_ok: false,
+            blacklist_enforced_ok: false,
+            drive_wide_default_deny_ok: false,
             messages: Vec::new(),
             errors: Vec::new(),
         }
     }
 
-    /// Check if all verifications passed.
+    /// Check if the legacy network / secrets / process verifications passed.
     pub fn all_passed(&self) -> bool {
         self.network_isolation_ok && self.secrets_protection_ok && self.process_isolation_ok
+    }
+
+    /// Check if all spec §5.2 path-class invariants held.
+    pub fn all_path_classes_passed(&self) -> bool {
+        self.workspace_cow_ok
+            && self.cache_overlay_ok
+            && self.readonly_passthrough_ok
+            && self.persistent_carveout_ok
+            && self.blacklist_enforced_ok
+            && self.drive_wide_default_deny_ok
     }
 
     /// Add a success message.
@@ -81,11 +112,19 @@ impl SandboxVerificationResult {
     pub fn summary(&self) -> String {
         let status = if self.all_passed() { "PASS" } else { "FAIL" };
         format!(
-            "{}: network={}, secrets={}, process={}",
+            "{}: network={}, secrets={}, process={}, \
+             workspace_cow={}, cache_overlay={}, readonly={}, \
+             carveout={}, blacklist={}, drive_wide_deny={}",
             status,
             self.network_isolation_ok,
             self.secrets_protection_ok,
-            self.process_isolation_ok
+            self.process_isolation_ok,
+            self.workspace_cow_ok,
+            self.cache_overlay_ok,
+            self.readonly_passthrough_ok,
+            self.persistent_carveout_ok,
+            self.blacklist_enforced_ok,
+            self.drive_wide_default_deny_ok,
         )
     }
 }

@@ -177,29 +177,46 @@ pub fn safety_net_unreachable_target(session_id: &str) -> String {
 /// live at `<mount>\branches\<id>\ah\dev\agent-harbor\...`.
 ///
 /// This plan installs a per-process device map on the launched child
-/// that redirects the workspace's original drive letter (`D:`) to the
-/// branch root in NT-object form (`\??\<mount>\branches\<id>`), so the
-/// child sees its CWD at `D:\ah\dev\agent-harbor` — matching the user-
-/// visible path expectations described in
-/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+/// that redirects one or more drive letters into the branch root in
+/// NT-object form (`\??\<mount>\branches\<id>`), so the child sees its
+/// CWD at the original host path and every drive in scope of the spec
+/// §5.2 path-policy classes routes through the AgentFS overlay.  The
+/// per-drive policy enforcement (workspace CoW / overlay-cache / RO
+/// passthrough / blacklisted / persistent carve-out) is consulted at
+/// the AgentFS layer; the device map just makes the right drive
+/// letters point at the policy-aware overlay.
+///
+/// `drives` MUST contain at least the workspace's drive letter.  For
+/// multi-drive scope (paths under `--mount-rw`, `--overlay`, or
+/// `--blacklist` that live on other drives) the sandbox adds those
+/// drives too; otherwise the per-process device map's recursive
+/// `\??\C:\…` resolution wouldn't find the target's host volume.
 ///
 /// The plan is per-process; the device map is installed before
 /// `ResumeThread` and lives only as long as the child process.  It
 /// requires no explicit teardown.
 #[derive(Debug, Clone)]
 pub struct WinFspOverlayDeviceMap {
-    /// DOS drive letter of the original workspace, e.g. `"D:"`.  Must be
-    /// two ASCII chars where the first is alphabetic and the second is
-    /// `:` (validated by `device_map_per_process::validate_drive`).
-    pub drive: String,
-    /// NT object path of the branch root inside the WinFsp mount, in
-    /// the form `\??\<absolute Windows path>` — e.g.
-    /// `\??\C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\<id>`.
-    /// Use [`nt_symbolic_link_target_for_win32_path`] to construct.
-    pub overlay_target: String,
+    /// One drive-letter → NT-target pair per drive in scope.  The first
+    /// entry is conventionally the workspace's drive (so test logs read
+    /// cleanly), but order is not semantic.
+    pub drives: Vec<WinFspOverlayDriveRedirect>,
     /// Session identifier used to name the private device-map directory
     /// (`\??\ah-sandbox-<session-id>`).
     pub session_id: String,
+}
+
+/// One drive-letter symlink that gets installed in the per-process
+/// device-map directory.  See [`WinFspOverlayDeviceMap`].
+#[derive(Debug, Clone)]
+pub struct WinFspOverlayDriveRedirect {
+    /// DOS drive letter, e.g. `"D:"`.  Two ASCII chars: alphabetic +
+    /// `:`.  Validated by `device_map_per_process::validate_drive`.
+    pub drive: String,
+    /// NT object path the drive redirects to, in the form
+    /// `\??\<absolute Windows path>` — typically the branch root.
+    /// Use [`nt_symbolic_link_target_for_win32_path`] to construct.
+    pub overlay_target: String,
 }
 
 /// Convert a Win32 absolute path (e.g. `C:\Users\u\foo`) into the NT
@@ -238,14 +255,6 @@ impl<'a> ResolvedDeviceMap<'a> {
             target: &plan.unreachable_target,
             session_id: &plan.session_id,
             diag_label: "AgentFS interpose safety-net",
-        }
-    }
-    fn from_overlay(plan: &'a WinFspOverlayDeviceMap) -> Self {
-        Self {
-            drive: &plan.drive,
-            target: &plan.overlay_target,
-            session_id: &plan.session_id,
-            diag_label: "AgentFS WinFsp overlay",
         }
     }
 }
@@ -340,13 +349,15 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
     safety_net: Option<&InterposeSafetyNet>,
 ) -> Result<i32, String> {
     #[cfg(windows)]
-    let device_map = safety_net.map(ResolvedDeviceMap::from_safety_net);
+    let device_maps: Vec<ResolvedDeviceMap<'_>> = safety_net
+        .map(|plan| vec![ResolvedDeviceMap::from_safety_net(plan)])
+        .unwrap_or_default();
     #[cfg(not(windows))]
-    let device_map: Option<()> = {
+    let device_maps: Vec<()> = {
         let _ = safety_net;
-        None
+        Vec::new()
     };
-    run_in_job_object_with_dlls_and_device_map(command, working_dir, env_vars, inject_dlls, device_map)
+    run_in_job_object_with_dlls_and_device_map(command, working_dir, env_vars, inject_dlls, &device_maps)
 }
 
 /// Like [`run_in_job_object_with_dlls`] but additionally installs a
@@ -369,13 +380,25 @@ pub fn run_in_job_object_with_dlls_and_winfsp_overlay(
     overlay: Option<&WinFspOverlayDeviceMap>,
 ) -> Result<i32, String> {
     #[cfg(windows)]
-    let device_map = overlay.map(ResolvedDeviceMap::from_overlay);
-    #[cfg(not(windows))]
-    let device_map: Option<()> = {
-        let _ = overlay;
-        None
+    let device_maps: Vec<ResolvedDeviceMap<'_>> = match overlay {
+        Some(plan) => plan
+            .drives
+            .iter()
+            .map(|d| ResolvedDeviceMap {
+                drive: &d.drive,
+                target: &d.overlay_target,
+                session_id: &plan.session_id,
+                diag_label: "AgentFS WinFsp overlay",
+            })
+            .collect(),
+        None => Vec::new(),
     };
-    run_in_job_object_with_dlls_and_device_map(command, working_dir, env_vars, inject_dlls, device_map)
+    #[cfg(not(windows))]
+    let device_maps: Vec<()> = {
+        let _ = overlay;
+        Vec::new()
+    };
+    run_in_job_object_with_dlls_and_device_map(command, working_dir, env_vars, inject_dlls, &device_maps)
 }
 
 /// Inner runner shared by [`run_in_job_object_with_dlls_and_safety_net`]
@@ -392,7 +415,7 @@ fn run_in_job_object_with_dlls_and_device_map(
     working_dir: &std::path::Path,
     env_vars: &[(String, String)],
     inject_dlls: &[&std::path::Path],
-    device_map: Option<ResolvedDeviceMap<'_>>,
+    device_maps: &[ResolvedDeviceMap<'_>],
 ) -> Result<i32, String> {
     if command.is_empty() {
         return Err("No command specified".to_string());
@@ -576,7 +599,15 @@ fn run_in_job_object_with_dlls_and_device_map(
         //   the child sees its CWD at the original host path and the
         //   kernel routes every I/O through the WinFsp overlay.  See
         //   `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
-        if let Some(plan) = device_map.as_ref() {
+        // Install every drive-letter symlink in the shared private
+        // device-map directory.  All entries share the same session_id
+        // (and therefore the same directory) — the directory creation
+        // is idempotent (OBJ_OPENIF), and `replace_drive_symlink` only
+        // touches the named drive, so multiple iterations accumulate
+        // distinct drive symlinks in one directory.  The final
+        // `apply_device_map_to_pid` call (inside `apply_launch_device_map`)
+        // is idempotent too; the last one is the one that sticks.
+        for plan in device_maps.iter() {
             let directory =
                 match device_map_per_process::sandbox_device_map_directory(plan.session_id) {
                     Ok(d) => d,
@@ -650,7 +681,7 @@ fn run_in_job_object_with_dlls_and_device_map(
     working_dir: &std::path::Path,
     env_vars: &[(String, String)],
     inject_dlls: &[&std::path::Path],
-    _device_map: Option<()>,
+    _device_maps: &[()],
 ) -> Result<i32, String> {
     let _ = (working_dir, env_vars, inject_dlls);
     Err("Job Objects are only available on Windows".to_string())

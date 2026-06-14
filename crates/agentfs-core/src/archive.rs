@@ -405,6 +405,7 @@ pub fn import_branch_archive<R: Read>(
                 sealed_from_lower: false,
                 whiteouts: HashSet::new(),
                 workspace_prefix: None,
+                path_policy: None,
             };
             core.branches.lock().unwrap().insert(branch_id, branch);
             branch_id

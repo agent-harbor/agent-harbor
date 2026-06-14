@@ -192,6 +192,8 @@ ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
+ah-sandbox = { workspace = true }
+agentfs-core = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }

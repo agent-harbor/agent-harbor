@@ -487,6 +487,19 @@ pub struct BranchCreateRequest {
     /// and by tests that don't go through the sandbox).  See
     /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
     pub workspace_prefix: Option<Vec<u8>>,
+    /// Optional per-branch path-policy payload, JSON-encoded.  When
+    /// present, this is `serde_json::to_vec(&agentfs_core::PathPolicyConfig)`
+    /// — the policy tree that classifies every path access against the
+    /// six spec classes (workspace / overlay-backed cache / read-only
+    /// passthrough / persistent carve-out / blacklisted / default-deny).
+    /// `None` preserves the per-host policy (legacy behaviour for
+    /// non-sandbox use); the sandbox CLI always supplies one.
+    ///
+    /// Why JSON-as-bytes: PathPolicyConfig lives in `agentfs-core` and
+    /// keeping `agentfs-proto` free of an `agentfs-core` dependency
+    /// preserves the layering.  The daemon and host both ship in lock-
+    /// step with the proto, so wire-format brittleness is bounded.
+    pub path_policy_json: Option<Vec<u8>>,
 }
 
 /// Branch creation response payload
@@ -2028,12 +2041,22 @@ impl Request {
         name: Option<String>,
         workspace_prefix: Option<String>,
     ) -> Self {
+        Self::branch_create_with_prefix_and_policy(from, name, workspace_prefix, None)
+    }
+
+    pub fn branch_create_with_prefix_and_policy(
+        from: String,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+        path_policy_json: Option<Vec<u8>>,
+    ) -> Self {
         Self::BranchCreate((
             b"1".to_vec(),
             BranchCreateRequest {
                 from: from.into_bytes(),
                 name: name.map(|s| s.into_bytes()),
                 workspace_prefix: workspace_prefix.map(|s| s.into_bytes()),
+                path_policy_json,
             },
         ))
     }

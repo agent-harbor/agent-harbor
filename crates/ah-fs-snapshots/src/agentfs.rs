@@ -364,6 +364,11 @@ pub struct AgentFsProvider {
     /// Default: 50 MB. Set from `BackingStorageConfig.sparse_device_size`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sparse_device_size_mb: u32,
+    /// Per-session `PathPolicyConfig` to attach to every branch this
+    /// provider creates.  When `None`, the host's policy applies
+    /// (legacy behaviour).  Set by the sandbox at session prep via
+    /// [`AgentFsProvider::with_path_policy`].
+    path_policy: Option<agentfs_core::PathPolicyConfig>,
 }
 
 impl AgentFsProvider {
@@ -380,7 +385,17 @@ impl AgentFsProvider {
             _state: Arc::new(Mutex::new(AgentFsState::default())),
             use_bump_allocator: false,
             sparse_device_size_mb: 50,
+            path_policy: None,
         }
+    }
+
+    /// Attach a per-session `PathPolicyConfig` to this provider — every
+    /// branch it creates will record this policy and consult it on
+    /// VFS accesses.  See
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
+    pub fn with_path_policy(mut self, policy: agentfs_core::PathPolicyConfig) -> Self {
+        self.path_policy = Some(policy);
+        self
     }
 
     /// Create a new AgentFsProvider with backing storage configuration.
@@ -404,6 +419,7 @@ impl AgentFsProvider {
             } else {
                 50
             },
+            path_policy: None,
         }
     }
 
@@ -2774,6 +2790,25 @@ impl AgentFsProvider {
         mode: WorkingCopyMode,
         socket_path: &Path,
     ) -> Result<PreparedWorkspace> {
+        self.prepare_writable_workspace_with_policy(repo, mode, socket_path, self.path_policy.as_ref())
+    }
+
+    /// Like [`prepare_writable_workspace_with_socket`] but additionally
+    /// records a per-branch
+    /// [`agentfs_core::config::PathPolicyConfig`] on the new branch so
+    /// the spec §5.2 path classes (workspace / overlay-backed cache /
+    /// read-only passthrough / persistent carve-out / blacklisted /
+    /// default-deny) are enforced per-session.  The sandbox always
+    /// calls this variant; the legacy entry point keeps the old
+    /// "no per-branch policy override" behaviour for callers that
+    /// don't need it.
+    pub fn prepare_writable_workspace_with_policy(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+        socket_path: &Path,
+        path_policy: Option<&agentfs_core::PathPolicyConfig>,
+    ) -> Result<PreparedWorkspace> {
         if !Self::experimental_flag_enabled() {
             return Err(Error::provider(
                 "AgentFS provider is not available on this platform",
@@ -2859,10 +2894,11 @@ impl AgentFsProvider {
             let workspace_prefix = Some(
                 agentfs_core::config::workspace_prefix_for_path(&workspace.workspace_path),
             );
-            let branch = control.branch_create_with_prefix(
+            let branch = control.branch_create_with_policy(
                 &snapshot.id,
                 Some(&branch_name),
                 workspace_prefix,
+                path_policy,
             )?;
 
             let cleanup_token = generate_unique_id();
@@ -3475,23 +3511,45 @@ mod fuse {
         }
 
         /// Create a branch and record the workspace's drive-relative
-        /// POSIX prefix.  The AgentFS WinFsp host uses the recorded
-        /// prefix to lay out the branch with the workspace at its drive-
-        /// shaped path (e.g. `branches/<id>/ah/dev/agent-harbor/...`),
-        /// so the sandbox's per-process device map can redirect the
-        /// workspace's drive letter to the branch root and the child
-        /// sees its CWD at the original host path.  See
-        /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+        /// POSIX prefix.  See [`branch_create_with_policy`] for the
+        /// fuller per-branch policy variant.
         pub fn branch_create_with_prefix(
             &self,
             from: &str,
             name: Option<&str>,
             workspace_prefix: Option<String>,
         ) -> Result<BranchRecord> {
-            let request = Request::branch_create_with_prefix(
+            self.branch_create_with_policy(from, name, workspace_prefix, None)
+        }
+
+        /// Create a branch with the workspace prefix AND a per-branch
+        /// [`agentfs_core::PathPolicyConfig`] (the spec §5.2 path-class
+        /// tree compiled from sandbox CLI flags + ambient defaults).
+        /// The host serialises the policy to JSON over the control
+        /// channel; the daemon / WinFsp host store the parsed policy
+        /// on the branch and consult it on every VFS access.
+        ///
+        /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        /// §5.2 and
+        /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+        pub fn branch_create_with_policy(
+            &self,
+            from: &str,
+            name: Option<&str>,
+            workspace_prefix: Option<String>,
+            path_policy: Option<&agentfs_core::PathPolicyConfig>,
+        ) -> Result<BranchRecord> {
+            let path_policy_json = match path_policy {
+                Some(p) => Some(serde_json::to_vec(p).map_err(|e| {
+                    Error::provider(format!("serialising PathPolicyConfig: {e}"))
+                })?),
+                None => None,
+            };
+            let request = Request::branch_create_with_prefix_and_policy(
                 from.to_string(),
                 name.map(|value| value.to_string()),
                 workspace_prefix,
+                path_policy_json,
             );
             match self.send_request(request)? {
                 Response::BranchCreate(resp) => Ok(BranchRecord {
