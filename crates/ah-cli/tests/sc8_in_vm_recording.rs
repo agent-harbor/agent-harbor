@@ -193,5 +193,37 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
         "host's events.ahr should contain at least one block of records"
     );
 
+    // SC8 evidence dump — when AH_DEMO_PERSIST_DIR is set, copy the
+    // host-side artifacts (events.ahr + a /api/v1/sessions JSON snapshot)
+    // into a stable location so the harness can include them in the
+    // final report. Cheap no-op when the env var is unset.
+    if let Ok(dir) = std::env::var("AH_DEMO_PERSIST_DIR") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::copy(&server_ahr_path, format!("{dir}/events.ahr"));
+        let listing =
+            reqwest::Client::new().get(format!("{base_url}/api/v1/sessions")).send().await;
+        if let Ok(resp) = listing {
+            if let Ok(text) = resp.text().await {
+                let _ = std::fs::write(format!("{dir}/sessions.json"), text);
+            }
+        }
+        // Also dump the local in-VM recorder copy.
+        for candidate in &[
+            "/var/folders/7x/vkgqhwz90f5fm8rf6blm_n940000gn/T/ah-recordings/vm-session-sc8-test/events.ahr",
+            "/tmp/ah-recordings/vm-session-sc8-test/events.ahr",
+        ] {
+            if std::path::Path::new(candidate).exists() {
+                let _ = std::fs::copy(candidate, format!("{dir}/events.local.ahr"));
+            }
+        }
+        eprintln!("SC8 evidence persisted to {dir}");
+        eprintln!("  host events.ahr size = {} bytes", last_size);
+        eprintln!("  host expected path   = {}", server_ahr_path.display());
+        eprintln!(
+            "  execute_agent stdout = {:?}",
+            result.stdout.lines().next().unwrap_or("")
+        );
+    }
+
     server_handle.abort();
 }
