@@ -1,0 +1,223 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC27 — Family A base image: `ah-linux-nixos-base`.
+#
+# A flake-built NixOS configuration that produces a Layer-2 AH base
+# image suitable for the SC15 incus harness and other substrates
+# (Tart, docker, KubeVirt). The image carries:
+#
+# - The flake-built `pkgs.ah` derivation (system-wide).
+# - `services.openssh` so the SC15 harness can SSH in.
+# - The dormant `ah-enrollment-daemon` systemd unit + service users
+#   (`ah-enroll`, `ah-enroll-admin`, `ah-enroll-client`) — these are
+#   inherited from the existing `nixosModules/ah-enrollment-daemon.nix`
+#   module and flipped to `enable = true` so the unit starts at boot.
+# - An `agent` user (UID 605, HOME /home/agent) matching SC21 E1.
+# - A `bootstrap-from-carrier` oneshot systemd unit that mirrors the
+#   shape of `packaging/macos/com.agent-harbor.bootstrap.plist`.
+# - cloud-init enabled so cloud BI1 carriers work.
+#
+# This module is consumed in two ways:
+#
+# 1. The flake exposes a `nixosConfigurations.ah-linux-nixos-base-<system>`
+#    attribute (see `nix/sc27-base-images.nix`) so operators can run
+#    `nix build .#nixosConfigurations.ah-linux-nixos-base-aarch64-linux.config.system.build.toplevel`
+#    or any other built artifact.
+# 2. Per-role compositions in `tests/sc15-incus/nixos-configs/` import
+#    this module as their baseline and add role-specific configuration
+#    (k3s control plane, nomad client, mock-cloud HTTP responder, etc.).
+#
+# References:
+#   - specs/Public/Cloud-VM-Base-Images.md §3 (base image contents).
+#   - specs/Public/Executor-Enrollment.md §2.3.1 (UID/group plan).
+#   - specs/Public/Cloud-VM-Bootstrap-Wire.md (BI carriers).
+#   - nix/nixos-modules/ah-enrollment-daemon.nix (dormant package contract).
+#
+# Note on the UIDs: the spec gives `agent` as UID 2000 and does not pin
+# `ah-enroll`. The SC27 task brief asks for UID 602 for `ah-enroll` and
+# UID 605 for `agent`, matching the Tart image's setup. We use those
+# numbers here so all flake-built artifacts share a stable UID map.
+
+{
+  config,
+  pkgs,
+  lib,
+  modulesPath,
+  ...
+}:
+
+let
+  # The unified `agent-harbor` package contains `ah`, the FUSE host,
+  # AI tools, sandbox-tools etc. Falling back to `pkgs.ah` keeps this
+  # module composable in test contexts that overlay a minimal `ah`
+  # binary (the SC15 harness's `common.nix` does this).
+  ahPackage = pkgs.agent-harbor or pkgs.ah;
+in
+{
+  imports = [
+    ./nixos-modules/ah-enrollment-daemon.nix
+  ];
+
+  # --------------------------------------------------------------------
+  # Identity + access
+  # --------------------------------------------------------------------
+
+  system.stateVersion = lib.mkDefault "26.05";
+
+  # `ah-enroll` UID 602 — pinned per SC27 brief.
+  users.users.ah-enroll = {
+    uid = lib.mkForce 602;
+    isSystemUser = lib.mkForce true;
+    group = "ah-enroll";
+    description = "Agent Harbor enrollment-daemon service user";
+    home = "/var/lib/agent-harbor/enrollment-daemon";
+    createHome = false;
+    shell = "/run/current-system/sw/bin/nologin";
+  };
+  users.groups.ah-enroll.gid = lib.mkForce 602;
+
+  # `agent` user — UID 605 per SC27 brief; SC21 E1 group memberships.
+  users.users.agent = {
+    uid = 605;
+    isNormalUser = true;
+    group = "agent";
+    home = "/home/agent";
+    createHome = true;
+    shell = pkgs.bashInteractive + "/bin/bash";
+    extraGroups = [
+      "ah-enroll-client"
+      # The SC21 E1 spec also adds the `agent` user to a workspace-
+      # writable group; we keep that minimal here so per-role
+      # configurations can extend as needed.
+    ];
+  };
+  users.groups.agent.gid = 605;
+
+  # --------------------------------------------------------------------
+  # SSH (BI1 cloud-init populates authorized_keys at first boot)
+  # --------------------------------------------------------------------
+  services.openssh = {
+    enable = true;
+    settings = {
+      PermitRootLogin = lib.mkDefault "no";
+      PasswordAuthentication = lib.mkDefault false;
+    };
+  };
+
+  # --------------------------------------------------------------------
+  # cloud-init
+  # --------------------------------------------------------------------
+  # Required for BI1 (NoCloud user-data) carriers. The bootstrap
+  # service below runs `After=cloud-init.target` so the carrier has
+  # been written before we try to read it.
+  services.cloud-init = {
+    enable = lib.mkDefault true;
+    network.enable = lib.mkDefault true;
+  };
+
+  # --------------------------------------------------------------------
+  # System packages
+  # --------------------------------------------------------------------
+  environment.systemPackages = [
+    ahPackage
+    pkgs.curl
+    pkgs.jq
+    pkgs.iputils
+  ];
+
+  # --------------------------------------------------------------------
+  # Enrollment daemon (dormant module enabled here)
+  # --------------------------------------------------------------------
+  services.agent-harbor.enrollment-daemon = {
+    enable = true;
+    package = ahPackage;
+    stateDir = "/var/lib/ah/enrollment-daemon";
+  };
+
+  # The dormant-module's default state dir is
+  # `/var/lib/agent-harbor/enrollment-daemon`; the SC27 brief asks for
+  # `/var/lib/ah/enrollment-daemon`, matching the spec's bootstrap
+  # carrier path. The override above pins it explicitly so the
+  # systemd unit, the bootstrap service, and the bootstrap-carrier
+  # binary all agree on the layout.
+
+  systemd.tmpfiles.rules = [
+    "d /var/lib/ah                       0700 ah-enroll ah-enroll -"
+    "d /var/lib/ah/enrollment-daemon     0700 ah-enroll ah-enroll -"
+  ];
+
+  # --------------------------------------------------------------------
+  # bootstrap-from-carrier oneshot
+  # --------------------------------------------------------------------
+  # Mirror of packaging/macos/com.agent-harbor.bootstrap.plist:
+  # run `ah server bootstrap-from-carrier` once at first boot, then
+  # let `ah-enrollment-daemon` take over. Idempotency comes from the
+  # binary itself (it skips if `/var/lib/ah/bootstrap.json` already
+  # exists).
+  systemd.services.ah-bootstrap-from-carrier = {
+    description = "Agent Harbor first-boot bootstrap pickup";
+    documentation = [
+      "https://github.com/blocksense-network/agent-harbor"
+    ];
+
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "cloud-init.target"
+      "local-fs.target"
+    ];
+    wants = [
+      "cloud-init.target"
+      "ah-enrollment-daemon.service"
+    ];
+    before = [ "ah-enrollment-daemon.service" ];
+
+    unitConfig = {
+      # Skip if the canonical bootstrap.json already exists (same
+      # idempotency guard the Debian/RPM systemd unit uses).
+      ConditionPathExists = "!/var/lib/ah/bootstrap.json";
+    };
+
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${ahPackage}/bin/ah server bootstrap-from-carrier";
+      RemainAfterExit = true;
+      User = "root";
+
+      # Same hardening profile as packaging/systemd/ah-bootstrap.service.
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      ReadWritePaths = [
+        "/var/lib/ah"
+        "/var/lib/cloud"
+      ];
+
+      StandardOutput = "journal";
+      StandardError = "journal";
+      SyslogIdentifier = "ah-bootstrap";
+    };
+  };
+
+  # --------------------------------------------------------------------
+  # Networking
+  # --------------------------------------------------------------------
+  networking.useDHCP = lib.mkDefault true;
+  networking.firewall.allowedTCPPorts = lib.mkDefault [ 22 ];
+
+  # --------------------------------------------------------------------
+  # Sundries
+  # --------------------------------------------------------------------
+  services.journald.extraConfig = ''
+    Storage=volatile
+    SystemMaxUse=128M
+  '';
+
+  nix.settings = {
+    experimental-features = [
+      "nix-command"
+      "flakes"
+    ];
+  };
+}
