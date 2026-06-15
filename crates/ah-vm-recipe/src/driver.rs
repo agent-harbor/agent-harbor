@@ -123,13 +123,22 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         opts: BuildOptions,
         ah_self_digest: &str,
     ) -> anyhow::Result<BuildOutcome> {
-        // 1. Resolve base image alias → digest. For devcontainer recipes
-        // we skip the VmOrchestrator path entirely (the orchestrator
-        // doesn't know about OCI images and would error with NotFound)
-        // — the docker dispatch path uses the image reference verbatim
-        // as the cache-key contribution.
+        // 1. Resolve base image alias → digest.  For devcontainer
+        // recipes we historically used the image string verbatim
+        // because the VmOrchestrator was VM-only.  SC25 C3 added
+        // `DockerOrchestrator` which knows how to look up an OCI
+        // image digest via `docker inspect --format='{{.Id}}'`; we
+        // try that first and fall back to the literal string when
+        // either the orchestrator isn't a Docker one or the image
+        // isn't materialised locally yet.
         let base_digest = if recipe.base.kind == BaseKind::Devcontainer {
-            recipe.base.image.clone()
+            match ah_vm::backends::docker::DockerOrchestrator::detect() {
+                Some(docker_orch) => match docker_orch.image_digest(&recipe.base.image) {
+                    Ok(d) => d,
+                    Err(_) => recipe.base.image.clone(),
+                },
+                None => recipe.base.image.clone(),
+            }
         } else {
             match self.orch.image_digest(&recipe.base.image) {
                 Ok(d) => d,

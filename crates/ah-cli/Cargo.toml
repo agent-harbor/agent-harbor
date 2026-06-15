@@ -163,6 +163,7 @@ agent-browser-profiles-utils = { workspace = true }
 agent-client-protocol = { workspace = true }
 
 # AgentFS dependencies
+agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
@@ -192,13 +193,12 @@ ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
-ah-sandbox = { workspace = true }
-agentfs-core = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+ah-sandbox = { workspace = true }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }
