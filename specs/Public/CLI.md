@@ -3575,32 +3575,17 @@ uploads streaming back to the host (SC8). The launch token `devcontainer`
 appears alongside `tart`, `lima`, and `qemu` on the
 `POST /api/v1/vm-sessions/launch` request body's `vm_orchestrator` field.
 
-For backward compatibility, the pre-SC10 dual-REST-hop devcontainer path
-is preserved as an escape hatch: setting `AH_DEVCONTAINER_LEGACY_REST_HOP=1`
-re-enables it. The legacy path:
-
-1. **Locate devcontainer.json**: Searches for a `devcontainer.json` in the workspace directory and its parent directories, checking these paths in order:
-   - `.devcontainer/devcontainer.json` (recommended by the devcontainer specification)
-   - `.devcontainer.json` (root-level dotfile variant)
-   - `devcontainer.json` (bare filename)
-
-2. **Start devcontainer**: Creates and starts a Docker or Podman container using the devcontainer configuration. The workspace directory is bind-mounted into the container at `/workspace`. The REST access point port (default 9080) is always forwarded from the container to the host.
-
-3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the container as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification.
-
-4. **Create task via REST API**: Sends a task creation request to the container's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The container's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
-
-5. **Stream output**: Polls the container's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
-
-The legacy path is deprecated and will be removed once SC10's unified
-path has soaked. New scripts should not depend on
-`AH_DEVCONTAINER_LEGACY_REST_HOP=1`.
+SC22 D4: the SC10 escape-hatch `AH_DEVCONTAINER_LEGACY_REST_HOP=1`
+(which re-enabled the pre-SC10 dual-REST-hop path) and its helper
+codepath have been removed. All devcontainer dispatches now run through
+the unified vm-sessions/launch pipeline described above.
 
 Requirements:
 
-- Docker or Podman must be installed and accessible on the host
-- A `devcontainer.json` file must exist in the workspace or a parent directory (legacy path only; unified path uses the image reference resolved against the project recipe)
-- The `ah` binary must be available inside the container (typically via image or volume mount). For unified-path containers, the project image is built via `ah vm build` against `.ah/devcontainer-recipe.toml` and already includes `ah`.
+- Docker or Podman must be installed and accessible on the host.
+- The `ah` binary must be available inside the container (typically via
+  image or volume mount). Project images built via `ah vm build` against
+  `.ah/devcontainer-recipe.toml` already include `ah`.
 
 Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently. The unified path additionally accepts the Layer-4 starting-point images produced by `ah vm starting-point` (SC11) via the `--from-image` field on the launch request.
 
