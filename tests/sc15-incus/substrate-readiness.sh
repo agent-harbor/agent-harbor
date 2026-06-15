@@ -40,7 +40,11 @@ fail() {
   exit 1
 }
 
-[ "$(id -u)" = "0" ] || SUDO=sudo
+if [ "$(id -u)" = "0" ]; then
+  SUDO=""
+else
+  SUDO=sudo
+fi
 
 require() {
   command -v "$1" >/dev/null 2>&1 || fail "missing tool: $1"
