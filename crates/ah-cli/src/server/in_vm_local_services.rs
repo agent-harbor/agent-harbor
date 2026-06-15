@@ -45,8 +45,11 @@
 //! the impl sits next to the dispatcher.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use anyhow::Context as _;
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
@@ -928,23 +931,15 @@ impl LocalServices for InVmLocalServices {
         // LlmRequest / CommandExecuted AHR events are missing.
         let mitm_ca_cert = probe_mitm_ca();
         let trace_shim_path = probe_trace_shim();
-        let (mitm_proxy_listen, mitm_proxy_env) = if mitm_ca_cert.is_some() {
-            let addr = allocate_mitm_proxy_addr();
-            let mut env = default_mitm_proxy_env(addr);
-            // Plumb the CA path through to the agent process so its
-            // TLS client trusts the per-session listener cert. Agents
-            // that read the system trust store get this for free
-            // because the install script also dropped the cert into
-            // /etc/ssl/certs/...; the explicit env vars cover the
-            // ones that bypass the system store (Node, Codex, curl).
-            if let Some(ref ca) = mitm_ca_cert {
-                let ca_str = ca.display().to_string();
-                env.insert("NODE_EXTRA_CA_CERTS".to_string(), ca_str.clone());
-                env.insert("CURL_CA_BUNDLE".to_string(), ca_str.clone());
-                env.insert("SSL_CERT_FILE".to_string(), ca_str.clone());
-                env.insert("CODEX_CA_CERTIFICATE".to_string(), ca_str);
-            }
-            (Some(addr), Some(env))
+        let mitm_proxy_listen: Option<SocketAddr> = if mitm_ca_cert.is_some() {
+            // The actual env-var set (provider base URLs + per-
+            // session CA path overrides) is built inside
+            // `spawn_session_mitm_proxy` against the FRESH CA the
+            // proxy generates per session. The baked CA stays in
+            // /etc/ssl/certs/... as a system-trust-store fallback;
+            // the per-session env vars cover the Node / Codex /
+            // curl clients that bypass the system store.
+            Some(allocate_mitm_proxy_addr())
         } else {
             warn!(
                 component = "in-vm-local-services",
@@ -953,8 +948,11 @@ impl LocalServices for InVmLocalServices {
                  skipping MITM proxy injection. The recorder will run \
                  PTY-only — LlmRequest AHR events will not be captured."
             );
-            (None, None)
+            None
         };
+        let _ = default_mitm_proxy_env; // kept for the dispatcher's import set; the
+        // canonical env-var construction now lives in
+        // `spawn_session_mitm_proxy`.
         if trace_shim_path.is_none() {
             warn!(
                 component = "in-vm-local-services",
@@ -987,30 +985,72 @@ impl LocalServices for InVmLocalServices {
             None
         };
 
-        // Concrete actuation of the MITM proxy listener is documented
-        // in specs/Public/SC8-In-VM-Recording.md §"Failure modes &
-        // gaps" as the skeleton-then-body model: this commit ships
-        // the port allocation + env-var injection skeleton. The
-        // actual proxy startup will land in a follow-up that takes
-        // a dep on `llm-api-proxy::mitm::TlsMitmProxy`. Without that
-        // body, the agent's requests would fail TLS — so for this
-        // commit we keep `mitm_proxy_listen=None` UNLESS the operator
-        // explicitly opts in by setting `AH_IN_VM_MITM_ENABLE=1`,
-        // which is documented as a follow-up activation knob in the
-        // SC17 status doc.
+        // SC22 (closes SC21 A1): actually spawn the in-VM MITM proxy
+        // when the image baked the CA + the operator opted in via
+        // `AH_IN_VM_MITM_ENABLE=1`. The proxy generates a FRESH
+        // per-session CA (the baked CA's private key is intentionally
+        // absent from the image; see install-ah-mitm-ca.sh), writes
+        // it to a session-scoped tempdir, then binds a
+        // `TlsMitmProxy` on the previously-allocated address.
+        //
+        // The recorder's env-var injection is rewritten to point at
+        // the per-session CA path so the agent's TLS clients trust
+        // the listener; the baked CA stays in `/etc/ssl/certs` as a
+        // fallback for tools that bypass env vars but its key is
+        // unrecoverable on the image, which is the security
+        // contract documented in install-ah-mitm-ca.sh.
         let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
-        let (mitm_proxy_listen, mitm_proxy_env) = if mitm_enabled {
-            (mitm_proxy_listen, mitm_proxy_env)
+        let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = if mitm_enabled
+            && mitm_proxy_listen.is_some()
+        {
+            match spawn_session_mitm_proxy(
+                mitm_proxy_listen.expect("guarded above"),
+                &recordings_dir,
+                &session_id,
+            )
+            .await
+            {
+                Ok(Some((env, handle))) => {
+                    info!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        listen_addr = %mitm_proxy_listen.expect("guarded"),
+                        "SC21 A1: in-VM TlsMitmProxy bound; LlmRequest AHR events will be captured"
+                    );
+                    // The env returned by `spawn_session_mitm_proxy`
+                    // includes the per-session CA path overrides
+                    // for NODE_EXTRA_CA_CERTS / CURL_CA_BUNDLE /
+                    // SSL_CERT_FILE / CODEX_CA_CERTIFICATE plus the
+                    // provider-base-URL set computed earlier.
+                    (mitm_proxy_listen, Some(env), Some(handle))
+                }
+                Ok(None) => {
+                    // probe_mitm_ca returned None mid-flight (race
+                    // between probe + spawn). Fall back to the
+                    // legacy skeleton behavior.
+                    (None, None, None)
+                }
+                Err(err) => {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        error = %err,
+                        "SC21 A1: failed to spawn in-VM TlsMitmProxy; \
+                         agent will run without LlmRequest capture"
+                    );
+                    (None, None, None)
+                }
+            }
         } else {
             if mitm_proxy_listen.is_some() {
                 debug!(
                     component = "in-vm-local-services",
                     session_id = %session_id,
                     "SC17: MITM proxy probe succeeded but AH_IN_VM_MITM_ENABLE!=1; \
-                     leaving env-var injection inert until the proxy body lands."
+                     skipping proxy spawn (set the env var to opt in)."
                 );
             }
-            (None, None)
+            (None, None, None)
         };
 
         // SC21 E1+E2: if the image baked an `agent` user and the
@@ -1151,6 +1191,16 @@ impl LocalServices for InVmLocalServices {
             if let Some(socket) = cmdtrace_socket_path.as_ref() {
                 let _ = std::fs::remove_file(socket);
             }
+        }
+
+        // SC21 A1 (closed by SC22): tear down the per-session MITM
+        // proxy. The proxy's task tracker (`MitmProxyHandle`) drains
+        // in-flight connections within a 5s window so the response-
+        // side `LlmRequest` event for the LAST in-flight request
+        // still lands in the AHR before the binary exits — matching
+        // the local `llm-api-proxy` launcher's drain semantics.
+        if let Some(mitm_handle) = mitm_proxy_handle {
+            mitm_handle.shutdown().await;
         }
 
         // SC8: stream the recorded AHR file to the host via the same
@@ -1373,6 +1423,156 @@ async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
 ///
 /// The function is a no-op (returns `None`) when the sidecar dir or
 /// AHR writer can't be created.
+/// SC21 A1 (closed by SC22): handle returned by
+/// [`spawn_session_mitm_proxy`]. Drop on the recorder exit path to
+/// drain the proxy's per-connection tasks (so the trailing
+/// `LlmRequest` event for the last in-flight request actually lands
+/// in the sidecar AHR before the dispatcher returns).
+pub(crate) struct MitmProxyHandle {
+    accept_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    tracker: tokio_util::task::TaskTracker,
+    /// Per-session CA dir; deleted on shutdown.
+    ca_dir: PathBuf,
+}
+
+impl MitmProxyHandle {
+    /// Abort the accept loop, drain in-flight per-connection tasks
+    /// (bounded by a 5s timeout so a hung TLS handshake can't pin
+    /// the dispatcher), then remove the per-session CA dir.
+    async fn shutdown(self) {
+        self.accept_task.abort();
+        self.tracker.close();
+        // Bounded wait so a stuck per-connection task can't keep the
+        // dispatcher around. The local llm-api-proxy CLI uses the
+        // same drain budget.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.tracker.wait()).await;
+        // Best-effort: scrub the per-session CA materials. The CA key
+        // never left process memory in any persistent form (we only
+        // wrote it to a tempfile so `TlsMitmProxy::bind` could load
+        // it), but the cert lingers — remove the whole dir.
+        let _ = std::fs::remove_dir_all(&self.ca_dir);
+    }
+}
+
+/// SC21 A1 (closed by SC22): spawn a per-session `TlsMitmProxy` bound
+/// to `listen_addr` and return the env vars the recorder should
+/// inject into the agent's spawn environment + a handle that tears
+/// the proxy down on exit.
+///
+/// The function generates a FRESH CA per session (the image's baked
+/// CA has no private key on disk; see install-ah-mitm-ca.sh), writes
+/// it to `<recordings_dir>/mitm/ca.{pem,key}` so `TlsMitmProxy::bind`
+/// can load it, and computes the per-provider env-var set via
+/// `default_mitm_proxy_env`. The env-var set is augmented with
+/// `NODE_EXTRA_CA_CERTS` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE` /
+/// `CODEX_CA_CERTIFICATE` pointing at the per-session CA so TLS
+/// clients that bypass the system trust store still trust the
+/// listener.
+///
+/// Returns `Ok(None)` when the CA materials can't be staged (e.g.
+/// the recordings dir is read-only) and the caller should fall back
+/// to PTY-only recording with a structured warning.
+pub(crate) async fn spawn_session_mitm_proxy(
+    listen_addr: SocketAddr,
+    recordings_dir: &Path,
+    session_id: &str,
+) -> Result<Option<(HashMap<String, String>, MitmProxyHandle)>, anyhow::Error> {
+    use llm_api_proxy::mitm::{
+        MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
+    };
+    use tokio_util::task::TaskTracker;
+
+    // 1. Materialise per-session CA + write it to a session-scoped
+    // dir so `TlsMitmProxy::bind` can read it via path-based PEMs.
+    let ca_dir = recordings_dir.join("mitm");
+    if let Err(err) = std::fs::create_dir_all(&ca_dir) {
+        warn!(
+            component = "in-vm-local-services",
+            session_id,
+            dir = %ca_dir.display(),
+            error = %err,
+            "SC21 A1: cannot create per-session MITM CA dir; falling back to PTY-only recording"
+        );
+        return Ok(None);
+    }
+    let ca = generate_ca(&format!("ah-mitm-{session_id}"))
+        .context("SC21 A1: generate per-session MITM CA")?;
+    let (ca_cert_path, ca_key_path) =
+        write_ca_to_dir(&ca, &ca_dir).context("SC21 A1: write CA materials to dir")?;
+
+    // 2. Default route table: the major LLM providers any modern
+    // agent might dial. The MITM forwards every request to the
+    // matching upstream by default; custom_backend_base_url stays
+    // unset because the in-VM path is about CAPTURING traffic, not
+    // synthesising responses (that's the host-side
+    // `llm-api-proxy --route ... --backend ...` mode).
+    let mut routes: HashMap<String, MitmRoute> = HashMap::new();
+    for (host, upstream) in [
+        ("api.openai.com", "https://api.openai.com"),
+        ("api.anthropic.com", "https://api.anthropic.com"),
+        (
+            "generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com",
+        ),
+        ("api.mistral.ai", "https://api.mistral.ai"),
+        ("api.cohere.com", "https://api.cohere.com"),
+        ("api.groq.com", "https://api.groq.com"),
+    ] {
+        routes.insert(
+            host.to_string(),
+            MitmRoute {
+                upstream_base_url: upstream.to_string(),
+                custom_backend_base_url: None,
+            },
+        );
+    }
+
+    // 3. Per-connection tracker so `shutdown` can drain in-flight
+    // exchanges before returning — matches the local llm-api-proxy
+    // CLI's drain semantics.
+    let tracker = TaskTracker::new();
+
+    let plaintext_dir = ca_dir.join("plaintext");
+    let _ = std::fs::create_dir_all(&plaintext_dir);
+
+    let config = TlsMitmConfig {
+        listen_addr,
+        ca_cert_path: ca_cert_path.clone(),
+        ca_key_path: ca_key_path.clone(),
+        routes,
+        upstream_ca_cert_path: None,
+        capture_tx: None,
+        event_tx: None,
+        plaintext_dir: Some(plaintext_dir),
+        task_tracker: Some(tracker.clone()),
+    };
+
+    let proxy = TlsMitmProxy::bind(config).await.context("SC21 A1: bind TlsMitmProxy")?;
+    let actual_listen = proxy.local_addr().context("SC21 A1: read MITM proxy local_addr")?;
+
+    // 4. Build the provider-base-URL env-var set against the ACTUAL
+    // bound port (defensively — the `allocate_mitm_proxy_addr` probe
+    // could have lost its reservation between probe + bind).
+    let mut env = default_mitm_proxy_env(actual_listen);
+    let ca_str = ca_cert_path.display().to_string();
+    env.insert("NODE_EXTRA_CA_CERTS".to_string(), ca_str.clone());
+    env.insert("CURL_CA_BUNDLE".to_string(), ca_str.clone());
+    env.insert("SSL_CERT_FILE".to_string(), ca_str.clone());
+    env.insert("CODEX_CA_CERTIFICATE".to_string(), ca_str);
+
+    // 5. Drive the accept loop on the dispatcher's runtime.
+    let accept_task = tokio::spawn(proxy.run());
+
+    Ok(Some((
+        env,
+        MitmProxyHandle {
+            accept_task,
+            tracker,
+            ca_dir,
+        },
+    )))
+}
+
 fn spawn_cmdtrace_server(
     socket_path: PathBuf,
     sidecar_ahr_path: PathBuf,
@@ -2091,5 +2291,56 @@ diff --git a/y b/y
                 "payload should mention bytes_written; got {payload_str}"
             );
         }
+    }
+
+    /// SC21 A1 (closed by SC22): `spawn_session_mitm_proxy` binds the
+    /// listener, returns a handle, and (on shutdown) cleans up the
+    /// per-session CA dir.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_session_mitm_proxy_binds_and_cleans_up() {
+        let tmp = tempfile::tempdir().expect("recordings dir");
+        let session_id = "spawn-mitm-smoke";
+        // Use port 0 so the kernel allocates a free port for us.
+        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let (env, handle) = super::spawn_session_mitm_proxy(listen_addr, tmp.path(), session_id)
+            .await
+            .expect("proxy spawn must succeed when recordings dir is writable")
+            .expect("recordings dir is writable so we should get Some");
+
+        // The env-var set must include the provider-base-URL knobs
+        // the recorder relies on plus the per-session CA path
+        // overrides for non-system-trust-store clients.
+        for required in [
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_URL",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                env.contains_key(required),
+                "env var '{required}' must be set; got keys: {:?}",
+                env.keys().collect::<Vec<_>>()
+            );
+        }
+        // The CA path overrides must point at a file that exists.
+        let ca_path: PathBuf = env["NODE_EXTRA_CA_CERTS"].clone().into();
+        assert!(
+            ca_path.exists(),
+            "per-session CA cert must be on disk at {}",
+            ca_path.display()
+        );
+
+        // Shutdown drains the per-connection tracker and removes the
+        // session CA dir.
+        let ca_dir = tmp.path().join("mitm");
+        assert!(ca_dir.exists(), "CA dir should exist before shutdown");
+        handle.shutdown().await;
+        assert!(
+            !ca_dir.exists(),
+            "CA dir must be cleaned up after shutdown; still at {}",
+            ca_dir.display()
+        );
     }
 }

@@ -1002,6 +1002,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "libc",
+ "llm-api-proxy",
  "nix 0.30.1",
  "nucleo-matcher",
  "once_cell",
