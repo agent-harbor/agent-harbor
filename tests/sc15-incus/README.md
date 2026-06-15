@@ -56,6 +56,12 @@ tests/sc15-incus/
 ## Quick start
 
 ```bash
+# SC19: confirm the three substrates (Incus, k3s, Nomad) work on this
+# host before bringing up the harness's NixOS cluster.  This single
+# script runs a smoke check on each daemon and exits non-zero with a
+# clear pointer if any of them is misconfigured.
+./tests/sc15-incus/substrate-readiness.sh
+
 # Bring up the whole cluster + run every scenario.
 ./tests/sc15-incus/run.sh
 
@@ -65,6 +71,25 @@ tests/sc15-incus/
 # Stop and remove all instances created by the harness.
 ./tests/sc15-incus/cleanup.sh
 ```
+
+### Nomad CPU fingerprint hint
+
+On hosts whose `/proc/cpuinfo` lacks `cpu MHz` lines (every aarch64
+Linux kernel today, plus several recent x86_64 distros), Nomad's CPU
+fingerprint probe reports `0 MHz` total CPU and `Resources exhausted on
+1 nodes` for every job that requests any CPU. Start the agent with an
+explicit hint:
+
+```sh
+cat > /etc/nomad-cpu.hcl <<EOF
+client { cpu_total_compute = 2000 }
+EOF
+sudo nomad agent -dev -bind=0.0.0.0 -config /etc/nomad-cpu.hcl
+```
+
+The `substrate-readiness.sh` Nomad probe surfaces this failure mode
+explicitly so the operator can fix it before any `nomad-real` scenario
+attempts to place an allocation.
 
 ## Failure mode on non-Linux hosts
 

@@ -101,7 +101,10 @@ apply_profiles() {
 launch_instance() {
   local name="$1"
   local profile="$2"
-  local image="${3:-images:nixos/unstable/cloud}"
+  # SC19: the Linux Containers simplestreams remote no longer publishes
+  # a `nixos/unstable/cloud` variant — the plain `nixos/unstable` image
+  # is the canonical alias. Operators can still override with arg $3.
+  local image="${3:-images:nixos/unstable}"
   if incus list --format csv -c n | grep -qx "$name"; then
     log "instance '$name' already exists; skipping launch."
     return 0
@@ -126,17 +129,23 @@ bring_up_cluster() {
   launch_instance ah-host ah-host
   launch_instance ah-executor-1 ah-executor
   launch_instance ah-executor-2 ah-executor
-  launch_instance mock-cloud ah-mock-cloud
+  # SC19: the per-role profile basenames in incus-profiles/ are
+  # `mock-cloud.yaml`, `k3s.yaml`, and `nomad.yaml` (no `ah-cv-`
+  # prefix). The earlier draft of this script used the longer names
+  # that never made it into the profile files — pin the names here so
+  # `apply_profiles`'s installed set matches what `launch_instance`
+  # asks for.
+  launch_instance mock-cloud mock-cloud
 
   log "launching k3s cluster..."
-  launch_instance k3s-control-plane ah-cv-k8s
-  launch_instance k3s-worker-1 ah-cv-k8s
-  launch_instance k3s-worker-2 ah-cv-k8s
+  launch_instance k3s-control-plane k3s
+  launch_instance k3s-worker-1 k3s
+  launch_instance k3s-worker-2 k3s
 
   log "launching Nomad cluster..."
-  launch_instance nomad-server ah-cv-nomad
-  launch_instance nomad-client-1 ah-cv-nomad
-  launch_instance nomad-client-2 ah-cv-nomad
+  launch_instance nomad-server nomad
+  launch_instance nomad-client-1 nomad
+  launch_instance nomad-client-2 nomad
 
   log "cluster up; current instances:"
   incus list -c ns4
