@@ -515,7 +515,7 @@ test.describe('TOM Select Components', () => {
     });
   });
 
-  test.describe('Accessibility', () => {
+  test.describe('Accessibility', { tag: '@accessibility' }, () => {
     test('TOM Select has proper ARIA attributes', async ({ page }) => {
       const repoSelector = page.locator('[data-testid="repo-selector"]');
 

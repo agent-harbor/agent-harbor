@@ -118,6 +118,7 @@ echo "Using BASE_URL=$BASE_URL"
 # consistent warm baseline.
 echo "Pre-warming admin/portal route subtrees..."
 for warm_url in \
+  "$BASE_URL/" \
   "$BASE_URL/admin/tenants/warmup/api-keys" \
   "$BASE_URL/admin/tenants/warmup/quotas" \
   "$BASE_URL/portal" \
