@@ -2419,6 +2419,7 @@
     "httpmock",
     "lxdbr",
     "nestedvirt",
-    "wiremocks"
+    "wiremocks",
+    "idempotently"
   ]
 }
