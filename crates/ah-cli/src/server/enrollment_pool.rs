@@ -921,9 +921,19 @@ async fn drive_connection(
     // vm_id from the Hello identity into the LocalServices instance
     // so its recorder can stream AHR frames back to the same host
     // session row that vm-sessions/launch pre-registered.
-    let in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
+    // SC21 E1+E2: prefer the SC21-baked agent-owned workspace
+    // (`/Users/agent/agent-harbor` on macOS, `/home/agent/agent-harbor`
+    // on Linux) when present so the drop-privs-exec'd agent process
+    // can write the working tree. Fall back to the SC19 admin-owned
+    // mirror at `/var/lib/ah/agent-harbor` when the SC21 image bake
+    // hasn't run yet, so existing dev images keep working.
+    let default_cwd = pick_in_vm_default_cwd();
+    let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
         .with_vm_id(hello_ident.executor_id.clone());
+    if let Some(cwd) = default_cwd {
+        in_vm_services = in_vm_services.with_default_cwd(cwd);
+    }
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
         Arc::new(in_vm_services);
     let dispatcher_conn = conn.clone();
@@ -1007,6 +1017,32 @@ struct HelloIdentity {
     executor_id: String,
     tenant_id: String,
     project_id: Option<String>,
+}
+
+/// SC21 E1+E2: pick the in-VM default workspace path. Tries the
+/// SC21-baked agent-owned location first (`/Users/agent/agent-harbor`
+/// on macOS, `/home/agent/agent-harbor` on Linux), then the SC19
+/// admin-owned mirror, then `None` so the daemon's session-workdir map
+/// still works on dev hosts.
+fn pick_in_vm_default_cwd() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        std::path::PathBuf::from("/Users/agent/agent-harbor"),
+        std::path::PathBuf::from("/var/lib/ah/agent-harbor"),
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        std::path::PathBuf::from("/home/agent/agent-harbor"),
+        std::path::PathBuf::from("/var/lib/ah/agent-harbor"),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let candidates: [std::path::PathBuf; 0] = [];
+    for path in candidates.iter() {
+        if path.join(".git").exists() {
+            return Some(path.clone());
+        }
+    }
+    None
 }
 
 async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {

@@ -12,6 +12,8 @@
 // BI2 — Phase-1 oneshot bootstrap (the `ExecStart` of
 // `ah-bootstrap.service`). Not user-facing.
 pub mod bootstrap_from_carrier;
+#[cfg(unix)]
+pub mod drop_privs_exec;
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
@@ -78,6 +80,14 @@ pub enum ServerCommands {
     /// the enrollment registry, and trigger `ah-enrollment-daemon.service`.
     #[command(name = "bootstrap-from-carrier", hide = true)]
     BootstrapFromCarrier(bootstrap_from_carrier::BootstrapFromCarrierArgs),
+    /// SC21 E1+E2 — Internal wrapper: drop to a non-privileged Unix
+    /// user (setgroups/setgid/setuid) then `execve` the target
+    /// binary. Invoked by the in-VM `InVmLocalServices::execute_agent`
+    /// path so the agent process runs as `agent` even though the
+    /// recorder's LaunchDaemon runs as `ah-enroll`. NOT user-facing.
+    #[cfg(unix)]
+    #[command(name = "drop-privs-exec", hide = true)]
+    DropPrivsExec(drop_privs_exec::DropPrivsExecArgs),
 }
 
 impl ServerArgs {
@@ -86,6 +96,8 @@ impl ServerArgs {
             Some(ServerCommands::Start(args)) => apply_server_start_defaults(args).run().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
+            #[cfg(unix)]
+            Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

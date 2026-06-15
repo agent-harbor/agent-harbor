@@ -226,6 +226,52 @@ fn build_agent_args(binary: &str, model: Option<&str>, prompt: Option<&str>) -> 
     args
 }
 
+/// SC21 E1+E2: should the recorder drop privileges to `agent` before
+/// spawning the agent process? Returns `Some((user, home))` when:
+///   1. The `agent` user exists on the system (image bake completed).
+///   2. The current process is NOT already running as `agent` — when
+///      it is, the spawn proceeds directly with no wrapper.
+///   3. The current effective UID is privileged enough to switch
+///      identity. On a dev box where the test binary runs as the
+///      developer's UID, we skip cleanly so unit tests stay green.
+///
+/// The returned `user` is fed to `ah server drop-privs-exec --user`;
+/// `home` is set as `HOME` in the spawned env so the agent process
+/// (codex / claude / …) creates its per-user state under the right
+/// directory.
+#[cfg(unix)]
+fn should_drop_to_agent() -> Option<(String, PathBuf)> {
+    let user = nix::unistd::User::from_name("agent").ok().flatten()?;
+    let me = nix::unistd::geteuid();
+    if me == user.uid {
+        return None;
+    }
+    // Only privileged callers (root or ah-enroll) can setuid(agent).
+    let me_user = nix::unistd::User::from_uid(me).ok().flatten();
+    let me_name = me_user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+    if me.is_root() || me_name == "ah-enroll" {
+        Some(("agent".to_string(), user.dir))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn should_drop_to_agent() -> Option<(String, PathBuf)> {
+    None
+}
+
+/// SC21 E1+E2: locate the current `ah` binary so we can spawn
+/// `ah server drop-privs-exec ...` as the wrapper. Falls back to the
+/// canonical install path `/usr/local/bin/ah` when `std::env::current_exe`
+/// fails (e.g. an oddly-deployed binary that lost its argv0).
+fn locate_ah_binary() -> PathBuf {
+    match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => PathBuf::from("/usr/local/bin/ah"),
+    }
+}
+
 /// SC17: probe the canonical install path for the command-trace shim
 /// baked into the image by `install-ah-trace-shim.sh` (Linux) or
 /// `build-tart-image.sh --trace-shim` (macOS).
@@ -851,6 +897,24 @@ impl LocalServices for InVmLocalServices {
             env_vars.push(("PWD".to_string(), cwd.display().to_string()));
         }
 
+        // SC21 E1+E2: when the recorder runs inside the in-VM
+        // enrollment daemon (uid ah-enroll, HOME=/var/empty), and the
+        // image bake created an `agent` user, set HOME / USER /
+        // LOGNAME in the spawned env so codex / claude / … create
+        // their per-user state under `/home/agent/` instead of
+        // `/var/empty/` (where it fails `EACCES`). The actual uid
+        // switch happens via the `ah server drop-privs-exec` wrapper
+        // below — but even when the wrapper is skipped (test sandbox
+        // running as the developer's uid), pinning HOME prevents
+        // codex's `$HOME/.codex/state_5.sqlite` open from inheriting
+        // the daemon's bogus value.
+        let drop_target = should_drop_to_agent();
+        if let Some((_, ref home)) = drop_target {
+            env_vars.push(("HOME".to_string(), home.display().to_string()));
+            env_vars.push(("USER".to_string(), "agent".to_string()));
+            env_vars.push(("LOGNAME".to_string(), "agent".to_string()));
+        }
+
         // SC17: probe for the image-baked MITM CA + command-trace shim
         // so we can extend the recording stack to byte-for-byte parity
         // with the local one. When either piece is absent the recorder
@@ -921,9 +985,51 @@ impl LocalServices for InVmLocalServices {
             (None, None)
         };
 
+        // SC21 E1+E2: if the image baked an `agent` user and the
+        // recorder is currently running as a privileged user, wrap
+        // the binary in `ah server drop-privs-exec --user agent --`
+        // so the real agent process actually runs as `agent` rather
+        // than inheriting `ah-enroll`'s identity (which can't enter
+        // the workspace and whose HOME is `/var/empty`). The wrapper
+        // does setgroups/setgid/setuid then execve's the target;
+        // because the env is preserved across execve, the recorder's
+        // LD_PRELOAD / DYLD_INSERT_LIBRARIES / OPENAI_API_BASE etc.
+        // flow through untouched (unlike `sudo`, which strips them
+        // per secure_path / SIP).
+        let agent_argv = build_agent_args(&binary, request.model, request.prompt);
+        let (spawn_command, spawn_args) = if let Some((ref user, ref home)) = drop_target {
+            let ah_bin = locate_ah_binary().display().to_string();
+            let mut wrapped: Vec<String> = vec![
+                "server".to_string(),
+                "drop-privs-exec".to_string(),
+                "--user".to_string(),
+                user.clone(),
+                "--home".to_string(),
+                home.display().to_string(),
+            ];
+            if let Some(ref cwd) = cwd_override {
+                wrapped.push("--cwd".to_string());
+                wrapped.push(cwd.display().to_string());
+            }
+            wrapped.push("--".to_string());
+            wrapped.push(binary.clone());
+            wrapped.extend(agent_argv);
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                user = %user,
+                home = %home.display(),
+                binary = %binary,
+                "SC21 E1+E2: wrapping agent spawn in drop-privs-exec"
+            );
+            (ah_bin, wrapped)
+        } else {
+            (binary.clone(), agent_argv)
+        };
+
         let config = PassthroughRecorderConfig {
-            command: binary.clone(),
-            args: build_agent_args(&binary, request.model, request.prompt),
+            command: spawn_command,
+            args: spawn_args,
             env_vars,
             session_socket_path: None,
             pty_cols: cols,
