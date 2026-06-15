@@ -136,6 +136,12 @@ pub async fn tenant_middleware(
         return next.run(req).await;
     }
 
+    // Capture audit metadata before resolve_tenant_context consumes the
+    // credentials.
+    let path_for_audit = path.to_string();
+    let method_for_audit = req.method().clone();
+    let client_ip = client_ip_from_request(&req);
+    let auth_mode = auth_mode_from_request(&req);
     let credentials = TenantRequestCredentials::from_request(&req);
 
     // Resolve tenant based on deployment mode
@@ -149,14 +155,76 @@ pub async fn tenant_middleware(
     .await
     {
         Ok(tenant_ctx) => {
+            // SC20 §7: emit a structured AuthSuccess event so audit
+            // pipelines see "this principal accessed this path".
+            tracing::info!(
+                target: "ah_audit",
+                event = "auth_success",
+                client_ip = %client_ip,
+                method = %method_for_audit,
+                path = %path_for_audit,
+                tenant_id = %tenant_ctx.tenant_id().as_str(),
+                auth_mode = ?auth_mode,
+                "authenticated request"
+            );
             // Inject TenantContext into request extensions for handlers to use
             req.extensions_mut().insert(tenant_ctx);
             next.run(req).await
         }
         Err(error_response) => {
+            // SC20 §7: emit a structured AuthFailure event so audit
+            // pipelines can alert on credential-probe traffic.
+            let (status_label, reason) = match &error_response {
+                TenantError::Unauthorized(msg) => ("unauthorized", msg.clone()),
+                TenantError::Forbidden(msg) => ("forbidden", msg.clone()),
+            };
+            tracing::warn!(
+                target: "ah_audit",
+                event = "auth_failure",
+                client_ip = %client_ip,
+                method = %method_for_audit,
+                path = %path_for_audit,
+                auth_mode = ?auth_mode,
+                status = status_label,
+                reason = %reason,
+                "authentication rejected"
+            );
             // Return the error response
             error_response.into_response()
         }
+    }
+}
+
+/// Best-effort client-IP extraction for audit emission. Prefers
+/// `X-Forwarded-For` (first hop) when present, then `X-Real-IP`,
+/// then falls back to the literal `"unknown"` placeholder.
+fn client_ip_from_request(req: &Request<Body>) -> String {
+    if let Some(xff) = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next() {
+            let trimmed = first.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Some(real_ip) = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real_ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Identify which credential the caller presented (without leaking the
+/// credential itself).
+fn auth_mode_from_request(req: &Request<Body>) -> &'static str {
+    match req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        Some(v) if v.starts_with("Bearer ") => "bearer-jwt",
+        Some(v) if v.starts_with("ApiKey ") => "api-key",
+        Some(v) if v.starts_with("AhSdkToken ") => "sdk-token",
+        Some(_) => "other",
+        None => "none",
     }
 }
 
