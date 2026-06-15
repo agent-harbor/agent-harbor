@@ -120,6 +120,12 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/platform@workspace:platform":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/platform@workspace:platform"
+  languageName: unknown
+  linkType: soft
+
 "@agent-harbor/rest-client@workspace:*, @agent-harbor/rest-client@workspace:js-libs/rest-client":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/rest-client@workspace:js-libs/rest-client"
