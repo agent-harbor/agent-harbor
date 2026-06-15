@@ -4,7 +4,7 @@
 # SC15 Incus profile for the `mock-cloud` instance — wiremock per
 # cloud + minio + (room for) httpmock.
 
-name: ah-mock-cloud
+name: mock-cloud-nixos
 description: SC15 — wiremock + minio (fake cloud endpoints)
 config:
   limits.cpu: '2'
@@ -22,3 +22,5 @@ devices:
     name: eth0
     network: lxdbr0
     type: nic
+  user.ah-image-alias: ah-linux-nixos-base
+  user.ah-base-family: nixos

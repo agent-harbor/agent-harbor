@@ -9,11 +9,15 @@
 #   ./tests/sc15-incus/run.sh <scenario>   # run a single scenario
 #   ./tests/sc15-incus/run.sh --list       # list scenarios
 #   ./tests/sc15-incus/run.sh --no-cleanup # leave cluster up after run
+#   ./tests/sc15-incus/run.sh --base-family={nixos|ubuntu} ...
+#                                          # pick the SC27 base-image family
+#                                          # (default: nixos).
 #
 # Environment variables:
 #   AH_SC15_INCUS_PROJECT  Incus project to use (default: ah-sc15).
 #   AH_SC15_KEEP_CLUSTER   If set, skip teardown (alias for --no-cleanup).
 #   AH_SC15_SKIP_KVM       If set, skip scenarios that require /dev/kvm.
+#   AH_SC15_BASE_FAMILY    SC27 base family: nixos | ubuntu (default: nixos).
 #   AH_BIN                 Path to the ah binary on the host
 #                          (default: $(which ah)).
 #
@@ -26,6 +30,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="${AH_SC15_INCUS_PROJECT:-ah-sc15}"
 KEEP_CLUSTER="${AH_SC15_KEEP_CLUSTER:-}"
 SKIP_KVM="${AH_SC15_SKIP_KVM:-}"
+BASE_FAMILY="${AH_SC15_BASE_FAMILY:-nixos}"
 AH_BIN="${AH_BIN:-$(command -v ah || true)}"
 
 log() { printf '[sc15] %s\n' "$*" >&2; }
@@ -36,13 +41,15 @@ fail() {
 
 usage() {
   cat <<EOF >&2
-Usage: $0 [--list|--no-cleanup|<scenario>]
+Usage: $0 [--list|--no-cleanup|--base-family={nixos|ubuntu}|<scenario>]
 
 Scenarios (under tests/sc15-incus/scenarios/):
 $(ls "$HERE/scenarios" 2>/dev/null | sed 's/^/  /; s/\.sh$//' || echo "  (none yet)")
 
 Set AH_SC15_KEEP_CLUSTER=1 to skip teardown.
 Set AH_SC15_SKIP_KVM=1 to skip kvm-only scenarios.
+Set AH_SC15_BASE_FAMILY={nixos|ubuntu} to pick the SC27 base image
+family that the launched cluster boots from. Default: nixos.
 EOF
 }
 
@@ -86,8 +93,13 @@ ensure_project() {
 }
 
 apply_profiles() {
-  log "applying Incus profiles..."
-  for f in "$HERE"/incus-profiles/*.yaml; do
+  # SC27: apply ONLY the active base-family's profile variants so
+  # the per-instance --profile arg resolves to a freshly synced YAML.
+  # The inactive family's profiles are left in place from a prior
+  # run; cleanup.sh garbage-collects them.
+  log "applying Incus profiles for base-family '$BASE_FAMILY'..."
+  for f in "$HERE"/incus-profiles/*-"$BASE_FAMILY".yaml; do
+    [ -f "$f" ] || continue
     local name
     name="$(basename "$f" .yaml)"
     if incus profile show "$name" >/dev/null 2>&1; then
@@ -98,13 +110,50 @@ apply_profiles() {
   done
 }
 
+# SC27: resolve the image alias for the active family. The SC15
+# build-base-images.sh wrapper imports the per-family images under
+# these aliases. Operators can override on a per-instance basis via
+# launch_instance's third arg.
+default_image_for_family() {
+  case "$BASE_FAMILY" in
+  nixos) printf '%s\n' "ah-linux-nixos-base" ;;
+  ubuntu) printf '%s\n' "ah-linux-ubuntu-base" ;;
+  *) fail "unsupported --base-family: $BASE_FAMILY (expected nixos|ubuntu)" ;;
+  esac
+}
+
+# Fallback image used when the family-specific alias is not present
+# locally (i.e. operator skipped build-base-images.sh and wants the
+# legacy 'stock NixOS unstable' container for pure substrate-readiness
+# debugging). The fallback exists ONLY for the nixos family because
+# the ubuntu family has no stock equivalent that ships `ah`.
+fallback_image_for_family() {
+  case "$BASE_FAMILY" in
+  nixos) printf '%s\n' "images:nixos/unstable" ;;
+  ubuntu) printf '%s\n' "images:ubuntu/24.04" ;;
+  *) printf '%s\n' "" ;;
+  esac
+}
+
 launch_instance() {
   local name="$1"
-  local profile="$2"
-  # SC19: the Linux Containers simplestreams remote no longer publishes
-  # a `nixos/unstable/cloud` variant — the plain `nixos/unstable` image
-  # is the canonical alias. Operators can still override with arg $3.
-  local image="${3:-images:nixos/unstable}"
+  local role="$2"
+  local profile="${role}-${BASE_FAMILY}"
+  local image="${3:-}"
+  if [ -z "$image" ]; then
+    # Prefer the family-specific image alias built by
+    # build-base-images.sh; fall back to the stock distro image so
+    # substrate-readiness probes can still run without a pre-built
+    # AH base image.
+    local preferred
+    preferred="$(default_image_for_family)"
+    if incus image list --format csv -c l 2>/dev/null | grep -qx "$preferred"; then
+      image="$preferred"
+    else
+      image="$(fallback_image_for_family)"
+      log "image alias '$preferred' not found locally — falling back to '$image' (run scripts/build-base-images.sh to build the AH base image)"
+    fi
+  fi
   if incus list --format csv -c n | grep -qx "$name"; then
     log "instance '$name' already exists; skipping launch."
     return 0
@@ -125,16 +174,10 @@ bring_up_cluster() {
   ensure_project
   apply_profiles
 
-  log "launching core cluster..."
+  log "launching core cluster (base-family=$BASE_FAMILY)..."
   launch_instance ah-host ah-host
   launch_instance ah-executor-1 ah-executor
   launch_instance ah-executor-2 ah-executor
-  # SC19: the per-role profile basenames in incus-profiles/ are
-  # `mock-cloud.yaml`, `k3s.yaml`, and `nomad.yaml` (no `ah-cv-`
-  # prefix). The earlier draft of this script used the longer names
-  # that never made it into the profile files — pin the names here so
-  # `apply_profiles`'s installed set matches what `launch_instance`
-  # asks for.
   launch_instance mock-cloud mock-cloud
 
   log "launching k3s cluster..."
@@ -214,14 +257,42 @@ teardown() {
 }
 
 main() {
-  if [ "$#" -gt 0 ] && [ "$1" = "--list" ]; then
-    list_scenarios
-    exit 0
-  fi
-  if [ "$#" -gt 0 ] && [ "$1" = "--no-cleanup" ]; then
-    KEEP_CLUSTER=1
-    shift
-  fi
+  # Parse early flags. We loop so the order of --no-cleanup,
+  # --base-family, --list is not significant.
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --list)
+      list_scenarios
+      exit 0
+      ;;
+    --no-cleanup)
+      KEEP_CLUSTER=1
+      shift
+      ;;
+    --base-family=*)
+      BASE_FAMILY="${1#--base-family=}"
+      shift
+      ;;
+    --base-family)
+      BASE_FAMILY="$2"
+      shift 2
+      ;;
+    --help | -h)
+      usage
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+    esac
+  done
+
+  case "$BASE_FAMILY" in
+  nixos | ubuntu) ;;
+  *) fail "unsupported --base-family: $BASE_FAMILY (expected nixos|ubuntu)" ;;
+  esac
+  log "SC27 base-family: $BASE_FAMILY"
+
   if [ -z "$AH_BIN" ] || [ ! -x "$AH_BIN" ]; then
     fail "ah binary not found; set AH_BIN= or add 'ah' to PATH"
   fi

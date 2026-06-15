@@ -9,7 +9,7 @@
 # Container, not VM — the `ah` server is a normal user-space
 # process. Memory + CPU limits chosen for a typical 16 GB CI host.
 
-name: ah-host
+name: ah-host-nixos
 description: SC15 — ah server (REST + executor fleet QUIC) host
 config:
   limits.cpu: '2'
@@ -27,3 +27,5 @@ devices:
     name: eth0
     network: lxdbr0
     type: nic
+  user.ah-image-alias: ah-linux-nixos-base
+  user.ah-base-family: nixos

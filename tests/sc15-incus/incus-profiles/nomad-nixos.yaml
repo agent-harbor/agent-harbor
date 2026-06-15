@@ -5,7 +5,7 @@
 # Shared profile; the server doesn't strictly need /dev/kvm or
 # Docker, but it costs us nothing to grant.
 
-name: ah-cv-nomad
+name: nomad-nixos
 description: SC15 — Nomad (server + client) shared profile
 config:
   limits.cpu: '2'
@@ -31,3 +31,5 @@ devices:
     source: /dev/kvm
     type: unix-char
     required: 'false'
+  user.ah-image-alias: ah-linux-nixos-base
+  user.ah-base-family: nixos

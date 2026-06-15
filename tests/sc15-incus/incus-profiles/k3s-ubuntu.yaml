@@ -12,7 +12,7 @@
 # - `/dev/kvm` is unix-char-device passthrough; the harness checks
 #   `[ -e /dev/kvm ]` on the host before applying it.
 
-name: ah-cv-k8s
+name: k3s-ubuntu
 description: SC15 — k3s + KubeVirt (control plane + worker) shared profile
 config:
   limits.cpu: '4'
@@ -44,3 +44,5 @@ devices:
     source: /dev/kvm
     type: unix-char
     required: 'false'
+  user.ah-image-alias: ah-linux-ubuntu-base
+  user.ah-base-family: ubuntu

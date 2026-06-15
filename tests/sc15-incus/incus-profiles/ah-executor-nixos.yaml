@@ -1,7 +1,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-name: ah-executor
+name: ah-executor-nixos
 description: SC15 — ah enrolled-executor instance
 config:
   limits.cpu: '2'
@@ -19,3 +19,5 @@ devices:
     name: eth0
     network: lxdbr0
     type: nic
+  user.ah-image-alias: ah-linux-nixos-base
+  user.ah-base-family: nixos

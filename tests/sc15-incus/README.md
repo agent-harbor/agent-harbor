@@ -6,11 +6,38 @@
 This directory contains the test harness described by
 [`specs/Public/SC15-NixOS-Incus-E2E.md`](../../specs/Public/SC15-NixOS-Incus-E2E.md).
 
-It brings up a small cluster of NixOS instances under Incus on a
-Linux host, deploys `ah server start` on one, agent VMs/containers
-on others, and drives `ah codex --sandbox-type {vm,devcontainer}`
-end-to-end against each substrate the SC13/SC14 cloud + cluster
-adapters added.
+It brings up a small cluster of AH base-image instances under
+Incus on a Linux host, deploys `ah server start` on one, agent
+VMs/containers on others, and drives
+`ah codex --sandbox-type {vm,devcontainer}` end-to-end against each
+substrate the SC13/SC14 cloud + cluster adapters added.
+
+## SC27 — Two AH base-image families
+
+The harness picks one of two AH Layer-2 base-image flavors at
+bring-up time via the `--base-family={nixos|ubuntu}` flag
+(default: `nixos`):
+
+- **Family A — `ah-linux-nixos-base`**: built from the flake's
+  `nixosConfigurations.ah-linux-nixos-base-<arch>` entry. Carries
+  the flake-built `pkgs.ah` (no `/nix/store` interpreter mismatch).
+  See `packaging/sc27-base-images/nixos/README.md`.
+- **Family B — `ah-linux-ubuntu-base`**: built via Dockerfile that
+  runs `install/install.sh --native --yes` to pull a
+  static-musl-linked `ah` from `apt.agent-harbor.com`. See
+  `packaging/sc27-base-images/ubuntu/README.md`.
+
+Build both families locally with:
+
+```bash
+./tests/sc15-incus/scripts/build-base-images.sh
+```
+
+Per-flavor Incus profile variants live under
+`incus-profiles/*-{nixos,ubuntu}.yaml`. Per-flavor role overlays
+for Family A are the existing `nixos-configs/*.nix` modules; the
+Family B equivalents are Dockerfile snippets under
+`ubuntu-images/`.
 
 ## Layout
 

@@ -1,0 +1,31 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC15 Incus profile for the `ah-host` instance.
+#
+# Applied via:
+#   incus profile create ah-host < tests/sc15-incus/incus-profiles/ah-host.yaml
+#
+# Container, not VM — the `ah` server is a normal user-space
+# process. Memory + CPU limits chosen for a typical 16 GB CI host.
+
+name: ah-host-ubuntu
+description: SC15 — ah server (REST + executor fleet QUIC) host
+config:
+  limits.cpu: '2'
+  limits.memory: 2GB
+  boot.autostart: 'true'
+  security.nesting: 'false'
+  security.privileged: 'false'
+devices:
+  root:
+    path: /
+    pool: default
+    type: disk
+    size: 4GB
+  eth0:
+    name: eth0
+    network: lxdbr0
+    type: nic
+  user.ah-image-alias: ah-linux-ubuntu-base
+  user.ah-base-family: ubuntu

@@ -1,0 +1,35 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC15 Incus profile for nomad-server + nomad-client instances.
+# Shared profile; the server doesn't strictly need /dev/kvm or
+# Docker, but it costs us nothing to grant.
+
+name: nomad-ubuntu
+description: SC15 — Nomad (server + client) shared profile
+config:
+  limits.cpu: '2'
+  limits.memory: 2GB
+  boot.autostart: 'true'
+  security.nesting: 'true'
+  security.privileged: 'true'
+  linux.kernel_modules: overlay,nf_conntrack,vxlan,br_netfilter,iptable_nat
+  raw.lxc: |
+    lxc.apparmor.profile=unconfined
+devices:
+  root:
+    path: /
+    pool: default
+    type: disk
+    size: 8GB
+  eth0:
+    name: eth0
+    network: lxdbr0
+    type: nic
+  kvm:
+    path: /dev/kvm
+    source: /dev/kvm
+    type: unix-char
+    required: 'false'
+  user.ah-image-alias: ah-linux-ubuntu-base
+  user.ah-base-family: ubuntu
