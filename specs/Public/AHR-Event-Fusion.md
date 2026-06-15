@@ -654,3 +654,5 @@ they should not become ordinary CI-gating tests.
 - `crates/ah-core/src/observed_events.rs` — ObservedEventTimeline (target of fusion output)
 - `specs/Public/Third-Party-Agents/*.md` — agent-specific session file formats
 - `specs/Public/LLM-Request-Capture.md` — LLM request capture, routing, trust injection, and provider parsing
+- [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the milestone that wires this fusion pipeline into the in-VM recorder; SC17 extends it with MITM + trace-shim observers
+- [Command-Execution-Tracing.md](Command-Execution-Tracing.md) — the shim that produces `CommandExecuted` events the fusion buffer correlates with `LlmRequest`

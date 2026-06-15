@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2025-11-19
 ---
 
-<!-- cspell:ignore libah -->
+<!-- cspell:ignore libah conhost -->
 
 # Command Execution Tracing Design Rationale
 
@@ -146,3 +146,5 @@ We run these scenarios via `cargo test -p ah-command-trace-e2e-tests <test_name>
 - `crates/ah-command-trace-client/src/lib.rs`
 - `crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs`
 - `specs/Public/R9.status.md`
+- [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the milestone that wires the shim into the in-VM `PassthroughRecorder`; SC17 ships the image bake (`/usr/local/lib/ah-trace-shim.{so,dylib}`) + `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` env injection
+- [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — the fusion layer that consumes the shim's `CommandStart`/`CommandExecuted` events as the primary snapshot trigger

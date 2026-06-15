@@ -181,3 +181,9 @@ direnv exec . cargo clippy -p ah-vm-recipe   --lib --tests -- -D warnings
 direnv exec . cargo clippy -p ah-cloud-vm    --lib --tests -- -D warnings
 direnv exec . cargo clippy -p ah-cli         --lib --tests -- -D warnings
 ```
+
+## See also
+
+- [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org) — the plan whose SC2–SC15 deliverables this report stabilizes; SC16 itself is not a row in that plan's tracking table because it ships no new feature surface, only regression fixes + clippy cleanup of the work that landed in SC2–SC15.
+- [SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md) — the harness that exercises the SC13/SC14 adapter surface end-to-end; SC16 confirmed the harness's per-crate test sets are still green after the regression fixes documented above.
+- [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the in-VM recording stack whose `ah-recorder` + `ah-cli` test suites are part of the SC16 verification matrix.
