@@ -62,7 +62,7 @@ interface TokenUsageContextValue {
 // Context
 // =============================================================================
 
-const TokenUsageContext = createContext<TokenUsageContextValue>();
+export const TokenUsageContext = createContext<TokenUsageContextValue>();
 
 // =============================================================================
 // Provider

@@ -78,7 +78,7 @@ test.describe('Toast Visual Appearance', () => {
     await expect(toast).toHaveClass(/bg-red-100/);
   });
 
-  test('should allow manual dismissal of toasts', async ({ page }) => {
+  test('should allow manual dismissal of toasts', { tag: '@accessibility' }, async ({ page }) => {
     await page.goto(baseURL);
 
     // Wait for the page to load and trigger an error
@@ -125,7 +125,7 @@ test.describe('Toast Visual Appearance', () => {
     await expect(toastContainer).toHaveClass(/right-4/);
   });
 
-  test('should announce toasts to screen readers', async ({ page }) => {
+  test('should announce toasts to screen readers', { tag: '@accessibility' }, async ({ page }) => {
     await page.goto(baseURL);
 
     // Wait for the page to load and trigger an error

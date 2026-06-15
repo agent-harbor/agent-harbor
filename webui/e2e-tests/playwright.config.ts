@@ -178,6 +178,15 @@ export default defineConfig({
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
         '**/scheduled-tasks-dashboard.spec.ts',
+        // NOTE: toast-visual.spec.ts, draft-save-status.spec.ts, and
+        // tom-select-components.spec.ts each carry @accessibility-tagged
+        // cases but their beforeEach blocks assume the dashboard already
+        // shows task-card / draft-task-card without any mock seeding.
+        // Wiring them in here currently produces 0/21 passes because the
+        // Rust mock_server returns an empty session list by default.
+        // Fixing those specs (seed via MockServerClient before the wait
+        // for [data-testid="task-card"]) is the prerequisite for adding
+        // them — and for `just webui-test-a11y` actually running them.
       ],
     },
     {
