@@ -1,52 +1,73 @@
-# Agent Harbor Hook Stubs (SC11)
+# Agent Harbor Hook Bridges (SC25 C4a)
 
-This directory ships in the SC11 Layer-2.5 `agent-harbor-agents-base`
-image at the per-agent canonical hook locations:
+The `agent-harbor-agents-base` image ships per-agent hook scripts at
+the canonical lifecycle paths each agent runtime discovers
+automatically:
 
-- `~/.claude/hooks/` (Claude Code)
-- `~/.config/codex/hooks/` (OpenAI Codex CLI)
-- `~/.config/gemini-cli/hooks/` (Gemini CLI)
-- `~/.config/cursor-cli/hooks/` (Cursor CLI)
-- `~/.config/opencode/hooks/` (OpenCode)
-- `~/.config/aider/hooks/` (Aider)
+- `~/.claude/hooks/{on-tool-use,on-message,on-thinking}` (Claude Code)
+- `~/.codex/hooks/{on-tool-use,on-message,on-thinking}` (OpenAI Codex CLI)
+- `~/.config/codex/hooks/` (legacy; kept for in-image discoverability)
+- `~/.config/gemini-cli/hooks/`, `~/.config/cursor-cli/hooks/`,
+  `~/.config/opencode/hooks/`, `~/.config/aider/hooks/` (placeholders
+  ready for project hook authors)
 
-## What this is
+Each script is a thin shell wrapper around
+`~/.local/bin/ah-emit-session-moment`, which:
 
-A **stub** scaffolding per
-`specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Time-Travel
-Event Emission in Devcontainer"`. The real implementation wires
-agent-provided hooks (`PreToolUse`, `PostToolUse`, etc.) to the
-SessionMoment / FsSnapshot pipeline once the AHR fusion infrastructure
-migrates from the recorder
-(`specs/Public/AHR-Event-Fusion.md`).
+1. POSTs a `SessionMoment` JSON object to the in-VM recorder's UDS
+   at `$AH_RECORDER_SOCKET` (defaults to
+   `/run/ah-recorder/session.sock`). Transports tried in order:
+   curl, socat, python3, nc.
+2. Mirrors the same JSON line to `$AH_SESSION_MOMENT_LOG` (defaults
+   to `/tmp/ah-session-moments.jsonl`) — the SessionFileEvent
+   watcher source per `specs/Public/AHR-Event-Fusion.md §Design`
+   step 4.
+3. Exits 0 unconditionally so a misconfigured hook never breaks the
+   agent's command pipeline.
 
-## What's available now
+## How agents discover these hooks
 
-A helper script at `~/.local/bin/ah-emit-session-moment` that accepts
-`--kind <name> --tool <name> --details <text>` and writes a JSON line
-to `${AH_SESSION_MOMENT_LOG:-/tmp/ah-session-moments.jsonl}`. Projects
-can drop a hook configuration that invokes this helper to verify the
-in-container hook wiring before the AHR fusion lands.
+### Claude Code
 
-## How to use it today
-
-For Claude Code, add to `~/.claude/settings.json`:
+`~/.claude/settings.json`:
 
 ```json
 {
   "hooks": {
-    "PostToolUse": "~/.local/bin/ah-emit-session-moment --kind tool-end --tool ${TOOL_NAME}"
+    "PostToolUse": "~/.claude/hooks/on-tool-use",
+    "UserPromptSubmit": "~/.claude/hooks/on-message",
+    "Thinking": "~/.claude/hooks/on-thinking"
   }
 }
 ```
 
-For Codex, add to `~/.config/codex/config.yaml`:
+### Codex
+
+`~/.codex/config.yaml` (Codex 0.10+) or `~/.config/codex/config.yaml`
+(legacy):
 
 ```yaml
 hooks:
-  post_tool_use: ~/.local/bin/ah-emit-session-moment --kind tool-end --tool ${TOOL}
+  post_tool_use: ~/.codex/hooks/on-tool-use
+  on_message: ~/.codex/hooks/on-message
+  on_thinking: ~/.codex/hooks/on-thinking
 ```
 
-The stub helper accepts whatever flags the agent's templating
-produces and silently ignores unknown arguments, so a misconfigured
-hook string can't break the agent's command pipeline.
+## Customizing the payload
+
+The wrapper scripts forward agent-supplied env vars (`TOOL_NAME`,
+`TOOL_USE_ID`, `MESSAGE_ROLE`, etc.) into
+`ah-emit-session-moment` as `--label` / `--description` / `--tool`
+flags. Projects that want richer payloads can replace any wrapper
+in-place; the image installs them under `$HOME` so they're writable.
+
+The helper accepts:
+
+```
+ah-emit-session-moment --kind <kind> --tool <name> \
+                       --label <label> --description <text> \
+                       --details <free-form>
+```
+
+Unknown flags are silently ignored so future agent versions can
+extend the env contract without breaking older images.

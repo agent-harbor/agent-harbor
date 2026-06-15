@@ -45,18 +45,17 @@ RUN /home/vscode/.local/bin/install-agents || \
      true)
 
 # ─── 3. Per-agent hook bridges ──────────────────────────────────────────────
-# Per spec §"Time-Travel Event Emission in Devcontainer": agent built-in
-# hooks (Claude Code hooks, Codex hooks) emit SessionMoment events at
-# tool boundaries. SC11 ships *stub* hook directories that the AHR
-# fusion infrastructure will populate when it migrates from the
-# recorder; the stubs ensure the in-container layout is correct so a
-# project's hook scripts can be dropped in without extra setup.
-#
-# Note: the spec says "real wiring lands when the AHR fusion
-# infrastructure migrates from the recorder to use these hooks". This
-# Dockerfile establishes the per-agent layout only.
+# Per spec §"Time-Travel Event Emission in Devcontainer" + SC25 C4a:
+# agent built-in hooks (Claude Code, Codex) emit SessionMoment events
+# at tool boundaries.  Each per-agent hook script is a thin shell
+# wrapper around `ah-emit-session-moment` (installed at
+# /home/vscode/.local/bin) which posts to the in-VM recorder's UDS at
+# $AH_RECORDER_SOCKET and mirrors a JSONL line to
+# $AH_SESSION_MOMENT_LOG as a watcher source per AHR-Event-Fusion
+# §Design step 4.
 RUN mkdir -p \
     /home/vscode/.claude/hooks \
+    /home/vscode/.codex/hooks \
     /home/vscode/.config/codex/hooks \
     /home/vscode/.config/gemini-cli/hooks \
     /home/vscode/.config/cursor-cli/hooks \
@@ -69,6 +68,28 @@ COPY --chmod=644 --chown=vscode:vscode hooks/README.md \
     /home/vscode/.claude/hooks/README.md
 COPY --chmod=644 --chown=vscode:vscode hooks/README.md \
     /home/vscode/.config/codex/hooks/README.md
+
+# SC25 C4a: per-agent canonical hook scripts.  The agent runtimes
+# discover these via well-known paths:
+#   ~/.claude/hooks/{on-tool-use,on-message,on-thinking}
+#   ~/.codex/hooks/{on-tool-use,on-message,on-thinking}
+# The `.codex` path mirrors `~/.claude` because Codex resolves hooks
+# from `$HOME/.codex/hooks` per its config schema; the legacy
+# `~/.config/codex/hooks` directory keeps the README for in-image
+# discoverability.
+COPY --chmod=755 --chown=vscode:vscode hooks/claude/on-tool-use.sh \
+    /home/vscode/.claude/hooks/on-tool-use
+COPY --chmod=755 --chown=vscode:vscode hooks/claude/on-message.sh \
+    /home/vscode/.claude/hooks/on-message
+COPY --chmod=755 --chown=vscode:vscode hooks/claude/on-thinking.sh \
+    /home/vscode/.claude/hooks/on-thinking
+
+COPY --chmod=755 --chown=vscode:vscode hooks/codex/on-tool-use.sh \
+    /home/vscode/.codex/hooks/on-tool-use
+COPY --chmod=755 --chown=vscode:vscode hooks/codex/on-message.sh \
+    /home/vscode/.codex/hooks/on-message
+COPY --chmod=755 --chown=vscode:vscode hooks/codex/on-thinking.sh \
+    /home/vscode/.codex/hooks/on-thinking
 
 # ─── 4. Credential bridges ───────────────────────────────────────────────────
 # Per spec §"Credential Propagation Framework": ENV pass-through is
