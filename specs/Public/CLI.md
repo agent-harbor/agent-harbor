@@ -2996,11 +2996,29 @@ OPTIONS (server identity — fleet QUIC TLS)
                               service. Values: `dev` (self-signed +
                               ephemeral CA — default), `files`, `spiffe`.
   --server-cert <PATH>        [files] PEM server certificate.
-                              Requires --server-key.
+                              Requires --server-key. SC22 D2: may be
+                              omitted when --server-ca-cert is set,
+                              in which case the fleet QUIC leaf is
+                              minted fresh from the shared CA.
   --server-key <PATH>         [files] PEM private key.
                               Requires --server-cert.
   --server-ca <PATH>          [files] PEM CA bundle to verify enrolled
                               executors against.
+  --server-ca-cert <PATH>     SC22 D2: PEM-encoded CA certificate used
+                              to sign SVIDs handed out via
+                              `POST /api/v1/executors/enroll`. Honored
+                              in `files` and `spiffe` modes; ignored
+                              in `dev`. When set together with
+                              `--server-ca-key`, the in-process
+                              SvidIssuer + the fleet QUIC leaf cert
+                              both chain to THIS CA, so the
+                              enrolled-executor SVID and the QUIC
+                              server cert share a trust root without
+                              operator-managed PEM rotation between
+                              the two subsystems.
+  --server-ca-key <PATH>      [files|spiffe] PEM-encoded private key
+                              matching `--server-ca-cert`. Required
+                              when `--server-ca-cert` is set.
   --server-spiffe-socket <PATH>
                               [spiffe] Path to the SPIFFE Workload API
                               Unix socket.

@@ -267,6 +267,10 @@ piper = "0.2"
 # fixture's DKIM signer (matches the unit-test dev-dep on
 # ah-bot-manager).
 rsa = { version = "0.9", features = ["pem"] }
+# SC22 D2: `from_pem_materials` round-trip test decodes the CA cert
+# PEM via rustls-pemfile so it can compare SubjectPublicKeyInfo across
+# the donor + reconstructed issuers.
+rustls-pemfile = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = "3"
 # Email-Channel M1: slog Logger required by cfdkim's signer API.

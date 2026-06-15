@@ -85,6 +85,46 @@ impl SvidIssuer {
         }
     }
 
+    /// SC22 D2: construct an issuer that signs leaf SVIDs from an
+    /// operator-supplied CA cert + key.
+    ///
+    /// Used when `ah server start --server-identity files` is invoked
+    /// with `--server-ca-cert` / `--server-ca-key`: the REST stack
+    /// (`/api/v1/executors/enroll`) hands out leaf SVIDs chained to
+    /// THIS CA, and the fleet QUIC listener's own leaf cert also
+    /// chains to it — so the in-VM enrollment daemon's SVID
+    /// successfully validates against the QUIC server's cert and
+    /// vice-versa, without operator-managed PEM rotation between the
+    /// two subsystems.
+    ///
+    /// `ca_cert_pem` and `ca_key_pem` are the in-memory contents of
+    /// the PEM files; the caller is responsible for reading them off
+    /// disk (so this constructor is unit-testable without filesystem
+    /// I/O).
+    pub fn from_pem_materials(ca_cert_pem: &str, ca_key_pem: &str) -> Result<Self> {
+        // rcgen's `CertificateParams::from_ca_cert_pem` reconstructs
+        // the CA parameters from a PEM cert; combined with the
+        // parsed keypair we can re-sign new leafs against the same
+        // CA serial space.
+        let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)
+            .context("parse operator CA cert PEM")?;
+        let ca_key = KeyPair::from_pem(ca_key_pem).context("parse operator CA key PEM")?;
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .context("reconstruct operator CA certificate from PEM")?;
+        // Re-emit the cert PEM so downstream consumers always see a
+        // canonical form (rcgen re-serializes its parsed view; this
+        // matters when the operator's PEM came from a different CA
+        // generator with cosmetic differences such as line wrapping).
+        let ca_cert_pem_canonical = ca_cert.pem();
+        Ok(Self {
+            ca_cert: Arc::new(ca_cert),
+            ca_key: Arc::new(ca_key),
+            ca_cert_pem: ca_cert_pem_canonical,
+            next_serial: Mutex::new(1),
+        })
+    }
+
     /// Issue a leaf SVID with the given SPIFFE-URI SAN, valid for
     /// `ttl_secs` seconds from now.
     pub fn issue_leaf(
@@ -210,5 +250,75 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         assert!(svid.not_after_unix > now);
         assert!(svid.not_after_unix <= now + 3600 + 30); // tolerate small skew
+    }
+
+    /// SC22 D2: `from_pem_materials` reconstructs an issuer that
+    /// signs leafs chaining back to the supplied CA. Two issuers
+    /// constructed from the SAME PEMs sign leafs with the SAME CA
+    /// public key, so the REST `/enroll` endpoint and the fleet QUIC
+    /// leaf cert (both anchoring to the issuer) share a trust root.
+    #[test]
+    fn from_pem_materials_round_trips_ca_identity() {
+        use rustls_pemfile::certs;
+        use x509_parser::prelude::*;
+
+        // Use a freshly-minted self-signed CA as our "operator-
+        // supplied" materials. This stands in for an operator running
+        // `openssl req -x509 -newkey rsa:4096 -keyout ca.key -out ca.pem`.
+        let donor = SvidIssuer::new_self_signed_ca("Operator CA");
+        let donor_cert_pem = donor.ca_cert_pem.clone();
+        // We don't expose the CA private key out of `SvidIssuer` for
+        // safety reasons; serialise it via rcgen directly for the
+        // test fixture.
+        let donor_key_pem = donor.ca_key.serialize_pem();
+
+        let rebuilt = SvidIssuer::from_pem_materials(&donor_cert_pem, &donor_key_pem)
+            .expect("reconstruct issuer from PEMs");
+
+        // Issue a leaf from the rebuilt issuer and confirm the
+        // emitted CA cert PEM still references the same CA (the
+        // `ca_cert_pem` field on `IssuedSvid` is what downstream
+        // consumers stash into their trust bundles).
+        let svid = rebuilt.issue_leaf("spiffe://ah.local/x", &[], 60).expect("issue");
+
+        // Parse both CA certs and confirm they share the same
+        // SubjectPublicKeyInfo — that's the load-bearing invariant
+        // for "chains to the same CA". Comparing the full DER would
+        // be too strict (rcgen re-serialises Identifying fields).
+        let donor_der: Vec<u8> = certs(&mut donor_cert_pem.as_bytes())
+            .next()
+            .expect("donor PEM has at least one cert")
+            .expect("donor PEM decode")
+            .as_ref()
+            .to_vec();
+        let rebuilt_der: Vec<u8> = certs(&mut svid.ca_cert_pem.as_bytes())
+            .next()
+            .expect("rebuilt PEM has at least one cert")
+            .expect("rebuilt PEM decode")
+            .as_ref()
+            .to_vec();
+        let (_, donor_x) = X509Certificate::from_der(&donor_der).expect("donor X509");
+        let (_, rebuilt_x) = X509Certificate::from_der(&rebuilt_der).expect("rebuilt X509");
+        assert_eq!(
+            donor_x.subject_pki.subject_public_key.data,
+            rebuilt_x.subject_pki.subject_public_key.data,
+            "rebuilt issuer must emit the same CA public key"
+        );
+    }
+
+    /// SC22 D2: garbage in → clean error out (no panics on malformed
+    /// PEM).
+    #[test]
+    fn from_pem_materials_rejects_malformed_input() {
+        let res = SvidIssuer::from_pem_materials("not a pem", "also not a pem");
+        let err = match res {
+            Ok(_) => panic!("expected error on malformed PEM"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("CA") || msg.to_lowercase().contains("parse"),
+            "expected a parse-CA-cert error, got: {msg}"
+        );
     }
 }

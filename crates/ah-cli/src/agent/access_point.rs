@@ -1272,6 +1272,23 @@ pub struct FleetServerIdentityArgs {
     #[arg(long = "server-ca")]
     pub server_ca: Option<PathBuf>,
 
+    /// SC22 D2: PEM-encoded CA certificate used to mint SVIDs handed
+    /// out via `POST /api/v1/executors/enroll`. When set together with
+    /// `--server-ca-key`, the in-process SvidIssuer is constructed
+    /// from these PEMs instead of a fresh self-signed CA. The fleet
+    /// QUIC leaf cert then chains to THIS CA, so an enrolled
+    /// executor's SVID and the QUIC server's cert share a trust root
+    /// without operator-managed PEM rotation between subsystems.
+    /// Honored in `files` and `spiffe` modes; ignored in `dev` mode
+    /// (which derives an ephemeral CA per process).
+    #[arg(long = "server-ca-cert")]
+    pub server_ca_cert: Option<PathBuf>,
+
+    /// SC22 D2: PEM-encoded private key matching `--server-ca-cert`.
+    /// Required when `--server-ca-cert` is set.
+    #[arg(long = "server-ca-key", requires = "server_ca_cert")]
+    pub server_ca_key: Option<PathBuf>,
+
     /// Path to the SPIFFE Workload API Unix socket (spiffe mode).
     #[arg(long = "server-spiffe-socket")]
     pub spiffe_socket: Option<PathBuf>,
@@ -1568,10 +1585,17 @@ impl AccessPointArgs {
             // receive a clone of this Arc so any leaf SVID handed out
             // through `POST /api/v1/executors/enroll` chains back to a
             // CA the fleet QUIC verifier trusts.
+            //
+            // SC22 D2: when the operator passes `--server-ca-cert` +
+            // `--server-ca-key`, use those PEMs as the CA materials
+            // instead of minting a fresh self-signed CA on each
+            // process start. The `dev` identity mode keeps the
+            // ephemeral CA (it's the documented default); `files` and
+            // `spiffe` modes honor the override so the REST-stack-
+            // minted SVIDs share a trust root with the operator-
+            // supplied fleet QUIC leaf cert.
             let shared_svid_issuer = std::sync::Arc::new(
-                ah_rest_server::enrollment::svid::SvidIssuer::new_self_signed_ca(
-                    "AH Server Start Shared CA",
-                ),
+                self.build_shared_svid_issuer().await.context("construct shared SvidIssuer")?,
             );
 
             // SC3 / LR4: construct the ExecutorPresenceRegistry once and
@@ -2113,6 +2137,75 @@ impl AccessPointArgs {
         }
     }
 
+    /// SC22 D2: construct the in-process SVID issuer that BOTH the
+    /// REST `/api/v1/executors/enroll` endpoint and the fleet QUIC
+    /// listener anchor against.
+    ///
+    /// Mode mapping:
+    ///
+    /// - `dev`: always a fresh self-signed CA generated at process
+    ///   start. Documented and intentional — `dev` is for loopback
+    ///   workstation use.
+    /// - `files`: when `--server-ca-cert` + `--server-ca-key` are set,
+    ///   load those PEMs into the issuer so leaf SVIDs chain to the
+    ///   operator-managed CA. When unset, fall back to a self-signed
+    ///   CA (legacy behavior).
+    /// - `spiffe`: when `--server-ca-cert` + `--server-ca-key` are
+    ///   set, honor them too — this is the documented path for
+    ///   operators who run SPIRE for the FLEET QUIC leaf but want a
+    ///   distinct (offline) CA for the in-process SVID issuance. When
+    ///   unset, fall back to a self-signed CA; reusing the SPIRE
+    ///   workload-API bundle as a runtime trust root is a follow-up
+    ///   (the SPIRE Workload API exposes a `FetchX509Bundles` RPC
+    ///   that would land the CA cert without supplying a key, which
+    ///   is sufficient for the issuer's VERIFICATION path but not its
+    ///   SIGNING path — that's why SPIFFE mode still needs explicit
+    ///   `--server-ca-*` flags today).
+    async fn build_shared_svid_issuer(
+        &self,
+    ) -> Result<ah_rest_server::enrollment::svid::SvidIssuer> {
+        use ah_rest_server::enrollment::svid::SvidIssuer;
+
+        match self.fleet_identity.mode {
+            FleetServerIdentityMode::Dev => Ok(SvidIssuer::new_self_signed_ca(
+                "AH Server Start Shared CA (dev)",
+            )),
+            FleetServerIdentityMode::Files | FleetServerIdentityMode::Spiffe => {
+                match (
+                    self.fleet_identity.server_ca_cert.as_ref(),
+                    self.fleet_identity.server_ca_key.as_ref(),
+                ) {
+                    (Some(cert_path), Some(key_path)) => {
+                        let cert_pem =
+                            tokio::fs::read_to_string(cert_path).await.with_context(|| {
+                                format!("read --server-ca-cert {}", cert_path.display())
+                            })?;
+                        let key_pem =
+                            tokio::fs::read_to_string(key_path).await.with_context(|| {
+                                format!("read --server-ca-key {}", key_path.display())
+                            })?;
+                        info!(
+                            ca_cert = %cert_path.display(),
+                            "SC22 D2: shared SvidIssuer using operator-supplied CA materials"
+                        );
+                        SvidIssuer::from_pem_materials(&cert_pem, &key_pem)
+                    }
+                    (None, None) => {
+                        // Backwards-compatible default for operators who
+                        // haven't migrated to the SC22 flags yet.
+                        info!(
+                            "SC22 D2: --server-ca-cert/--server-ca-key not provided; \
+                             falling back to ephemeral self-signed CA. Pass both to share \
+                             the CA across REST + fleet QUIC + executor enrollments."
+                        );
+                        Ok(SvidIssuer::new_self_signed_ca("AH Server Start Shared CA"))
+                    }
+                    _ => bail!("--server-ca-cert and --server-ca-key must be supplied together"),
+                }
+            }
+        }
+    }
+
     async fn build_server_tls(
         &self,
         shared_svid_issuer: Option<Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
@@ -2148,6 +2241,35 @@ impl AccessPointArgs {
                 })
             }
             FleetServerIdentityMode::Files => {
+                // SC22 D2: when the operator supplies the shared CA
+                // materials (--server-ca-cert / --server-ca-key) AND
+                // omits --server-cert / --server-key, mint a fresh
+                // fleet QUIC leaf from the same SvidIssuer the REST
+                // stack will use. This matches the `dev` mode's
+                // "leaf chains to the shared issuer" topology with
+                // operator-managed CA material.
+                let has_explicit_leaf = self.fleet_identity.server_cert.is_some();
+                if !has_explicit_leaf
+                    && self.fleet_identity.server_ca_cert.is_some()
+                    && self.fleet_identity.server_ca_key.is_some()
+                {
+                    if let Some(issuer) = shared_svid_issuer.as_ref() {
+                        let server_tls = build_server_tls_from_shared_issuer_inner(
+                            issuer,
+                            fleet_listen_addr,
+                            &peer_policy,
+                        )
+                        .context(
+                            "SC22 D2: derive fleet QUIC leaf from --server-ca-cert/--server-ca-key",
+                        )?;
+                        return Ok(server_tls);
+                    }
+                    bail!(
+                        "SC22 D2: --server-ca-cert/--server-ca-key supplied without an active \
+                         shared SvidIssuer (this is an internal wiring bug — please report)"
+                    );
+                }
+
                 let cert_path = self
                     .fleet_identity
                     .server_cert
@@ -4076,6 +4198,8 @@ mod tests {
                 server_cert: None,
                 server_key: None,
                 server_ca: None,
+                server_ca_cert: None,
+                server_ca_key: None,
                 spiffe_socket: None,
                 spiffe_server_id: None,
             },
@@ -4113,6 +4237,8 @@ mod tests {
                 server_cert: None,
                 server_key: None,
                 server_ca: None,
+                server_ca_cert: None,
+                server_ca_key: None,
                 spiffe_socket: None,
                 spiffe_server_id: None,
             },
