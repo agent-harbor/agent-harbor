@@ -1517,14 +1517,58 @@ impl GenericLocalTaskManager {
         Self::new_with_snapshot_provider(config, tui_user_shell, None).await
     }
 
+    /// SC23 B1: create a manager whose backing SQLite database lives at
+    /// the caller-supplied URL.
+    ///
+    /// Tests use this to point each test at a per-test tempdir so
+    /// parallel runs don't race on the shared `Database::open_default`
+    /// file (which `serde::with_path` resolves under `$AH_HOME` or
+    /// `$XDG_DATA_HOME`, both of which are process-global). Production
+    /// continues to use [`Self::new`] which calls
+    /// `DatabaseManager::new()` → `Database::open_default`.
+    ///
+    /// The `db_url` is passed through `DatabaseManager::with_path`,
+    /// which accepts both `sqlite:<absolute-path>` and bare paths the
+    /// sqlx driver will normalise.
+    pub async fn new_with_db_path(
+        config: crate::AgentExecutionConfig,
+        tui_user_shell: Option<String>,
+        db_url: &str,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_snapshot_provider_and_db_path(config, tui_user_shell, None, Some(db_url))
+            .await
+    }
+
     /// Create a new local task manager with an optional snapshot provider for COW isolation.
     pub async fn new_with_snapshot_provider(
         config: crate::AgentExecutionConfig,
         tui_user_shell: Option<String>,
         snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_snapshot_provider_and_db_path(
+            config,
+            tui_user_shell,
+            snapshot_provider,
+            None,
+        )
+        .await
+    }
+
+    /// SC23 B1: combined constructor — snapshot provider + db_url
+    /// override. Factored out so the two public entry points
+    /// (`new_with_snapshot_provider`, `new_with_db_path`) share a
+    /// single body.
+    async fn new_with_snapshot_provider_and_db_path(
+        config: crate::AgentExecutionConfig,
+        tui_user_shell: Option<String>,
+        snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
+        db_url: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
-        let db_manager = DatabaseManager::new().await?;
+        let db_manager = match db_url {
+            Some(url) => DatabaseManager::with_path(url).await?,
+            None => DatabaseManager::new().await?,
+        };
         let task_manager_socket_path = unique_task_manager_socket_path();
         let shared_listener = Arc::new(TokioMutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));

@@ -45,6 +45,30 @@ struct ServerHarness {
     _tmp: tempfile::TempDir,
 }
 
+/// SC23 B1: build a per-test `GenericLocalTaskManager` whose SQLite
+/// database lives inside a fresh tempdir, so two tests running in
+/// parallel never race on the process-global default DB path.
+///
+/// The returned `TempDir` MUST outlive the manager; tests bind it to
+/// `_db_tmp` so the directory survives until the test returns.
+async fn fresh_task_manager() -> (Arc<GenericLocalTaskManager>, tempfile::TempDir) {
+    let db_tmp = tempfile::tempdir().expect("db tmpdir");
+    let db_path = db_tmp.path().join("state.db");
+    let url = format!("sqlite:{}", db_path.display());
+    let tm = GenericLocalTaskManager::new_with_db_path(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+        &url,
+    )
+    .await
+    .expect("create LocalTaskManager with per-test db");
+    (Arc::new(tm), db_tmp)
+}
+
 async fn spawn_server<TM: TaskManager + 'static>(tm: Arc<TM>) -> ServerHarness {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let socket_path = tmp.path().join("daemon.sock");
@@ -107,17 +131,7 @@ fn build_launch_params(task_id: &str, repo: &str, branch: &str) -> TaskLaunchPar
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn launch_task_round_trip_through_rpc() {
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
@@ -285,17 +299,7 @@ async fn task_events_subscription_yields_events() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn register_external_session_round_trip_through_rpc() {
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
@@ -384,17 +388,7 @@ async fn unimplemented_error_decodes_without_panic() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn prepare_session_round_trip_through_rpc() {
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
@@ -463,17 +457,7 @@ async fn prepare_session_round_trip_through_rpc() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn launch_commands_round_trip_through_rpc() {
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
@@ -507,17 +491,7 @@ async fn launch_commands_round_trip_through_rpc() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn cleanup_arena_workspace_round_trip_through_rpc() {
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
@@ -637,17 +611,7 @@ async fn task_status_watcher_synthesizes_from_status_events() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn description_is_static_string() {
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
