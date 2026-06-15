@@ -231,7 +231,7 @@ mod tests {
         let m = read_ini_section(tmp.path(), "default").unwrap();
         assert_eq!(m.get("key_id"), Some(&"AKIA".to_string()));
         assert_eq!(m.get("secret"), Some(&"xxx".to_string()));
-        assert!(m.get("bbb").is_none());
+        assert!(!m.contains_key("bbb"));
     }
 
     #[test]

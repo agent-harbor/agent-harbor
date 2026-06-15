@@ -80,7 +80,20 @@ RUN mkdir -p \
     /home/vscode/.config/gh \
     /home/vscode/.ssh
 
-# ─── 5. Entrypoint inherited from Layer-2 ───────────────────────────────────
+# ─── 5. SC17: MITM CA + trace shim inherited from Layer-2 ───────────────────
+# Both the MITM dev CA (/usr/local/share/ca-certificates/ah-mitm-dev.crt
+# + /etc/ssl/certs/ca-certificates.crt) and the canonical trace-shim
+# location (/usr/local/lib/ah-trace-shim.so) come from the Nix base via
+# its install-ah-mitm-ca.sh + install-ah-trace-shim.sh stages. We do
+# NOT need to re-run those scripts here — `update-ca-certificates`
+# already ran on Layer-2 and the shim path is layer-cache-stable.
+#
+# If a project image wants a fresher shim than the one in the base
+# layer (e.g. a debug build with extra logging), it can re-COPY a
+# replacement binary on top of /usr/local/lib/ah-trace-shim.so in its
+# own stage — the recorder probes a fixed path, not a checksum.
+
+# ─── 6. Entrypoint inherited from Layer-2 ───────────────────────────────────
 # The Nix base already declares tini + ah-container-entrypoint.sh as
 # ENTRYPOINT; we do not need to redeclare it. Downstream Layer-3 / Layer-4
 # images inherit it identically.

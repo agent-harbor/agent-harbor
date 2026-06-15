@@ -1254,6 +1254,76 @@
    public-cloud wiremock scenarios (AWS / GCP / Hetzner) as the
    minimum that closes the SC8–SC14 validation loop.
 
+** SC17: In-VM MITM LLM proxy + command-trace shim (skeleton)
+
+   *Status*: shipped (skeleton) — see commits
+   =feat(packaging/devcontainers,scripts/dev-vm): SC17 — bake MITM
+   CA + trace-shim into Linux + macOS base images=,
+   =feat(ah-recorder): SC17 — PassthroughRecorder spawns MITM proxy
+   + injects LD_PRELOAD/DYLD_INSERT_LIBRARIES=,
+   =feat(ah-cli): SC17 — InVmLocalServices wires MITM proxy + shim
+   into PassthroughRecorder=, and
+   =docs(specs): SC17 — flip MITM + trace-shim deferrals to shipped=
+   in the branch history.
+
+   Closes the two SC8 deferrals flagged in
+   =specs/Public/SC8-In-VM-Recording.md= §"Failure modes & gaps":
+   the in-VM recording stack now bakes the MITM dev CA + the
+   command-trace shim into the project image, and the
+   =PassthroughRecorderConfig= surface gained =mitm_proxy_listen=,
+   =mitm_proxy_env=, and =trace_shim_path= so =InVmLocalServices=
+   can hand the recorder a fully-configured agent environment at
+   spawn time.
+
+   *Deliverables (landed)*:
+
+   - =packaging/devcontainers/nix-base/scripts/install-ah-mitm-ca.sh=
+     + =install-ah-trace-shim.sh= + Dockerfile wiring: writes the dev
+     CA to =/usr/local/share/ca-certificates/ah-mitm-dev.crt= +
+     =/etc/ssl/certs/ca-certificates.crt= (via
+     =update-ca-certificates=) and the shim to
+     =/usr/local/lib/ah-trace-shim.so=. Operators override via
+     =--build-arg AH_MITM_CA_PEM_PATH=...= /
+     =AH_TRACE_SHIM_PATH=...=.
+   - =scripts/dev-vm/build-tart-image.sh=: new =--mitm-ca-cert= /
+     =--trace-shim= flags do the macOS equivalent — adds the cert to
+     =System.keychain= via =security add-trusted-cert -d -r trustRoot=,
+     installs the dylib at =/usr/local/lib/ah-trace-shim.dylib=,
+     writes the same =/usr/local/share/ah-mitm/ca.{pem,fingerprint}=
+     markers the Linux path produces.
+   - =crates/ah-recorder/src/passthrough_recorder.rs=: new config
+     fields plus =default_mitm_proxy_env(SocketAddr)= +
+     =compose_recorder_env(&config)= helpers; both PTY (Unix) and
+     piped (Windows) backends now overlay the merged env on the
+     baseline before handing to portable-pty / std::process::Command.
+   - =crates/ah-cli/src/server/in_vm_local_services.rs=:
+     =probe_trace_shim()= + =probe_mitm_ca()= + =allocate_mitm_proxy_
+     addr()= helpers; populates =mitm_proxy_env= with provider base
+     URLs *plus* the Node/curl/Codex CA env vars; emits structured
+     warn lines when the image bake is missing.
+
+   *Out of scope / follow-up*:
+
+   - The actual MITM proxy startup using
+     =llm-api-proxy::mitm::TlsMitmProxy= is gated behind an opt-in
+     =AH_IN_VM_MITM_ENABLE=1= env var. Without the opt-in, the
+     env-var injection is computed but not handed to the recorder —
+     the agent would otherwise TLS-fail against a non-existent
+     listener. The body commit will start the proxy task inside the
+     recorder thread and tear it down on agent exit, using a per-
+     session CA private key the recorder mints in-memory.
+   - A full CA-fingerprint audit (read
+     =/usr/local/share/ah-mitm/ca.fingerprint=, hash the cert from
+     =/etc/ssl/certs/ca-certificates.crt=, compare) is left to the
+     same follow-up — today the recorder only confirms both files
+     exist before activating the MITM path.
+
+   *Failure mode*: when the image bake is missing the CA marker or
+   the shim binary, the recorder logs a structured =warn= line and
+   continues with PTY-only recording. The SC8 SSE / AHR upload paths
+   are unaffected; only =LlmRequest= + =CommandExecuted= AHR events
+   go missing.
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
@@ -1335,6 +1405,14 @@
   | SC15      | scenario_kubevirt_real                          | tests/sc15-incus/scenarios/kubevirt-real.sh                            | ships; runs in CI iff /dev/kvm present          |
   | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; runs in CI nightly + on run-sc15-e2e PRs |
   | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; runs in CI iff docker in ah-host         |
+  | SC17      | default_mitm_proxy_env_covers_known_providers   | crates/ah-recorder/src/passthrough_recorder.rs                         | passing             |
+  | SC17      | compose_recorder_env_overlays_proxy_env_on_baseline | crates/ah-recorder/src/passthrough_recorder.rs                     | passing             |
+  | SC17      | compose_recorder_env_prepends_trace_shim_to_existing_loader_var | crates/ah-recorder/src/passthrough_recorder.rs         | passing             |
+  | SC17      | compose_recorder_env_sets_trace_shim_when_loader_var_absent | crates/ah-recorder/src/passthrough_recorder.rs             | passing             |
+  | SC17      | allocate_mitm_proxy_addr_returns_loopback_with_assigned_port | crates/ah-cli/src/server/in_vm_local_services.rs          | passing             |
+  | SC17      | probe_trace_shim_does_not_panic                 | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
+  | SC17      | probe_mitm_ca_does_not_panic                    | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
+  | SC17      | allocate_addr_feeds_recorder_proxy_env_helper   | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
 
 * Open questions
 

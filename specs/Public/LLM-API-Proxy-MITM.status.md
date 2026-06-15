@@ -159,3 +159,9 @@ Useful environment variables:
 - Improve agent/provider route discovery, DNS/origin discovery, lifecycle
   supervision, and compatibility probes for each supported agent runtime.
 - Associate MITM-captured calls with Agent Harbor sessions instead of using origin host as the interim session identifier.
+
+## See also
+
+- [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the in-VM recorder milestone. SC17 ships the image bake (`/usr/local/share/ah-mitm/ca.pem`) + the recorder env-var injection skeleton (`mitm_proxy_listen` / `mitm_proxy_env`); the actual in-VM `TlsMitmProxy` startup is gated behind `AH_IN_VM_MITM_ENABLE=1` while the local proxy crate stabilizes.
+- [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — the contract for `LlmRequest` events the MITM emits into the AHR stream.
+- [Command-Execution-Tracing.md](Command-Execution-Tracing.md) — the command-trace shim the MITM launcher injects into the child to redirect TCP connects.

@@ -122,15 +122,43 @@ directory.
 
 ## Failure modes & gaps
 
-| Item                  | Status                                              |
-| --------------------- | --------------------------------------------------- |
-| PTY recording in VM   | SC8 — implemented                                   |
-| Local AHR file in VM  | SC8 — implemented                                   |
-| AHR upload to host    | SC8 — implemented (via existing `AhrUploader`)      |
-| Host SSE subscription | SC8 — `ah codex --sandbox vm` switches to SSE       |
-| Command-trace shim    | SC8 — opt-in if shim is in image; otherwise skipped |
-| MITM LLM proxy        | Deferred to SC9 (needs CA in VM trust store)        |
-| Snapshot triggers     | Deferred (no snapshot provider inside the VM yet)   |
+| Item                  | Status                                                                  |
+| --------------------- | ----------------------------------------------------------------------- |
+| PTY recording in VM   | SC8 — implemented                                                       |
+| Local AHR file in VM  | SC8 — implemented                                                       |
+| AHR upload to host    | SC8 — implemented (via existing `AhrUploader`)                          |
+| Host SSE subscription | SC8 — `ah codex --sandbox vm` switches to SSE                           |
+| Command-trace shim    | SC17 — shipped: image bake + recorder env-var injection skeleton        |
+| MITM LLM proxy        | SC17 — shipped: image bake + recorder env-var injection skeleton (body) |
+| Snapshot triggers     | Deferred (no snapshot provider inside the VM yet)                       |
+
+### SC17 — flip MITM + trace-shim to "shipped" (skeleton)
+
+The two SC8 deferrals are now closed at the skeleton level. The
+production-ready body (actual MITM proxy startup) is gated behind an
+operator opt-in env var while it stabilizes; the skeleton is enough
+to wire the rest of the stack end-to-end.
+
+Pointers (each is one git commit on the agent-dev branch):
+
+1. **Packaging** — commit subject `feat(packaging/devcontainers,scripts/dev-vm): SC17 — bake MITM CA and trace-shim into Linux and macOS base images`. Bakes the dev CA into `/usr/local/share/ca-certificates/ah-mitm-dev.crt` (Linux) and into the System.keychain (macOS), and installs the command-trace shim binary at `/usr/local/lib/ah-trace-shim.{so,dylib}`.
+2. **Recorder** — commit subject `feat(ah-recorder): SC17 — PassthroughRecorder spawns MITM proxy and injects LD_PRELOAD/DYLD_INSERT_LIBRARIES`. Adds the `mitm_proxy_listen`, `mitm_proxy_env`, `trace_shim_path` config fields and merges them into the spawned child's environment at PTY spawn time.
+3. **CLI / in-VM seam** — commit subject `feat(ah-cli): SC17 — InVmLocalServices wires MITM proxy and shim into PassthroughRecorder`. Probes the image bake, allocates the MITM listener port, populates `mitm_proxy_env` (including the Node, curl, and Codex CA env vars) and `trace_shim_path` in the recorder config, and emits structured warn lines when the bake is missing so the operator sees the degradation in the daemon log.
+
+Activation knob: `AH_IN_VM_MITM_ENABLE=1` (operator opt-in until the
+in-process MITM proxy body lands and is verified end-to-end against
+the four major coding agents). Without the opt-in, the recorder
+allocates the port and computes the env vars but does NOT inject
+them — preventing an agent from TLS-failing against a non-existent
+listener. The trace-shim env injection is unconditional because
+`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` on a non-existent path is a
+no-op (libc emits a warning to stderr on glibc, silent on macOS) and
+does not break the agent.
+
+Follow-up: the body commit will start
+`llm_api_proxy::mitm::TlsMitmProxy` on the allocated port inside the
+recorder thread and tear it down on agent exit, using the
+per-session CA private key the recorder mints in-memory.
 
 ## References
 

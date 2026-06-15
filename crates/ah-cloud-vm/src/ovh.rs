@@ -354,7 +354,7 @@ mod tests {
             captured[0].headers.get("x-ovh-application").map(String::as_str),
             Some("appkey-test")
         );
-        assert!(captured[0].headers.get("x-ovh-signature").is_some());
+        assert!(captured[0].headers.contains_key("x-ovh-signature"));
         // user_data is base64.
         let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
         let user_data = body["userData"].as_str().unwrap();

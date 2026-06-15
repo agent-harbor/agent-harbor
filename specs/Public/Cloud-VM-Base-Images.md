@@ -277,7 +277,8 @@ Live-cloud round-trip tests against real AWS / GCP / Azure / OCI /
 Hetzner / DO / OVH accounts are gated behind per-cloud
 `live-<cloud>` cargo features and remain out of scope. The
 **equivalent end-to-end validation** for SC13 + SC14 ships as the
-SC15 NixOS-in-Incus harness (`tests/sc15-incus/`): each public-cloud
+[SC15 NixOS-in-Incus harness](SC15-NixOS-Incus-E2E.md)
+(`tests/sc15-incus/`): each public-cloud
 adapter is driven against a wiremock instance running inside the
 `mock-cloud` NixOS container, and the SC14 K8s + Nomad adapters
 are driven against real k3s (+ KubeVirt operator) and a real
@@ -328,7 +329,7 @@ Each SC14 adapter is exercised by the same in-process
 end-to-end shape verification at the CLI integration boundary.
 
 Live-cluster round-trip tests (real k3s + KubeVirt; real Nomad
-agent) land in the SC15 NixOS-in-Incus harness.
+agent) land in the [SC15 NixOS-in-Incus harness](SC15-NixOS-Incus-E2E.md).
 
 ## 5. The `build_image` op contract
 

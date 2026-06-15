@@ -115,6 +115,31 @@ RUN mkdir -p \
 # have to redeclare it.
 USER root
 COPY --chmod=755 scripts/ah-container-entrypoint.sh /usr/local/bin/ah-container-entrypoint.sh
+
+# ─── 6a. SC17: MITM dev CA + command-trace shim ─────────────────────────────
+# Bake the Agent Harbor MITM dev CA into the guest trust store so the
+# in-VM PassthroughRecorder can redirect the agent's HTTPS LLM API calls
+# through a local MITM proxy without trust errors. The matching CA
+# private key is generated PER SESSION inside the recorder process; only
+# the public cert lives in the image. See
+# packaging/devcontainers/nix-base/scripts/install-ah-mitm-ca.sh for the
+# rationale.
+#
+# Operator override: pass `--build-arg AH_MITM_CA_PEM_PATH=...` to bake
+# your own CA cert instead of the placeholder.
+ARG AH_MITM_CA_PEM_PATH=""
+COPY --chmod=755 scripts/install-ah-mitm-ca.sh /usr/local/sbin/install-ah-mitm-ca.sh
+RUN AH_MITM_CA_PEM_PATH="${AH_MITM_CA_PEM_PATH}" /usr/local/sbin/install-ah-mitm-ca.sh
+
+# Install the command-trace shim at the canonical path the recorder
+# probes (LD_PRELOAD=/usr/local/lib/ah-trace-shim.so). Pass
+# `--build-arg AH_TRACE_SHIM_PATH=...` to inject a freshly-built shim;
+# otherwise the script leaves a SHIM_MISSING marker and the recorder
+# degrades to PTY-only recording.
+ARG AH_TRACE_SHIM_PATH=""
+COPY --chmod=755 scripts/install-ah-trace-shim.sh /usr/local/sbin/install-ah-trace-shim.sh
+RUN AH_TRACE_SHIM_PATH="${AH_TRACE_SHIM_PATH}" /usr/local/sbin/install-ah-trace-shim.sh
+
 USER vscode
 
 # ─── 7. Declared volumes ────────────────────────────────────────────────────

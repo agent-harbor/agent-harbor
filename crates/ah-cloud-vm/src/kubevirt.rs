@@ -277,9 +277,11 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
         bootstrap: &BootstrapPayload,
     ) -> Result<VmId, VmError> {
         // 1. Render the BI1 K8s Secret carrier (same as kube-pod).
-        let mut ctx = RenderContext::default();
-        ctx.k8s_namespace = Some(self.config.namespace.clone());
-        ctx.k8s_secret_name = Some(format!("ah-bootstrap-{}", bootstrap.vm_id));
+        let ctx = RenderContext {
+            k8s_namespace: Some(self.config.namespace.clone()),
+            k8s_secret_name: Some(format!("ah-bootstrap-{}", bootstrap.vm_id)),
+            ..RenderContext::default()
+        };
         let cp = choose_carrier(Platform::KubeVirt, bootstrap, &ctx)
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
         let (secret_name, base64_user_data) = match &cp.carrier {
