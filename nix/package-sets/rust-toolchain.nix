@@ -27,9 +27,16 @@
               "clippy"
               "rust-src"
             ];
-            targets = pkgs.lib.optionals (pkgs.stdenv.isDarwin && pkgs.stdenv.isAarch64) [
-              "x86_64-apple-darwin"
-            ];
+            targets =
+              pkgs.lib.optionals (pkgs.stdenv.isDarwin && pkgs.stdenv.isAarch64) [
+                "x86_64-apple-darwin"
+              ]
+              # SC24: aarch64-linux cross-compile lane for the SC15
+              # harness.  The harness boots NixOS aarch64 Incus
+              # instances and runs the `ah` binary produced by this
+              # target; see scripts/cross-compile/aarch64-linux.sh.
+              ++ pkgs.lib.optional pkgs.stdenv.isDarwin "aarch64-unknown-linux-gnu"
+              ++ pkgs.lib.optional pkgs.stdenv.isLinux "aarch64-unknown-linux-gnu";
           };
 
           # Nightly toolchain for rustdoc JSON generation (used by cargo-test-catalog)
