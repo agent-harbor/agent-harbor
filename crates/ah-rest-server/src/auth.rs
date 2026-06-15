@@ -104,6 +104,44 @@ impl AuthConfig {
         self.api_key.is_some() || self.jwt_secret.is_some()
     }
 
+    /// Emit a single startup log line summarising how the server will
+    /// authenticate inbound requests. Used by `ah server start` so
+    /// operators can immediately spot a deployment that silently
+    /// accepts unauthenticated traffic.
+    ///
+    /// Logs at WARN when `requires_auth()` is false (the "anyone can
+    /// reach this endpoint" mode), at INFO otherwise. This is purely
+    /// diagnostic; the middleware behaviour is unchanged.
+    ///
+    /// Cross-reference: SC20 audit doc §2.1 flags this surface as the
+    /// place where `--allow-unauthenticated`-style deployments need a
+    /// loud advertisement.
+    pub fn log_startup_summary(&self) {
+        if self.requires_auth() {
+            let mut modes = Vec::new();
+            if self.api_key.is_some() {
+                modes.push("api-key");
+            }
+            if self.jwt_secret.is_some() {
+                modes.push("jwt-hs256");
+            }
+            tracing::info!(
+                component = "ah-rest-server",
+                modes = ?modes,
+                issuers = ?self.jwt_issuers,
+                audiences = ?self.jwt_audiences,
+                "authentication enabled"
+            );
+        } else {
+            tracing::warn!(
+                component = "ah-rest-server",
+                "authentication NOT configured: REST endpoints accept unauthenticated requests. \
+                 Set --api-key or --jwt-secret to require authentication. \
+                 See specs/Public/Credentials-Integration-Audit.md §2.1."
+            );
+        }
+    }
+
     /// Validate API key authentication using constant-time comparison.
     ///
     /// Uses constant-time comparison to prevent timing attacks that could

@@ -376,6 +376,10 @@ impl Server {
             jwt_issuers: config.jwt_issuers.clone(),
             jwt_audiences: config.jwt_audiences.clone(),
         };
+        // SC20 §2.1: emit a startup log line documenting whether
+        // authentication is enabled or whether the server will
+        // silently accept unauthenticated requests.
+        auth_config.log_startup_summary();
 
         // Build tenant middleware config
         let tenant_config = TenantMiddlewareConfig {
