@@ -1142,6 +1142,64 @@
    in-process mock-server harness only. Real round-trips land in
    SC15's NixOS-in-Incus harness.
 
+** SC14: Kubernetes + Nomad VM orchestrators
+
+   *Status*: shipped — see commits =feat(ah-cloud-vm,ah-cli):
+   SC14 — Kubernetes + Nomad VM orchestrators= and
+   =feat(ah-cloud-vm): SC14 — KubeVirt VirtualMachineInstance
+   adapter= in the branch history.
+
+   Three orchestrator backends that consume the SC13 carrier
+   infrastructure and ship the cluster-native equivalents of the
+   SC10 devcontainer path + the SC7 VM path.
+
+   *Deliverables (landed)*:
+
+   - =crates/ah-cloud-vm/src/kubernetes.rs= — =KubernetesOrchestrator=
+     (id =kube-pod=). POSTs a =Secret= holding the base64
+     =BootstrapPayload= under the =bootstrap= key, then a =Pod= with
+     an init container that runs =ah server bootstrap-from-carrier=
+     reading =AH_BOOTSTRAP_PAYLOAD_BASE64= via =secretKeyRef=. Same
+     env-carrier shape SC10 uses for the devcontainer path.
+   - =crates/ah-cloud-vm/src/kubevirt.rs= — =KubeVirtOrchestrator=
+     (id =kubevirt=). POSTs a =Secret= holding the cloud-init blob
+     under =userdata=, then a =VirtualMachineInstance= under
+     =apis/kubevirt.io/v1= that references the secret via
+     =cloudInitNoCloud.userDataSecretRef=. The =containerDisk= source
+     is =ghcr.io/agent-harbor/cloud-vm-base-<arch>= per
+     Cloud-VM-Base-Images.md §4. This path produces a true
+     KVM-backed VM and is the one needed for trace-recording.
+   - =crates/ah-cloud-vm/src/nomad.rs= — =NomadOrchestrator= (id
+     =nomad-job=). POSTs to =/v1/jobs= with a Template stanza
+     embedding =AH_BOOTSTRAP_PAYLOAD_BASE64= as an env var. The
+     =docker= / =qemu= / =raw_exec= drivers are dispatched by
+     =NOMAD_DRIVER=.
+
+   - CLI wiring: =agent::start::create_vm_orchestrator= gains
+     =kube-pod=, =kubevirt=, and =nomad-job= branches reading
+     =KUBE_API_SERVER= / =KUBE_NAMESPACE= / =KUBE_TOKEN= and
+     =NOMAD_ADDR= / =NOMAD_TOKEN= / =NOMAD_DC= / =NOMAD_DRIVER=.
+     =vm_provisioning= + =vm_session_launcher= allow-lists extend
+     to include all three SC14 ids.
+
+   - Spec updates: =specs/Public/CLI.md= §"VM Sandbox" documents
+     the new orchestrator ids + env-var requirements;
+     =Cloud-VM-Base-Images.md= §4.1 flips the K8s + Nomad rows to
+     =shipped (SC14)= and adds a new §4.2 covering the three
+     adapter shapes.
+
+   - In-process integration test:
+     =crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs=
+     verifies each adapter's HTTP wire matches the documented BI1
+     contract (Secret/Pod, Secret/VMI, Job Template stanza).
+
+   *Failure mode / out-of-scope*: live-cluster verification (real
+   k3s + KubeVirt; real Nomad agent) is the SC15 harness's job.
+   SC14 ships the wire-shape contract under MockServer; the host's
+   bearer-token surface is the only auth surface today (server-
+   side IID verification for the workload identities clusters mint
+   is a follow-up CV milestone).
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
@@ -1201,6 +1259,21 @@
   | SC13      | enroll_gcp_iid_validates_against_signing_keys   | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
   | SC13      | enroll_azure_iid_validates_against_signing_keys | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
   | SC13      | enroll_unsupported_iid_returns_501              | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
+  | SC14      | kube_id_and_namespace                           | crates/ah-cloud-vm/src/kubernetes.rs                                   | passing             |
+  | SC14      | kube_create_vm_posts_secret_then_pod            | crates/ah-cloud-vm/src/kubernetes.rs                                   | passing             |
+  | SC14      | kube_delete_vm_deletes_pod_and_best_effort_secret | crates/ah-cloud-vm/src/kubernetes.rs                                 | passing             |
+  | SC14      | kubevirt_id_and_namespace                       | crates/ah-cloud-vm/src/kubevirt.rs                                     | passing             |
+  | SC14      | kubevirt_create_vm_posts_secret_then_vmi        | crates/ah-cloud-vm/src/kubevirt.rs                                     | passing             |
+  | SC14      | kubevirt_delete_vm_deletes_vmi_and_best_effort_secret | crates/ah-cloud-vm/src/kubevirt.rs                               | passing             |
+  | SC14      | kubevirt_stop_vm_falls_back_to_delete           | crates/ah-cloud-vm/src/kubevirt.rs                                     | passing             |
+  | SC14      | nomad_id_and_dc                                 | crates/ah-cloud-vm/src/nomad.rs                                        | passing             |
+  | SC14      | nomad_create_vm_registers_job_with_bootstrap_template | crates/ah-cloud-vm/src/nomad.rs                                  | passing             |
+  | SC14      | nomad_stop_vm_deletes_job_with_purge            | crates/ah-cloud-vm/src/nomad.rs                                        | passing             |
+  | SC14      | kube_pod_wire_shape_matches_sc14_bi1_contract   | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | kubevirt_wire_shape_matches_sc14_bi1_contract   | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | nomad_job_wire_shape_matches_sc14_bi1_contract  | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | sc14_orchestrator_ids_are_stable                | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | kube_pod_delete_is_idempotent_and_cleans_up_secret | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs               | passing             |
 
 * Open questions
 

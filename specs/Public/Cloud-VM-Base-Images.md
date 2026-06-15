@@ -243,18 +243,19 @@ time; the actual image-publishing pipeline (Packer templates, per-
 cloud upload scripts in `metacraft/ah-vm-image-templates/`) is still
 the Phase-2 CV15 deliverable.
 
-| Cloud        | Adapter source                           | `VmOrchestrator::id` | Status             |
-| ------------ | ---------------------------------------- | -------------------- | ------------------ |
-| AWS          | `crates/ah-cloud-vm/src/aws.rs`          | `aws-ec2`            | **shipped (SC13)** |
-| GCP          | `crates/ah-cloud-vm/src/gcp.rs`          | `gcp-compute`        | **shipped (SC13)** |
-| Azure        | `crates/ah-cloud-vm/src/azure.rs`        | `azure-vm`           | **shipped (SC13)** |
-| Oracle (OCI) | `crates/ah-cloud-vm/src/oci.rs`          | `oci-compute`        | **shipped (SC13)** |
-| Hetzner      | `crates/ah-cloud-vm/src/hetzner.rs`      | `hetzner-cloud`      | **shipped (SC13)** |
-| OVH          | `crates/ah-cloud-vm/src/ovh.rs`          | `ovh-cloud`          | **shipped (SC13)** |
-| DigitalOcean | `crates/ah-cloud-vm/src/digitalocean.rs` | `digitalocean`       | **shipped (SC13)** |
-| OpenStack    | `crates/ah-cloud-vm/src/openstack.rs`    | `openstack`          | **shipped (SC13)** |
-| Kubernetes   | (see SC14 — `kube` crate)                | `kube-pod`           | _planned (SC14)_   |
-| Nomad        | (see SC14 — `nomad` crate / `nomad` CLI) | `nomad-job`          | _planned (SC14)_   |
+| Cloud                 | Adapter source                           | `VmOrchestrator::id` | Status             |
+| --------------------- | ---------------------------------------- | -------------------- | ------------------ |
+| AWS                   | `crates/ah-cloud-vm/src/aws.rs`          | `aws-ec2`            | **shipped (SC13)** |
+| GCP                   | `crates/ah-cloud-vm/src/gcp.rs`          | `gcp-compute`        | **shipped (SC13)** |
+| Azure                 | `crates/ah-cloud-vm/src/azure.rs`        | `azure-vm`           | **shipped (SC13)** |
+| Oracle (OCI)          | `crates/ah-cloud-vm/src/oci.rs`          | `oci-compute`        | **shipped (SC13)** |
+| Hetzner               | `crates/ah-cloud-vm/src/hetzner.rs`      | `hetzner-cloud`      | **shipped (SC13)** |
+| OVH                   | `crates/ah-cloud-vm/src/ovh.rs`          | `ovh-cloud`          | **shipped (SC13)** |
+| DigitalOcean          | `crates/ah-cloud-vm/src/digitalocean.rs` | `digitalocean`       | **shipped (SC13)** |
+| OpenStack             | `crates/ah-cloud-vm/src/openstack.rs`    | `openstack`          | **shipped (SC13)** |
+| Kubernetes (Pod)      | `crates/ah-cloud-vm/src/kubernetes.rs`   | `kube-pod`           | **shipped (SC14)** |
+| Kubernetes (KubeVirt) | `crates/ah-cloud-vm/src/kubevirt.rs`     | `kubevirt`           | **shipped (SC14)** |
+| Nomad                 | `crates/ah-cloud-vm/src/nomad.rs`        | `nomad-job`          | **shipped (SC14)** |
 
 Each shipped adapter:
 
@@ -282,7 +283,46 @@ adapters + IID handlers`); the server-side `EnrollmentService` now
 carries `gcp_iid_verifier` and `azure_iid_verifier` `Arc<>`s in
 addition to `aws_iid_verifier`. The `iid_oci`,
 `k8s_projected_token`, and `nomad_workload_identity` methods still
-return `501 method_not_supported` (deferred to SC14).
+return `501 method_not_supported`; SC14 ships the K8s/KubeVirt/Nomad
+**create-VM** path via static bearer tokens (`KUBE_TOKEN`,
+`NOMAD_TOKEN`) while server-side IID verification for the workload
+identities those clusters mint is deferred to a follow-up CV
+milestone — the bootstrap carrier path is decoupled from the
+enrollment verifier, so the adapters work today against any
+cluster that accepts the bearer token configured on the host.
+
+### 4.2 SC14 adapter status
+
+SC14 adds three orchestrator backends that live next to the eight
+SC13 cloud adapters. Two of them target Kubernetes:
+
+- **`kube-pod`** (`crates/ah-cloud-vm/src/kubernetes.rs`) — posts
+  a plain `Pod` whose init container runs
+  `ah server bootstrap-from-carrier`, reading the BI1 payload from
+  a `Secret` mounted as the `AH_BOOTSTRAP_PAYLOAD_BASE64` env var
+  (same env carrier as the SC10 devcontainer path). This is the
+  cluster-native equivalent of running a devcontainer in a single
+  pod, useful for SC10-style workloads that don't need a true VM.
+- **`kubevirt`** (`crates/ah-cloud-vm/src/kubevirt.rs`) — posts a
+  `VirtualMachineInstance` under `apis/kubevirt.io/v1`. The
+  bootstrap `Secret` is referenced via `cloudInitNoCloud.userDataSecretRef`,
+  the canonical KubeVirt cloud-init wire. The container disk image
+  is the same `ghcr.io/agent-harbor/cloud-vm-base-<arch>` OCI
+  artifact §4 documents for Kubernetes. This path produces a true
+  KVM-backed VM, and is the one needed for trace-recording workloads.
+- **`nomad-job`** (`crates/ah-cloud-vm/src/nomad.rs`) — registers
+  a Nomad job whose Template stanza ships
+  `AH_BOOTSTRAP_PAYLOAD_BASE64` into the task environment. The
+  `docker`, `qemu`, and `raw_exec` drivers are dispatched by
+  `NOMAD_DRIVER`.
+
+Each SC14 adapter is exercised by the same in-process
+`MockServer`-driven unit tests pattern the SC13 adapters use, plus
+`crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs` for an
+end-to-end shape verification at the CLI integration boundary.
+
+Live-cluster round-trip tests (real k3s + KubeVirt; real Nomad
+agent) land in the SC15 NixOS-in-Incus harness.
 
 ## 5. The `build_image` op contract
 
