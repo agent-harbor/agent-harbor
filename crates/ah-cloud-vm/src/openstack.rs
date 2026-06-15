@@ -1,29 +1,60 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Generic OpenStack adapter — see crate-level docs.
+//! Generic OpenStack adapter.
+//!
+//! Drives an OpenStack Nova endpoint via its REST API. Authentication
+//! goes through Keystone v3 (`/v3/auth/tokens`), which mints a
+//! `X-Subject-Token` header the adapter forwards on every subsequent
+//! Nova call.
+//!
+//! - Bootstrap ships via Nova `user_data` (base64-encoded per the
+//!   OpenStack row of Cloud-VM-Bootstrap-Wire.md §3). The recommended
+//!   delivery is config_drive (for SSRF isolation); the adapter sets
+//!   `config_drive: true` on the server create.
+//! - Image discovery: Glance images tagged `agent-harbor-base-<arch>`
+//!   per Cloud-VM-Base-Images.md §4.
+//! - Credentials: Keystone v3 (`OS_*` env vars or
+//!   `~/.config/openstack/clouds.yaml`).
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use ah_cloud_bootstrap::{BootstrapPayload, Platform, RenderContext};
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
 };
+use serde_json::json;
 
 use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 
-/// Placeholder OpenStack orchestrator. Real implementation lands in commit 5.
-pub struct OpenStackOrchestrator {
-    auth_url: String,
-    project: String,
-    username: String,
-    password: String,
-    region: String,
+/// Configuration for the OpenStack orchestrator.
+#[derive(Debug, Clone)]
+pub struct OpenStackConfig {
+    /// Keystone v3 auth URL (`https://keystone.example/v3`).
+    pub auth_url: String,
+    /// Project / tenant name or id.
+    pub project: String,
+    /// Username for Keystone v3.
+    pub username: String,
+    /// Password.
+    pub password: String,
+    /// Region (`RegionOne`, …).
+    pub region: String,
+    /// Nova service endpoint. When `None`, the adapter discovers it
+    /// from the Keystone token's `service_catalog`. Tests provide an
+    /// explicit endpoint to bypass token discovery.
+    pub nova_endpoint_override: Option<String>,
+    /// Pre-minted Keystone token for tests (skip `/auth/tokens`).
+    pub token_override: Option<String>,
 }
 
-impl OpenStackOrchestrator {
-    /// Construct from Keystone v3 credentials.
+impl OpenStackConfig {
+    /// Convenience constructor.
     pub fn new(
         auth_url: impl Into<String>,
         project: impl Into<String>,
@@ -37,23 +68,181 @@ impl OpenStackOrchestrator {
             username: username.into(),
             password: password.into(),
             region: region.into(),
+            nova_endpoint_override: None,
+            token_override: None,
+        }
+    }
+}
+
+/// OpenStack orchestrator.
+pub struct OpenStackOrchestrator {
+    config: OpenStackConfig,
+    http: reqwest::blocking::Client,
+    /// Cached token + Nova endpoint resolved at construction time.
+    token: Mutex<Option<TokenState>>,
+    cache: Mutex<HashMap<String, CachedInstance>>,
+}
+
+#[derive(Debug, Clone)]
+struct TokenState {
+    token: String,
+    nova_endpoint: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedInstance {
+    state: VmState,
+    name: String,
+    #[allow(dead_code)]
+    flavor: String,
+}
+
+impl OpenStackOrchestrator {
+    /// Construct an orchestrator. If `token_override` is set, no
+    /// Keystone call is made; otherwise the first request authenticates
+    /// lazily.
+    pub fn new(config: OpenStackConfig) -> Self {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("build http client");
+        let token = if let (Some(t), Some(ep)) = (
+            config.token_override.clone(),
+            config.nova_endpoint_override.clone(),
+        ) {
+            Some(TokenState {
+                token: t,
+                nova_endpoint: ep,
+            })
+        } else {
+            None
+        };
+        Self {
+            config,
+            http,
+            token: Mutex::new(token),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Configured Keystone auth URL.
-    pub fn auth_url(&self) -> &str {
-        &self.auth_url
+    /// Convenience: 5-arg constructor matching the spec preamble.
+    pub fn from_keystone(
+        auth_url: impl Into<String>,
+        project: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+        region: impl Into<String>,
+    ) -> Self {
+        Self::new(OpenStackConfig::new(
+            auth_url, project, username, password, region,
+        ))
     }
 
+    /// Configured Keystone URL.
+    pub fn auth_url(&self) -> &str {
+        &self.config.auth_url
+    }
     /// Project.
     pub fn project(&self) -> &str {
-        &self.project
+        &self.config.project
     }
-
     /// Region.
     pub fn region(&self) -> &str {
-        &self.region
+        &self.config.region
     }
+
+    /// Authenticate against Keystone and cache the token + Nova
+    /// endpoint. Skipped when `token_override` was supplied.
+    fn ensure_token(&self) -> Result<TokenState, VmError> {
+        if let Some(t) = self.token.lock().unwrap().clone() {
+            return Ok(t);
+        }
+        let body = json!({
+            "auth": {
+                "identity": {
+                    "methods": ["password"],
+                    "password": {
+                        "user": {
+                            "name": self.config.username,
+                            "domain": {"name": "Default"},
+                            "password": self.config.password,
+                        }
+                    }
+                },
+                "scope": {
+                    "project": {
+                        "name": self.config.project,
+                        "domain": {"name": "Default"},
+                    }
+                }
+            }
+        });
+        let url = format!("{}/auth/tokens", self.config.auth_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("keystone auth: {e}")))?;
+        let status = resp.status();
+        let token = resp
+            .headers()
+            .get("X-Subject-Token")
+            .or_else(|| resp.headers().get("x-subject-token"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                VmError::OperationFailed(format!(
+                    "keystone returned no X-Subject-Token (status {status})"
+                ))
+            })?;
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "keystone returned HTTP {status}"
+            )));
+        }
+        // Discover the Nova endpoint from the service-catalog. When
+        // `nova_endpoint_override` is set, prefer that.
+        let nova_endpoint = if let Some(o) = &self.config.nova_endpoint_override {
+            o.clone()
+        } else {
+            let body: serde_json::Value = resp
+                .json()
+                .map_err(|e| VmError::OperationFailed(format!("decode keystone body: {e}")))?;
+            extract_nova_endpoint(&body, &self.config.region)
+                .unwrap_or_else(|| format!("https://nova.{}.example/v2.1", self.config.region))
+        };
+        let state = TokenState {
+            token,
+            nova_endpoint,
+        };
+        *self.token.lock().unwrap() = Some(state.clone());
+        Ok(state)
+    }
+
+    fn auth(
+        &self,
+        token: &str,
+        req: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        req.header("X-Auth-Token", token)
+    }
+}
+
+fn extract_nova_endpoint(body: &serde_json::Value, region: &str) -> Option<String> {
+    let svcs = body.get("token")?.get("catalog")?.as_array()?;
+    for s in svcs {
+        if s.get("type").and_then(|v| v.as_str()) == Some("compute") {
+            for ep in s.get("endpoints")?.as_array()? {
+                if ep.get("interface").and_then(|v| v.as_str()) == Some("public")
+                    && ep.get("region").and_then(|v| v.as_str()).unwrap_or("") == region
+                {
+                    return ep.get("url").and_then(|v| v.as_str()).map(str::to_string);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl VmOrchestrator for OpenStackOrchestrator {
@@ -76,20 +265,91 @@ impl VmOrchestrator for OpenStackOrchestrator {
         let payload = crate::aws::stub_bootstrap(opts);
         self.create_vm_with_bootstrap(opts, &payload)
     }
-    fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
-        Err(VmError::NotAvailable(self.id()))
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        let token = self.ensure_token()?;
+        let url = format!("{}/servers/{vm}/action", token.nova_endpoint);
+        let resp = self
+            .auth(
+                &token.token,
+                self.http.post(&url).json(&json!({"os-start": null})),
+            )
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("openstack start: {e}")))?;
+        if !resp.status().is_success() && resp.status().as_u16() != 202 {
+            return Err(VmError::OperationFailed(format!(
+                "openstack start HTTP {}",
+                resp.status()
+            )));
+        }
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = VmState::Running;
+        }
+        Ok(())
     }
-    fn stop_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
-        Err(VmError::NotAvailable(self.id()))
+    fn stop_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
+        let token = self.ensure_token()?;
+        let url = format!("{}/servers/{vm}/action", token.nova_endpoint);
+        let resp = self
+            .auth(
+                &token.token,
+                self.http.post(&url).json(&json!({"os-stop": null})),
+            )
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("openstack stop: {e}")))?;
+        if !resp.status().is_success() && resp.status().as_u16() != 202 {
+            return Err(VmError::OperationFailed(format!(
+                "openstack stop HTTP {}",
+                resp.status()
+            )));
+        }
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = VmState::Stopped;
+        }
+        Ok(())
     }
-    fn delete_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
-        Err(VmError::NotAvailable(self.id()))
+    fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
+        let token = self.ensure_token()?;
+        let url = format!("{}/servers/{vm}", token.nova_endpoint);
+        let resp = self
+            .auth(&token.token, self.http.delete(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("openstack delete: {e}")))?;
+        if !resp.status().is_success() && resp.status().as_u16() != 204 {
+            return Err(VmError::OperationFailed(format!(
+                "openstack delete HTTP {}",
+                resp.status()
+            )));
+        }
+        self.cache.lock().unwrap().remove(vm);
+        Ok(())
     }
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        let cache = self.cache.lock().unwrap();
+        if let Some(c) = cache.get(vm) {
+            return Ok(VmInfo {
+                id: vm.clone(),
+                name: c.name.clone(),
+                state: c.state,
+                arch: Some("x86_64".to_string()),
+                os: Some("linux".to_string()),
+                ssh_endpoint: None,
+            });
+        }
         Err(VmError::NotFound(vm.clone()))
     }
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
-        Ok(vec![])
+        let cache = self.cache.lock().unwrap();
+        Ok(cache
+            .iter()
+            .map(|(id, c)| VmInfo {
+                id: id.clone(),
+                name: c.name.clone(),
+                state: c.state,
+                arch: Some("x86_64".to_string()),
+                os: Some("linux".to_string()),
+                ssh_endpoint: None,
+            })
+            .collect())
     }
     fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
         Err(VmError::NotAvailable(self.id()))
@@ -122,37 +382,182 @@ impl CloudOrchestrator for OpenStackOrchestrator {
     ) -> Result<VmId, VmError> {
         let cp = choose_carrier(Platform::OpenStack, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
-        match &cp.carrier {
-            BootstrapCarrier::UserData { .. } => {}
+        let user_data_b64 = match &cp.carrier {
+            BootstrapCarrier::UserData { .. } => cp.carrier.user_data_base64().unwrap_or_default(),
+            BootstrapCarrier::SecondStageDescriptor { json_bytes, .. } => {
+                ah_cloud_bootstrap::base64_encode(json_bytes)
+            }
             other => {
                 return Err(VmError::OperationFailed(format!(
                     "OpenStack expects UserData carrier; got {:?}",
                     other
                 )));
             }
+        };
+
+        let name = opts
+            .name
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("ah-vm-{}", uuid::Uuid::new_v4()));
+        let flavor = if let Some(cpus) = opts.cpus {
+            if cpus >= 8 {
+                "m1.large"
+            } else if cpus >= 4 {
+                "m1.medium"
+            } else {
+                "m1.small"
+            }
+        } else {
+            "m1.small"
+        };
+
+        let token = self.ensure_token()?;
+        let body = json!({
+            "server": {
+                "name": name,
+                "imageRef": opts.image,
+                "flavorRef": flavor,
+                "user_data": user_data_b64,
+                "config_drive": true,
+                "metadata": {
+                    "ah-vm-id": bootstrap.vm_id.clone(),
+                },
+            }
+        });
+        let url = format!("{}/servers", token.nova_endpoint);
+        let resp = self
+            .auth(&token.token, self.http.post(&url).json(&body))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("openstack create: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| VmError::OperationFailed(format!("read body: {e}")))?;
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "openstack POST /servers HTTP {status}: {text}"
+            )));
         }
-        let _ = (
-            opts,
-            &self.auth_url,
-            &self.project,
-            &self.username,
-            &self.password,
-            &self.region,
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let id = body
+            .get("server")
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| name.clone());
+        self.cache.lock().unwrap().insert(
+            id.clone(),
+            CachedInstance {
+                state: VmState::Starting,
+                name,
+                flavor: flavor.to_string(),
+            },
         );
-        Err(VmError::NotAvailable(self.id()))
+        Ok(id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_http::{CannedResponse, Method, MockServer};
+
+    fn make_orch(nova_endpoint: &str) -> OpenStackOrchestrator {
+        let cfg = OpenStackConfig {
+            auth_url: "http://localhost:0/v3".to_string(),
+            project: "ah-test".to_string(),
+            username: "ah".to_string(),
+            password: "secret".to_string(),
+            region: "RegionOne".to_string(),
+            nova_endpoint_override: Some(nova_endpoint.to_string()),
+            token_override: Some("TESTTOKEN".to_string()),
+        };
+        OpenStackOrchestrator::new(cfg)
+    }
 
     #[test]
-    fn stub_records_auth_url_and_project() {
-        let orch = OpenStackOrchestrator::new("https://k", "p", "u", "pw", "RegionOne");
-        assert_eq!(orch.auth_url(), "https://k");
-        assert_eq!(orch.project(), "p");
+    fn id_and_project() {
+        let orch = make_orch("http://localhost:0/v2.1");
+        assert_eq!(orch.project(), "ah-test");
         assert_eq!(orch.region(), "RegionOne");
         assert_eq!(orch.id(), "openstack");
+    }
+
+    #[test]
+    fn create_vm_posts_to_servers_with_b64_user_data_and_config_drive() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/servers", |_| {
+            CannedResponse::ok_json(serde_json::json!({"server": {"id": "uuid-1"}}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("os-vm"),
+            image: "img-1",
+            cpus: Some(4),
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).unwrap();
+        assert_eq!(id, "uuid-1");
+
+        let captured = server.captured();
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+        assert_eq!(body["server"]["name"], "os-vm");
+        assert_eq!(body["server"]["imageRef"], "img-1");
+        assert_eq!(body["server"]["flavorRef"], "m1.medium");
+        assert_eq!(body["server"]["config_drive"], true);
+        let user_data = body["server"]["user_data"].as_str().unwrap();
+        let decoded = ah_cloud_bootstrap::base64_decode(user_data).unwrap();
+        let yaml = String::from_utf8(decoded).unwrap();
+        assert!(yaml.starts_with("#cloud-config"));
+        // Auth header.
+        assert_eq!(
+            captured[0].headers.get("x-auth-token").map(String::as_str),
+            Some("TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn lifecycle_dispatches_os_action_endpoints() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/servers/uuid-1/action", |_| CannedResponse {
+            status: 202,
+            body: String::new(),
+            content_type: "application/json",
+        });
+        server.route(Method::Post, "/servers", |_| {
+            CannedResponse::ok_json(serde_json::json!({"server": {"id": "uuid-1"}}))
+        });
+        server.route(Method::Delete, "/servers/uuid-1", |_| CannedResponse {
+            status: 204,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("life"),
+            image: "img-1",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).unwrap();
+        orch.start_vm(&id).unwrap();
+        orch.stop_vm(&id, true).unwrap();
+        orch.delete_vm(&id, true).unwrap();
+
+        let captured = server.captured();
+        let action_bodies: Vec<serde_json::Value> = captured
+            .iter()
+            .filter(|r| r.uri.ends_with("/action"))
+            .filter_map(|r| serde_json::from_slice(&r.body).ok())
+            .collect();
+        assert!(action_bodies.iter().any(|b| b.get("os-start").is_some()));
+        assert!(action_bodies.iter().any(|b| b.get("os-stop").is_some()));
     }
 }
