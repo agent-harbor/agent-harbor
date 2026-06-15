@@ -226,7 +226,7 @@ fn supplementary_group_ids(user: &str, primary_gid: u32) -> Result<Vec<nix::unis
         }
     }
     groups.truncate(ngroups as usize);
-    Ok(groups.into_iter().map(|g| nix::unistd::Gid::from_raw(g as u32)).collect())
+    Ok(groups.into_iter().map(nix::unistd::Gid::from_raw).collect())
 }
 
 #[cfg(test)]

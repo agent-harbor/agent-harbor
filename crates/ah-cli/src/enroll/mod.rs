@@ -66,7 +66,7 @@ pub struct EnrollArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum EnrollCommands {
     /// Add or update an enrollment row in enrollments.toml.
-    Install(InstallArgs),
+    Install(Box<InstallArgs>),
     /// Print one row per enrollment with status + last connect.
     List,
     /// Detailed status for one or all enrollments.
@@ -200,7 +200,7 @@ impl EnrollArgs {
         .context("resolve enrollment-daemon paths")?;
 
         match self.command {
-            EnrollCommands::Install(args) => run_install(&paths, args).await,
+            EnrollCommands::Install(args) => run_install(&paths, *args).await,
             EnrollCommands::List => run_list(&paths).await,
             EnrollCommands::Status(args) => run_status(&paths, args).await,
             EnrollCommands::Pause(args) => run_pause(&paths, args).await,
