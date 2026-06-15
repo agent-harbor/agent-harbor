@@ -1272,6 +1272,23 @@ pub struct FleetServerIdentityArgs {
     #[arg(long = "server-ca")]
     pub server_ca: Option<PathBuf>,
 
+    /// SC22 D2: PEM-encoded CA certificate used to mint SVIDs handed
+    /// out via `POST /api/v1/executors/enroll`. When set together with
+    /// `--server-ca-key`, the in-process SvidIssuer is constructed
+    /// from these PEMs instead of a fresh self-signed CA. The fleet
+    /// QUIC leaf cert then chains to THIS CA, so an enrolled
+    /// executor's SVID and the QUIC server's cert share a trust root
+    /// without operator-managed PEM rotation between subsystems.
+    /// Honored in `files` and `spiffe` modes; ignored in `dev` mode
+    /// (which derives an ephemeral CA per process).
+    #[arg(long = "server-ca-cert")]
+    pub server_ca_cert: Option<PathBuf>,
+
+    /// SC22 D2: PEM-encoded private key matching `--server-ca-cert`.
+    /// Required when `--server-ca-cert` is set.
+    #[arg(long = "server-ca-key", requires = "server_ca_cert")]
+    pub server_ca_key: Option<PathBuf>,
+
     /// Path to the SPIFFE Workload API Unix socket (spiffe mode).
     #[arg(long = "server-spiffe-socket")]
     pub spiffe_socket: Option<PathBuf>,
@@ -1568,10 +1585,17 @@ impl AccessPointArgs {
             // receive a clone of this Arc so any leaf SVID handed out
             // through `POST /api/v1/executors/enroll` chains back to a
             // CA the fleet QUIC verifier trusts.
+            //
+            // SC22 D2: when the operator passes `--server-ca-cert` +
+            // `--server-ca-key`, use those PEMs as the CA materials
+            // instead of minting a fresh self-signed CA on each
+            // process start. The `dev` identity mode keeps the
+            // ephemeral CA (it's the documented default); `files` and
+            // `spiffe` modes honor the override so the REST-stack-
+            // minted SVIDs share a trust root with the operator-
+            // supplied fleet QUIC leaf cert.
             let shared_svid_issuer = std::sync::Arc::new(
-                ah_rest_server::enrollment::svid::SvidIssuer::new_self_signed_ca(
-                    "AH Server Start Shared CA",
-                ),
+                self.build_shared_svid_issuer().await.context("construct shared SvidIssuer")?,
             );
 
             // SC3 / LR4: construct the ExecutorPresenceRegistry once and
@@ -1584,6 +1608,17 @@ impl AccessPointArgs {
                     ah_rest_server::executor_presence::PresenceConfig::production(),
                 ),
             );
+
+            // SC22 D1: construct the `StaticExecutorRouter` here so the
+            // SAME instance is shared between the REST stack (via
+            // `UnifiedServerConfig::executor_session_router`) and the
+            // fleet QUIC accept loop's `handle_executor_connection`.
+            // Without the shared instance, the disconnect-side
+            // `forget_routes_for_executor` would mutate a router the
+            // REST handlers never consult and stale session routes
+            // would survive an executor tear-down.
+            let shared_executor_router =
+                std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
 
             // Load fleet configuration if provided
             let fleet_config = self.load_fleet_config()?;
@@ -1633,6 +1668,7 @@ impl AccessPointArgs {
                 .unified_server_config(
                     Some(shared_svid_issuer.clone()),
                     Some(shared_executor_presence.clone()),
+                    Some(shared_executor_router.clone()),
                 )
                 .await?;
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
@@ -1669,6 +1705,7 @@ impl AccessPointArgs {
                 shared_executor_presence.clone(),
                 server_tls,
                 database.clone(),
+                Some(shared_executor_router.clone()),
             );
 
             // Optionally start HTTP CONNECT service for SSH tunneling
@@ -1742,6 +1779,9 @@ impl AccessPointArgs {
         shared_executor_presence: Option<
             std::sync::Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
         >,
+        shared_executor_router: Option<
+            std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
+        >,
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
@@ -1789,6 +1829,7 @@ impl AccessPointArgs {
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
+            executor_session_router: shared_executor_router,
         })
     }
 
@@ -1847,6 +1888,10 @@ impl AccessPointArgs {
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
             executor_presence: None,
+            // Daemon-mode keeps the SC9-era behavior: the runtime mints
+            // its own private router because there's no fleet listener
+            // that would need to share one.
+            executor_session_router: None,
         })
     }
 
@@ -1935,6 +1980,11 @@ impl AccessPointArgs {
         executor_presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
         server_tls: FleetServerTls,
         database: Option<Arc<Database>>,
+        // SC22 D1: the static router shared with the REST stack so
+        // disconnects can drop matching session_id → executor_id
+        // routes. `None` is accepted (legacy callers) but production
+        // wiring always passes `Some` for SC9-era environments.
+        executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let tenant_id = {
@@ -1979,6 +2029,7 @@ impl AccessPointArgs {
             let inventory = fleet_inventory.clone();
             let expected_tenant_id = tenant_id.clone();
             let db_for_conn = database.clone();
+            let router_for_conn = executor_router.clone();
 
             tokio::spawn(async move {
                 match connecting.await {
@@ -1996,6 +2047,7 @@ impl AccessPointArgs {
                             inventory,
                             &expected_tenant_id,
                             db_for_conn,
+                            router_for_conn,
                         )
                         .await
                         {
@@ -2085,6 +2137,75 @@ impl AccessPointArgs {
         }
     }
 
+    /// SC22 D2: construct the in-process SVID issuer that BOTH the
+    /// REST `/api/v1/executors/enroll` endpoint and the fleet QUIC
+    /// listener anchor against.
+    ///
+    /// Mode mapping:
+    ///
+    /// - `dev`: always a fresh self-signed CA generated at process
+    ///   start. Documented and intentional — `dev` is for loopback
+    ///   workstation use.
+    /// - `files`: when `--server-ca-cert` + `--server-ca-key` are set,
+    ///   load those PEMs into the issuer so leaf SVIDs chain to the
+    ///   operator-managed CA. When unset, fall back to a self-signed
+    ///   CA (legacy behavior).
+    /// - `spiffe`: when `--server-ca-cert` + `--server-ca-key` are
+    ///   set, honor them too — this is the documented path for
+    ///   operators who run SPIRE for the FLEET QUIC leaf but want a
+    ///   distinct (offline) CA for the in-process SVID issuance. When
+    ///   unset, fall back to a self-signed CA; reusing the SPIRE
+    ///   workload-API bundle as a runtime trust root is a follow-up
+    ///   (the SPIRE Workload API exposes a `FetchX509Bundles` RPC
+    ///   that would land the CA cert without supplying a key, which
+    ///   is sufficient for the issuer's VERIFICATION path but not its
+    ///   SIGNING path — that's why SPIFFE mode still needs explicit
+    ///   `--server-ca-*` flags today).
+    async fn build_shared_svid_issuer(
+        &self,
+    ) -> Result<ah_rest_server::enrollment::svid::SvidIssuer> {
+        use ah_rest_server::enrollment::svid::SvidIssuer;
+
+        match self.fleet_identity.mode {
+            FleetServerIdentityMode::Dev => Ok(SvidIssuer::new_self_signed_ca(
+                "AH Server Start Shared CA (dev)",
+            )),
+            FleetServerIdentityMode::Files | FleetServerIdentityMode::Spiffe => {
+                match (
+                    self.fleet_identity.server_ca_cert.as_ref(),
+                    self.fleet_identity.server_ca_key.as_ref(),
+                ) {
+                    (Some(cert_path), Some(key_path)) => {
+                        let cert_pem =
+                            tokio::fs::read_to_string(cert_path).await.with_context(|| {
+                                format!("read --server-ca-cert {}", cert_path.display())
+                            })?;
+                        let key_pem =
+                            tokio::fs::read_to_string(key_path).await.with_context(|| {
+                                format!("read --server-ca-key {}", key_path.display())
+                            })?;
+                        info!(
+                            ca_cert = %cert_path.display(),
+                            "SC22 D2: shared SvidIssuer using operator-supplied CA materials"
+                        );
+                        SvidIssuer::from_pem_materials(&cert_pem, &key_pem)
+                    }
+                    (None, None) => {
+                        // Backwards-compatible default for operators who
+                        // haven't migrated to the SC22 flags yet.
+                        info!(
+                            "SC22 D2: --server-ca-cert/--server-ca-key not provided; \
+                             falling back to ephemeral self-signed CA. Pass both to share \
+                             the CA across REST + fleet QUIC + executor enrollments."
+                        );
+                        Ok(SvidIssuer::new_self_signed_ca("AH Server Start Shared CA"))
+                    }
+                    _ => bail!("--server-ca-cert and --server-ca-key must be supplied together"),
+                }
+            }
+        }
+    }
+
     async fn build_server_tls(
         &self,
         shared_svid_issuer: Option<Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
@@ -2120,6 +2241,35 @@ impl AccessPointArgs {
                 })
             }
             FleetServerIdentityMode::Files => {
+                // SC22 D2: when the operator supplies the shared CA
+                // materials (--server-ca-cert / --server-ca-key) AND
+                // omits --server-cert / --server-key, mint a fresh
+                // fleet QUIC leaf from the same SvidIssuer the REST
+                // stack will use. This matches the `dev` mode's
+                // "leaf chains to the shared issuer" topology with
+                // operator-managed CA material.
+                let has_explicit_leaf = self.fleet_identity.server_cert.is_some();
+                if !has_explicit_leaf
+                    && self.fleet_identity.server_ca_cert.is_some()
+                    && self.fleet_identity.server_ca_key.is_some()
+                {
+                    if let Some(issuer) = shared_svid_issuer.as_ref() {
+                        let server_tls = build_server_tls_from_shared_issuer_inner(
+                            issuer,
+                            fleet_listen_addr,
+                            &peer_policy,
+                        )
+                        .context(
+                            "SC22 D2: derive fleet QUIC leaf from --server-ca-cert/--server-ca-key",
+                        )?;
+                        return Ok(server_tls);
+                    }
+                    bail!(
+                        "SC22 D2: --server-ca-cert/--server-ca-key supplied without an active \
+                         shared SvidIssuer (this is an internal wiring bug — please report)"
+                    );
+                }
+
                 let cert_path = self
                     .fleet_identity
                     .server_cert
@@ -2645,6 +2795,14 @@ pub async fn handle_executor_connection(
     _inventory: Arc<RwLock<FleetInventory>>,
     expected_tenant_id: &str,
     database: Option<Arc<Database>>,
+    // SC22 D1: optional static-route registry. When set, this is the
+    // same `StaticExecutorRouter` instance the REST stack consults to
+    // decide between local AgentFS dispatch and executor pull-RPC
+    // dispatch; on disconnect we drop every route that targeted this
+    // executor so the next dispatch attempt routes-fresh through the
+    // launch endpoint instead of pulling against a torn-down QUIC
+    // connection.
+    executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 ) -> Result<()> {
     let remote_addr = connection.remote_address();
 
@@ -2927,6 +3085,24 @@ pub async fn handle_executor_connection(
             debug!(
                 executor_id = %executor_id,
                 "Cleared executor features on disconnect"
+            );
+        }
+    }
+
+    // SC22 D1 (closes SC9 D1): drop every static-route entry that
+    // targeted this executor. Without this, sessions that were
+    // dispatched here keep a dangling `ExecutorPullClient` Arc that
+    // wraps a torn-down QUIC connection, and the next REST pull-RPC
+    // (`GET /sessions/{id}/diff`, `…/branches`, etc.) fails late
+    // instead of falling back to local AgentFS or surfacing
+    // `503 executor_unreachable` immediately.
+    if let Some(router) = executor_router.as_ref() {
+        let removed = router.forget_routes_for_executor(&executor_id).await;
+        if removed > 0 {
+            debug!(
+                executor_id = %executor_id,
+                removed,
+                "Dropped stale executor routes on disconnect"
             );
         }
     }
@@ -4022,6 +4198,8 @@ mod tests {
                 server_cert: None,
                 server_key: None,
                 server_ca: None,
+                server_ca_cert: None,
+                server_ca_key: None,
                 spiffe_socket: None,
                 spiffe_server_id: None,
             },
@@ -4059,6 +4237,8 @@ mod tests {
                 server_cert: None,
                 server_key: None,
                 server_ca: None,
+                server_ca_cert: None,
+                server_ca_key: None,
                 spiffe_socket: None,
                 spiffe_server_id: None,
             },

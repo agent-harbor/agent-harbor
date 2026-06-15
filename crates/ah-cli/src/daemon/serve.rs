@@ -216,6 +216,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // there is no second writer to the presence registry. Let the
         // default REST-internal registry stand.
         executor_presence: None,
+        // SC22 D1: no fleet listener → no peer that would need to share
+        // a router. The unified runtime mints its own private
+        // `StaticExecutorRouter`.
+        executor_session_router: None,
     };
 
     run_unified_server(config).await

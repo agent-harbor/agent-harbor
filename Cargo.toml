@@ -468,7 +468,12 @@ quinn = { version = "0.11", default-features = false, features = [
 ] }
 ratatui = "0.29"
 raw-window-handle = "0.6"
-rcgen = "0.13"
+# SC22 D2: the `x509-parser` feature unlocks
+# `CertificateParams::from_ca_cert_pem`, which `SvidIssuer::
+# from_pem_materials` uses to reconstruct an operator-supplied CA
+# from disk so `--server-identity files / spiffe + --server-ca-cert /
+# --server-ca-key` work end-to-end.
+rcgen = { version = "0.13", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "stream",

@@ -476,22 +476,70 @@ pub fn run_vm_list_family(
 
 /// Implementation of `ah vm gc`. Without a recipe, sweeps across all
 /// locally-known `ah-*` images.
+///
+/// SC22 C1d: `--older-than <DUR>` (e.g. `7d`, `12h`, `30m`) is now
+/// enforced via [`VmOrchestrator::image_created_at`]. Backends that
+/// don't expose per-image creation timestamps (everyone except Tart
+/// and the mock today) return [`VmError::NotAvailable`]; the GC sweep
+/// for those backends emits a NOTE line and falls back to the
+/// `--keep <N>` count-based heuristic, preserving the previous
+/// behavior so the command stays useful across mixed-backend
+/// workstations.
 pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Result<String> {
     let mut out = String::new();
     let mut to_delete: Vec<(String, String, &dyn VmOrchestrator)> = Vec::new();
+    let mut older_than_skipped_backends: Vec<&str> = Vec::new();
+
+    // Resolve --older-than into an absolute cutoff. Bail loudly on a
+    // malformed duration so the operator notices their mistake before
+    // the sweep silently does nothing.
+    let cutoff: Option<chrono::DateTime<chrono::Utc>> = match &args.older_than {
+        Some(s) => Some(chrono::Utc::now() - parse_human_duration(s)?),
+        None => None,
+    };
 
     for orch in orchestrators {
         let vms: Vec<VmInfo> = match orch.list_vms() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        // For SC4 we apply retention only by `--keep` count; the
-        // `--older-than` filter requires per-image creation timestamps
-        // which the orchestrator surface doesn't yet expose. Documented
-        // limitation.
         let mut candidates: Vec<_> =
             vms.into_iter().filter(|v| v.name.starts_with("ah-")).collect();
         candidates.sort_by(|a, b| a.name.cmp(&b.name));
+
+        // SC22 C1d: when --older-than is set, filter by image age via
+        // `image_created_at`. We treat each `VmInfo.name` as a
+        // queryable image alias — for Tart this matches the bundle
+        // name; for the mock it matches the image registered via
+        // `with_image_at`.
+        if let Some(cutoff_ts) = cutoff {
+            let mut filtered: Vec<VmInfo> = Vec::new();
+            let mut backend_supports_age = true;
+            for vm in candidates {
+                match orch.image_created_at(&vm.name) {
+                    Ok(created_at) => {
+                        if created_at <= cutoff_ts {
+                            filtered.push(vm);
+                        }
+                    }
+                    Err(ah_vm::VmError::NotAvailable(_)) => {
+                        backend_supports_age = false;
+                        filtered.push(vm);
+                    }
+                    Err(_) => {
+                        // Treat unknown / lookup failures conservatively:
+                        // skip the candidate (don't delete on an
+                        // ambiguous result).
+                        continue;
+                    }
+                }
+            }
+            if !backend_supports_age {
+                older_than_skipped_backends.push(orch.id());
+            }
+            candidates = filtered;
+        }
+
         if let Some(keep) = args.keep {
             if candidates.len() > keep {
                 let drop_count = candidates.len() - keep;
@@ -499,15 +547,18 @@ pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Resu
                     to_delete.push((vm.id.clone(), vm.name.clone(), *orch));
                 }
             }
+        } else if cutoff.is_some() {
+            // --older-than without --keep: queue every age-filtered
+            // candidate for deletion.
+            for vm in candidates {
+                to_delete.push((vm.id.clone(), vm.name.clone(), *orch));
+            }
         }
     }
 
     if to_delete.is_empty() {
         out.push_str("Nothing to GC.\n");
-        return Ok(out);
-    }
-
-    if args.dry_run {
+    } else if args.dry_run {
         out.push_str("Would delete:\n");
         for (_, name, orch) in &to_delete {
             out.push_str(&format!("  {} ({})\n", name, orch.id()));
@@ -522,26 +573,101 @@ pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Resu
             }
         }
     }
-    if let Some(d) = &args.older_than {
+    if !older_than_skipped_backends.is_empty() {
         out.push_str(&format!(
-            "NOTE: --older-than {d} not yet enforced (creation timestamps unavailable).\n"
+            "NOTE: --older-than ignored for backend(s) without image timestamps: {}\n",
+            older_than_skipped_backends.join(", ")
         ));
     }
     Ok(out)
 }
 
+/// SC22 C1d: parse durations like `30m`, `12h`, `7d`, `2w`. The
+/// recipe-driver retention spec accepts the same vocabulary for
+/// `keep_for`, so the CLI parser mirrors it.
+fn parse_human_duration(s: &str) -> Result<chrono::Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("--older-than: empty duration");
+    }
+    let (num_part, unit_part) = match s.find(|c: char| c.is_alphabetic()) {
+        Some(idx) => (&s[..idx], &s[idx..]),
+        None => bail!("--older-than '{s}': missing unit (e.g. 7d, 12h, 30m)"),
+    };
+    let n: i64 = num_part
+        .parse()
+        .with_context(|| format!("--older-than '{s}': invalid number '{num_part}'"))?;
+    if n < 0 {
+        bail!("--older-than '{s}': duration must be non-negative");
+    }
+    match unit_part {
+        "s" | "sec" | "seconds" => Ok(chrono::Duration::seconds(n)),
+        "m" | "min" | "minutes" => Ok(chrono::Duration::minutes(n)),
+        "h" | "hr" | "hours" => Ok(chrono::Duration::hours(n)),
+        "d" | "day" | "days" => Ok(chrono::Duration::days(n)),
+        "w" | "week" | "weeks" => Ok(chrono::Duration::weeks(n)),
+        other => bail!("--older-than '{s}': unknown unit '{other}' (use s/m/h/d/w)"),
+    }
+}
+
 /// Implementation of `ah vm promote`.
+///
+/// SC22 C1a: walks the available orchestrators and dispatches to the
+/// first one that owns `args.image`, then calls
+/// [`VmOrchestrator::tag_image`] to repoint the alias. Backends that
+/// don't implement `tag_image` return [`VmError::NotAvailable`]; the
+/// CLI surfaces that as a clear "backend does not support promote"
+/// message so the operator knows to switch backends rather than
+/// re-run with different flags.
 pub fn run_vm_promote(
     orchestrators: &[&dyn VmOrchestrator],
     args: &VmPromoteArgs,
 ) -> Result<String> {
-    let _ = orchestrators;
-    // Promotion = re-tagging. Our orchestrator surface doesn't yet
-    // expose a generic "tag" primitive, so we surface a clear stub.
-    Ok(format!(
-        "ah vm promote not yet implemented for any backend; would repoint '{}' → '{}'\n",
-        args.image, args.to
-    ))
+    let mut last_err: Option<String> = None;
+    for orch in orchestrators {
+        match orch.tag_image(&args.image, &args.to) {
+            Ok(()) => {
+                return Ok(format!(
+                    "Promoted '{}' → '{}' on {} (backend: {})\n",
+                    args.image,
+                    args.to,
+                    orch.name(),
+                    orch.id()
+                ));
+            }
+            Err(ah_vm::VmError::NotFound(_)) => {
+                // Try the next orchestrator — the image may live in a
+                // sibling backend's store.
+                continue;
+            }
+            Err(ah_vm::VmError::NotAvailable(backend)) => {
+                last_err = Some(format!(
+                    "backend '{backend}' does not support `tag_image` (`ah vm promote`)"
+                ));
+                continue;
+            }
+            Err(other) => {
+                bail!(
+                    "tag_image on {} failed for '{}' → '{}': {}",
+                    orch.id(),
+                    args.image,
+                    args.to,
+                    other
+                );
+            }
+        }
+    }
+    if let Some(msg) = last_err {
+        bail!(
+            "ah vm promote: image '{}' not found in any orchestrator that supports tagging ({})",
+            args.image,
+            msg
+        );
+    }
+    bail!(
+        "ah vm promote: image '{}' not found in any orchestrator's image store",
+        args.image
+    )
 }
 
 /// Implementation of `ah vm inspect`.
@@ -565,28 +691,161 @@ pub fn run_vm_inspect(
 }
 
 /// Implementation of `ah vm shell`.
+///
+/// SC22 C1b: clone the image to an ephemeral name, boot it, drop the
+/// operator into an SSH shell, then stop + delete the ephemeral VM
+/// when the shell exits. The clone-vs-bare-`tart run` distinction
+/// matters: a bare run mutates the source bundle (Tart's `tart run`
+/// snapshots changes back into the image), which would silently
+/// poison a Layer-3 base on disk.
+///
+/// The orchestrator surface already exposes the primitives we need:
+/// `create_vm` (Tart: clones the OCI golden), `start_vm` (Tart:
+/// `tart run` in background + wait for SSH), `ssh_endpoint`,
+/// `stop_vm`, `delete_vm`. We assemble them here so the user-facing
+/// CLI doesn't have to know the backend's idiom.
 pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmShellArgs,
 ) -> Result<String> {
-    let _ = (orch, args);
+    use std::process::Command;
+
+    let ephemeral_name = ephemeral_shell_name(&args.image);
+    let opts = ah_vm::VmCreateOptions {
+        name: Some(&ephemeral_name),
+        image: &args.image,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        mounts: Vec::new(),
+        cloud_init: None,
+    };
+
+    let vm_id = orch.create_vm(&opts).with_context(|| {
+        format!(
+            "create ephemeral VM '{ephemeral_name}' from image '{}'",
+            args.image
+        )
+    })?;
+
+    // RAII-style cleanup: even on SSH failure (or panic in the SSH
+    // child), make sure we tear the ephemeral down.
+    let cleanup_orch = orch.clone();
+    let cleanup_id = vm_id.clone();
+    let _guard = scopeguard::guard((), move |()| {
+        // Best-effort: log the failure but never let teardown panic.
+        if let Err(e) = cleanup_orch.stop_vm(&cleanup_id, true) {
+            tracing::warn!(vm = %cleanup_id, error = %e, "ah vm shell: stop_vm failed during teardown");
+        }
+        if let Err(e) = cleanup_orch.delete_vm(&cleanup_id, true) {
+            tracing::warn!(vm = %cleanup_id, error = %e, "ah vm shell: delete_vm failed during teardown");
+        }
+    });
+
+    orch.start_vm(&vm_id)
+        .with_context(|| format!("start ephemeral VM '{ephemeral_name}'"))?;
+
+    let endpoint = orch
+        .ssh_endpoint(&vm_id)
+        .with_context(|| format!("resolve SSH endpoint for '{ephemeral_name}'"))?;
+
+    let user = args.user.clone().unwrap_or(endpoint.user.clone());
+    let mut ssh_cmd = Command::new("ssh");
+    ssh_cmd
+        .arg(format!("{user}@{}", endpoint.host))
+        .arg("-p")
+        .arg(endpoint.port.to_string())
+        // Avoid prompting for host-key prompts on ephemeral VMs.
+        .arg("-o")
+        .arg("StrictHostKeyChecking=no")
+        .arg("-o")
+        .arg("UserKnownHostsFile=/dev/null")
+        // Keep the operator's terminal interactive: inherit stdio.
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    if let Some(ref key) = endpoint.identity_file {
+        ssh_cmd.arg("-i").arg(key);
+    }
+
+    let status = ssh_cmd
+        .status()
+        .with_context(|| format!("invoke ssh to {ephemeral_name}@{}", endpoint.host))?;
+    // The guard above runs as we return.
+    let exit_label = status
+        .code()
+        .map(|c| format!("exit {c}"))
+        .unwrap_or_else(|| "signal-killed".to_string());
     Ok(format!(
-        "ah vm shell {} not yet implemented; use `tart run` / `limactl shell` directly\n",
+        "ah vm shell {}: ephemeral '{ephemeral_name}' booted; ssh session {exit_label}; ephemeral torn down\n",
         args.image
     ))
 }
 
+/// SC22 C1b: deterministic-but-unique ephemeral VM name. Includes the
+/// process id + a wall-clock timestamp so two concurrent
+/// `ah vm shell` invocations on the same image don't collide on the
+/// VM registry.
+fn ephemeral_shell_name(image: &str) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stem = image.replace([':', '/', '@'], "-");
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let pid = std::process::id();
+    format!("ah-shell-{stem}-{ts}-{pid}")
+}
+
 /// Implementation of `ah vm import`.
+///
+/// SC22 C1c: dispatch to the matching backend command:
+///
+/// - Tart: `tart import <path> <name>` (Tart's own loader).
+/// - Other backends: keep the documented stub since no other backend
+///   in this workspace ships an import primitive yet.
 pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmImportArgs,
 ) -> Result<String> {
-    let _ = orch;
-    Ok(format!(
-        "ah vm import {} --as {} not yet implemented; for Tart use `tart import` directly\n",
-        args.path.display(),
-        args.as_name
-    ))
+    use std::process::Command;
+
+    if !args.path.exists() {
+        bail!(
+            "ah vm import: source artifact does not exist: {}",
+            args.path.display()
+        );
+    }
+
+    // Inspect the orchestrator id so we can pick the right CLI
+    // invocation. We deliberately keep the dispatch in this thin
+    // wrapper (rather than adding an `import_image` trait method) so
+    // the trait surface stays focused on lifecycle operations.
+    match orch.id() {
+        "tart" | "tart-macos" | "tart-linux-arm" => {
+            let status = Command::new("tart")
+                .arg("import")
+                .arg(&args.path)
+                .arg(&args.as_name)
+                .status()
+                .context("invoke `tart import`")?;
+            if !status.success() {
+                bail!(
+                    "tart import {} {} exited with status {}",
+                    args.path.display(),
+                    args.as_name,
+                    status
+                );
+            }
+            Ok(format!(
+                "Imported {} as '{}' (backend: tart)\n",
+                args.path.display(),
+                args.as_name
+            ))
+        }
+        other => bail!(
+            "ah vm import: backend '{other}' has no documented import primitive; \
+             load the artifact via the backend's native tool and then run \
+             `ah vm inspect <name>` to confirm registration"
+        ),
+    }
 }
 
 /// Implementation of `ah vm starting-point` (SC11 Layer-4).
@@ -808,6 +1067,138 @@ tags = ["latest"]
             digest == "unknown"
                 || (digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())),
             "got: {digest}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1a: ah vm promote
+    // -----------------------------------------------------------------
+
+    /// `ah vm promote <image> --to <tag>` calls the orchestrator's
+    /// `tag_image` and surfaces a success line referencing both names.
+    #[test]
+    fn run_vm_promote_calls_tag_image_on_matching_orchestrator() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let mock = MockVmOrchestrator::new().with_image("ah-demo:build-1");
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmPromoteArgs {
+            image: "ah-demo:build-1".to_string(),
+            to: "ah-demo:latest".to_string(),
+        };
+        let out = run_vm_promote(&orchs, &args).expect("promote");
+        assert!(out.contains("Promoted"), "got: {out}");
+        assert!(out.contains("ah-demo:build-1"));
+        assert!(out.contains("ah-demo:latest"));
+        // The mock should now expose both names.
+        assert!(mock.list_images().unwrap().contains(&"ah-demo:latest".to_string()));
+    }
+
+    /// `ah vm promote` against a missing image bails with NotFound.
+    #[test]
+    fn run_vm_promote_errors_on_missing_image() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let mock = MockVmOrchestrator::new();
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmPromoteArgs {
+            image: "nope".to_string(),
+            to: "anything".to_string(),
+        };
+        let err = run_vm_promote(&orchs, &args).expect_err("should fail");
+        assert!(err.to_string().contains("not found"), "got: {err}");
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1b: ephemeral name shape
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn ephemeral_shell_name_normalises_image_ref() {
+        let name = ephemeral_shell_name("ghcr.io/example/ah:tagged@sha256:abc");
+        assert!(name.starts_with("ah-shell-"), "got: {name}");
+        // No URL-unsafe chars in the resulting VM name.
+        assert!(
+            !name.contains(':') && !name.contains('/') && !name.contains('@'),
+            "got: {name}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1c: ah vm import rejects missing artifacts up front
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn run_vm_import_rejects_missing_artifact() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let mock = Arc::new(MockVmOrchestrator::new());
+        let args = VmImportArgs {
+            path: PathBuf::from("/nonexistent/does-not-exist.tart"),
+            as_name: "ignored".to_string(),
+            backend: None,
+        };
+        let err = run_vm_import(mock, &args).expect_err("should bail");
+        assert!(err.to_string().contains("does not exist"), "got: {err}");
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1d: ah vm gc --older-than
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn parse_human_duration_supports_common_units() {
+        use chrono::Duration;
+        assert_eq!(parse_human_duration("30s").unwrap(), Duration::seconds(30));
+        assert_eq!(parse_human_duration("5m").unwrap(), Duration::minutes(5));
+        assert_eq!(parse_human_duration("3h").unwrap(), Duration::hours(3));
+        assert_eq!(parse_human_duration("7d").unwrap(), Duration::days(7));
+        assert_eq!(parse_human_duration("2w").unwrap(), Duration::weeks(2));
+        assert!(parse_human_duration("7x").is_err(), "bad unit must error");
+        assert!(
+            parse_human_duration("d").is_err(),
+            "missing number must error"
+        );
+    }
+
+    /// `--older-than` with a backend that exposes timestamps prunes
+    /// only images older than the cutoff. Mock images use
+    /// `with_image_at` so the test is deterministic.
+    #[test]
+    fn run_vm_gc_older_than_filters_by_age() {
+        use ah_vm::mock::MockVmOrchestrator;
+        use ah_vm::{VmCreateOptions, VmOrchestrator as _};
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
+        let new_ts = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at("ah-old", old_ts)
+            .with_image_at("ah-new", new_ts);
+        // Each "image" needs a VM row whose name matches so
+        // `run_vm_gc` enumerates it.
+        for name in ["ah-old", "ah-new"] {
+            let _ = mock
+                .create_vm(&VmCreateOptions {
+                    name: Some(name),
+                    image: name,
+                    cpus: None,
+                    memory_mb: None,
+                    disk_gb: None,
+                    mounts: Vec::new(),
+                    cloud_init: None,
+                })
+                .unwrap();
+        }
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmGcArgs {
+            keep: None,
+            older_than: Some("7d".to_string()),
+            dry_run: true,
+        };
+        let out = run_vm_gc(&orchs, &args).expect("gc");
+        assert!(
+            out.contains("ah-old"),
+            "the >7d image should be queued for deletion: {out}"
+        );
+        assert!(
+            !out.contains("ah-new"),
+            "the <7d image must be preserved: {out}"
         );
     }
 }

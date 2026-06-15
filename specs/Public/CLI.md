@@ -2996,11 +2996,29 @@ OPTIONS (server identity — fleet QUIC TLS)
                               service. Values: `dev` (self-signed +
                               ephemeral CA — default), `files`, `spiffe`.
   --server-cert <PATH>        [files] PEM server certificate.
-                              Requires --server-key.
+                              Requires --server-key. SC22 D2: may be
+                              omitted when --server-ca-cert is set,
+                              in which case the fleet QUIC leaf is
+                              minted fresh from the shared CA.
   --server-key <PATH>         [files] PEM private key.
                               Requires --server-cert.
   --server-ca <PATH>          [files] PEM CA bundle to verify enrolled
                               executors against.
+  --server-ca-cert <PATH>     SC22 D2: PEM-encoded CA certificate used
+                              to sign SVIDs handed out via
+                              `POST /api/v1/executors/enroll`. Honored
+                              in `files` and `spiffe` modes; ignored
+                              in `dev`. When set together with
+                              `--server-ca-key`, the in-process
+                              SvidIssuer + the fleet QUIC leaf cert
+                              both chain to THIS CA, so the
+                              enrolled-executor SVID and the QUIC
+                              server cert share a trust root without
+                              operator-managed PEM rotation between
+                              the two subsystems.
+  --server-ca-key <PATH>      [files|spiffe] PEM-encoded private key
+                              matching `--server-ca-cert`. Required
+                              when `--server-ca-cert` is set.
   --server-spiffe-socket <PATH>
                               [spiffe] Path to the SPIFFE Workload API
                               Unix socket.
@@ -3161,6 +3179,50 @@ BEHAVIOR (M9 skeleton):
   `srw-rw---- ah-enroll:ah-enroll-admin`.
 - M9 logs `"would connect to <url>"` per entry; the real per-enrollment
   QUIC multiplexer lands in M10.
+
+#### ah server install (macOS only)
+
+```text
+ah server install [--launch-at-login | --system] [--dry-run]
+
+DESCRIPTION
+  Install the unified Agent Harbor server as a macOS launchd unit so it
+  comes up automatically. Exactly one mode flag is required:
+
+  --launch-at-login   Install as a per-user LaunchAgent under
+                      ~/Library/LaunchAgents/com.agent-harbor.server.plist
+                      and `launchctl bootstrap gui/<uid> <plist>`.
+                      Use this for single-user developer workstations
+                      where the server should track the user's login
+                      state.
+
+  --system            Install as a system-wide LaunchDaemon under
+                      /Library/LaunchDaemons/com.agent-harbor.server.plist
+                      and `launchctl bootstrap system <plist>`. Requires
+                      root (re-run with `sudo`). Use this for shared /
+                      multi-user workstations or production hosts where
+                      the server must be available before any user logs
+                      in.
+
+  --dry-run           Print the planned actions (which directory the
+                      plist would land in and the `launchctl bootstrap`
+                      target) without writing files or invoking
+                      launchctl.
+```
+
+BEHAVIOR:
+
+- The embedded `com.agent-harbor.server.plist` body is identical for
+  both modes — only the destination directory and the `launchctl
+bootstrap` target differ. The plist's `ProgramArguments` invoke
+  `/usr/local/bin/ah server start`, so the installed unit drives the
+  SC2 unified-server entry point.
+- The plist sets `RunAtLoad=true` + `KeepAlive=true` with
+  `ThrottleInterval=10s` so launchd restarts the process on crash but
+  throttles tight crash loops.
+- Linux installations use the systemd units shipped under
+  `packaging/linux/`; `ah server install` is currently a macOS-only
+  helper.
 
 #### ah enroll
 
@@ -3606,32 +3668,17 @@ uploads streaming back to the host (SC8). The launch token `devcontainer`
 appears alongside `tart`, `lima`, and `qemu` on the
 `POST /api/v1/vm-sessions/launch` request body's `vm_orchestrator` field.
 
-For backward compatibility, the pre-SC10 dual-REST-hop devcontainer path
-is preserved as an escape hatch: setting `AH_DEVCONTAINER_LEGACY_REST_HOP=1`
-re-enables it. The legacy path:
-
-1. **Locate devcontainer.json**: Searches for a `devcontainer.json` in the workspace directory and its parent directories, checking these paths in order:
-   - `.devcontainer/devcontainer.json` (recommended by the devcontainer specification)
-   - `.devcontainer.json` (root-level dotfile variant)
-   - `devcontainer.json` (bare filename)
-
-2. **Start devcontainer**: Creates and starts a Docker or Podman container using the devcontainer configuration. The workspace directory is bind-mounted into the container at `/workspace`. The REST access point port (default 9080) is always forwarded from the container to the host.
-
-3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the container as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification.
-
-4. **Create task via REST API**: Sends a task creation request to the container's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The container's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
-
-5. **Stream output**: Polls the container's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
-
-The legacy path is deprecated and will be removed once SC10's unified
-path has soaked. New scripts should not depend on
-`AH_DEVCONTAINER_LEGACY_REST_HOP=1`.
+SC22 D4: the SC10 escape-hatch `AH_DEVCONTAINER_LEGACY_REST_HOP=1`
+(which re-enabled the pre-SC10 dual-REST-hop path) and its helper
+codepath have been removed. All devcontainer dispatches now run through
+the unified vm-sessions/launch pipeline described above.
 
 Requirements:
 
-- Docker or Podman must be installed and accessible on the host
-- A `devcontainer.json` file must exist in the workspace or a parent directory (legacy path only; unified path uses the image reference resolved against the project recipe)
-- The `ah` binary must be available inside the container (typically via image or volume mount). For unified-path containers, the project image is built via `ah vm build` against `.ah/devcontainer-recipe.toml` and already includes `ah`.
+- Docker or Podman must be installed and accessible on the host.
+- The `ah` binary must be available inside the container (typically via
+  image or volume mount). Project images built via `ah vm build` against
+  `.ah/devcontainer-recipe.toml` already include `ah`.
 
 Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently. The unified path additionally accepts the Layer-4 starting-point images produced by `ah vm starting-point` (SC11) via the `--from-image` field on the launch request.
 
@@ -4910,7 +4957,17 @@ OPTIONS
                           results. Useful for warming cold builds in CI.
   --from-stage <NAME>     Bypass the cache for the named stage and
                           every stage after it. Earlier stages still
-                          honour cached results.
+                          honour cached results. SC22 C1e: the driver
+                          now computes a per-stage cache-key chain
+                          (`sha256(recipe-meta + base-digest + chain
+                          (stage_0..=N_keys))`) so a modification to
+                          stage K only changes the K-th key and
+                          beyond, leaving earlier keys stable. The
+                          chain is surfaced via
+                          `BuildOutcome::stage_cache_keys` so
+                          `ah vm inspect` can render it; with
+                          `--from-stage K --verbose` each stage logs
+                          whether its key was treated as invalidated.
   --no-cache              Force every stage to re-run (bypass cache).
   --keep-on-failure       Leave the build VM around for debugging
                           when a stage fails.
@@ -4964,11 +5021,14 @@ DESCRIPTION
 OPTIONS
   --keep <N>              Override the recipe's `keep_count`: retain
                           the N most recent images per family.
-  --older-than <DUR>      Override the recipe's `keep_for` (e.g. `30d`,
-                          `2h`). NOTE: not yet enforced — the
-                          orchestrator surface does not yet expose
-                          per-image creation timestamps. The command
-                          prints a warning when this flag is passed.
+  --older-than <DUR>      Override the recipe's `keep_for`. Accepted
+                          units: `s`, `m`, `h`, `d`, `w` (e.g. `30d`,
+                          `12h`, `7w`). SC22 C1d: enforced via
+                          `VmOrchestrator::image_created_at`. Backends
+                          that don't expose per-image timestamps (every
+                          backend except Tart + the mock today) emit a
+                          one-line NOTE and fall back to the `--keep`
+                          heuristic for their candidates.
   --dry-run               Print what would be deleted; do not actually
                           delete anything. Exit 0.
 
@@ -4996,10 +5056,14 @@ OPTIONS
   --to <TAG>              The new tag to make point at IMAGE.
                           Required.
 
-STATUS
-  Stubbed in SC4: prints "ah vm promote not yet implemented for any
-  backend; would repoint <image> → <tag>". The full implementation
-  lands when the orchestrator surface gains a generic "tag" primitive.
+BEHAVIOR (SC22 C1a)
+  Walks the available orchestrators and dispatches to the first one
+  that owns IMAGE, then invokes `VmOrchestrator::tag_image(image,
+  tag)`. Tart implements this by cloning the source bundle under the
+  new name (Tart has no first-class "tag" primitive; aliasing happens
+  via clone). Backends that do not implement `tag_image` return
+  `VmError::NotAvailable` and the CLI prints a clear "backend X does
+  not support tag_image" diagnostic.
 ```
 
 #### ah vm inspect (SC4)
@@ -5046,10 +5110,15 @@ OPTIONS
   --user <USER>           User to SSH in as.
   --tag <TAG>             Override the tag part of IMAGE.
 
-STATUS
-  Stubbed in SC4: prints "ah vm shell <image> not yet implemented; use
-  `tart run` / `limactl shell` directly". The full implementation
-  arrives alongside the SC4 deferred backend-shell helpers.
+BEHAVIOR (SC22 C1b)
+  Clones IMAGE to an ephemeral VM name (`ah-shell-<image>-<ts>-<pid>`)
+  via `create_vm`, boots it via `start_vm`, resolves the SSH endpoint
+  via `ssh_endpoint`, then `exec`s an interactive `ssh` child with
+  stdin/stdout/stderr inherited. The ephemeral is force-stopped + deleted
+  through an RAII guard when the SSH child exits or the process is
+  cancelled, so it never leaks. Cloning (vs `tart run` against the
+  source bundle directly) preserves the source image from in-place
+  mutations.
 ```
 
 #### ah vm import (SC4)
@@ -5071,11 +5140,14 @@ OPTIONS
   --backend <NAME>        Choose which backend's store receives the
                           import.
 
-STATUS
-  Stubbed in SC4: prints "ah vm import <path> --as <name> not yet
-  implemented; for Tart use `tart import` directly". The full
-  implementation lands once the orchestrator surface exposes a generic
-  `image_import()` primitive.
+BEHAVIOR (SC22 C1c)
+  Validates that PATH exists, then dispatches by backend id:
+    Tart: shells out to `tart import <path> <name>` (Tart's own
+          loader; handles the bundle format natively).
+    Other backends: bails with a clear "no documented import
+          primitive" message. Add backend-specific support by
+          extending the match in `crates/ah-cli/src/vm/recipe.rs::
+          run_vm_import`.
 ```
 
 #### ah vm starting-point (SC11)

@@ -648,6 +648,34 @@ pub trait VmOrchestrator: Send + Sync {
         let _ = image;
         Err(VmError::NotAvailable(self.id()))
     }
+
+    /// SC22 C1a: repoint a rolling alias to an existing image.
+    ///
+    /// Tart: `tart clone <image> <tag>` (Tart aliases are just clones).
+    /// Docker: `docker tag <image> <tag>`. Backends that don't expose a
+    /// tagging primitive should keep the default
+    /// [`VmError::NotAvailable`] so callers (`ah vm promote`) surface a
+    /// clear "backend X doesn't support promote" message.
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        let _ = (image, tag);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// SC22 C1d: return the UTC creation timestamp of a named image.
+    ///
+    /// Used by `ah vm gc --older-than <DUR>` to decide whether an
+    /// image should be deleted. Tart parses `tart list --format json`
+    /// (the `size` and `state` columns include creation metadata);
+    /// Docker uses `docker inspect`. The trait default is
+    /// [`VmError::NotAvailable`] so backends that have no per-image
+    /// creation timestamp (Lima/QEMU/Hyper-V via the current driver)
+    /// keep working — `ah vm gc` falls back to the existing
+    /// `--keep <N>` behavior and notes that `--older-than` was a
+    /// no-op for those backends.
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        let _ = image;
+        Err(VmError::NotAvailable(self.id()))
+    }
 }
 
 // ---------------------------------------------------------------------------

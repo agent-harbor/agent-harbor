@@ -231,6 +231,11 @@ async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
 browser-credentials-migration = { workspace = true }
+# SC21 A1 (closed by SC22): InVmLocalServices spawns a per-session
+# TlsMitmProxy that terminates the agent's HTTPS calls against
+# api.openai.com / api.anthropic.com / etc. so they show up as
+# LlmRequest AHR events.
+llm-api-proxy = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
@@ -281,7 +286,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.24"
-tokio-util = { version = "0.7", features = ["compat"] }
+# SC21 A1: `rt` feature exposes `tokio_util::task::TaskTracker`, used
+# by `spawn_session_mitm_proxy` so the dispatcher can drain in-flight
+# TLS handlers before tearing the proxy down.
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

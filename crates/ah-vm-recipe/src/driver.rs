@@ -20,7 +20,9 @@ use ah_vm::{
     VmMountMode, VmOrchestrator,
 };
 
-use crate::cache::{CacheInputs, CacheKey, ImageCache, compute_cache_key};
+use crate::cache::{
+    CacheInputs, CacheKey, ImageCache, compute_cache_key, compute_per_stage_cache_keys,
+};
 use crate::docker::{DockerBuildOptions, build_devcontainer_image};
 use crate::expr::{Context as ExprContext, Expr};
 use crate::schema::{BaseKind, Recipe};
@@ -68,6 +70,13 @@ pub struct BuildOutcome {
     pub cache_hit: bool,
     /// Per-stage outcomes.
     pub stages: Vec<StageOutcome>,
+    /// SC22 C1e: the chain of per-stage cache keys, in the same order
+    /// as `recipe.stages` after `only_if` filtering. `key[N]` =
+    /// `sha256(recipe-meta || base-image-digest || hash(stages 0..=N))`.
+    /// Surfaced so a future per-stage cache (and the
+    /// `--from-stage X` selective-invalidation reporting) can pin
+    /// the chain in `ah vm inspect` output without recomputing.
+    pub stage_cache_keys: Vec<(usize, CacheKey)>,
 }
 
 /// Orchestrates a recipe build over a shared [`VmOrchestrator`].
@@ -143,7 +152,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         };
 
         // 2. Compute cache key.
-        let cache_key = compute_cache_key(&CacheInputs {
+        let cache_inputs = CacheInputs {
             recipe,
             recipe_toml_bytes,
             base_image_digest: &base_digest,
@@ -152,10 +161,23 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             arch: &self.arch,
             backend: &self.backend_id,
             expr_context: &expr_context,
-        })?;
+        };
+        let cache_key = compute_cache_key(&cache_inputs)?;
+        // SC22 C1e: per-stage cache key chain. Cheap (sha256 of the
+        // recipe metadata + cumulative per-stage hash); always
+        // computed so it can flow through `BuildOutcome` even on
+        // cache-hit fast paths.
+        let stage_cache_keys = compute_per_stage_cache_keys(&cache_inputs)?;
 
         // 3. Cache lookup.
-        if !opts.no_cache {
+        //
+        // SC22 C1e: `--from-stage X` and `--no-cache` BOTH skip the
+        // top-level image cache check — `--from-stage` because the
+        // operator wants stages X..N re-run even if the final image
+        // hashes the same (e.g. when probing an environment-sensitive
+        // stage), and `--no-cache` because the operator wants every
+        // stage re-run unconditionally.
+        if !opts.no_cache && opts.from_stage.is_none() {
             if let Some(cache) = &self.cache {
                 if let Some(image_name) = cache.get(&cache_key)? {
                     return Ok(BuildOutcome {
@@ -163,6 +185,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         cache_key,
                         cache_hit: true,
                         stages: Vec::new(),
+                        stage_cache_keys,
                     });
                 }
             }
@@ -175,7 +198,13 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // (or the recipe's sibling hand-authored Dockerfile when present).
         // See crates/ah-vm-recipe/src/docker.rs for the dispatch.
         if recipe.base.kind == BaseKind::Devcontainer {
-            return self.build_devcontainer(recipe, recipe_root, &opts, cache_key);
+            return self.build_devcontainer(
+                recipe,
+                recipe_root,
+                &opts,
+                cache_key,
+                stage_cache_keys,
+            );
         }
 
         // 4. Resolve image_pattern → working VM name.
@@ -404,16 +433,33 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 user: Some(user.as_str()),
             };
 
+            // SC22 C1e: per-stage cache invalidation marker. The
+            // driver still re-runs every stage in sequence because the
+            // VM is stateful — a stage cannot resume mid-way through a
+            // boot — but `cache_invalidated` is now surfaced in stage
+            // tracing so an operator running with `--verbose` can see
+            // exactly which stages were invalidated by their
+            // `--from-stage` boundary and which would have hit the
+            // per-stage cache (once it lands). The matching key is in
+            // `stage_cache_keys[idx]`.
             let cache_invalidated = match (&from_stage_idx, &opts.no_cache) {
                 (_, true) => true,
                 (Some(start), false) => idx >= *start,
                 (None, false) => false,
             };
-            let _ = cache_invalidated; // The per-stage cache index is not yet
-            // implemented; for now we always re-run every stage. The
-            // top-level cache lookup (above) covers the common case
-            // of "image cache hit". Selective per-stage hit/miss
-            // accounting lands in a follow-up.
+            if opts.verbose {
+                let key_for_stage = stage_cache_keys
+                    .iter()
+                    .find(|(i, _)| *i == idx)
+                    .map(|(_, k)| k.as_str())
+                    .unwrap_or("<skipped-by-only_if>");
+                tracing::info!(
+                    stage = %stage.name,
+                    cache_invalidated,
+                    stage_cache_key = %key_for_stage,
+                    "SC22 C1e: per-stage cache invalidation decision"
+                );
+            }
 
             let started = Instant::now();
             let outcome = self
@@ -526,6 +572,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             cache_key,
             cache_hit: false,
             stages: stage_outcomes,
+            stage_cache_keys,
         })
     }
 }
@@ -549,6 +596,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         recipe_root: PathBuf,
         opts: &BuildOptions,
         cache_key: CacheKey,
+        stage_cache_keys: Vec<(usize, CacheKey)>,
     ) -> anyhow::Result<BuildOutcome> {
         let tag = opts
             .tag_override
@@ -630,6 +678,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             cache_key,
             cache_hit: false,
             stages,
+            stage_cache_keys,
         })
     }
 }
@@ -865,6 +914,13 @@ impl VmOrchestrator for MockOrchestrator {
             .unwrap()
             .clone()
             .unwrap_or_else(|| "sha256:mock-image".to_string()))
+    }
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        self.extra_calls.lock().unwrap().push(format!("tag_image:{image}:{tag}"));
+        self.inner.tag_image(image, tag)
+    }
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        self.inner.image_created_at(image)
     }
 }
 

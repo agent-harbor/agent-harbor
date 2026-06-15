@@ -350,6 +350,31 @@ impl StaticExecutorRouter {
             },
         );
     }
+
+    /// SC22 D1: drop every route whose `executor_id` matches
+    /// `executor_id`. Invoked by the fleet QUIC accept loop after an
+    /// executor's enrollment connection tears down (Goodbye or
+    /// `accept_bi` failure) so a session_id that was last routed to
+    /// the now-gone executor doesn't keep pointing at a stale
+    /// `ExecutorPullClient` handle. Returns the count of routes
+    /// removed for log/metrics purposes.
+    ///
+    /// Server-resident routes (`set_local_route`) are left alone —
+    /// they have no executor binding.
+    pub async fn forget_routes_for_executor(&self, executor_id: &str) -> usize {
+        let mut routes = self.routes.write().await;
+        let mut victims: Vec<String> = Vec::new();
+        for (session_id, entry) in routes.iter() {
+            if entry.executor_id.as_deref() == Some(executor_id) {
+                victims.push(session_id.clone());
+            }
+        }
+        let count = victims.len();
+        for victim in victims {
+            routes.remove(&victim);
+        }
+        count
+    }
 }
 
 impl Default for StaticExecutorRouter {
@@ -636,5 +661,58 @@ mod tests {
     async fn router_returns_none_for_unknown_session() {
         let router = StaticExecutorRouter::new();
         assert!(router.route_session("no-such-session").await.is_none());
+    }
+
+    /// SC22 D1: `forget_routes_for_executor` drops every executor
+    /// route that mentions the given `executor_id` and leaves
+    /// unrelated routes (other executors + server-resident routes)
+    /// alone. The return value is the number of routes removed.
+    #[tokio::test]
+    async fn forget_routes_for_executor_drops_matching_routes() {
+        let router = StaticExecutorRouter::new();
+        let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "ignored".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+
+        // Two sessions on the doomed executor, one on a survivor,
+        // one server-resident.
+        router.set_executor_route("sess-a", "doomed-exec", stub.clone()).await;
+        router.set_executor_route("sess-b", "doomed-exec", stub.clone()).await;
+        router.set_executor_route("sess-c", "other-exec", stub.clone()).await;
+        router.set_local_route("sess-local").await;
+
+        let removed = router.forget_routes_for_executor("doomed-exec").await;
+        assert_eq!(removed, 2, "should report two doomed routes removed");
+
+        // Routes for the doomed executor are gone.
+        assert!(router.route_session("sess-a").await.is_none());
+        assert!(router.route_session("sess-b").await.is_none());
+
+        // Routes for the other executor + the server-resident route
+        // survive untouched.
+        match router.route_session("sess-c").await {
+            Some(ExecutorRoute::Executor { executor_id, .. }) => {
+                assert_eq!(executor_id, "other-exec");
+            }
+            other => panic!("survivor executor route corrupted: {other:?}"),
+        }
+        match router.route_session("sess-local").await {
+            Some(ExecutorRoute::Local) => (),
+            other => panic!("local route corrupted: {other:?}"),
+        }
+
+        // A second call is a no-op (idempotent).
+        let removed_again = router.forget_routes_for_executor("doomed-exec").await;
+        assert_eq!(removed_again, 0);
     }
 }

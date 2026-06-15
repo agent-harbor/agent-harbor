@@ -8,7 +8,6 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tracing::info;
@@ -17,9 +16,6 @@ use uuid;
 use anyhow::Context;
 use reqwest::Client;
 
-use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
-use ah_devcontainer::config::DevcontainerConfig;
-use ah_devcontainer::manager::DevcontainerManager;
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
 
 // Legacy-Retirement-Integration LR4: the live `ah agent start --sandbox
@@ -4283,106 +4279,17 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<()> {
-        // SC10: by default, route the devcontainer dispatch through the
-        // same unified `POST /api/v1/vm-sessions/launch` pipeline that
-        // VMs use after SC2-SC9. The in-container enrollment-daemon
-        // dials the host's fleet QUIC port and the server dispatches
-        // `ExecuteAgent` over the retained QUIC connection — identical
-        // to the in-VM case, only the substrate differs.
-        //
-        // Operators on a deployment that still depends on the OLD
-        // dual-REST hop (host daemon → in-container `ah webui` →
-        // in-container `POST /api/v1/agents/sessions`) can opt out by
-        // setting `AH_DEVCONTAINER_LEGACY_REST_HOP=1` while they
-        // migrate. The legacy path is slated for removal after SC10
-        // ships and any remaining callers have moved.
-        if std::env::var("AH_DEVCONTAINER_LEGACY_REST_HOP").is_err() {
-            tracing::info!(
-                "SC10: dispatching devcontainer session via unified vm-sessions/launch \
-                 (set AH_DEVCONTAINER_LEGACY_REST_HOP=1 to use the legacy path)"
-            );
-            return self.run_in_devcontainer_via_unified_launcher(config, agent_software).await;
-        }
-
-        tracing::warn!(
-            "SC10: AH_DEVCONTAINER_LEGACY_REST_HOP=1 — using the pre-SC10 dual-REST-hop \
-             devcontainer path; this path is deprecated and will be removed"
-        );
-
-        // ---- Legacy pre-SC10 path follows ----
-        // Step 1: Locate devcontainer.json in the workspace.
-        let dc_json_path = find_devcontainer_json(&config.working_dir)
-            .context("failed to find devcontainer.json in workspace")?;
-
-        tracing::info!(
-            devcontainer_json = %dc_json_path.display(),
-            "found devcontainer.json"
-        );
-
-        let dc_config = DevcontainerConfig::from_file(&dc_json_path)
-            .context("failed to parse devcontainer.json")?;
-
-        // Step 2: Create and start the DevcontainerManager.
-        let workspace_path = config.working_dir.clone();
-        let mut manager = DevcontainerManager::new(dc_config, workspace_path)
-            .context("failed to create devcontainer manager")?;
-
-        tracing::info!("starting devcontainer");
-        manager.start().await.context("failed to start devcontainer")?;
-        tracing::info!("devcontainer started successfully");
-
-        // Step 3: Bootstrap the REST access point inside the container.
-        // The bootstrap process starts `ah webui` bound to 0.0.0.0, waits for
-        // readiness via the health endpoint, and optionally runs a self-test.
-        let bootstrap_config = BootstrapConfig::default();
-        let bootstrap_result = bootstrap_access_point(&manager, &bootstrap_config)
-            .await
-            .context("failed to bootstrap REST access point in devcontainer")?;
-
-        if !bootstrap_result.success {
-            anyhow::bail!(
-                "REST access point failed to start in devcontainer. Warnings: {:?}",
-                bootstrap_result.warnings
-            );
-        }
-
-        let host_port = bootstrap_result.host_port;
-        tracing::info!(
-            host_port = host_port,
-            "REST access point ready in devcontainer"
-        );
-
-        // Step 4: Create a task via the container's REST API.
-        let task_request = build_devcontainer_task_request(&config, agent_software, self)?;
-
-        tracing::info!(
-            agent = ?agent_software,
-            prompt_len = task_request.prompt.as_deref().map(|s| s.len()).unwrap_or(0),
-            "creating task in devcontainer via REST API"
-        );
-
-        let task_response = create_task_via_rest(host_port, &task_request)
-            .await
-            .context("failed to create task in devcontainer")?;
-
-        tracing::info!(
-            task_id = %task_response.task_id,
-            status = %task_response.status,
-            "task created in devcontainer"
-        );
-
-        // Step 5: Poll task status until completion and stream output.
-        stream_task_output(host_port, &task_response.task_id, self.output_format)
-            .await
-            .context("failed to stream task output from devcontainer")?;
-
-        // Step 6: Stop the devcontainer (the Drop handler also cleans up).
-        tracing::info!("stopping devcontainer after task completion");
-        if let Err(err) = manager.stop().await {
-            tracing::warn!(error = %err, "failed to stop devcontainer gracefully");
-        }
-
-        Ok(())
+        // SC22 D4: the SC10 legacy dual-REST-hop devcontainer path
+        // (host daemon → in-container `ah webui` → in-container
+        // `POST /api/v1/agents/sessions`) and its
+        // `AH_DEVCONTAINER_LEGACY_REST_HOP=1` opt-in have been removed
+        // (the "one release" grace window from SC10 has expired). All
+        // devcontainer dispatches now route through the unified
+        // `POST /api/v1/vm-sessions/launch` pipeline that VMs use — the
+        // in-container enrollment-daemon dials the host's fleet QUIC
+        // port and the server dispatches `ExecuteAgent` over the
+        // retained QUIC connection.
+        self.run_in_devcontainer_via_unified_launcher(config, agent_software).await
     }
 
     /// Run legacy agent implementations (not yet migrated to ah-agents).
@@ -5196,138 +5103,16 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
 // `crate::agent::vm_provisioning`.
 
 // ---------------------------------------------------------------------------
-// Devcontainer sandbox helpers
+// SC22 D4: the SC10 legacy dual-REST-hop devcontainer helpers
+// (`find_devcontainer_json`, `DevcontainerTaskRequest`,
+// `DevcontainerTaskResponse`, `build_devcontainer_task_request`,
+// `create_task_via_rest`, `stream_task_output`) were removed when the
+// `AH_DEVCONTAINER_LEGACY_REST_HOP=1` escape hatch retired. All
+// devcontainer dispatches now flow through the unified
+// `POST /api/v1/vm-sessions/launch` pipeline; see
+// `Self::run_in_devcontainer_via_unified_launcher`.
 // ---------------------------------------------------------------------------
 
-/// Search for a `devcontainer.json` configuration file in the workspace.
-///
-/// The search follows the [devcontainer specification] conventions, checking
-/// the following locations in order:
-///
-/// 1. `.devcontainer/devcontainer.json` (recommended by the spec)
-/// 2. `.devcontainer.json` (root-level dotfile variant)
-/// 3. `devcontainer.json` (bare filename in the workspace root)
-///
-/// The search starts from `workspace` and walks up parent directories until a
-/// file is found or the filesystem root is reached. This enables monorepo
-/// setups where the devcontainer config lives in a parent directory.
-///
-/// [devcontainer specification]: https://containers.dev/implementors/json_reference/
-///
-/// # Errors
-///
-/// Returns an error if no `devcontainer.json` is found in the workspace or
-/// any of its parent directories.
-pub fn find_devcontainer_json(workspace: &Path) -> anyhow::Result<PathBuf> {
-    /// Candidate relative paths to check within each directory.
-    const CANDIDATES: &[&str] = &[
-        ".devcontainer/devcontainer.json",
-        ".devcontainer.json",
-        "devcontainer.json",
-    ];
-
-    let mut current = workspace.to_path_buf();
-    loop {
-        for candidate in CANDIDATES {
-            let path = current.join(candidate);
-            if path.is_file() {
-                tracing::debug!(
-                    path = %path.display(),
-                    "found devcontainer.json"
-                );
-                return Ok(path);
-            }
-        }
-
-        // Walk up to the parent directory.
-        if !current.pop() {
-            break;
-        }
-    }
-
-    anyhow::bail!(
-        "no devcontainer.json found in {} or its parent directories. \
-         Expected one of: .devcontainer/devcontainer.json, .devcontainer.json, \
-         or devcontainer.json",
-        workspace.display()
-    )
-}
-
-/// Request body for creating a task inside a devcontainer via the REST API.
-///
-/// This is a simplified subset of the full [`CreateTaskRequest`] from
-/// `ah-rest-api-contract`, containing only the fields relevant for
-/// devcontainer-based task creation. The container's REST access point
-/// handles workspace isolation internally.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DevcontainerTaskRequest {
-    /// Agent software type to execute (e.g. "claude", "codex").
-    pub agent: String,
-
-    /// LLM model to use, if specified.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-
-    /// Prompt text for the agent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-
-    /// Starting point mode for workspace provisioning inside the container.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub starting_point: Option<String>,
-
-    /// Working directory inside the container (typically `/workspace`).
-    pub working_dir: String,
-
-    /// Whether the agent should run in interactive mode.
-    pub interactive: bool,
-}
-
-/// Response from the container's REST API after task creation.
-///
-/// Contains the task identifier and initial status, which are used to
-/// poll for completion and stream output.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct DevcontainerTaskResponse {
-    /// Unique identifier for the created task.
-    pub task_id: String,
-
-    /// Initial task status (e.g. "queued", "running").
-    pub status: String,
-
-    /// Session IDs associated with this task, if any.
-    #[serde(default)]
-    pub session_ids: Vec<String>,
-}
-
-/// Build a [`DevcontainerTaskRequest`] from the agent launch configuration
-/// and CLI arguments.
-///
-/// Maps the agent software type, model, prompt, starting point, and
-/// interactive mode from the CLI args into the simplified request format
-/// understood by the container's REST access point.
-pub fn build_devcontainer_task_request(
-    config: &AgentLaunchConfig,
-    agent_software: AgentSoftware,
-    args: &AgentStartArgs,
-) -> anyhow::Result<DevcontainerTaskRequest> {
-    // Resolve the starting point mode to a string representation.
-    let starting_point = resolve_agent_starting_point(&args.from_snapshot, &args.starting_point);
-
-    Ok(DevcontainerTaskRequest {
-        agent: agent_software.cli_arg().to_string(),
-        model: config.model.clone(),
-        prompt: config.prompt.clone(),
-        starting_point,
-        // Inside the container, the workspace is mounted at /workspace by the
-        // DevcontainerManager (see manager::to_container_config).
-        working_dir: "/workspace".to_string(),
-        interactive: !args.non_interactive,
-    })
-}
-
-/// Create a task via the devcontainer's REST access point.
-///
 /// SC8: render the host's session-events SSE stream to stdout for a
 /// VM-resident recorder session.
 ///
@@ -5442,173 +5227,6 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
         "SC8: host SSE session-events render complete"
     );
     Ok(())
-}
-
-/// Sends a POST request to `/api/v1/tasks` on the container's REST server,
-/// converting the [`DevcontainerTaskRequest`] into the format expected by
-/// the access point's task creation endpoint.
-///
-/// # Arguments
-///
-/// * `host_port` - The host-side port where the container's REST API is exposed
-/// * `request` - The task creation request
-///
-/// # Errors
-///
-/// Returns an error if the HTTP request fails or the response indicates
-/// a server-side error.
-async fn create_task_via_rest(
-    host_port: u16,
-    request: &DevcontainerTaskRequest,
-) -> anyhow::Result<DevcontainerTaskResponse> {
-    let url = format!("http://127.0.0.1:{host_port}/api/v1/tasks");
-    let client = Client::new();
-
-    tracing::debug!(
-        url = %url,
-        agent = %request.agent,
-        "sending task creation request to devcontainer"
-    );
-
-    let response = client
-        .post(&url)
-        .json(request)
-        .send()
-        .await
-        .context("failed to send task creation request to devcontainer REST API")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let error_body = response.text().await.unwrap_or_else(|_| "<no response body>".to_string());
-        anyhow::bail!(
-            "devcontainer REST API returned error (HTTP {}): {}",
-            status.as_u16(),
-            error_body
-        );
-    }
-
-    let task_response: DevcontainerTaskResponse = response
-        .json()
-        .await
-        .context("failed to parse task creation response from devcontainer")?;
-
-    Ok(task_response)
-}
-
-/// Poll the devcontainer's REST API for task status and stream output.
-///
-/// Periodically queries the `/api/v1/sessions/<id>` endpoint to check
-/// whether the task has reached a terminal state (completed, failed, or
-/// cancelled). Depending on the output format, prints status updates to
-/// stdout.
-///
-/// The polling interval starts at 1 second and is bounded by the server's
-/// responsiveness. The loop exits when the session reaches a terminal status.
-///
-/// # Arguments
-///
-/// * `host_port` - The host-side port where the container's REST API is exposed
-/// * `task_id` - The task ID returned by the creation endpoint
-/// * `output_format` - Controls how status updates are printed
-///
-/// # Errors
-///
-/// Returns an error if polling fails repeatedly or the task enters a failed state.
-async fn stream_task_output(
-    host_port: u16,
-    task_id: &str,
-    output_format: OutputFormat,
-) -> anyhow::Result<()> {
-    let client = Client::new();
-    let poll_interval = std::time::Duration::from_secs(2);
-
-    // Terminal statuses that signal the polling loop should exit.
-    const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
-
-    tracing::info!(
-        task_id = %task_id,
-        "polling devcontainer for task completion"
-    );
-
-    loop {
-        tokio::time::sleep(poll_interval).await;
-
-        let url = format!("http://127.0.0.1:{host_port}/api/v1/sessions?task_id={task_id}");
-        let response = client.get(&url).send().await;
-
-        match response {
-            Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value =
-                    resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
-
-                // Extract session status from the response. The sessions endpoint
-                // returns an array; pick the first session's status.
-                let status = body
-                    .get("sessions")
-                    .and_then(|s| s.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|sess| sess.get("status"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unknown");
-
-                tracing::debug!(
-                    task_id = %task_id,
-                    status = %status,
-                    "polled task status"
-                );
-
-                // Emit status update based on output format.
-                // Use `writeln!` to stdout (not `println!`) to comply with
-                // the project's logging guidelines which forbid `println!`.
-                match output_format {
-                    OutputFormat::StreamJson => {
-                        let event = serde_json::json!({
-                            "type": "status",
-                            "task_id": task_id,
-                            "status": status,
-                        });
-                        let _ = writeln!(
-                            std::io::stdout(),
-                            "{}",
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                    }
-                    OutputFormat::BasicText => {
-                        let _ =
-                            writeln!(std::io::stdout(), "[devcontainer] task {task_id}: {status}");
-                    }
-                    _ => {
-                        // text and json formats: minimal output during polling.
-                        tracing::trace!(status = %status, "task polling");
-                    }
-                }
-
-                if TERMINAL_STATUSES.contains(&status) {
-                    if status == "failed" || status == "cancelled" {
-                        anyhow::bail!("task {} ended with status: {}", task_id, status);
-                    }
-                    tracing::info!(
-                        task_id = %task_id,
-                        status = %status,
-                        "task completed in devcontainer"
-                    );
-                    return Ok(());
-                }
-            }
-            Ok(resp) => {
-                tracing::warn!(
-                    status = resp.status().as_u16(),
-                    "unexpected HTTP status while polling task"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to poll task status (will retry)"
-                );
-            }
-        }
-    }
 }
 
 /// Clean up a prepared workspace after execution completes.
