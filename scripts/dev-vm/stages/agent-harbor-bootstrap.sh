@@ -62,8 +62,64 @@ if ! command -v ah >/dev/null 2>&1; then
   exit 3
 fi
 AH_BIN="$(command -v ah)"
-echo ">>> ah binary: $AH_BIN" >&2
+echo ">>> ah binary (from base image): $AH_BIN" >&2
 ah --version >&2
+
+# 4b. SC19: refresh the in-VM `ah` binary from the host's freshly-built
+# `target/debug/ah` (mounted via the `host-ah` share) when present.
+# Without this, the Layer-3 image inherits whatever `ah` the Layer-2
+# base baked weeks ago — and the in-VM ExecuteAgent dispatcher path
+# routinely lags the host CLI's wire protocol. Sourcing from
+# `target/debug/ah` makes the host's local build the source of truth
+# for the in-VM daemon, so a `cargo build -p ah-cli && ah vm rebuild`
+# cycle reliably rolls the in-VM binary forward.
+HOST_AH="$SHARE/target/debug/ah"
+if [[ -x "$HOST_AH" ]]; then
+  BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"
+  echo ">>> SC19: installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
+  sudo install -m 0755 "$HOST_AH" /usr/local/bin/ah
+  # The host's debug binary is dyld-linked to nix-store libiconv that
+  # doesn't exist in the VM; rewrite the install_name to the standard
+  # `/usr/lib/libiconv.2.dylib` (resolved from dyld's shared cache on
+  # macOS 11+) so the binary can actually run inside the VM. This is
+  # idempotent — install_name_tool no-ops when the input string isn't
+  # present in the binary's load commands.
+  NIX_ICONV="$(otool -L /usr/local/bin/ah 2>/dev/null | awk '/libiconv.2.dylib/ {print $1; exit}')"
+  if [[ -n "$NIX_ICONV" && "$NIX_ICONV" == /nix/store/* ]]; then
+    echo ">>> SC19: rewriting libiconv install_name $NIX_ICONV -> /usr/lib/libiconv.2.dylib" >&2
+    sudo install_name_tool -change "$NIX_ICONV" /usr/lib/libiconv.2.dylib /usr/local/bin/ah
+    sudo codesign --remove-signature /usr/local/bin/ah 2>/dev/null || true
+    sudo codesign --force --sign - /usr/local/bin/ah
+  fi
+  AH_BIN="/usr/local/bin/ah"
+  ah --version >&2
+else
+  echo "WARN: host-side target/debug/ah missing; keeping base-image binary" >&2
+fi
+
+# 4c. SC19: also stage a world-readable mirror of the repo under
+# /var/lib/ah/agent-harbor so the `ah-enroll`-uid in-VM agent (whose
+# default cwd cannot enter `/Users/admin/agent-harbor` due to that
+# directory's restrictive ACL) has a git working copy it can `cd` into
+# for `ah codex --cwd /var/lib/ah/agent-harbor` and for `GET
+# /sessions/{id}/diff` to walk a real `git diff HEAD`. Keep it owned
+# by `admin` so the LaunchDaemon-bootstrapped clone stays trivially
+# updatable; just make the tree readable/executable to everyone.
+SHARED_REPO=/var/lib/ah/agent-harbor
+if [[ ! -d "$SHARED_REPO/.git" ]]; then
+  echo ">>> SC19: cloning a world-readable repo mirror at $SHARED_REPO" >&2
+  sudo mkdir -p "$SHARED_REPO"
+  sudo chown "$(id -un):staff" "$SHARED_REPO"
+  git clone "$REPO_DIR" "$SHARED_REPO"
+else
+  echo ">>> SC19: refreshing $SHARED_REPO from local clone" >&2
+  git -C "$SHARED_REPO" fetch "$REPO_DIR" || true
+  git -C "$SHARED_REPO" reset --hard FETCH_HEAD || true
+fi
+# Octal 0755 throughout so ah-enroll (or any other uid) can traverse +
+# read the working tree.  Leave .git intact so future fetches still
+# work as admin.
+sudo chmod -R a+rX "$SHARED_REPO" 2>/dev/null || true
 
 # 5. SC6: install codex from the per-stage tempdir if the driver scp'd it.
 # The recipe's `[[stage.host_file]] dest = "/tmp/codex"` lands the
