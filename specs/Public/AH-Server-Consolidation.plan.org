@@ -1202,7 +1202,9 @@
 
 ** SC15: NixOS-in-Incus end-to-end harness
 
-   *Status*: shipped — see commits =docs(specs): SC15 — NixOS-in-
+   *Status*: shipped (harness scaffolding + substrate readiness);
+   per-scenario =ah=-bin execution lane DEFERRED — see SC24/SC26
+   notes below. Original commits: =docs(specs): SC15 — NixOS-in-
    Incus E2E harness design= and the =feat(tests/sc15-incus):
    SC15 — …= + =ci: SC15 — …= series in the branch history.
 
@@ -1253,6 +1255,27 @@
    ships the three K8s / Nomad real-cluster scenarios + three
    public-cloud wiremock scenarios (AWS / GCP / Hetzner) as the
    minimum that closes the SC8–SC14 validation loop.
+
+   *SC24 follow-up (2026-06-15)*: =scripts/cross-compile/aarch64-linux.sh=
+   ships the cross-compile lane that produces an aarch64-linux =ah=
+   binary for the harness (commit =0c1d7c62e=); =run.sh= honours
+   POSIX exit 77 as SKIP (commit =92809643d=).
+
+   *SC26 closeout (2026-06-15)*:
+   - Substrate readiness verified live on aarch64 (Tart Ubuntu VM):
+     Incus + k3s + Nomad probes all pass after commit =1431710b4=
+     fixes the substrate-readiness diagnostic + pins
+     =cpu_total_compute= in the nomad-client NixOS module.
+   - The three SC15 scenarios that drive =ah codex= inside =ah-host=
+     (=devcontainer-direct=, =k8s-real-k3s=, =nomad-real=) remain
+     blocked on the missing =flake.nix#packages.<system>.sc15-images.*=
+     wiring: the per-role NixOS modules reference =pkgs.ah= but no
+     derivation overrides it with the cross-compiled binary, and
+     the cross-compile output binary's interpreter is a Nix-store
+     glibc path that doesn't resolve in stock NixOS Incus images
+     either.  See
+     =specs/Public/SC16-Stabilization-Report.md= §"SC15 deferred
+     image wiring" for the full rationale.
 
 ** SC17: In-VM MITM LLM proxy + command-trace shim (skeleton)
 
@@ -1398,13 +1421,14 @@
   | SC14      | nomad_job_wire_shape_matches_sc14_bi1_contract  | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
   | SC14      | sc14_orchestrator_ids_are_stable                | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
   | SC14      | kube_pod_delete_is_idempotent_and_cleans_up_secret | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs               | passing             |
-  | SC15      | scenario_aws_mock                               | tests/sc15-incus/scenarios/aws-mock.sh                                 | ships; runs in CI nightly + on run-sc15-e2e PRs |
-  | SC15      | scenario_gcp_mock                               | tests/sc15-incus/scenarios/gcp-mock.sh                                 | ships; runs in CI nightly + on run-sc15-e2e PRs |
-  | SC15      | scenario_hetzner_mock                           | tests/sc15-incus/scenarios/hetzner-mock.sh                             | ships; runs in CI nightly + on run-sc15-e2e PRs |
-  | SC15      | scenario_k8s_real_k3s                           | tests/sc15-incus/scenarios/k8s-real-k3s.sh                             | ships; runs in CI nightly + on run-sc15-e2e PRs |
-  | SC15      | scenario_kubevirt_real                          | tests/sc15-incus/scenarios/kubevirt-real.sh                            | ships; runs in CI iff /dev/kvm present          |
-  | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; runs in CI nightly + on run-sc15-e2e PRs |
-  | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; runs in CI iff docker in ah-host         |
+  | SC15      | scenario_aws_mock                               | tests/sc15-incus/scenarios/aws-mock.sh                                 | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_gcp_mock                               | tests/sc15-incus/scenarios/gcp-mock.sh                                 | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_hetzner_mock                           | tests/sc15-incus/scenarios/hetzner-mock.sh                             | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_k8s_real_k3s                           | tests/sc15-incus/scenarios/k8s-real-k3s.sh                             | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_kubevirt_real                          | tests/sc15-incus/scenarios/kubevirt-real.sh                            | ships; SKIPs unconditionally without /dev/kvm + SC15 image wiring |
+  | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | sc15_substrate_readiness                        | tests/sc15-incus/substrate-readiness.sh                                | SC26: passing live on aarch64 Tart Ubuntu VM (Incus + k3s + Nomad all green) |
   | SC17      | default_mitm_proxy_env_covers_known_providers   | crates/ah-recorder/src/passthrough_recorder.rs                         | passing             |
   | SC17      | compose_recorder_env_overlays_proxy_env_on_baseline | crates/ah-recorder/src/passthrough_recorder.rs                     | passing             |
   | SC17      | compose_recorder_env_prepends_trace_shim_to_existing_loader_var | crates/ah-recorder/src/passthrough_recorder.rs         | passing             |

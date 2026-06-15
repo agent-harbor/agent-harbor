@@ -28,7 +28,7 @@ References:
 2. `agent-harbor-agents-base` image (GHCR) — **shipped (SC11 Commit 2)**
 
 - FROM nix base, installs supported agentic CLIs via Nix; aligns versions with repository's Nix package set (the canonical list is `aiCodingAgents` in `nix/package-sets/tools.nix`).
-- Integrations with agent‑provided hook mechanisms (e.g., Claude Code hooks) to emit SessionMoments and trigger FsSnapshots. Shell‑level hooks are out of scope. **STUB scaffolding only** — per-agent hook directories created; `ah-emit-session-moment` helper installed; full wiring lands when AHR Event Fusion migrates from the recorder (`specs/Public/AHR-Event-Fusion.md`).
+- Integrations with agent‑provided hook mechanisms (e.g., Claude Code hooks) to emit SessionMoments and trigger FsSnapshots. Shell‑level hooks are out of scope. **SC25 commit `737edbf93` promoted the SC11 stub into real per-agent hook scripts that POST `SessionMoment` events to the in-VM recorder UDS**; per-agent hook directories + `ah-emit-session-moment` helper now back a working SessionMoment emission path. Recorder-side `/v1/session-moments` ingestion endpoint is the remaining piece (AHR Event Fusion follow-up).
 - Credential bridges via env pass‑through and read‑only mounts; no secrets in layers.
 - Location: `packaging/devcontainers/agents-base/{Dockerfile,vm-recipe.toml,hooks/,scripts/}`.
 
@@ -39,10 +39,10 @@ References:
 - Layer-3 recipe at `.ah/devcontainer-recipe.toml` (sibling to `.ah/vm-recipe.toml`); `ah vm build` auto-detects the right one by host platform (Tart on macOS, devcontainer on Linux), with `--recipe PATH` override.
 - Layer-4 starting-point materialization via `ah vm starting-point [--clean | --dirty] [--ref REF]` (Commit 4); driven by `scripts/dev-vm/stages/agent-harbor-starting-point.sh` and tagged `<recipe>-startingpoint-<sha>` (or `<recipe>-startingpoint-<sha>-dirty` in dirty mode).
 
-4. AH CLI integration — **shipped (SC11 Commit 5)**
+4. AH CLI integration — **shipped (SC11 Commit 5; `ah health --caches` shipped in SC25)**
 
 - `ah repo check` invokes `.devcontainer/ah-healthcheck` via Dev Containers CLI when available; falls back to `just health`/`make health` on host. With `--host`, runs the script directly on the host (useful for iterating without rebuilding the container).
-- `ah health --caches` prints configured cache mounts and sizes. **Not yet implemented** — separate follow-up.
+- `ah health --caches` prints configured cache mounts and sizes per the Devcontainer-Cache-Guidelines.md inventory. **Shipped in SC25 commit `eb7d967ae`** (closes C4b).
 
 5. CI pipeline — **deferred**
 
@@ -135,7 +135,7 @@ M9. Documentation and examples (1–2d)
 - M3: shipped (SC11 Commit 3 — `containerEnv` allowlist expanded in devcontainer.json: OPENAI/ANTHROPIC/OPENROUTER/HUGGING_FACE_HUB_TOKEN + GITHUB/GITLAB/BITBUCKET tokens)
 - M4: shipped (SC11 Commit 3 — per-language cache volumes added: npm/yarn/pnpm/pip/go-build/go-mod, on top of the pre-existing nix-store + cargo caches)
 - M5: shipped (SC11 Commit 5 — `.devcontainer/ah-healthcheck` + `ah repo check` with `--json` and `--host` fallback paths)
-- M6: stub (SC11 Commit 2 — hook directories + `ah-emit-session-moment` helper; full AHR fusion wiring deferred)
+- M6: partial (SC11 Commit 2 — hook directories + `ah-emit-session-moment` helper; SC25 commit `737edbf93` — per-agent hook scripts emit `SessionMoment` events via a UDS POST to the in-VM recorder. **Recorder-side ingestion endpoint (`/v1/session-moments`) is the remaining piece** — tracked as a follow-up under the AHR Event Fusion spec.)
 - M7: pending (cross-platform CI matrix)
 - M8: pending (GHCR publication + SBOM)
 - M9: pending (docs site updates)
@@ -143,3 +143,6 @@ M9. Documentation and examples (1–2d)
 ### Change log
 
 - 2026-06-15: SC11 Commits 1–5 land the four-layer base image set (Layer-2 nix-base, Layer-2.5 agents-base, Layer-3 project, Layer-4 starting-point) plus the `ah vm starting-point` and `ah repo check` CLI integrations.
+- 2026-06-15 (SC25): commit `eb7d967ae` ships `ah health --caches` (closes C4b — Devcontainer-Cache-Guidelines cache-mount inventory).
+- 2026-06-15 (SC25): commit `737edbf93` promotes M6 from STUB to PARTIAL — per-agent hook scripts emit `SessionMoment` events via UDS POST to the in-VM recorder; recorder-side ingestion endpoint remains as the only follow-up gap.
+- 2026-06-15 (SC25): commit `22d7a7e8e` closes C3 — `DockerOrchestrator` now properly implements the `VmOrchestrator` trait (was a stub in earlier SC10–SC11 commits).

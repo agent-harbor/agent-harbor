@@ -182,6 +182,60 @@ direnv exec . cargo clippy -p ah-cloud-vm    --lib --tests -- -D warnings
 direnv exec . cargo clippy -p ah-cli         --lib --tests -- -D warnings
 ```
 
+## SC17–SC26 reconciliation (2026-06-15)
+
+Closeout milestone SC26 walked the commit graph from SC17 through SC25 and verified the status of every "deferred" / "follow-up" / "stub" / "TODO" mention. Summary by sub-track:
+
+### Clippy hygiene (SC23 → SC26)
+
+SC23 only shipped clippy clean for `ah-rest-server` (commit `5a4790b0a`). SC26 verified the remaining four most-touched crates from the SC2–SC15 inventory:
+
+| Crate                | SC26 `clippy -p <crate> --tests -- -D warnings`                             |
+| -------------------- | --------------------------------------------------------------------------- |
+| `ah-vm`              | pass (no findings)                                                          |
+| `ah-cloud-bootstrap` | pass (no findings)                                                          |
+| `ah-recorder`        | pass (no findings; only a transitive upstream warning from `sqlx-postgres`) |
+| `ah-daemon`          | pass (no findings; same transitive warning)                                 |
+
+All four were already clean against the current clippy ruleset — no follow-up commits needed. The transitive `sqlx-postgres v0.8.0` upstream warning is tracked separately.
+
+### SC15 deferred image wiring (SC15 → SC24 → SC26)
+
+The `tests/sc15-incus/` harness's `cluster.nix` enumerates seven NixOS roles (`ah-host`, `ah-executor`, k3s × 2, nomad × 2, mock-cloud), each importing a per-role NixOS module that references `pkgs.ah`. The corresponding `flake.nix#packages.<system>.sc15-images.*` derivations that would override `pkgs.ah` with a (cross-)compiled binary and turn each role into an Incus image are **not yet wired up**.
+
+What SC24 did ship:
+
+- `scripts/cross-compile/aarch64-linux.sh` — cross-compile lane for the `ah` binary to `aarch64-unknown-linux-gnu`. SC26 verified the script builds a 118 MB ELF aarch64 binary in ~6 min on an M-series Mac, but the output binary's interpreter is a Nix-store path (`/nix/store/<hash>-glibc-aarch64-unknown-linux-gnu-2.42-61/lib/ld-linux-aarch64.so.1`) that only resolves inside a NixOS instance built from the same nixpkgs hash. It therefore cannot run on a stock Ubuntu host or on the stock `images:nixos/unstable` Incus container (the Incus image's nixpkgs hash differs from the dev shell's). This is documented in commit `0c1d7c62e`.
+- `tests/sc15-incus/run.sh` SKIP contract (`92809643d`) — scenarios that need `pkgs.ah` cleanly `exit 77` per the POSIX skip-code convention when the prerequisite is missing.
+
+What SC26 verified live, inside an aarch64 Tart Ubuntu 24.04 VM:
+
+- `tests/sc15-incus/substrate-readiness.sh` passes end-to-end against the VM's preinstalled Incus + k3s + Nomad daemons (Incus launches `images:ubuntu/24.04`, k3s runs a busybox pod, Nomad runs a `raw_exec` batch job; greeting strings round-trip through all three). This is the upstream-of-`run.sh` acceptance gate per the script's own docstring.
+- The three SC15 scenarios that need a running `ah` inside `ah-host` (`devcontainer-direct`, `k8s-real-k3s`, `nomad-real`) cannot be executed end-to-end until the `flake.nix` image wiring lands or the cross-compile script switches to a portable ELF target (e.g. patchelf to `/lib/ld-linux-aarch64.so.1` + statically link `libseccomp`). Both are non-trivial design decisions tracked separately.
+
+What SC26 did fix:
+
+- `substrate-readiness.sh` now surfaces the actual `nomad job run` stderr + `nomad job status` output instead of guessing at the cause, and the error hint enumerates the three common fixes (raw_exec plugin block, `cpu_total_compute`, `systemctl start nomad`). Commit `1431710b4`.
+- `tests/sc15-incus/nixos-configs/nomad-client.nix` pins `client.cpu_total_compute = 4000` so aarch64 NixOS nodes are usable by Nomad (without it, Nomad's CPU probe computes total_compute=0 and every placement fails with "no available nodes"). Same commit.
+- `tests/sc15-incus/cluster.nix` module-doc now explicitly acknowledges the deferred image-wiring gap and points readers at this report.
+
+### MITM proxy + AHR event flow (SC17 → SC21 → SC22 → SC25 → SC26)
+
+SC17 shipped the skeleton (CA + shim baked into base images, recorder env-var injection, gated behind `AH_IN_VM_MITM_ENABLE=1`). SC21 wired the spawn (`74b3ee7b5`). SC22 fixed the wiring gap where the spawn was disabled in practice (`053102def`). SC25 wired the per-agent hook scripts to emit `SessionMoment` events (`737edbf93`). What remains deferred:
+
+- HTTP UDS endpoint in the recorder accepting `/v1/session-moments` POSTs from the per-agent hooks. The hooks emit, but the recorder's ingestion side is a follow-up (`737edbf93` commit body documents this). Not blocking SC25 because the SC25 hook contract was the deliverable; the recorder-side glue is a separate piece of work scheduled outside the SC1–SC26 closeout window.
+- Full CA-fingerprint audit in `InVmLocalServices::probe_mitm_ca` (read `/usr/local/share/ah-mitm/ca.fingerprint`, hash `/etc/ssl/certs/ca-certificates.crt`, compare). Today the probe only confirms both files exist before activating the MITM path. Same deferral note as SC17's spec body.
+- Snapshot trigger `FileWritten → AgentFS snapshot`: `EventFusionBuffer` supports `SnapshotTriggerSource::Shim`, but wiring shim events into the recorder fusion pipeline is deferred per the SC21 commit body (`74b3ee7b5`).
+
+### Sandbox per-branch PathPolicy (SC22)
+
+Commit `205cd224d` ships the multi-drive device map + path-class verifier; commit `e294c543f` ships the cross-platform path-class contract tests, which are intentionally pinned to fail on missing implementation cells. Each failure points at a specific tracked task (#36, #37, #39, #40, #41 per the commit body). These are explicit follow-ups, not regressions, and are out of the SC26 closeout scope.
+
+### Caveat 1 + Caveat 2 update (SC23 → SC26)
+
+- Caveat 1 (test-isolation issues in `ah-cli`): partially addressed by SC23 commit `679bfac74` which threaded `db_path` through `GenericLocalTaskManager` for tests, eliminating the `daemon_rpc.rs` / `daemon_workspace.rs` SQLite locked-DB class. The "subprocess-spawning tests missing shared fixtures" class is unchanged from SC16. D4 follow-up — deletion of `crates/ah-cli/tests/agent_start_vm.rs` — remains tracked separately per the commit body.
+- Caveat 2 (Xcode SDK missing in dev shell): closed by SC23 commit `7f79b1dc1` (`feat(flake.nix): SC23 — wire MacOSX.sdk through nix dev shell (B4)`). The `xcrun` warning no longer appears.
+
 ## See also
 
 - [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org) — the plan whose SC2–SC15 deliverables this report stabilizes; SC16 itself is not a row in that plan's tracking table because it ships no new feature surface, only regression fixes + clippy cleanup of the work that landed in SC2–SC15.
