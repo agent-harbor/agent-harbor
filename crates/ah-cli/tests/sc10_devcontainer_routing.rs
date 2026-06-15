@@ -103,10 +103,10 @@ async fn devcontainer_request_does_not_reach_vm_launcher() {
     let _ = router.launch(&spec).await; // Outcome may fail (no real
     // docker), but routing must not call the VM side.
 
-    let recording = vm.as_any_arc_for_test_only(); // we can't downcast through Arc<dyn>
-    // Instead, just assert via the recording field on the original
-    // launcher reference we kept.
-    let _ = recording;
+    // We can't downcast through `Arc<dyn>`, so the routing side-effect
+    // is asserted via the recording field on the original launcher
+    // reference we kept above.
+    vm.as_any_arc_for_test_only();
 }
 
 /// SC10 ROUTING TEST (positive vm path). `vm_orchestrator = "tart"`

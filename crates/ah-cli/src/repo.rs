@@ -225,7 +225,7 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             }
             cmd.current_dir(&repo_path);
             (
-                format!(".devcontainer/ah-healthcheck (host-direct)"),
+                ".devcontainer/ah-healthcheck (host-direct)".to_string(),
                 cmd.output().with_context(|| format!("invoke {}", healthcheck.display()))?,
             )
         } else {

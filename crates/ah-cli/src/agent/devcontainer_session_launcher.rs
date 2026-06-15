@@ -328,7 +328,6 @@ fn sanitize_name(s: &str) -> String {
 mod tests {
     use super::*;
     use ah_cloud_bootstrap::SCHEMA_VERSION;
-    use base64::Engine as _;
 
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {

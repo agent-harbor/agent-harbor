@@ -764,7 +764,10 @@ diff --git a/y b/y
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
-            eprintln!("skipping: git not available on PATH");
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("skipping: git not available on PATH");
+            }
             return;
         }
 
