@@ -478,6 +478,21 @@ impl VmOrchestrator for MockVmOrchestrator {
             Ok(mock_vm.snapshots.keys().cloned().collect())
         })
     }
+
+    /// SC22 C1a: mirror `tart clone <image> <tag>` semantics — duplicate
+    /// the image entry under the new tag so subsequent `list_images`
+    /// surfaces both.
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        self.record("tag_image", vec![image.to_owned(), tag.to_owned()]);
+        let mut images = self.images.lock().expect("lock poisoned");
+        if !images.iter().any(|i| i == image) {
+            return Err(VmError::NotFound(image.to_owned()));
+        }
+        if !images.iter().any(|i| i == tag) {
+            images.push(tag.to_owned());
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

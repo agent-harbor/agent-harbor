@@ -1111,6 +1111,28 @@ impl VmOrchestrator for TartOrchestrator {
             Err(VmError::NotFound(image.to_string()))
         }
     }
+
+    /// SC22 C1a: `ah vm promote <image> --to <tag>`.
+    ///
+    /// Tart has no first-class "tag" primitive — aliasing happens by
+    /// cloning the source bundle under the new name. If `tag` already
+    /// exists we replace it (matches Tart's `tart push --replace` and
+    /// our own `finalize_as_image` semantics).
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        let existing = self.list_tart_vms();
+        if !existing.iter().any(|v| v == image) {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if image == tag {
+            // No-op: promoting an image to its own name is harmless and
+            // happens during recipe-driver dry runs.
+            return Ok(());
+        }
+        if existing.iter().any(|v| v == tag) {
+            self.delete_tart_vm(tag);
+        }
+        self.clone_tart_vm(image, tag)
+    }
 }
 
 // ---------------------------------------------------------------------------

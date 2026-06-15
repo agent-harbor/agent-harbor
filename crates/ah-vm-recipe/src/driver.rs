@@ -866,6 +866,10 @@ impl VmOrchestrator for MockOrchestrator {
             .clone()
             .unwrap_or_else(|| "sha256:mock-image".to_string()))
     }
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        self.extra_calls.lock().unwrap().push(format!("tag_image:{image}:{tag}"));
+        self.inner.tag_image(image, tag)
+    }
 }
 
 // ---------------------------------------------------------------------------

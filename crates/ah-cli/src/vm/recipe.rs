@@ -531,17 +531,63 @@ pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Resu
 }
 
 /// Implementation of `ah vm promote`.
+///
+/// SC22 C1a: walks the available orchestrators and dispatches to the
+/// first one that owns `args.image`, then calls
+/// [`VmOrchestrator::tag_image`] to repoint the alias. Backends that
+/// don't implement `tag_image` return [`VmError::NotAvailable`]; the
+/// CLI surfaces that as a clear "backend does not support promote"
+/// message so the operator knows to switch backends rather than
+/// re-run with different flags.
 pub fn run_vm_promote(
     orchestrators: &[&dyn VmOrchestrator],
     args: &VmPromoteArgs,
 ) -> Result<String> {
-    let _ = orchestrators;
-    // Promotion = re-tagging. Our orchestrator surface doesn't yet
-    // expose a generic "tag" primitive, so we surface a clear stub.
-    Ok(format!(
-        "ah vm promote not yet implemented for any backend; would repoint '{}' → '{}'\n",
-        args.image, args.to
-    ))
+    let mut last_err: Option<String> = None;
+    for orch in orchestrators {
+        match orch.tag_image(&args.image, &args.to) {
+            Ok(()) => {
+                return Ok(format!(
+                    "Promoted '{}' → '{}' on {} (backend: {})\n",
+                    args.image,
+                    args.to,
+                    orch.name(),
+                    orch.id()
+                ));
+            }
+            Err(ah_vm::VmError::NotFound(_)) => {
+                // Try the next orchestrator — the image may live in a
+                // sibling backend's store.
+                continue;
+            }
+            Err(ah_vm::VmError::NotAvailable(backend)) => {
+                last_err = Some(format!(
+                    "backend '{backend}' does not support `tag_image` (`ah vm promote`)"
+                ));
+                continue;
+            }
+            Err(other) => {
+                bail!(
+                    "tag_image on {} failed for '{}' → '{}': {}",
+                    orch.id(),
+                    args.image,
+                    args.to,
+                    other
+                );
+            }
+        }
+    }
+    if let Some(msg) = last_err {
+        bail!(
+            "ah vm promote: image '{}' not found in any orchestrator that supports tagging ({})",
+            args.image,
+            msg
+        );
+    }
+    bail!(
+        "ah vm promote: image '{}' not found in any orchestrator's image store",
+        args.image
+    )
 }
 
 /// Implementation of `ah vm inspect`.
@@ -809,5 +855,42 @@ tags = ["latest"]
                 || (digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())),
             "got: {digest}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1a: ah vm promote
+    // -----------------------------------------------------------------
+
+    /// `ah vm promote <image> --to <tag>` calls the orchestrator's
+    /// `tag_image` and surfaces a success line referencing both names.
+    #[test]
+    fn run_vm_promote_calls_tag_image_on_matching_orchestrator() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let mock = MockVmOrchestrator::new().with_image("ah-demo:build-1");
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmPromoteArgs {
+            image: "ah-demo:build-1".to_string(),
+            to: "ah-demo:latest".to_string(),
+        };
+        let out = run_vm_promote(&orchs, &args).expect("promote");
+        assert!(out.contains("Promoted"), "got: {out}");
+        assert!(out.contains("ah-demo:build-1"));
+        assert!(out.contains("ah-demo:latest"));
+        // The mock should now expose both names.
+        assert!(mock.list_images().unwrap().contains(&"ah-demo:latest".to_string()));
+    }
+
+    /// `ah vm promote` against a missing image bails with NotFound.
+    #[test]
+    fn run_vm_promote_errors_on_missing_image() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let mock = MockVmOrchestrator::new();
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmPromoteArgs {
+            image: "nope".to_string(),
+            to: "anything".to_string(),
+        };
+        let err = run_vm_promote(&orchs, &args).expect_err("should fail");
+        assert!(err.to_string().contains("not found"), "got: {err}");
     }
 }

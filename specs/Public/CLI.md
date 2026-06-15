@@ -4994,10 +4994,14 @@ OPTIONS
   --to <TAG>              The new tag to make point at IMAGE.
                           Required.
 
-STATUS
-  Stubbed in SC4: prints "ah vm promote not yet implemented for any
-  backend; would repoint <image> → <tag>". The full implementation
-  lands when the orchestrator surface gains a generic "tag" primitive.
+BEHAVIOR (SC22 C1a)
+  Walks the available orchestrators and dispatches to the first one
+  that owns IMAGE, then invokes `VmOrchestrator::tag_image(image,
+  tag)`. Tart implements this by cloning the source bundle under the
+  new name (Tart has no first-class "tag" primitive; aliasing happens
+  via clone). Backends that do not implement `tag_image` return
+  `VmError::NotAvailable` and the CLI prints a clear "backend X does
+  not support tag_image" diagnostic.
 ```
 
 #### ah vm inspect (SC4)
