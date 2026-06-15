@@ -4,11 +4,15 @@ blockmap
 bootout
 browsable
 dasht
+devstack
 docset
 docsets
 ENODEV
 frontends
+httpmock
 localstripe
+lxdbr
+nestedvirt
 pandoc
 Resumability
 serverd

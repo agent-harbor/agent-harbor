@@ -2414,6 +2414,11 @@
     "virtfs",
     "cirruslabs",
     "hudochenkov",
-    "dogfooded"
+    "dogfooded",
+    "devstack",
+    "httpmock",
+    "lxdbr",
+    "nestedvirt",
+    "wiremocks"
   ]
 }
