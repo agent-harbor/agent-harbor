@@ -17,6 +17,9 @@ pub mod drop_privs_exec;
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
+// SC22 C2 — `ah server install --launch-at-login | --system`.
+#[cfg(target_os = "macos")]
+pub mod install;
 #[cfg(unix)]
 pub mod perm_setup;
 // M15 — executor-resident pull-RPC dispatcher.
@@ -88,6 +91,13 @@ pub enum ServerCommands {
     #[cfg(unix)]
     #[command(name = "drop-privs-exec", hide = true)]
     DropPrivsExec(drop_privs_exec::DropPrivsExecArgs),
+    /// SC22 C2 — Install the unified Agent Harbor server as a macOS
+    /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
+    /// `com.agent-harbor.server.plist` into the matching launchd
+    /// search directory and `launchctl bootstrap`s it.
+    #[cfg(target_os = "macos")]
+    #[command(name = "install")]
+    Install(install::InstallArgs),
 }
 
 impl ServerArgs {
@@ -98,6 +108,8 @@ impl ServerArgs {
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
+            #[cfg(target_os = "macos")]
+            Some(ServerCommands::Install(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

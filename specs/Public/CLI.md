@@ -3162,6 +3162,50 @@ BEHAVIOR (M9 skeleton):
 - M9 logs `"would connect to <url>"` per entry; the real per-enrollment
   QUIC multiplexer lands in M10.
 
+#### ah server install (macOS only)
+
+```text
+ah server install [--launch-at-login | --system] [--dry-run]
+
+DESCRIPTION
+  Install the unified Agent Harbor server as a macOS launchd unit so it
+  comes up automatically. Exactly one mode flag is required:
+
+  --launch-at-login   Install as a per-user LaunchAgent under
+                      ~/Library/LaunchAgents/com.agent-harbor.server.plist
+                      and `launchctl bootstrap gui/<uid> <plist>`.
+                      Use this for single-user developer workstations
+                      where the server should track the user's login
+                      state.
+
+  --system            Install as a system-wide LaunchDaemon under
+                      /Library/LaunchDaemons/com.agent-harbor.server.plist
+                      and `launchctl bootstrap system <plist>`. Requires
+                      root (re-run with `sudo`). Use this for shared /
+                      multi-user workstations or production hosts where
+                      the server must be available before any user logs
+                      in.
+
+  --dry-run           Print the planned actions (which directory the
+                      plist would land in and the `launchctl bootstrap`
+                      target) without writing files or invoking
+                      launchctl.
+```
+
+BEHAVIOR:
+
+- The embedded `com.agent-harbor.server.plist` body is identical for
+  both modes — only the destination directory and the `launchctl
+bootstrap` target differ. The plist's `ProgramArguments` invoke
+  `/usr/local/bin/ah server start`, so the installed unit drives the
+  SC2 unified-server entry point.
+- The plist sets `RunAtLoad=true` + `KeepAlive=true` with
+  `ThrottleInterval=10s` so launchd restarts the process on crash but
+  throttles tight crash loops.
+- Linux installations use the systemd units shipped under
+  `packaging/linux/`; `ah server install` is currently a macOS-only
+  helper.
+
 #### ah enroll
 
 ```text

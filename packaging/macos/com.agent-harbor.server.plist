@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  com.agent-harbor.server — macOS LaunchAgent / LaunchDaemon for the
+  unified Agent Harbor server.
+
+  SC2: a single per-host long-lived process owns the REST/SSE listener,
+  the fleet QUIC service, the ACP gateway, the recording aggregator,
+  the daemon control socket, and the auto-daemonization PID file. This
+  plist is the launchd unit that brings that process up at boot or
+  user-login time, depending on how it is installed:
+
+    - As a LaunchAgent in ~/Library/LaunchAgents/, it runs in the user's
+      session at login. Use this for single-user developer workstations
+      where the server should track the user's login state.
+
+    - As a LaunchDaemon in /Library/LaunchDaemons/, it runs as root at
+      boot. Use this for shared / multi-user workstations or production
+      hosts where the server must be available before any user logs in.
+
+  Install via:
+
+    ah server install --launch-at-login   # → LaunchAgent
+    ah server install --system            # → LaunchDaemon (requires sudo)
+
+  The two modes share this same plist body; the installer only changes
+  the destination directory and the `launchctl bootstrap` target
+  (`gui/<uid>` vs `system`).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agent-harbor.server</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/ah</string>
+        <string>server</string>
+        <string>start</string>
+    </array>
+
+    <!-- Restart on crash; launchctl unloads the unit cleanly on logout
+         (LaunchAgent) or shutdown (LaunchDaemon). -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Throttle restarts to avoid tight crash loops eating CPU. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/ah-server.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/ah-server.log</string>
+</dict>
+</plist>
