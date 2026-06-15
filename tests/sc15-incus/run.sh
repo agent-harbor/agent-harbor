@@ -158,12 +158,30 @@ run_scenario() {
     fail "scenario '$name' not found at $script"
   fi
   log "running scenario: $name"
-  if AH_BIN="$AH_BIN" INCUS_PROJECT="$PROJECT" bash "$script"; then
+  set +e
+  AH_BIN="$AH_BIN" INCUS_PROJECT="$PROJECT" bash "$script"
+  local rc=$?
+  set -e
+  case "$rc" in
+  0)
     printf 'PASS sc15:%s\n' "$name"
-  else
-    printf 'FAIL sc15:%s\n' "$name"
+    return 0
+    ;;
+  77)
+    # POSIX SKIP convention (Autotest, sysexits(3)).  Per
+    # SC15 scenario contract: a scenario emits `exit 77`
+    # together with a one-line "SKIP — <reason>" prefix to
+    # the log when a host-side prerequisite (docker daemon,
+    # /dev/kvm, etc.) is absent.  We treat the run as
+    # non-failing so the rest of the suite continues.
+    printf 'SKIP sc15:%s\n' "$name"
+    return 0
+    ;;
+  *)
+    printf 'FAIL sc15:%s (exit %d)\n' "$name" "$rc"
     return 1
-  fi
+    ;;
+  esac
 }
 
 run_all_scenarios() {
