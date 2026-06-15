@@ -251,8 +251,10 @@ impl CloudOrchestrator for NomadOrchestrator {
         };
         let stage =
             tempfile::tempdir().map_err(|e| VmError::OperationFailed(format!("stage dir: {e}")))?;
-        let mut ctx = RenderContext::default();
-        ctx.stage_dir = Some(stage.path().to_path_buf());
+        let ctx = RenderContext {
+            stage_dir: Some(stage.path().to_path_buf()),
+            ..RenderContext::default()
+        };
         let cp = choose_carrier(platform, bootstrap, &ctx)
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
 

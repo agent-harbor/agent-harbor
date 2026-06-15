@@ -695,7 +695,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     };
     let mut h = Sha256::new();
     h.update(&opad);
-    h.update(&inner);
+    h.update(inner);
     h.finalize().to_vec()
 }
 
