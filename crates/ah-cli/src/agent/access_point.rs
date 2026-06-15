@@ -1585,6 +1585,17 @@ impl AccessPointArgs {
                 ),
             );
 
+            // SC22 D1: construct the `StaticExecutorRouter` here so the
+            // SAME instance is shared between the REST stack (via
+            // `UnifiedServerConfig::executor_session_router`) and the
+            // fleet QUIC accept loop's `handle_executor_connection`.
+            // Without the shared instance, the disconnect-side
+            // `forget_routes_for_executor` would mutate a router the
+            // REST handlers never consult and stale session routes
+            // would survive an executor tear-down.
+            let shared_executor_router =
+                std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+
             // Load fleet configuration if provided
             let fleet_config = self.load_fleet_config()?;
             let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
@@ -1633,6 +1644,7 @@ impl AccessPointArgs {
                 .unified_server_config(
                     Some(shared_svid_issuer.clone()),
                     Some(shared_executor_presence.clone()),
+                    Some(shared_executor_router.clone()),
                 )
                 .await?;
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
@@ -1669,6 +1681,7 @@ impl AccessPointArgs {
                 shared_executor_presence.clone(),
                 server_tls,
                 database.clone(),
+                Some(shared_executor_router.clone()),
             );
 
             // Optionally start HTTP CONNECT service for SSH tunneling
@@ -1742,6 +1755,9 @@ impl AccessPointArgs {
         shared_executor_presence: Option<
             std::sync::Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
         >,
+        shared_executor_router: Option<
+            std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
+        >,
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
@@ -1789,6 +1805,7 @@ impl AccessPointArgs {
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
+            executor_session_router: shared_executor_router,
         })
     }
 
@@ -1847,6 +1864,10 @@ impl AccessPointArgs {
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
             executor_presence: None,
+            // Daemon-mode keeps the SC9-era behavior: the runtime mints
+            // its own private router because there's no fleet listener
+            // that would need to share one.
+            executor_session_router: None,
         })
     }
 
@@ -1935,6 +1956,11 @@ impl AccessPointArgs {
         executor_presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
         server_tls: FleetServerTls,
         database: Option<Arc<Database>>,
+        // SC22 D1: the static router shared with the REST stack so
+        // disconnects can drop matching session_id → executor_id
+        // routes. `None` is accepted (legacy callers) but production
+        // wiring always passes `Some` for SC9-era environments.
+        executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let tenant_id = {
@@ -1979,6 +2005,7 @@ impl AccessPointArgs {
             let inventory = fleet_inventory.clone();
             let expected_tenant_id = tenant_id.clone();
             let db_for_conn = database.clone();
+            let router_for_conn = executor_router.clone();
 
             tokio::spawn(async move {
                 match connecting.await {
@@ -1996,6 +2023,7 @@ impl AccessPointArgs {
                             inventory,
                             &expected_tenant_id,
                             db_for_conn,
+                            router_for_conn,
                         )
                         .await
                         {
@@ -2645,6 +2673,14 @@ pub async fn handle_executor_connection(
     _inventory: Arc<RwLock<FleetInventory>>,
     expected_tenant_id: &str,
     database: Option<Arc<Database>>,
+    // SC22 D1: optional static-route registry. When set, this is the
+    // same `StaticExecutorRouter` instance the REST stack consults to
+    // decide between local AgentFS dispatch and executor pull-RPC
+    // dispatch; on disconnect we drop every route that targeted this
+    // executor so the next dispatch attempt routes-fresh through the
+    // launch endpoint instead of pulling against a torn-down QUIC
+    // connection.
+    executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 ) -> Result<()> {
     let remote_addr = connection.remote_address();
 
@@ -2927,6 +2963,24 @@ pub async fn handle_executor_connection(
             debug!(
                 executor_id = %executor_id,
                 "Cleared executor features on disconnect"
+            );
+        }
+    }
+
+    // SC22 D1 (closes SC9 D1): drop every static-route entry that
+    // targeted this executor. Without this, sessions that were
+    // dispatched here keep a dangling `ExecutorPullClient` Arc that
+    // wraps a torn-down QUIC connection, and the next REST pull-RPC
+    // (`GET /sessions/{id}/diff`, `…/branches`, etc.) fails late
+    // instead of falling back to local AgentFS or surfacing
+    // `503 executor_unreachable` immediately.
+    if let Some(router) = executor_router.as_ref() {
+        let removed = router.forget_routes_for_executor(&executor_id).await;
+        if removed > 0 {
+            debug!(
+                executor_id = %executor_id,
+                removed,
+                "Dropped stale executor routes on disconnect"
             );
         }
     }

@@ -63,6 +63,7 @@ use ah_domain_types::executor_features::{
     FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope, feature_set_hash,
 };
 use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
+use ah_rest_server::executor_routing::StaticExecutorRouter;
 use anyhow::{Context, Result};
 use quinn::{ClientConfig, Endpoint, ServerConfig};
 use rcgen::generate_simple_self_signed;
@@ -167,6 +168,21 @@ async fn spawn_access_point_handler(
     tokio::task::JoinHandle<Result<()>>,
     ClientConfig,
 )> {
+    spawn_access_point_handler_with_router(database, expected_tenant_id, None).await
+}
+
+/// SC22 D1: variant that injects an optional shared
+/// [`StaticExecutorRouter`] so the test can register a route before
+/// `Hello` arrives and assert it is dropped on disconnect.
+async fn spawn_access_point_handler_with_router(
+    database: Arc<Database>,
+    expected_tenant_id: String,
+    router: Option<Arc<StaticExecutorRouter>>,
+) -> Result<(
+    SocketAddr,
+    tokio::task::JoinHandle<Result<()>>,
+    ClientConfig,
+)> {
     let (server_config, cert_der) = gen_test_server_config();
     let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
     let endpoint = Endpoint::server(server_config, listen_addr)?;
@@ -186,6 +202,7 @@ async fn spawn_access_point_handler(
             inventory,
             &expected_tenant_id,
             Some(database),
+            router,
         )
         .await
     });
@@ -328,5 +345,107 @@ async fn hello_features_persisted_and_cleared_via_access_point() {
         advertised_hash,
         feature_set_hash(&features),
         "feature_set_hash must be deterministic over the same input"
+    );
+}
+
+/// SC22 D1 integration: the access point's fleet-side
+/// `handle_executor_connection` calls
+/// `StaticExecutorRouter::forget_routes_for_executor` on disconnect, so
+/// a session_id that was routed to `executor_id` before disconnect
+/// becomes unrouted afterwards.
+///
+/// Wire-up:
+///   1. Construct a shared `StaticExecutorRouter`.
+///   2. Pre-register a session route pointing at `"executor-disc-1"`
+///      (the executor_id the test client will send in its Hello).
+///   3. Spawn the access-point handler with the shared router.
+///   4. Send a Hello as `"executor-disc-1"`, wait for HelloAck.
+///   5. Verify the pre-registered route resolves to the executor
+///      (sanity check that the router shares state with the test).
+///   6. Drop the executor's QUIC streams + connection.
+///   7. Wait for the handler task to return Ok (= cleanup ran).
+///   8. Verify the route is gone.
+#[tokio::test]
+async fn router_route_is_forgotten_when_executor_disconnects() {
+    use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
+    use ah_rest_server::executor_routing::{
+        ExecutorPullClient, ExecutorRoute, ExecutorSessionRouter, PullClientError,
+    };
+
+    /// Minimal no-op pull client. Routes only need an `Arc<dyn
+    /// ExecutorPullClient>` to install; the test never dispatches an
+    /// RPC against it.
+    struct InertPullClient;
+    #[async_trait::async_trait]
+    impl ExecutorPullClient for InertPullClient {
+        async fn call(&self, _request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
+            Err(PullClientError::Transport("inert stub".to_string()))
+        }
+    }
+
+    let (db, _dir) = fresh_db().await;
+    let db = Arc::new(db);
+    let router = Arc::new(StaticExecutorRouter::new());
+
+    // 2. Pre-register a session route that points at the executor the
+    // test client will become.
+    let client: Arc<dyn ExecutorPullClient> = Arc::new(InertPullClient);
+    router
+        .set_executor_route("session-routed-by-test", "executor-disc-1", client.clone())
+        .await;
+    assert!(
+        matches!(
+            router.route_session("session-routed-by-test").await,
+            Some(ExecutorRoute::Executor { ref executor_id, .. }) if executor_id == "executor-disc-1"
+        ),
+        "router should resolve to the executor route we just installed"
+    );
+
+    // 3. Spawn the handler with the SAME router clone.
+    let (server_addr, ap_handle, client_config) = spawn_access_point_handler_with_router(
+        db.clone(),
+        TEST_TENANT_ID.to_string(),
+        Some(router.clone()),
+    )
+    .await
+    .expect("spawn access-point handler");
+
+    // 4. Send a Hello as the matching executor_id.
+    let hello = Hello::new("executor-disc-1", AuthzContext::new(TEST_TENANT_ID));
+    let (connection, mut send, mut recv) =
+        connect_executor(server_addr, client_config).await.expect("connect executor");
+    write_one_message(&mut send, &ControlMessage::Hello(hello))
+        .await
+        .expect("send Hello");
+
+    let ack = timeout(TEST_TIMEOUT, read_one_message(&mut recv))
+        .await
+        .expect("HelloAck timeout")
+        .expect("read HelloAck");
+    match ack {
+        ControlMessage::HelloAck(a) => {
+            assert!(a.authorized, "executor should be authorized");
+        }
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+
+    // 6. Tear down the executor side.
+    drop(send);
+    drop(recv);
+    connection.close(0u32.into(), b"test done");
+    drop(connection);
+
+    // 7. Wait for the handler task to finish — the forget-routes call
+    // runs just before it returns Ok(()).
+    let task_result = timeout(TEST_TIMEOUT, ap_handle)
+        .await
+        .expect("AP handler timeout")
+        .expect("AP handler task panicked");
+    task_result.expect("AP handler must complete cleanly");
+
+    // 8. The pre-registered route MUST be gone.
+    assert!(
+        router.route_session("session-routed-by-test").await.is_none(),
+        "route should be dropped after the executor disconnected"
     );
 }

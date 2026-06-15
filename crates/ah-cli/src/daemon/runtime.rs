@@ -118,6 +118,18 @@ pub struct UnifiedServerConfig {
     /// that only REST endpoints see, which is fine for `ah daemon
     /// serve` (no fleet-QUIC listener) but breaks LR4 end-to-end.
     pub executor_presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
+
+    /// SC22 D1: optional pre-constructed static executor router. When
+    /// `Some`, the runtime installs this exact instance into
+    /// `AppState::executor_session_router` instead of creating a
+    /// fresh one. The fleet-side `handle_executor_connection` keeps a
+    /// clone of the same `Arc<StaticExecutorRouter>` so it can call
+    /// `forget_routes_for_executor` on disconnect — without this
+    /// sharing, the REST stack and the fleet QUIC service would
+    /// observe two different routers and the disconnect cleanup
+    /// would be a no-op for the REST side.
+    pub executor_session_router:
+        Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 }
 
 #[cfg(not(unix))]
@@ -158,6 +170,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         upgrade_from,
         svid_issuer,
         executor_presence,
+        executor_session_router,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -395,8 +408,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // `register_executor_route` default is a no-op, so the in-tree
         // `StaticExecutorRouter` is the implementation that actually
         // accepts writes.
-        let session_router =
-            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+        //
+        // SC22 D1: prefer the caller-supplied router when one is set so
+        // the fleet-side `handle_executor_connection` can call
+        // `forget_routes_for_executor` against the SAME instance the
+        // REST handlers consult. The fallback path (no shared instance)
+        // still mints a private router so the legacy `ah daemon serve`
+        // entry point keeps working.
+        let session_router = executor_session_router.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
+        });
         state.executor_session_router = Some(
             session_router
                 as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
