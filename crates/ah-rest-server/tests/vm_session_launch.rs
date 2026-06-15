@@ -138,8 +138,22 @@ async fn wait_for_health(base_url: &str) {
 }
 
 // ===========================================================================
-// (1) Happy path — VM enrolls + handler returns ready.
+// (1) Happy path — VM enrolls; handler proceeds to ExecuteAgent dispatch.
 // ===========================================================================
+//
+// Post-SC7: after the in-VM daemon enrolls, the handler dispatches
+// `ExecuteAgent` over the QUIC connection retained on the presence
+// registry. The legacy `StubVmSessionLauncher` only writes a synthetic
+// presence record (no QUIC connection), so the dispatch leg surfaces
+// `status="error"` with the well-known "no QUIC connection retained"
+// detail. The presence-await leg — the original LR3 contract this test
+// guards — is still proven by the launcher being called exactly once,
+// the bootstrap JTI making it back, and the dispatch reaching the QUIC
+// lookup (rather than reporting `status="timeout"`).
+// SC7 end-to-end coverage with a real in-VM dispatcher lives in
+// `crates/ah-cli/tests/cli_vm_session_launch.rs`.
+const SC7_NO_QUIC_DETAIL: &str =
+    "executor enrolled but no QUIC connection retained on presence registry";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rest_endpoint_launches_vm_session() {
@@ -183,7 +197,17 @@ async fn rest_endpoint_launches_vm_session() {
         session_id.contains(vm_name),
         "session_id must encode vm_name"
     );
-    assert_eq!(status, "ready", "happy path must report ready");
+    // Post-SC7: presence-await leg succeeded (status != "timeout"); the
+    // dispatch leg surfaces a stub-launcher-specific QUIC error.
+    assert_eq!(
+        status, "error",
+        "stub launcher path: enrollment succeeds, ExecuteAgent dispatch fails for the stub"
+    );
+    let detail = payload["detail"].as_str().unwrap_or_default();
+    assert_eq!(
+        detail, SC7_NO_QUIC_DETAIL,
+        "expected SC7 'no QUIC connection retained' detail, got: {detail}"
+    );
     assert!(!bootstrap_jti.is_empty(), "bootstrap_jti must be present");
 
     // (3) The launcher was called exactly once for the right vm_name +
