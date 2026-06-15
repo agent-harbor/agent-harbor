@@ -539,6 +539,7 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         "openstack",
         // SC14
         "kube-pod",
+        "kubevirt",
         "nomad-job",
     ];
     if !ALLOWED_ORCH.contains(&cfg.vm_orchestrator.as_str()) {

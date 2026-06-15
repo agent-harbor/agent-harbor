@@ -27,7 +27,7 @@ use ah_vm::{
 use serde_json::json;
 
 use crate::CloudOrchestrator;
-use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::carrier::choose_carrier;
 
 /// Configuration for the Nomad orchestrator.
 #[derive(Debug, Clone)]

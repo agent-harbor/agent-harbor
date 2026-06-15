@@ -91,6 +91,7 @@ impl VmSessionLauncher for TartVmSessionLauncher {
             "openstack",
             // SC14
             "kube-pod",
+            "kubevirt",
             "nomad-job",
         ];
         if !ALLOWED.contains(&spec.vm_orchestrator.as_str()) {

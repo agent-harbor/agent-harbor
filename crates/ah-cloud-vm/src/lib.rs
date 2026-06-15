@@ -66,6 +66,7 @@ pub mod gcp;
 pub mod hetzner;
 pub mod images;
 pub mod kubernetes;
+pub mod kubevirt;
 pub mod mock_http;
 pub mod nomad;
 pub mod oci;
@@ -165,6 +166,7 @@ pub use digitalocean::DigitalOceanOrchestrator;
 pub use gcp::GcpComputeOrchestrator;
 pub use hetzner::HetznerCloudOrchestrator;
 pub use kubernetes::KubernetesOrchestrator;
+pub use kubevirt::KubeVirtOrchestrator;
 pub use nomad::NomadOrchestrator;
 pub use oci::OciComputeOrchestrator;
 pub use openstack::OpenStackOrchestrator;
@@ -192,6 +194,7 @@ mod tests {
             "openstack",
             // SC14
             "kube-pod",
+            "kubevirt",
             "nomad-job",
         ];
         let mut sorted = ids.clone();
@@ -204,8 +207,8 @@ mod tests {
         assert_eq!(sorted.len(), unique_count, "duplicate cloud id");
         assert_eq!(
             ids.len(),
-            10,
-            "SC13 covers eight clouds + SC14 adds K8s + Nomad"
+            11,
+            "SC13 covers eight clouds + SC14 adds kube-pod + kubevirt + nomad-job"
         );
     }
 }

@@ -5095,6 +5095,23 @@ impl AgentStartArgs {
                 cfg.bearer_token = std::env::var("KUBE_TOKEN").ok();
                 Ok(Box::new(KubernetesOrchestrator::new(cfg)))
             }
+            "kubevirt" => {
+                use ah_cloud_vm::kubevirt::{KubeVirtConfig, KubeVirtOrchestrator};
+                let api = std::env::var("KUBE_API_SERVER")
+                    .or_else(|_| {
+                        std::env::var("KUBERNETES_SERVICE_HOST")
+                            .map(|h| format!("https://{h}:6443"))
+                    })
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "KubeVirt orchestrator requires KUBE_API_SERVER (or in-cluster KUBERNETES_SERVICE_HOST)"
+                        )
+                    })?;
+                let ns = std::env::var("KUBE_NAMESPACE").unwrap_or_else(|_| "default".to_string());
+                let mut cfg = KubeVirtConfig::new(api, ns);
+                cfg.bearer_token = std::env::var("KUBE_TOKEN").ok();
+                Ok(Box::new(KubeVirtOrchestrator::new(cfg)))
+            }
             "nomad-job" => {
                 use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
                 let addr = std::env::var("NOMAD_ADDR")
@@ -5110,7 +5127,7 @@ impl AgentStartArgs {
                     "unknown VM orchestrator '{}'. \
                      Supported: auto, tart, lima, qemu, hyperv, virtualbox, \
                      aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
-                     digitalocean, ovh-cloud, openstack, kube-pod, nomad-job",
+                     digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                     other
                 )
             }
