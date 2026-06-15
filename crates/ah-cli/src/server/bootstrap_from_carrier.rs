@@ -696,6 +696,11 @@ fn seed_enrollment(
         identity_spiffe_socket: None,
         identity_cert: None,
         identity_key: None,
+        identity_vault_addr: None,
+        identity_vault_mount: None,
+        identity_vault_role: None,
+        identity_vault_token: None,
+        identity_exec_command: None,
         bootstrap_source: Some(bootstrap_json.to_path_buf()),
         state: EnrollmentState::Active,
     });

@@ -114,6 +114,53 @@ pub struct EnrollmentEntry {
     )]
     pub identity_key: Option<PathBuf>,
 
+    /// SC20: Vault server address used by `identity-provider = vault`.
+    /// Example: `https://vault.example.com`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-vault-addr"
+    )]
+    pub identity_vault_addr: Option<String>,
+
+    /// SC20: Vault PKI mount path. Defaults to `pki` when unset.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-vault-mount"
+    )]
+    pub identity_vault_mount: Option<String>,
+
+    /// SC20: Vault PKI role name passed to `pki/issue/<role>`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-vault-role"
+    )]
+    pub identity_vault_role: Option<String>,
+
+    /// SC20: Vault token used to authenticate against the Vault API.
+    /// For production deployments prefer AppRole or Kubernetes auth and
+    /// write the resulting token into this field via a wrapping
+    /// secret-store; storing a long-lived root token here is
+    /// discouraged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-vault-token"
+    )]
+    pub identity_vault_token: Option<String>,
+
+    /// SC20: shell-split command line used by `identity-provider = exec`.
+    /// The command must emit PEM blocks in order on stdout (cert chain,
+    /// private key, CA roots) per `ah_identity_provider::exec_provider`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-exec-command"
+    )]
+    pub identity_exec_command: Option<String>,
+
     /// Path to a canonical bootstrap payload the daemon should redeem on
     /// the first SVID-fetch attempt. Set by BI2's
     /// `ah server bootstrap-from-carrier` to point at
@@ -145,6 +192,11 @@ impl EnrollmentEntry {
             identity_spiffe_socket: None,
             identity_cert: None,
             identity_key: None,
+            identity_vault_addr: None,
+            identity_vault_mount: None,
+            identity_vault_role: None,
+            identity_vault_token: None,
+            identity_exec_command: None,
             bootstrap_source: None,
             state: EnrollmentState::Active,
         }
