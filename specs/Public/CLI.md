@@ -3334,9 +3334,10 @@ OPTIONS
                                     (default: yes)
   --allow-kvm <yes|no>              Expose /dev/kvm (implies --allow-vms)
                                     (default: yes on Linux hosts where /dev/kvm exists)
-  --mount-rw <PATH>...              Additional host paths to mount writable (policy checked)
+  --mount-rw <PATH>...              Persistent carve-out: direct host R/W; writes survive teardown
   --mount-ro <PATH>...              Extra read-only mounts
-  --overlay <PATH>...               Promote read-only paths to copy-on-write overlays
+  --overlay <PATH>...               Overlay-backed cache: host reads pass through; writes are session-local and discarded at teardown
+  --blacklist <PATH>...             Always denied: reads and writes both fail with access-denied
   --env <KEY=VALUE>...              Inject environment variables (policy filtered)
   --timeout <DURATION>              Auto-terminate sandbox after wall-clock timeout
   --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
@@ -3380,6 +3381,36 @@ The `ah agent sandbox` command provides a seamless workflow for launching a proc
 - **Security Model**: Maximum isolation by default with explicit opt-in for additional capabilities
 
 This command enables safe experimentation with agent workflows while preserving the host filesystem state through automatic snapshot management.
+
+**Filesystem Path Classes:**
+
+`--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
+
+| Class | Source | Read | Write | Persists past teardown |
+| --- | --- | --- | --- | --- |
+| **Workspace** | the cwd / repo root | yes (CoW) | yes (CoW upper) | no — discarded |
+| **Overlay-backed cache** | `--overlay <PATH>` + per-platform defaults (Cargo, npm, pip, Yarn, Maven, Gradle, …) | yes (host data passes through) | yes, but goes to session upper layer | no — discarded |
+| **Read-only passthrough** | any path NOT covered by another class, when default-outside-policy = `read-only` | yes (host data) | denied | n/a |
+| **Persistent carve-out** | `--mount-rw <PATH>` | yes (host) | yes (host) | **yes** |
+| **Blacklisted** | `--blacklist <PATH>` + per-platform sensitive defaults (`~/.ssh`, `~/.gnupg`, `~/.aws`, gcloud, `~/.kube`, `~/.netrc`, `~/.password-store`, …) | denied | denied | n/a |
+| **Default-deny** | when default-outside-policy = `deny` | denied | denied | n/a |
+
+Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentFS-Per-process-FS-mounts.md](AgentFS/AgentFS-Per-process-FS-mounts.md).
+
+Example:
+
+```sh
+# Workspace defaults to cwd; here we additionally:
+#   - overlay `~/.cargo` as session-discarded cache
+#   - carve out a persistent build-output dir on D:
+#   - deny access to a sensitive secrets dir even though it's under home
+ah agent sandbox \
+  --fs-snapshots agentfs \
+  --overlay ~/.cargo \
+  --mount-rw D:/persistent-build-out \
+  --blacklist ~/Documents/secrets \
+  -- bash -c "cargo build && cp -r target/release/* /d/persistent-build-out/"
+```
 
 TODO: Verify that these align with everything described in [Sandbox-Profiles.md](Sandbox-Profiles.md)
 

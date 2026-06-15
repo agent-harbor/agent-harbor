@@ -310,9 +310,9 @@ containers = false       # Allow rootless containers inside sandbox (default: fa
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
 tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "256m")
-rw-paths = []            # List of read-write path carve-outs
-overlay-paths = []       # List of overlay mount paths
-blacklist-paths = []     # List of blocked/hidden paths (for static mode)
+rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
+overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
+blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
 
   [sandbox.limits]
   pids-max = 1024        # Maximum PIDs for fork-bomb protection
@@ -333,6 +333,7 @@ Behavior:
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
+- `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentFS branch.  Every VFS access consults this policy per [`AgentFS-Per-process-FS-mounts.md`](AgentFS/AgentFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 
 ### Example TOML (partial)
 
