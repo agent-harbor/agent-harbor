@@ -70,6 +70,69 @@ pub struct CacheInputs<'a> {
     pub expr_context: &'a Context,
 }
 
+/// SC22 C1e: compute the chain of per-stage cache keys for a recipe.
+///
+/// `keys[N]` is `sha256(recipe-meta-block || base-image-digest ||
+/// hash_of_stages_0..=N)`. The "recipe-meta-block" mirrors the
+/// non-stage parts of [`compute_cache_key`] (recipe TOML bytes, ah
+/// self-digest, arch, backend) so a change in any of those still
+/// invalidates every stage.
+///
+/// `keys` is in the same order as `recipe.stages` AFTER `only_if`
+/// filtering — stages that don't survive are absent. Callers (the
+/// driver) zip the returned `(stage_idx, key)` pairs with the recipe
+/// stages and look the key up in the per-stage cache to decide
+/// whether a stage can be reused.
+///
+/// Used by `--from-stage X`: stage X and everything after it get
+/// fresh keys (because the cache check is intentionally skipped); for
+/// earlier stages the driver still asks the per-stage cache, so a
+/// `--from-stage` invocation only re-runs the targeted region.
+pub fn compute_per_stage_cache_keys(
+    inputs: &CacheInputs<'_>,
+) -> anyhow::Result<Vec<(usize, CacheKey)>> {
+    // Recipe-meta prefix: feed once at the top, then per-stage we
+    // extend it. `sha2::Sha256` is `Clone`, so we incrementally
+    // extend a running hasher and snapshot it after each stage.
+    let prefix = || -> anyhow::Result<Sha256> {
+        let mut h = Sha256::new();
+        h.update(b"base-image:");
+        h.update(inputs.base_image_digest.as_bytes());
+        h.update(b"\n");
+        h.update(b"recipe-toml:");
+        let mut len_buf = [0u8; 8];
+        len_buf.copy_from_slice(&(inputs.recipe_toml_bytes.len() as u64).to_le_bytes());
+        h.update(len_buf);
+        h.update(inputs.recipe_toml_bytes);
+        h.update(b"\n");
+        h.update(b"ah-self-digest:");
+        h.update(inputs.ah_self_digest.as_bytes());
+        h.update(b"\n");
+        h.update(b"arch:");
+        h.update(inputs.arch.as_bytes());
+        h.update(b"\n");
+        h.update(b"backend:");
+        h.update(inputs.backend.as_bytes());
+        h.update(b"\n");
+        Ok(h)
+    };
+
+    let mut running = prefix()?;
+    let mut keys: Vec<(usize, CacheKey)> = Vec::new();
+    for (idx, stage) in inputs.recipe.stages.iter().enumerate() {
+        if !stage_survives_only_if(stage, inputs.expr_context)? {
+            continue;
+        }
+        hash_stage(&mut running, stage, inputs.recipe_root)?;
+        // Snapshot the running hasher and emit the key for this
+        // cumulative stage chain. `clone()` is cheap (a single
+        // sha2 state copy).
+        let snapshot = running.clone().finalize();
+        keys.push((idx, hex(&snapshot)));
+    }
+    Ok(keys)
+}
+
 /// Compute the cache key per the spec.
 pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
     let mut hasher = Sha256::new();
@@ -676,5 +739,97 @@ tags = ["latest"]
         // Reopen.
         let cache2 = ImageCache::open_at(tmp.path().to_path_buf()).unwrap();
         assert_eq!(cache2.get("abc").unwrap().as_deref(), Some("ah-demo:abc"));
+    }
+
+    /// SC22 C1e: per-stage cache keys form a deterministic chain — one
+    /// entry per surviving stage, in declaration order — and each
+    /// entry's hash is sensitive to every prior stage's script.
+    #[test]
+    fn per_stage_cache_keys_chain_is_deterministic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_fixture(root);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+
+        let inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:abc",
+            recipe_root: root,
+            ah_self_digest: "abc",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx(),
+        };
+        let keys_a = compute_per_stage_cache_keys(&inputs).unwrap();
+        let keys_b = compute_per_stage_cache_keys(&inputs).unwrap();
+        assert_eq!(keys_a, keys_b, "must be deterministic across runs");
+        assert!(!keys_a.is_empty(), "fixture has at least one stage");
+        // Each key is a 64-char hex sha256.
+        for (_, k) in &keys_a {
+            assert_eq!(k.len(), 64, "got: {k}");
+            assert!(k.chars().all(|c| c.is_ascii_hexdigit()), "got: {k}");
+        }
+    }
+
+    /// SC22 C1e: changing the SECOND stage's script keeps the FIRST
+    /// stage's key stable (it chains over stages 0..=0) but flips the
+    /// SECOND-stage key (it chains over stages 0..=1).
+    ///
+    /// This is the load-bearing property for `--from-stage X`: stages
+    /// before X must still hit the cache.
+    #[test]
+    fn per_stage_cache_key_changes_only_from_modified_stage_forward() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let root_a = tmp_a.path();
+        write_fixture(root_a);
+        let recipe = Recipe::from_str(RECIPE_TOML).unwrap();
+
+        let inputs_a = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:abc",
+            recipe_root: root_a,
+            ah_self_digest: "abc",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx(),
+        };
+        let keys_a = compute_per_stage_cache_keys(&inputs_a).unwrap();
+        assert!(
+            keys_a.len() >= 2,
+            "fixture must contain at least two stages for this test, got {}",
+            keys_a.len()
+        );
+
+        // Now mutate ONLY the second stage's script and recompute.
+        let tmp_b = tempfile::tempdir().unwrap();
+        let root_b = tmp_b.path();
+        write_fixture(root_b);
+        write(&root_b.join("s2.sh"), "#!/bin/sh\necho s2-MODIFIED\n");
+        let inputs_b = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:abc",
+            recipe_root: root_b,
+            ah_self_digest: "abc",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx(),
+        };
+        let keys_b = compute_per_stage_cache_keys(&inputs_b).unwrap();
+        assert_eq!(keys_a.len(), keys_b.len());
+
+        // First stage key MUST be the same (its chain doesn't see the
+        // second stage's script).
+        assert_eq!(
+            keys_a[0].1, keys_b[0].1,
+            "stage 0 key must be stable across stage-1 mutation"
+        );
+        // Second stage key MUST flip (chain now sees the new script).
+        assert_ne!(
+            keys_a[1].1, keys_b[1].1,
+            "stage 1 key must change after its script changes"
+        );
     }
 }

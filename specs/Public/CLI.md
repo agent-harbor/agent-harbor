@@ -4908,7 +4908,17 @@ OPTIONS
                           results. Useful for warming cold builds in CI.
   --from-stage <NAME>     Bypass the cache for the named stage and
                           every stage after it. Earlier stages still
-                          honour cached results.
+                          honour cached results. SC22 C1e: the driver
+                          now computes a per-stage cache-key chain
+                          (`sha256(recipe-meta + base-digest + chain
+                          (stage_0..=N_keys))`) so a modification to
+                          stage K only changes the K-th key and
+                          beyond, leaving earlier keys stable. The
+                          chain is surfaced via
+                          `BuildOutcome::stage_cache_keys` so
+                          `ah vm inspect` can render it; with
+                          `--from-stage K --verbose` each stage logs
+                          whether its key was treated as invalidated.
   --no-cache              Force every stage to re-run (bypass cache).
   --keep-on-failure       Leave the build VM around for debugging
                           when a stage fails.
