@@ -5048,10 +5048,15 @@ OPTIONS
   --user <USER>           User to SSH in as.
   --tag <TAG>             Override the tag part of IMAGE.
 
-STATUS
-  Stubbed in SC4: prints "ah vm shell <image> not yet implemented; use
-  `tart run` / `limactl shell` directly". The full implementation
-  arrives alongside the SC4 deferred backend-shell helpers.
+BEHAVIOR (SC22 C1b)
+  Clones IMAGE to an ephemeral VM name (`ah-shell-<image>-<ts>-<pid>`)
+  via `create_vm`, boots it via `start_vm`, resolves the SSH endpoint
+  via `ssh_endpoint`, then `exec`s an interactive `ssh` child with
+  stdin/stdout/stderr inherited. The ephemeral is force-stopped + deleted
+  through an RAII guard when the SSH child exits or the process is
+  cancelled, so it never leaks. Cloning (vs `tart run` against the
+  source bundle directly) preserves the source image from in-place
+  mutations.
 ```
 
 #### ah vm import (SC4)

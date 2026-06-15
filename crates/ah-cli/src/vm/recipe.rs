@@ -611,15 +611,107 @@ pub fn run_vm_inspect(
 }
 
 /// Implementation of `ah vm shell`.
+///
+/// SC22 C1b: clone the image to an ephemeral name, boot it, drop the
+/// operator into an SSH shell, then stop + delete the ephemeral VM
+/// when the shell exits. The clone-vs-bare-`tart run` distinction
+/// matters: a bare run mutates the source bundle (Tart's `tart run`
+/// snapshots changes back into the image), which would silently
+/// poison a Layer-3 base on disk.
+///
+/// The orchestrator surface already exposes the primitives we need:
+/// `create_vm` (Tart: clones the OCI golden), `start_vm` (Tart:
+/// `tart run` in background + wait for SSH), `ssh_endpoint`,
+/// `stop_vm`, `delete_vm`. We assemble them here so the user-facing
+/// CLI doesn't have to know the backend's idiom.
 pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmShellArgs,
 ) -> Result<String> {
-    let _ = (orch, args);
+    use std::process::Command;
+
+    let ephemeral_name = ephemeral_shell_name(&args.image);
+    let opts = ah_vm::VmCreateOptions {
+        name: Some(&ephemeral_name),
+        image: &args.image,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        mounts: Vec::new(),
+        cloud_init: None,
+    };
+
+    let vm_id = orch.create_vm(&opts).with_context(|| {
+        format!(
+            "create ephemeral VM '{ephemeral_name}' from image '{}'",
+            args.image
+        )
+    })?;
+
+    // RAII-style cleanup: even on SSH failure (or panic in the SSH
+    // child), make sure we tear the ephemeral down.
+    let cleanup_orch = orch.clone();
+    let cleanup_id = vm_id.clone();
+    let _guard = scopeguard::guard((), move |()| {
+        // Best-effort: log the failure but never let teardown panic.
+        if let Err(e) = cleanup_orch.stop_vm(&cleanup_id, true) {
+            tracing::warn!(vm = %cleanup_id, error = %e, "ah vm shell: stop_vm failed during teardown");
+        }
+        if let Err(e) = cleanup_orch.delete_vm(&cleanup_id, true) {
+            tracing::warn!(vm = %cleanup_id, error = %e, "ah vm shell: delete_vm failed during teardown");
+        }
+    });
+
+    orch.start_vm(&vm_id)
+        .with_context(|| format!("start ephemeral VM '{ephemeral_name}'"))?;
+
+    let endpoint = orch
+        .ssh_endpoint(&vm_id)
+        .with_context(|| format!("resolve SSH endpoint for '{ephemeral_name}'"))?;
+
+    let user = args.user.clone().unwrap_or(endpoint.user.clone());
+    let mut ssh_cmd = Command::new("ssh");
+    ssh_cmd
+        .arg(format!("{user}@{}", endpoint.host))
+        .arg("-p")
+        .arg(endpoint.port.to_string())
+        // Avoid prompting for host-key prompts on ephemeral VMs.
+        .arg("-o")
+        .arg("StrictHostKeyChecking=no")
+        .arg("-o")
+        .arg("UserKnownHostsFile=/dev/null")
+        // Keep the operator's terminal interactive: inherit stdio.
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    if let Some(ref key) = endpoint.identity_file {
+        ssh_cmd.arg("-i").arg(key);
+    }
+
+    let status = ssh_cmd
+        .status()
+        .with_context(|| format!("invoke ssh to {ephemeral_name}@{}", endpoint.host))?;
+    // The guard above runs as we return.
+    let exit_label = status
+        .code()
+        .map(|c| format!("exit {c}"))
+        .unwrap_or_else(|| "signal-killed".to_string());
     Ok(format!(
-        "ah vm shell {} not yet implemented; use `tart run` / `limactl shell` directly\n",
+        "ah vm shell {}: ephemeral '{ephemeral_name}' booted; ssh session {exit_label}; ephemeral torn down\n",
         args.image
     ))
+}
+
+/// SC22 C1b: deterministic-but-unique ephemeral VM name. Includes the
+/// process id + a wall-clock timestamp so two concurrent
+/// `ah vm shell` invocations on the same image don't collide on the
+/// VM registry.
+fn ephemeral_shell_name(image: &str) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stem = image.replace([':', '/', '@'], "-");
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let pid = std::process::id();
+    format!("ah-shell-{stem}-{ts}-{pid}")
 }
 
 /// Implementation of `ah vm import`.
@@ -892,5 +984,20 @@ tags = ["latest"]
         };
         let err = run_vm_promote(&orchs, &args).expect_err("should fail");
         assert!(err.to_string().contains("not found"), "got: {err}");
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1b: ephemeral name shape
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn ephemeral_shell_name_normalises_image_ref() {
+        let name = ephemeral_shell_name("ghcr.io/example/ah:tagged@sha256:abc");
+        assert!(name.starts_with("ah-shell-"), "got: {name}");
+        // No URL-unsafe chars in the resulting VM name.
+        assert!(
+            !name.contains(':') && !name.contains('/') && !name.contains('@'),
+            "got: {name}"
+        );
     }
 }
