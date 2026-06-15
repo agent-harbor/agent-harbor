@@ -2797,6 +2797,7 @@ name = "ah-vm"
 version = "0.2.0"
 dependencies = [
  "ah-cloud-bootstrap",
+ "chrono",
  "scopeguard",
  "serde",
  "serde_json",
@@ -2851,6 +2852,7 @@ version = "0.2.0"
 dependencies = [
  "ah-vm",
  "anyhow",
+ "chrono",
  "glob",
  "regex",
  "serde",

@@ -114,6 +114,12 @@ pub struct MockVmOrchestrator {
     vms: Arc<Mutex<HashMap<VmId, MockVm>>>,
     /// Available images that can be used with [`VmOrchestrator::create_vm`].
     images: Arc<Mutex<Vec<String>>>,
+    /// SC22 C1d: per-image creation timestamps. Populated by
+    /// [`MockVmOrchestrator::with_image_at`] (preferred for unit tests
+    /// that exercise `ah vm gc --older-than`); falls back to the
+    /// orchestrator's birth-time for images added via the cheaper
+    /// [`MockVmOrchestrator::with_image`] helper.
+    image_created_at: Arc<Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
     /// Recorded method calls, in chronological order.
     calls: Arc<Mutex<Vec<MethodCall>>>,
     /// Pre-configured exec responses, consumed in FIFO order.
@@ -133,6 +139,7 @@ impl MockVmOrchestrator {
         Self {
             vms: Arc::new(Mutex::new(HashMap::new())),
             images: Arc::new(Mutex::new(Vec::new())),
+            image_created_at: Arc::new(Mutex::new(HashMap::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             exec_responses: Arc::new(Mutex::new(Vec::new())),
             next_id: AtomicU64::new(1),
@@ -144,9 +151,28 @@ impl MockVmOrchestrator {
     /// Add an image to the available images list (builder pattern).
     ///
     /// Images added here will be returned by [`VmOrchestrator::list_images`]
-    /// and accepted by [`VmOrchestrator::create_vm`].
+    /// and accepted by [`VmOrchestrator::create_vm`]. The image's
+    /// creation timestamp is set to `Utc::now()`. Use
+    /// [`Self::with_image_at`] when a unit test needs to control the
+    /// timestamp (e.g. `ah vm gc --older-than 7d`).
     pub fn with_image(self, image: &str) -> Self {
         self.images.lock().expect("lock poisoned").push(image.to_owned());
+        self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .insert(image.to_owned(), chrono::Utc::now());
+        self
+    }
+
+    /// SC22 C1d: add an image with a controllable creation timestamp.
+    /// Used by `ah vm gc --older-than` unit tests so the deletion
+    /// decision is deterministic.
+    pub fn with_image_at(self, image: &str, created_at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.images.lock().expect("lock poisoned").push(image.to_owned());
+        self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .insert(image.to_owned(), created_at);
         self
     }
 
@@ -480,8 +506,9 @@ impl VmOrchestrator for MockVmOrchestrator {
     }
 
     /// SC22 C1a: mirror `tart clone <image> <tag>` semantics — duplicate
-    /// the image entry under the new tag so subsequent `list_images`
-    /// surfaces both.
+    /// the image entry under the new tag and propagate its creation
+    /// timestamp so `ah vm gc --older-than` treats the alias the same
+    /// way as the original.
     fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
         self.record("tag_image", vec![image.to_owned(), tag.to_owned()]);
         let mut images = self.images.lock().expect("lock poisoned");
@@ -491,7 +518,22 @@ impl VmOrchestrator for MockVmOrchestrator {
         if !images.iter().any(|i| i == tag) {
             images.push(tag.to_owned());
         }
+        let mut timestamps = self.image_created_at.lock().expect("lock poisoned");
+        let src_ts = timestamps.get(image).copied().unwrap_or_else(chrono::Utc::now);
+        timestamps.insert(tag.to_owned(), src_ts);
         Ok(())
+    }
+
+    /// SC22 C1d: return the timestamp recorded when the image was
+    /// added to the mock store.
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        self.record("image_created_at", vec![image.to_owned()]);
+        self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .get(image)
+            .copied()
+            .ok_or_else(|| VmError::NotFound(image.to_owned()))
     }
 }
 

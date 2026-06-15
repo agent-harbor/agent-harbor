@@ -476,22 +476,70 @@ pub fn run_vm_list_family(
 
 /// Implementation of `ah vm gc`. Without a recipe, sweeps across all
 /// locally-known `ah-*` images.
+///
+/// SC22 C1d: `--older-than <DUR>` (e.g. `7d`, `12h`, `30m`) is now
+/// enforced via [`VmOrchestrator::image_created_at`]. Backends that
+/// don't expose per-image creation timestamps (everyone except Tart
+/// and the mock today) return [`VmError::NotAvailable`]; the GC sweep
+/// for those backends emits a NOTE line and falls back to the
+/// `--keep <N>` count-based heuristic, preserving the previous
+/// behavior so the command stays useful across mixed-backend
+/// workstations.
 pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Result<String> {
     let mut out = String::new();
     let mut to_delete: Vec<(String, String, &dyn VmOrchestrator)> = Vec::new();
+    let mut older_than_skipped_backends: Vec<&str> = Vec::new();
+
+    // Resolve --older-than into an absolute cutoff. Bail loudly on a
+    // malformed duration so the operator notices their mistake before
+    // the sweep silently does nothing.
+    let cutoff: Option<chrono::DateTime<chrono::Utc>> = match &args.older_than {
+        Some(s) => Some(chrono::Utc::now() - parse_human_duration(s)?),
+        None => None,
+    };
 
     for orch in orchestrators {
         let vms: Vec<VmInfo> = match orch.list_vms() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        // For SC4 we apply retention only by `--keep` count; the
-        // `--older-than` filter requires per-image creation timestamps
-        // which the orchestrator surface doesn't yet expose. Documented
-        // limitation.
         let mut candidates: Vec<_> =
             vms.into_iter().filter(|v| v.name.starts_with("ah-")).collect();
         candidates.sort_by(|a, b| a.name.cmp(&b.name));
+
+        // SC22 C1d: when --older-than is set, filter by image age via
+        // `image_created_at`. We treat each `VmInfo.name` as a
+        // queryable image alias — for Tart this matches the bundle
+        // name; for the mock it matches the image registered via
+        // `with_image_at`.
+        if let Some(cutoff_ts) = cutoff {
+            let mut filtered: Vec<VmInfo> = Vec::new();
+            let mut backend_supports_age = true;
+            for vm in candidates {
+                match orch.image_created_at(&vm.name) {
+                    Ok(created_at) => {
+                        if created_at <= cutoff_ts {
+                            filtered.push(vm);
+                        }
+                    }
+                    Err(ah_vm::VmError::NotAvailable(_)) => {
+                        backend_supports_age = false;
+                        filtered.push(vm);
+                    }
+                    Err(_) => {
+                        // Treat unknown / lookup failures conservatively:
+                        // skip the candidate (don't delete on an
+                        // ambiguous result).
+                        continue;
+                    }
+                }
+            }
+            if !backend_supports_age {
+                older_than_skipped_backends.push(orch.id());
+            }
+            candidates = filtered;
+        }
+
         if let Some(keep) = args.keep {
             if candidates.len() > keep {
                 let drop_count = candidates.len() - keep;
@@ -499,15 +547,18 @@ pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Resu
                     to_delete.push((vm.id.clone(), vm.name.clone(), *orch));
                 }
             }
+        } else if cutoff.is_some() {
+            // --older-than without --keep: queue every age-filtered
+            // candidate for deletion.
+            for vm in candidates {
+                to_delete.push((vm.id.clone(), vm.name.clone(), *orch));
+            }
         }
     }
 
     if to_delete.is_empty() {
         out.push_str("Nothing to GC.\n");
-        return Ok(out);
-    }
-
-    if args.dry_run {
+    } else if args.dry_run {
         out.push_str("Would delete:\n");
         for (_, name, orch) in &to_delete {
             out.push_str(&format!("  {} ({})\n", name, orch.id()));
@@ -522,12 +573,41 @@ pub fn run_vm_gc(orchestrators: &[&dyn VmOrchestrator], args: &VmGcArgs) -> Resu
             }
         }
     }
-    if let Some(d) = &args.older_than {
+    if !older_than_skipped_backends.is_empty() {
         out.push_str(&format!(
-            "NOTE: --older-than {d} not yet enforced (creation timestamps unavailable).\n"
+            "NOTE: --older-than ignored for backend(s) without image timestamps: {}\n",
+            older_than_skipped_backends.join(", ")
         ));
     }
     Ok(out)
+}
+
+/// SC22 C1d: parse durations like `30m`, `12h`, `7d`, `2w`. The
+/// recipe-driver retention spec accepts the same vocabulary for
+/// `keep_for`, so the CLI parser mirrors it.
+fn parse_human_duration(s: &str) -> Result<chrono::Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("--older-than: empty duration");
+    }
+    let (num_part, unit_part) = match s.find(|c: char| c.is_alphabetic()) {
+        Some(idx) => (&s[..idx], &s[idx..]),
+        None => bail!("--older-than '{s}': missing unit (e.g. 7d, 12h, 30m)"),
+    };
+    let n: i64 = num_part
+        .parse()
+        .with_context(|| format!("--older-than '{s}': invalid number '{num_part}'"))?;
+    if n < 0 {
+        bail!("--older-than '{s}': duration must be non-negative");
+    }
+    match unit_part {
+        "s" | "sec" | "seconds" => Ok(chrono::Duration::seconds(n)),
+        "m" | "min" | "minutes" => Ok(chrono::Duration::minutes(n)),
+        "h" | "hr" | "hours" => Ok(chrono::Duration::hours(n)),
+        "d" | "day" | "days" => Ok(chrono::Duration::days(n)),
+        "w" | "week" | "weeks" => Ok(chrono::Duration::weeks(n)),
+        other => bail!("--older-than '{s}': unknown unit '{other}' (use s/m/h/d/w)"),
+    }
 }
 
 /// Implementation of `ah vm promote`.
@@ -1057,5 +1137,68 @@ tags = ["latest"]
         };
         let err = run_vm_import(mock, &args).expect_err("should bail");
         assert!(err.to_string().contains("does not exist"), "got: {err}");
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1d: ah vm gc --older-than
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn parse_human_duration_supports_common_units() {
+        use chrono::Duration;
+        assert_eq!(parse_human_duration("30s").unwrap(), Duration::seconds(30));
+        assert_eq!(parse_human_duration("5m").unwrap(), Duration::minutes(5));
+        assert_eq!(parse_human_duration("3h").unwrap(), Duration::hours(3));
+        assert_eq!(parse_human_duration("7d").unwrap(), Duration::days(7));
+        assert_eq!(parse_human_duration("2w").unwrap(), Duration::weeks(2));
+        assert!(parse_human_duration("7x").is_err(), "bad unit must error");
+        assert!(
+            parse_human_duration("d").is_err(),
+            "missing number must error"
+        );
+    }
+
+    /// `--older-than` with a backend that exposes timestamps prunes
+    /// only images older than the cutoff. Mock images use
+    /// `with_image_at` so the test is deterministic.
+    #[test]
+    fn run_vm_gc_older_than_filters_by_age() {
+        use ah_vm::mock::MockVmOrchestrator;
+        use ah_vm::{VmCreateOptions, VmOrchestrator as _};
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
+        let new_ts = chrono::Utc::now();
+        let mock = MockVmOrchestrator::new()
+            .with_image_at("ah-old", old_ts)
+            .with_image_at("ah-new", new_ts);
+        // Each "image" needs a VM row whose name matches so
+        // `run_vm_gc` enumerates it.
+        for name in ["ah-old", "ah-new"] {
+            let _ = mock
+                .create_vm(&VmCreateOptions {
+                    name: Some(name),
+                    image: name,
+                    cpus: None,
+                    memory_mb: None,
+                    disk_gb: None,
+                    mounts: Vec::new(),
+                    cloud_init: None,
+                })
+                .unwrap();
+        }
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let args = VmGcArgs {
+            keep: None,
+            older_than: Some("7d".to_string()),
+            dry_run: true,
+        };
+        let out = run_vm_gc(&orchs, &args).expect("gc");
+        assert!(
+            out.contains("ah-old"),
+            "the >7d image should be queued for deletion: {out}"
+        );
+        assert!(
+            !out.contains("ah-new"),
+            "the <7d image must be preserved: {out}"
+        );
     }
 }

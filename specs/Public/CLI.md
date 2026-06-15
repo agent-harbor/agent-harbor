@@ -4962,11 +4962,14 @@ DESCRIPTION
 OPTIONS
   --keep <N>              Override the recipe's `keep_count`: retain
                           the N most recent images per family.
-  --older-than <DUR>      Override the recipe's `keep_for` (e.g. `30d`,
-                          `2h`). NOTE: not yet enforced — the
-                          orchestrator surface does not yet expose
-                          per-image creation timestamps. The command
-                          prints a warning when this flag is passed.
+  --older-than <DUR>      Override the recipe's `keep_for`. Accepted
+                          units: `s`, `m`, `h`, `d`, `w` (e.g. `30d`,
+                          `12h`, `7w`). SC22 C1d: enforced via
+                          `VmOrchestrator::image_created_at`. Backends
+                          that don't expose per-image timestamps (every
+                          backend except Tart + the mock today) emit a
+                          one-line NOTE and fall back to the `--keep`
+                          heuristic for their candidates.
   --dry-run               Print what would be deleted; do not actually
                           delete anything. Exit 0.
 

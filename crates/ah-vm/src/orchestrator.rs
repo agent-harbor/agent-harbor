@@ -660,6 +660,22 @@ pub trait VmOrchestrator: Send + Sync {
         let _ = (image, tag);
         Err(VmError::NotAvailable(self.id()))
     }
+
+    /// SC22 C1d: return the UTC creation timestamp of a named image.
+    ///
+    /// Used by `ah vm gc --older-than <DUR>` to decide whether an
+    /// image should be deleted. Tart parses `tart list --format json`
+    /// (the `size` and `state` columns include creation metadata);
+    /// Docker uses `docker inspect`. The trait default is
+    /// [`VmError::NotAvailable`] so backends that have no per-image
+    /// creation timestamp (Lima/QEMU/Hyper-V via the current driver)
+    /// keep working — `ah vm gc` falls back to the existing
+    /// `--keep <N>` behavior and notes that `--older-than` was a
+    /// no-op for those backends.
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        let _ = image;
+        Err(VmError::NotAvailable(self.id()))
+    }
 }
 
 // ---------------------------------------------------------------------------

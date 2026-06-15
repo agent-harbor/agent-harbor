@@ -870,6 +870,9 @@ impl VmOrchestrator for MockOrchestrator {
         self.extra_calls.lock().unwrap().push(format!("tag_image:{image}:{tag}"));
         self.inner.tag_image(image, tag)
     }
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        self.inner.image_created_at(image)
+    }
 }
 
 // ---------------------------------------------------------------------------
