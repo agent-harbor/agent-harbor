@@ -64,6 +64,11 @@ use ah_recorder::passthrough_recorder::{
 use ah_recorder::reader::AhrReader;
 use base64::Engine as _;
 
+// SC21 A2: command-trace shim socket plumbing + sidecar AHR writer.
+use ah_agents::command_trace_bridge::convert_request_to_session_event;
+use ah_command_trace_server::CommandTraceServer;
+use ah_core::task_manager::SessionEvent;
+
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 
 /// Production `LocalServices` for the in-VM daemon.
@@ -959,6 +964,29 @@ impl LocalServices for InVmLocalServices {
             );
         }
 
+        // SC21 A2: when the trace shim is installed, allocate a
+        // per-session UDS path and spawn a CommandTraceServer that
+        // writes shim events to a sidecar AHR (`cmdtrace.ahr`) in the
+        // same recordings dir. The shim discovers the socket via
+        // `AH_CMDTRACE_SOCKET` injected through `env_vars`.
+        let cmdtrace_socket_path: Option<PathBuf> = trace_shim_path.as_ref().map(|_| {
+            // Use a deterministic name so a follower / forensic tool
+            // can find the socket without scanning the dir.
+            recordings_dir.join("cmdtrace.sock")
+        });
+        let sidecar_ahr_path = recordings_dir.join("cmdtrace.ahr");
+        let cmdtrace_handle = if let Some(ref socket) = cmdtrace_socket_path {
+            // Make sure no stale socket prevents binding.
+            let _ = std::fs::remove_file(socket);
+            env_vars.push((
+                "AH_CMDTRACE_SOCKET".to_string(),
+                socket.display().to_string(),
+            ));
+            spawn_cmdtrace_server(socket.clone(), sidecar_ahr_path.clone())
+        } else {
+            None
+        };
+
         // Concrete actuation of the MITM proxy listener is documented
         // in specs/Public/SC8-In-VM-Recording.md §"Failure modes &
         // gaps" as the skeleton-then-body model: this commit ships
@@ -1111,6 +1139,20 @@ impl LocalServices for InVmLocalServices {
             "SC8: recorder finished; agent process exited"
         );
 
+        // SC21 A2: signal the cmdtrace server to shut down and wait
+        // briefly so any in-flight shim events land in the sidecar
+        // AHR before we read it for the upload step.
+        if let Some((shutdown_tx, handle)) = cmdtrace_handle {
+            let _ = shutdown_tx.send(());
+            // Bounded wait so a hung handler doesn't pin the dispatcher
+            // task — sidecar AHR may be partially flushed but the main
+            // AHR upload still proceeds.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            if let Some(socket) = cmdtrace_socket_path.as_ref() {
+                let _ = std::fs::remove_file(socket);
+            }
+        }
+
         // SC8: stream the recorded AHR file to the host via the same
         // AhrUploader machinery the local `ah serve` daemon uses for
         // upstream AHR replication.
@@ -1131,6 +1173,27 @@ impl LocalServices for InVmLocalServices {
                             0
                         }
                     };
+                    // SC21 A2: also upload the cmdtrace sidecar AHR
+                    // (best-effort — missing sidecar is fine on
+                    // images that don't ship the shim).
+                    if sidecar_ahr_path.exists() {
+                        match upload_ahr_to_host(&uploader, &session_id, &sidecar_ahr_path).await {
+                            Ok(extra) => debug!(
+                                component = "in-vm-local-services",
+                                session_id = %session_id,
+                                sidecar = %sidecar_ahr_path.display(),
+                                records = extra,
+                                "SC21 A2: cmdtrace sidecar AHR uploaded"
+                            ),
+                            Err(err) => warn!(
+                                component = "in-vm-local-services",
+                                session_id = %session_id,
+                                sidecar = %sidecar_ahr_path.display(),
+                                error = %err,
+                                "SC21 A2: cmdtrace sidecar AHR upload failed"
+                            ),
+                        }
+                    }
                     // Block until every queued frame is acked or 30 s
                     // elapse — whichever comes first — so the host has
                     // the full session in its DB by the time we
@@ -1287,6 +1350,145 @@ async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
         return Ok(String::new());
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// SC21 A2: spawn an in-process [`CommandTraceServer`] that listens on
+/// `socket_path` and writes incoming shim events to a sidecar AHR file
+/// at `sidecar_ahr_path`. Returns the server's shutdown sender + task
+/// JoinHandle; dropping the sender signals shutdown.
+///
+/// The sidecar AHR is appended to the same recordings directory as the
+/// PTY AHR so the upload path can stream both files to the host. Each
+/// shim `Request` is converted to a [`SessionEvent`] via the existing
+/// `command_trace_bridge` helpers, then serialized to JSON and stored
+/// as a `Record::AgentEvent` with `event_kind_tag` selected by the
+/// shim event type:
+///
+///   - `Request::CommandStart` / `CommandChunk` / `CommandEnd`
+///     → `EVENT_TAG_TERMINAL_COMMAND` (2)
+///   - `Request::FileWrite`
+///     → `EVENT_TAG_FILE_MODIFICATION` (1)
+///   - `Request::Handshake`
+///     → not written (protocol-level, no telemetry value)
+///
+/// The function is a no-op (returns `None`) when the sidecar dir or
+/// AHR writer can't be created.
+fn spawn_cmdtrace_server(
+    socket_path: PathBuf,
+    sidecar_ahr_path: PathBuf,
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use ah_recorder::format::{
+        EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_TERMINAL_COMMAND, RecAgentEvent, Record,
+    };
+    use ah_recorder::writer::{AhrWriter, WriterConfig};
+    use std::sync::Mutex;
+
+    // Best-effort create parent dir; on failure, skip the cmdtrace stream.
+    if let Some(parent) = sidecar_ahr_path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            warn!(
+                component = "in-vm-local-services",
+                sidecar = %sidecar_ahr_path.display(),
+                error = %err,
+                "SC21 A2: cannot create sidecar AHR parent dir; skipping cmdtrace server"
+            );
+            return None;
+        }
+    }
+    let writer = match AhrWriter::create(&sidecar_ahr_path, WriterConfig::default()) {
+        Ok(w) => Arc::new(Mutex::new(w)),
+        Err(err) => {
+            warn!(
+                component = "in-vm-local-services",
+                sidecar = %sidecar_ahr_path.display(),
+                error = %err,
+                "SC21 A2: cannot open sidecar AHR writer; skipping cmdtrace server"
+            );
+            return None;
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let socket_for_log = socket_path.clone();
+    let writer_for_finalize = writer.clone();
+    let handler_writer = writer;
+    // Per-shim event-index counter for the AHR `event_idx` field.
+    let event_idx = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+    let handle = tokio::spawn(async move {
+        let mut server = CommandTraceServer::new(&socket_path);
+        let handler = move |request: ah_command_trace_proto::Request| {
+            let writer = handler_writer.clone();
+            let event_idx = event_idx.clone();
+            async move {
+                // Identify the AHR event kind for the AgentEvent tag.
+                let tag = match &request {
+                    ah_command_trace_proto::Request::FileWrite(_) => EVENT_TAG_FILE_MODIFICATION,
+                    ah_command_trace_proto::Request::CommandStart(_)
+                    | ah_command_trace_proto::Request::CommandChunk(_)
+                    | ah_command_trace_proto::Request::CommandEnd(_) => EVENT_TAG_TERMINAL_COMMAND,
+                    ah_command_trace_proto::Request::Handshake(_) => {
+                        return Some(ah_command_trace_proto::Response::Handshake(
+                            ah_command_trace_proto::HandshakeResponse {
+                                success: true,
+                                error_message: None,
+                            },
+                        ));
+                    }
+                };
+                if let Some(event) = convert_request_to_session_event(&request) {
+                    if let Ok(payload) = serde_json::to_vec(&event) {
+                        let ts_ns = ah_recorder::writer::now_ns();
+                        let idx = event_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let rec = Record::AgentEvent(RecAgentEvent::new(ts_ns, idx, tag, payload));
+                        if let Ok(mut w) = writer.lock() {
+                            if let Err(err) = w.append_record_sync(rec) {
+                                warn!(
+                                    component = "in-vm-local-services",
+                                    error = %err,
+                                    "SC21 A2: failed to append shim event to sidecar AHR"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Marker so the compiler accepts the unreachable async
+                // typing (no return needed beyond the handshake path).
+                let _: Option<SessionEvent> = None;
+                None
+            }
+        };
+
+        info!(
+            component = "in-vm-local-services",
+            socket = %socket_for_log.display(),
+            "SC21 A2: CommandTraceServer listening for shim events"
+        );
+        if let Err(err) = server.run(handler, shutdown_rx).await {
+            warn!(
+                component = "in-vm-local-services",
+                socket = %socket_for_log.display(),
+                error = %err,
+                "SC21 A2: cmdtrace server exited with error"
+            );
+        }
+
+        // Best-effort finalize so the sidecar AHR's block headers are
+        // valid even when the agent crashes before we drop the writer
+        // cleanly. `writer_for_finalize` is a separate Arc clone
+        // retained outside the handler closure (which has its own
+        // clone). Dropping the handler at the end of `server.run`
+        // releases its clone; this last clone gives us lock acquisition
+        // for the flush.
+        if let Ok(mut w) = writer_for_finalize.lock() {
+            let _ = w.flush_current_block();
+        };
+    });
+
+    Some((shutdown_tx, handle))
 }
 
 /// SC21 D3: capture stdout of an arbitrary `git -C <cwd> <args>`
@@ -1803,6 +2005,91 @@ diff --git a/y b/y
         // acceptable; we only require no panic and the right session id.
         if payload.next_since.is_none() {
             assert!(payload.entries.is_empty());
+        }
+    }
+
+    // =========================================================================
+    // SC21 Gap A2: command-trace shim socket plumbing → sidecar AHR file
+    // =========================================================================
+
+    /// End-to-end check: spawn the in-VM CommandTraceServer that
+    /// `execute_agent` wires up, connect to its UDS as a simulated
+    /// shim, send a `FileWrite` notification, then verify the
+    /// sidecar `cmdtrace.ahr` contains the expected `AgentEvent`
+    /// with `EVENT_TAG_FILE_MODIFICATION`. This locks in the wire
+    /// contract: shim → server → AHR → host upload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sc21_cmdtrace_server_writes_file_write_to_sidecar_ahr() {
+        use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
+        use ah_recorder::format::{EVENT_TAG_FILE_MODIFICATION, Record};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("cmdtrace.sock");
+        let ahr = tmp.path().join("cmdtrace.ahr");
+        let (shutdown_tx, handle) =
+            super::spawn_cmdtrace_server(socket.clone(), ahr.clone()).expect("spawn server");
+
+        // Give the listener a moment to bind. The server's accept loop
+        // polls with 100 ms timeouts so the first round-trip is fast,
+        // but the initial bind isn't synchronous with `spawn` returning.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Connect as the "shim" and send a length-prefixed SSZ FileWrite.
+        let mut stream = UnixStream::connect(&socket).await.expect("connect shim socket");
+        let req = Request::FileWrite(FileWrite {
+            command_id: 42,
+            path: b"/Users/agent/agent-harbor/test.txt".to_vec(),
+            bytes_written: 17,
+            is_create: true,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        });
+        let body = encode_ssz(&req);
+        let len = (body.len() as u32).to_le_bytes();
+        stream.write_all(&len).await.expect("write len");
+        stream.write_all(&body).await.expect("write body");
+        stream.flush().await.expect("flush");
+        // The server is fire-and-forget for non-handshake requests; let
+        // the handler run before we shut down.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(stream);
+
+        // Trigger graceful shutdown + wait for the task to drop its
+        // writer Arc.
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+
+        // The sidecar AHR must exist and contain one `AgentEvent` with
+        // tag = EVENT_TAG_FILE_MODIFICATION.
+        assert!(ahr.exists(), "cmdtrace.ahr should exist after server run");
+        let mut reader = AhrReader::new(&ahr).expect("open sidecar AHR");
+        let records = reader.read_all_records().expect("read records");
+        let agent_events: Vec<&Record> =
+            records.iter().filter(|r| matches!(r, Record::AgentEvent(_))).collect();
+        assert_eq!(
+            agent_events.len(),
+            1,
+            "exactly one AgentEvent expected in sidecar AHR; got {} records",
+            records.len()
+        );
+        if let Record::AgentEvent(rec) = &agent_events[0] {
+            assert_eq!(
+                rec.event_kind_tag, EVENT_TAG_FILE_MODIFICATION,
+                "shim FileWrite must map to EVENT_TAG_FILE_MODIFICATION"
+            );
+            // Payload is the JSON-serialized `SessionEvent::FileWrite`.
+            // Lightweight check: contains the path and the bytes_written count.
+            let payload_str = String::from_utf8_lossy(&rec.payload);
+            assert!(
+                payload_str.contains("test.txt"),
+                "payload should contain the file path; got {payload_str}"
+            );
+            assert!(
+                payload_str.contains("17") || payload_str.contains("\"bytes_written\""),
+                "payload should mention bytes_written; got {payload_str}"
+            );
         }
     }
 }

@@ -929,6 +929,8 @@ dependencies = [
  "ah-bot-manager",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
+ "ah-command-trace-proto",
+ "ah-command-trace-server",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
