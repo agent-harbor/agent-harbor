@@ -41,6 +41,7 @@ vi.mock('~/lib/api', () => ({
 import LoginRoute from '../login';
 import SignUpRoute from '../signup';
 import ResetPasswordRoute from '../reset-password';
+import DeviceVerificationRoute from '../device';
 
 describe('M2: Auth Page Tests', () => {
   afterEach(() => {
@@ -174,6 +175,70 @@ describe('M2: Auth Page Tests', () => {
       await fireEvent.click(button);
 
       expect(screen.getByText('Email is required')).toBeTruthy();
+    });
+  });
+
+  // ===========================================================================
+  // Device Verification Page (RFC 8628 /device approval VIEW)
+  // ===========================================================================
+  describe('DeviceVerificationRoute', () => {
+    it('renders the device-code input and approve/deny actions', () => {
+      render(() => <DeviceVerificationRoute />);
+
+      expect(screen.getByLabelText('Device code')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeTruthy();
+    });
+
+    it('approves a valid code and shows the success state', async () => {
+      const fetchMock = vi.fn(
+        async (_url: string, _init?: RequestInit) =>
+          new Response(JSON.stringify({ message: 'Device approved' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      render(() => <DeviceVerificationRoute />);
+
+      const input = screen.getByLabelText('Device code') as HTMLInputElement;
+      await fireEvent.input(input, { target: { value: 'BCDF-GHJK' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+
+      // The VM POSTs the normalized code to the approve endpoint.
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/auth/device/approve',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const init = fetchMock.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({ userCode: 'BCDF-GHJK' });
+
+      expect(await screen.findByText(/Device approved/i)).toBeTruthy();
+
+      vi.unstubAllGlobals();
+    });
+
+    it('shows the expired state when the server reports no pending authorization', async () => {
+      const fetchMock = vi.fn(
+        async (_url: string, _init?: RequestInit) =>
+          new Response(JSON.stringify({ error: 'not_found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      render(() => <DeviceVerificationRoute />);
+
+      await fireEvent.input(screen.getByLabelText('Device code'), {
+        target: { value: 'BCDF-GHJK' },
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+
+      expect(await screen.findByText(/expired or was already used/i)).toBeTruthy();
+
+      vi.unstubAllGlobals();
     });
   });
 });
