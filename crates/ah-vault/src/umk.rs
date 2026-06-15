@@ -188,6 +188,59 @@ impl WrappedVault {
     pub fn x25519_public(&self) -> RecipientPublicKey {
         RecipientPublicKey::from_bytes(self.x25519_public)
     }
+
+    /// Re-wrap this vault under a freshly generated UMK, given the Root Unlock
+    /// Key (re-derived from the unchanged passphrase path by the caller) and the
+    /// *current* (old) UMK used to recover the identity private keys.
+    ///
+    /// Used by UMK rotation on device revocation (M3): the passphrase path and
+    /// the identity keypairs are preserved, only the UMK changes. Returns the
+    /// new [`WrappedVault`] to persist and the live [`UnlockedVault`] holding the
+    /// new UMK plus the re-derived identity keypairs.
+    pub fn rotate_umk(
+        &self,
+        ruk: &SymmetricKey,
+        old_umk: &SymmetricKey,
+    ) -> Result<(Self, UnlockedVault, SymmetricKey)> {
+        // Recover the identity private keys under the OLD UMK so we can re-wrap
+        // them under the NEW UMK (the keypairs themselves are unchanged).
+        let x25519_secret = unwrap_dek(old_umk, &self.wrapped_x25519_secret)?;
+        let ed25519_seed = unwrap_dek(old_umk, &self.wrapped_ed25519_seed)?;
+
+        let x25519 = RecipientKeypair::from_secret_bytes(*x25519_secret.as_bytes());
+        let ed25519 = ProvenanceSigner::from_seed(*ed25519_seed.as_bytes());
+
+        // Consistency: the recovered keys must regenerate the published publics.
+        if x25519.public().to_bytes() != self.x25519_public
+            || ed25519.verifying_key().to_bytes() != self.ed25519_public
+        {
+            return Err(VaultError::Malformed(
+                "identity public key mismatch during UMK rotation",
+            ));
+        }
+
+        let new_umk = SymmetricKey::generate();
+        let wrapped_umk = wrap_dek(ruk, &new_umk)?;
+        let wrapped_x25519_secret = wrap_dek(&new_umk, &x25519_secret)?;
+        let wrapped_ed25519_seed = wrap_dek(&new_umk, &ed25519_seed)?;
+
+        let wrapped = WrappedVault {
+            version: WRAPPED_VAULT_VERSION,
+            kdf: self.kdf.clone(),
+            secret_key: self.secret_key.clone(),
+            wrapped_umk,
+            wrapped_x25519_secret,
+            wrapped_ed25519_seed,
+            x25519_public: self.x25519_public,
+            ed25519_public: self.ed25519_public,
+        };
+        let unlocked = UnlockedVault {
+            umk: new_umk.clone(),
+            x25519,
+            ed25519,
+        };
+        Ok((wrapped, unlocked, new_umk))
+    }
 }
 
 impl Drop for WrappedVault {

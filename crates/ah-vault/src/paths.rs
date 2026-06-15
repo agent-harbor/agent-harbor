@@ -42,6 +42,11 @@ pub const UMK_FILE: &str = "umk.json";
 pub const SYNC_STATE_FILE: &str = "sync-state.toml";
 /// Subdirectory holding sealed credential objects.
 pub const OBJECTS_DIR: &str = "objects";
+/// File name of the device roster (per-device public keys + wrapped UMK).
+pub const DEVICES_FILE: &str = "devices.json";
+/// File name recording this host's own device id (so it knows which roster
+/// entry is "self" and which wrapped-UMK to unwrap with the device keypair).
+pub const THIS_DEVICE_FILE: &str = "this-device.json";
 
 impl VaultPaths {
     /// Construct from the credentials storage directory (e.g.
@@ -80,6 +85,18 @@ impl VaultPaths {
     /// The sync-state ledger path (`vault/sync-state.toml`).
     pub fn sync_state_file(&self) -> PathBuf {
         self.vault_dir().join(SYNC_STATE_FILE)
+    }
+
+    /// The device roster path (`vault/devices.json`): the set of enrolled
+    /// devices, each with its public keys and the UMK wrapped to it.
+    pub fn devices_file(&self) -> PathBuf {
+        self.vault_dir().join(DEVICES_FILE)
+    }
+
+    /// Path recording this host's own device id + wrapped device keypair
+    /// (`vault/this-device.json`).
+    pub fn this_device_file(&self) -> PathBuf {
+        self.vault_dir().join(THIS_DEVICE_FILE)
     }
 
     /// True iff a vault has been initialized here (the wrapped UMK exists).

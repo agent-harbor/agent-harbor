@@ -69,6 +69,26 @@ pub enum VaultError {
     /// A requested vault object id does not exist on disk.
     #[error("vault object not found: {0}")]
     ObjectNotFound(String),
+
+    /// A device enrollment was rejected because the operator-confirmed
+    /// fingerprint did not match the fingerprint of the enrolling device's
+    /// public keys (a possible key-substitution attack by the relay/server).
+    #[error("device fingerprint mismatch: refusing to wrap the UMK to an unverified key")]
+    FingerprintMismatch,
+
+    /// A device id was referenced that is not present in the roster.
+    #[error("device not found in roster: {0}")]
+    DeviceNotFound(String),
+
+    /// An operation that requires this host to be an enrolled device was
+    /// attempted, but no local device identity exists (`this-device.json`).
+    #[error("this host is not an enrolled vault device")]
+    NotADevice,
+
+    /// A device operation would leave the vault with no devices (e.g. revoking
+    /// the last remaining device), which is refused.
+    #[error("refusing to revoke the last remaining device")]
+    LastDevice,
 }
 
 impl VaultError {

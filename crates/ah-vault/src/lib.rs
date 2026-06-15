@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod device;
 pub mod error;
 pub mod hex;
 pub mod object;
@@ -45,6 +46,11 @@ pub mod session;
 pub mod umk;
 pub mod vault;
 
+pub use device::{
+    DeviceKeypair, DeviceRecord, DeviceRoster, EnrollmentRequest, EnrollmentUpload, Fingerprint,
+    GeneratedDevice, PassphraseBackend, ThisDevice, UnlockBackend, generate_device,
+    new_enrollment_request, sign_device_invite, verify_device_invite,
+};
 pub use error::{Result, VaultError};
 pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id};
 pub use paths::VaultPaths;

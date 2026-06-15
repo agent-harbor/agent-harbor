@@ -15,14 +15,22 @@
 //! existing registry behavior. Construction never creates the `vault/`
 //! directory; only [`Vault::create`] / [`Vault::seal_registry_credential`] do.
 
+use crate::device::{
+    DeviceRecord, DeviceRoster, EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice,
+    PassphraseBackend, ThisDevice, generate_device, sign_device_invite,
+};
 use crate::error::{Result, VaultError};
 use crate::object::{SealedObject, SyncState, object_id};
 use crate::paths::VaultPaths;
 use crate::session::SessionCache;
 use crate::umk::{UnlockedVault, WrappedVault};
+use ah_vault_crypto::SymmetricKey;
+use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
+use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
+use zeroize::Zeroize;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +40,10 @@ use std::os::unix::fs::PermissionsExt;
 pub struct Vault {
     paths: VaultPaths,
     session: SessionCache,
+    /// The passphrase captured at unlock/create time. Held in memory only while
+    /// the session is unlocked so UMK rotation (device revocation) can re-derive
+    /// the Root Unlock Key for the passphrase-path re-wrap; zeroized on lock.
+    session_passphrase: Option<String>,
 }
 
 impl Vault {
@@ -43,6 +55,7 @@ impl Vault {
         Self {
             paths: VaultPaths::new(credentials_dir),
             session: SessionCache::new(),
+            session_passphrase: None,
         }
     }
 
@@ -51,6 +64,7 @@ impl Vault {
         Self {
             paths: VaultPaths::new(credentials_dir),
             session: SessionCache::with_ttl(ttl),
+            session_passphrase: None,
         }
     }
 
@@ -82,6 +96,7 @@ impl Vault {
         // Initialize an empty sync-state ledger alongside the UMK.
         self.write_sync_state(&SyncState::default())?;
         self.session.store(unlocked);
+        self.session_passphrase = Some(passphrase.to_string());
         Ok(())
     }
 
@@ -92,12 +107,18 @@ impl Vault {
         let wrapped = self.read_wrapped()?;
         let unlocked = wrapped.unlock(passphrase)?;
         self.session.store(unlocked);
+        self.session_passphrase = Some(passphrase.to_string());
         Ok(())
     }
 
-    /// Explicitly lock the session (zeroizing the cached UMK + keys).
+    /// Explicitly lock the session (zeroizing the cached UMK + keys, and the
+    /// in-memory passphrase used for rotation re-wraps).
     pub fn lock(&mut self) {
         self.session.lock();
+        if let Some(p) = self.session_passphrase.as_mut() {
+            p.zeroize();
+        }
+        self.session_passphrase = None;
     }
 
     /// Borrow the unlocked vault, or [`VaultError::Locked`] if no live session.
@@ -113,6 +134,265 @@ impl Vault {
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    // --- Device enrollment / per-device UMK wrapping (M3) -------------------
+
+    /// Create the vault as the **first device**: generate the UMK + identity
+    /// keypairs (the M1 passphrase path), generate this host's device keypair,
+    /// wrap the UMK **both** under the passphrase path and to the device's own
+    /// X25519 public key, persist the roster + this-device record, and leave the
+    /// session unlocked.
+    ///
+    /// Returns the [`EnrollmentUpload`] payload the (Pass B) platform endpoint
+    /// will accept — carrying only ciphertext + public keys, never plaintext.
+    pub fn create_first_device(
+        &mut self,
+        passphrase: &str,
+        device_name: &str,
+    ) -> Result<EnrollmentUpload> {
+        if self.is_initialized() {
+            return Err(VaultError::AlreadyExists);
+        }
+        // M1 vault material (UMK + identity keys, wrapped under the passphrase).
+        let (wrapped, unlocked) = WrappedVault::create(passphrase)?;
+
+        // This host's device keypair, sealed at rest under the passphrase RUK.
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        let gen = generate_device();
+        let device_record =
+            self.build_device_record(&gen, &unlocked.umk, device_name, Vec::new())?;
+        let (this_device, _keypair) = gen.seal_at_rest(&ruk)?;
+
+        let mut roster = DeviceRoster::default();
+        roster.devices.push(device_record.clone());
+
+        // Persist everything.
+        self.ensure_vault_dir()?;
+        self.write_wrapped(&wrapped)?;
+        self.write_sync_state(&SyncState::default())?;
+        self.write_devices(&roster)?;
+        self.write_this_device(&this_device)?;
+        self.session.store(unlocked);
+        self.session_passphrase = Some(passphrase.to_string());
+
+        Ok(EnrollmentUpload::from_record(&device_record, &wrapped))
+    }
+
+    /// Approve an additional device's [`EnrollmentRequest`] from THIS (trusted,
+    /// unlocked) device: verify the requester's self-signature, verify the
+    /// operator-confirmed fingerprint against the request's actual public keys
+    /// (a mismatch [aborts](VaultError::FingerprintMismatch)), wrap the UMK to
+    /// the new device's X25519 public key, sign the new device key with this
+    /// user's identity Ed25519 key, and add it to the roster.
+    ///
+    /// Returns the [`EnrollmentUpload`] for the newly enrolled device.
+    pub fn approve_enrollment(
+        &mut self,
+        request: &EnrollmentRequest,
+        confirmed_fingerprint: &Fingerprint,
+    ) -> Result<EnrollmentUpload> {
+        // The requester must prove control of its own key.
+        request.verify_self_signature()?;
+
+        // Out-of-band fingerprint check against the request's ACTUAL public keys
+        // (recomputed, never trusting the carried `fingerprint` field). This
+        // defends against a malicious relay substituting a public key.
+        let actual = request.computed_fingerprint();
+        if !actual.matches(confirmed_fingerprint) {
+            return Err(VaultError::FingerprintMismatch);
+        }
+
+        let mut roster = self.read_devices()?;
+
+        // Wrap the live UMK to the new device + sign its key with our identity.
+        let (umk, signature) = {
+            let unlocked = self.unlocked()?;
+            let umk = unlocked.umk.clone();
+            let signature = sign_device_invite(
+                &unlocked.ed25519,
+                &request.x25519_public,
+                &request.ed25519_public,
+            )
+            .to_vec();
+            (umk, signature)
+        };
+        let recipient = RecipientPublicKey::from_bytes(request.x25519_public);
+        let wrapped_umk = wrap_to_recipient(&recipient, &umk)?;
+
+        let record = DeviceRecord {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            x25519_public: request.x25519_public,
+            ed25519_public: request.ed25519_public,
+            wrapped_umk,
+            inviter_signature: signature,
+        };
+        // Replace any prior entry with the same id (idempotent re-approval).
+        roster.devices.retain(|d| d.id != record.id);
+        roster.devices.push(record.clone());
+        self.write_devices(&roster)?;
+
+        let wrapped = self.read_wrapped()?;
+        Ok(EnrollmentUpload::from_record(&record, &wrapped))
+    }
+
+    /// Revoke a device by id and **rotate the UMK** (design §"Device
+    /// revocation"): drop the device's roster entry, generate a fresh UMK,
+    /// re-wrap every per-secret DEK from the old UMK to the new one, re-wrap the
+    /// identity private keys + the passphrase path under the new UMK, and
+    /// re-wrap the new UMK to the REMAINING devices only. The revoked device's
+    /// old wrapped UMK can no longer open the rotated vault.
+    ///
+    /// Requires the passphrase to re-derive the Root Unlock Key for the
+    /// passphrase-path re-wrap, and an unlocked session for the old UMK.
+    pub fn revoke_device(&mut self, device_id: &str) -> Result<()> {
+        let passphrase = self.session_passphrase()?;
+        self.revoke_device_with_passphrase(device_id, &passphrase)
+    }
+
+    /// Revoke + rotate using an explicitly supplied passphrase (the headless /
+    /// non-interactive path; the interactive [`revoke_device`](Self::revoke_device)
+    /// reuses the passphrase captured at unlock time).
+    pub fn revoke_device_with_passphrase(
+        &mut self,
+        device_id: &str,
+        passphrase: &str,
+    ) -> Result<()> {
+        let mut roster = self.read_devices()?;
+        if !roster.contains(device_id) {
+            return Err(VaultError::DeviceNotFound(device_id.to_string()));
+        }
+        if roster.devices.len() <= 1 {
+            return Err(VaultError::LastDevice);
+        }
+
+        // Drop the revoked device.
+        roster.devices.retain(|d| d.id != device_id);
+
+        // Old UMK from the live session; RUK from the unchanged passphrase path.
+        let old_umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let wrapped = self.read_wrapped()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+
+        // Rotate: fresh UMK, identity keys + passphrase path re-wrapped.
+        let (new_wrapped, new_unlocked, new_umk) = wrapped.rotate_umk(&ruk, &old_umk)?;
+
+        // Re-wrap every per-secret DEK from the old UMK to the new UMK.
+        self.rewrap_all_objects(&old_umk, &new_umk)?;
+
+        // Re-wrap the new UMK to each REMAINING device's X25519 public key.
+        for dev in roster.devices.iter_mut() {
+            let recipient = RecipientPublicKey::from_bytes(dev.x25519_public);
+            dev.wrapped_umk = wrap_to_recipient(&recipient, &new_umk)?;
+        }
+        roster.umk_epoch += 1;
+
+        // Persist the rotated material.
+        self.write_wrapped(&new_wrapped)?;
+        self.write_devices(&roster)?;
+        self.session.store(new_unlocked);
+        Ok(())
+    }
+
+    /// Rename an enrolled device (non-cryptographic metadata only).
+    pub fn rename_device(&mut self, device_id: &str, new_name: &str) -> Result<()> {
+        let mut roster = self.read_devices()?;
+        let dev = roster
+            .get_mut(device_id)
+            .ok_or_else(|| VaultError::DeviceNotFound(device_id.to_string()))?;
+        dev.name = new_name.to_string();
+        self.write_devices(&roster)
+    }
+
+    /// Read the device roster, or a default empty roster if none exists.
+    pub fn read_devices(&self) -> Result<DeviceRoster> {
+        let path = self.paths.devices_file();
+        if !path.is_file() {
+            return Ok(DeviceRoster::default());
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Read this host's own device record (`vault/this-device.json`).
+    pub fn read_this_device(&self) -> Result<ThisDevice> {
+        let path = self.paths.this_device_file();
+        if !path.is_file() {
+            return Err(VaultError::NotADevice);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Test-only: expose the live UMK bytes so device tests can assert that the
+    /// upload payload contains only ciphertext (never the plaintext UMK) and
+    /// that per-device unwrapping yields the exact UMK.
+    #[cfg(test)]
+    pub(crate) fn debug_umk_bytes(&mut self) -> Result<Vec<u8>> {
+        let unlocked = self.unlocked()?;
+        Ok(unlocked.umk.as_bytes().to_vec())
+    }
+
+    /// Re-wrap every sealed object's DEK from `old_umk` to `new_umk`. The sealed
+    /// secret ciphertext is untouched (only the DEK wrapping changes); object
+    /// versions/epochs are bumped to reflect the rotation.
+    fn rewrap_all_objects(&mut self, old_umk: &SymmetricKey, new_umk: &SymmetricKey) -> Result<()> {
+        let objects_dir = self.paths.objects_dir();
+        if !objects_dir.is_dir() {
+            return Ok(());
+        }
+        let mut state = self.read_sync_state()?;
+        let entries = fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| VaultError::io(&objects_dir, e))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+            let mut object: SealedObject = serde_json::from_slice(&bytes)?;
+            // Unwrap the DEK under the old UMK, re-wrap it under the new UMK.
+            let dek = unwrap_dek(old_umk, &object.wrapped_dek)?;
+            object.wrapped_dek = wrap_dek(new_umk, &dek)?;
+            self.write_object(&object)?;
+            // Bump the object's epoch (new UMK generation) and version.
+            if let Some(os) = state.objects.get_mut(&object.id) {
+                os.epoch += 1;
+                os.version += 1;
+            }
+        }
+        self.write_sync_state(&state)?;
+        Ok(())
+    }
+
+    /// Build a [`DeviceRecord`] wrapping `umk` to a generated device's pubkey.
+    fn build_device_record(
+        &self,
+        gen: &GeneratedDevice,
+        umk: &SymmetricKey,
+        name: &str,
+        inviter_signature: Vec<u8>,
+    ) -> Result<DeviceRecord> {
+        let recipient = RecipientPublicKey::from_bytes(gen.x25519_public());
+        let wrapped_umk = wrap_to_recipient(&recipient, umk)?;
+        Ok(DeviceRecord {
+            id: gen.id.clone(),
+            name: name.to_string(),
+            x25519_public: gen.x25519_public(),
+            ed25519_public: gen.ed25519_public(),
+            wrapped_umk,
+            inviter_signature,
+        })
+    }
+
+    /// The passphrase captured at unlock/create time, for the rotation re-wrap.
+    /// `None` (→ [`VaultError::Locked`]) when no passphrase-based session exists.
+    fn session_passphrase(&self) -> Result<String> {
+        self.session_passphrase.clone().ok_or(VaultError::Locked)
     }
 
     /// Seal a registry credential (`keys/{account}/{agent}.json` payload bytes)
@@ -192,6 +472,18 @@ impl Vault {
         write_private(&path, text.as_bytes())
     }
 
+    fn write_devices(&self, roster: &DeviceRoster) -> Result<()> {
+        let path = self.paths.devices_file();
+        let json = serde_json::to_vec_pretty(roster)?;
+        write_private(&path, &json)
+    }
+
+    fn write_this_device(&self, this: &ThisDevice) -> Result<()> {
+        let path = self.paths.this_device_file();
+        let json = serde_json::to_vec_pretty(this)?;
+        write_private(&path, &json)
+    }
+
     fn ensure_vault_dir(&self) -> Result<()> {
         create_dir_private(&self.paths.vault_dir())
     }
@@ -199,6 +491,14 @@ impl Vault {
     fn ensure_objects_dir(&self) -> Result<()> {
         self.ensure_vault_dir()?;
         create_dir_private(&self.paths.objects_dir())
+    }
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        if let Some(p) = self.session_passphrase.as_mut() {
+            p.zeroize();
+        }
     }
 }
 

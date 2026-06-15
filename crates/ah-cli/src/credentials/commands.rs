@@ -131,6 +131,35 @@ pub enum CredentialCommands {
         /// Optional account filter
         account: Option<String>,
     },
+    /// Manage the vault's enrolled devices (M3)
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommands,
+    },
+}
+
+/// `ah credentials device …` — vault device management (milestone M3).
+#[derive(Debug, Clone, Subcommand)]
+pub enum DeviceCommands {
+    /// List the enrolled devices for this vault
+    List,
+    /// Rename an enrolled device (metadata only)
+    Rename {
+        /// Device id (as shown by `list`)
+        id: String,
+        /// New human-readable name
+        name: String,
+    },
+    /// Revoke an enrolled device. This drops the device's wrapped UMK AND
+    /// rotates the UMK (re-wrapping every secret + the remaining devices), so a
+    /// passphrase is required to re-derive the unlock key.
+    Revoke {
+        /// Device id (as shown by `list`)
+        id: String,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -254,8 +283,134 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Device { command } => {
+                run_device_command(&credentials_config, command, self.json)
+            }
         }
     }
+}
+
+/// Dispatch `ah credentials device …` against the local vault.
+fn run_device_command(
+    config: &CredentialsConfig,
+    command: DeviceCommands,
+    json: bool,
+) -> Result<()> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = ah_vault::Vault::open(&credentials_dir);
+
+    if !vault.is_initialized() {
+        anyhow::bail!(
+            "no vault on this device (run `ah login` first); device management requires an enrolled vault"
+        );
+    }
+
+    match command {
+        DeviceCommands::List => {
+            let roster = vault.read_devices()?;
+            let this_id = vault.read_this_device().ok().map(|d| d.id);
+            if json {
+                let devices: Vec<_> = roster
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        let fp = d.fingerprint();
+                        json!({
+                            "id": d.id,
+                            "name": d.name,
+                            "this_device": Some(&d.id) == this_id.as_ref(),
+                            "fingerprint": fp.short,
+                            "fingerprint_phrase": fp.phrase,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "umk_epoch": roster.umk_epoch,
+                        "devices": devices,
+                    }))?
+                );
+            } else if roster.devices.is_empty() {
+                println!("No enrolled devices.");
+            } else {
+                println!("Enrolled devices (UMK epoch {}):", roster.umk_epoch);
+                for d in &roster.devices {
+                    let marker = if Some(&d.id) == this_id.as_ref() {
+                        " (this device)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  {} {}{}  fp:{}",
+                        d.id.as_str().green(),
+                        d.name,
+                        marker,
+                        d.fingerprint().short
+                    );
+                }
+            }
+            Ok(())
+        }
+        DeviceCommands::Rename { id, name } => {
+            vault.rename_device(&id, &name)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "renamed": id, "name": name }))?
+                );
+            } else {
+                println!("Renamed device {} to {}", id.as_str().green(), name);
+            }
+            Ok(())
+        }
+        DeviceCommands::Revoke { id, passphrase } => {
+            // Revocation rotates the UMK, which needs the passphrase to
+            // re-derive the Root Unlock Key. Unlock first, then revoke.
+            let passphrase = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&passphrase)?;
+            vault.revoke_device(&id)?;
+            let roster = vault.read_devices()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "revoked": id,
+                        "umk_epoch": roster.umk_epoch,
+                        "remaining_devices": roster.devices.len(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Revoked device {} and rotated the UMK (epoch {}, {} device(s) remain).",
+                    id.as_str().green(),
+                    roster.umk_epoch,
+                    roster.devices.len()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolve the vault passphrase for a revocation: explicit flag →
+/// `AH_VAULT_PASSPHRASE` → interactive prompt.
+fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
+    if let Some(p) = provided {
+        return Ok(p);
+    }
+    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("Vault passphrase: ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
 }
 
 fn maybe_prompt_passphrase(
