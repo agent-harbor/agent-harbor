@@ -16,6 +16,8 @@ config:
   linux.kernel_modules: overlay,nf_conntrack,vxlan,br_netfilter,iptable_nat
   raw.lxc: |
     lxc.apparmor.profile=unconfined
+  user.ah-image-alias: ah-linux-nixos-base
+  user.ah-base-family: nixos
 devices:
   root:
     path: /
@@ -31,5 +33,3 @@ devices:
     source: /dev/kvm
     type: unix-char
     required: 'false'
-  user.ah-image-alias: ah-linux-nixos-base
-  user.ah-base-family: nixos

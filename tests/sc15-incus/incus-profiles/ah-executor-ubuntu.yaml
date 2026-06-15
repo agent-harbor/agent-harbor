@@ -9,6 +9,8 @@ config:
   boot.autostart: 'true'
   security.nesting: 'false'
   security.privileged: 'false'
+  user.ah-image-alias: ah-linux-ubuntu-base
+  user.ah-base-family: ubuntu
 devices:
   root:
     path: /
@@ -19,5 +21,3 @@ devices:
     name: eth0
     network: lxdbr0
     type: nic
-  user.ah-image-alias: ah-linux-ubuntu-base
-  user.ah-base-family: ubuntu

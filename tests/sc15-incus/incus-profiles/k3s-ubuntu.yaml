@@ -25,6 +25,8 @@ config:
     lxc.apparmor.profile=unconfined
     lxc.cgroup2.devices.allow=a
     lxc.cap.drop=
+  user.ah-image-alias: ah-linux-ubuntu-base
+  user.ah-base-family: ubuntu
 devices:
   root:
     path: /
@@ -44,5 +46,3 @@ devices:
     source: /dev/kvm
     type: unix-char
     required: 'false'
-  user.ah-image-alias: ah-linux-ubuntu-base
-  user.ah-base-family: ubuntu
