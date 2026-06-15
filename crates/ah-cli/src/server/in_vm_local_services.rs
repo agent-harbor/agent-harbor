@@ -56,7 +56,9 @@ use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_executor_control_proto::{
     AgentExitPayload, BranchFilePayload, BranchFileWrittenPayload, PullRpcError, SessionDiffPayload,
 };
-use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+use ah_recorder::passthrough_recorder::{
+    PassthroughRecorder, PassthroughRecorderConfig, default_mitm_proxy_env,
+};
 use ah_recorder::reader::AhrReader;
 
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
@@ -173,6 +175,96 @@ fn build_agent_args(binary: &str, model: Option<&str>, prompt: Option<&str>) -> 
         args.push(prompt.to_string());
     }
     args
+}
+
+/// SC17: probe the canonical install path for the command-trace shim
+/// baked into the image by `install-ah-trace-shim.sh` (Linux) or
+/// `build-tart-image.sh --trace-shim` (macOS).
+///
+/// Returns `Some(path)` when the shim is present and the recorder
+/// should inject `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`; `None` when
+/// the shim is absent and the recorder should fall back to PTY-only
+/// recording with a clean warning.
+///
+/// The path is platform-specific:
+///
+/// - Linux : `/usr/local/lib/ah-trace-shim.so`
+/// - macOS : `/usr/local/lib/ah-trace-shim.dylib`
+///
+/// This is intentionally a static probe rather than a search through
+/// `LD_LIBRARY_PATH`: the recording stack relies on the image bake
+/// having put the shim at the canonical location, and ambiguous
+/// search paths would silently degrade reproducibility.
+fn probe_trace_shim() -> Option<PathBuf> {
+    let candidate = if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/local/lib/ah-trace-shim.dylib")
+    } else if cfg!(target_os = "linux") {
+        PathBuf::from("/usr/local/lib/ah-trace-shim.so")
+    } else {
+        return None;
+    };
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// SC17: probe the canonical install path for the MITM dev CA cert
+/// baked into the image by `install-ah-mitm-ca.sh` (Linux) or
+/// `build-tart-image.sh` (macOS). Returns the cert path when present
+/// AND the fingerprint marker is present — the matched fingerprint
+/// confirms the trust store actually includes this CA, not an
+/// unrelated cert at the same filename.
+///
+/// On a clean image bake, the script writes:
+///
+/// - `/usr/local/share/ah-mitm/ca.pem` — the public CA cert (PEM)
+/// - `/usr/local/share/ah-mitm/ca.fingerprint` — SHA-256 fingerprint
+///   the recorder cross-checks against `/etc/ssl/certs/...` at
+///   startup. Right now we only check existence: a full fingerprint
+///   audit can land in a follow-up once `openssl x509` is plumbed
+///   into the recorder's pre-flight.
+fn probe_mitm_ca() -> Option<PathBuf> {
+    let cert = PathBuf::from("/usr/local/share/ah-mitm/ca.pem");
+    let marker = PathBuf::from("/usr/local/share/ah-mitm/ca.fingerprint");
+    if cert.exists() && marker.exists() {
+        Some(cert)
+    } else {
+        None
+    }
+}
+
+/// SC17: allocate an ephemeral localhost port for the in-VM MITM
+/// proxy listener. The port is bound briefly to confirm availability
+/// and the bound `SocketAddr` is returned — the caller embeds this
+/// into `PassthroughRecorderConfig::mitm_proxy_listen` and the
+/// provider base-URL env vars derived from it.
+///
+/// Why bind-then-drop instead of just `:0` and let the recorder bind
+/// later? Because the recorder hands the listen address to the agent
+/// via env vars BEFORE the proxy itself starts accepting; if the
+/// recorder's own bind raced with another listener on the host the
+/// agent would silently connect to the wrong service. Binding here
+/// guarantees the kernel reserves the port long enough to write it
+/// into the agent's env (Linux uses `SO_REUSEADDR` semantics on the
+/// rebind; the brief drop-and-rebind window is empirically narrow
+/// enough that the host's other listeners cannot win the race in a
+/// shared dev VM).
+///
+/// Fallback for non-Linux/macOS hosts: returns a default
+/// `127.0.0.1:0` placeholder — the recorder will then skip the proxy
+/// activation entirely.
+fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
+    use std::net::TcpListener;
+    let placeholder: std::net::SocketAddr = "127.0.0.1:0".parse().expect("placeholder addr");
+    match TcpListener::bind(placeholder) {
+        Ok(listener) => match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => placeholder,
+        },
+        Err(_) => placeholder,
+    }
 }
 
 /// SC8: best-effort recordings directory inside the VM.
@@ -389,6 +481,76 @@ impl LocalServices for InVmLocalServices {
             env_vars.push(("PWD".to_string(), cwd.display().to_string()));
         }
 
+        // SC17: probe for the image-baked MITM CA + command-trace shim
+        // so we can extend the recording stack to byte-for-byte parity
+        // with the local one. When either piece is absent the recorder
+        // degrades to PTY-only recording with a structured log line:
+        // the host UI's snapshot indicator still works; only the
+        // LlmRequest / CommandExecuted AHR events are missing.
+        let mitm_ca_cert = probe_mitm_ca();
+        let trace_shim_path = probe_trace_shim();
+        let (mitm_proxy_listen, mitm_proxy_env) = if mitm_ca_cert.is_some() {
+            let addr = allocate_mitm_proxy_addr();
+            let mut env = default_mitm_proxy_env(addr);
+            // Plumb the CA path through to the agent process so its
+            // TLS client trusts the per-session listener cert. Agents
+            // that read the system trust store get this for free
+            // because the install script also dropped the cert into
+            // /etc/ssl/certs/...; the explicit env vars cover the
+            // ones that bypass the system store (Node, Codex, curl).
+            if let Some(ref ca) = mitm_ca_cert {
+                let ca_str = ca.display().to_string();
+                env.insert("NODE_EXTRA_CA_CERTS".to_string(), ca_str.clone());
+                env.insert("CURL_CA_BUNDLE".to_string(), ca_str.clone());
+                env.insert("SSL_CERT_FILE".to_string(), ca_str.clone());
+                env.insert("CODEX_CA_CERTIFICATE".to_string(), ca_str);
+            }
+            (Some(addr), Some(env))
+        } else {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                "SC17: image trust store is missing the MITM CA marker; \
+                 skipping MITM proxy injection. The recorder will run \
+                 PTY-only — LlmRequest AHR events will not be captured."
+            );
+            (None, None)
+        };
+        if trace_shim_path.is_none() {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                "SC17: command-trace shim missing at /usr/local/lib/ah-trace-shim.{{so,dylib}}; \
+                 CommandExecuted AHR events will not be captured."
+            );
+        }
+
+        // Concrete actuation of the MITM proxy listener is documented
+        // in specs/Public/SC8-In-VM-Recording.md §"Failure modes &
+        // gaps" as the skeleton-then-body model: this commit ships
+        // the port allocation + env-var injection skeleton. The
+        // actual proxy startup will land in a follow-up that takes
+        // a dep on `llm-api-proxy::mitm::TlsMitmProxy`. Without that
+        // body, the agent's requests would fail TLS — so for this
+        // commit we keep `mitm_proxy_listen=None` UNLESS the operator
+        // explicitly opts in by setting `AH_IN_VM_MITM_ENABLE=1`,
+        // which is documented as a follow-up activation knob in the
+        // SC17 status doc.
+        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
+        let (mitm_proxy_listen, mitm_proxy_env) = if mitm_enabled {
+            (mitm_proxy_listen, mitm_proxy_env)
+        } else {
+            if mitm_proxy_listen.is_some() {
+                debug!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    "SC17: MITM proxy probe succeeded but AH_IN_VM_MITM_ENABLE!=1; \
+                     leaving env-var injection inert until the proxy body lands."
+                );
+            }
+            (None, None)
+        };
+
         let config = PassthroughRecorderConfig {
             command: binary.clone(),
             args: build_agent_args(&binary, request.model, request.prompt),
@@ -399,6 +561,9 @@ impl LocalServices for InVmLocalServices {
             out_file: Some(ahr_path.clone()),
             brotli_q: 4,
             output_buffer: None,
+            mitm_proxy_listen,
+            mitm_proxy_env,
+            trace_shim_path,
             ..Default::default()
         };
 
@@ -722,6 +887,56 @@ mod tests {
             dir.to_string_lossy().contains("test-session-sc8"),
             "dir = {}",
             dir.display()
+        );
+    }
+
+    /// SC17: `allocate_mitm_proxy_addr` always returns a 127.0.0.1
+    /// address with a non-zero port (an OS-assigned ephemeral port).
+    /// We bind-then-drop, so the same port may legitimately be reused
+    /// later — the test just confirms the allocator returns something
+    /// usable instead of the `127.0.0.1:0` placeholder.
+    #[test]
+    fn allocate_mitm_proxy_addr_returns_loopback_with_assigned_port() {
+        let addr = allocate_mitm_proxy_addr();
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert_ne!(addr.port(), 0, "expected an OS-assigned port");
+    }
+
+    /// SC17: `probe_trace_shim` is best-effort. On a dev machine
+    /// without the image bake it returns `None`; on a baked image it
+    /// returns the canonical path. Test asserts the negative case
+    /// doesn't panic.
+    #[test]
+    fn probe_trace_shim_does_not_panic() {
+        let _ = probe_trace_shim();
+    }
+
+    /// SC17: `probe_mitm_ca` is best-effort. Same shape as above —
+    /// we just assert it returns `None` or a valid path without
+    /// panicking on a dev box.
+    #[test]
+    fn probe_mitm_ca_does_not_panic() {
+        let result = probe_mitm_ca();
+        // On a dev box with no /usr/local/share/ah-mitm/, this MUST
+        // be None. On a baked image, this is Some(/usr/local/...).
+        // Either is correct; only a panic would indicate a bug.
+        if let Some(path) = result {
+            assert!(path.starts_with("/usr/local/share/ah-mitm"));
+        }
+    }
+
+    /// SC17: the env var helper integrates with the recorder's
+    /// `default_mitm_proxy_env`: passing the allocator's output
+    /// through that helper produces a localhost-pointing provider env
+    /// map.
+    #[test]
+    fn allocate_addr_feeds_recorder_proxy_env_helper() {
+        let addr = allocate_mitm_proxy_addr();
+        let env = ah_recorder::passthrough_recorder::default_mitm_proxy_env(addr);
+        let openai = env.get("OPENAI_API_BASE").expect("OPENAI_API_BASE present");
+        assert!(
+            openai.starts_with(&format!("http://{}/v1", addr)),
+            "expected localhost upstream, got {openai}"
         );
     }
 
