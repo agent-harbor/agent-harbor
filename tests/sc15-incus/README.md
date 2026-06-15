@@ -89,15 +89,30 @@ tests/sc15-incus/
 # clear pointer if any of them is misconfigured.
 ./tests/sc15-incus/substrate-readiness.sh
 
-# Bring up the whole cluster + run every scenario.
+# SC27: build the AH Layer-2 base images (both families) and import
+# them into the local Incus daemon under their canonical aliases
+# (ah-linux-nixos-base and ah-linux-ubuntu-base).
+./tests/sc15-incus/scripts/build-base-images.sh
+
+# Bring up the whole cluster + run every scenario (default family: nixos).
 ./tests/sc15-incus/run.sh
 
-# Run a single scenario.
-./tests/sc15-incus/run.sh aws-mock
+# Pick the Ubuntu base image family (SC27 Family B).
+./tests/sc15-incus/run.sh --base-family=ubuntu
+
+# Run a single scenario against a specific family.
+./tests/sc15-incus/run.sh --base-family=nixos aws-mock
+./tests/sc15-incus/run.sh --base-family=ubuntu devcontainer-direct
 
 # Stop and remove all instances created by the harness.
 ./tests/sc15-incus/cleanup.sh
 ```
+
+> **Note (SC27 closeout):** the SC24 cross-compile lane
+> (`scripts/cross-compile/aarch64-linux.sh`) is no longer required by
+> SC15 — `--base-family=nixos` builds the harness's NixOS image from
+> this repo's flake, eliminating the cross-store interpreter mismatch
+> SC26 documented. The script is retained for ad-hoc developer use.
 
 ### Nomad CPU fingerprint hint
 

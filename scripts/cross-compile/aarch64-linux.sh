@@ -2,19 +2,35 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# SC24 — Cross-compile the `ah` CLI to aarch64-unknown-linux-gnu so the
-# SC15 incus harness can boot a Nix-aarch64 NixOS image that already
-# contains a working `ah` binary without doing an in-VM build.
+# Cross-compile the `ah` CLI to aarch64-unknown-linux-gnu.
+#
+# SC24 background: this script was originally created as a workaround
+# for the missing flake-built NixOS image so the SC15 incus harness
+# could boot a Nix-aarch64 NixOS instance that already contained a
+# working `ah` binary without doing an in-VM build. SC26 verified the
+# script works but documented an unsolved cross-store interpreter
+# mismatch: the binary's interpreter is a /nix/store/<hash>-glibc path
+# from the dev shell's nixpkgs revision, which does not resolve inside
+# an Incus container booted from `images:nixos/unstable` (different
+# nixpkgs hash).
+#
+# SC27 supersedes this workaround for the SC15 use case: Family A of
+# the SC27 base-image plan builds the NixOS image from this repo's
+# flake, so `pkgs.ah` resolves against the image's own store at
+# install time and there is no cross-store interpreter mismatch.
+#
+# This script is retained for ad-hoc developer use (e.g. quickly
+# producing an aarch64-linux `ah` binary on a Mac for opportunistic
+# testing in an existing aarch64 Linux environment). It is NO LONGER
+# part of the SC15 critical path; see
+# packaging/sc27-base-images/nixos/README.md and
+# tests/sc15-incus/scripts/build-base-images.sh.
 #
 # Usage:
 #   scripts/cross-compile/aarch64-linux.sh [--release|--debug] [-- <extra cargo args>]
 #
 # Output:
 #   target/aarch64-unknown-linux-gnu/<profile>/ah
-#
-# The SC15 harness consumes the binary from that path (see
-# tests/sc15-incus/cluster.nix — ah-executor.nix's image build expects
-# this exact path).
 #
 # Implementation notes
 # --------------------
