@@ -121,6 +121,62 @@ fi
 # work as admin.
 sudo chmod -R a+rX "$SHARED_REPO" 2>/dev/null || true
 
+# 4d. SC19: bake SC17's MITM dev CA + command-trace shim into the
+# image when the host's `build-tart-image.sh` step never had a chance
+# to add them (the existing `ah-test-runner-macos-v2` Layer-2 was cut
+# before SC17 landed). Without these the in-VM PassthroughRecorder
+# logs the documented "image trust store is missing the MITM CA
+# marker" / "command-trace shim missing" warnings and degrades to
+# PTY-only recording — no `LlmRequest` / `CommandExecuted` AHR events.
+#
+# Sources:
+#   - MITM CA: a placeholder cert generated on-the-fly (no key needed
+#     in the image; the running recorder mints a fresh per-session
+#     key and never reads this placeholder). Mirrors the
+#     `build-tart-image.sh` SC17 step.
+#   - Trace shim: `target/release/libah_command_trace_shim.dylib`
+#     from the host's `target/` mount. Same install_name rewrite as
+#     the `ah` binary above so the dylib actually loads under SIP.
+if [[ ! -f /usr/local/share/ah-mitm/ca.fingerprint ]]; then
+  echo ">>> SC19: baking MITM placeholder CA + fingerprint marker" >&2
+  CA_TMP="$(mktemp -d)/ah-mitm-dev.crt"
+  openssl req -x509 -nodes -newkey rsa:4096 \
+    -keyout "${CA_TMP}.key" \
+    -out "$CA_TMP" \
+    -days 3650 \
+    -subj "/CN=Agent Harbor MITM Dev CA (placeholder; per-session key)" \
+    >/dev/null 2>&1
+  rm -f "${CA_TMP}.key"
+  sudo mkdir -p /usr/local/share/ah-mitm /etc/ssl/certs
+  sudo install -m 0644 "$CA_TMP" /usr/local/share/ah-mitm/ca.pem
+  openssl x509 -in /usr/local/share/ah-mitm/ca.pem -noout -fingerprint -sha256 |
+    awk -F= '{print $2}' |
+    tr -d ':' |
+    tr '[:upper:]' '[:lower:]' |
+    sudo tee /usr/local/share/ah-mitm/ca.fingerprint >/dev/null
+  # macOS keychain trust — best-effort.
+  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_TMP" 2>/dev/null || true
+  echo ">>> SC19: MITM CA fingerprint $(cat /usr/local/share/ah-mitm/ca.fingerprint | head -c 16)…" >&2
+else
+  echo ">>> SC19: MITM CA already baked at /usr/local/share/ah-mitm/" >&2
+fi
+
+HOST_SHIM="$SHARE/target/release/libah_command_trace_shim.dylib"
+if [[ -f "$HOST_SHIM" ]]; then
+  echo ">>> SC19: installing trace shim from $HOST_SHIM" >&2
+  sudo install -m 0644 "$HOST_SHIM" /usr/local/lib/ah-trace-shim.dylib
+  NIX_SHIM_ICONV="$(otool -L /usr/local/lib/ah-trace-shim.dylib 2>/dev/null |
+    awk '/libiconv.2.dylib/ {print $1; exit}')"
+  if [[ -n "$NIX_SHIM_ICONV" && "$NIX_SHIM_ICONV" == /nix/store/* ]]; then
+    echo ">>> SC19: rewriting shim libiconv install_name -> /usr/lib/libiconv.2.dylib" >&2
+    sudo install_name_tool -change "$NIX_SHIM_ICONV" /usr/lib/libiconv.2.dylib /usr/local/lib/ah-trace-shim.dylib
+    sudo codesign --remove-signature /usr/local/lib/ah-trace-shim.dylib 2>/dev/null || true
+    sudo codesign --force --sign - /usr/local/lib/ah-trace-shim.dylib
+  fi
+else
+  echo "WARN: trace shim missing at $HOST_SHIM; run 'cargo build -p ah-command-trace-shim --release' on the host first" >&2
+fi
+
 # 5. SC6: install codex from the per-stage tempdir if the driver scp'd it.
 # The recipe's `[[stage.host_file]] dest = "/tmp/codex"` lands the
 # host's `codex` binary here. Per the spec the agentic toolchain
@@ -152,4 +208,21 @@ cat <<SUMMARY >&2
     ah:      $AH_BIN
     codex:   $(command -v codex || echo "(missing)")
     claude:  $(command -v claude || echo "(missing)")
+    mitm-ca: $(ls /usr/local/share/ah-mitm/ca.pem 2>/dev/null || echo "(missing)")
+    shim:    $(ls /usr/local/lib/ah-trace-shim.dylib 2>/dev/null || echo "(missing)")
 SUMMARY
+
+# SC19 fail-fast guard: surface gaps in the SC17 baking so the operator
+# never gets the "image trust store is missing the MITM CA marker"
+# WARN at session-launch time when the bake script silently no-op'd.
+# This also forces the recipe driver to dump stage stderr (it only
+# surfaces output on a non-zero exit), making any silent failures
+# visible without having to hand-edit the driver's logging.
+GAPS=()
+[[ -x /usr/local/bin/codex ]] || GAPS+=("codex")
+[[ -f /usr/local/share/ah-mitm/ca.pem ]] || GAPS+=("mitm-ca")
+[[ -f /usr/local/lib/ah-trace-shim.dylib ]] || GAPS+=("trace-shim")
+if [[ ${#GAPS[@]} -gt 0 ]]; then
+  echo "FAIL: SC19 bootstrap finished but missing: ${GAPS[*]-(none)}" >&2
+  exit 4
+fi

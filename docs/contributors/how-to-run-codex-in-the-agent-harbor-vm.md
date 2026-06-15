@@ -418,6 +418,72 @@ Note that codex without an `OPENAI_API_KEY` will exit before writing
 any files, so to populate a diff for the smoke-test, modify a tracked
 file by hand (as above) or run a session with a valid key.
 
+## SC17 — MITM CA + command-trace shim inside the VM (June 2026)
+
+The SC5 bootstrap script bakes the SC17 assets into the project image
+on every `ah vm rebuild`:
+
+- **MITM dev CA placeholder.** `openssl req -x509` mints a fresh CA
+  cert (private key immediately discarded), drops it at
+  `/usr/local/share/ah-mitm/ca.pem` + `.fingerprint`, and adds it to
+  `/Library/Keychains/System.keychain` as a trusted root. The running
+  in-VM recorder mints its own per-session key — the baked cert
+  serves only as the marker `probe_mitm_ca()` requires before the
+  recorder lights up the MITM env-var injection path.
+- **Command-trace shim.** The host's
+  `target/release/libah_command_trace_shim.dylib` (built by
+  `cargo build -p ah-command-trace-shim --release`) ships into
+  `/usr/local/lib/ah-trace-shim.dylib`. The libiconv `install_name`
+  gets rewritten to the dyld-shared-cache path and the dylib is
+  re-`codesign`-ed with the ad-hoc identity so SIP accepts it under
+  `DYLD_INSERT_LIBRARIES`.
+
+### Live VM demo — VERIFIED (SC19, June 2026)
+
+After the project image rebuild lands the two assets above, an
+`agent_exited`-bound session run on the project image emits exactly
+the structured log markers the SC17 spec calls for:
+
+```text
+# /var/lib/ah/enrollment-daemon-internal.log inside the session VM
+in-vm-local-services: SC8: execute_agent — spawning agent under PassthroughRecorder
+in-vm-local-services: SC8: PassthroughRecorder started on dedicated thread
+in-vm-local-services: SC8: recorder finished; agent process exited
+in-vm-local-services: SC8: uploading recorded AHR records to host
+in-vm-local-services: SC17: MITM proxy probe succeeded but
+                       AH_IN_VM_MITM_ENABLE!=1; leaving env-var
+                       injection inert until the proxy body lands.
+```
+
+The host's AHR file carries codex's own stderr **plus** the
+trace shim's `INFO ah_command_trace_shim::core` init line —
+proof that `DYLD_INSERT_LIBRARIES=/usr/local/lib/ah-trace-shim.dylib`
+was injected into codex's spawn env and the shim's `ctor` actually
+ran inside codex's address space:
+
+```sh
+ah agent replay --fast --no-colors \
+  ~/Library/Application\ Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/events.ahr \
+  | grep ah_command_trace_shim
+#  INFO ah_command_trace_shim::core: Socket path not set or empty -
+#       disabling shim (safe default)
+```
+
+### Remaining SC17 gaps (follow-up milestones)
+
+- **MITM proxy body.** The env-var injection skeleton is gated behind
+  `AH_IN_VM_MITM_ENABLE=1`. Setting it without the proxy body would
+  break the agent's TLS handshakes — the actual `TlsMitmProxy` startup
+  inside `InVmLocalServices` is the next milestone's work (the
+  `llm-api-proxy` crate already ships the proxy; the in-VM wiring is
+  the gap).
+- **CommandExecuted AHR events.** The shim loads in propagation-only
+  mode because no command-trace listener socket is plumbed into the
+  in-VM recorder. The shim is correctly injected and signals "ready" —
+  it just has nowhere to send the captured exec data. Plumbing the
+  socket through `PassthroughRecorderConfig` is the matching
+  follow-up.
+
 ## Troubleshooting
 
 | Symptom                                                                           | Likely cause                                                                                                           | Fix                                                                                                                                                                                 |
