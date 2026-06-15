@@ -1200,6 +1200,60 @@
    side IID verification for the workload identities clusters mint
    is a follow-up CV milestone).
 
+** SC15: NixOS-in-Incus end-to-end harness
+
+   *Status*: shipped — see commits =docs(specs): SC15 — NixOS-in-
+   Incus E2E harness design= and the =feat(tests/sc15-incus):
+   SC15 — …= + =ci: SC15 — …= series in the branch history.
+
+   The validation milestone for SC8–SC14. Brings up a small
+   cluster of NixOS instances under Incus on a Linux host,
+   deploys =ah server start= on one, agent VMs/containers on
+   others, and drives =ah codex --sandbox-type {vm,devcontainer}=
+   end-to-end against each substrate the SC13/SC14 adapters added.
+
+   *Deliverables (landed)*:
+
+   - =specs/Public/SC15-NixOS-Incus-E2E.md= — harness design:
+     topology, scenarios, why Incus, failure modes, CI
+     integration, cross-links to SC8/SC9/SC10/SC13/SC14 + CV12.
+
+   - =tests/sc15-incus/nixos-configs/= — seven NixOS modules,
+     one per role: ah-host, ah-executor, k3s-control,
+     k3s-worker, nomad-server, nomad-client, mock-cloud.
+
+   - =tests/sc15-incus/incus-profiles/= — five Incus profile
+     YAMLs (one per role group), with =security.nesting= +
+     =/dev/kvm= passthrough for the K8s + Nomad lanes.
+
+   - =tests/sc15-incus/cluster.nix= — Nix aggregator exposing
+     one nixos derivation per role.
+
+   - =tests/sc15-incus/run.sh= + =cleanup.sh= — idempotent
+     driver: probes Incus availability (exits 78 on non-Linux
+     hosts with a clear message), creates the ah-sc15 project,
+     applies profiles, launches the ten cluster instances,
+     runs one or every scenario, tears down.
+
+   - =tests/sc15-incus/scenarios/= — seven per-scenario scripts:
+     aws-mock, gcp-mock, hetzner-mock (wiremock-driven);
+     k8s-real-k3s, kubevirt-real (real k3s + KubeVirt);
+     nomad-real (real Nomad); devcontainer-direct (SC10 path).
+
+   - =.github/workflows/sc15-e2e-incus.yml= — CI workflow gated
+     behind a =run-sc15-e2e= PR label OR a nightly cron, with
+     image-cache + target/ cache + always-run log collection +
+     always-run cleanup.
+
+   *Failure mode / out-of-scope*: the harness is Linux-only
+   (Incus is Linux-only). macOS / Windows contributors push to CI
+   via the =run-sc15-e2e= label per the SC15 spec. The
+   wiremock-driven scenarios for Azure / OCI / DO / OVH / OpenStack
+   are listed as planned in =Cloud-VM-Adapters.status.md=; SC15
+   ships the three K8s / Nomad real-cluster scenarios + three
+   public-cloud wiremock scenarios (AWS / GCP / Hetzner) as the
+   minimum that closes the SC8–SC14 validation loop.
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
@@ -1274,6 +1328,13 @@
   | SC14      | nomad_job_wire_shape_matches_sc14_bi1_contract  | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
   | SC14      | sc14_orchestrator_ids_are_stable                | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
   | SC14      | kube_pod_delete_is_idempotent_and_cleans_up_secret | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs               | passing             |
+  | SC15      | scenario_aws_mock                               | tests/sc15-incus/scenarios/aws-mock.sh                                 | ships; runs in CI nightly + on run-sc15-e2e PRs |
+  | SC15      | scenario_gcp_mock                               | tests/sc15-incus/scenarios/gcp-mock.sh                                 | ships; runs in CI nightly + on run-sc15-e2e PRs |
+  | SC15      | scenario_hetzner_mock                           | tests/sc15-incus/scenarios/hetzner-mock.sh                             | ships; runs in CI nightly + on run-sc15-e2e PRs |
+  | SC15      | scenario_k8s_real_k3s                           | tests/sc15-incus/scenarios/k8s-real-k3s.sh                             | ships; runs in CI nightly + on run-sc15-e2e PRs |
+  | SC15      | scenario_kubevirt_real                          | tests/sc15-incus/scenarios/kubevirt-real.sh                            | ships; runs in CI iff /dev/kvm present          |
+  | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; runs in CI nightly + on run-sc15-e2e PRs |
+  | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; runs in CI iff docker in ah-host         |
 
 * Open questions
 

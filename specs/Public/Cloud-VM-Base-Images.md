@@ -273,9 +273,15 @@ Each shipped adapter:
   base64-encoded per the BI1 spec) and the per-cloud lifecycle
   dispatch.
 
-Live-cloud round-trip tests are gated behind per-cloud
-`live-<cloud>` cargo features and are out of scope for SC13 (they
-land in the SC15 NixOS-in-Incus harness).
+Live-cloud round-trip tests against real AWS / GCP / Azure / OCI /
+Hetzner / DO / OVH accounts are gated behind per-cloud
+`live-<cloud>` cargo features and remain out of scope. The
+**equivalent end-to-end validation** for SC13 + SC14 ships as the
+SC15 NixOS-in-Incus harness (`tests/sc15-incus/`): each public-cloud
+adapter is driven against a wiremock instance running inside the
+`mock-cloud` NixOS container, and the SC14 K8s + Nomad adapters
+are driven against real k3s (+ KubeVirt operator) and a real
+single-server Nomad cluster, also running as NixOS containers.
 
 The GCP and Azure IID enrollment paths shipped alongside the
 adapters (commit `feat(ah-cloud-vm,ah-rest-server): GCP + Azure
