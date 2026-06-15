@@ -65,11 +65,15 @@ async fn spawn_test_server() -> (String, JoinHandle<()>, EnrollmentService) {
     ));
     let svid_issuer = Arc::new(SvidIssuer::new_self_signed_ca("M13 Test CA"));
     let aws_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new());
+    let gcp_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new());
+    let azure_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new());
 
     let service = EnrollmentService {
         token_issuer,
         svid_issuer,
         aws_iid_verifier,
+        gcp_iid_verifier,
+        azure_iid_verifier,
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
         svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
@@ -414,13 +418,9 @@ async fn enroll_unsupported_iid_returns_501() {
     let (base, handle, _service) = spawn_test_server().await;
     let client = Client::new();
 
-    for method in [
-        "iid_gcp",
-        "iid_azure",
-        "iid_oci",
-        "k8s_projected_token",
-        "nomad_workload_identity",
-    ] {
+    // SC13: GCP and Azure are now supported; only OCI / K8s / Nomad
+    // still return 501.
+    for method in ["iid_oci", "k8s_projected_token", "nomad_workload_identity"] {
         let r = client
             .post(format!("{}/api/v1/executors/enroll", base))
             .json(&json!({ "method": method, "proof": {} }))
@@ -436,6 +436,112 @@ async fn enroll_unsupported_iid_returns_501() {
         let body: serde_json::Value = r.json().await.expect("err body");
         assert_eq!(body["error"].as_str(), Some("method_not_supported"));
     }
+
+    handle.abort();
+}
+
+// =============================================================================
+// SC13: enroll_gcp_iid_validates_against_signing_keys
+// =============================================================================
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_gcp_iid_validates_against_signing_keys() {
+    use ah_rest_server::enrollment::iid::{GcpIidDocument, GcpIidProof};
+
+    let (base, handle, service) = spawn_test_server().await;
+
+    let sk = SigningKey::generate(&mut OsRng);
+    let key_id = service.gcp_iid_verifier.add_trusted_key(sk.verifying_key());
+
+    let doc = GcpIidDocument {
+        instance_id: "gce-9876543210".to_string(),
+        zone: "us-central1-a".to_string(),
+        project_number: "1234567890".to_string(),
+        tenant_id: "tenant-gcp".to_string(),
+        project_id: Some("ah-prod".to_string()),
+    };
+    let doc_bytes = serde_json::to_vec(&doc).expect("serialize doc");
+    let sig = sk.sign(&doc_bytes);
+    let proof = GcpIidProof {
+        document: B64.encode(&doc_bytes),
+        signature: B64.encode(sig.to_bytes()),
+        key_id,
+    };
+
+    let client = Client::new();
+    let r = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({"method": "iid_gcp", "proof": proof}))
+        .send()
+        .await
+        .expect("POST iid_gcp");
+    let status = r.status().as_u16();
+    let body: serde_json::Value = r.json().await.expect("json");
+    assert_eq!(
+        status,
+        200,
+        "expected 200, body: {}",
+        serde_json::to_string_pretty(&body).unwrap()
+    );
+    assert_eq!(
+        body["spiffe_id"].as_str(),
+        Some("spiffe://ah.local/ah/executor/gce-9876543210")
+    );
+    assert_eq!(body["tenant_id"].as_str(), Some("tenant-gcp"));
+
+    handle.abort();
+}
+
+// =============================================================================
+// SC13: enroll_azure_iid_validates_against_signing_keys
+// =============================================================================
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_azure_iid_validates_against_signing_keys() {
+    use ah_rest_server::enrollment::iid::{AzureIidDocument, AzureIidProof};
+
+    let (base, handle, service) = spawn_test_server().await;
+
+    let sk = SigningKey::generate(&mut OsRng);
+    let key_id = service.azure_iid_verifier.add_trusted_key(sk.verifying_key());
+
+    let doc = AzureIidDocument {
+        vm_id: "ah-vm-azure-01".to_string(),
+        subscription_id: "00000000-0000-0000-0000-000000000000".to_string(),
+        resource_group_name: "rg-ah".to_string(),
+        tenant_id: "tenant-azure".to_string(),
+        project_id: Some("ah-prod".to_string()),
+    };
+    let doc_bytes = serde_json::to_vec(&doc).expect("serialize doc");
+    let sig = sk.sign(&doc_bytes);
+    let proof = AzureIidProof {
+        document: B64.encode(&doc_bytes),
+        signature: B64.encode(sig.to_bytes()),
+        key_id,
+    };
+
+    let client = Client::new();
+    let r = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({"method": "iid_azure", "proof": proof}))
+        .send()
+        .await
+        .expect("POST iid_azure");
+    let status = r.status().as_u16();
+    let body: serde_json::Value = r.json().await.expect("json");
+    assert_eq!(
+        status,
+        200,
+        "expected 200, body: {}",
+        serde_json::to_string_pretty(&body).unwrap()
+    );
+    assert_eq!(
+        body["spiffe_id"].as_str(),
+        Some("spiffe://ah.local/ah/executor/ah-vm-azure-01")
+    );
+    assert_eq!(body["tenant_id"].as_str(), Some("tenant-azure"));
 
     handle.abort();
 }

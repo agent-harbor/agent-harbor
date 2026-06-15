@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use ah_local_db::Database;
 
-use self::iid::AwsIidVerifier;
+use self::iid::{AwsIidVerifier, GenericIidVerifier};
 use self::svid::SvidIssuer;
 use self::tokens::BootstrapTokenIssuer;
 
@@ -61,6 +61,10 @@ pub struct EnrollmentService {
     pub token_issuer: Arc<BootstrapTokenIssuer>,
     pub svid_issuer: Arc<SvidIssuer>,
     pub aws_iid_verifier: Arc<AwsIidVerifier>,
+    /// GCP IID verifier (SC13).
+    pub gcp_iid_verifier: Arc<GenericIidVerifier>,
+    /// Azure IID verifier (SC13).
+    pub azure_iid_verifier: Arc<GenericIidVerifier>,
     pub db: Arc<Database>,
     /// SPIFFE trust domain to use when constructing leaf SVID
     /// SAN URIs (e.g. `"example.org"` →
@@ -94,6 +98,8 @@ impl EnrollmentService {
             token_issuer: Arc::new(BootstrapTokenIssuer::new_ephemeral()),
             svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca("AH Enrollment Test CA")),
             aws_iid_verifier: Arc::new(AwsIidVerifier::new()),
+            gcp_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            azure_iid_verifier: Arc::new(GenericIidVerifier::new()),
             db,
             trust_domain: "ah.local".to_string(),
             svid_ttl_secs: DEFAULT_SVID_TTL_SECS,

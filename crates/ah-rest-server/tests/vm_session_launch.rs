@@ -77,10 +77,14 @@ async fn spawn_server(register_delay: Duration) -> Harness {
     ));
     let svid_issuer = Arc::new(SvidIssuer::new_self_signed_ca("LR3 Test CA"));
     let aws_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new());
+    let gcp_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new());
+    let azure_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new());
     let service = EnrollmentService {
         token_issuer: token_issuer.clone(),
         svid_issuer,
         aws_iid_verifier,
+        gcp_iid_verifier,
+        azure_iid_verifier,
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
         svid_ttl_secs: DEFAULT_SVID_TTL_SECS,

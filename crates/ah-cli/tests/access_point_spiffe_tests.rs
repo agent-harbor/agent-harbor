@@ -1665,12 +1665,16 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
     ));
     let svid_issuer = Arc::new(SvidIssuer::new_self_signed_ca("M13 Handshake Test CA"));
     let aws_iid_verifier = Arc::new(AwsIidVerifier::new());
+    let gcp_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new());
+    let azure_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new());
     let trust_domain = "ah.local".to_string();
 
     let enrollment = EnrollmentService {
         token_issuer: token_issuer.clone(),
         svid_issuer: svid_issuer.clone(),
         aws_iid_verifier,
+        gcp_iid_verifier,
+        azure_iid_verifier,
         db: Arc::clone(&state.db),
         trust_domain: trust_domain.clone(),
         svid_ttl_secs: ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
