@@ -162,6 +162,8 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
+  "crates/ah-vault",
   # Pure, I/O-free vault crypto foundation (M0 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-crypto",
   "crates/ah-vm",
@@ -374,6 +376,8 @@ ah-tier1 = { path = "./crates/ah-tier1" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
+ah-vault = { path = "./crates/ah-vault" }
+ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
 ah-vm = { path = "./crates/ah-vm" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }

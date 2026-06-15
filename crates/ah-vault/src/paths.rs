@@ -1,0 +1,90 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! On-disk layout for the local vault.
+//!
+//! The vault extends the existing `ah-credentials` tree
+//! (`{config-dir}/credentials/`) purely additively, under a `vault/`
+//! subdirectory, matching the design's *Storage Layout and Configuration*:
+//!
+//! ```text
+//! {config-dir}/credentials/
+//! ├── accounts.toml              # existing registry (UNCHANGED shape)
+//! ├── keys/{account}/{agent}.json|.enc   # existing registry payloads (UNCHANGED)
+//! ├── vault/
+//! │   ├── umk.json               # wrapped UMK + wrapped identity private keys + KDF params
+//! │   ├── identity/              # (reserved) per-device wrapped identity material
+//! │   ├── objects/              # sealed credential objects (ciphertext + header)
+//! │   ├── wrapped/               # (reserved) wrapped DEKs / Team Keys / per-device UMK
+//! │   ├── teams/                 # (reserved) team membership (M6)
+//! │   └── sync-state.toml        # object versions, epochs, last-sync cursor
+//! └── temp/
+//! ```
+//!
+//! Nothing here touches `accounts.toml`, `keys/`, or `temp/`; if the `vault/`
+//! directory does not exist the credentials registry behaves exactly as before.
+
+use std::path::{Path, PathBuf};
+
+/// Resolves and lazily creates the vault directory tree under a given
+/// credentials storage directory (the same directory `ah-credentials`'
+/// `CredentialsConfig::storage_dir()` resolves to).
+#[derive(Clone, Debug)]
+pub struct VaultPaths {
+    /// `{config-dir}/credentials` — the credentials storage root.
+    credentials_dir: PathBuf,
+}
+
+/// File name of the wrapped-UMK blob; its presence is the "vault initialized"
+/// (i.e. "logged in") sentinel.
+pub const UMK_FILE: &str = "umk.json";
+/// File name of the sync-state ledger.
+pub const SYNC_STATE_FILE: &str = "sync-state.toml";
+/// Subdirectory holding sealed credential objects.
+pub const OBJECTS_DIR: &str = "objects";
+
+impl VaultPaths {
+    /// Construct from the credentials storage directory (e.g.
+    /// `~/.config/agent-harbor/credentials`).
+    pub fn new(credentials_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            credentials_dir: credentials_dir.into(),
+        }
+    }
+
+    /// The credentials storage root (`{config-dir}/credentials`).
+    pub fn credentials_dir(&self) -> &Path {
+        &self.credentials_dir
+    }
+
+    /// The `vault/` root.
+    pub fn vault_dir(&self) -> PathBuf {
+        self.credentials_dir.join("vault")
+    }
+
+    /// The wrapped-UMK blob path (`vault/umk.json`). Presence == initialized.
+    pub fn umk_file(&self) -> PathBuf {
+        self.vault_dir().join(UMK_FILE)
+    }
+
+    /// The sealed-objects directory (`vault/objects/`).
+    pub fn objects_dir(&self) -> PathBuf {
+        self.vault_dir().join(OBJECTS_DIR)
+    }
+
+    /// Path of a single sealed object given its id (`vault/objects/<id>.json`).
+    pub fn object_file(&self, object_id: &str) -> PathBuf {
+        self.objects_dir().join(format!("{object_id}.json"))
+    }
+
+    /// The sync-state ledger path (`vault/sync-state.toml`).
+    pub fn sync_state_file(&self) -> PathBuf {
+        self.vault_dir().join(SYNC_STATE_FILE)
+    }
+
+    /// True iff a vault has been initialized here (the wrapped UMK exists).
+    /// This is the single source of truth for "logged in vs. logged out".
+    pub fn is_initialized(&self) -> bool {
+        self.umk_file().is_file()
+    }
+}

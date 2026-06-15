@@ -1,0 +1,167 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Sealed vault objects and the sync-state ledger.
+//!
+//! A registry credential (the JSON payload that `ah-credentials` stores at
+//! `keys/{account}/{agent}.json`) is mirrored into a **sealed vault object**:
+//!
+//! - a fresh per-secret **DEK** seals the credential plaintext
+//!   ([`ah_vault_crypto::envelope::seal_secret`]);
+//! - the DEK is **wrapped under the UMK**
+//!   ([`ah_vault_crypto::envelope::wrap_dek`]);
+//! - both ciphertext blobs, the object id, and the AEAD algorithm tag are
+//!   serialized to `vault/objects/<id>.json` as [`SealedObject`].
+//!
+//! Opening reverses this: unwrap the DEK under the UMK, then open the secret.
+//! Wrong UMK fails (the crypto layer surfaces a generic decryption failure).
+//!
+//! The [`SyncState`] ledger (`vault/sync-state.toml`) records, per object, a
+//! monotonically increasing **version** and a key **epoch** (both start at 1
+//! for a freshly sealed object). M1 does no network sync; the ledger exists so
+//! M4 can attach a last-sync cursor without a format change.
+
+use crate::error::{Result, VaultError};
+use ah_vault_crypto::SymmetricKey;
+use ah_vault_crypto::envelope::{generate_dek, open_secret, seal_secret, unwrap_dek, wrap_dek};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Current on-disk format version for [`SealedObject`].
+const SEALED_OBJECT_VERSION: u8 = 1;
+/// Current on-disk format version for the [`SyncState`] ledger.
+const SYNC_STATE_VERSION: u8 = 1;
+
+/// Map a registry credential identity to a deterministic, filesystem-safe vault
+/// object id. The canonical id is `acct/{account}/{agent}`; on disk we use a
+/// sanitized form so it is a single path component.
+pub fn object_id(account: &str, agent: &str) -> String {
+    let raw = format!("acct/{account}/{agent}");
+    sanitize(&raw)
+}
+
+/// The logical (unsanitized) secret id used for provenance signatures (M7) and
+/// human-facing display.
+pub fn secret_id(account: &str, agent: &str) -> String {
+    format!("acct/{account}/{agent}")
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+/// A sealed credential object as stored under `vault/objects/<id>.json`. Every
+/// field is opaque ciphertext or non-secret metadata; the plaintext credential
+/// never appears here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SealedObject {
+    /// On-disk format version.
+    pub version: u8,
+    /// The (sanitized) object id, mirrored here so an object is self-describing.
+    pub id: String,
+    /// The DEK wrapped under the UMK.
+    #[serde(with = "crate::hex::vec")]
+    pub wrapped_dek: Vec<u8>,
+    /// The credential plaintext sealed under the DEK (self-describing AEAD blob,
+    /// including its algorithm id and commitment tag).
+    #[serde(with = "crate::hex::vec")]
+    pub sealed_secret: Vec<u8>,
+}
+
+impl SealedObject {
+    /// Seal `plaintext` into a new object under `umk`: fresh DEK seals the
+    /// secret, DEK wrapped under the UMK.
+    pub fn seal(id: String, umk: &SymmetricKey, plaintext: &[u8]) -> Result<Self> {
+        let dek = generate_dek();
+        let sealed_secret = seal_secret(&dek, plaintext)?;
+        let wrapped_dek = wrap_dek(umk, &dek)?;
+        Ok(Self {
+            version: SEALED_OBJECT_VERSION,
+            id,
+            wrapped_dek,
+            sealed_secret,
+        })
+    }
+
+    /// Open this object under `umk`, returning the original plaintext bytes.
+    /// A wrong UMK or any tampered byte yields [`VaultError::Crypto`].
+    pub fn open(&self, umk: &SymmetricKey) -> Result<Vec<u8>> {
+        if self.version != SEALED_OBJECT_VERSION {
+            return Err(VaultError::Malformed("unsupported sealed-object version"));
+        }
+        let dek = unwrap_dek(umk, &self.wrapped_dek)?;
+        Ok(open_secret(&dek, &self.sealed_secret)?)
+    }
+}
+
+/// Per-object sync metadata recorded in the ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectState {
+    /// Monotonically increasing object version (optimistic-concurrency token).
+    pub version: u64,
+    /// Key epoch (Team-Key / UMK rotation generation). Starts at 1.
+    pub epoch: u64,
+}
+
+impl ObjectState {
+    fn initial() -> Self {
+        Self {
+            version: 1,
+            epoch: 1,
+        }
+    }
+}
+
+/// The `vault/sync-state.toml` ledger: object versions + epochs, plus a reserved
+/// last-sync cursor (unused in M1, populated in M4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncState {
+    /// On-disk format version.
+    pub version: u8,
+    /// Reserved last-sync cursor (M4). `None` while never synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_cursor: Option<String>,
+    /// Per-object state keyed by object id. `BTreeMap` keeps the TOML stable.
+    #[serde(default)]
+    pub objects: BTreeMap<String, ObjectState>,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self {
+            version: SYNC_STATE_VERSION,
+            last_sync_cursor: None,
+            objects: BTreeMap::new(),
+        }
+    }
+}
+
+impl SyncState {
+    /// Record that an object was (re)sealed. A brand-new object starts at
+    /// version 1 / epoch 1; re-sealing an existing object increments its
+    /// version (epoch stays put — UMK rotation, which bumps the epoch, is M3+).
+    /// Returns the resulting state.
+    pub fn record_write(&mut self, object_id: &str) -> ObjectState {
+        match self.objects.get_mut(object_id) {
+            Some(state) => {
+                state.version += 1;
+                state.clone()
+            }
+            None => {
+                let state = ObjectState::initial();
+                self.objects.insert(object_id.to_string(), state.clone());
+                state
+            }
+        }
+    }
+
+    /// Look up an object's recorded state, if any.
+    pub fn get(&self, object_id: &str) -> Option<&ObjectState> {
+        self.objects.get(object_id)
+    }
+}

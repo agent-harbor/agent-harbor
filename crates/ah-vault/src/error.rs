@@ -1,0 +1,82 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Error types for the local vault model.
+//!
+//! Every fallible operation returns [`VaultError`]; no function in this crate
+//! panics, unwraps, or expects on attacker- or caller-influenced input. Crypto
+//! failures from [`ah_vault_crypto`] are wrapped transparently so a caller can
+//! still distinguish "wrong passphrase / wrong key" (a `Crypto` decryption
+//! failure) from an I/O or parse problem.
+
+use std::path::PathBuf;
+use thiserror::Error;
+
+/// The result type used throughout this crate.
+pub type Result<T> = core::result::Result<T, VaultError>;
+
+/// Errors produced by the local vault.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum VaultError {
+    /// A cryptographic primitive failed. A `Crypto(Decryption)` here means a
+    /// wrong passphrase / wrong UMK / tampered blob (the crypto layer keeps the
+    /// reason deliberately opaque to avoid a decryption oracle).
+    #[error("vault crypto error: {0}")]
+    Crypto(#[from] ah_vault_crypto::CryptoError),
+
+    /// A filesystem operation failed.
+    #[error("vault I/O error at {path}: {source}")]
+    Io {
+        /// The path being operated on when the error occurred.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A JSON (object header / payload) (de)serialization failed.
+    #[error("vault JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// A TOML (sync-state) serialization failed.
+    #[error("vault sync-state serialize error: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+
+    /// A TOML (sync-state) deserialization failed.
+    #[error("vault sync-state parse error: {0}")]
+    TomlDe(#[from] toml::de::Error),
+
+    /// The vault is not initialized at the expected location (no `umk.json`).
+    /// This is the "logged-out" sentinel: callers treat it as "no vault present"
+    /// and fall back to the plain local registry behavior.
+    #[error("no vault present (not logged in)")]
+    NoVault,
+
+    /// A vault already exists where creation was requested.
+    #[error("vault already exists")]
+    AlreadyExists,
+
+    /// The session is locked (no unlocked UMK is cached); unlock first.
+    #[error("vault session is locked")]
+    Locked,
+
+    /// A stored blob/header was structurally invalid (version mismatch, bad
+    /// length, unknown format), independent of any key.
+    #[error("malformed vault data: {0}")]
+    Malformed(&'static str),
+
+    /// A requested vault object id does not exist on disk.
+    #[error("vault object not found: {0}")]
+    ObjectNotFound(String),
+}
+
+impl VaultError {
+    /// Construct an [`VaultError::Io`] tagged with the offending path.
+    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        VaultError::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}

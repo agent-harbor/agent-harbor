@@ -1,0 +1,314 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! # ah-vault
+//!
+//! The **local single-user vault** (milestone M1 of *Platform Login and
+//! Credential Sync*). It layers an end-to-end-encrypted vault model over the
+//! existing [`ah-credentials`](https://docs.rs/ah-credentials) registry, using
+//! only the pure primitives from [`ah_vault_crypto`] (M0) — this crate adds no
+//! new cryptography.
+//!
+//! ## What it provides
+//!
+//! - [`umk`] — **UMK lifecycle**: create a random User Master Key, wrap it under
+//!   the Argon2id Two-Secret-Key-Derivation passphrase path (RUK), and unwrap it;
+//!   generate the user's X25519 + Ed25519 identity keypairs and wrap their
+//!   private keys under the UMK.
+//! - [`object`] — **registry → sealed objects**: seal a registry credential
+//!   payload under a fresh per-secret DEK (the DEK wrapped under the UMK), plus
+//!   the [`object::SyncState`] ledger tracking each object's version + epoch.
+//! - [`session`] — an **in-memory unlock cache** with a bounded TTL and an
+//!   explicit zeroizing [`session::SessionCache::lock`], mirroring the
+//!   `ah-credentials` per-account key-cache pattern.
+//! - [`vault::Vault`] — the on-disk facade tying it together. **No network/sync**
+//!   (that is M4); everything is local under `{credentials_dir}/vault/`.
+//!
+//! ## Backwards compatibility (logged out == unchanged)
+//!
+//! The vault is purely additive. When [`vault::Vault::is_initialized`] is
+//! `false` (no `vault/umk.json`), nothing under `accounts.toml` / `keys/` /
+//! `temp/` is read or written, so the `ah-credentials` registry behaves exactly
+//! as before. Construction alone never creates the `vault/` directory.
+//!
+//! See `specs/Public/Platform-Login-and-Credential-Sync.md` ("Cryptographic
+//! Architecture", "Storage Layout and Configuration").
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod error;
+pub mod hex;
+pub mod object;
+pub mod paths;
+pub mod session;
+pub mod umk;
+pub mod vault;
+
+pub use error::{Result, VaultError};
+pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id};
+pub use paths::VaultPaths;
+pub use session::SessionCache;
+pub use umk::{UnlockedVault, WrappedVault};
+pub use vault::Vault;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_vault_crypto::CryptoError;
+
+    /// A realistic `keys/{account}/{agent}.json` payload (an unencrypted
+    /// OpenAI/Codex-style subscription token credential), serialized to the exact
+    /// bytes `ah-credentials` would store on disk.
+    fn realistic_registry_payload() -> Vec<u8> {
+        let value = serde_json::json!({
+            "agent": "codex",
+            "account": "work",
+            "auth": {
+                "type": "oauth",
+                "access_token": "sk-proj-AbCdEf0123456789-xyz",
+                "refresh_token": "rt_9f8e7d6c5b4a322110ffee",
+                "id_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig",
+                "token_type": "Bearer"
+            },
+            "expiresAt": "2026-12-31T23:59:59Z",
+            "last_refresh": "2026-06-15T08:00:00Z",
+            "scopes": ["model.request", "model.read"]
+        });
+        serde_json::to_vec(&value).expect("payload serializes")
+    }
+
+    /// test_vault_umk_wrap_unwrap_passphrase — UMK created, wrapped under the
+    /// passphrase path, and unwrapped correctly; a wrong passphrase fails.
+    ///
+    /// Exercised end-to-end through the on-disk [`Vault`] so the wrapped UMK is
+    /// persisted to `vault/umk.json`, then re-read and unwrapped by a fresh
+    /// `Vault` instance (no shared in-memory state).
+    #[test]
+    fn test_vault_umk_wrap_unwrap_passphrase() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+        let passphrase = "correct horse battery staple";
+
+        // Create + persist the wrapped UMK.
+        let mut v = Vault::open(&creds);
+        assert!(!v.is_initialized(), "no vault before create");
+        v.create(passphrase).expect("create vault");
+        assert!(v.is_initialized(), "vault initialized after create");
+        assert!(v.is_unlocked(), "session unlocked right after create");
+
+        // The on-disk blob must hold only ciphertext + public keys + params,
+        // never the plaintext UMK or private keys.
+        let wrapped = v.read_wrapped().expect("read wrapped");
+        assert_eq!(wrapped.version, 1);
+        assert!(!wrapped.wrapped_umk.is_empty());
+        assert!(!wrapped.wrapped_x25519_secret.is_empty());
+        assert!(!wrapped.wrapped_ed25519_seed.is_empty());
+
+        // The X25519 public key derived from the unwrapped private key matches
+        // the published one only when unwrapping succeeds — verified inside
+        // `unlock`. Capture the unlocked identity public keys for comparison.
+        let unlocked = wrapped.unlock(passphrase).expect("unwrap with right pass");
+        assert_eq!(
+            unlocked.x25519.public().to_bytes(),
+            wrapped.x25519_public,
+            "unwrapped X25519 private regenerates published public"
+        );
+        assert_eq!(
+            unlocked.ed25519.verifying_key().to_bytes(),
+            wrapped.ed25519_public,
+            "unwrapped Ed25519 seed regenerates published public"
+        );
+
+        // A wrong passphrase fails to unwrap the UMK (opaque decryption error).
+        let err = wrapped.unlock("wrong passphrase").expect_err("wrong passphrase must fail");
+        assert!(
+            matches!(err, VaultError::Crypto(CryptoError::Decryption)),
+            "expected opaque decryption failure, got {err:?}"
+        );
+
+        // A fresh Vault instance over the same dir unlocks with the right pass
+        // and fails with the wrong one (proves persistence + statelessness).
+        let mut v2 = Vault::open(&creds);
+        assert!(v2.is_initialized());
+        v2.unlock(passphrase).expect("re-open unlocks");
+        assert!(v2.is_unlocked());
+
+        let mut v3 = Vault::open(&creds);
+        let err = v3.unlock("nope").expect_err("wrong pass on reopen fails");
+        assert!(matches!(err, VaultError::Crypto(CryptoError::Decryption)));
+    }
+
+    /// test_registry_object_roundtrip_local — a realistic registry credential is
+    /// sealed into a vault object and re-opens to BYTE-IDENTICAL plaintext; the
+    /// wrong UMK fails; the sync-state ledger records version/epoch.
+    #[test]
+    fn test_registry_object_roundtrip_local() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+        let passphrase = "s3cret-passphrase-for-roundtrip";
+        let payload = realistic_registry_payload();
+
+        let mut v = Vault::open(&creds);
+        v.create(passphrase).expect("create vault");
+
+        // Seal the credential into a vault object.
+        let id = v.seal_registry_credential("work", "codex", &payload).expect("seal credential");
+        assert_eq!(id, object_id("work", "codex"));
+
+        // The object file exists and contains opaque ciphertext, not plaintext:
+        // none of the secret token substrings may appear in the stored bytes.
+        let obj_path = v.paths().object_file(&id);
+        assert!(obj_path.is_file(), "sealed object written to disk");
+        let raw = std::fs::read(&obj_path).expect("read object file");
+        for needle in [
+            b"sk-proj-AbCdEf".as_slice(),
+            b"rt_9f8e7d6c".as_slice(),
+            b"model.request".as_slice(),
+        ] {
+            assert!(
+                !contains_subslice(&raw, needle),
+                "stored object must not contain plaintext secret bytes"
+            );
+        }
+
+        // Re-open under the correct UMK and assert BYTE-IDENTICAL plaintext.
+        let opened = v.open_object(&id).expect("open sealed object");
+        assert_eq!(opened, payload, "round-trip is byte-identical");
+
+        // sync-state records version 1 / epoch 1 for the new object.
+        let state = v.read_sync_state().expect("read sync state");
+        let os = state.get(&id).expect("object recorded in sync-state");
+        assert_eq!(os.version, 1, "fresh object is version 1");
+        assert_eq!(os.epoch, 1, "fresh object is epoch 1");
+
+        // Re-sealing the same object bumps the version (optimistic concurrency).
+        v.seal_registry_credential("work", "codex", &payload).expect("re-seal");
+        let state2 = v.read_sync_state().expect("read sync state again");
+        assert_eq!(state2.get(&id).expect("still recorded").version, 2);
+
+        // The WRONG UMK cannot open the object: build a second, independent
+        // vault (different UMK) in another dir, then try to open the first
+        // vault's sealed bytes under the second vault's UMK.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let creds2 = dir2.path().join("credentials");
+        let mut other = Vault::open(&creds2);
+        other.create("a totally different passphrase").expect("create other");
+
+        let sealed_bytes = std::fs::read(&obj_path).expect("reread object");
+        let sealed: SealedObject =
+            serde_json::from_slice(&sealed_bytes).expect("parse sealed object");
+        let other_wrapped = other.read_wrapped().expect("other wrapped");
+        let other_unlocked =
+            other_wrapped.unlock("a totally different passphrase").expect("unlock other");
+        let err = sealed
+            .open(&other_unlocked.umk)
+            .expect_err("wrong UMK must not open the object");
+        assert!(
+            matches!(err, VaultError::Crypto(CryptoError::Decryption)),
+            "expected opaque decryption failure under wrong UMK, got {err:?}"
+        );
+
+        // And opening while locked is refused.
+        v.lock();
+        assert!(!v.is_unlocked());
+        let err = v.open_object(&id).expect_err("locked vault refuses open");
+        assert!(matches!(err, VaultError::Locked));
+    }
+
+    /// test_local_only_behavior_unchanged_when_logged_out — with no vault
+    /// present, the vault code is inert: the `vault/` tree is never created, the
+    /// existing registry layout/outputs are untouched, and every vault read
+    /// surfaces the `NoVault`/`Locked` sentinels rather than engaging.
+    #[test]
+    fn test_local_only_behavior_unchanged_when_logged_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+
+        // Simulate the existing local registry state on disk: accounts.toml and
+        // a keys/{account}/{agent}.json payload, exactly as `ah-credentials`
+        // writes them. Capture their bytes so we can prove they're untouched.
+        std::fs::create_dir_all(creds.join("keys").join("work")).expect("mkdir keys");
+        let accounts_toml =
+            b"# accounts registry\n[[accounts]]\nname = \"work\"\nagent = \"codex\"\n";
+        let key_path = creds.join("keys").join("work").join("codex.json");
+        let key_bytes = realistic_registry_payload();
+        std::fs::write(creds.join("accounts.toml"), accounts_toml).expect("write accounts");
+        std::fs::write(&key_path, &key_bytes).expect("write key");
+
+        let before = snapshot(&creds);
+
+        // Open the vault over the SAME credentials dir. Logged out: not
+        // initialized, not unlocked, and every operation is a no-op sentinel.
+        let mut v = Vault::open(&creds);
+        assert!(!v.is_initialized(), "no vault => logged out");
+        assert!(!v.is_unlocked(), "no session when logged out");
+
+        // Reading the wrapped UMK reports NoVault (the logged-out sentinel).
+        assert!(matches!(v.read_wrapped(), Err(VaultError::NoVault)));
+
+        // Sealing/opening without an unlocked session is refused (Locked),
+        // never silently engaging the vault path.
+        assert!(matches!(
+            v.seal_registry_credential("work", "codex", &key_bytes),
+            Err(VaultError::Locked)
+        ));
+        // No object exists and no session is unlocked — either sentinel proves
+        // the vault path did not engage (it must never succeed).
+        assert!(matches!(
+            v.open_object(&object_id("work", "codex")),
+            Err(VaultError::ObjectNotFound(_)) | Err(VaultError::Locked)
+        ));
+
+        // sync-state defaults to empty (no file created by a read).
+        let state = v.read_sync_state().expect("empty sync state");
+        assert!(state.objects.is_empty());
+
+        // CRITICAL: the vault/ directory was never created, and the existing
+        // registry files are byte-for-byte unchanged.
+        assert!(
+            !creds.join("vault").exists(),
+            "logged-out vault must not create vault/ dir"
+        );
+        let after = snapshot(&creds);
+        assert_eq!(before, after, "registry on-disk layout/bytes unchanged");
+
+        // Sanity: the original key bytes still read back exactly.
+        assert_eq!(std::fs::read(&key_path).expect("reread key"), key_bytes);
+    }
+
+    /// Recursively snapshot a directory tree as a sorted (relative-path, bytes)
+    /// list so two snapshots can be compared for byte-for-byte equality.
+    fn snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .expect("read_dir")
+                .map(|e| e.expect("entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(base)
+                        .expect("strip prefix")
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((rel, std::fs::read(&path).expect("read file")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return false;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+}
