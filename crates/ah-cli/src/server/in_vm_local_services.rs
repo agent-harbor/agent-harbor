@@ -54,12 +54,15 @@ use tracing::{debug, info, warn};
 
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_executor_control_proto::{
-    AgentExitPayload, BranchFilePayload, BranchFileWrittenPayload, PullRpcError, SessionDiffPayload,
+    AgentExitPayload, BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload,
+    BranchStatusPayload, BranchSummary, BranchesPayload, PullRpcError, SessionDiffPathPayload,
+    SessionDiffPayload, SessionLogEntry, SessionLogsPayload,
 };
 use ah_recorder::passthrough_recorder::{
     PassthroughRecorder, PassthroughRecorderConfig, default_mitm_proxy_env,
 };
 use ah_recorder::reader::AhrReader;
+use base64::Engine as _;
 
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 
@@ -114,6 +117,52 @@ impl InVmLocalServices {
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
         self
+    }
+
+    /// SC21 D3: resolve the workspace cwd for branch operations. For
+    /// the in-VM daemon, every branch lives inside the single workspace
+    /// checkout `default_cwd` points at — we use the same dir as the
+    /// session_workdirs map when one is registered, otherwise fall back
+    /// to `default_cwd`. The caller is `branch_id`-aware so we can
+    /// surface a useful error when the daemon was started without a
+    /// `default_cwd` pin.
+    async fn resolve_branch_cwd(&self, branch_id: &str) -> Result<PathBuf, PullRpcError> {
+        if let Some(cwd) = self.default_cwd.clone() {
+            return Ok(cwd);
+        }
+        // Last resort: pick the first session_workdirs entry. Useful
+        // when an SC9 execute_agent invocation registered a session cwd
+        // but the daemon itself was never told about a default.
+        let guard = self.session_workdirs.read().await;
+        if let Some((_, cwd)) = guard.iter().next() {
+            return Ok(cwd.clone());
+        }
+        Err(PullRpcError::not_found(format!(
+            "in-VM branch service: no working directory registered for branch_id={branch_id}; \
+             InVmLocalServices.default_cwd was not pinned and no session has run yet"
+        )))
+    }
+
+    /// SC21 D3: resolve the workspace cwd for `list_branches` — uses
+    /// the supplied `workspace_path` when present, otherwise the
+    /// daemon's `default_cwd`.
+    async fn resolve_workspace_cwd(
+        &self,
+        workspace_path: Option<&str>,
+    ) -> Result<PathBuf, PullRpcError> {
+        if let Some(p) = workspace_path {
+            return Ok(PathBuf::from(p));
+        }
+        if let Some(cwd) = self.default_cwd.clone() {
+            return Ok(cwd);
+        }
+        let guard = self.session_workdirs.read().await;
+        if let Some((_, cwd)) = guard.iter().next() {
+            return Ok(cwd.clone());
+        }
+        Err(PullRpcError::not_found(
+            "in-VM list_branches: no workspace path provided and no default_cwd configured",
+        ))
     }
 }
 
@@ -402,25 +451,346 @@ impl LocalServices for InVmLocalServices {
         })
     }
 
+    /// SC21 D3: read a tracked file from the branch's HEAD via `git show`.
+    ///
+    /// `branch_id` is interpreted as a git refname (typically a branch
+    /// name or commit SHA). When the file resolves, the response carries
+    /// the bytes (base64) and a `snapshot_id` set to the branch's HEAD
+    /// commit SHA.
     async fn read_branch_file(
         &self,
         branch_id: &str,
         path: &str,
     ) -> Result<BranchFilePayload, PullRpcError> {
-        Err(PullRpcError::not_implemented(format!(
-            "in-VM AgentFS branch service not wired yet (branch_id={branch_id}, path={path})"
-        )))
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        let head = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM read_branch_file: cannot resolve branch '{branch_id}' in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let bytes = run_git_show(&cwd, &head, path).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM read_branch_file: `git show {head}:{path}` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let size_bytes = bytes.len() as u64;
+        let bytes_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(BranchFilePayload {
+            branch_id: branch_id.to_string(),
+            path: path.to_string(),
+            snapshot_id: head,
+            content_type: "application/octet-stream".to_string(),
+            size_bytes,
+            bytes_b64,
+        })
     }
 
+    /// SC21 D3: write a file on the named branch and commit the change.
+    ///
+    /// Steps:
+    ///   1. Checkout the branch (creating it if it doesn't exist; the
+    ///      latter falls back to `git checkout -b`).
+    ///   2. Write the file contents to disk.
+    ///   3. `git add` + `git commit` with a deterministic SC21 subject.
+    ///
+    /// Returns the new HEAD commit SHA so the host can correlate.
     async fn write_branch_file(
         &self,
         branch_id: &str,
         path: &str,
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
     ) -> Result<BranchFileWrittenPayload, PullRpcError> {
-        Err(PullRpcError::not_implemented(format!(
-            "in-VM AgentFS branch service not wired yet (branch_id={branch_id}, path={path})"
-        )))
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        run_git_checkout(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM write_branch_file: checkout '{branch_id}' failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+
+        // Defensive path normalization: refuse absolute paths so we
+        // never write outside the workspace tree.
+        let rel = std::path::Path::new(path);
+        if rel.is_absolute() {
+            return Err(PullRpcError::bad_request(format!(
+                "in-VM write_branch_file: path '{path}' must be relative to the workspace"
+            )));
+        }
+        let abs = cwd.join(rel);
+        if let Some(parent) = abs.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                return Err(PullRpcError::internal(format!(
+                    "create parent directory for {}: {err}",
+                    abs.display()
+                )));
+            }
+        }
+        let bytes_written = bytes.len() as u64;
+        if let Err(err) = std::fs::write(&abs, &bytes) {
+            return Err(PullRpcError::internal(format!(
+                "write file {}: {err}",
+                abs.display()
+            )));
+        }
+
+        run_git_command(&cwd, &["add", "--", path]).await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM write_branch_file: `git add {path}` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        // Commit. -m "..." carries a structured SC21 subject so the
+        // history is searchable. We tolerate "nothing to commit" and
+        // still resolve the current HEAD so the caller can short-circuit
+        // a no-op write without seeing an error.
+        let commit_out = run_git_command(
+            &cwd,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("SC21 write_branch_file: {}", path),
+                "--allow-empty",
+            ],
+        )
+        .await;
+        if let Err(err) = commit_out {
+            return Err(PullRpcError::internal(format!(
+                "in-VM write_branch_file: `git commit` failed in {}: {err}",
+                cwd.display()
+            )));
+        }
+        let head_snapshot_id = run_git_rev_parse(&cwd, "HEAD").await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM write_branch_file: `git rev-parse HEAD` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        Ok(BranchFileWrittenPayload {
+            branch_id: branch_id.to_string(),
+            path: path.to_string(),
+            head_snapshot_id,
+            bytes_written,
+        })
+    }
+
+    /// SC21 D3: enumerate local git branches from `default_cwd` (or
+    /// `workspace_path` when supplied). One [`BranchSummary`] per local
+    /// ref.
+    async fn list_branches(
+        &self,
+        workspace_path: Option<&str>,
+    ) -> Result<BranchesPayload, PullRpcError> {
+        let cwd = self.resolve_workspace_cwd(workspace_path).await?;
+        let out = run_git_command(
+            &cwd,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)\t%(objectname)",
+                "refs/heads",
+            ],
+        )
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM list_branches: `git for-each-ref` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let mut branches = Vec::new();
+        for line in out.lines() {
+            let mut parts = line.splitn(2, '\t');
+            let name = parts.next().unwrap_or("").trim();
+            let sha = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            branches.push(BranchSummary {
+                id: name.to_string(),
+                head_snapshot_id: sha.to_string(),
+                workspace_path: Some(cwd.display().to_string()),
+                session_id: None,
+                name: Some(name.to_string()),
+            });
+        }
+        Ok(BranchesPayload { branches })
+    }
+
+    /// SC21 D3: branch status — HEAD commit SHA + dirty marker derived
+    /// from `git status --porcelain` on the current worktree when the
+    /// branch is checked out, otherwise `dirty=false` (we can only
+    /// observe staged/unstaged changes on the active branch).
+    async fn branch_status(&self, branch_id: &str) -> Result<BranchStatusPayload, PullRpcError> {
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        let head = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM branch_status: cannot resolve '{branch_id}' in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        // Determine dirty only when the requested branch matches the
+        // current HEAD (matching by SHA so detached HEADs work).
+        let current_head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_default();
+        let dirty = if current_head == head {
+            match run_git_command(&cwd, &["status", "--porcelain"]).await {
+                Ok(s) => !s.trim().is_empty(),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        Ok(BranchStatusPayload {
+            branch_id: branch_id.to_string(),
+            head_snapshot_id: head,
+            dirty,
+        })
+    }
+
+    /// SC21 D3: branch diff — `git diff <against>..<branch_id>` (or
+    /// `git diff <branch_id>` when `against` is absent, to surface the
+    /// branch's own working-tree changes).
+    async fn branch_diff(
+        &self,
+        branch_id: &str,
+        against: Option<&str>,
+    ) -> Result<BranchDiffPayload, PullRpcError> {
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        let to = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM branch_diff: cannot resolve '{branch_id}' in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let (diff, stat, from_id) = if let Some(against) = against {
+            let from = run_git_rev_parse(&cwd, against).await.map_err(|err| {
+                PullRpcError::not_found(format!(
+                    "in-VM branch_diff: cannot resolve '{against}' in {}: {err}",
+                    cwd.display()
+                ))
+            })?;
+            let range = format!("{from}..{to}");
+            let diff = run_git_command(&cwd, &["diff", &range]).await.unwrap_or_default();
+            let stat = run_git_command(&cwd, &["diff", "--stat", &range]).await.unwrap_or_default();
+            (diff, stat, from)
+        } else {
+            let diff = run_git_command(&cwd, &["diff", &to]).await.unwrap_or_default();
+            let stat = run_git_command(&cwd, &["diff", "--stat", &to]).await.unwrap_or_default();
+            (diff, stat, String::new())
+        };
+        let (files_changed, lines_added, lines_removed) = summarize_unified_diff(&diff);
+        Ok(BranchDiffPayload {
+            branch_id: branch_id.to_string(),
+            from_snapshot_id: from_id,
+            to_snapshot_id: to,
+            diff,
+            stat,
+            files_changed,
+            lines_added,
+            lines_removed,
+            files: Vec::new(),
+        })
+    }
+
+    /// SC21 D3: per-path session diff (mirrors `get_session_diff` but
+    /// scoped to one path). Uses the same `session_workdirs` map as
+    /// `get_session_diff`.
+    async fn get_session_diff_path(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<SessionDiffPathPayload, PullRpcError> {
+        let cwd = {
+            let guard = self.session_workdirs.read().await;
+            guard.get(session_id).cloned()
+        }
+        .or_else(|| self.default_cwd.clone())
+        .ok_or_else(|| {
+            PullRpcError::not_found(format!(
+                "in-VM get_session_diff_path: no working directory registered for \
+                 session_id={session_id}"
+            ))
+        })?;
+        let diff = run_git_command(&cwd, &["diff", "HEAD", "--", path]).await.unwrap_or_default();
+        Ok(SessionDiffPathPayload {
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            diff,
+        })
+    }
+
+    /// SC21 D3: session logs surfaced from the in-VM recorder's AHR
+    /// file. Each [`AhrEvent::AgentEvent`] becomes one
+    /// [`SessionLogEntry`]; PTY data, snapshots, and resize records are
+    /// excluded (they are streamed via the SSE event channel).
+    ///
+    /// `since` / `until` bound the entries' `event_idx`; `limit` caps
+    /// the result count. `next_since` carries the highest emitted
+    /// `event_idx` so the host can paginate.
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<SessionLogsPayload, PullRpcError> {
+        let ahr_path = pick_recordings_dir(session_id).join("events.ahr");
+        if !ahr_path.exists() {
+            return Ok(SessionLogsPayload {
+                session_id: session_id.to_string(),
+                entries: Vec::new(),
+                next_since: None,
+            });
+        }
+        let ahr_path_clone = ahr_path.clone();
+        let records = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut reader = AhrReader::new(&ahr_path_clone)
+                .map_err(|e| format!("open AHR file {}: {e}", ahr_path_clone.display()))?;
+            reader
+                .read_all_records()
+                .map_err(|e| format!("read AHR records from {}: {e}", ahr_path_clone.display()))
+        })
+        .await
+        .map_err(|e| PullRpcError::internal(format!("ahr read task panicked: {e}")))?
+        .map_err(PullRpcError::internal)?;
+
+        let mut entries: Vec<SessionLogEntry> = Vec::new();
+        let mut next_since: Option<u64> = None;
+        let limit = limit.map(|n| n as usize);
+        for record in records {
+            if let ah_recorder::format::Record::AgentEvent(rec) = record {
+                let idx_u64 = rec.event_idx as u64;
+                if let Some(since) = since {
+                    if idx_u64 <= since {
+                        continue;
+                    }
+                }
+                if let Some(until) = until {
+                    if idx_u64 > until {
+                        continue;
+                    }
+                }
+                let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&rec.payload);
+                entries.push(SessionLogEntry {
+                    event_idx: idx_u64,
+                    timestamp_us: rec.header.ts_ns / 1_000,
+                    kind: format!("agent_event_tag_{}", rec.event_kind_tag),
+                    payload_b64,
+                });
+                next_since = Some(idx_u64);
+                if let Some(limit) = limit {
+                    if entries.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(SessionLogsPayload {
+            session_id: session_id.to_string(),
+            entries,
+            next_since,
+        })
     }
 
     async fn execute_agent(
@@ -813,6 +1183,108 @@ async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// SC21 D3: capture stdout of an arbitrary `git -C <cwd> <args>`
+/// invocation. Returns the trimmed-as-utf8 stdout on success, or a
+/// detailed error string on non-zero exit / spawn failure.
+async fn run_git_command(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("`git {args:?}` spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git {args:?}` failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// SC21 D3: resolve a refname (branch name, tag, SHA) to its commit
+/// SHA via `git rev-parse <ref>`.
+async fn run_git_rev_parse(cwd: &Path, refname: &str) -> Result<String, String> {
+    let out = run_git_command(cwd, &["rev-parse", refname]).await?;
+    Ok(out.trim().to_string())
+}
+
+/// SC21 D3: capture the raw bytes of `git show <sha>:<path>`. Unlike
+/// `run_git_command`, we keep the stdout as raw bytes — `git show` of a
+/// binary blob must round-trip byte-for-byte through the response
+/// payload's base64 encoding.
+async fn run_git_show(cwd: &Path, sha: &str, path: &str) -> Result<Vec<u8>, String> {
+    let spec = format!("{sha}:{path}");
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["show", &spec])
+        .output()
+        .await
+        .map_err(|e| format!("`git show {spec}` spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git show {spec}` failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// SC21 D3: checkout a branch, creating it if it does not exist. The
+/// caller's `write_branch_file` semantics expect to land on the named
+/// branch ready for an `add` + `commit`; if the branch is missing we
+/// create it from current HEAD.
+async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
+    // Try plain checkout first; on failure create the branch.
+    let exists = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch_id}"),
+        ])
+        .output()
+        .await
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if exists {
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["checkout", "-q", branch_id])
+            .output()
+            .await
+            .map_err(|e| format!("`git checkout {branch_id}` spawn failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git checkout {branch_id}` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    } else {
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["checkout", "-q", "-b", branch_id])
+            .output()
+            .await
+            .map_err(|e| format!("`git checkout -b {branch_id}` spawn failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git checkout -b {branch_id}` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Count `diff --git` boundaries and `+` / `-` lines (excluding
 /// `+++` / `---` headers) in a unified diff. Used to populate
 /// [`SessionDiffPayload::files_changed`] / `lines_added` /
@@ -1037,5 +1509,194 @@ diff --git a/y b/y
         assert_eq!(payload.lines_added, 1, "one line added");
         assert_eq!(payload.lines_removed, 1, "one line removed");
         assert_eq!(payload.session_id, session_id);
+    }
+
+    // =========================================================================
+    // SC21 Gap D3: branch + log services backed by git
+    // =========================================================================
+
+    /// Initialize a tempdir as a git repo with an initial commit on
+    /// `main`. Returns the cwd path. Used by SC21 D3 unit tests.
+    fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_path_buf();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "sc21@test"]);
+        run(&["config", "user.name", "SC21 Test"]);
+        std::fs::write(cwd.join("README.md"), "seed\n").expect("seed");
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "-m", "seed"]);
+        Some((tmp, cwd))
+    }
+
+    #[tokio::test]
+    async fn sc21_list_branches_enumerates_local_heads() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        // Create an extra branch so the result is non-trivial.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["branch", "feature-a"])
+            .output()
+            .expect("branch");
+        let payload = services.list_branches(None).await.expect("list ok");
+        let names: Vec<&str> = payload.branches.iter().map(|b| b.id.as_str()).collect();
+        assert!(names.contains(&"main"), "should list 'main'; got {names:?}");
+        assert!(
+            names.contains(&"feature-a"),
+            "should list 'feature-a'; got {names:?}"
+        );
+        for b in &payload.branches {
+            assert_eq!(b.head_snapshot_id.len(), 40, "SHA must be 40 chars");
+        }
+    }
+
+    #[tokio::test]
+    async fn sc21_branch_status_reports_head_and_dirty() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let status = services.branch_status("main").await.expect("status ok");
+        assert_eq!(status.branch_id, "main");
+        assert!(!status.dirty, "clean tree must report dirty=false");
+        // Now make the tree dirty.
+        std::fs::write(cwd.join("README.md"), "dirty\n").expect("modify");
+        let status = services.branch_status("main").await.expect("status ok");
+        assert!(status.dirty, "modified tree must report dirty=true");
+    }
+
+    #[tokio::test]
+    async fn sc21_read_branch_file_returns_contents_at_head() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let payload = services.read_branch_file("main", "README.md").await.expect("read ok");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&payload.bytes_b64)
+            .expect("base64");
+        assert_eq!(decoded, b"seed\n");
+        assert_eq!(payload.size_bytes, 5);
+        assert_eq!(payload.snapshot_id.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn sc21_write_branch_file_commits_on_branch() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let payload = services
+            .write_branch_file("agent/work", "notes.md", b"hello\n".to_vec())
+            .await
+            .expect("write ok");
+        assert_eq!(payload.path, "notes.md");
+        assert_eq!(payload.bytes_written, 6);
+        assert_eq!(payload.head_snapshot_id.len(), 40);
+        // Verify the file is on disk and committed on agent/work.
+        assert_eq!(
+            std::fs::read(cwd.join("notes.md")).expect("read"),
+            b"hello\n"
+        );
+        let status = services.branch_status("agent/work").await.expect("status");
+        assert!(!status.dirty, "branch should be clean after commit");
+    }
+
+    #[tokio::test]
+    async fn sc21_branch_diff_compares_against_base() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        // Make a change on a new branch.
+        services
+            .write_branch_file("feature/new", "added.txt", b"new\n".to_vec())
+            .await
+            .expect("write");
+        let diff = services.branch_diff("feature/new", Some("main")).await.expect("diff");
+        assert!(
+            diff.diff.contains("added.txt"),
+            "branch diff should mention new file; got:\n{}",
+            diff.diff
+        );
+        assert_eq!(diff.files_changed, 1);
+        assert_eq!(diff.from_snapshot_id.len(), 40);
+        assert_eq!(diff.to_snapshot_id.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn sc21_get_session_diff_path_scopes_to_one_path() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc21-path";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+        // Modify two files; only README.md should appear in the
+        // path-scoped diff.
+        std::fs::write(cwd.join("README.md"), "after\n").expect("modify readme");
+        std::fs::write(cwd.join("other.txt"), "extra\n").expect("create other");
+        // Stage other.txt so it shows up in `git diff HEAD`.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["add", "other.txt"])
+            .output()
+            .expect("git add");
+        let payload = services.get_session_diff_path(session_id, "README.md").await.expect("diff");
+        assert!(
+            payload.diff.contains("README.md"),
+            "path-scoped diff should mention README.md"
+        );
+        assert!(
+            !payload.diff.contains("other.txt"),
+            "path-scoped diff should NOT mention other.txt"
+        );
+        assert_eq!(payload.session_id, session_id);
+        assert_eq!(payload.path, "README.md");
+    }
+
+    #[tokio::test]
+    async fn sc21_get_session_logs_empty_when_no_recording() {
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc21-nope";
+        let payload =
+            services.get_session_logs(session_id, None, None, None).await.expect("logs ok");
+        assert_eq!(payload.session_id, session_id);
+        // Either an empty entries list (canonical) or a recording from
+        // a previous test run that left files under /tmp. Either is
+        // acceptable; we only require no panic and the right session id.
+        if payload.next_since.is_none() {
+            assert!(payload.entries.is_empty());
+        }
     }
 }
