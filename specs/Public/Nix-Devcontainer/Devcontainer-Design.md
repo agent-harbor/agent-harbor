@@ -37,6 +37,19 @@ This document describes requirements, rationale, and implementation details. Nix
    - Provides optional shared cache mounts for common package managers (npm/pnpm/yarn, pip/pipx, cargo, go, maven/gradle, etc.).
    - Exposes a thin entrypoint that sources project devshell when present.
 
+> **SC27 — Layer 2 flavors.** The Layer-2 AH base image ships in
+> two parallel flavors: **Family A — `ah-linux-nixos-base`** (built
+> from this repo's flake; see `packaging/sc27-base-images/nixos/`)
+> and **Family B — `ah-linux-ubuntu-base`** (Dockerfile that runs
+> `install/install.sh --native`; see
+> `packaging/sc27-base-images/ubuntu/`). The two flavors expose the
+> same Layer-2 surface (`ah` CLI, `ah-enrollment-daemon`
+> systemd unit, `ah-enroll`/`agent` users, etc.). The agents-base
+> image (Layer 2.5) and project images (Layer 3) work on top of
+> either flavor — the recipe's `[base]` block expresses the choice
+> via the `flavor = "nixos" | "ubuntu"` field (see
+> [`Project-VM-Recipes.md`](../Project-VM-Recipes.md)).
+
 2. Agents Base Image
    - FROM: Nix Devcontainer Base.
    - Installs all supported agentic CLIs using Nix. The list of agents is shared with the agent-harbor Nix package, defined at the root of this repository, ensuring consistency between the devcontainer and the Nix package set.

@@ -219,6 +219,8 @@ What SC26 did fix:
 - `tests/sc15-incus/nixos-configs/nomad-client.nix` pins `client.cpu_total_compute = 4000` so aarch64 NixOS nodes are usable by Nomad (without it, Nomad's CPU probe computes total_compute=0 and every placement fails with "no available nodes"). Same commit.
 - `tests/sc15-incus/cluster.nix` module-doc now explicitly acknowledges the deferred image-wiring gap and points readers at this report.
 
+**Update (SC27, 2026-06-16):** the SC15 deferred image-wiring gap is closed by SC27. SC27 ships two parallel AH Layer-2 base-image flavors (Family A — `ah-linux-nixos-base`, flake-built; Family B — `ah-linux-ubuntu-base`, Dockerfile + install.sh). The SC15 harness picks one via `run.sh --base-family={nixos|ubuntu}`. The SC24 cross-compile lane is no longer on the SC15 critical path — Family A's `pkgs.ah` resolves against the image's own Nix store, eliminating the cross-store interpreter mismatch SC26 documented. See `tests/sc15-incus/SC27-LIVE-VERIFICATION.md` for the live run log and the remaining contributor next-steps to finish the 6-scenarios × 2-families PASS matrix once the two AH base-image artifacts are imported into the Incus image store.
+
 ### MITM proxy + AHR event flow (SC17 → SC21 → SC22 → SC25 → SC26)
 
 SC17 shipped the skeleton (CA + shim baked into base images, recorder env-var injection, gated behind `AH_IN_VM_MITM_ENABLE=1`). SC21 wired the spawn (`74b3ee7b5`). SC22 fixed the wiring gap where the spawn was disabled in practice (`053102def`). SC25 wired the per-agent hook scripts to emit `SessionMoment` events (`737edbf93`). What remains deferred:

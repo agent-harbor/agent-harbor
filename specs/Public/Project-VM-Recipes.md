@@ -185,6 +185,25 @@ image = "ah-macos-tahoe-latest"
 # linux-debian-12, linux-nixos-24.11.
 family = "macos-tahoe"
 
+# Optional (SC27). For Linux bases only: pick which AH Layer-2 base
+# image flavor to derive the project image from. Valid values:
+#
+#   "nixos"  — Family A. ah-linux-nixos-base; built from the AH flake's
+#              nixosConfigurations.ah-linux-nixos-base-<arch>. The
+#              `ah` binary is pkgs.ah and resolves against the image's
+#              own Nix store (no cross-store interpreter mismatch).
+#              See packaging/sc27-base-images/nixos/README.md.
+#   "ubuntu" — Family B. ah-linux-ubuntu-base; built via Dockerfile
+#              that runs install/install.sh --native (static-musl
+#              `ah` from apt.agent-harbor.com). See
+#              packaging/sc27-base-images/ubuntu/README.md.
+#
+# Default: "nixos" when `family` starts with `linux-nixos-`, else
+# "ubuntu". The flavor must be compatible with `family`: nixos flavor
+# requires `linux-nixos-*`; ubuntu flavor requires `linux-ubuntu-*` or
+# `linux-debian-*`. macOS bases ignore this field.
+flavor = "nixos"
+
 # Optional. Minimum AH binary version required to execute this recipe.
 # Driver refuses to run a recipe whose `min_ah_version` is newer than
 # the calling `ah` binary, with a clear "upgrade ah" message.

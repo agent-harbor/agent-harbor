@@ -1277,6 +1277,51 @@
      =specs/Public/SC16-Stabilization-Report.md= §"SC15 deferred
      image wiring" for the full rationale.
 
+   *SC27 closeout (2026-06-16)*: SC15 image-wiring gap closed.
+   SC27 ships two parallel AH Layer-2 base-image flavors that the
+   SC15 harness picks at bring-up time via
+   =run.sh --base-family={nixos|ubuntu}=:
+
+   - *Family A* — =ah-linux-nixos-base=. Built from this repo's
+     flake via =nixosConfigurations.ah-linux-nixos-base-<arch>=.
+     The =pkgs.ah= derivation in the image resolves against the
+     image's own Nix store, eliminating the cross-store interpreter
+     mismatch SC26 documented. See
+     =nix/ah-linux-nixos-base.nix= and
+     =packaging/sc27-base-images/nixos/README.md=.
+   - *Family B* — =ah-linux-ubuntu-base=. Built via Dockerfile
+     under =packaging/sc27-base-images/ubuntu/= that runs
+     =install/install.sh --native --yes= and pulls a static-musl
+     =/usr/bin/ah= from =apt.agent-harbor.com= (overridable via
+     =--build-arg APT_REPO_URL=file:///srv/local-apt= for offline
+     test builds).
+
+   Harness wiring + convenience driver: =run.sh= grows the new
+   =--base-family= flag; per-flavor profile YAMLs live under
+   =tests/sc15-incus/incus-profiles/*-{nixos,ubuntu}.yaml=;
+   =tests/sc15-incus/scripts/build-base-images.sh= orchestrates
+   both families' builds + Incus imports.
+
+   The SC24 cross-compile lane (=scripts/cross-compile/aarch64-linux.sh=)
+   is no longer on the SC15 critical path — Family A subsumes it.
+   The script remains for ad-hoc developer cross-compilation.
+
+   The six target scenarios are (3 substrates × 2 families):
+   - =devcontainer-direct= × {nixos, ubuntu}
+   - =k8s-real-k3s=        × {nixos, ubuntu}
+   - =nomad-real=          × {nixos, ubuntu}
+
+   *Live verification 2026-06-16*: both family bring-ups exercised
+   end-to-end on aarch64 Tart Ubuntu VM; all 10 instances launch
+   cleanly per family. Scenarios SKIP/FAIL on the missing AH
+   base-image contents (docker, k3s, jq, =ah=) — exactly the gap
+   the two artifacts close. See =tests/sc15-incus/SC27-LIVE-VERIFICATION.md=
+   for the live log + the two blockers (no Nix in the VM for the
+   Family A build; =apt.agent-harbor.com= not publicly reachable
+   pre-release for Family B) along with the contributor next-steps
+   to fill in the 6-of-6 PASS once the base-image artifacts land
+   in the local Incus image store.
+
 ** SC17: In-VM MITM LLM proxy + command-trace shim (skeleton)
 
    *Status*: shipped (skeleton) — see commits

@@ -182,6 +182,29 @@ described in layered-image-architecture.md §"Headless dev-mode
 activation" pre-baked (Packer-side AppleScript provisioner clicks
 through the dev-mode dialog at build time).
 
+<!-- cspell:ignore buildx -->
+
+### 3.1 Linux image flavors (SC27)
+
+Per SC27, the Linux Layer-2 image ships in **two parallel flavors**.
+Both expose the same surface contract (the table above) — operators
+pick the flavor that matches their organization's policy.
+
+| Flavor                                               | Source                                                              | Build                                                       | When to pick it                                                                                                                                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Family A — `ah-linux-nixos-base`** (NixOS-based)   | This repo's flake; `nixosConfigurations.ah-linux-nixos-base-<arch>` | `nix build` + `nixos-generators --format incus`             | Organizations standardized on Nix/NixOS. Eliminates the cross-store interpreter mismatch SC26 documented (the `pkgs.ah` derivation resolves against the image's own Nix store). |
+| **Family B — `ah-linux-ubuntu-base`** (Ubuntu-based) | `packaging/sc27-base-images/ubuntu/Dockerfile`                      | `docker buildx` running `install/install.sh --native --yes` | Organizations on standard distros (Ubuntu, Debian, etc.). The `ah` binary is the static-musl build pulled as `agent-harbor.deb` from `apt.agent-harbor.com`.                    |
+
+Family A's build details + import flow are documented in
+[`packaging/sc27-base-images/nixos/README.md`](../../packaging/sc27-base-images/nixos/README.md).
+Family B's are documented in
+[`packaging/sc27-base-images/ubuntu/README.md`](../../packaging/sc27-base-images/ubuntu/README.md).
+
+The SC11 Layer-2.5 (`agent-harbor-agents-base`) and Layer-3 project
+images compose on top of either flavor — the recipe's `[base]` block
+declares which via the `flavor` field (see
+[`Project-VM-Recipes.md`](Project-VM-Recipes.md)).
+
 The Linux image is built from one of the upstream cloud-image bases
 the cloud expects (Ubuntu 24.04 LTS for AWS/GCP/Azure/OCI/Hetzner/OVH/
 DigitalOcean/OpenStack/Nomad; the same image is re-packed as a
