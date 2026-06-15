@@ -392,6 +392,24 @@ EOF
     if ! /usr/bin/dscl . -read /Users/ah-enroll UniqueID >/dev/null 2>&1; then
       /usr/sbin/sysadminctl -addUser ah-enroll -fullName \"AH Enrollment Daemon\" -UID 602 -GID 602 -shell /usr/bin/false -home /var/empty
     fi
+    # SC21 E1+E2: create the unprivileged \`agent\` user that the
+    # in-VM \`ah server drop-privs-exec\` wrapper drops to before
+    # spawning the agent CLI (codex, claude, …). HOME=/Users/agent
+    # so codex's \`\$HOME/.codex/state_5.sqlite\` init lands on a
+    # writable filesystem instead of \`/var/empty\` (the ah-enroll
+    # default that triggers EACCES).
+    if ! /usr/bin/dscl . -read /Groups/agent PrimaryGroupID >/dev/null 2>&1; then
+      /usr/bin/dscl . -create /Groups/agent
+      /usr/bin/dscl . -create /Groups/agent PrimaryGroupID 605
+      /usr/bin/dscl . -create /Groups/agent Password \\*
+      /usr/bin/dscl . -create /Groups/agent RealName \"Agent Harbor agent user\"
+    fi
+    if ! /usr/bin/dscl . -read /Users/agent UniqueID >/dev/null 2>&1; then
+      /usr/sbin/sysadminctl -addUser agent -fullName \"Agent Harbor agent\" -UID 605 -GID 605 -shell /bin/sh -home /Users/agent
+      /bin/mkdir -p /Users/agent
+      /usr/sbin/chown -R agent:agent /Users/agent
+      /bin/chmod 0755 /Users/agent
+    fi
     # Daemon runs as ah-enroll; must be a member of the admin + client
     # groups so it can chgrp its sockets to those gids (M11 §2.3.1).
     # $(dseditgroup -o edit -a USER -t user GROUP) writes both
@@ -404,6 +422,7 @@ EOF
     set -e
     /usr/bin/dscl . -read /Users/ah-enroll UniqueID
     /usr/bin/dscl . -read /Groups/ah-enroll PrimaryGroupID
+    /usr/bin/dscl . -read /Users/agent UniqueID
   '"
 
   # launchctl matches by Label inside the plist, so the install path

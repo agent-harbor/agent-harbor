@@ -97,14 +97,13 @@ else
   echo "WARN: host-side target/debug/ah missing; keeping base-image binary" >&2
 fi
 
-# 4c. SC19: also stage a world-readable mirror of the repo under
-# /var/lib/ah/agent-harbor so the `ah-enroll`-uid in-VM agent (whose
-# default cwd cannot enter `/Users/admin/agent-harbor` due to that
-# directory's restrictive ACL) has a git working copy it can `cd` into
-# for `ah codex --cwd /var/lib/ah/agent-harbor` and for `GET
-# /sessions/{id}/diff` to walk a real `git diff HEAD`. Keep it owned
-# by `admin` so the LaunchDaemon-bootstrapped clone stays trivially
-# updatable; just make the tree readable/executable to everyone.
+# 4c. SC19/SC21: stage a workspace checkout under `/Users/agent/agent-harbor`
+# (owned by the SC21-baked `agent` user) so the in-VM agent process —
+# which the SC21 `drop-privs-exec` wrapper runs as `agent` — can `cd`
+# into and write to the working tree directly. The legacy
+# `/var/lib/ah/agent-harbor` mirror is kept as a world-readable
+# fallback for the host-side `git diff` walker on images that haven't
+# yet picked up the SC21 changes.
 SHARED_REPO=/var/lib/ah/agent-harbor
 if [[ ! -d "$SHARED_REPO/.git" ]]; then
   echo ">>> SC19: cloning a world-readable repo mirror at $SHARED_REPO" >&2
@@ -120,6 +119,27 @@ fi
 # read the working tree.  Leave .git intact so future fetches still
 # work as admin.
 sudo chmod -R a+rX "$SHARED_REPO" 2>/dev/null || true
+
+# SC21 E1+E2: stage the same checkout under /Users/agent/agent-harbor
+# (owned by `agent:agent`) so the drop-privs-exec'd agent process can
+# read AND write the tree. The host's `git diff` walker will read from
+# here once the LR3 enrollment-daemon is reconfigured to point
+# `default_cwd` at this location.
+if /usr/bin/dscl . -read /Users/agent UniqueID >/dev/null 2>&1; then
+  AGENT_REPO=/Users/agent/agent-harbor
+  if [[ ! -d "$AGENT_REPO/.git" ]]; then
+    echo ">>> SC21: cloning agent-owned repo at $AGENT_REPO" >&2
+    sudo install -d -o agent -g agent -m 0755 /Users/agent
+    sudo -u agent git clone "$REPO_DIR" "$AGENT_REPO"
+  else
+    echo ">>> SC21: refreshing $AGENT_REPO from local clone" >&2
+    sudo -u agent git -C "$AGENT_REPO" fetch "$REPO_DIR" || true
+    sudo -u agent git -C "$AGENT_REPO" reset --hard FETCH_HEAD || true
+  fi
+  sudo chown -R agent:agent "$AGENT_REPO"
+else
+  echo "WARN: SC21 'agent' user not present; skipping /Users/agent/agent-harbor stage" >&2
+fi
 
 # 4d. SC19: bake SC17's MITM dev CA + command-trace shim into the
 # image when the host's `build-tart-image.sh` step never had a chance
