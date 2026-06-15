@@ -4,8 +4,8 @@
 ---
 
 title: Cloud VM Base Images — naming, versioning, and per-cloud distribution
-status: Draft, Phase-2 (CV15)
-last_updated: 2026-06-10
+status: SC13 (shipped) — adapters live; image-publishing pipeline still Phase-2 (CV15)
+last_updated: 2026-06-15
 
 ---
 
@@ -230,6 +230,59 @@ A few notes that did not fit in the table:
   imported snapshot via `hcloud-upload-image` pulling from the OCI
   fallback (§6). The per-user cost is ~€0.001 for the import + the
   usual snapshot per-GB-month fee.
+
+### 4.1 SC13 adapter status
+
+The eight cloud VM adapters that consume the image catalog defined
+above shipped in SC13 (commits in this branch's history; the work
+landed under the `feat(ah-cloud-vm)` series). Each adapter implements
+the `VmOrchestrator` trait and the cloud-specific extension
+`CloudOrchestrator` from `crates/ah-cloud-vm/`. The image-lookup
+column above is the contract the adapter follows at `provision`
+time; the actual image-publishing pipeline (Packer templates, per-
+cloud upload scripts in `metacraft/ah-vm-image-templates/`) is still
+the Phase-2 CV15 deliverable.
+
+| Cloud        | Adapter source                           | `VmOrchestrator::id` | Status             |
+| ------------ | ---------------------------------------- | -------------------- | ------------------ |
+| AWS          | `crates/ah-cloud-vm/src/aws.rs`          | `aws-ec2`            | **shipped (SC13)** |
+| GCP          | `crates/ah-cloud-vm/src/gcp.rs`          | `gcp-compute`        | **shipped (SC13)** |
+| Azure        | `crates/ah-cloud-vm/src/azure.rs`        | `azure-vm`           | **shipped (SC13)** |
+| Oracle (OCI) | `crates/ah-cloud-vm/src/oci.rs`          | `oci-compute`        | **shipped (SC13)** |
+| Hetzner      | `crates/ah-cloud-vm/src/hetzner.rs`      | `hetzner-cloud`      | **shipped (SC13)** |
+| OVH          | `crates/ah-cloud-vm/src/ovh.rs`          | `ovh-cloud`          | **shipped (SC13)** |
+| DigitalOcean | `crates/ah-cloud-vm/src/digitalocean.rs` | `digitalocean`       | **shipped (SC13)** |
+| OpenStack    | `crates/ah-cloud-vm/src/openstack.rs`    | `openstack`          | **shipped (SC13)** |
+| Kubernetes   | (see SC14 — `kube` crate)                | `kube-pod`           | _planned (SC14)_   |
+| Nomad        | (see SC14 — `nomad` crate / `nomad` CLI) | `nomad-job`          | _planned (SC14)_   |
+
+Each shipped adapter:
+
+- Renders the BI1 `BootstrapPayload` into the platform's natural
+  carrier (UserData for AWS / GCP / Azure / OCI / Hetzner / OVH / DO
+  / OpenStack) via `ah_cloud_vm::carrier::choose_carrier`.
+- Wires `VmOrchestrator::create_vm` to the cloud SDK's
+  `RunInstances`-equivalent.
+- Supports `VmOrchestrator::start_vm` / `stop_vm` / `delete_vm` /
+  `get_vm` / `list_vms`.
+- Implements `CloudOrchestrator::create_vm_with_bootstrap` for
+  explicit bootstrap injection at create time.
+- Carries an in-process `MockServer`-based integration test suite
+  that verifies the BI1 wire shape (utf-8 cloud-init or
+  base64-encoded per the BI1 spec) and the per-cloud lifecycle
+  dispatch.
+
+Live-cloud round-trip tests are gated behind per-cloud
+`live-<cloud>` cargo features and are out of scope for SC13 (they
+land in the SC15 NixOS-in-Incus harness).
+
+The GCP and Azure IID enrollment paths shipped alongside the
+adapters (commit `feat(ah-cloud-vm,ah-rest-server): GCP + Azure
+adapters + IID handlers`); the server-side `EnrollmentService` now
+carries `gcp_iid_verifier` and `azure_iid_verifier` `Arc<>`s in
+addition to `aws_iid_verifier`. The `iid_oci`,
+`k8s_projected_token`, and `nomad_workload_identity` methods still
+return `501 method_not_supported` (deferred to SC14).
 
 ## 5. The `build_image` op contract
 

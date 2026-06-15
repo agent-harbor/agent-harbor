@@ -1084,6 +1084,64 @@
     - crates/ah-cli/src/agent/start.rs (retire run_in_devcontainer)
     - scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh (NEW)
 
+** SC13: Cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack)
+
+   *Status*: shipped — see commits =feat(ah-cloud-vm): SC13 …= in the
+   branch history.
+
+   Cloud VM adapters that implement the existing =VmOrchestrator= trait
+   so the SC4 =ah vm build= + SC2 =ah server start= + SC7 ExecuteAgent
+   path works against eight public/local clouds without further wiring.
+
+   *Deliverables (landed)*:
+
+   - New crate =crates/ah-cloud-vm= with:
+     - =CloudOrchestrator= trait extending =VmOrchestrator= with cloud-
+       specific operations (=create_vm_with_bootstrap=, =list_regions=,
+       =describe_quota=, =upload_image=).
+     - =BootstrapCarrier= enum wrapping the BI1 =RenderedBootstrap=
+       variants, with a =choose_carrier= helper that runs the right
+       BI1 renderer for a =Platform=.
+     - =CloudCredentials= trait + per-cloud env / file / IMDS
+       resolvers.
+     - =wait_for_enrollment= helper that polls the host's REST endpoint
+       for executor presence.
+     - In-process =mock_http::MockServer= test harness so per-adapter
+       integration tests verify the REST wire shape without
+       =wiremock= / =mockall=.
+
+   - Per-cloud adapter modules (all in =crates/ah-cloud-vm/src=):
+     - =aws.rs= — AWS EC2 via the Query API + vendored SigV4.
+     - =gcp.rs= — Compute Engine via the REST API.
+     - =azure.rs= — ARM via =https://management.azure.com=.
+     - =oci.rs= — Oracle Compute via the iaas REST API (signature
+       deferred to live-oci).
+     - =hetzner.rs= — Hetzner Cloud REST.
+     - =digitalocean.rs= — DigitalOcean REST.
+     - =ovh.rs= — OVH triple-auth REST.
+     - =openstack.rs= — Keystone v3 + Nova REST.
+
+   - Server-side: =EnrollmentService= gains
+     =gcp_iid_verifier= + =azure_iid_verifier= alongside
+     =aws_iid_verifier=; the dispatcher routes =iid_gcp= and =iid_azure=
+     to dedicated handlers.
+
+   - CLI wiring: =ah-cli= gains an =ah-cloud-vm= workspace dep;
+     =create_vm_orchestrator=, =resolve_orchestrators=, and
+     =pick_primary_for_recipe= recognise the eight cloud ids
+     (=aws-ec2=, =gcp-compute=, =azure-vm=, =oci-compute=,
+     =hetzner-cloud=, =digitalocean=, =ovh-cloud=, =openstack=).
+
+   - Spec updates: =specs/Public/CLI.md= §11 documents the new
+     orchestrator ids + per-cloud env-var requirements;
+     =Cloud-VM-Base-Images.md= §4.1 flips per-adapter rows to
+     "shipped (SC13)".
+
+   *Failure mode / out-of-scope*: live-cloud round-trip tests are
+   gated behind =--features live-<cloud>=; SC13's CI uses the
+   in-process mock-server harness only. Real round-trips land in
+   SC15's NixOS-in-Incus harness.
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
@@ -1122,6 +1180,27 @@
   | SC10      | devcontainer_recipe_parses_with_base_kind       | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
   | SC10      | bootstrap_from_carrier_reads_env_var            | crates/ah-cli/src/server/bootstrap_from_carrier.rs                     | passing             |
   | SC10      | devcontainer_launcher_routes_via_unified_endpoint | crates/ah-cli/src/agent/devcontainer_session_launcher.rs             | in-process-only     |
+  | SC13      | cloud_ids_are_unique_and_stable                 | crates/ah-cloud-vm/src/lib.rs                                          | passing             |
+  | SC13      | aws_run_instances_dispatches_correct_form_params | crates/ah-cloud-vm/src/aws.rs                                          | passing             |
+  | SC13      | aws_lifecycle_round_trip_dispatches_each_action | crates/ah-cloud-vm/tests/aws_integration.rs                            | passing             |
+  | SC13      | aws_create_vm_with_bootstrap_attaches_base64_user_data | crates/ah-cloud-vm/tests/aws_integration.rs                     | passing             |
+  | SC13      | aws_finalize_as_image_tags_with_ah_name         | crates/ah-cloud-vm/tests/aws_integration.rs                            | passing             |
+  | SC13      | gcp_create_vm_posts_to_zone_instances_endpoint  | crates/ah-cloud-vm/src/gcp.rs                                          | passing             |
+  | SC13      | gcp_lifecycle_round_trip                        | crates/ah-cloud-vm/src/gcp.rs                                          | passing             |
+  | SC13      | azure_create_vm_puts_with_custom_data_base64    | crates/ah-cloud-vm/src/azure.rs                                        | passing             |
+  | SC13      | azure_start_force_stop_dispatches_power_off     | crates/ah-cloud-vm/src/azure.rs                                        | passing             |
+  | SC13      | hetzner_create_vm_posts_to_servers_with_user_data_utf8 | crates/ah-cloud-vm/src/hetzner.rs                               | passing             |
+  | SC13      | hetzner_lifecycle_round_trip                    | crates/ah-cloud-vm/src/hetzner.rs                                      | passing             |
+  | SC13      | do_create_vm_posts_to_droplets_with_user_data_utf8 | crates/ah-cloud-vm/src/digitalocean.rs                              | passing             |
+  | SC13      | do_lifecycle_round_trip                         | crates/ah-cloud-vm/src/digitalocean.rs                                 | passing             |
+  | SC13      | oci_create_vm_posts_to_instances_with_b64_user_data | crates/ah-cloud-vm/src/oci.rs                                      | passing             |
+  | SC13      | oci_lifecycle_round_trip                        | crates/ah-cloud-vm/src/oci.rs                                          | passing             |
+  | SC13      | ovh_create_vm_posts_with_triple_auth_and_b64_user_data | crates/ah-cloud-vm/src/ovh.rs                                  | passing             |
+  | SC13      | openstack_create_vm_posts_to_servers_with_b64_user_data_and_config_drive | crates/ah-cloud-vm/src/openstack.rs                | passing             |
+  | SC13      | openstack_lifecycle_dispatches_os_action_endpoints | crates/ah-cloud-vm/src/openstack.rs                                 | passing             |
+  | SC13      | enroll_gcp_iid_validates_against_signing_keys   | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
+  | SC13      | enroll_azure_iid_validates_against_signing_keys | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
+  | SC13      | enroll_unsupported_iid_returns_501              | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
 
 * Open questions
 
