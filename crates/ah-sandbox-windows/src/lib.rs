@@ -259,30 +259,6 @@ impl<'a> ResolvedDeviceMap<'a> {
     }
 }
 
-#[cfg(test)]
-mod nt_target_tests {
-    use super::nt_symbolic_link_target_for_win32_path;
-    use std::path::Path;
-
-    #[test]
-    fn win32_path_gets_nt_prefix() {
-        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"C:\Users\u\foo"));
-        assert_eq!(s, r"\??\C:\Users\u\foo");
-    }
-
-    #[test]
-    fn verbatim_prefix_is_unwrapped() {
-        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\\?\C:\Users\u\foo"));
-        assert_eq!(s, r"\??\C:\Users\u\foo");
-    }
-
-    #[test]
-    fn already_nt_form_is_idempotent() {
-        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\??\C:\Users\u\foo"));
-        assert_eq!(s, r"\??\C:\Users\u\foo");
-    }
-}
-
 /// Run a command inside a Job Object container and return its exit code.
 ///
 /// Convenience wrapper for the no-DLL-injection case. Equivalent to
@@ -935,5 +911,29 @@ impl SandboxProvider for WindowsSandboxProvider {
         Self: Sized,
     {
         cfg!(target_os = "windows")
+    }
+}
+
+#[cfg(test)]
+mod nt_target_tests {
+    use super::nt_symbolic_link_target_for_win32_path;
+    use std::path::Path;
+
+    #[test]
+    fn win32_path_gets_nt_prefix() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"C:\Users\u\foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    #[test]
+    fn verbatim_prefix_is_unwrapped() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\\?\C:\Users\u\foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    #[test]
+    fn already_nt_form_is_idempotent() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\??\C:\Users\u\foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
     }
 }
