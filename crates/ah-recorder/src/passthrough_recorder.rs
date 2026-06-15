@@ -83,9 +83,10 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_ipc::IpcListener;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +139,66 @@ pub struct PassthroughRecorderConfig {
     /// If provided, all PTY output will be appended to this buffer.
     /// This is separate from the session socket backlog and persists after completion.
     pub output_buffer: Option<Arc<Mutex<Vec<u8>>>>,
+
+    /// SC17: when set, the recorder will spawn an in-process raw TLS MITM
+    /// LLM proxy on this address before launching the agent and tear it
+    /// down on agent exit.
+    ///
+    /// The proxy startup currently has to be done by the caller because
+    /// `ah-recorder` deliberately does not depend on `llm-api-proxy`
+    /// (which would bring in a large transitive graph). The contract is:
+    ///
+    /// 1. The caller binds the port, spins up the proxy, sets
+    ///    `mitm_proxy_listen` to the bound `SocketAddr`, and populates
+    ///    `mitm_proxy_env` from the proxy's listen addr. The recorder
+    ///    merges `mitm_proxy_env` into the spawned agent's environment
+    ///    so the agent's LLM client connects to the local proxy
+    ///    instead of the real provider.
+    /// 2. The caller's drop-handle for the proxy lives at the same
+    ///    scope as the recorder, so the proxy lifecycle is bounded by
+    ///    the recorder lifecycle.
+    ///
+    /// When `None`, the recorder does not perform any LLM-proxy env
+    /// injection — useful for tests and for PTY-only recordings.
+    ///
+    /// See specs/Public/SC8-In-VM-Recording.md §"MITM LLM proxy" and
+    /// specs/Public/LLM-API-Proxy-MITM.status.md for the full design.
+    pub mitm_proxy_listen: Option<SocketAddr>,
+
+    /// SC17: provider-pointing environment variable map computed from
+    /// the proxy's listen address. The recorder merges these into the
+    /// agent process's env at spawn time.
+    ///
+    /// Conventional entries (the caller should compute these from
+    /// `mitm_proxy_listen`):
+    ///
+    /// - `OPENAI_API_BASE`, `OPENAI_BASE_URL` → `http://127.0.0.1:<port>/v1`
+    /// - `ANTHROPIC_API_URL`, `ANTHROPIC_BASE_URL` → `http://127.0.0.1:<port>`
+    /// - `GEMINI_API_BASE` → `http://127.0.0.1:<port>`
+    /// - (caller may add provider-specific entries; the recorder
+    ///   forwards them all unchanged)
+    ///
+    /// When `None`, no proxy env vars are injected.
+    pub mitm_proxy_env: Option<HashMap<String, String>>,
+
+    /// SC17: absolute path to the command-trace shim binary
+    /// (`/usr/local/lib/ah-trace-shim.so` on Linux,
+    /// `/usr/local/lib/ah-trace-shim.dylib` on macOS).
+    ///
+    /// When set, the recorder injects the shim into the spawned agent's
+    /// environment via the platform-appropriate dynamic-loader variable:
+    ///
+    /// - Linux  → `LD_PRELOAD=<path>` (prepended to any existing value)
+    /// - macOS  → `DYLD_INSERT_LIBRARIES=<path>` (prepended to any
+    ///   existing value)
+    ///
+    /// When `None`, no shim is injected and the agent runs without
+    /// command-trace interposition — recording continues with PTY and
+    /// session-file observers only.
+    ///
+    /// See specs/Public/Command-Execution-Tracing.md for the shim's
+    /// contract.
+    pub trace_shim_path: Option<PathBuf>,
 }
 
 impl Default for PassthroughRecorderConfig {
@@ -156,8 +217,112 @@ impl Default for PassthroughRecorderConfig {
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000, // 5 seconds
             output_buffer: None,
+            mitm_proxy_listen: None,
+            mitm_proxy_env: None,
+            trace_shim_path: None,
         }
     }
+}
+
+/// SC17: build the full env-var list the recorder hands to the spawned
+/// child by overlaying [`PassthroughRecorderConfig::mitm_proxy_env`] +
+/// the platform-appropriate dynamic-loader var derived from
+/// [`PassthroughRecorderConfig::trace_shim_path`] on top of the
+/// caller's `env_vars`.
+///
+/// Order of precedence (later wins):
+///
+///   1. `config.env_vars` — caller-provided baseline (PWD,
+///      AH_CMDTRACE_SOCKET, etc.).
+///   2. `config.mitm_proxy_env` entries.
+///   3. `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` derived from
+///      `config.trace_shim_path`. If the caller had already set the
+///      same variable in `env_vars`, the shim path is *prepended*
+///      (preserving the caller's value) to keep stackable-hooks
+///      semantics intact.
+///
+/// Exposed publicly so callers writing their own spawn loops (e.g.
+/// `ah-cli/src/server/in_vm_local_services.rs`) can pre-compute the
+/// merged env for logging / SC17 capability events.
+pub fn compose_recorder_env(config: &PassthroughRecorderConfig) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = config.env_vars.clone();
+
+    let upsert = |env: &mut Vec<(String, String)>, key: &str, value: String| {
+        if let Some(existing) = env.iter_mut().find(|(k, _)| k == key) {
+            existing.1 = value;
+        } else {
+            env.push((key.to_string(), value));
+        }
+    };
+
+    if let Some(ref proxy_env) = config.mitm_proxy_env {
+        for (key, value) in proxy_env {
+            upsert(&mut env, key, value.clone());
+        }
+    }
+
+    if let Some(ref shim_path) = config.trace_shim_path {
+        let shim_str = shim_path.display().to_string();
+        #[cfg(target_os = "linux")]
+        let var_name = "LD_PRELOAD";
+        #[cfg(target_os = "macos")]
+        let var_name = "DYLD_INSERT_LIBRARIES";
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let var_name: &str = ""; // no-op on Windows etc.
+
+        if !var_name.is_empty() {
+            let new_value =
+                if let Some(existing) = env.iter().find(|(k, _)| k == var_name).map(|(_, v)| v) {
+                    // Prepend the shim so an already-injected library
+                    // (e.g. agentfs's interpose layer) keeps loading.
+                    if existing.is_empty() {
+                        shim_str
+                    } else {
+                        format!("{}:{}", shim_str, existing)
+                    }
+                } else {
+                    shim_str
+                };
+            upsert(&mut env, var_name, new_value);
+        }
+    }
+
+    env
+}
+
+/// SC17: compute the standard provider-base-URL env-var map for a MITM
+/// proxy listening at `listen_addr`.
+///
+/// Returns the canonical set of env vars known to redirect the major
+/// LLM provider clients at a localhost endpoint:
+///
+/// - `OPENAI_API_BASE` / `OPENAI_BASE_URL` → `http://<addr>/v1`
+/// - `ANTHROPIC_API_URL` / `ANTHROPIC_BASE_URL` → `http://<addr>`
+/// - `GEMINI_API_BASE` / `GOOGLE_GENAI_BASE_URL` → `http://<addr>`
+/// - `MISTRAL_API_BASE`, `COHERE_API_BASE`, `GROQ_API_BASE` → `http://<addr>`
+///
+/// Use this when populating
+/// [`PassthroughRecorderConfig::mitm_proxy_env`]. The caller is free to
+/// extend or override entries (e.g. add `BEDROCK_*` for AWS-hosted
+/// inference) before assigning to the config.
+pub fn default_mitm_proxy_env(listen_addr: SocketAddr) -> HashMap<String, String> {
+    let base = format!("http://{}", listen_addr);
+    let openai_v1 = format!("{}/v1", base);
+    let mut env = HashMap::new();
+    env.insert("OPENAI_API_BASE".to_string(), openai_v1.clone());
+    env.insert("OPENAI_BASE_URL".to_string(), openai_v1.clone());
+    env.insert("AZURE_OPENAI_ENDPOINT".to_string(), base.clone());
+    env.insert("ANTHROPIC_API_URL".to_string(), base.clone());
+    env.insert("ANTHROPIC_BASE_URL".to_string(), base.clone());
+    env.insert("GEMINI_API_BASE".to_string(), base.clone());
+    env.insert("GOOGLE_GENAI_BASE_URL".to_string(), base.clone());
+    env.insert("MISTRAL_API_BASE".to_string(), base.clone());
+    env.insert("COHERE_API_BASE".to_string(), base.clone());
+    env.insert("GROQ_API_BASE".to_string(), base.clone());
+    // Codex / OpenAI Responses API CA env (passed verbatim — the
+    // recorder does not own the CA path; that comes from the image's
+    // /usr/local/share/ah-mitm/ca.pem at the call site).
+    env
 }
 
 /// Backlog buffer for session socket followers.
@@ -777,10 +942,15 @@ impl PassthroughRecorder {
         Box<dyn portable_pty::ChildKiller + Send + Sync>,
         mpsc::UnboundedReceiver<PtyEvent>,
     )> {
+        // SC17: merge any MITM proxy env + trace-shim env on top of the
+        // caller's baseline env before handing to portable-pty. The
+        // child sees exactly one merged set; the trace-shim's LD_PRELOAD
+        // is prepended so anything the caller already set keeps loading
+        // (stackable-hooks semantics).
         let pty_config = PtyRecorderConfig {
             cols: config.pty_cols,
             rows: config.pty_rows,
-            env_vars: config.env_vars.clone(),
+            env_vars: compose_recorder_env(config),
             ..Default::default()
         };
 
@@ -843,7 +1013,12 @@ impl PassthroughRecorder {
         if let Ok(cwd) = std::env::current_dir() {
             cmd.current_dir(cwd);
         }
-        for (key, value) in &config.env_vars {
+        // SC17: merge MITM proxy env + trace-shim env on top of the
+        // caller's baseline env. Note: Windows does not honour
+        // LD_PRELOAD/DYLD_INSERT_LIBRARIES, so `compose_recorder_env`'s
+        // shim-injection path is a no-op on Windows — the MITM proxy
+        // env still flows through unchanged.
+        for (key, value) in compose_recorder_env(config) {
             cmd.env(key, value);
         }
 
@@ -1308,6 +1483,156 @@ mod tests {
         stats.process_data(b"");
         assert_eq!(stats.total_output_bytes, 0);
         assert_eq!(stats.total_lines, 0);
+    }
+
+    /// SC17: `default_mitm_proxy_env` covers the canonical provider
+    /// base URLs and points every entry at the localhost proxy.
+    #[test]
+    fn default_mitm_proxy_env_covers_known_providers() {
+        let addr: SocketAddr = "127.0.0.1:5555".parse().expect("parse addr");
+        let env = default_mitm_proxy_env(addr);
+
+        // OpenAI-style endpoints get the `/v1` suffix.
+        assert_eq!(
+            env.get("OPENAI_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:5555/v1")
+        );
+        assert_eq!(
+            env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:5555/v1")
+        );
+
+        // Anthropic / Gemini / Mistral etc. get the bare base URL.
+        assert_eq!(
+            env.get("ANTHROPIC_API_URL").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+        assert_eq!(
+            env.get("GEMINI_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+        assert_eq!(
+            env.get("GOOGLE_GENAI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+        assert_eq!(
+            env.get("MISTRAL_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+        assert_eq!(
+            env.get("COHERE_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+        assert_eq!(
+            env.get("GROQ_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:5555")
+        );
+    }
+
+    /// SC17: `compose_recorder_env` merges baseline + proxy env without
+    /// duplicating keys; later entries overwrite earlier ones.
+    #[test]
+    fn compose_recorder_env_overlays_proxy_env_on_baseline() {
+        let addr: SocketAddr = "127.0.0.1:6000".parse().expect("parse addr");
+        let proxy_env = default_mitm_proxy_env(addr);
+        let baseline = vec![
+            ("PWD".to_string(), "/work".to_string()),
+            (
+                "OPENAI_API_BASE".to_string(),
+                "https://api.openai.com/v1".to_string(),
+            ),
+        ];
+        let config = PassthroughRecorderConfig {
+            command: "agent".to_string(),
+            env_vars: baseline,
+            mitm_proxy_env: Some(proxy_env),
+            ..Default::default()
+        };
+        let merged = compose_recorder_env(&config);
+
+        // PWD survives.
+        let pwd = merged.iter().find(|(k, _)| k == "PWD").expect("PWD preserved").1.clone();
+        assert_eq!(pwd, "/work");
+
+        // The proxy env overrides the upstream URL.
+        let openai = merged
+            .iter()
+            .find(|(k, _)| k == "OPENAI_API_BASE")
+            .expect("OPENAI_API_BASE present")
+            .1
+            .clone();
+        assert_eq!(openai, "http://127.0.0.1:6000/v1");
+
+        // No duplicate keys.
+        let mut seen = std::collections::HashSet::new();
+        for (key, _) in &merged {
+            assert!(
+                seen.insert(key.clone()),
+                "compose_recorder_env produced duplicate key {key}"
+            );
+        }
+    }
+
+    /// SC17: when a trace-shim path is provided, the recorder injects
+    /// the platform-appropriate dynamic-loader var; on Linux/macOS it
+    /// prepends to any existing value.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn compose_recorder_env_prepends_trace_shim_to_existing_loader_var() {
+        let shim = PathBuf::from("/usr/local/lib/ah-trace-shim.so");
+        #[cfg(target_os = "linux")]
+        let var_name = "LD_PRELOAD";
+        #[cfg(target_os = "macos")]
+        let var_name = "DYLD_INSERT_LIBRARIES";
+
+        let config = PassthroughRecorderConfig {
+            command: "agent".to_string(),
+            env_vars: vec![(var_name.to_string(), "/lib/libagentfs.so".to_string())],
+            trace_shim_path: Some(shim.clone()),
+            ..Default::default()
+        };
+        let merged = compose_recorder_env(&config);
+        let loader_value = merged
+            .iter()
+            .find(|(k, _)| k == var_name)
+            .expect("loader env var present")
+            .1
+            .clone();
+        assert_eq!(
+            loader_value,
+            format!("{}:{}", shim.display(), "/lib/libagentfs.so"),
+            "shim should be prepended to existing loader value"
+        );
+    }
+
+    /// SC17: when no existing loader var is set, the recorder simply
+    /// sets the dynamic-loader var to the shim path.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn compose_recorder_env_sets_trace_shim_when_loader_var_absent() {
+        let shim = PathBuf::from("/usr/local/lib/ah-trace-shim.dylib");
+        #[cfg(target_os = "linux")]
+        let var_name = "LD_PRELOAD";
+        #[cfg(target_os = "macos")]
+        let var_name = "DYLD_INSERT_LIBRARIES";
+
+        let config = PassthroughRecorderConfig {
+            command: "agent".to_string(),
+            trace_shim_path: Some(shim.clone()),
+            ..Default::default()
+        };
+        let merged = compose_recorder_env(&config);
+        let loader_value = merged
+            .iter()
+            .find(|(k, _)| k == var_name)
+            .expect("loader env var present")
+            .1
+            .clone();
+        assert_eq!(loader_value, shim.display().to_string());
     }
 
     #[cfg(unix)]

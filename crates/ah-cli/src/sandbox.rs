@@ -3645,7 +3645,15 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         // Create output buffer for capturing output
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
 
-        // Configure PassthroughRecorder with session socket
+        // Configure PassthroughRecorder with session socket.
+        //
+        // External-PTY mode (the LR3 dev-vm path that owns the agent
+        // process itself); the SC17 MITM-proxy + trace-shim env
+        // injection is intentionally NOT applied here because the
+        // recorder doesn't own the agent's environment in this mode —
+        // it relays bytes through an externally-managed PTY. Those
+        // injection points sit in the spawning path
+        // (`InVmLocalServices::execute_agent`).
         let config = PassthroughRecorderConfig {
             command: String::new(), // Not used for external PTY mode
             args: Vec::new(),
@@ -3660,6 +3668,9 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000, // 5 seconds
             output_buffer: Some(output_buffer.clone()),
+            mitm_proxy_listen: None,
+            mitm_proxy_env: None,
+            trace_shim_path: None,
         };
 
         // Spawn recorder in a separate thread with its own Tokio runtime
