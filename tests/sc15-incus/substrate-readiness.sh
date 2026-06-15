@@ -107,18 +107,28 @@ job "sc19-test" {
   }
 }
 EOF
-  $SUDO nomad job run "$tmpfile" >/dev/null 2>&1 || {
+  local run_out
+  run_out="$($SUDO nomad job run "$tmpfile" 2>&1)" || {
     rm -f "$tmpfile"
-    fail "nomad job run failed (likely 'CPU exhausted' — start the agent with -config that sets client.cpu_total_compute on hosts where /proc/cpuinfo lacks 'cpu MHz')"
+    printf '[sc15:substrate:diag] nomad job run output:\n%s\n' "$run_out" >&2
+    fail "nomad job run failed — see diag block above. Common causes on a stock Linux host: (a) raw_exec driver disabled (add plugin \"raw_exec\" { config { enabled = true } } to /etc/nomad.d/), (b) CPU exhausted on aarch64 where /proc/cpuinfo lacks 'cpu MHz' (add client { cpu_total_compute = 4000 } to /etc/nomad.d/), (c) systemctl start nomad never run."
   }
   rm -f "$tmpfile"
+  # SC26: the eval-finished message can arrive before the alloc
+  # appears in `nomad job allocs`; also surface a placement-failure
+  # diagnostic by looking at `nomad job status sc19-test` if no alloc
+  # shows up within budget.
   local alloc=""
   for _ in $(seq 1 30); do
     alloc="$(nomad job allocs -json sc19-test 2>/dev/null | jq -r '.[0].ID' 2>/dev/null || true)"
     [ -n "$alloc" ] && [ "$alloc" != "null" ] && break
     sleep 1
   done
-  [ -n "$alloc" ] && [ "$alloc" != "null" ] || fail "nomad alloc never appeared"
+  if [ -z "$alloc" ] || [ "$alloc" = "null" ]; then
+    printf '[sc15:substrate:diag] nomad job status sc19-test:\n%s\n' \
+      "$(nomad job status sc19-test 2>&1 || true)" >&2
+    fail "nomad alloc never appeared — see job status above; likely 'missing drivers' (raw_exec disabled) or 'CPU exhausted' (cpu_total_compute=0)."
+  fi
   local logs
   logs="$(nomad alloc logs "$alloc" 2>&1 || true)"
   $SUDO nomad job stop -purge sc19-test >/dev/null 2>&1 || true

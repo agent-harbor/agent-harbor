@@ -38,6 +38,13 @@
       client = {
         enabled = true;
         servers = [ "nomad-server.lxd:4647" ];
+        # SC26: aarch64 /proc/cpuinfo has no "cpu MHz" entry, so
+        # Nomad's fingerprinter computes total_compute=0 and every
+        # job placement is rejected with "no available nodes". Pin a
+        # generous default so x86_64 and aarch64 behave identically
+        # under SC15. Tested against the Tart aarch64 dev VM where
+        # the substrate-readiness probe fails without this line.
+        cpu_total_compute = 4000;
       };
       bind_addr = "0.0.0.0";
       advertise = {
