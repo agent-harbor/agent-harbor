@@ -162,6 +162,8 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # Pure, I/O-free vault crypto foundation (M0 — Platform-Login-and-Credential-Sync)
+  "crates/ah-vault-crypto",
   "crates/ah-vm",
   "crates/ah-vm-lifecycle",
   "crates/ah-vm-provision",
