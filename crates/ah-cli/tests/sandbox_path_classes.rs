@@ -119,7 +119,11 @@ fn ah_binary() -> PathBuf {
 /// paths free of spaces (`tempfile::tempdir` already does).
 fn bash_path(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
-    if cfg!(windows) { s.replace('\\', "/") } else { s }
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
 }
 
 /// Create a fresh git-initialised workspace in a tempdir.
@@ -141,10 +145,7 @@ fn fresh_workspace() -> tempfile::TempDir {
         .status();
     // One initial commit so `git status` works clean.
     std::fs::write(dir.path().join("README.md"), "init\n").expect("write README");
-    let _ = Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(dir.path())
-        .status();
+    let _ = Command::new("git").args(["add", "README.md"]).current_dir(dir.path()).status();
     let _ = Command::new("git")
         .args(["commit", "--quiet", "-m", "init"])
         .current_dir(dir.path())
@@ -183,11 +184,7 @@ impl SandboxOutput {
 
 /// Run `ah agent sandbox --fs-snapshots <provider> [extra-flags] -- bash -c <cmd>`
 /// inside `workspace` and return the captured output.
-fn run_sandbox(
-    workspace: &Path,
-    extra_flags: &[(&str, &str)],
-    bash_cmd: &str,
-) -> SandboxOutput {
+fn run_sandbox(workspace: &Path, extra_flags: &[(&str, &str)], bash_cmd: &str) -> SandboxOutput {
     let ah = ah_binary();
     let mut c = Command::new(&ah);
     c.arg("agent").arg("sandbox");
@@ -227,7 +224,13 @@ fn skip_if_provider_unavailable(name: &str) -> bool {
     // aren't met; mirror the contract here so the test catalog doesn't
     // hard-fail in environments missing WinFsp / macFUSE / libfuse.
     let probe = Command::new(ah_binary())
-        .args(["agent", "sandbox", "--fs-snapshots", canonical_provider(), "--help"])
+        .args([
+            "agent",
+            "sandbox",
+            "--fs-snapshots",
+            canonical_provider(),
+            "--help",
+        ])
         .output();
     if probe.is_err() {
         eprintln!("[skip {name}] ah binary not runnable");
@@ -246,9 +249,7 @@ fn workspace_cow_writes_dont_leak_to_host() {
         return;
     }
     let ws = fresh_workspace();
-    let cmd = format!(
-        "{BASH_HELPERS}\nwrite_to inside-sandbox.txt hello\nls -1 *.txt\n"
-    );
+    let cmd = format!("{BASH_HELPERS}\nwrite_to inside-sandbox.txt hello\nls -1 *.txt\n");
     let out = run_sandbox(ws.path(), &[], &cmd);
     out.assert_sentinel("WRITE_OK:inside-sandbox.txt");
     // The write must be visible *inside* the sandbox.
@@ -279,8 +280,7 @@ fn overlay_cache_reads_host_data_writes_stay_session_local() {
     }
     let ws = fresh_workspace();
     let cache = tempfile::tempdir().expect("cache tempdir");
-    std::fs::write(cache.path().join("existing.txt"), "host-cache-data")
-        .expect("seed cache");
+    std::fs::write(cache.path().join("existing.txt"), "host-cache-data").expect("seed cache");
 
     let cache_bash = bash_path(cache.path());
     let cmd = format!(
@@ -323,8 +323,7 @@ fn readonly_passthrough_reads_succeed_writes_denied() {
     }
     let ws = fresh_workspace();
     let ro = tempfile::tempdir().expect("ro tempdir");
-    std::fs::write(ro.path().join("public.txt"), "public-content")
-        .expect("seed ro");
+    std::fs::write(ro.path().join("public.txt"), "public-content").expect("seed ro");
 
     let ro_bash = bash_path(ro.path());
     let cmd = format!(

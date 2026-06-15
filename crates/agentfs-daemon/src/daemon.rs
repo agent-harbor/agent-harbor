@@ -148,7 +148,7 @@ type ConnectionStream = ();
 // AgentFS core imports
 use agentfs_core::{
     BranchId, FsCore, HandleId, PID, SnapshotId,
-    config::{FsConfig, InterposeConfig, PathPolicyConfig, SecurityPolicy},
+    config::{FsConfig, InterposeConfig, SecurityPolicy},
     error::FsResult,
 };
 
@@ -2310,13 +2310,7 @@ impl AgentFsDaemon {
         workspace_prefix: Option<String>,
         session_id: &str,
     ) -> Result<ProtoBranchInfo, String> {
-        self.handle_branch_create_with_policy(
-            snapshot_id,
-            name,
-            workspace_prefix,
-            None,
-            session_id,
-        )
+        self.handle_branch_create_with_policy(snapshot_id, name, workspace_prefix, None, session_id)
     }
 
     pub fn handle_branch_create_with_policy(

@@ -506,10 +506,8 @@ impl AgentFsWinFsp {
                 let snapshot_id =
                     from.parse().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
-                let workspace_prefix = req
-                    .workspace_prefix
-                    .as_ref()
-                    .map(|p| String::from_utf8_lossy(p).to_string());
+                let workspace_prefix =
+                    req.workspace_prefix.as_ref().map(|p| String::from_utf8_lossy(p).to_string());
                 let path_policy: Option<agentfs_core::PathPolicyConfig> = req
                     .path_policy_json
                     .as_ref()
@@ -1316,22 +1314,21 @@ impl FileSystemContext for AgentFsWinFsp {
         // exactly the way NTFS does.  This also gives us the right starting
         // point for ctime/birthtime which AgentFS tracks but the caller usually
         // omits.
-        let current = match resolve_winfsp_path(&virtual_path, |id| {
-            self.branch_prefix_components(id)
-        }) {
-            ResolvedPath::BranchPath(branch_id, ref branch_path) => self
-                .core
-                .getattr_in_branch(branch_id, &pid, branch_path)
-                .map_err(AgentFsWinFsp::map_fs_error)?,
-            ResolvedPath::WorkspacePath(ref ws_path) => {
-                self.core.getattr(&pid, ws_path).map_err(AgentFsWinFsp::map_fs_error)?
-            }
-            // Root / branch container / control dir / branch root /
-            // ghost-dirs have no per-entry times to mutate; treat as a
-            // successful no-op so the kernel's metadata round-trip
-            // during `touch` etc. doesn't fail.
-            _ => return self.get_file_info(context, file_info),
-        };
+        let current =
+            match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+                ResolvedPath::BranchPath(branch_id, ref branch_path) => self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, branch_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?,
+                ResolvedPath::WorkspacePath(ref ws_path) => {
+                    self.core.getattr(&pid, ws_path).map_err(AgentFsWinFsp::map_fs_error)?
+                }
+                // Root / branch container / control dir / branch root /
+                // ghost-dirs have no per-entry times to mutate; treat as a
+                // successful no-op so the kernel's metadata round-trip
+                // during `touch` etc. doesn't fail.
+                _ => return self.get_file_info(context, file_info),
+            };
 
         fn ft_to_unix(ft: u64, fallback_sec: i64, fallback_nsec: u32) -> (i64, u32) {
             const EPOCH_DIFF_100NS: u64 = 11644473600_u64 * 10_000_000;

@@ -3736,18 +3736,15 @@ impl FsCore {
         // the EFFECTIVE mode to Lazy when self-nesting is detected so the
         // sealing decision below honours the degradation.  On-write copy-up
         // via the lazy path still gives correct CoW isolation.
-        let backstore_inside_lower = if let (Some(backstore), Some(lower_root)) = (
-            &self.backstore,
-            self.config.overlay.lower_root.as_ref(),
-        ) {
+        let backstore_inside_lower = if let (Some(backstore), Some(lower_root)) =
+            (&self.backstore, self.config.overlay.lower_root.as_ref())
+        {
             backstore.root_path().starts_with(lower_root)
         } else {
             false
         };
-        let effective_mode = if matches!(
-            configured_mode,
-            crate::config::MaterializationMode::Eager
-        ) && backstore_inside_lower
+        let effective_mode = if matches!(configured_mode, crate::config::MaterializationMode::Eager)
+            && backstore_inside_lower
         {
             tracing::debug!(
                 "branch_create_from_snapshot: backstore inside lower_root, \
@@ -3784,10 +3781,7 @@ impl FsCore {
         // branch would appear empty (the `opendir_in_branch` overlay
         // union depends on `should_fallback_to_lower_for_branch` returning
         // true, which it does iff sealed_from_lower=false).
-        let sealed_from_lower = matches!(
-            effective_mode,
-            crate::config::MaterializationMode::Eager
-        );
+        let sealed_from_lower = matches!(effective_mode, crate::config::MaterializationMode::Eager);
         let branch = Branch {
             id: branch_id,
             root_id: branch_root_id, // Branch gets its own copy of the directory structure
@@ -5620,40 +5614,36 @@ impl FsCore {
                 // Now that the upper has the file, repeat the open against
                 // it.  This second resolve_path_impl is guaranteed to hit
                 // the upper layer (we just materialized it).
-                match self.resolve_path_impl(branch, path, user_opt.clone())? {
-                    (node_id, _) => {
-                        if self.config.security.enforce_posix_permissions {
-                            let Some(user) = user_opt else {
-                                return Err(FsError::AccessDenied);
-                            };
-                            let nodes = self.nodes.lock().unwrap();
-                            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                            let allow =
-                                self.allowed_for_user(node, &user, opts.read, opts.write, false);
-                            if !allow {
-                                return Err(FsError::AccessDenied);
-                            }
-                        }
-                        if self.share_mode_conflicts(node_id, opts) {
-                            return Err(FsError::AccessDenied);
-                        }
-                        if opts.write || opts.append || opts.truncate {
-                            self.eager_upperize_for_write(node_id)?;
-                        }
-                        let handle_id = self.allocate_handle_id();
-                        let handle = Handle {
-                            id: handle_id,
-                            node_id,
-                            path: self.handle_path_for_events(path),
-                            kind: HandleType::File {
-                                options: opts.clone(),
-                                deleted: false,
-                            },
-                        };
-                        self.handles.lock().unwrap().insert(handle_id, handle);
-                        Ok(handle_id)
+                let (node_id, _) = self.resolve_path_impl(branch, path, user_opt.clone())?;
+                if self.config.security.enforce_posix_permissions {
+                    let Some(user) = user_opt else {
+                        return Err(FsError::AccessDenied);
+                    };
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+                    if !allow {
+                        return Err(FsError::AccessDenied);
                     }
                 }
+                if self.share_mode_conflicts(node_id, opts) {
+                    return Err(FsError::AccessDenied);
+                }
+                if opts.write || opts.append || opts.truncate {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+                let handle_id = self.allocate_handle_id();
+                let handle = Handle {
+                    id: handle_id,
+                    node_id,
+                    path: self.handle_path_for_events(path),
+                    kind: HandleType::File {
+                        options: opts.clone(),
+                        deleted: false,
+                    },
+                };
+                self.handles.lock().unwrap().insert(handle_id, handle);
+                Ok(handle_id)
             }
             Err(e) => Err(e),
         }
@@ -12079,8 +12069,7 @@ impl FsCore {
                 } else {
                     self.readdir_plus_upper_only(&children, &nodes)?
                 };
-                let entries: Vec<DirEntry> =
-                    plus.into_iter().map(|(entry, _)| entry).collect();
+                let entries: Vec<DirEntry> = plus.into_iter().map(|(entry, _)| entry).collect();
                 (entries, node_id)
             }
             Err(FsError::NotFound) => {
@@ -12091,9 +12080,7 @@ impl FsCore {
                         let lower_entries = lower_fs.readdir(path)?;
                         let entries: Vec<DirEntry> = lower_entries
                             .into_iter()
-                            .filter(|e| {
-                                !self.is_whiteout_in_branch(branch, &path.join(&e.name))
-                            })
+                            .filter(|e| !self.is_whiteout_in_branch(branch, &path.join(&e.name)))
                             .collect();
                         // No upper node, use a sentinel node id (matches what
                         // opendir() does for lower-only directory handles).

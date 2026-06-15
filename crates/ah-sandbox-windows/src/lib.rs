@@ -357,7 +357,13 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
         let _ = safety_net;
         Vec::new()
     };
-    run_in_job_object_with_dlls_and_device_map(command, working_dir, env_vars, inject_dlls, &device_maps)
+    run_in_job_object_with_dlls_and_device_map(
+        command,
+        working_dir,
+        env_vars,
+        inject_dlls,
+        &device_maps,
+    )
 }
 
 /// Like [`run_in_job_object_with_dlls`] but additionally installs a
@@ -398,7 +404,13 @@ pub fn run_in_job_object_with_dlls_and_winfsp_overlay(
         let _ = overlay;
         Vec::new()
     };
-    run_in_job_object_with_dlls_and_device_map(command, working_dir, env_vars, inject_dlls, &device_maps)
+    run_in_job_object_with_dlls_and_device_map(
+        command,
+        working_dir,
+        env_vars,
+        inject_dlls,
+        &device_maps,
+    )
 }
 
 /// Inner runner shared by [`run_in_job_object_with_dlls_and_safety_net`]

@@ -127,7 +127,11 @@ impl PathClassifier {
     pub fn cache_name(&self, path: &Path) -> Option<&str> {
         let normalised = normalize_path(path);
         self.cache_paths.iter().find_map(|(p, name)| {
-            if path_matches(&normalised, p) { Some(name.as_str()) } else { None }
+            if path_matches(&normalised, p) {
+                Some(name.as_str())
+            } else {
+                None
+            }
         })
     }
 }
@@ -334,18 +338,11 @@ mod tests {
         // If a path is both inside a cache AND inside a blacklist,
         // blacklist wins.
         #[cfg(windows)]
-        let (cache, blacklist, sample) = (
-            r"C:\blocked\cache",
-            r"C:\blocked",
-            r"C:\blocked\cache\file",
-        );
-        #[cfg(not(windows))]
         let (cache, blacklist, sample) =
-            ("/blocked/cache", "/blocked", "/blocked/cache/file");
-        let c = PathClassifier::builder()
-            .cache(cache, "test")
-            .blacklist(blacklist)
-            .build();
+            (r"C:\blocked\cache", r"C:\blocked", r"C:\blocked\cache\file");
+        #[cfg(not(windows))]
+        let (cache, blacklist, sample) = ("/blocked/cache", "/blocked", "/blocked/cache/file");
+        let c = PathClassifier::builder().cache(cache, "test").blacklist(blacklist).build();
         assert_eq!(c.classify(Path::new(sample)), PathCategory::Blacklisted);
     }
 
@@ -361,11 +358,8 @@ mod tests {
             r"D:\workspace\src\main.rs",
         );
         #[cfg(not(windows))]
-        let (workspace, cache_inside, sample_in_workspace) = (
-            "/workspace",
-            "/workspace/.cargo",
-            "/workspace/src/main.rs",
-        );
+        let (workspace, cache_inside, sample_in_workspace) =
+            ("/workspace", "/workspace/.cargo", "/workspace/src/main.rs");
         let c = PathClassifier::builder()
             .workspace(workspace)
             .cache(cache_inside, "Cargo")
@@ -396,16 +390,11 @@ mod tests {
     fn no_false_prefix_match() {
         // "/cargox/..." should not be classified as a "/cargo" cache.
         #[cfg(windows)]
-        let (cache, sample_ok, sample_bad) =
-            (r"C:\cargo", r"C:\cargo\sub", r"C:\cargox\sub");
+        let (cache, sample_ok, sample_bad) = (r"C:\cargo", r"C:\cargo\sub", r"C:\cargox\sub");
         #[cfg(not(windows))]
-        let (cache, sample_ok, sample_bad) =
-            ("/cargo", "/cargo/sub", "/cargox/sub");
+        let (cache, sample_ok, sample_bad) = ("/cargo", "/cargo/sub", "/cargox/sub");
         let c = PathClassifier::builder().cache(cache, "Cargo").build();
-        assert_eq!(
-            c.classify(Path::new(sample_ok)),
-            PathCategory::CacheOverlay
-        );
+        assert_eq!(c.classify(Path::new(sample_ok)), PathCategory::CacheOverlay);
         assert_eq!(c.classify(Path::new(sample_bad)), PathCategory::Unknown);
     }
 

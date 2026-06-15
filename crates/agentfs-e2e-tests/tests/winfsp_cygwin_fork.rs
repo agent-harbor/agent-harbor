@@ -159,13 +159,11 @@ fn ah_binary_path() -> Option<PathBuf> {
     // current_exe() for a test binary is
     // `<target>/<profile>/deps/<test-name>-<hash>.exe`.  Walk up 3 to
     // hit `<target>`, then probe `release/` and `debug/`.
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
-        })?;
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
+    })?;
     for profile in &["release", "debug"] {
         let candidate = target_dir.join(profile).join("ah.exe");
         if candidate.exists() {
@@ -182,9 +180,7 @@ fn resolve_agentfs_control_path() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    let default = ah_domain_types::get_default_mount_point()
-        .join(".agentfs")
-        .join("control");
+    let default = ah_domain_types::get_default_mount_point().join(".agentfs").join("control");
     if default.exists() {
         return Some(default);
     }
@@ -263,9 +259,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     // invisible to the sandbox at runtime ("bash: repro.sh: No such
     // file or directory").  Kill any pre-existing host first so we get
     // a clean spawn rooted at the test workspace.
-    let _ = Command::new("taskkill")
-        .args(["/IM", "agentfs-winfsp-host.exe", "/F"])
-        .output();
+    let _ = Command::new("taskkill").args(["/IM", "agentfs-winfsp-host.exe", "/F"]).output();
     std::env::set_current_dir(workspace.path()).expect("cd to workspace");
     let Some(control_path) = resolve_agentfs_control_path() else {
         skip(
@@ -319,7 +313,11 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
                     let _ = s.read_to_end(&mut se);
                 }
                 break (
-                    std::process::Output { status, stdout: so, stderr: se },
+                    std::process::Output {
+                        status,
+                        stdout: so,
+                        stderr: se,
+                    },
                     false,
                 );
             }
@@ -332,12 +330,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
                     // dev box.  /T = include children; /F = force.
                     let _ = child.kill();
                     let _ = Command::new("taskkill")
-                        .args([
-                            "/PID",
-                            &child.id().to_string(),
-                            "/T",
-                            "/F",
-                        ])
+                        .args(["/PID", &child.id().to_string(), "/T", "/F"])
                         .output();
                     let mut so = Vec::new();
                     let mut se = Vec::new();
@@ -350,7 +343,11 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
                     }
                     let status = child.wait().expect("wait after kill");
                     break (
-                        std::process::Output { status, stdout: so, stderr: se },
+                        std::process::Output {
+                            status,
+                            stdout: so,
+                            stderr: se,
+                        },
                         true,
                     );
                 }
@@ -417,20 +414,16 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
 }
 
 fn which_bash() -> Option<PathBuf> {
-    Command::new("where")
-        .arg("bash.exe")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .next()
-                    .map(|s| PathBuf::from(s.trim()))
-            } else {
-                None
-            }
-        })
+    Command::new("where").arg("bash.exe").output().ok().and_then(|o| {
+        if o.status.success() {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|s| PathBuf::from(s.trim()))
+        } else {
+            None
+        }
+    })
 }
 
 fn truncate(s: &str, limit: usize) -> String {

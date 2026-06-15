@@ -442,6 +442,8 @@ dependencies = [
  "agentfs-daemon",
  "agentfs-proto",
  "agentfs-test-helper",
+ "ah-domain-types",
+ "ah-fs-snapshots",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ethereum_ssz",
@@ -921,6 +923,7 @@ dependencies = [
  "agent-browser-profiles-utils",
  "agent-client-protocol",
  "agentfs",
+ "agentfs-core",
  "agentfs-proto",
  "ah-access-pointd",
  "ah-acp-bridge",
@@ -962,6 +965,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-mock-client",
  "ah-rest-server",
+ "ah-sandbox",
  "ah-sandbox-macos",
  "ah-sandbox-windows",
  "ah-scenario-format",
@@ -1660,6 +1664,7 @@ dependencies = [
  "libc",
  "regex",
  "serde",
+ "serde_json",
  "serial_test",
  "tempfile",
  "thiserror 1.0.69",
@@ -2404,6 +2409,7 @@ dependencies = [
 name = "ah-sandbox"
 version = "0.2.0"
 dependencies = [
+ "agentfs-core",
  "ah-core",
  "anyhow",
  "async-trait",

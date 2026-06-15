@@ -1641,15 +1641,9 @@ impl SandboxRunArgs {
                 // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
                 // §5.1.
                 let mut policy_paths: Vec<PathBuf> = Vec::new();
-                policy_paths.extend(
-                    effective_config.rw_paths.iter().map(PathBuf::from),
-                );
-                policy_paths.extend(
-                    effective_config.overlay_paths.iter().map(PathBuf::from),
-                );
-                policy_paths.extend(
-                    effective_config.blacklist_paths.iter().map(PathBuf::from),
-                );
+                policy_paths.extend(effective_config.rw_paths.iter().map(PathBuf::from));
+                policy_paths.extend(effective_config.overlay_paths.iter().map(PathBuf::from));
+                policy_paths.extend(effective_config.blacklist_paths.iter().map(PathBuf::from));
                 build_winfsp_overlay_device_map(
                     &workspace_path,
                     &exec_dir,
@@ -2267,8 +2261,7 @@ async fn prepare_workspace_with_fallback_owned(
 
                 match result {
                     Ok(workspace) => {
-                        let provider_label =
-                            format!("AgentFS-{}", transport_label);
+                        let provider_label = format!("AgentFS-{}", transport_label);
                         tracing::info!(
                             target: "ah::sandbox::agentfs",
                             provider = %provider_label,
@@ -4723,8 +4716,7 @@ fn build_winfsp_overlay_device_map(
         }
     }
 
-    let overlay_target =
-        ah_sandbox_windows::nt_symbolic_link_target_for_win32_path(&branch_root);
+    let overlay_target = ah_sandbox_windows::nt_symbolic_link_target_for_win32_path(&branch_root);
     let session_id = format!("winfsp-overlay-{cleanup_token}-{}", std::process::id());
 
     // Build the drive map.  The workspace drive is first
@@ -4753,10 +4745,7 @@ fn build_winfsp_overlay_device_map(
         }
     }
 
-    Some(ah_sandbox_windows::WinFspOverlayDeviceMap {
-        drives,
-        session_id,
-    })
+    Some(ah_sandbox_windows::WinFspOverlayDeviceMap { drives, session_id })
 }
 
 /// Locate the `agentfs-daemon` executable produced by the workspace build.

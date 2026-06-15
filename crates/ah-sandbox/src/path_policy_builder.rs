@@ -32,7 +32,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use agentfs_core::config::{OutsideWorkspacePolicy, PathPolicyConfig};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Build a [`PathPolicyConfig`] for a sandbox session.
 #[derive(Debug, Clone, Default)]
@@ -165,12 +165,11 @@ impl PathPolicyBuilder {
 pub fn platform_default_caches() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let home = dirs_next_home();
-    let push_if_some =
-        |out: &mut Vec<PathBuf>, env: &str| {
-            if let Some(p) = std::env::var_os(env) {
-                out.push(PathBuf::from(p));
-            }
-        };
+    let push_if_some = |out: &mut Vec<PathBuf>, env: &str| {
+        if let Some(p) = std::env::var_os(env) {
+            out.push(PathBuf::from(p));
+        }
+    };
     push_if_some(&mut out, "CARGO_HOME");
     push_if_some(&mut out, "RUSTUP_HOME");
     push_if_some(&mut out, "npm_config_cache");
@@ -217,7 +216,7 @@ const DEFAULT_CACHE_RELATIVE_PATHS: &[&str] = &[
     "AppData/Local/Yarn/Cache",
     "AppData/Roaming/npm-cache",
     "AppData/Roaming/Composer",
-    ".m2",  // Maven
+    ".m2", // Maven
     ".gradle",
 ];
 
@@ -283,6 +282,7 @@ fn dirs_next_home() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn empty_builder_has_no_workspace_or_classes() {

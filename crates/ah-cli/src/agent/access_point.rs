@@ -1972,6 +1972,7 @@ impl AccessPointArgs {
     /// For development, this uses self-signed certificates. Production deployments
     /// should use proper CA-signed certificates with mTLS to validate executor
     /// identity via SPIFFE certificates.
+    #[allow(clippy::too_many_arguments)]
     async fn run_fleet_service(
         &self,
         listen_addr: String,

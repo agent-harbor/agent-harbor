@@ -2790,7 +2790,12 @@ impl AgentFsProvider {
         mode: WorkingCopyMode,
         socket_path: &Path,
     ) -> Result<PreparedWorkspace> {
-        self.prepare_writable_workspace_with_policy(repo, mode, socket_path, self.path_policy.as_ref())
+        self.prepare_writable_workspace_with_policy(
+            repo,
+            mode,
+            socket_path,
+            self.path_policy.as_ref(),
+        )
     }
 
     /// Like [`prepare_writable_workspace_with_socket`] but additionally
@@ -2807,6 +2812,9 @@ impl AgentFsProvider {
         repo: &Path,
         mode: WorkingCopyMode,
         socket_path: &Path,
+        // Used on Windows for branch_create_with_policy; consumed by
+        // AgentFS host on macOS/Linux via the legacy daemon-side policy.
+        #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(unused_variables))]
         path_policy: Option<&agentfs_core::PathPolicyConfig>,
     ) -> Result<PreparedWorkspace> {
         if !Self::experimental_flag_enabled() {
@@ -2891,9 +2899,9 @@ impl AgentFsProvider {
             // See `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
             let snapshot = control.snapshot_create(None, None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
-            let workspace_prefix = Some(
-                agentfs_core::config::workspace_prefix_for_path(&workspace.workspace_path),
-            );
+            let workspace_prefix = Some(agentfs_core::config::workspace_prefix_for_path(
+                &workspace.workspace_path,
+            ));
             let branch = control.branch_create_with_policy(
                 &snapshot.id,
                 Some(&branch_name),
@@ -3165,7 +3173,10 @@ mod compute_branch_exec_path_tests {
         let mount = Path::new("/tmp/agentfs-fuse/mount");
         let ws = Path::new("/tmp/agentfs-fuse/mount/project");
         let out = compute_branch_exec_path(mount, ws, "br1");
-        assert_eq!(out, PathBuf::from("/tmp/agentfs-fuse/mount/branches/br1/project"));
+        assert_eq!(
+            out,
+            PathBuf::from("/tmp/agentfs-fuse/mount/branches/br1/project")
+        );
     }
 
     #[test]
@@ -3173,7 +3184,10 @@ mod compute_branch_exec_path_tests {
         let mount = Path::new("/tmp/agentfs-fuse/mount");
         let ws = Path::new("/tmp/agentfs-fuse/mount/branches/old/project");
         let out = compute_branch_exec_path(mount, ws, "newbr");
-        assert_eq!(out, PathBuf::from("/tmp/agentfs-fuse/mount/branches/newbr/project"));
+        assert_eq!(
+            out,
+            PathBuf::from("/tmp/agentfs-fuse/mount/branches/newbr/project")
+        );
     }
 
     #[test]
@@ -3184,7 +3198,9 @@ mod compute_branch_exec_path_tests {
         let out = compute_branch_exec_path(mount, ws, "abc123");
         assert_eq!(
             out,
-            PathBuf::from(r"C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\abc123\ah\dev\agent-harbor")
+            PathBuf::from(
+                r"C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\abc123\ah\dev\agent-harbor"
+            )
         );
     }
 
@@ -3192,7 +3208,11 @@ mod compute_branch_exec_path_tests {
     fn drive_relative_components_windows_style() {
         assert_eq!(
             drive_relative_components(Path::new(r"D:\ah\dev\agent-harbor")),
-            PathBuf::from(if cfg!(windows) { r"ah\dev\agent-harbor" } else { "ah/dev/agent-harbor" })
+            PathBuf::from(if cfg!(windows) {
+                r"ah\dev\agent-harbor"
+            } else {
+                "ah/dev/agent-harbor"
+            })
         );
     }
 
@@ -3539,12 +3559,13 @@ mod fuse {
             workspace_prefix: Option<String>,
             path_policy: Option<&agentfs_core::PathPolicyConfig>,
         ) -> Result<BranchRecord> {
-            let path_policy_json = match path_policy {
-                Some(p) => Some(serde_json::to_vec(p).map_err(|e| {
-                    Error::provider(format!("serialising PathPolicyConfig: {e}"))
-                })?),
-                None => None,
-            };
+            let path_policy_json =
+                match path_policy {
+                    Some(p) => Some(serde_json::to_vec(p).map_err(|e| {
+                        Error::provider(format!("serialising PathPolicyConfig: {e}"))
+                    })?),
+                    None => None,
+                };
             let request = Request::branch_create_with_prefix_and_policy(
                 from.to_string(),
                 name.map(|value| value.to_string()),

@@ -1000,57 +1000,54 @@ impl LocalServices for InVmLocalServices {
         // unrecoverable on the image, which is the security
         // contract documented in install-ah-mitm-ca.sh.
         let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
-        let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = if mitm_enabled
-            && mitm_proxy_listen.is_some()
-        {
-            match spawn_session_mitm_proxy(
-                mitm_proxy_listen.expect("guarded above"),
-                &recordings_dir,
-                &session_id,
-            )
-            .await
-            {
-                Ok(Some((env, handle))) => {
-                    info!(
-                        component = "in-vm-local-services",
-                        session_id = %session_id,
-                        listen_addr = %mitm_proxy_listen.expect("guarded"),
-                        "SC21 A1: in-VM TlsMitmProxy bound; LlmRequest AHR events will be captured"
-                    );
-                    // The env returned by `spawn_session_mitm_proxy`
-                    // includes the per-session CA path overrides
-                    // for NODE_EXTRA_CA_CERTS / CURL_CA_BUNDLE /
-                    // SSL_CERT_FILE / CODEX_CA_CERTIFICATE plus the
-                    // provider-base-URL set computed earlier.
-                    (mitm_proxy_listen, Some(env), Some(handle))
-                }
-                Ok(None) => {
-                    // probe_mitm_ca returned None mid-flight (race
-                    // between probe + spawn). Fall back to the
-                    // legacy skeleton behavior.
-                    (None, None, None)
-                }
-                Err(err) => {
-                    warn!(
-                        component = "in-vm-local-services",
-                        session_id = %session_id,
-                        error = %err,
-                        "SC21 A1: failed to spawn in-VM TlsMitmProxy; \
-                         agent will run without LlmRequest capture"
-                    );
-                    (None, None, None)
+        let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = match (
+            mitm_enabled,
+            mitm_proxy_listen,
+        ) {
+            (true, Some(listen_addr)) => {
+                match spawn_session_mitm_proxy(listen_addr, &recordings_dir, &session_id).await {
+                    Ok(Some((env, handle))) => {
+                        info!(
+                            component = "in-vm-local-services",
+                            session_id = %session_id,
+                            listen_addr = %listen_addr,
+                            "SC21 A1: in-VM TlsMitmProxy bound; LlmRequest AHR events will be captured"
+                        );
+                        // The env returned by `spawn_session_mitm_proxy`
+                        // includes the per-session CA path overrides
+                        // for NODE_EXTRA_CA_CERTS / CURL_CA_BUNDLE /
+                        // SSL_CERT_FILE / CODEX_CA_CERTIFICATE plus the
+                        // provider-base-URL set computed earlier.
+                        (Some(listen_addr), Some(env), Some(handle))
+                    }
+                    Ok(None) => {
+                        // probe_mitm_ca returned None mid-flight (race
+                        // between probe + spawn). Fall back to the
+                        // legacy skeleton behavior.
+                        (None, None, None)
+                    }
+                    Err(err) => {
+                        warn!(
+                            component = "in-vm-local-services",
+                            session_id = %session_id,
+                            error = %err,
+                            "SC21 A1: failed to spawn in-VM TlsMitmProxy; \
+                             agent will run without LlmRequest capture"
+                        );
+                        (None, None, None)
+                    }
                 }
             }
-        } else {
-            if mitm_proxy_listen.is_some() {
+            (false, Some(_)) => {
                 debug!(
                     component = "in-vm-local-services",
                     session_id = %session_id,
                     "SC17: MITM proxy probe succeeded but AH_IN_VM_MITM_ENABLE!=1; \
                      skipping proxy spawn (set the env var to opt in)."
                 );
+                (None, None, None)
             }
-            (None, None, None)
+            _ => (None, None, None),
         };
 
         // SC21 E1+E2: if the image baked an `agent` user and the

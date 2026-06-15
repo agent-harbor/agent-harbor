@@ -506,11 +506,8 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
             .unwrap_or(0)
     );
     let canary_in_workspace = workspace.exec_path.join(&canary_rel);
-    std::fs::write(
-        &canary_in_workspace,
-        "wrote-from-inside-WinFSP-overlay",
-    )
-    .context("failed to write isolation canary through WinFSP workspace")?;
+    std::fs::write(&canary_in_workspace, "wrote-from-inside-WinFSP-overlay")
+        .context("failed to write isolation canary through WinFSP workspace")?;
     ensure!(
         canary_in_workspace.exists(),
         "canary not visible inside the WinFSP workspace at {}",
