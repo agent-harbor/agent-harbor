@@ -569,6 +569,15 @@ export class LiveStore {
     this.focus = { focusedElement: 'session-card', focusedSessionId: sessionId };
   }
 
+  /**
+   * Switch focus to a modal. While a modal is focused the footer shows
+   * the modal-specific shortcut hints (`Esc Cancel • Tab Next`) instead
+   * of the dashboard navigation hints. Call `clearFocus()` to release.
+   */
+  setModalFocus(modalId: string) {
+    this.focus = { focusedElement: 'modal', focusedModalId: modalId };
+  }
+
   clearFocus() {
     this.focus = { focusedElement: 'none' };
   }
@@ -588,6 +597,9 @@ export class LiveStore {
     }
     if (this.focus.focusedElement === 'session-card') {
       return { left: '↑↓ Navigate • Enter Review Session Details', right: 'New Task' };
+    }
+    if (this.focus.focusedElement === 'modal') {
+      return { left: 'Esc Cancel • Tab Next', right: 'New Task' };
     }
     return { left: '↑↓ Navigate • Enter Select Task', right: 'New Task' };
   }

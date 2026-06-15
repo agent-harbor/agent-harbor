@@ -109,6 +109,23 @@ fi
 export BASE_URL="${SSR_BASE_URL%/}"
 echo "Using BASE_URL=$BASE_URL"
 
+# Pre-warm the vinxi route compiler. The dev server uses lazy JIT
+# transformation per-route; the FIRST hit to any deep route can take
+# 40+ seconds while esbuild+babel pipeline through the admin/portal
+# subtree. Without pre-warming, the first Playwright test on a deep
+# route times out (the 30s default) and only the second/third retry
+# passes. Pre-warming during server startup means tests get a
+# consistent warm baseline.
+echo "Pre-warming admin/portal route subtrees..."
+for warm_url in \
+  "$BASE_URL/admin/tenants/warmup/api-keys" \
+  "$BASE_URL/admin/tenants/warmup/quotas" \
+  "$BASE_URL/portal" \
+  "$BASE_URL/portal/api-keys"; do
+  curl -s -o /dev/null --max-time 120 "$warm_url" || true
+done
+echo "Pre-warm complete."
+
 # Run tests (we're already in webui/e2e-tests after line 40)
 
 # Ensure test results directories exist for reporters

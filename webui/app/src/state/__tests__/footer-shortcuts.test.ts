@@ -272,33 +272,34 @@ describe('M6: Footer Shortcuts Dynamic UI Tests', () => {
     });
   });
 
-  describe('Modal State (Future Work)', () => {
-    // TODO: Implement modal focus state in LiveStore when modals are implemented
-    // The footer should show "Esc Cancel • Tab Next" when a modal is open
-    it.skip('test_footer_modal_open_shortcuts', () => {
-      // When modals are implemented, add modal focus state to LiveStore
-      // store.setModalFocus('session-details');
-      // const shortcuts = store.getFooterShortcuts();
-      // expect(shortcuts.left).toContain('Esc Cancel');
-      // expect(shortcuts.left).toContain('Tab Next');
+  describe('Modal State', () => {
+    it('test_footer_modal_open_shortcuts', () => {
+      store.setModalFocus('session-details');
+      const shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Esc Cancel');
+      expect(shortcuts.left).toContain('Tab Next');
+    });
+
+    it('test_footer_modal_focus_state_round_trips', () => {
+      store.setModalFocus('launch-options');
+      const focus = store.getFocusState();
+      expect(focus.focusedElement).toBe('modal');
+      expect(focus.focusedModalId).toBe('launch-options');
+    });
+
+    it('test_footer_modal_clear_returns_to_default_shortcuts', () => {
+      store.setModalFocus('session-details');
+      store.clearFocus();
+      const shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).not.toContain('Esc Cancel');
+      expect(shortcuts.left).toContain('Navigate');
     });
   });
 
-  describe('Keyboard Shortcuts (UI Component Level)', () => {
-    // NOTE: These tests belong at the UI component level, not LiveStore level
-    // LiveStore only provides the footer shortcut text, not the actual keyboard handlers
-    it.skip('test_footer_new_task_keyboard_shortcut_ctrl_n', () => {
-      // This test should be in the UI component tests (e.g., Footer.test.tsx)
-      // to verify that Ctrl+N triggers new draft creation
-      // Not applicable to LiveStore which only manages state
-    });
-
-    it.skip('test_footer_new_task_keyboard_shortcut_cmd_n_mac', () => {
-      // This test should be in the UI component tests (e.g., Footer.test.tsx)
-      // to verify that Cmd+N triggers new draft creation on macOS
-      // Not applicable to LiveStore which only manages state
-    });
-  });
+  // The Ctrl+N / Cmd+N keyboard handler is a UI-component concern; the
+  // matching tests live in src/components/layout/__tests__/footer-new-task-shortcut.test.ts
+  // alongside the Footer component that owns the handler. LiveStore only
+  // provides the footer shortcut text, not the keyboard handlers themselves.
 
   describe('Edge Cases and Consistency', () => {
     it('test_footer_shortcuts_consistent_format', () => {
