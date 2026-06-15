@@ -715,16 +715,57 @@ fn ephemeral_shell_name(image: &str) -> String {
 }
 
 /// Implementation of `ah vm import`.
+///
+/// SC22 C1c: dispatch to the matching backend command:
+///
+/// - Tart: `tart import <path> <name>` (Tart's own loader).
+/// - Other backends: keep the documented stub since no other backend
+///   in this workspace ships an import primitive yet.
 pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmImportArgs,
 ) -> Result<String> {
-    let _ = orch;
-    Ok(format!(
-        "ah vm import {} --as {} not yet implemented; for Tart use `tart import` directly\n",
-        args.path.display(),
-        args.as_name
-    ))
+    use std::process::Command;
+
+    if !args.path.exists() {
+        bail!(
+            "ah vm import: source artifact does not exist: {}",
+            args.path.display()
+        );
+    }
+
+    // Inspect the orchestrator id so we can pick the right CLI
+    // invocation. We deliberately keep the dispatch in this thin
+    // wrapper (rather than adding an `import_image` trait method) so
+    // the trait surface stays focused on lifecycle operations.
+    match orch.id() {
+        "tart" | "tart-macos" | "tart-linux-arm" => {
+            let status = Command::new("tart")
+                .arg("import")
+                .arg(&args.path)
+                .arg(&args.as_name)
+                .status()
+                .context("invoke `tart import`")?;
+            if !status.success() {
+                bail!(
+                    "tart import {} {} exited with status {}",
+                    args.path.display(),
+                    args.as_name,
+                    status
+                );
+            }
+            Ok(format!(
+                "Imported {} as '{}' (backend: tart)\n",
+                args.path.display(),
+                args.as_name
+            ))
+        }
+        other => bail!(
+            "ah vm import: backend '{other}' has no documented import primitive; \
+             load the artifact via the backend's native tool and then run \
+             `ah vm inspect <name>` to confirm registration"
+        ),
+    }
 }
 
 /// Implementation of `ah vm starting-point` (SC11 Layer-4).
@@ -999,5 +1040,22 @@ tags = ["latest"]
             !name.contains(':') && !name.contains('/') && !name.contains('@'),
             "got: {name}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // SC22 C1c: ah vm import rejects missing artifacts up front
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn run_vm_import_rejects_missing_artifact() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let mock = Arc::new(MockVmOrchestrator::new());
+        let args = VmImportArgs {
+            path: PathBuf::from("/nonexistent/does-not-exist.tart"),
+            as_name: "ignored".to_string(),
+            backend: None,
+        };
+        let err = run_vm_import(mock, &args).expect_err("should bail");
+        assert!(err.to_string().contains("does not exist"), "got: {err}");
     }
 }

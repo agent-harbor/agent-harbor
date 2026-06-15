@@ -5078,11 +5078,14 @@ OPTIONS
   --backend <NAME>        Choose which backend's store receives the
                           import.
 
-STATUS
-  Stubbed in SC4: prints "ah vm import <path> --as <name> not yet
-  implemented; for Tart use `tart import` directly". The full
-  implementation lands once the orchestrator surface exposes a generic
-  `image_import()` primitive.
+BEHAVIOR (SC22 C1c)
+  Validates that PATH exists, then dispatches by backend id:
+    Tart: shells out to `tart import <path> <name>` (Tart's own
+          loader; handles the bundle format natively).
+    Other backends: bails with a clear "no documented import
+          primitive" message. Add backend-specific support by
+          extending the match in `crates/ah-cli/src/vm/recipe.rs::
+          run_vm_import`.
 ```
 
 #### ah vm starting-point (SC11)
