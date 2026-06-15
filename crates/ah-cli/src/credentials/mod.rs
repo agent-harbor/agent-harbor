@@ -5,6 +5,7 @@
 
 pub mod acquisition_service;
 pub mod commands;
+pub mod sync;
 pub mod web_reauth;
 
 pub use acquisition_service::{AcquisitionService, StoredAcquisition};

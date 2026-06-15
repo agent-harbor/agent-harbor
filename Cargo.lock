@@ -976,6 +976,7 @@ dependencies = [
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
+ "ah-vault-sync-client",
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
@@ -2834,6 +2835,25 @@ dependencies = [
  "thiserror 1.0.69",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "ah-vault-sync-client"
+version = "0.2.0"
+dependencies = [
+ "ah-vault",
+ "ah-vault-crypto",
+ "chrono",
+ "eventsource-client",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

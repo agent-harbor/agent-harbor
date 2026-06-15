@@ -136,6 +136,34 @@ pub enum CredentialCommands {
         #[command(subcommand)]
         command: DeviceCommands,
     },
+    /// Sync the vault's credential objects with the platform (M4).
+    ///
+    /// With no direction flag, runs a full bidirectional sync (push then pull).
+    /// `--push`/`--pull` restrict the direction; `--status` reports the local vs
+    /// remote object versions without changing anything; `--dry-run` previews the
+    /// actions a sync would take.
+    Sync {
+        /// Upload local objects only.
+        #[arg(long, conflicts_with_all = ["pull", "status"])]
+        push: bool,
+        /// Download remote objects only.
+        #[arg(long, conflicts_with_all = ["push", "status"])]
+        pull: bool,
+        /// Report local vs remote object versions; make no changes.
+        #[arg(long, conflicts_with_all = ["push", "pull"])]
+        status: bool,
+        /// Preview the actions a sync would take without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Platform server (NAME from config or raw http(s) URL); defaults to the
+        /// same resolution `ah login` uses.
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt) used to
+        /// unlock the vault so pulled objects can be decrypted/verified.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
 }
 
 /// `ah credentials device …` — vault device management (milestone M3).
@@ -285,6 +313,29 @@ impl CredentialsArgs {
             }
             CredentialCommands::Device { command } => {
                 run_device_command(&credentials_config, command, self.json)
+            }
+            CredentialCommands::Sync {
+                push,
+                pull,
+                status,
+                dry_run,
+                server,
+                passphrase,
+            } => {
+                crate::credentials::sync::run_sync_command(
+                    config,
+                    &credentials_config,
+                    crate::credentials::sync::SyncArgs {
+                        push,
+                        pull,
+                        status,
+                        dry_run,
+                        server,
+                        passphrase,
+                        json: self.json,
+                    },
+                )
+                .await
             }
         }
     }

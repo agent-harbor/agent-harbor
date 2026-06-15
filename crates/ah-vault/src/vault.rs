@@ -452,6 +452,80 @@ impl Vault {
         Ok(toml::from_str(&text)?)
     }
 
+    /// Persist the sync-state ledger. Used by the sync client (M4) to advance
+    /// per-object versions and the last-sync cursor after a push/pull.
+    pub fn write_sync_state_public(&self, state: &SyncState) -> Result<()> {
+        self.write_sync_state(state)
+    }
+
+    // --- Sync-client support (M4) -------------------------------------------
+    //
+    // These expose the *opaque sealed object* (never plaintext) so the sync
+    // client can transport it without re-implementing the on-disk encoding, and
+    // let it seal/open plaintext through the unlocked session. Sealing and
+    // opening stay inside the vault so no crypto leaks into the client.
+
+    /// Read a sealed object by id, returning the parsed [`SealedObject`].
+    /// `Ok(None)` when the object file does not exist locally.
+    pub fn read_sealed_object(&self, object_id: &str) -> Result<Option<SealedObject>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Write a sealed object verbatim to `vault/objects/<id>.json` and record
+    /// its `version` in the sync-state ledger. Used by `pull` to install a
+    /// remote object (already opaque ciphertext) and stamp the authoritative
+    /// version the server returned. Does **not** require an unlocked session
+    /// (the object is opaque); opening it later does.
+    pub fn write_sealed_object(&mut self, object: &SealedObject, version: u64) -> Result<()> {
+        self.ensure_objects_dir()?;
+        self.write_object(object)?;
+        let mut state = self.read_sync_state()?;
+        state.set_version(&object.id, version);
+        self.write_sync_state(&state)?;
+        Ok(())
+    }
+
+    /// Set the recorded version for an object id without rewriting ciphertext.
+    /// Used by `push` to stamp the server-acknowledged version locally.
+    pub fn set_object_version(&mut self, object_id: &str, version: u64) -> Result<()> {
+        let mut state = self.read_sync_state()?;
+        state.set_version(object_id, version);
+        self.write_sync_state(&state)
+    }
+
+    /// Open an already-parsed [`SealedObject`] under the unlocked UMK, returning
+    /// its plaintext. Lets the sync client decrypt a freshly fetched remote
+    /// object before installing it (e.g. to run conflict resolution).
+    pub fn open_sealed_object(&mut self, object: &SealedObject) -> Result<Vec<u8>> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        object.open(&umk)
+    }
+
+    /// The local modification time (Unix seconds) of an object file, for the
+    /// sync client's mtime conflict-resolution fallback. `Ok(None)` when the
+    /// object does not exist or the platform does not expose an mtime.
+    pub fn object_mtime_unix(&self, object_id: &str) -> Result<Option<i64>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let meta = fs::metadata(&path).map_err(|e| VaultError::io(&path, e))?;
+        let modified = match meta.modified() {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        };
+        let secs = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).ok();
+        Ok(secs)
+    }
+
     // --- private I/O helpers -------------------------------------------------
 
     fn write_wrapped(&self, wrapped: &WrappedVault) -> Result<()> {

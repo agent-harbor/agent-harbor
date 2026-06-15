@@ -164,4 +164,17 @@ impl SyncState {
     pub fn get(&self, object_id: &str) -> Option<&ObjectState> {
         self.objects.get(object_id)
     }
+
+    /// Set an object's recorded version to an explicit value (the server's
+    /// authoritative version after a push/pull), preserving its epoch. A
+    /// previously-unknown object is recorded at epoch 1. Used by the M4 sync
+    /// client to keep the local ledger in lock-step with the platform.
+    pub fn set_version(&mut self, object_id: &str, version: u64) {
+        match self.objects.get_mut(object_id) {
+            Some(state) => state.version = version,
+            None => {
+                self.objects.insert(object_id.to_string(), ObjectState { version, epoch: 1 });
+            }
+        }
+    }
 }

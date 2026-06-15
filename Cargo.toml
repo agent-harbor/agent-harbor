@@ -166,6 +166,8 @@ members = [
   "crates/ah-vault",
   # Pure, I/O-free vault crypto foundation (M0 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-crypto",
+  # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
+  "crates/ah-vault-sync-client",
   "crates/ah-vm",
   "crates/ah-vm-lifecycle",
   "crates/ah-vm-provision",
@@ -378,6 +380,7 @@ ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
+ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
 ah-vm = { path = "./crates/ah-vm" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
