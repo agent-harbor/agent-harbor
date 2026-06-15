@@ -217,6 +217,9 @@ ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
+# M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`
+# checks vault presence to decide whether there is anything to lock.
+ah-vault = { workspace = true }
 ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
@@ -243,6 +246,9 @@ futures-util = "0.3"
 gethostname = { workspace = true }
 nucleo-matcher = "0.3"
 quinn = { workspace = true }
+# PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
+# `ah-vault`'s existing dependency so no new lockfile entry is introduced.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 ratatui = "0.29"
 rcgen = { workspace = true }
 

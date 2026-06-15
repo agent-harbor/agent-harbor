@@ -33,6 +33,8 @@ pub mod gc;
 pub mod health;
 pub mod implement;
 pub mod lint;
+pub mod login;
+pub mod logout;
 pub mod manager;
 pub mod messages;
 pub mod milestone;
@@ -212,6 +214,10 @@ pub enum Commands {
     Onboard(onboard::OnboardArgs),
     /// Open Agent Harbor URLs in editor integrations
     Open(open::OpenArgs),
+    /// Authenticate to the Agent Harbor platform (device flow by default)
+    Login(login::LoginArgs),
+    /// Revoke the local platform session and lock the vault
+    Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
     /// Browser profile management commands
@@ -434,6 +440,8 @@ impl Cli {
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Onboard(_) => {}
+            Commands::Login(_) => {}
+            Commands::Logout(_) => {}
             Commands::Credentials(_) => {}
             Commands::BrowserProfiles(_) => {}
             Commands::Daemon(_) => {}

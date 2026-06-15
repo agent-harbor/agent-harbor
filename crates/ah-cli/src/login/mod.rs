@@ -1,0 +1,302 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah login` — authenticate to the Agent Harbor platform (M2).
+//!
+//! Implements the CLI half of milestone M2 (the platform device-grant
+//! endpoints are M2 Pass A). `ah login`:
+//!
+//! 1. Authenticates to the platform, obtaining a JWT access + refresh token
+//!    pair. Two acquisition modes (design §"`ah login`"):
+//!    - **Device flow (default)** — headless / SSH safe (RFC 8628). See
+//!      [`device_flow`].
+//!    - **`--browser`** — Authorization-Code + PKCE (RFC 7636) loopback. The
+//!      client primitives exist ([`pkce`]) but the platform endpoint is not yet
+//!      shipped, so this falls back to the device flow at runtime (documented
+//!      deviation).
+//! 2. Persists the token pair via [`session::SessionStore`] (mode 0600), keyed
+//!    by the resolved `--server`. Re-running refreshes in place (idempotent).
+//! 3. With `--no-sync` (the only sync behaviour available in M2) stops after
+//!    authentication; vault enrollment + sync land in M3/M4.
+//!
+//! Headless passphrase plumbing (`--passphrase-file`, `AH_VAULT_PASSPHRASE`) is
+//! accepted and threaded through for the M3 vault unlock; M2 stores no secret
+//! from it.
+
+pub mod device_flow;
+pub mod pkce;
+pub mod session;
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, ValueEnum};
+
+use crate::config::ConfigResult;
+use crate::login::session::{SessionEntry, SessionStore};
+
+/// Vault unlock backend selection (design §"Decryption Configuration"). M2
+/// parses and persists nothing crypto-related; the value is threaded to M3/M5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+#[value(rename_all = "kebab-case")]
+pub enum UnlockMethod {
+    /// Pick the strongest available backend (recommended).
+    #[default]
+    Auto,
+    Password,
+    OsKeychain,
+    Tpm,
+    Passkey,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct LoginArgs {
+    /// Platform server, as a NAME from config or a raw http(s) URL. Resolved
+    /// through the standard remote-server precedence (flag → config →
+    /// `AH_REMOTE_SERVER`/`AH_REST_BASE_URL`).
+    #[arg(long = "server")]
+    pub server: Option<String>,
+
+    /// Human-readable name advertised to the platform for this device.
+    #[arg(long = "device-name")]
+    pub device_name: Option<String>,
+
+    /// Vault unlock backend (threaded to M3/M5; no-op in M2).
+    #[arg(long = "unlock", value_enum, default_value_t = UnlockMethod::Auto)]
+    pub unlock: UnlockMethod,
+
+    /// Authenticate only; do not enroll the device or sync the vault.
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
+
+    /// Prefer the local-browser Authorization-Code + PKCE flow. Falls back to
+    /// device flow when no browser/TTY is present or the platform endpoint is
+    /// unavailable.
+    #[arg(long = "browser")]
+    pub browser: bool,
+
+    /// Force the device-authorization grant even when a browser is available.
+    #[arg(long = "device-code", conflicts_with = "browser")]
+    pub device_code: bool,
+
+    /// Read the vault passphrase from this file (headless; threaded to M3).
+    #[arg(long = "passphrase-file")]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Emit machine-readable JSON instead of human text.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+impl LoginArgs {
+    pub async fn run(self, config: &ConfigResult) -> Result<()> {
+        let server = resolve_server(self.server.as_deref(), config)?;
+        let credentials_dir = credentials_dir(config)?;
+
+        // Headless passphrase plumbing: accept the value so M3 vault unlock can
+        // consume it, but store nothing secret in M2.
+        let _passphrase = read_passphrase_opt(self.passphrase_file.as_deref())?;
+
+        // Mode selection (design §"`ah login`"): browser+PKCE only when a
+        // browser is usable AND stdin is a TTY; otherwise device flow. The PKCE
+        // platform endpoint is not shipped yet, so even when requested we fall
+        // back to device flow and say so.
+        let stdin_tty = std::io::stdin().is_terminal();
+        let wants_browser = self.browser && !self.device_code;
+        let browser_attempted = wants_browser && pkce::browser_mode_usable(stdin_tty);
+        if wants_browser && !browser_attempted && !self.json {
+            print_line(
+                "--browser requested but no usable browser/TTY detected; using device flow.",
+            );
+        } else if browser_attempted && !self.json {
+            print_line(
+                "Note: local-browser PKCE login is not yet available on this platform; \
+                 using device flow.",
+            );
+        }
+
+        let session_path = SessionStore::path_in(&credentials_dir);
+        let mut store = SessionStore::load(&session_path)?;
+
+        // Idempotent re-login (design §"`ah login` is idempotent: re-running on
+        // an already-enrolled device refreshes the platform token"). If we
+        // already hold a session for this server, exchange its refresh token for
+        // a fresh pair instead of re-prompting the human through the full device
+        // grant. On any refresh failure (revoked/expired refresh token) we fall
+        // back to a fresh device-flow login.
+        let now = chrono::Utc::now().timestamp();
+        let (access_token, refresh_token, expires_at, refreshed) =
+            match store.get(&server).map(|e| e.refresh_token.clone()) {
+                Some(existing_refresh) => {
+                    match device_flow::refresh_tokens(&server, &existing_refresh).await {
+                        Ok(pair) => {
+                            // The refresh endpoint does not return a TTL; carry
+                            // the prior expiry forward only as a hint (None is
+                            // acceptable and simply disables the early-refresh
+                            // skew on the next run).
+                            (pair.access_token, pair.refresh_token, None, true)
+                        }
+                        Err(_) => {
+                            let tokens = self.acquire_via_device_flow(&server).await?;
+                            (
+                                tokens.access_token,
+                                tokens.refresh_token,
+                                tokens.expires_in.map(|ttl| now + ttl),
+                                false,
+                            )
+                        }
+                    }
+                }
+                None => {
+                    let tokens = self.acquire_via_device_flow(&server).await?;
+                    (
+                        tokens.access_token,
+                        tokens.refresh_token,
+                        tokens.expires_in.map(|ttl| now + ttl),
+                        false,
+                    )
+                }
+            };
+
+        // Persist (idempotent: replace any existing entry for this server).
+        let entry = SessionEntry {
+            server: server.clone(),
+            access_token,
+            refresh_token,
+            access_token_expires_at: expires_at,
+            device_name: self.device_name.clone(),
+        };
+        store.upsert(entry);
+        store.save(&session_path)?;
+
+        // Mark the vault (if one exists locally) as "unlocked since login" so
+        // `ah logout` has an observable lock action to undo. M2 has no
+        // persistent unlock-key keystore (that is M5); this marker is the
+        // forward-compatible stand-in the design's lock step (drop the cached
+        // unlock key "from any session keystore entry") will replace.
+        write_unlock_marker(&credentials_dir)?;
+
+        let synced = !self.no_sync;
+        // M2 ships authentication only; enrollment + sync are M3/M4. Even
+        // without --no-sync we cannot sync yet, so report honestly.
+        if self.json {
+            crate::rest_cli::print_json(&serde_json::json!({
+                "status": "logged_in",
+                "server": server,
+                "refreshed": refreshed,
+                "synced": false,
+                "no_sync": self.no_sync,
+                "session_path": session_path,
+            }))?;
+        } else {
+            if refreshed {
+                print_line(&format!("Refreshed existing session for {server}."));
+            }
+            print_line(&format!("Logged in to {server}."));
+            if synced {
+                print_line(
+                    "Vault enrollment and credential sync are not available yet (M3/M4); \
+                     authenticated session stored.",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Drive the RFC 8628 device-authorization grant to obtain a fresh token
+    /// pair, honouring the verbosity (`--json`) by silencing the human prompt.
+    async fn acquire_via_device_flow(
+        &self,
+        server: &str,
+    ) -> Result<device_flow::DeviceTokenResponse> {
+        let reporter = device_flow::StdoutReporter { quiet: self.json };
+        device_flow::run_device_flow(
+            server,
+            self.device_name.clone(),
+            &reporter,
+            |d: Duration| tokio::time::sleep(d),
+        )
+        .await
+        .context("device authorization flow failed")
+    }
+}
+
+/// Resolve the platform server using the same precedence the REST CLI helpers
+/// use, so `ah login --server` behaves like every other REST-backed command.
+pub fn resolve_server(flag: Option<&str>, config: &ConfigResult) -> Result<String> {
+    let candidate = flag
+        .map(ToString::to_string)
+        .or_else(|| config.config.startup().remote_server.clone())
+        .or_else(|| config.config.network().service_base_url.clone())
+        .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
+
+    let Some(server) = candidate else {
+        bail!(
+            "ah login requires a platform server: pass --server <URL>, set remote-server in config, \
+             or export AH_REMOTE_SERVER / AH_REST_BASE_URL"
+        );
+    };
+
+    if !(server.starts_with("http://") || server.starts_with("https://")) {
+        bail!(
+            "server names are not wired in this checkout; pass a raw http(s) URL instead of '{server}'"
+        );
+    }
+    Ok(server)
+}
+
+/// The credentials storage directory (`{config-dir}/credentials`), matching
+/// `ah-credentials`' resolution so login/logout, the vault, and the registry
+/// all agree on one location.
+pub fn credentials_dir(config: &ConfigResult) -> Result<PathBuf> {
+    use ah_credentials::CredentialsConfig;
+    let cfg = CredentialsConfig::from_resolved_config(
+        &config.resolved_json,
+        crate::config::base_config_dir(&config.paths),
+    )
+    .map_err(|e| anyhow::anyhow!("resolve credentials config: {e}"))?;
+    cfg.storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))
+}
+
+/// Path of the "unlocked since login" marker inside the vault tree.
+pub fn unlock_marker_path(credentials_dir: &std::path::Path) -> PathBuf {
+    credentials_dir.join("vault").join("session-unlocked")
+}
+
+fn write_unlock_marker(credentials_dir: &std::path::Path) -> Result<()> {
+    let vault_dir = credentials_dir.join("vault");
+    // Only create the marker if a vault exists (umk.json present): with no
+    // vault there is nothing to lock and we must not fabricate vault state.
+    if !vault_dir.join("umk.json").is_file() {
+        return Ok(());
+    }
+    let marker = unlock_marker_path(credentials_dir);
+    std::fs::write(&marker, b"unlocked\n")
+        .with_context(|| format!("write unlock marker {}", marker.display()))?;
+    Ok(())
+}
+
+fn read_passphrase_opt(file: Option<&std::path::Path>) -> Result<Option<String>> {
+    if let Some(path) = file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read --passphrase-file {}", path.display()))?;
+        return Ok(Some(text.trim_end_matches(['\n', '\r']).to_string()));
+    }
+    if let Ok(value) = std::env::var("AH_VAULT_PASSPHRASE") {
+        if !value.is_empty() {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn print_line(line: &str) {
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("{line}");
+    }
+}
