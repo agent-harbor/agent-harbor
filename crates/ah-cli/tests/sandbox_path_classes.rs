@@ -233,7 +233,10 @@ fn skip_if_provider_unavailable(name: &str) -> bool {
         ])
         .output();
     if probe.is_err() {
-        eprintln!("[skip {name}] ah binary not runnable");
+        #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+        {
+            eprintln!("[skip {name}] ah binary not runnable");
+        }
         return true;
     }
     false
