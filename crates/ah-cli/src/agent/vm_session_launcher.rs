@@ -89,6 +89,9 @@ impl VmSessionLauncher for TartVmSessionLauncher {
             "digitalocean",
             "ovh-cloud",
             "openstack",
+            // SC14
+            "kube-pod",
+            "nomad-job",
         ];
         if !ALLOWED.contains(&spec.vm_orchestrator.as_str()) {
             return Err(format!(

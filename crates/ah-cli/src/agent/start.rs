@@ -5077,12 +5077,40 @@ impl AgentStartArgs {
                     auth_url, project, username, password, region,
                 )))
             }
+            // SC14 — Kubernetes + Nomad adapters.
+            "kube-pod" => {
+                use ah_cloud_vm::kubernetes::{KubernetesConfig, KubernetesOrchestrator};
+                let api = std::env::var("KUBE_API_SERVER")
+                    .or_else(|_| {
+                        std::env::var("KUBERNETES_SERVICE_HOST")
+                            .map(|h| format!("https://{h}:6443"))
+                    })
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Kubernetes orchestrator requires KUBE_API_SERVER (or in-cluster KUBERNETES_SERVICE_HOST)"
+                        )
+                    })?;
+                let ns = std::env::var("KUBE_NAMESPACE").unwrap_or_else(|_| "default".to_string());
+                let mut cfg = KubernetesConfig::new(api, ns);
+                cfg.bearer_token = std::env::var("KUBE_TOKEN").ok();
+                Ok(Box::new(KubernetesOrchestrator::new(cfg)))
+            }
+            "nomad-job" => {
+                use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
+                let addr = std::env::var("NOMAD_ADDR")
+                    .unwrap_or_else(|_| "http://127.0.0.1:4646".to_string());
+                let mut cfg = NomadConfig::new(addr);
+                cfg.token = std::env::var("NOMAD_TOKEN").ok();
+                cfg.datacenter = std::env::var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());
+                cfg.driver = std::env::var("NOMAD_DRIVER").unwrap_or_else(|_| "docker".to_string());
+                Ok(Box::new(NomadOrchestrator::new(cfg)))
+            }
             other => {
                 anyhow::bail!(
                     "unknown VM orchestrator '{}'. \
                      Supported: auto, tart, lima, qemu, hyperv, virtualbox, \
                      aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
-                     digitalocean, ovh-cloud, openstack",
+                     digitalocean, ovh-cloud, openstack, kube-pod, nomad-job",
                     other
                 )
             }

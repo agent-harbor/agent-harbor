@@ -65,7 +65,9 @@ pub mod enrollment;
 pub mod gcp;
 pub mod hetzner;
 pub mod images;
+pub mod kubernetes;
 pub mod mock_http;
+pub mod nomad;
 pub mod oci;
 pub mod openstack;
 pub mod ovh;
@@ -162,6 +164,8 @@ pub use azure::AzureVmOrchestrator;
 pub use digitalocean::DigitalOceanOrchestrator;
 pub use gcp::GcpComputeOrchestrator;
 pub use hetzner::HetznerCloudOrchestrator;
+pub use kubernetes::KubernetesOrchestrator;
+pub use nomad::NomadOrchestrator;
 pub use oci::OciComputeOrchestrator;
 pub use openstack::OpenStackOrchestrator;
 pub use ovh::OvhCloudOrchestrator;
@@ -186,6 +190,9 @@ mod tests {
             "digitalocean",
             "ovh-cloud",
             "openstack",
+            // SC14
+            "kube-pod",
+            "nomad-job",
         ];
         let mut sorted = ids.clone();
         sorted.sort();
@@ -195,6 +202,10 @@ mod tests {
             copy.len()
         };
         assert_eq!(sorted.len(), unique_count, "duplicate cloud id");
-        assert_eq!(ids.len(), 8, "SC13 covers eight clouds");
+        assert_eq!(
+            ids.len(),
+            10,
+            "SC13 covers eight clouds + SC14 adds K8s + Nomad"
+        );
     }
 }
