@@ -1,0 +1,189 @@
+# How to Set Up npm Publishing for `@agent-harbor/rest-client`
+
+This guide walks a release administrator through everything needed to publish the
+TypeScript REST client SDK (`@agent-harbor/rest-client`) to the public npm registry
+from CI.
+
+**Audience:** Team admins and release engineers setting up the publish pipeline.
+For the overall release flow see the
+[Release Checklist](../Release-Checklist.md) and
+[Linux package signing](./how-to-set-up-linux-package-signing.md).
+
+## Overview
+
+The package is published by the **`publish-rest-client.yml`** workflow that lives in
+the **public** mirror repo (`agent-harbor/agent-harbor-public`). It fires on `v*` tag
+pushes (the tag is created in the mirror when the release lands there), builds
+`packages/rest-client/`, and runs `npm publish --provenance --access public`.
+
+`@agent-harbor/rest-client` is **org-scoped**, so the npm organization **`agent-harbor`**
+must exist and own the scope. Publishing requires one of two authentication methods:
+
+| Method | Secret(s) | Pros | Status |
+| ------ | --------- | ---- | ------ |
+| **Trusted Publishing (OIDC)** — *recommended* | none | No long-lived secret; short-lived per-run credential; provenance built in | GA since 2025-07-31 |
+| **Granular Access Token** (`NPM_TOKEN`) | `NPM_TOKEN` | Simple; matches the metacraft-labs convention (`NPM_TOKEN` + `environment: npm`) | Supported; classic tokens are being removed — use *granular* tokens only |
+
+Both require the workflow to have `permissions: id-token: write` (already set) — OIDC
+uses it to authenticate, and `--provenance` uses it to sign the provenance attestation.
+
+```
+ One-time setup (administrator)
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ npm account + 2FA  →  create `agent-harbor` org  →  bootstrap publish v0.0.x  │
+│                                                       (creates the package)     │
+│                                                            │                    │
+│                          ┌─────────────────────────────────┴───────────────┐  │
+│                  (recommended) Trusted Publisher        (fallback) NPM_TOKEN  │  │
+│                  configure on npmjs.com → repo/         create granular token │  │
+│                  workflow/environment                  → GitHub secret        │  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Prerequisites
+
+| Requirement | Notes |
+| ----------- | ----- |
+| An npm account | Use a **shared/role account** (e.g. `npm@agent-harbor.com`), not a personal one, as the org owner |
+| Authenticator app (TOTP) | npm now requires 2FA for publishing |
+| GitHub admin on `agent-harbor/agent-harbor-public` | To set the secret / environment |
+| Node ≥ 20 and npm ≥ 11.5.1 | Trusted publishing needs npm 11.5.1+ (Node 20 ships npm 10.x — upgrade in CI) |
+
+---
+
+## Part A — npm account + organization (one-time, both methods)
+
+### Step 1 — Create the npm account and enable 2FA
+
+1. Sign up at <https://www.npmjs.com/signup> with the shared role email
+   (`npm@agent-harbor.com`). Keep the credentials in the team password manager.
+2. Enable two-factor authentication: **Account → Two-Factor Authentication →
+   Enable 2FA → "Authorization and writes"**. Store the TOTP seed + recovery codes
+   in the password manager. 2FA is mandatory for publishing.
+
+### Step 2 — Create the `agent-harbor` organization (owns the `@agent-harbor` scope)
+
+1. <https://www.npmjs.com/org/create> → organization name **`agent-harbor`**
+   (free "Unlimited public packages" plan).
+2. This reserves the `@agent-harbor` scope so `@agent-harbor/rest-client` can be
+   published publicly.
+
+### Step 3 — Bootstrap the first publish (creates the package)
+
+A package must exist before a Trusted Publisher can be attached to it, so publish
+one version manually from a trusted workstation:
+
+```bash
+cd js-libs/rest-client          # source of truth in the private repo
+npm whoami                       # confirm you are logged in (npm login if not)
+npm run build
+npm publish --access public      # approve the 2FA prompt
+```
+
+> `--access public` is required: scoped packages default to **private**.
+> Verify at <https://www.npmjs.com/package/@agent-harbor/rest-client>.
+
+---
+
+## Part B — Trusted Publishing (recommended; no secret to manage)
+
+### Step 4 — Configure the Trusted Publisher on npmjs.com
+
+On the package page → **Settings → Trusted Publisher → GitHub Actions**, enter:
+
+| Field | Value |
+| ----- | ----- |
+| Organization or user | `agent-harbor` |
+| Repository | `agent-harbor-public` |
+| Workflow filename | `publish-rest-client.yml` |
+| Environment | `npm` (optional but recommended; see below) |
+
+### Step 5 — Make the workflow OIDC-ready
+
+`publish-rest-client.yml` already has `permissions: id-token: write`. Two small changes:
+
+1. **Upgrade npm** (Node 20 ships npm 10.x; OIDC needs ≥ 11.5.1):
+   ```yaml
+   - run: npm install -g npm@latest
+   ```
+2. **Drop the token** and (optionally) declare the `npm` environment to match the
+   trusted-publisher config and the metacraft convention:
+   ```yaml
+   jobs:
+     publish:
+       environment: npm
+       ...
+       - name: Publish
+         working-directory: packages/rest-client
+         run: npm publish --provenance --access public   # no NODE_AUTH_TOKEN
+   ```
+
+With a Trusted Publisher configured, npm authenticates via the OIDC token from
+`id-token: write`. **No `NPM_TOKEN` secret is needed.** A `404` on publish almost
+always means the run did not match the trusted-publisher config (wrong repo,
+workflow filename, or environment).
+
+---
+
+## Part C — Granular Access Token fallback (`NPM_TOKEN`)
+
+Use this if you prefer the token-based convention (or as a backup). **Do not create a
+classic "Automation" token** — those are being removed; use a *granular* token.
+
+### Step 4′ — Create a granular access token
+
+**Account → Access Tokens → Generate New Token → Granular Access Token:**
+
+| Setting | Value |
+| ------- | ----- |
+| Expiration | ≤ 90 days (set a calendar reminder to rotate) |
+| Packages and scopes | **Read and write**, restricted to the `@agent-harbor` scope |
+| Organizations | `agent-harbor` (read/write if the workflow manages org settings) |
+| Bypass 2FA | **Enabled** (required so CI is not blocked by a 2FA prompt) |
+
+Copy the token (`npm_…`) — it is shown once.
+
+### Step 5′ — Store it as a GitHub secret (convention: `NPM_TOKEN`, `npm` environment)
+
+Match the metacraft-labs convention — a repo **Environment** named `npm` holding the
+secret, so the token is gated to the publish job:
+
+```bash
+# Create the environment (UI: Settings → Environments → New environment → "npm"),
+# then set the secret scoped to it:
+gh secret set NPM_TOKEN \
+  --repo agent-harbor/agent-harbor-public \
+  --env npm \
+  --body "npm_xxxxxxxxxxxxxxxxxxxx"
+```
+
+The workflow already reads it as `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`. Add
+`environment: npm` to the `publish` job so the env-scoped secret resolves.
+
+---
+
+## Verification
+
+1. Push a release tag to the mirror (or run the workflow via `workflow_dispatch` if a
+   manual trigger is added) and watch **Actions → Publish REST Client to npm**.
+2. Confirm the new version: `npm view @agent-harbor/rest-client version`.
+3. Confirm provenance: the package page shows a green **"Provenance"** badge linking
+   back to the GitHub Actions run.
+
+## Maintenance notes
+
+- **Trusted publishing** has nothing to rotate — prefer it.
+- **Granular tokens** expire (≤ 90 days here). Rotate before expiry; a stale token
+  surfaces as `E403`/`ENEEDAUTH` on publish.
+- **Classic tokens are being removed** by npm — never create one; migrate any that
+  exist to granular tokens or OIDC.
+- `npm publish --provenance` requires `id-token: write` (already set) and a public
+  package; it attaches a signed build-provenance attestation.
+
+## References
+
+- [Trusted publishing for npm packages — npm Docs](https://docs.npmjs.com/trusted-publishers/)
+- [npm trusted publishing with OIDC is GA — GitHub Changelog (2025-07-31)](https://github.blog/changelog/2025-07-31-npm-trusted-publishing-with-oidc-is-generally-available/)
+- [Strengthening npm security: authentication & token changes — GitHub Changelog (2025-09-29)](https://github.blog/changelog/2025-09-29-strengthening-npm-security-important-changes-to-authentication-and-token-management/)
+- [Creating and publishing scoped public packages — npm Docs](https://docs.npmjs.com/creating-and-publishing-scoped-public-packages)
+- [Requiring 2FA for package publishing — npm Docs](https://docs.npmjs.com/requiring-2fa-for-package-publishing-and-settings-modification/)
