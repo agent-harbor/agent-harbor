@@ -928,6 +928,7 @@ dependencies = [
  "ah-agents",
  "ah-bot-manager",
  "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",

@@ -172,6 +172,8 @@ ah-bot-manager = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }
+# SC13 — cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack).
+ah-cloud-vm = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }

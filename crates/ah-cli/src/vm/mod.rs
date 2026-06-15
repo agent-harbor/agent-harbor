@@ -308,8 +308,45 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
                 ah_vm::backends::hyperv::HyperVOrchestrator::new()
                     .context("Failed to initialize Hyper-V orchestrator")?,
             ),
+            // SC13 — cloud orchestrators.
+            "aws-ec2" => Box::new(
+                ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain()
+                    .context("Failed to initialize AWS EC2 orchestrator")?,
+            ),
+            "gcp-compute" => {
+                let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                    .or_else(|_| std::env::var("GCP_PROJECT"))
+                    .context("GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set")?;
+                let zone =
+                    std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+                Box::new(ah_cloud_vm::gcp::GcpComputeOrchestrator::from_project_zone(
+                    project, zone,
+                ))
+            }
+            "hetzner-cloud" => {
+                let tok = std::env::var("HCLOUD_TOKEN").context("HCLOUD_TOKEN not set")?;
+                let loc = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+                Box::new(ah_cloud_vm::hetzner::HetznerCloudOrchestrator::new(
+                    tok, loc,
+                ))
+            }
+            "digitalocean" => {
+                let tok = std::env::var("DIGITALOCEAN_TOKEN")
+                    .or_else(|_| std::env::var("DO_TOKEN"))
+                    .context("DIGITALOCEAN_TOKEN or DO_TOKEN not set")?;
+                let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+                Box::new(ah_cloud_vm::digitalocean::DigitalOceanOrchestrator::new(
+                    tok, region,
+                ))
+            }
+            // Azure / OCI / OVH / OpenStack: registered in
+            // `create_vm_orchestrator` (the `ah agent start` path) but
+            // require richer config than `ah vm` exposes today.
             other => bail!(
-                "Unknown orchestrator '{}'. Valid options: auto, tart, lima, qemu, hyperv",
+                "Unknown orchestrator '{}'. Valid options: auto, tart, lima, qemu, hyperv, \
+                 aws-ec2, gcp-compute, hetzner-cloud, digitalocean. \
+                 azure-vm / oci-compute / ovh-cloud / openstack are registered for the \
+                 `ah agent start --sandbox vm --vm-orchestrator <id>` path.",
                 other
             ),
         };
@@ -446,6 +483,48 @@ fn pick_primary_for_recipe(
             ah_vm::backends::hyperv::HyperVOrchestrator::new()
                 .context("re-init hyperv orchestrator")?,
         ),
+        // SC13: cloud orchestrators. Construct from env per the
+        // CredentialSource::Auto chain in `agent::start::create_vm_orchestrator`.
+        "aws-ec2" => Arc::new(
+            ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain()
+                .context("re-init aws-ec2 orchestrator")?,
+        ),
+        "gcp-compute" => {
+            let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                .or_else(|_| std::env::var("GCP_PROJECT"))
+                .context("GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set")?;
+            let zone = std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+            Arc::new(ah_cloud_vm::gcp::GcpComputeOrchestrator::from_project_zone(
+                project, zone,
+            ))
+        }
+        "hetzner-cloud" => {
+            let tok = std::env::var("HCLOUD_TOKEN").context("HCLOUD_TOKEN not set")?;
+            let loc = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+            Arc::new(ah_cloud_vm::hetzner::HetznerCloudOrchestrator::new(
+                tok, loc,
+            ))
+        }
+        "digitalocean" => {
+            let tok = std::env::var("DIGITALOCEAN_TOKEN")
+                .or_else(|_| std::env::var("DO_TOKEN"))
+                .context("DIGITALOCEAN_TOKEN or DO_TOKEN not set")?;
+            let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+            Arc::new(ah_cloud_vm::digitalocean::DigitalOceanOrchestrator::new(
+                tok, region,
+            ))
+        }
+        // Azure / OCI / OVH / OpenStack share the env-var pattern but
+        // need richer config than this thin helper provides; the
+        // recipe driver doesn't currently exercise them and we'd rather
+        // surface a clear error than silently mis-configure.
+        "azure-vm" | "oci-compute" | "ovh-cloud" | "openstack" => {
+            bail!(
+                "backend '{id}' is registered but the recipe driver path \
+                 requires explicit configuration; use `ah agent start \
+                 --sandbox vm --vm-orchestrator {id}` instead"
+            )
+        }
         other => bail!("backend '{other}' not yet supported for SC4 recipe-driven commands"),
     };
     Ok(arc)

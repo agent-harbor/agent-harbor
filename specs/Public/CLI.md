@@ -3635,7 +3635,7 @@ When `--sandbox-type vm` is specified together with `--sandbox`, the agent execu
 
 Additional CLI flags for VM sandbox mode:
 
-- `--vm-orchestrator <auto|tart|lima|qemu|hyperv|virtualbox>`: Select the VM backend (default: `auto`). Auto-detection on macOS prefers Tart for macOS guests (per [Dev-VM-Sessions.md](Dev-VM-Sessions.md)) and Lima for Linux guests; on Linux it tries QEMU, on Windows Hyper-V.
+- `--vm-orchestrator <auto|tart|lima|qemu|hyperv|virtualbox|aws-ec2|gcp-compute|azure-vm|oci-compute|hetzner-cloud|digitalocean|ovh-cloud|openstack>`: Select the VM backend (default: `auto`). Auto-detection on macOS prefers Tart for macOS guests (per [Dev-VM-Sessions.md](Dev-VM-Sessions.md)) and Lima for Linux guests; on Linux it tries QEMU, on Windows Hyper-V. Cloud backends (SC13) require their respective credentials in environment variables: `aws-ec2` needs `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_REGION` (or `~/.aws/credentials` / IMDSv2 IAM role); `gcp-compute` needs `GOOGLE_CLOUD_PROJECT` + `GCP_ZONE` (and either Application Default Credentials or `GOOGLE_APPLICATION_CREDENTIALS`); `azure-vm` needs `AZURE_SUBSCRIPTION_ID` + `AZURE_RESOURCE_GROUP` + `AZURE_LOCATION` + `AZURE_ACCESS_TOKEN`; `hetzner-cloud` needs `HCLOUD_TOKEN` + `HCLOUD_LOCATION`; `digitalocean` needs `DIGITALOCEAN_TOKEN` + `DO_REGION`; `oci-compute` needs `OCI_TENANCY_OCID` + `OCI_COMPARTMENT_OCID` + `OCI_REGION`; `ovh-cloud` needs `OVH_APPLICATION_KEY` + `OVH_APPLICATION_SECRET` + `OVH_CONSUMER_KEY` + `OVH_PROJECT_ID` + `OVH_REGION`; `openstack` needs `OS_AUTH_URL` + `OS_PROJECT_NAME` + `OS_USERNAME` + `OS_PASSWORD` + `OS_REGION_NAME`. See [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) and [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) for the full credential discovery contract and per-cloud image lookup.
 - `--vm-guest-os <auto|macos|linux>`: Guest operating system to target (default: `auto`). On macOS hosts `auto` resolves to `macos` (so Tart wins under `--vm-orchestrator auto`); elsewhere it resolves to `linux`. Set explicitly to bias auto-detection or to select Tart's `tart-linux-arm` variant over the `tart-macos` variant.
 - `--vm-name <NAME>`: Use a specific existing VM instead of creating a temporary one. When omitted, a temporary VM is created and cleaned up after execution.
 
@@ -4727,25 +4727,50 @@ TODO: Use the consistent style used in the rest of the document when describing 
 ### 11) VM Management (`ah vm ...`)
 
 VM management commands for listing and controlling virtual machines across
-all available orchestrator backends (Tart, Lima, QEMU/KVM, Hyper-V) and
+all available orchestrator backends (local: Tart, Lima, QEMU/KVM, Hyper-V;
+cloud: AWS EC2, GCP Compute, Azure VM, OCI Compute, Hetzner Cloud,
+DigitalOcean, OVH Public Cloud, OpenStack — per [SC13]) and
 for driving the **project VM recipe** pipeline that produces Layer-3
 project images.
 
-The `ah vm` subcommand auto-detects available orchestrators based on the
-current platform. Use `--orchestrator` to explicitly select a backend.
-Recipe-driven commands (`build`, `rebuild`, `gc`, `promote`, `inspect`,
-`shell`, `import`, `starting-point`) additionally honour `--backend` to
-override which backend the recipe targets.
+The `ah vm` subcommand auto-detects available local orchestrators based
+on the current platform. Cloud orchestrators are opt-in via the
+`--orchestrator <cloud-id>` flag and require their respective credentials
+in environment variables. Use `--orchestrator` to explicitly select a
+backend. Recipe-driven commands (`build`, `rebuild`, `gc`, `promote`,
+`inspect`, `shell`, `import`, `starting-point`) additionally honour
+`--backend` to override which backend the recipe targets.
 
 GLOBAL FLAGS (apply to every `ah vm` subcommand):
 
-- `--orchestrator <auto|tart|lima|qemu|hyperv>`: Select backend
-  (default: `auto`).
+- `--orchestrator <auto|tart|lima|qemu|hyperv|aws-ec2|gcp-compute|azure-vm|oci-compute|hetzner-cloud|digitalocean|ovh-cloud|openstack>`: Select backend
+  (default: `auto`). Cloud backends (SC13) construct from environment-
+  variable credentials per the
+  [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) credential discovery
+  contract:
+  - `aws-ec2`: `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_REGION`
+    (or `~/.aws/credentials` profile per `AWS_PROFILE`, or EC2 IMDSv2
+    IAM role).
+  - `gcp-compute`: `GOOGLE_CLOUD_PROJECT` + `GCP_ZONE` (and ADC).
+  - `azure-vm`: `AZURE_SUBSCRIPTION_ID` + `AZURE_RESOURCE_GROUP` +
+    `AZURE_LOCATION` + `AZURE_ACCESS_TOKEN`.
+  - `hetzner-cloud`: `HCLOUD_TOKEN` + `HCLOUD_LOCATION`.
+  - `digitalocean`: `DIGITALOCEAN_TOKEN` + `DO_REGION`.
+  - `oci-compute`: `OCI_TENANCY_OCID` + `OCI_COMPARTMENT_OCID` +
+    `OCI_REGION`.
+  - `ovh-cloud`: `OVH_APPLICATION_KEY` + `OVH_APPLICATION_SECRET` +
+    `OVH_CONSUMER_KEY` + `OVH_PROJECT_ID` + `OVH_REGION`.
+  - `openstack`: `OS_AUTH_URL` + `OS_PROJECT_NAME` + `OS_USERNAME` +
+    `OS_PASSWORD` + `OS_REGION_NAME`.
 - `--json`: Emit machine-readable JSON instead of a table.
+
+[SC13]: AH-Server-Consolidation.plan.org
 
 See also: [Project-VM-Recipes.md](Project-VM-Recipes.md),
 [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org),
-[Session-Starting-Points.md](Session-Starting-Points.md).
+[Session-Starting-Points.md](Session-Starting-Points.md),
+[Cloud-VM-Adapters.md](Cloud-VM-Adapters.md),
+[Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md).
 
 #### ah vm list
 

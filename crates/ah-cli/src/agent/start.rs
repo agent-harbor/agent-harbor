@@ -4965,10 +4965,124 @@ impl AgentStartArgs {
                      or --vm-orchestrator lima (macOS)."
                 )
             }
+            // SC13 — cloud VM adapters. Each constructs from env-var
+            // credentials; richer credential discovery (file + IMDS)
+            // is in the per-adapter `CloudCredentials` impl.
+            "aws-ec2" => {
+                use ah_cloud_vm::aws::AwsEc2Orchestrator;
+                let orch = AwsEc2Orchestrator::from_default_chain().map_err(|e| {
+                    anyhow::anyhow!(
+                        "AWS EC2 orchestrator failed to initialize: {}. \
+                         Set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION \
+                         (or use the IMDSv2 IAM role path).",
+                        e
+                    )
+                })?;
+                Ok(Box::new(orch))
+            }
+            "gcp-compute" => {
+                use ah_cloud_vm::gcp::GcpComputeOrchestrator;
+                let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                    .or_else(|_| std::env::var("GCP_PROJECT"))
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "GCP Compute orchestrator requires GOOGLE_CLOUD_PROJECT or GCP_PROJECT"
+                        )
+                    })?;
+                let zone =
+                    std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+                Ok(Box::new(GcpComputeOrchestrator::from_project_zone(
+                    project, zone,
+                )))
+            }
+            "azure-vm" => {
+                use ah_cloud_vm::azure::{AzureVmConfig, AzureVmOrchestrator};
+                let sub = std::env::var("AZURE_SUBSCRIPTION_ID").map_err(|_| {
+                    anyhow::anyhow!("Azure VM orchestrator requires AZURE_SUBSCRIPTION_ID")
+                })?;
+                let rg =
+                    std::env::var("AZURE_RESOURCE_GROUP").unwrap_or_else(|_| "ah-rg".to_string());
+                let loc = std::env::var("AZURE_LOCATION").unwrap_or_else(|_| "eastus".to_string());
+                let mut cfg = AzureVmConfig::new(sub, rg, loc);
+                cfg.bearer_token = std::env::var("AZURE_ACCESS_TOKEN").ok();
+                let orch = AzureVmOrchestrator::new(cfg).map_err(|e| anyhow::anyhow!(e))?;
+                Ok(Box::new(orch))
+            }
+            "hetzner-cloud" => {
+                use ah_cloud_vm::hetzner::HetznerCloudOrchestrator;
+                let tok = std::env::var("HCLOUD_TOKEN").map_err(|_| {
+                    anyhow::anyhow!("Hetzner Cloud orchestrator requires HCLOUD_TOKEN")
+                })?;
+                let loc = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+                Ok(Box::new(HetznerCloudOrchestrator::new(tok, loc)))
+            }
+            "digitalocean" => {
+                use ah_cloud_vm::digitalocean::DigitalOceanOrchestrator;
+                let tok = std::env::var("DIGITALOCEAN_TOKEN")
+                    .or_else(|_| std::env::var("DO_TOKEN"))
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "DigitalOcean orchestrator requires DIGITALOCEAN_TOKEN or DO_TOKEN"
+                        )
+                    })?;
+                let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+                Ok(Box::new(DigitalOceanOrchestrator::new(tok, region)))
+            }
+            "oci-compute" => {
+                use ah_cloud_vm::oci::OciComputeOrchestrator;
+                let tenancy = std::env::var("OCI_TENANCY_OCID")
+                    .map_err(|_| anyhow::anyhow!("OCI orchestrator requires OCI_TENANCY_OCID"))?;
+                let compartment = std::env::var("OCI_COMPARTMENT_OCID").map_err(|_| {
+                    anyhow::anyhow!("OCI orchestrator requires OCI_COMPARTMENT_OCID")
+                })?;
+                let region =
+                    std::env::var("OCI_REGION").unwrap_or_else(|_| "us-ashburn-1".to_string());
+                Ok(Box::new(OciComputeOrchestrator::new(
+                    tenancy,
+                    compartment,
+                    region,
+                )))
+            }
+            "ovh-cloud" => {
+                use ah_cloud_vm::ovh::OvhCloudOrchestrator;
+                let appkey = std::env::var("OVH_APPLICATION_KEY").map_err(|_| {
+                    anyhow::anyhow!("OVH orchestrator requires OVH_APPLICATION_KEY")
+                })?;
+                let appsecret = std::env::var("OVH_APPLICATION_SECRET").map_err(|_| {
+                    anyhow::anyhow!("OVH orchestrator requires OVH_APPLICATION_SECRET")
+                })?;
+                let consumer = std::env::var("OVH_CONSUMER_KEY")
+                    .map_err(|_| anyhow::anyhow!("OVH orchestrator requires OVH_CONSUMER_KEY"))?;
+                let project = std::env::var("OVH_PROJECT_ID")
+                    .map_err(|_| anyhow::anyhow!("OVH orchestrator requires OVH_PROJECT_ID"))?;
+                let region = std::env::var("OVH_REGION").unwrap_or_else(|_| "GRA".to_string());
+                Ok(Box::new(OvhCloudOrchestrator::new(
+                    appkey, appsecret, consumer, project, region,
+                )))
+            }
+            "openstack" => {
+                use ah_cloud_vm::openstack::OpenStackOrchestrator;
+                let auth_url = std::env::var("OS_AUTH_URL")
+                    .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_AUTH_URL"))?;
+                let project = std::env::var("OS_PROJECT_NAME").map_err(|_| {
+                    anyhow::anyhow!("OpenStack orchestrator requires OS_PROJECT_NAME")
+                })?;
+                let username = std::env::var("OS_USERNAME")
+                    .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_USERNAME"))?;
+                let password = std::env::var("OS_PASSWORD")
+                    .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_PASSWORD"))?;
+                let region =
+                    std::env::var("OS_REGION_NAME").unwrap_or_else(|_| "RegionOne".to_string());
+                Ok(Box::new(OpenStackOrchestrator::from_keystone(
+                    auth_url, project, username, password, region,
+                )))
+            }
             other => {
                 anyhow::bail!(
                     "unknown VM orchestrator '{}'. \
-                     Supported: auto, tart, lima, qemu, hyperv, virtualbox",
+                     Supported: auto, tart, lima, qemu, hyperv, virtualbox, \
+                     aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                     digitalocean, ovh-cloud, openstack",
                     other
                 )
             }
