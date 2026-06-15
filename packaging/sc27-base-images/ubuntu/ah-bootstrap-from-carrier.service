@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC27 — Family B systemd unit for the first-boot bootstrap
+# oneshot. Mirrors nix/ah-linux-nixos-base.nix's
+# systemd.services.ah-bootstrap-from-carrier and Family A's
+# packaging/macos/com.agent-harbor.bootstrap.plist.
+
+[Unit]
+Description=Agent Harbor first-boot bootstrap pickup
+Documentation=https://github.com/blocksense-network/agent-harbor
+
+After=cloud-init.target local-fs.target
+Wants=cloud-init.target ah-server-enrollment-agent.service
+Before=ah-server-enrollment-agent.service
+
+# Idempotency: skip if the canonical bootstrap.json already exists.
+ConditionPathExists=!/var/lib/ah/bootstrap.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ah server bootstrap-from-carrier
+RemainAfterExit=yes
+User=root
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ah /var/lib/cloud
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ah-bootstrap
+
+[Install]
+WantedBy=multi-user.target
