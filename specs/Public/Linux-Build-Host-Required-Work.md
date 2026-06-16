@@ -391,6 +391,64 @@ AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli   # exits 0
 
 on a Linux CI runner with the standard nestedvirt budget.
 
+## 9. SC31 — In-VM AgentFS live verification
+
+**Status on macOS dev host (2026-06-16).** All SC31 work landed and
+the per-crate cargo + nextest suites pass (25 tests in
+`crates/ah-cli/src/server/in_vm_local_services.rs` including the four
+SC31 additions). The packaging changes (NixOS module, two Ubuntu
+Dockerfiles, the nix-on-ubuntu hybrid Dockerfile, and the Tart macOS
+image build script) all syntax/eval-check cleanly, but the
+end-to-end live runs need a Linux build host with the prerequisites
+SC29 §3 + §4 lay out.
+
+**What "done" looks like:** with the new base images loaded into the
+SC15 incus harness (`./tests/sc15-incus/run.sh
+--base-family={nixos,ubuntu} devcontainer-direct` or any other
+scenario), an `ah codex --sandbox vm --fs-snapshots agentfs-fuse`
+invocation against an enrolled in-VM session must:
+
+1. **Show `agentfs-daemon` running inside the guest.**
+   `incus exec <guest> -- ps -p $(incus exec <guest> -- pgrep agentfs-daemon)`
+   prints the daemon command line with the
+   `/var/lib/agentfs-daemon/agentfs.sock` socket arg.
+
+2. **Show the AgentFS overlay mount on the agent process.** While
+   the agent is mid-run,
+   `incus exec <guest> -- cat /proc/<pid>/mounts | grep agentfs`
+   shows the FUSE mount at the dispatcher's session-rooted path.
+
+3. **Return an AgentFS branch diff from the host REST.**
+   `curl <host>/api/v1/sessions/<id>/diff` returns the CoW upper
+   layer's diff (the prelaunch git HEAD vs the branch HEAD) instead
+   of the host workspace's git diff.
+
+4. **Fire AgentFS snapshots from the trace-shim `FileWrite` events.**
+   `curl <host>/api/v1/sessions/<id>/recording/events` (or the
+   sidecar `cmdtrace.ahr` file) contains one AHR snapshot record per
+   file the agent wrote, with the label prefix
+   `shim-file-write:<path>:<bytes>` matching the
+   `AgentFsSnapshotTrigger` label format.
+
+**Blockers carried over from SC29 §3 + §4:**
+
+- Building the SC27 Family A image with the new
+  `services.agentfs-daemon` module requires a remote Linux builder
+  (or a Linux build host) per the SC29 §3 commands. The macOS host
+  can `nix eval` the configuration but cannot produce the rootfs.
+- Building the SC27 Family B image requires a populated local APT
+  mirror with the updated `agent-harbor-fs` .deb (which itself
+  needs a Linux build host to produce the static-musl
+  `agentfs-daemon` binary that the `agent-harbor-fs`
+  symlinkJoin bundles).
+- The SC28 Family A devcontainer image (`pkgs.dockerTools.buildLayeredImage`)
+  has the same cross-arch closure constraint as SC27 Family A.
+
+When a contributor lands on a Linux build host, the SC31 verification
+recipe is exactly the four `curl` / `incus exec` commands above
+against any one of the SC15 scenarios with `--base-family` set to a
+flavour whose base image carries the agentfs-daemon bake.
+
 ## See also
 
 - [SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md) — harness whose

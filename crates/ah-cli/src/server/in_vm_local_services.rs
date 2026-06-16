@@ -1865,7 +1865,7 @@ pub struct AgentFsSnapshotTrigger {
 
 impl SnapshotTrigger for AgentFsSnapshotTrigger {
     fn on_file_written(&self, path: &Path, bytes_written: u64) {
-        let label = format!("shim-filewrite:{}:{}", path.display(), bytes_written);
+        let label = format!("shim-file-write:{}:{}", path.display(), bytes_written);
         match self.provider.snapshot_now(&self.workspace, Some(&label)) {
             Ok(snap) => {
                 debug!(
