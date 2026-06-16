@@ -376,29 +376,168 @@ fn probe_trace_shim() -> Option<PathBuf> {
     }
 }
 
-/// SC17: probe the canonical install path for the MITM dev CA cert
-/// baked into the image by `install-ah-mitm-ca.sh` (Linux) or
-/// `build-tart-image.sh` (macOS). Returns the cert path when present
-/// AND the fingerprint marker is present — the matched fingerprint
-/// confirms the trust store actually includes this CA, not an
-/// unrelated cert at the same filename.
+/// SC17 / SC29 (AF 1.3): the outcome of auditing the image-baked MITM
+/// dev CA against the live system trust store before the recorder
+/// activates the in-VM MITM proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MitmActivationDecision {
+    /// The system trust store holds a CA whose SHA-256 matches the
+    /// pinned `ca.fingerprint`; MITM may activate. Carries the public CA
+    /// cert path the recorder advertises as a fallback trust anchor.
+    Activate { ca_cert: PathBuf },
+    /// No MITM CA is baked into the image (`ca.pem` absent). Not an
+    /// error — the recorder degrades to PTY-only recording.
+    NotConfigured,
+    /// A MITM CA is baked in but the audit failed closed: the
+    /// fingerprint marker or the system trust bundle is missing /
+    /// unreadable / malformed, or the trust store does not contain a CA
+    /// matching the pinned fingerprint (a stale or tampered trust store).
+    AuditFailed { reason: String },
+}
+
+/// SC17: probe + audit the canonical install path for the MITM dev CA
+/// cert baked into the image by `install-ah-mitm-ca.sh` (Linux) or
+/// `build-tart-image.sh` (macOS).
 ///
 /// On a clean image bake, the script writes:
 ///
-/// - `/usr/local/share/ah-mitm/ca.pem` — the public CA cert (PEM)
-/// - `/usr/local/share/ah-mitm/ca.fingerprint` — SHA-256 fingerprint
-///   the recorder cross-checks against `/etc/ssl/certs/...` at
-///   startup. Right now we only check existence: a full fingerprint
-///   audit can land in a follow-up once `openssl x509` is plumbed
-///   into the recorder's pre-flight.
-fn probe_mitm_ca() -> Option<PathBuf> {
-    let cert = PathBuf::from("/usr/local/share/ah-mitm/ca.pem");
-    let marker = PathBuf::from("/usr/local/share/ah-mitm/ca.fingerprint");
-    if cert.exists() && marker.exists() {
-        Some(cert)
-    } else {
-        None
+/// - `/usr/local/share/ah-mitm/ca.pem` — the public CA cert (PEM).
+/// - `/usr/local/share/ah-mitm/ca.fingerprint` — the lowercase-hex
+///   SHA-256 fingerprint of the CA cert's DER (colons stripped), pinned
+///   at bake time.
+///
+/// SC29 (AF 1.3): the probe no longer merely confirms both files exist.
+/// It audits the pinned fingerprint against the certificates actually
+/// present in the system trust bundle (`/etc/ssl/certs/ca-certificates.crt`)
+/// so that a stale or tampered trust store fails the audit and the MITM
+/// path stays disabled (fail closed) rather than activating against a
+/// CA the agent's TLS clients do not actually trust.
+fn probe_mitm_ca() -> MitmActivationDecision {
+    audit_mitm_ca(
+        Path::new("/usr/local/share/ah-mitm/ca.pem"),
+        Path::new("/usr/local/share/ah-mitm/ca.fingerprint"),
+        Path::new("/etc/ssl/certs/ca-certificates.crt"),
+    )
+}
+
+/// Audit a baked MITM CA against the system trust bundle. Split out from
+/// [`probe_mitm_ca`] with explicit paths so the failure modes are
+/// unit-testable against tempfiles.
+///
+/// The fingerprint marker holds the lowercase-hex SHA-256 of the CA
+/// certificate's DER (see `install-ah-mitm-ca.sh`); the audit recomputes
+/// that digest over every certificate in the system trust bundle and
+/// requires a match. Any missing/malformed input, or the absence of a
+/// matching cert, returns [`MitmActivationDecision::AuditFailed`] so the
+/// caller fails closed.
+fn audit_mitm_ca(
+    ca_pem: &Path,
+    fingerprint_marker: &Path,
+    system_bundle: &Path,
+) -> MitmActivationDecision {
+    // No CA baked at all → not configured (the common dev-box case).
+    if !ca_pem.exists() {
+        return MitmActivationDecision::NotConfigured;
     }
+
+    let expected = match std::fs::read_to_string(fingerprint_marker) {
+        Ok(raw) => normalize_sha256_fingerprint(&raw),
+        Err(err) => {
+            return MitmActivationDecision::AuditFailed {
+                reason: format!(
+                    "MITM CA fingerprint marker {} is unreadable: {err}",
+                    fingerprint_marker.display()
+                ),
+            };
+        }
+    };
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return MitmActivationDecision::AuditFailed {
+            reason: format!(
+                "MITM CA fingerprint marker {} is not a SHA-256 hex digest",
+                fingerprint_marker.display()
+            ),
+        };
+    }
+
+    let bundle = match std::fs::read_to_string(system_bundle) {
+        Ok(s) => s,
+        Err(err) => {
+            return MitmActivationDecision::AuditFailed {
+                reason: format!(
+                    "system trust bundle {} is unreadable: {err}",
+                    system_bundle.display()
+                ),
+            };
+        }
+    };
+
+    let trust_store_holds_ca = pem_certificate_ders(&bundle)
+        .iter()
+        .any(|der| sha256_hex(der) == expected);
+    if !trust_store_holds_ca {
+        return MitmActivationDecision::AuditFailed {
+            reason: format!(
+                "system trust bundle {} contains no CA matching the pinned \
+                 fingerprint {}… — stale or tampered trust store; MITM disabled",
+                system_bundle.display(),
+                &expected[..16]
+            ),
+        };
+    }
+
+    MitmActivationDecision::Activate {
+        ca_cert: ca_pem.to_path_buf(),
+    }
+}
+
+/// Normalize an openssl-style fingerprint (`AB:CD:…`, upper-case,
+/// colon-separated) or a bare hex string into lowercase hex with no
+/// separators or surrounding whitespace.
+fn normalize_sha256_fingerprint(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Extract the DER bytes of every `CERTIFICATE` PEM block in `pem`.
+/// Malformed base64 blocks are skipped rather than aborting the scan.
+fn pem_certificate_ders(pem: &str) -> Vec<Vec<u8>> {
+    let mut ders = Vec::new();
+    let mut body = String::new();
+    let mut in_cert = false;
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_cert = true;
+            body.clear();
+        } else if trimmed == "-----END CERTIFICATE-----" {
+            if in_cert {
+                if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body.as_bytes()) {
+                    ders.push(der);
+                }
+            }
+            in_cert = false;
+            body.clear();
+        } else if in_cert {
+            body.push_str(trimmed);
+        }
+    }
+    ders
+}
+
+/// Lowercase-hex SHA-256 of `bytes` (matches `openssl x509 -fingerprint
+/// -sha256` over a certificate's DER).
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// SC17: allocate an ephemeral localhost port for the in-VM MITM
@@ -658,15 +797,12 @@ impl LocalServices for InVmLocalServices {
             }
         };
 
-        // Tiny parser: split on `diff --git` boundaries to count
-        // files and `+` / `-` lines (skip the +++ / --- header
-        // lines).  Per-file structured entries are intentionally not
-        // synthesized here — the REST handler renders the whole
-        // unified diff verbatim, which the existing CLI / web UI
-        // consume directly.  TODO(SC9-followup): emit
-        // `SnapshotDiffFileStat` shaped entries so
-        // `GET /api/v1/sessions/{id}/files` can paginate.
+        // Split on `diff --git` boundaries for the scalar totals, and
+        // (SC29 AF 5.2) synthesize per-file `SnapshotDiffFileStat`-shaped
+        // entries so `GET /api/v1/sessions/{id}/files` can paginate
+        // without the server re-parsing the unified diff.
         let (files_changed, lines_added, lines_removed) = summarize_unified_diff(&diff_text);
+        let files = parse_unified_diff_files(&diff_text);
 
         Ok(SessionDiffPayload {
             session_id: session_id.to_string(),
@@ -677,7 +813,7 @@ impl LocalServices for InVmLocalServices {
             files_changed,
             lines_added,
             lines_removed,
-            files: Vec::new(),
+            files,
         })
     }
 
@@ -910,6 +1046,7 @@ impl LocalServices for InVmLocalServices {
             (diff, stat, String::new())
         };
         let (files_changed, lines_added, lines_removed) = summarize_unified_diff(&diff);
+        let files = parse_unified_diff_files(&diff);
         Ok(BranchDiffPayload {
             branch_id: branch_id.to_string(),
             from_snapshot_id: from_id,
@@ -919,7 +1056,7 @@ impl LocalServices for InVmLocalServices {
             files_changed,
             lines_added,
             lines_removed,
-            files: Vec::new(),
+            files,
         })
     }
 
@@ -1160,26 +1297,48 @@ impl LocalServices for InVmLocalServices {
         // degrades to PTY-only recording with a structured log line:
         // the host UI's snapshot indicator still works; only the
         // LlmRequest / CommandExecuted AHR events are missing.
-        let mitm_ca_cert = probe_mitm_ca();
+        let mitm_decision = probe_mitm_ca();
+        let mitm_ca_cert: Option<PathBuf> = match &mitm_decision {
+            MitmActivationDecision::Activate { ca_cert } => Some(ca_cert.clone()),
+            _ => None,
+        };
         let trace_shim_path = probe_trace_shim();
-        let mitm_proxy_listen: Option<SocketAddr> = if mitm_ca_cert.is_some() {
-            // The actual env-var set (provider base URLs + per-
-            // session CA path overrides) is built inside
-            // `spawn_session_mitm_proxy` against the FRESH CA the
-            // proxy generates per session. The baked CA stays in
-            // /etc/ssl/certs/... as a system-trust-store fallback;
-            // the per-session env vars cover the Node / Codex /
-            // curl clients that bypass the system store.
-            Some(allocate_mitm_proxy_addr())
-        } else {
-            warn!(
-                component = "in-vm-local-services",
-                session_id = %session_id,
-                "SC17: image trust store is missing the MITM CA marker; \
-                 skipping MITM proxy injection. The recorder will run \
-                 PTY-only — LlmRequest AHR events will not be captured."
-            );
-            None
+        let mitm_proxy_listen: Option<SocketAddr> = match &mitm_decision {
+            MitmActivationDecision::Activate { .. } => {
+                // The actual env-var set (provider base URLs + per-
+                // session CA path overrides) is built inside
+                // `spawn_session_mitm_proxy` against the FRESH CA the
+                // proxy generates per session. The baked CA stays in
+                // /etc/ssl/certs/... as a system-trust-store fallback;
+                // the per-session env vars cover the Node / Codex /
+                // curl clients that bypass the system store.
+                Some(allocate_mitm_proxy_addr())
+            }
+            MitmActivationDecision::NotConfigured => {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    "SC17: image trust store is missing the MITM CA marker; \
+                     skipping MITM proxy injection. The recorder will run \
+                     PTY-only — LlmRequest AHR events will not be captured."
+                );
+                None
+            }
+            MitmActivationDecision::AuditFailed { reason } => {
+                // SC29 (AF 1.3): fail closed. A baked CA exists but the
+                // pinned fingerprint does not match the live trust store
+                // (or an input is malformed) — activating MITM here would
+                // present a CA the agent's TLS clients do not trust, or
+                // worse trust a tampered CA. Stay PTY-only and surface why.
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    reason = %reason,
+                    "SC29 (AF 1.3): MITM CA audit failed; failing closed and \
+                     skipping MITM proxy injection (PTY-only recording)."
+                );
+                None
+            }
         };
         let _ = default_mitm_proxy_env; // kept for the dispatcher's import set; the
         // canonical env-var construction now lives in
@@ -2162,6 +2321,125 @@ fn summarize_unified_diff(diff: &str) -> (u32, u32, u32) {
     (files_changed, lines_added, lines_removed)
 }
 
+/// SC29 (AF 5.2): parse a unified `git diff` into per-file structured
+/// entries shaped like the REST contract's `SnapshotDiffFileStat`
+/// (camelCase JSON: `path`, `oldPath`, `status`, `linesAdded`,
+/// `linesRemoved`, `binary`). The server forwards these opaque values
+/// into `SessionDiffResponse.files` without re-parsing, so they must
+/// match that struct's field names.
+///
+/// `status` is one of `added`, `deleted`, `renamed`, or `modified`,
+/// derived from the `new file` / `deleted file` / `rename` markers and
+/// the `--- /dev/null` / `+++ /dev/null` sentinels. Binary files report
+/// zero added/removed lines (git emits no `+`/`-` hunks for them).
+fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
+    fn strip_ab(p: &str) -> String {
+        p.strip_prefix("a/")
+            .or_else(|| p.strip_prefix("b/"))
+            .unwrap_or(p)
+            .to_string()
+    }
+    fn header_paths(header: &str) -> Option<(String, String)> {
+        let rest = header.strip_prefix("diff --git ")?;
+        let idx = rest.find(" b/")?;
+        let a = rest[..idx].trim();
+        let b = rest[idx + 1..].trim();
+        Some((strip_ab(a), strip_ab(b)))
+    }
+
+    let lines: Vec<&str> = diff.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with("diff --git ") {
+            i += 1;
+            continue;
+        }
+        let (mut a_path, mut b_path) = match header_paths(lines[i]) {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        };
+        i += 1;
+        let (mut new_file, mut deleted, mut binary, mut rename) = (false, false, false, false);
+        let (mut added, mut removed) = (0usize, 0usize);
+        while i < lines.len() && !lines[i].starts_with("diff --git ") {
+            let l = lines[i];
+            if l.starts_with("new file mode") {
+                new_file = true;
+            } else if l.starts_with("deleted file mode") {
+                deleted = true;
+            } else if let Some(r) = l.strip_prefix("rename from ") {
+                a_path = Some(r.trim().to_string());
+                rename = true;
+            } else if let Some(r) = l.strip_prefix("rename to ") {
+                b_path = Some(r.trim().to_string());
+                rename = true;
+            } else if l.starts_with("Binary files ") {
+                binary = true;
+            } else if let Some(p) = l.strip_prefix("--- ") {
+                let p = p.trim();
+                if p == "/dev/null" {
+                    new_file = true;
+                } else {
+                    a_path = Some(strip_ab(p));
+                }
+            } else if let Some(p) = l.strip_prefix("+++ ") {
+                let p = p.trim();
+                if p == "/dev/null" {
+                    deleted = true;
+                } else {
+                    b_path = Some(strip_ab(p));
+                }
+            } else if l.starts_with("@@") {
+                // hunk header — not a content line
+            } else if l.starts_with('+') {
+                added += 1;
+            } else if l.starts_with('-') {
+                removed += 1;
+            }
+            i += 1;
+        }
+
+        let status = if rename {
+            "renamed"
+        } else if new_file {
+            "added"
+        } else if deleted {
+            "deleted"
+        } else {
+            "modified"
+        };
+        // Deleted files key on their former path; everything else on the
+        // post-image path.
+        let path = if deleted {
+            a_path.clone().or_else(|| b_path.clone())
+        } else {
+            b_path.clone().or_else(|| a_path.clone())
+        }
+        .unwrap_or_default();
+        let old_path = if rename {
+            a_path
+                .clone()
+                .filter(|a| Some(a.as_str()) != b_path.as_deref())
+        } else {
+            None
+        };
+        if binary {
+            added = 0;
+            removed = 0;
+        }
+        out.push(serde_json::json!({
+            "path": path,
+            "oldPath": old_path,
+            "status": status,
+            "linesAdded": added,
+            "linesRemoved": removed,
+            "binary": binary,
+        }));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2238,18 +2516,181 @@ mod tests {
         let _ = probe_trace_shim();
     }
 
-    /// SC17: `probe_mitm_ca` is best-effort. Same shape as above —
-    /// we just assert it returns `None` or a valid path without
-    /// panicking on a dev box.
+    /// SC17: `probe_mitm_ca` is best-effort. On a dev box with no
+    /// `/usr/local/share/ah-mitm/ca.pem` it returns `NotConfigured`; on
+    /// a baked image it audits the trust store. Only a panic is a bug.
     #[test]
     fn probe_mitm_ca_does_not_panic() {
-        let result = probe_mitm_ca();
-        // On a dev box with no /usr/local/share/ah-mitm/, this MUST
-        // be None. On a baked image, this is Some(/usr/local/...).
-        // Either is correct; only a panic would indicate a bug.
-        if let Some(path) = result {
-            assert!(path.starts_with("/usr/local/share/ah-mitm"));
+        let decision = probe_mitm_ca();
+        if let MitmActivationDecision::Activate { ca_cert } = decision {
+            assert!(ca_cert.starts_with("/usr/local/share/ah-mitm"));
         }
+    }
+
+    // SC29 (AF 1.3): `audit_mitm_ca` failure modes. A synthetic
+    // "certificate" is any base64-wrapped byte blob — the audit hashes
+    // the decoded DER, so a real X.509 is unnecessary to exercise the
+    // fingerprint-match contract.
+    fn pem_block(der: &[u8]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+    }
+
+    #[test]
+    fn audit_mitm_ca_activates_when_trust_store_holds_pinned_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let der = b"synthetic-ah-mitm-ca-der-bytes";
+        let ca_pem = dir.path().join("ca.pem");
+        let marker = dir.path().join("ca.fingerprint");
+        let bundle = dir.path().join("ca-certificates.crt");
+        std::fs::write(&ca_pem, pem_block(der)).unwrap();
+        std::fs::write(&marker, sha256_hex(der)).unwrap();
+        // Bundle holds an unrelated CA plus the pinned one.
+        std::fs::write(
+            &bundle,
+            format!("{}{}", pem_block(b"some-other-system-ca"), pem_block(der)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            audit_mitm_ca(&ca_pem, &marker, &bundle),
+            MitmActivationDecision::Activate { ca_cert: ca_pem.clone() }
+        );
+    }
+
+    #[test]
+    fn audit_mitm_ca_not_configured_when_no_ca_baked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_pem = dir.path().join("ca.pem"); // absent
+        let marker = dir.path().join("ca.fingerprint");
+        let bundle = dir.path().join("ca-certificates.crt");
+        assert_eq!(
+            audit_mitm_ca(&ca_pem, &marker, &bundle),
+            MitmActivationDecision::NotConfigured
+        );
+    }
+
+    #[test]
+    fn audit_mitm_ca_fails_closed_on_missing_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let der = b"der";
+        let ca_pem = dir.path().join("ca.pem");
+        let marker = dir.path().join("ca.fingerprint"); // absent
+        let bundle = dir.path().join("ca-certificates.crt");
+        std::fs::write(&ca_pem, pem_block(der)).unwrap();
+        std::fs::write(&bundle, pem_block(der)).unwrap();
+        assert!(matches!(
+            audit_mitm_ca(&ca_pem, &marker, &bundle),
+            MitmActivationDecision::AuditFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn audit_mitm_ca_fails_closed_on_missing_system_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let der = b"der";
+        let ca_pem = dir.path().join("ca.pem");
+        let marker = dir.path().join("ca.fingerprint");
+        let bundle = dir.path().join("ca-certificates.crt"); // absent
+        std::fs::write(&ca_pem, pem_block(der)).unwrap();
+        std::fs::write(&marker, sha256_hex(der)).unwrap();
+        assert!(matches!(
+            audit_mitm_ca(&ca_pem, &marker, &bundle),
+            MitmActivationDecision::AuditFailed { .. }
+        ));
+    }
+
+    // SC29 (AF 5.2): unified-diff → per-file structured entries.
+    #[test]
+    fn parse_unified_diff_files_classifies_add_modify_delete_rename_binary() {
+        let diff = "\
+diff --git a/added.txt b/added.txt
+new file mode 100644
+index 0000000..e69de29
+--- /dev/null
++++ b/added.txt
+@@ -0,0 +1,2 @@
++line one
++line two
+diff --git a/mod.rs b/mod.rs
+index 111..222 100644
+--- a/mod.rs
++++ b/mod.rs
+@@ -1,3 +1,3 @@
+ ctx
+-old line
++new line
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+index 333..0000000
+--- a/gone.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-was here
+diff --git a/old/name.rs b/new/name.rs
+similarity index 92%
+rename from old/name.rs
+rename to new/name.rs
+index 444..555 100644
+--- a/old/name.rs
++++ b/new/name.rs
+@@ -1 +1 @@
+-a
++b
+diff --git a/logo.png b/logo.png
+index 666..777 100644
+Binary files a/logo.png and b/logo.png differ
+";
+        let files = parse_unified_diff_files(diff);
+        assert_eq!(files.len(), 5, "five files in the diff");
+
+        let by_path = |p: &str| files.iter().find(|f| f["path"] == p).unwrap().clone();
+
+        let added = by_path("added.txt");
+        assert_eq!(added["status"], "added");
+        assert_eq!(added["linesAdded"], 2);
+        assert_eq!(added["linesRemoved"], 0);
+        assert_eq!(added["binary"], false);
+
+        let modified = by_path("mod.rs");
+        assert_eq!(modified["status"], "modified");
+        assert_eq!(modified["linesAdded"], 1);
+        assert_eq!(modified["linesRemoved"], 1);
+
+        let deleted = by_path("gone.txt");
+        assert_eq!(deleted["status"], "deleted");
+        assert_eq!(deleted["linesRemoved"], 1);
+
+        let renamed = by_path("new/name.rs");
+        assert_eq!(renamed["status"], "renamed");
+        assert_eq!(renamed["oldPath"], "old/name.rs");
+
+        let binary = by_path("logo.png");
+        assert_eq!(binary["binary"], true);
+        assert_eq!(binary["linesAdded"], 0);
+        assert_eq!(binary["linesRemoved"], 0);
+    }
+
+    #[test]
+    fn parse_unified_diff_files_empty_for_empty_diff() {
+        assert!(parse_unified_diff_files("").is_empty());
+    }
+
+    #[test]
+    fn audit_mitm_ca_fails_closed_on_fingerprint_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_pem = dir.path().join("ca.pem");
+        let marker = dir.path().join("ca.fingerprint");
+        let bundle = dir.path().join("ca-certificates.crt");
+        std::fs::write(&ca_pem, pem_block(b"the-real-ca")).unwrap();
+        // Marker pins the real CA's fingerprint…
+        std::fs::write(&marker, sha256_hex(b"the-real-ca")).unwrap();
+        // …but the trust store only holds a DIFFERENT (tampered) cert.
+        std::fs::write(&bundle, pem_block(b"a-tampered-substitute-ca")).unwrap();
+        assert!(matches!(
+            audit_mitm_ca(&ca_pem, &marker, &bundle),
+            MitmActivationDecision::AuditFailed { .. }
+        ));
     }
 
     /// SC17: the env var helper integrates with the recorder's
