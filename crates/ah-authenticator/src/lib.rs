@@ -31,9 +31,12 @@
 //!   (<https://www.rfc-editor.org/rfc/rfc6238>) from a seed stored as a
 //!   high-tier vault secret. Fully automatic.
 //! - [`WebAuthnVaultAuthenticator`] — performs a WebAuthn assertion using a
-//!   stored / hardware passkey. Driven through a [`WebAuthnAssertionSigner`]
-//!   double in tests; the genuine assertion needs a hardware/software
-//!   authenticator.
+//!   stored passkey. The production path
+//!   ([`WebAuthnVaultAuthenticator::production`]) installs the default
+//!   [`SoftTokenAssertionSigner`], a genuine, relying-party-verifiable ES256
+//!   (P-256) software authenticator (M16); a hardware CTAP2 transport is a
+//!   drop-in swap behind the same [`WebAuthnAssertionSigner`] trait. Unit tests
+//!   inject a deterministic double via [`WebAuthnVaultAuthenticator::new`].
 //!
 //! # Factor-co-location mitigations
 //!
@@ -53,6 +56,7 @@ mod human;
 mod policy;
 mod totp;
 mod webauthn;
+mod webauthn_soft;
 
 pub use audit::{AuditEvent, AuditSink, NullAuditSink, RecordingAuditSink, SecretTier};
 pub use error::AuthenticatorError;
@@ -63,3 +67,6 @@ pub use human::HumanAttentionAuthenticator;
 pub use policy::{AuthenticatorRegistry, TrustLevel};
 pub use totp::{TotpAlgorithm, TotpParams, TotpVaultAuthenticator, TwoFactorSeedStore};
 pub use webauthn::{WebAuthnAssertion, WebAuthnAssertionSigner, WebAuthnVaultAuthenticator};
+pub use webauthn_soft::{
+    SoftTokenAssertionSigner, SoftTokenCredential, default_production_signer, default_rp_id,
+};
