@@ -134,6 +134,8 @@ members = [
   "crates/ah-rest-client-mock",
   "crates/ah-rest-mock-client",
   "crates/ah-rest-server",
+  # Unified RunningAgent trait (SC32) — abstracts ACP/PTY/Remote backends
+  "crates/ah-running-agent",
   "crates/ah-sandbox",
   # Windows sandbox interpose DLL (cdylib)
   "crates/ah-sandbox-interpose-shim",
@@ -359,6 +361,7 @@ ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }
 ah-rest-mock-client = { path = "./crates/ah-rest-mock-client" }
 ah-rest-server = { path = "./crates/ah-rest-server" }
+ah-running-agent = { path = "./crates/ah-running-agent" }
 ah-sandbox = { path = "./crates/ah-sandbox" }
 ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
 ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
