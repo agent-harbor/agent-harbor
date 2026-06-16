@@ -45,6 +45,7 @@ FROM ${BASE_IMAGE}
 #   to bootstrap before `nix develop` itself is available.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    fuse3 \
     git \
     sudo \
     tini \
