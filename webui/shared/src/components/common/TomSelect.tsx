@@ -133,8 +133,31 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
     tomSelectInstance?.destroy();
   });
 
+  // Derive an aria-label that exposes the currently selected value to
+  // screen readers, falling back to the placeholder when nothing is
+  // selected. TomSelect 2 puts role=combobox + aria-haspopup + the
+  // dynamic aria-expanded on `focus_node` (the inner input it creates),
+  // not on this outer wrapper. The wrapper is a layout container that
+  // tests use as the data-testid anchor, so we surface the
+  // user-meaningful state — selection text + keyboard hint — at that
+  // level so SR users hitting the wrapper hear something useful even
+  // before they descend into the combobox child.
+  const ariaLabel = () => {
+    const sel = props.selectedItem;
+    const base = props.placeholder || 'Select';
+    if (sel) {
+      return `${base}: ${props.getDisplayText(sel)}`;
+    }
+    return base;
+  };
+
   return (
-    <div class={props.class} data-testid={props.testId}>
+    <div
+      class={props.class}
+      data-testid={props.testId}
+      aria-label={ariaLabel()}
+      title="Type to filter, arrow keys to navigate, Enter to select, Esc to close"
+    >
       <select ref={selectRef} id={props.id} class="tom-select-input" aria-label={props.placeholder}>
         <option value="">{props.placeholder || 'Select...'}</option>
         <For each={props.items}>

@@ -7,7 +7,7 @@ import { Router } from '@solidjs/router';
 import { FileRoutes } from '@solidjs/start/router';
 import { MetaProvider, Title, Meta } from '@solidjs/meta';
 import { isServer, getRequestEvent } from 'solid-js/web';
-import { Suspense } from 'solid-js';
+import { Suspense, onMount } from 'solid-js';
 
 import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -27,6 +27,21 @@ export default function App() {
       initialUrl = event.request.url;
     }
   }
+
+  // Hydration marker for E2E tests: SSR ships interactive-looking HTML
+  // for cards/buttons but their click handlers only attach once Solid
+  // finishes client hydration. Playwright tests that race the click
+  // against hydration (waiting only for selector visibility, which the
+  // SSR HTML satisfies immediately) get silent click misses. This
+  // marker lets tests wait until `document.body.dataset.hydrated`
+  // flips to `"true"`, after which Solid's delegated handlers are in
+  // place. See webui/e2e-tests/test-helpers/mock-server.ts
+  // `gotoWithMockData` for the consumer.
+  onMount(() => {
+    if (typeof document !== 'undefined') {
+      document.body.dataset['hydrated'] = 'true';
+    }
+  });
 
   return (
     <MetaProvider>

@@ -628,6 +628,18 @@ export class TestContext {
           state: 'visible',
           timeout: 8000,
         });
+        // Wait for Solid client hydration BEFORE returning. The SSR-emitted
+        // HTML satisfies the visibility selector immediately on
+        // domcontentloaded, but interactive elements (buttons, TomSelect
+        // widgets) have no click handlers attached until Solid hydrates.
+        // app.tsx flips `document.body.dataset.hydrated` to "true" inside
+        // its onMount, so we use that as the readiness gate. Without this
+        // wait, tests that click immediately after navigation get silent
+        // click misses (the :active visual state fires but the handler
+        // never runs).
+        await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
+          timeout: 8000,
+        });
         return; // Data loaded successfully
       } catch {
         if (attempt === maxRetries) {

@@ -204,12 +204,28 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     });
   });
 
-  const stopSession = async (sessionId: string) => {
-    if (!store()) return;
+  // Resolve the LiveStore for action handlers.
+  //
+  // The `store()` signal starts as `undefined` and is populated in
+  // `onMount` after `getLiveStore()` resolves. The session card renders
+  // before `onMount` completes (it uses SSR-provided sessions), so the
+  // user can click Stop / Cancel while `store()` is still undefined.
+  // Previously these handlers had `if (!store()) return;` which silently
+  // swallowed the click — leaving no feedback, no toast, and a confusing
+  // dead button. We instead await `getLiveStore()` (the same singleton
+  // `onMount` calls) so the first click during the init window just
+  // queues behind it. If init throws, the caller's catch surfaces the
+  // standard error toast.
+  const resolveStore = async () => {
+    const s = store();
+    if (s) return s;
+    return await getLiveStore();
+  };
 
+  const stopSession = async (sessionId: string) => {
     try {
-      // Use LiveStore's stopSession method
-      await Effect.runPromise(store()!.stopSession(sessionId));
+      const s = await resolveStore();
+      await Effect.runPromise(s.stopSession(sessionId));
       // Trigger recomputation of derived state
       setRefreshTrigger(prev => prev + 1);
     } catch (error) {
@@ -219,15 +235,13 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   };
 
   const cancelSession = (sessionId: string) => {
-    if (!store()) return;
-
     addToastWithActions('warning', 'Cancel session?', [
       {
         label: 'Cancel Session',
         onClick: async () => {
           try {
-            // Use LiveStore's cancelSession method
-            await Effect.runPromise(store()!.cancelSession(sessionId));
+            const s = await resolveStore();
+            await Effect.runPromise(s.cancelSession(sessionId));
             // Trigger recomputation of derived state
             setRefreshTrigger(prev => prev + 1);
             addToast('success', 'Session cancelled successfully');
