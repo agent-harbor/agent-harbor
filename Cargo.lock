@@ -1450,6 +1450,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
+ "ah-vault-sync-client",
  "anyhow",
  "async-trait",
  "chrono",

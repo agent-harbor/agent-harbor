@@ -38,7 +38,7 @@ use anyhow::{Result, bail};
 #[cfg(unix)]
 use chrono::Utc;
 #[cfg(unix)]
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(unix)]
 use super::serve::{
@@ -831,6 +831,32 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         })
     });
 
+    // M14: start the background credential-sync driver for an enrolled,
+    // logged-in host. The driver runs `ah-vault-sync-client`'s `run_interval`
+    // on a config-driven interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon
+    // knob, default 5 min), building a `VaultSyncClient` from the bearer token
+    // `ah login` stored for the daemon's configured platform server. It is
+    // gated on session+vault presence: a host with no platform session or no
+    // initialized vault simply does not start the driver (no error). The
+    // returned handle is shut down cleanly below alongside the other tasks.
+    let vault_sync_handle = match remote_server.as_deref() {
+        Some(server) if server.starts_with("http://") || server.starts_with("https://") => {
+            match ah_credentials::CredentialsConfig::default().storage_dir() {
+                Ok(credentials_dir) => {
+                    crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, server)
+                }
+                Err(err) => {
+                    warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
+                    None
+                }
+            }
+        }
+        _ => {
+            debug!("no http(s) platform server configured; background credential sync disabled");
+            None
+        }
+    };
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all UDS bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
@@ -867,6 +893,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             Ok(())
         }
     };
+
+    // M14: stop the background credential-sync driver cleanly so its in-flight
+    // pass finishes (or is cancelled at the next tick boundary) before the
+    // daemon exits.
+    if let Some(handle) = vault_sync_handle {
+        let passes = handle.shutdown().await;
+        debug!(
+            passes,
+            "background credential sync driver stopped on daemon exit"
+        );
+    }
 
     if let Some(uploader) = shutdown_uploader.take() {
         uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;
