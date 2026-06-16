@@ -417,6 +417,193 @@ will produce an MSI that installs `ah.exe`, `agentfs-daemon.exe`,
 WinFsp prereq, and the Windows SCM service unit driven by
 `WindowsScmActivator` (§4.14).
 
+## 1.5 User-facing editor integrations
+
+The `ide-plugins/` tree ships three first-party editor extensions
+that surface Agent Harbor inside the user's editor. None of them
+embed AH logic locally — they discover the host's `ah` daemon,
+talk to it over the REST + SSE surface (§3.1.1, §12.1), and render
+the shared `webui/shared/` ViewModels into editor-native UI
+(sidebars, panels, sessions). The shared ViewModels live at
+`webui/shared/src/viewmodel/` and are consumed by all three
+plugins.
+
+The umbrella spec is
+[`specs/Public/Editor-Support/Editor-Support.md`](../specs/Public/Editor-Support/Editor-Support.md);
+each editor has its own PRD listed below.
+
+### 1.5.1 `ide-plugins/vscode/` — VS Code / Cursor / Windsurf / VSCodium extension
+
+TypeScript extension built with Vite. Source:
+`ide-plugins/vscode/src/` (entry point `extension.ts`); manifest
+at `ide-plugins/vscode/package.json`.
+
+Activation events (`package.json::activationEvents`):
+`onStartupFinished`, `onUri`, `onCommand:agentHarbor.daemon.showDiagnostics`,
+`onCommand:agentHarbor.openDocumentation`, `onCommand:agentHarbor.uri.open`,
+`onCommand:agentHarbor.sidebar.focus`, `onFileSystem:agentfs`,
+`onView:agentHarbor.sidebar`.
+
+Contributions (`package.json::contributes`):
+
+- `viewsContainers.activitybar`: an `agentHarbor` activity-bar
+  container with the Agent Harbor icon.
+- `views.agentHarbor`: a `webview` sidebar view
+  (`agentHarbor.sidebar`).
+- `chatSessions`: registers the `agent-harbor` chat-session
+  provider type (gated by `agentHarbor.sidebar.surface ∈ {chat-sessions, both}`
+  and the proposed `chatSessionsProvider` API).
+- Commands: `Show Daemon Diagnostics`, `Open Documentation`,
+  `Focus Sidebar`, `Open URI`, `Open Terminal in Focused Task`,
+  `Scope to Focused Task`.
+- A `capabilities.virtualWorkspaces` declaration for the
+  `agentfs://` virtual workspace mode.
+
+Key modules in `ide-plugins/vscode/src/`:
+
+- `daemon-discovery.ts` — finds the running `ah` daemon via the
+  `webui.pid` file (and falls back to `ah webui --background`
+  auto-start when `agentHarbor.autoStartDaemon` is enabled).
+- `daemon-client.ts` — typed REST + SSE bridge backed by
+  `@agent-harbor/rest-client` and `@agent-harbor/sse-client`
+  (from `js-libs/`).
+- `webview-host.ts` (`AgentHarborSidebarProvider`) — hosts the
+  SolidJS webview that imports `@agent-harbor/webui-shared`
+  components directly.
+- `chat-sessions.ts` (`AgentHarborChatSessionsController`) — the
+  Agent HQ chat-sessions surface.
+- `agentfs.ts` (`AgentFsController`) — the `agentfs://`
+  `FileSystemProvider`.
+- `scm.ts` (`AgentHarborScmController`) — per-task SCM
+  integration.
+- `uri-handler.ts` (`AgentHarborUriHandler`) — `vscode://agent-harbor/…`
+  deep links.
+- `window-broker.ts` (`EditorWindowBroker`) — implements the
+  `agentHarbor.workspaceMode` modes (`window-per-task`,
+  `multi-root-worktrees`, `protocol-branch-workspace`).
+- `workspace-folders.ts` (`WorkspaceFoldersVM`) — the workspace-
+  folders ViewModel binding.
+- `sidebar-focus.ts` — the focus-sidebar command sequence.
+- `webview/` — the SolidJS webview app entry
+  (`index.tsx` + `api-bridge.ts` + `share-task.ts`).
+
+AHR events the extension consumes (via the SSE stream): task
+lifecycle (`task.*`), agent activity (`activity.*`), feedback
+requests, and the session-listing diff for the sidebar.
+
+User-facing surfaces: Activity-Bar entry, sidebar webview,
+focus-task command palette items, `agentfs://` virtual-workspace
+support, and the Agent HQ chat-sessions surface when enabled.
+
+Tested with WDIO + `wdio-vscode-service` (the only platform that
+can drive VS Code's nested webview iframes); see
+`ide-plugins/vscode/test/wdio/` and the test scripts in
+`package.json::scripts` (`test:wdio:*`).
+
+Spec.
+[`specs/Public/Editor-Support/VS-Code-Extension-PRD.md`](../specs/Public/Editor-Support/VS-Code-Extension-PRD.md).
+
+### 1.5.2 `ide-plugins/emacs/` — GNU Emacs 29+ package
+
+Elisp package `agent-harbor.el` (`Package-Requires: ((emacs
+"29.1"))`). Top-level entry: `agent-harbor.el` requires the
+sibling modules and exposes `;;;###autoload` entry points
+`agent-harbor` (open the side window), `agent-harbor-daemon-…`,
+`agent-harbor-branchfs-…`, `agent-harbor-mux-…`,
+`agent-harbor-scm-…`, `agent-harbor-workspace-…`, and the URI
+handlers `agent-harbor-uri-open` / `agent-harbor-uri-handle-arg`.
+
+Module layout (`ide-plugins/emacs/*.el`):
+
+- `agent-harbor-daemon.el` — daemon discovery + state machine
+  (`disconnected` / `starting` / `connected`).
+- `agent-harbor-rest.el` — typed REST client.
+- `agent-harbor-sse.el` — SSE stream subscription.
+- `agent-harbor-events.el` — event dispatcher to consumers.
+- `agent-harbor-models.el` — mirrored shared ViewModel data
+  (`cl-defstruct`s).
+- `agent-harbor-sidebar.el` — the side-window UI.
+- `agent-harbor-timeline.el` — activity-card timeline view.
+- `agent-harbor-task-entry.el` — new-task entry view.
+- `agent-harbor-reply.el` — feedback-reply view.
+- `agent-harbor-mux.el` — terminal-multiplexer integration
+  (paired with §4.5 `EmacsMultiplexer`).
+- `agent-harbor-scm.el` — per-task SCM integration (Magit-aware).
+- `agent-harbor-branchfs.el` — BranchFS path handling.
+- `agent-harbor-workspace.el` — workspace + sandbox indicator.
+- `agent-harbor-uri.el` — URI-scheme handler.
+- `agent-harbor-voice.el` — voice-input integration.
+- `agent-harbor-faces.el` — header-line faces.
+
+Distribution adapters:
+
+- `ide-plugins/emacs/doom/modules/tools/agent-harbor/` — Doom
+  Emacs module.
+- `ide-plugins/emacs/spacemacs/layers/agent-harbor/` — Spacemacs
+  layer.
+
+Tests under `ide-plugins/emacs/tests/` (E2E, timeline, models,
+task-entry/reply, workspace).
+
+User-facing surfaces: `*Agent Harbor*` side window with header-
+line connection indicator, `C-c h` prefix keymap, Magit-aware
+SCM integration, sandbox indicator on workspace buffers.
+
+Spec.
+[`specs/Public/Editor-Support/Emacs-Extension-PRD.md`](../specs/Public/Editor-Support/Emacs-Extension-PRD.md).
+
+### 1.5.3 `ide-plugins/nvim/` — Neovim 0.10+ plugin (+ Vim 9 shim)
+
+Lua-first plugin with a Vim 9 fallback shim. Layout:
+
+- `ide-plugins/nvim/plugin/agent_harbor.vim` — Vim 9 entry stub
+  (registers `:AgentHarbor*` commands, `agent-harbor://` autocmds,
+  and short-circuits when Neovim is detected so the Lua side
+  takes over).
+- `ide-plugins/nvim/autoload/agent_harbor.vim` — Vim 9 autoload
+  implementations called by the user-commands above.
+- `ide-plugins/nvim/ftplugin/agent-harbor.lua` — filetype
+  registration for `agent-harbor://` buffers.
+- `ide-plugins/nvim/lua/agent-harbor/init.lua` — main module;
+  `require`s the sibling Lua modules and exposes `setup()`,
+  `statusline()`, and the command implementations.
+
+Lua module layout (`ide-plugins/nvim/lua/agent-harbor/`):
+
+- `config.lua` — user configuration + defaults.
+- `daemon.lua` — daemon discovery + state.
+- `rest.lua` — REST client.
+- `sse.lua` — SSE subscription.
+- `events.lua` — event dispatcher.
+- `panel.lua` — the side panel.
+- `timeline.lua` — activity-card timeline.
+- `accordion.lua` — collapsible card rendering.
+- `task-entry.lua` — new-task entry view.
+- `reply.lua` — feedback reply view.
+- `models.lua` — mirrored shared ViewModel tables.
+- `workspace.lua` — workspace state.
+- `mux.lua` — multiplexer integration (paired with §4.5
+  `NeovimMultiplexer` / `VimMultiplexer`).
+- `scm.lua` — per-task SCM integration.
+- `branchfs.lua` — BranchFS path handling.
+- `uri.lua` — URI-scheme handler.
+- `voice.lua` — voice-input integration.
+- `highlights.lua` — highlight groups.
+- `test.lua` — test-mode entrypoints.
+
+User-facing surfaces: `:AgentHarbor`, `:AgentHarborNew`,
+`:AgentHarborGoto`, `:AgentHarborShareTask`, `:AgentHarborReply`,
+`:AgentHarborVoice`, `:AgentHarborDocs`, `:AgentHarborDaemon`
+commands; a side panel with a configurable statusline icon;
+`agent-harbor://` virtual-buffer URIs.
+
+Tests live under `tests/ide-e2e/vim/` (Lua/Neovim path; see also
+the Vim 9 fallback host at
+`tests/ide-e2e/vim/tests/support/vim9_host.rs`, §4.35).
+
+Spec.
+[`specs/Public/Editor-Support/Vim-Extension-PRD.md`](../specs/Public/Editor-Support/Vim-Extension-PRD.md).
+
 ---
 
 # Part 2 — Shim libraries (in-process dylib injections)
@@ -1618,10 +1805,58 @@ and [`Bluesky-Channel.milestones.org`](../specs/Public/Bluesky-Channel.milestone
 
 ## 4.30 Voice / ASR / TTS / VAD
 
-`crates/ah-voice/src/backend.rs` defines `AsrBackend`,
+The pluggable voice stack — backends for speech-to-text,
+text-to-speech, voice-activity detection, and the orchestrating
+pipeline.
+
+**Traits.** `crates/ah-voice/src/backend.rs` defines `AsrBackend`,
 `StreamingAsrBackend`, `AsrStream`, `TtsBackend`, `VadBackend`,
-`VadStream`, `VoicePipeline`. Capture/transcription impls live under
-`crates/ah-voice/src/{capture.rs,transcription.rs,call.rs}`.
+`VadStream`, `VoicePipeline`.
+
+**`AsrBackend` impls.**
+
+- `crates/ah-voice/src/whisper_local.rs::WhisperLocalProvider` —
+  local Whisper (CPU/GPU).
+- `crates/ah-voice/src/sherpa_onnx_streaming.rs::SherpaOnnxStreamingAsrBackend`
+  — streaming Sherpa-ONNX.
+- `crates/ah-voice/src/sherpa_onnx_offline.rs::SherpaOnnxOfflineTransducerAsrBackend`
+  — offline Sherpa-ONNX transducer.
+- `crates/ah-voice/src/fixtures.rs::FixtureAsrBackend` — test
+  fixture.
+
+**`TtsBackend` impls.**
+
+- `crates/ah-voice/src/tts.rs::SystemTtsBackend` — OS-native TTS.
+- `crates/ah-voice/src/tts.rs::PiperTtsBackend` — Piper TTS.
+- `crates/ah-voice/src/sherpa_onnx_tts.rs::SherpaOnnxTtsBackend` —
+  Sherpa-ONNX TTS.
+- `crates/ah-voice/src/fixtures.rs::FixtureTtsBackend` — test
+  fixture.
+
+**`VadBackend` impls.**
+
+- `crates/ah-voice/src/vad.rs::ThresholdVadBackend` — simple
+  threshold-based VAD.
+- `crates/ah-voice/src/vad.rs::OnnxVadBackend` — ONNX-model VAD.
+- `crates/ah-voice/src/fixtures.rs::FixtureVadBackend` — test
+  fixture.
+
+**`AudioCaptureBackend` impls** (`crates/ah-voice/src/capture.rs`):
+`AudioRecorder` (production); `FakeAudioCaptureBackend` (tests).
+
+**`TranscriptionProvider` impls.**
+`whisper_local.rs::WhisperLocalProvider`;
+`crates/ah-rest-server/src/handlers/voice.rs::EnvFixtureProvider`
+(tests).
+
+**`VoicePipeline` impl.**
+`crates/ah-voice/src/pipeline.rs::BackendVoicePipeline` (the
+single production impl that wires capture → VAD → ASR → response
+handling → TTS together).
+
+**Specs.** [`Voice-Backend-System.md`](../specs/Public/Voice-Backend-System.md);
+[`Voice-Channel.md`](../specs/Public/Voice-Channel.md);
+[`Voice-Local-Backends.status.md`](../specs/Public/Voice-Local-Backends.status.md).
 
 ## 4.31 Hang-diagnostics classifiers
 
@@ -1635,13 +1870,491 @@ and [`Bluesky-Channel.milestones.org`](../specs/Public/Bluesky-Channel.milestone
 `TunnelStream` for the executor-side SSH bridging used by the
 remote-build / mutagen-sync stack.
 
-## 4.33 Other notable traits
+## 4.33 (moved)
 
-The grep over `^pub trait` in `crates/` (~250 hits) returns many
+The original §4.33 "Other notable traits" prose has been moved to
+§4.49 at the end of Part 4. The numbering jumps below — §4.34
+onward — were added by SC35 to close gaps the original audit
+missed.
+
+## 4.34 `CloudProviderAdapter` (cloud-managed agent web-service plug-in)
+
+The plug-in point for cloud-managed coding-agent web services that
+AH drives via browser automation (no API; AH posts tasks by
+controlling a logged-in browser session against the vendor's web
+UI). Distinct from §4.1.1 `CloudOrchestrator`, which provisions
+raw VM substrates.
+
+**Trait.** `crates/cloud-providers/src/types.rs::CloudProviderAdapter`.
+
+**Impls** (`crates/cloud-providers/src/`):
+
+- `codex.rs::CodexAdapter` (id `cloud-codex`) — OpenAI Codex
+  (ChatGPT); matches `chatgpt.com`, `*.openai.com`; start URL
+  `https://chatgpt.com/`.
+- `copilot.rs::CopilotAdapter` (id `cloud-copilot`) — GitHub
+  Copilot; matches `github.com`, `copilot.github.com`,
+  `copilot.new`; start URL `https://github.com/copilot`.
+- `cursor.rs::CursorClaudeAdapter` (id `cloud-cursor`) — Cursor
+  (Claude); matches `cursor.sh`, `claude.ai`; start URL
+  `https://cursor.sh/`.
+- `jules.rs::GoogleJulesAdapter` (id `cloud-jules`) — Google
+  Jules; matches `jules.google`, `ai.google`; start URL
+  `https://jules.google.com/`.
+
+The `ProviderRegistry::with_defaults()` (same file) registers all
+four; `detect(LoginSelector)` returns the matches for an origin
+and `get(id)` looks up by stable id. Each adapter also maps
+browser-driver `DriverEvent`s into `ProviderEvent { Stage |
+Stream | Result }` via `decode_provider_event`. Per-cloud status
+docs at
+[`specs/Public/Cloud-Providers/`](../specs/Public/Cloud-Providers/)
+(one `.status.md` per adapter); the broader story is
+[`Cloud-Automation.status.md`](../specs/Public/Cloud-Automation.status.md).
+
+## 4.35 `EditorHost` (IDE E2E harness plug-in)
+
+The cross-editor control-plane abstraction the IDE E2E harness
+uses to drive terminal-rendered editor sidebars during scenario
+tests. Implementations are editor-specific: they translate
+high-level commands into editor-native input (keystrokes,
+`--remote-expr`, RPC), evaluate JSON over the editor's
+side-channel, and expose the parsed vt100 screen for assertions.
+
+**Trait.** `tests/ide-e2e/harness/src/host/editor_host.rs::EditorHost`.
+
+**Impls.**
+
+- `tests/ide-e2e/harness/tests/page_object_support/mod.rs::RealPanelHost`
+  — the production harness host; configurable for Emacs or
+  Neovim via the internal `EditorKind` enum
+  (`RealPanelHost::emacs(...)`, `RealPanelHost::neovim(...)`).
+  Drives the actual editor process and pulls the side-panel
+  state via editor-specific runners (`run_emacs_side_panel_state`
+  / `run_neovim_side_panel_state`).
+- `tests/ide-e2e/vim/tests/support/vim9_host.rs::Vim9Host` — the
+  Vim 9 fallback host; uses terminal input + `--remote-expr` as
+  the side channel (paired with the Vim 9 fallback design at
+  `ide-plugins/nvim/plugin/agent_harbor.vim`).
+- `tests/ide-e2e/harness/tests/m1_verification.rs::MockEditorHost`
+  — in-test mock, used by the harness's own unit tests.
+
+VS Code is not driven via `EditorHost` — the VS Code WDIO
+harness lives separately under `ide-plugins/vscode/test/wdio/`
+because only WDIO + `wdio-vscode-service` can step into VS
+Code's deeply nested webview iframes (see §1.5.1 and
+[`Repository-Layout.md` §IDE plugins structure](../specs/Public/Repository-Layout.md)).
+
+Page-object helpers consuming `&mut dyn EditorHost` live in
+`tests/ide-e2e/harness/src/page_objects/mod.rs` (sidebar,
+activity-card timeline, task-entry view, reply overlay,
+notifications, etc.).
+
+Spec.
+[`specs/Public/Editor-Support/Editor-Support.md`](../specs/Public/Editor-Support/Editor-Support.md).
+
+## 4.36 `Convertible` (LLM-API proxy request/response translation)
+
+The trait the LLM-API proxy MITM uses to translate requests and
+responses between provider wire formats. The proxy can present a
+single canonical client-facing format while routing to providers
+that expect a different one — the heart of the cross-provider
+substitution story in
+[`LLM-API-Proxy-MITM.status.md`](../specs/Public/LLM-API-Proxy-MITM.status.md).
+
+**Trait.** `crates/llm-api-proxy/src/converters/mod.rs::Convertible`
+
+- the `ApiFormat { OpenAI, OpenAIResponses, Anthropic }`
+  discriminator.
+
+**Concrete converters** (`crates/llm-api-proxy/src/converters/`,
+six pairwise directions over the three formats):
+
+- `openai_to_anthropic.rs` — OpenAI Chat Completions → Anthropic
+  Messages (request, response, streaming chunk).
+- `anthropic_to_openai.rs` — Anthropic Messages → OpenAI Chat
+  Completions (request, response, streaming chunk).
+- `chat_to_responses.rs` — OpenAI Chat Completions → OpenAI
+  Responses API (request, response, streaming chunk).
+- `responses_to_chat.rs` — OpenAI Responses API → OpenAI Chat
+  Completions (request, response, streaming chunk).
+- `anthropic_to_responses.rs` — Anthropic Messages → OpenAI
+  Responses API (request, response, streaming chunk).
+- `responses_to_anthropic.rs` — OpenAI Responses API → Anthropic
+  Messages (request, response, streaming chunk).
+
+Each converter exposes `convert_request`, `convert_response`, and
+(for the streaming path) `convert_stream_chunk`; the public
+re-exports live on `mod.rs` and the `mod.rs::streaming`
+sub-module. Translation helpers shared across converters live in
+`crates/llm-api-proxy/src/translation_common/`.
+
+Golden tests and matrix coverage:
+`crates/llm-api-proxy/src/converters/tests/{request_translation,response_translation,responses_translation,streaming_translation,golden_tests}.rs`.
+
+The MITM that consumes the converters lives at
+`crates/llm-api-proxy/src/mitm.rs`; the routing layer that picks
+an `ApiFormat` per upstream lives at
+`crates/llm-api-proxy/src/routing/`.
+
+Subscription-mode bridges (ChatGPT-subscription, Claude.ai-
+subscription) are tracked separately in the proxy's
+subscription mode
+(`crates/llm-api-proxy/src/subscription_mode.rs`) and the browser
+backend (`crates/llm-api-proxy/src/browser_backend.rs`). They
+re-use the same `Convertible` matrix for the parts of the wire
+that overlap with the public APIs.
+
+## 4.37 `TestMultiplexer` (test-mode multiplexer plug-in)
+
+The test-lifecycle counterpart to §4.5 `Multiplexer`. Where
+`Multiplexer` is the production interface for opening windows /
+splits / panes, `TestMultiplexer` is the seam integration tests
+use to create and tear down isolated multiplexer sessions — and
+to expose the env vars (`TMUX`, `STY`, `KITTY_LISTEN_ON`,
+`WEZTERM_PANE`, …) the corresponding `Multiplexer` impl needs to
+attach to the just-created session.
+
+**Trait.** `crates/ah-mux-core/src/lib.rs::TestMultiplexer`.
+
+**Impls** (`crates/ah-mux/src/`, all of which also implement
+`Multiplexer`):
+
+- `tmux.rs::TmuxMultiplexer`.
+- `zellij.rs::ZellijMultiplexer`.
+- `screen.rs::ScreenMultiplexer`.
+- `kitty.rs::KittyMultiplexer`.
+- `wezterm.rs::WezTermMultiplexer`.
+- `tilix.rs::TilixMultiplexer`.
+
+The remaining `Multiplexer` impls from §4.5 (`iterm2`, `ghostty`,
+`windows_terminal`, `emacs`, `vim`, `neovim`,
+`crates/ah-mux-ah/src/lib.rs::AhMultiplexer`) intentionally do
+not implement `TestMultiplexer` — the integration test suite
+covers them through the editor harnesses (§4.35) or via the
+native multiplexer's own test surface.
+
+## 4.38 `AgentOutputMatcher` + `SessionFileWatcher` (per-agent observers)
+
+Per-agent pattern matchers for terminal output and session-file
+parsers — the two halves of how AH locates tool-execution
+boundaries, agent messages, and snapshot-indicator positions for
+each third-party agent CLI. Without these, the SC31 snapshot-on-
+write trigger (§4.16) and the activity-card timeline would not
+know where one tool call ends and the next begins.
+
+### 4.38.1 `AgentOutputMatcher` (terminal-line pattern matcher)
+
+**Trait.** `crates/ah-agents/src/output_matchers/mod.rs::AgentOutputMatcher`.
+
+**Impls** (`crates/ah-agents/src/output_matchers/`):
+
+- `claude_code.rs::ClaudeCodeOutputMatcher` — Claude Code's `⏺`
+  / `✦ Tool(...)` / `✓` patterns.
+- `codex.rs::CodexOutputMatcher` — Codex's `shell> …` pattern.
+- `opencode.rs::OpenCodeOutputMatcher` — OpenCode tool-call
+  patterns.
+- `goose.rs::GooseOutputMatcher` — Goose `developer__shell:` and
+  related patterns.
+- `crates/ah-agents/src/message_detector.rs::NullOutputMatcher` —
+  no-op default for agents without a custom matcher.
+
+### 4.38.2 `SessionFileWatcher` (per-agent session-file parser)
+
+**Trait.** `crates/ah-agents/src/session_watchers/mod.rs::SessionFileWatcher`.
+
+**Impls** (`crates/ah-agents/src/session_watchers/`):
+
+- `claude_code.rs::ClaudeCodeSessionWatcher` —
+  `~/.claude/projects/<encoded-path>/<session-id>.jsonl`.
+- `codex.rs::CodexSessionWatcher` —
+  `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl`.
+- `goose.rs::GooseSessionWatcher` —
+  `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`.
+- `opencode.rs::OpenCodeSessionWatcher` — OpenCode session file
+  format.
+
+Both traits are extension-shaped: adding a new third-party agent
+(§4.9) typically requires adding a matching `AgentOutputMatcher`
+and `SessionFileWatcher`. Per-agent docs under
+[`specs/Public/3rd-Party-Agents/`](../specs/Public/3rd-Party-Agents/).
+
+## 4.39 `CredentialAcquirer` (per-agent login flow)
+
+How `ah` drives the interactive login flow for a third-party
+agent CLI to capture its credentials, then extracts the resulting
+payload as a JSON key-value map.
+
+**Trait.** `crates/ah-agents/src/credential_acquisition.rs::CredentialAcquirer`.
+
+**Impls** (one per agent that supports interactive login,
+`crates/ah-agents/src/`):
+
+- `claude.rs::ClaudeAgent`.
+- `cursor.rs::CursorAgent`.
+- `codex.rs::CodexAgent`.
+- `gemini.rs::GeminiAgent`.
+
+Test fixture: `crates/ah-cli/tests/credentials_acquisition.rs::FixtureAcquirer`.
+
+The same agents also implement `AgentExecutor` (§4.9); the two
+traits are sibling capabilities on the agent type. Credentials
+captured here flow through the shared credential store consumed
+by §4.12 `CloudCredentials` and the SC20 enrollment chain.
+
+Spec.
+[`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md).
+
+## 4.40 `ProvisionStep` (executor provisioning pipeline plug-in)
+
+The composable, idempotent provisioning steps that `ah executor
+provision` runs against a freshly-spun host to bring it up to AH
+follower / enrollment readiness. Each step does a precondition
+check, conditional execution, then verification — so the
+pipeline is safe to re-run.
+
+**Trait.** `crates/ah-vm-provision/src/step.rs::ProvisionStep`.
+
+**Impls** (`crates/ah-vm-provision/src/steps/`):
+
+- `os_detection.rs::OsDetectionStep` — detect host OS / arch.
+- `build_prereqs.rs::BuildPrerequisitesStep` — install build
+  prereqs.
+- `ssh_key_setup.rs::SshKeySetupStep` — install operator SSH
+  keys.
+- `nix_install.rs::NixInstallStep` — install Nix.
+- `zfs_setup.rs::ZfsSetupStep` — provision ZFS pool / dataset
+  for §4.4 `ZfsProvider`.
+- `workspace_setup.rs::WorkspaceSetupStep` — create the AH
+  workspace directories.
+- `follower_install.rs::FollowerInstallStep` — install the
+  `ah-followerd` binary + service unit.
+- `fleet_enroll.rs::FleetEnrollStep` — perform the SC20 fleet
+  enrollment dance.
+
+The driving pipeline lives at
+`crates/ah-vm-provision/src/lib.rs`; consumed by
+`crates/ah-cli/src/executor/provision.rs` via §4.19
+`RemoteTransport`. Adding a new prereq is a one-step addition.
+
+## 4.41 `NotificationRouter` + `Sink` (notification routing)
+
+The notification-routing subsystem fans events out to a
+configurable set of delivery sinks per the routing spec. The
+router resolves a notification's route and delegates delivery
+to one or more sinks; each sink owns a transport-specific
+protocol.
+
+**Traits.**
+
+- `crates/ah-notification-routing/src/router.rs::NotificationRouter`
+  — the router contract.
+- `crates/ah-notification-routing/src/sink.rs::Sink` — the
+  pluggable delivery sink.
+
+**`NotificationRouter` impls.**
+`router.rs::BasicNotificationRouter` (production); test mocks
+inline in
+`crates/ah-notification-routing/src/request_attention.rs::MockNotificationRouter`,
+`crates/ah-manager-agent/tests/registry_integration.rs::NoopRouter`,
+and similar.
+
+**`Sink` impls** (`crates/ah-notification-routing/src/sinks/`):
+
+- `webui_inbox.rs::WebUiInboxSink` — the WebUI inbox sink
+  (default; A.2 deliverable).
+- `chat_session.rs::ChatSessionSink` — dispatches into a chat
+  surface (per §4.29 chat clients) via
+  `chat_session_dispatch.rs::ChatSessionDispatch` (impls:
+  `ProductionChatSessionDispatch`, `TestChatSessionDispatch`).
+- `email.rs::EmailSink` — outbound email via
+  `email_dispatch.rs::EmailSendDispatch` (impls:
+  `ProductionEmailDispatch`, `TestEmailDispatch`).
+- `sms.rs::SmsSink` — SMS via the `SmsProvider` trait (impls
+  `crates/ah-notification-routing/src/sinks/sms/twilio.rs::TwilioProvider`,
+  `test_provider.rs::TestSmsProvider`).
+- `webhook.rs::WebhookSink` — generic outbound webhook.
+
+Supporting traits: `request_attention.rs::DesktopHandoffUrlResolver`,
+`SessionTtlGuard`.
+
+Spec.
+[`Notification-Routing.md`](../specs/Public/Notification-Routing.md).
+
+## 4.42 `ConversationalChannel` + `BotWorkerFactory` (chat adapter runtime)
+
+The runtime counterparts to the per-platform chat clients
+already inventoried in §4.29. `ConversationalChannel` is the
+network-agnostic surface every chat adapter implements; the
+dispatcher consumes it (and only it) once an adapter has been
+chosen. `BotWorkerFactory` is the seam the supervisor uses to
+spawn per-channel bot workers — adding a new chat surface
+typically requires both a new chat client (§4.29), an inbound
+dispatcher (§4.29), a `ConversationalChannel` impl, and the
+supervisor wiring.
+
+**Traits.**
+`crates/ah-bot-manager/src/conversational_channel.rs::ConversationalChannel`;
+`crates/ah-bot-manager/src/supervisor.rs::BotWorkerFactory`.
+
+**`ConversationalChannel` impls** (production + mock pairs in
+`crates/ah-bot-manager/src/adapters/<chat>/client.rs`): WhatsApp,
+Email (`RealEmailApiClient`, `MailpitHttpEmailApiClient` for
+local testing), Matrix, Slack, Zulip, IRC, GitHub, Linear,
+GitLab. Each `Real*Client` is also the corresponding §4.29
+`*ApiClient` impl.
+
+**`BotWorkerFactory` impl.**
+`crates/ah-rest-server/src/bot_supervisor.rs::DispatcherBotFactory`
+(production). Plus the `RecordingFactory` test fixture inline in
+`crates/ah-bot-manager/src/supervisor.rs`.
+
+Spec.
+[`Agent-Messaging-and-Presence-Adapters.md`](../specs/Public/Agent-Messaging-and-Presence-Adapters.md);
+the per-platform `*-Chat.milestones.org` files under
+`specs/Public/`.
+
+## 4.43 `SystemTaskHandler` + `FireDispatcher` (scheduled tasks runtime)
+
+The scheduled-tasks subsystem dispatches recurring or one-shot
+tasks. `FireDispatcher` is the seam that fires a scheduled task
+(typically into the REST surface); `SystemTaskHandler` is the
+pluggable handler for AH-internal system tasks (e.g. audit-log
+reaping).
+
+**Traits.** `crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs`:
+`FireDispatcher`, `SystemTaskHandler`.
+
+**`FireDispatcher` impls.**
+`fire_dispatcher.rs::RestFireDispatcher` (production; POSTs to
+the REST surface); `stubs.rs::StubFireDispatcher` (stub).
+
+**`SystemTaskHandler` impls.**
+`crates/ah-rest-server/src/scheduled_task_system_handlers.rs::AuditLogReapHandler`
+(production); plus the `StubSystemTaskHandler` test fixture
+inline.
+
+Supporting traits in the same crate:
+`clock.rs::Clock` (test-controllable time source — single
+production impl, classic DI seam).
+
+## 4.44 `ProcessContainer` / `ContainedProcess` / `ProcessInspector` (per-OS process containment)
+
+Cross-OS abstractions for putting an agent process into a
+container (cgroups / job objects / sandboxes) and inspecting
+contained processes from the supervisor.
+
+**Traits.**
+`crates/ah-proc-contain/src/traits.rs::{ProcessContainer,
+ContainedProcess}`;
+`crates/ah-proc-inspect/src/traits.rs::ProcessInspector`.
+
+**`ProcessContainer` + `ContainedProcess` impls.**
+
+- `crates/ah-proc-contain/src/linux/cgroup/container.rs::{CgroupContainer,
+CgroupContainedProcess}` — Linux cgroup v2.
+- `crates/ah-sandbox-windows/src/job_object.rs::JobObjectContainer` —
+  Windows Job Object.
+
+(The macOS path goes through §4.17 `SandboxProvider` rather than
+a dedicated `ProcessContainer` because macOS uses sandbox
+profiles, not a per-process container API.)
+
+**`ProcessInspector` impls.**
+`crates/ah-proc-inspect/src/linux/inspector.rs::LinuxProcessInspector`
+(production); `crates/ah-proc-inspect/src/mock.rs::MockProcessInspector`
+(tests).
+
+These traits sit beneath §4.17 `SandboxProvider`: a sandbox
+impl typically composes a per-OS `ProcessContainer` with the
+sandbox policy.
+
+## 4.45 `ExecutionBackend` (followerd execution backend)
+
+How the `ah-followerd` daemon executes a queued follower job —
+the seam that distinguishes a real local execution from a mock
+in tests.
+
+**Trait.** `crates/ah-followerd/src/execution.rs::ExecutionBackend`.
+
+**Impls** (`crates/ah-followerd/src/execution.rs`):
+
+- `LocalBackend` — production; spawns the work locally.
+- `MockBackend` — test fixture.
+
+Paired with §3.13 (follower agent nodes) and the SC15 fleet
+follower work.
+
+## 4.46 `FollowerProbe` (fleet leader → follower health probes)
+
+How the SC15 leader-followers fleet orchestrator probes a
+follower's health (mutagen sync, network, …).
+
+**Trait.** `crates/ah-fleet-orchestrator/src/leader_followers.rs::FollowerProbe`.
+
+**Impls** (same file):
+
+- `MutagenFollowerProbe` — production; checks Mutagen sync
+  daemon state.
+- `MockFollowerProbe` — test fixture.
+
+`HostCommandRunner` in the same module is the DI seam for the
+shell-command path the probes use and is single-impl
+(production only).
+
+## 4.47 `RepositoryProvider` + `AgentCatalogProvider` (workspace data providers)
+
+The pluggable data-source providers the CLI / TUI / GUI consume
+for workspace metadata. Each one has a local-file impl and a
+remote-REST impl, so the same view code drives a workstation
+session or a remote-mode session.
+
+**Traits.** `crates/ah-core/src/repository.rs::RepositoryProvider`;
+`crates/ah-core/src/agent_catalog.rs::AgentCatalogProvider`.
+
+**`RepositoryProvider` impls.**
+`crates/ah-repo-providers/src/local.rs::LocalProvider` (local
+filesystem walk; production); plus the remote-REST path via
+`GenericRestTaskManager` (§4.8).
+
+**`AgentCatalogProvider` impls** (`crates/ah-core/src/agent_catalog.rs`):
+`LocalAgentCatalog` (local enumeration), `RemoteAgentCatalog`
+(REST-backed).
+
+Sibling enumeration traits in `crates/ah-core/src/` —
+`repositories_enumerator.rs::RepositoriesEnumerator`,
+`branches_enumerator.rs::BranchesEnumerator`,
+`workspace_files_enumerator.rs::WorkspaceFilesEnumerator`,
+`workspace_terms_enumerator.rs::WorkspaceTermsEnumerator`,
+`agent_catalog.rs::AgentsEnumerator` — follow the same
+local-vs-remote pairing pattern; impls live alongside §4.8
+`TaskManager` and in the corresponding remote-REST clients.
+
+## 4.48 `AutocompleteBackend` (TUI autocomplete plug-in)
+
+How the TUI's task-entry / reply views populate autocomplete
+suggestions (slash commands, files, branches, ...).
+
+**Trait.** `crates/ah-tui/src/view_model/autocomplete/backend.rs::AutocompleteBackend`.
+
+**Impls** (`crates/ah-tui/src/view_model/autocomplete/`):
+
+- `local_backend.rs::LocalAutocompleteBackend` — local
+  filesystem / catalog lookups.
+- `remote_backend.rs::RemoteAutocompleteBackend` — REST-backed
+  suggestions for remote-mode TUI sessions.
+
+`AutocompleteManager` in `view_model/task_entry.rs` is the
+consumer; its single production impl makes it a DI seam rather
+than a runtime extension point.
+
+## 4.49 Other notable traits
+
+The grep over `^pub trait` in `crates/` (~210 hits) returns many
 single-impl traits used as dependency-injection seams for testing
 rather than as runtime extension points. The ones above are the
 extensibility surface — i.e. places a downstream project could plug
-in a new substrate / backend / agent. Two more deserve mention:
+in a new substrate / backend / agent. A few more deserve mention:
 
 - `crates/agent-client-protocol/...` — the ACP wire format. The
   trait surface is owned upstream
@@ -1650,6 +2363,23 @@ in a new substrate / backend / agent. Two more deserve mention:
   `StandardRecipeDriver` is currently the only impl; alternatives
   would arrive as new `VmOrchestrator` substrates (§4.1), not as
   parallel drivers (SC4 spec review, 2026-06-12).
+- `crates/ah-semantic-index/src/lib.rs::SemanticIndex` +
+  `embedding.rs::EmbeddingProvider` — semantic-index backend +
+  embedding provider; today a single
+  `SqliteSemanticIndex` / `FastEmbedProvider` pair, but trait-
+  shaped so alternative embedding providers (cloud APIs, other
+  local models) can plug in.
+- `crates/ah-manager-agent/src/lib.rs::Tool` — the manager-agent
+  Tool plug-in (consumed at runtime by the manager-agent's tool
+  registry). Production impls in
+  `crates/ah-scheduled-tasks-tools/src/manager_shim.rs`
+  (`ScheduledTask*Tool`); the trait shape lets downstream
+  consumers register additional tools.
+- `crates/ah-cloud-bootstrap/src/lib.rs::Renderer` is the
+  cloud-bootstrap payload renderer covered in §4.21; the
+  individual `Renderer` impls under
+  `crates/ah-cloud-bootstrap/src/adapters.rs` are enumerated
+  there.
 
 ---
 

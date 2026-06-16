@@ -511,17 +511,17 @@ Build/distribution:
   - `webui/app/` (original consumer)
   - `electron-app/` (transitively via the bundled WebUI server)
   - `ide-plugins/vscode/` (webview imports SolidJS components + ViewModels directly)
-  - `ide-plugins/emacs/viewmodel-src/` and `ide-plugins/vim/viewmodel-src/` (depend on shared ViewModel interfaces + test fixtures; their editor-specific TS ViewModels are codegen'd to Elisp / Lua).
+  - `ide-plugins/emacs/viewmodel-src/` and `ide-plugins/nvim/viewmodel-src/` (depend on shared ViewModel interfaces + test fixtures; their editor-specific TS ViewModels are codegen'd to Elisp / Lua).
 
 ### IDE plugins structure
 
-`ide-plugins/` holds editor extensions. See `specs/Public/Editor-Support/` for per-editor PRDs and the shared overview.
+`ide-plugins/` holds editor extensions. See `specs/Public/Editor-Support/` for per-editor PRDs and the shared overview. Architectural cross-reference: [`docs/Component-Architecture.md` §1.5](../../docs/Component-Architecture.md) enumerates each extension's activation events, module layout, and AHR-event consumption.
 
-- `ide-plugins/shared/codegen/` — TS schema → Elisp `cl-defstruct` / Lua tables generator. Schemas from `webui/shared/` plus editor-specific ViewModels from `ide-plugins/{emacs,vim}/viewmodel-src/` are compiled into each plugin's `src-generated/` / `lua-generated/`.
-- `ide-plugins/shared/viewmodel-sidecar/` — Node/Bun runtime hosting editor-specific ViewModel _behaviour_ (not just schemas) for Emacs and Vim, exposed over JSON-RPC. Vim/Emacs runtime calls into it for non-hot-path logic.
-- `ide-plugins/vscode/` — VS Code (and Cursor / Windsurf / VSCodium) extension. TypeScript; depends on `@agent-harbor/webui-shared`. Tested with WDIO + `wdio-vscode-service` because it is the only test platform that can step into VS Code's deeply nested webview iframes.
-- `ide-plugins/emacs/` — GNU Emacs 29+ package (`agent-harbor.el`). Elisp; consumes generated `cl-defstruct`s and the viewmodel sidecar.
-- `ide-plugins/vim/` — Neovim 0.10+ plugin with a Vim 9 fallback shim. Lua + Vimscript; consumes generated Lua tables and the viewmodel sidecar.
+- `ide-plugins/shared/codegen/` — TS schema → Elisp `cl-defstruct` / Lua tables generator. Schemas from `webui/shared/` plus editor-specific ViewModels from `ide-plugins/{emacs,nvim}/viewmodel-src/` are compiled into each plugin's `src-generated/` / `lua-generated/`.
+- `ide-plugins/shared/viewmodel-sidecar/` — Node/Bun runtime hosting editor-specific ViewModel _behaviour_ (not just schemas) for Emacs and Neovim, exposed over JSON-RPC. Neovim/Emacs runtime calls into it for non-hot-path logic.
+- `ide-plugins/vscode/` — VS Code (and Cursor / Windsurf / VSCodium) extension. TypeScript; depends on `@agent-harbor/webui-shared`. Manifest `ide-plugins/vscode/package.json`, entry `ide-plugins/vscode/src/extension.ts`. Tested with WDIO + `wdio-vscode-service` because it is the only test platform that can step into VS Code's deeply nested webview iframes.
+- `ide-plugins/emacs/` — GNU Emacs 29+ package (`agent-harbor.el`). Elisp; consumes generated `cl-defstruct`s and the viewmodel sidecar. Distribution adapters at `ide-plugins/emacs/{doom,spacemacs}/`; tests at `ide-plugins/emacs/tests/`.
+- `ide-plugins/nvim/` — Neovim 0.10+ plugin (Lua) with a Vim 9 fallback shim (Vimscript). Lua modules under `ide-plugins/nvim/lua/agent-harbor/`; Vim 9 entry stubs under `ide-plugins/nvim/{plugin,autoload}/agent_harbor.vim`; filetype detection at `ide-plugins/nvim/ftplugin/agent-harbor.lua`. Consumes generated Lua tables and the viewmodel sidecar.
 
 Tests live separately under `tests/ide-e2e/` and are scenario-driven — `LlmMockServer` plus a YAML scenario file is the only mocked component; the rest of the system runs end-to-end exactly as in production, mirroring the pattern established by `tests/unified-e2e/`.
 
