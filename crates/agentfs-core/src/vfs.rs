@@ -767,9 +767,50 @@ impl FsCore {
     }
 
     fn backstore_path_for_workspace_path(&self, path: &Path) -> Option<PathBuf> {
-        let backstore = self.backstore.as_ref()?;
         let vfs_path = self.effective_vfs_path(path).ok()?;
-        Some(backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path)))
+        self.backstore_path_for_vfs_path(&vfs_path)
+    }
+
+    fn backstore_path_for_vfs_path(&self, vfs_path: &Path) -> Option<PathBuf> {
+        let backstore = self.backstore.as_ref()?;
+        Some(backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(vfs_path)))
+    }
+
+    #[cfg(unix)]
+    fn propagate_mode_to_interpose_disk(
+        &self,
+        path: &Path,
+        cached_fd: Option<std::sync::Arc<crate::types::MetadataOnlyFd>>,
+        mode: u32,
+    ) {
+        if !self.config.interpose.enabled {
+            return;
+        }
+
+        let disk_mode = (mode & 0o7777) as libc::mode_t;
+        if let Some(fd) = cached_fd {
+            if fd.fchmod(disk_mode).is_ok() {
+                return;
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(upper_path) = self.backstore_path_for_workspace_path(path) {
+            candidates.push(upper_path);
+        }
+        candidates.push(path.to_path_buf());
+
+        use std::os::unix::fs::PermissionsExt;
+        for candidate in candidates {
+            let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            let mut perms = metadata.permissions();
+            perms.set_mode(mode & 0o7777);
+            if std::fs::set_permissions(&candidate, perms).is_ok() {
+                return;
+            }
+        }
     }
 
     fn remove_backstore_file_for_path(&self, path: &Path) -> bool {
@@ -806,6 +847,66 @@ impl FsCore {
                     "failed to remove backstore directory during rmdir"
                 );
                 false
+            }
+        }
+    }
+
+    fn merge_backstore_dir_entries(
+        &self,
+        pid: &PID,
+        path: &Path,
+        entries: &mut HashMap<String, (DirEntry, Attributes)>,
+    ) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (pid, path, entries);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if !self.config.interpose.enabled || self.backstore.is_none() {
+                return;
+            }
+
+            let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+                return;
+            };
+
+            let read_dir = match std::fs::read_dir(&upper_path) {
+                Ok(read_dir) => read_dir,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        upper_path = %upper_path.display(),
+                        %error,
+                        "failed to read backstore directory while merging overlay entries"
+                    );
+                    return;
+                }
+            };
+
+            for entry_result in read_dir {
+                let Ok(entry) = entry_result else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().to_string();
+                let entry_path = path.join(&name);
+                if self.is_whiteout(pid, &entry_path) {
+                    continue;
+                }
+
+                let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                let attrs = Self::attributes_from_host_metadata(&metadata);
+                let dir_entry = DirEntry {
+                    name: name.clone(),
+                    is_dir: attrs.is_dir,
+                    is_symlink: attrs.is_symlink,
+                    len: attrs.len,
+                };
+                entries.insert(name, (dir_entry, attrs));
             }
         }
     }
@@ -850,6 +951,21 @@ impl FsCore {
                                     vfs_parent,
                                     &parent_attrs,
                                 )?;
+                            }
+                        }
+                    }
+                    if self.resolve_path(pid, host_parent).is_err() {
+                        if let Some(upper_parent) = self.backstore_path_for_vfs_path(vfs_parent) {
+                            if let Ok(metadata) = std::fs::symlink_metadata(&upper_parent) {
+                                let parent_attrs = Self::attributes_from_host_metadata(&metadata);
+                                if parent_attrs.is_dir {
+                                    self.register_fd_copyup_node(
+                                        pid,
+                                        host_parent,
+                                        vfs_parent,
+                                        &parent_attrs,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -1006,115 +1122,124 @@ impl FsCore {
         pid: &PID,
         path: &Path,
     ) -> Option<crate::types::Attributes> {
-        // Only meaningful in interpose mode with a backstore configured.
-        if !self.config.interpose.enabled {
-            return None;
-        }
-        if self.is_whiteout(pid, path) {
-            return None;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (pid, path);
+            None
         }
 
-        // Compute the backstore disk path.  effective_vfs_path strips
-        // the lower_root prefix and yields a workspace-relative VFS path
-        // (e.g. "/.gitignore"); join it with the backstore root.
-        let vfs_path = self.effective_vfs_path(path).ok()?;
-        let upper_path = self.backstore_path_for_workspace_path(path)?;
+        #[cfg(target_os = "windows")]
+        {
+            // Only meaningful in interpose mode with a backstore configured.
+            if !self.config.interpose.enabled {
+                return None;
+            }
+            if self.is_whiteout(pid, path) {
+                return None;
+            }
 
-        // Probe the backstore on disk.  symlink_metadata is the lstat
-        // equivalent — does NOT follow symlinks.
-        let meta = std::fs::symlink_metadata(&upper_path).ok()?;
+            // Compute the backstore disk path.  effective_vfs_path strips
+            // the lower_root prefix and yields a workspace-relative VFS path
+            // (e.g. "/.gitignore"); join it with the backstore root.
+            let vfs_path = self.effective_vfs_path(path).ok()?;
+            let upper_path = self.backstore_path_for_workspace_path(path)?;
 
-        // Build Attributes from the disk metadata.  We synthesize uid/gid
-        // from the calling process's effective user so the resulting VFS
-        // node passes `enforce_posix_permissions` checks owned by the same
-        // user as everything else in the workspace.  Without this the
-        // synthesized node would be uid=0 and the process couldn't
-        // unlink/chmod its own files.  Use mtime as the canonical
-        // timestamp for atime/ctime/birthtime to match the convention
-        // used elsewhere when the metadata source lacks separate
-        // timestamps.
-        use crate::types::{Attributes, FileMode, FileTimes};
-        let modified_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let is_dir = meta.is_dir();
-        let is_symlink = meta.file_type().is_symlink();
-        // Mirror the synthesized mode the HostLowerFs adapter uses for
-        // workspace entries on Windows: `mode_bits = 0o777`, fully
-        // accessible to user/group, with the exec bit reflecting
-        // directory-vs-file (so traversal works on dirs and arbitrary
-        // tools don't mistakenly chmod files thinking they "need
-        // tightening").  This matches what `HostLowerFs::stat` returns
-        // for any Windows file, so reconciled entries behave
-        // identically to lower-layer entries from the caller's POV.
-        let mode_bits: u32 = 0o777;
-        let attrs = Attributes {
-            len: if is_dir { 0 } else { meta.len() },
-            times: FileTimes {
-                atime: modified_secs,
-                atime_nsec: 0,
-                mtime: modified_secs,
-                mtime_nsec: 0,
-                ctime: modified_secs,
-                ctime_nsec: 0,
-                birthtime: modified_secs,
-                birthtime_nsec: 0,
-            },
-            // Match HostLowerFs's uid/gid synthesis (0, 0 on Windows).
-            uid: 0,
-            gid: 0,
-            is_dir,
-            is_symlink,
-            special_kind: None,
-            nlink: if is_dir { 2 } else { 1 },
-            mode_user: FileMode {
-                read: true,
-                write: true,
-                exec: true,
-            },
-            mode_group: FileMode {
-                read: true,
-                write: true,
-                exec: true,
-            },
-            mode_other: FileMode {
-                read: true,
-                write: false,
-                exec: is_dir,
-            },
-            mode_bits,
-        };
+            // Probe the backstore on disk.  symlink_metadata is the lstat
+            // equivalent — does NOT follow symlinks.
+            let meta = std::fs::symlink_metadata(&upper_path).ok()?;
 
-        // Register the entry in VFS metadata so subsequent lookups
-        // resolve without re-probing the disk.  Best-effort: a failure
-        // here (e.g. parent directory still missing in VFS for an
-        // already-deleted ancestor) just means we'll re-probe next
-        // time; the caller still gets the correct attrs.
-        //
-        // **Restricted to regular files.**  Registering directories or
-        // symlinks via this path is risky: a directory created by an
-        // unhooked NtCreateFile is typically followed by hooked file
-        // creations inside it, which take the
-        // `fd_open_windows_resolve` → `register_fd_copyup_node` path
-        // and would observe a "directory child node already exists
-        // with file kind" mismatch.  More importantly, registering a
-        // directory via this synthesized-attrs path bypasses the
-        // parent linkage that the dir-creation hooks set up, and
-        // injecting a synthesized dir node into the VFS tree can
-        // confuse subsequent `chmod`/`stat` flows that read the
-        // node-bound permission bits.  When the missing entry is a
-        // directory we still return synthesized attrs so the caller's
-        // stat succeeds, but we leave the VFS tree untouched and let
-        // a future hooked open re-establish the registration via the
-        // canonical path.
-        if !attrs.is_dir && !attrs.is_symlink {
-            let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
+            // Build Attributes from the disk metadata.  We synthesize uid/gid
+            // from the calling process's effective user so the resulting VFS
+            // node passes `enforce_posix_permissions` checks owned by the same
+            // user as everything else in the workspace.  Without this the
+            // synthesized node would be uid=0 and the process couldn't
+            // unlink/chmod its own files.  Use mtime as the canonical
+            // timestamp for atime/ctime/birthtime to match the convention
+            // used elsewhere when the metadata source lacks separate
+            // timestamps.
+            use crate::types::{Attributes, FileMode, FileTimes};
+            let modified_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let is_dir = meta.is_dir();
+            let is_symlink = meta.file_type().is_symlink();
+            // Mirror the synthesized mode the HostLowerFs adapter uses for
+            // workspace entries on Windows: `mode_bits = 0o777`, fully
+            // accessible to user/group, with the exec bit reflecting
+            // directory-vs-file (so traversal works on dirs and arbitrary
+            // tools don't mistakenly chmod files thinking they "need
+            // tightening").  This matches what `HostLowerFs::stat` returns
+            // for any Windows file, so reconciled entries behave
+            // identically to lower-layer entries from the caller's POV.
+            let mode_bits: u32 = 0o777;
+            let attrs = Attributes {
+                len: if is_dir { 0 } else { meta.len() },
+                times: FileTimes {
+                    atime: modified_secs,
+                    atime_nsec: 0,
+                    mtime: modified_secs,
+                    mtime_nsec: 0,
+                    ctime: modified_secs,
+                    ctime_nsec: 0,
+                    birthtime: modified_secs,
+                    birthtime_nsec: 0,
+                },
+                // Match HostLowerFs's uid/gid synthesis (0, 0 on Windows).
+                uid: 0,
+                gid: 0,
+                is_dir,
+                is_symlink,
+                special_kind: None,
+                nlink: if is_dir { 2 } else { 1 },
+                mode_user: FileMode {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                mode_group: FileMode {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                mode_other: FileMode {
+                    read: true,
+                    write: false,
+                    exec: is_dir,
+                },
+                mode_bits,
+            };
+
+            // Register the entry in VFS metadata so subsequent lookups
+            // resolve without re-probing the disk.  Best-effort: a failure
+            // here (e.g. parent directory still missing in VFS for an
+            // already-deleted ancestor) just means we'll re-probe next
+            // time; the caller still gets the correct attrs.
+            //
+            // **Restricted to regular files.**  Registering directories or
+            // symlinks via this path is risky: a directory created by an
+            // unhooked NtCreateFile is typically followed by hooked file
+            // creations inside it, which take the
+            // `fd_open_windows_resolve` → `register_fd_copyup_node` path
+            // and would observe a "directory child node already exists
+            // with file kind" mismatch.  More importantly, registering a
+            // directory via this synthesized-attrs path bypasses the
+            // parent linkage that the dir-creation hooks set up, and
+            // injecting a synthesized dir node into the VFS tree can
+            // confuse subsequent `chmod`/`stat` flows that read the
+            // node-bound permission bits.  When the missing entry is a
+            // directory we still return synthesized attrs so the caller's
+            // stat succeeds, but we leave the VFS tree untouched and let
+            // a future hooked open re-establish the registration via the
+            // canonical path.
+            if !attrs.is_dir && !attrs.is_symlink {
+                let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
+            }
+
+            Some(attrs)
         }
-
-        Some(attrs)
     }
 
     /// Materialise a lower-layer entry into the upper (VFS) layer.
@@ -1893,6 +2018,22 @@ impl FsCore {
             }
         }
 
+        // Interpose can receive relative paths from libc/shell syscalls
+        // whose cwd is already inside the workspace. Treat simple relative
+        // paths as workspace paths so creation flows such as
+        // `mkdir csources_v3 && cd csources_v3` reach normal overlay logic.
+        // Leading `..` is not classified here; later path resolution must
+        // account for cwd/dirfd context before granting workspace access.
+        if self.config.interpose.enabled
+            && path.is_relative()
+            && !matches!(
+                path.components().next(),
+                Some(std::path::Component::ParentDir)
+            )
+        {
+            return PathCategory::Workspace;
+        }
+
         // Check if inside any workspace root
         for workspace_root in &self.config.overlay.path_policy.workspace_roots {
             let workspace_root = Self::lexically_normalize_path(workspace_root);
@@ -1965,6 +2106,73 @@ impl FsCore {
         }
     }
 
+    fn attributes_from_host_metadata(metadata: &std::fs::Metadata) -> Attributes {
+        let to_parts = |time: std::io::Result<std::time::SystemTime>| {
+            let ts = time.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            match ts.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                Ok(dur) => (dur.as_secs() as i64, dur.subsec_nanos()),
+                Err(_) => (0, 0),
+            }
+        };
+
+        let file_type = metadata.file_type();
+        let (atime, atime_nsec) = to_parts(metadata.accessed());
+        let (mtime, mtime_nsec) = to_parts(metadata.modified());
+        let (ctime, ctime_nsec) = to_parts(metadata.created());
+
+        #[cfg(unix)]
+        let mode_bits = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let mode_bits = 0o777;
+
+        #[cfg(unix)]
+        let (uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.uid(), metadata.gid())
+        };
+        #[cfg(not(unix))]
+        let (uid, gid) = (0, 0);
+
+        Attributes {
+            len: metadata.len(),
+            times: FileTimes {
+                atime,
+                atime_nsec,
+                mtime,
+                mtime_nsec,
+                ctime,
+                ctime_nsec,
+                birthtime: ctime,
+                birthtime_nsec: ctime_nsec,
+            },
+            uid,
+            gid,
+            is_dir: file_type.is_dir(),
+            is_symlink: file_type.is_symlink(),
+            special_kind: None,
+            nlink: 1,
+            mode_user: FileMode {
+                read: true,
+                write: file_type.is_dir() || !metadata.permissions().readonly(),
+                exec: true,
+            },
+            mode_group: FileMode {
+                read: true,
+                write: file_type.is_dir() || !metadata.permissions().readonly(),
+                exec: true,
+            },
+            mode_other: FileMode {
+                read: true,
+                write: false,
+                exec: file_type.is_dir(),
+            },
+            mode_bits,
+        }
+    }
+
     /// Convert an interposed syscall path into the VFS namespace after lexical normalization.
     ///
     /// Interpose receives host paths under `lower_root`. Normalize before stripping the root so
@@ -2004,6 +2212,14 @@ impl FsCore {
         Ok(Some(
             backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path)),
         ))
+    }
+
+    fn lower_lookup_path_for_stat(&self, path: &Path) -> FsResult<PathBuf> {
+        if self.config.interpose.enabled {
+            self.effective_vfs_path(path)
+        } else {
+            Ok(path.to_path_buf())
+        }
     }
 
     fn remove_existing_backstore_entry(path: &Path) -> io::Result<()> {
@@ -5753,6 +5969,33 @@ impl FsCore {
                             if create && excl {
                                 return Err("File exists".to_string());
                             }
+
+                            if attrs.is_dir {
+                                if write || truncate || append {
+                                    return Err("Is a directory".to_string());
+                                }
+
+                                let lower_root = self
+                                    .config
+                                    .overlay
+                                    .lower_root
+                                    .as_ref()
+                                    .ok_or("No lower root configured")?;
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read);
+
+                                return match open_options.open(&lower_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!("Failed to open lower directory: {}", e)),
+                                };
+                            }
+
                             // File exists in lower layer, check size limits
                             if attrs.len > self.config.interpose.max_copy_bytes {
                                 return Err("File too large for forwarding".to_string());
@@ -5859,6 +6102,73 @@ impl FsCore {
                         }
                         Err(_) => {
                             // File not found in lower filesystem
+                            if let Some(backstore) = &self.backstore {
+                                let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                                    path.to_path_buf()
+                                } else {
+                                    backstore
+                                        .root_path()
+                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path))
+                                };
+
+                                if let Ok(metadata) = std::fs::symlink_metadata(&upper_path) {
+                                    let attrs = Self::attributes_from_host_metadata(&metadata);
+                                    if let Err(e) = self.register_fd_copyup_node(
+                                        &pid_struct,
+                                        path,
+                                        vfs_path,
+                                        &attrs,
+                                    ) {
+                                        return Err(format!(
+                                            "Failed to register existing upper entry: {:?}",
+                                            e
+                                        ));
+                                    }
+
+                                    if attrs.is_dir {
+                                        if write || truncate || append {
+                                            return Err("Is a directory".to_string());
+                                        }
+
+                                        let mut open_options = std::fs::OpenOptions::new();
+                                        open_options.read(read);
+                                        return match open_options.open(&upper_path) {
+                                            Ok(file) => {
+                                                use std::os::unix::io::IntoRawFd;
+                                                Ok(file.into_raw_fd() as i64)
+                                            }
+                                            Err(e) => Err(format!(
+                                                "Failed to open upper directory: {}",
+                                                e
+                                            )),
+                                        };
+                                    }
+
+                                    let mut open_options = std::fs::OpenOptions::new();
+                                    open_options.read(read);
+                                    if write {
+                                        open_options.write(true);
+                                    }
+                                    if truncate {
+                                        open_options.truncate(true);
+                                    }
+                                    if append {
+                                        open_options.append(true);
+                                    }
+
+                                    return match open_options.open(&upper_path) {
+                                        Ok(file) => {
+                                            use std::os::unix::io::IntoRawFd;
+                                            Ok(file.into_raw_fd() as i64)
+                                        }
+                                        Err(e) => Err(format!(
+                                            "Failed to open existing upper entry: {}",
+                                            e
+                                        )),
+                                    };
+                                }
+                            }
+
                             if create {
                                 // Create a new file in the overlay
                                 // Use vfs_path for file_name extraction, but use original path's parent
@@ -7604,7 +7914,19 @@ impl FsCore {
         // tree without ever touching the host.  Skip the host-side write.
         #[cfg(unix)]
         if self.config.interpose.enabled {
-            if let Err(e) = std::fs::create_dir(path) {
+            let host_path = self
+                .config
+                .overlay
+                .lower_root
+                .as_ref()
+                .and_then(|lower_root| {
+                    self.effective_vfs_path(path).ok().map(|vfs_path| {
+                        lower_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
+                    })
+                })
+                .unwrap_or_else(|| path.to_path_buf());
+
+            if let Err(e) = std::fs::create_dir(&host_path) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
                     // Log via event — actual error reporting is too aggressive
                     // here because most failures (EACCES on read-only mount,
@@ -7617,14 +7939,17 @@ impl FsCore {
                 }
             } else {
                 use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+                let _ = std::fs::set_permissions(
+                    &host_path,
+                    std::fs::Permissions::from_mode(mode & 0o7777),
+                );
                 let (target_uid, target_gid) =
                     self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
                         self.config.security.default_uid,
                         self.config.security.default_gid,
                     ));
-                if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+                if let Ok(c_path) = std::ffi::CString::new(host_path.as_os_str().as_encoded_bytes())
+                {
                     unsafe {
                         libc::chown(
                             c_path.as_ptr(),
@@ -7822,7 +8147,7 @@ impl FsCore {
         if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
             if let Some(lower_fs) = &self.lower_fs {
                 let lower_entries = lower_fs.readdir(path)?;
-                let mut entries = Vec::new();
+                let mut entries = HashMap::new();
                 for entry in lower_entries {
                     let entry_path = path.join(&entry.name);
                     // Skip whiteout entries
@@ -7830,10 +8155,13 @@ impl FsCore {
                         continue;
                     }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
-                        entries.push((entry, attrs));
+                        entries.insert(entry.name.clone(), (entry, attrs));
                     }
                 }
-                return Ok(entries);
+                self.merge_backstore_dir_entries(pid, path, &mut entries);
+                let mut result: Vec<_> = entries.into_values().collect();
+                result.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+                return Ok(result);
             }
         }
 
@@ -7927,6 +8255,8 @@ impl FsCore {
                 }
             }
         }
+
+        self.merge_backstore_dir_entries(pid, path, &mut entries);
 
         // Add/override with upper entries
         for (name, child_id) in upper_children {
@@ -9367,45 +9697,56 @@ impl FsCore {
         self.ensure_overlay_copy_up(pid, path)?;
         // Fix 5: chmod follows symlinks - resolve the symlink target first
         let node_id = self.resolve_following_symlinks(pid, path, 0)?;
-        let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
-        let mut new_mode = self.sanitize_mode_change(pid, node, mode)?;
-        // Defensive (interpose mode only): a chmod that strips the exec
-        // bit from a directory makes the directory unsearchable for its
-        // own owner, which is never the caller's intent on Windows.
-        // The Win32 shim's `SetFileAttributesW` hook translates a
-        // "non-readonly" attribute set into chmod(0o644), which would
-        // otherwise turn an existing 0o755 directory into 0o644 (no exec
-        // for owner, group, or other) and break every subsequent
-        // `ensure_search_permission` walk through that directory — the
-        // symptom is `git init` failing with "fatal: cannot stat
-        // '.git/description': Permission denied" because `.git` itself
-        // is no longer traversable.  Preserve all three exec bits when
-        // the target is a directory AND we are in interpose mode;
-        // direct POSIX callers (Unix tests, etc.) must still be able to
-        // legitimately strip search bits for security-policy testing.
-        if self.config.interpose.enabled && matches!(node.kind, NodeKind::Directory { .. }) {
-            new_mode |= 0o111;
-        }
-        let old_mode = node.mode;
-        node.mode = new_mode;
-        let branch_id = self.branch_for_process(pid);
-        debug!(
-            target: "agentfs::metadata",
-            event = "set_mode_applied",
-            path = %path.display(),
-            branch = %branch_id,
-            mode = format_args!("{:#o}", new_mode),
-            previous_mode = format_args!("{:#o}", old_mode),
-            node_id = node_id.0,
-            node_uid = node.uid,
-            node_gid = node.gid,
-            pid = pid.as_u32()
-        );
-        // ctime changes on metadata change
-        let (sec, nsec) = FsCore::current_time_components();
-        node.times.ctime = sec;
-        node.times.ctime_nsec = nsec;
+        #[cfg(unix)]
+        let cached_fd;
+        #[cfg(not(unix))]
+        let _ = path;
+        let new_mode = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let mut new_mode = self.sanitize_mode_change(pid, node, mode)?;
+            // Defensive (interpose mode only): a chmod that strips the exec
+            // bit from a directory makes the directory unsearchable for its
+            // own owner, which is never the caller's intent on Windows.
+            // The Win32 shim's `SetFileAttributesW` hook translates a
+            // "non-readonly" attribute set into chmod(0o644), which would
+            // otherwise turn an existing 0o755 directory into 0o644 (no exec
+            // for owner, group, or other) and break every subsequent
+            // `ensure_search_permission` walk through that directory — the
+            // symptom is `git init` failing with "fatal: cannot stat
+            // '.git/description': Permission denied" because `.git` itself
+            // is no longer traversable.  Preserve all three exec bits when
+            // the target is a directory AND we are in interpose mode;
+            // direct POSIX callers (Unix tests, etc.) must still be able to
+            // legitimately strip search bits for security-policy testing.
+            if self.config.interpose.enabled && matches!(node.kind, NodeKind::Directory { .. }) {
+                new_mode |= 0o111;
+            }
+            let old_mode = node.mode;
+            node.mode = new_mode;
+            #[cfg(unix)]
+            {
+                cached_fd = node.passthrough_fd.as_ref().cloned();
+            }
+            let branch_id = self.branch_for_process(pid);
+            debug!(
+                target: "agentfs::metadata",
+                event = "set_mode_applied",
+                path = %path.display(),
+                branch = %branch_id,
+                mode = format_args!("{:#o}", new_mode),
+                previous_mode = format_args!("{:#o}", old_mode),
+                node_id = node_id.0,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                pid = pid.as_u32()
+            );
+            // ctime changes on metadata change
+            let (sec, nsec) = FsCore::current_time_components();
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+            new_mode
+        };
 
         // Emit Modified event for metadata change
         #[cfg(feature = "events")]
@@ -9434,14 +9775,7 @@ impl FsCore {
         // interpose carries its own NtSetInformationFile/SACL plumbing
         // and never consults POSIX bits.
         #[cfg(unix)]
-        if self.config.interpose.enabled {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                let mut perms = metadata.permissions();
-                perms.set_mode(new_mode & 0o7777);
-                let _ = std::fs::set_permissions(path, perms);
-            }
-        }
+        self.propagate_mode_to_interpose_disk(path, cached_fd, new_mode);
         #[cfg(not(unix))]
         let _ = new_mode;
 
@@ -9543,7 +9877,8 @@ impl FsCore {
             Err(FsError::NotFound) => {
                 if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
-                        if let Ok(attrs) = lower_fs.stat(path) {
+                        let lower_path = self.lower_lookup_path_for_stat(path)?;
+                        if let Ok(attrs) = lower_fs.stat(&lower_path) {
                             return self.attributes_to_stat_data(attrs, None, Some(path));
                         }
                     }
@@ -9644,7 +9979,10 @@ impl FsCore {
         let Some(lower_fs) = &self.lower_fs else {
             return;
         };
-        let Ok(lower_attrs) = lower_fs.stat(host_path) else {
+        let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) else {
+            return;
+        };
+        let Ok(lower_attrs) = lower_fs.stat(&lower_path) else {
             return;
         };
         attrs.len = lower_attrs.len;
@@ -9732,7 +10070,8 @@ impl FsCore {
                 // `try_reconcile_unhooked_backstore_entry`).
                 if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
-                        if let Ok(attrs) = lower_fs.stat(path) {
+                        let lower_path = self.lower_lookup_path_for_stat(path)?;
+                        if let Ok(attrs) = lower_fs.stat(&lower_path) {
                             return self.attributes_to_stat_data(attrs, None, Some(path));
                         }
                     }

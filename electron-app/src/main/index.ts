@@ -57,6 +57,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // When --automation-mode is present, the app runs as an RPC server over stdio
 // and does not create the normal GUI window.
 const isAutomationMode = process.argv.includes('--automation-mode');
+const isTestMode = process.env.NODE_ENV === 'test' || process.env.PLAYWRIGHT_TEST === '1';
 
 // Check for custom user data directory (used in tests)
 const userDataDirArg = process.argv.find(arg => arg.startsWith('--user-data-dir='));
@@ -74,7 +75,7 @@ if (userDataDirArg) {
 // This must be done early, before the app is ready, and is skipped in automation mode.
 // @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
 
-if (!isAutomationMode) {
+if (!isAutomationMode && !isTestMode) {
   // In development mode (process.defaultApp is true), we need to pass the script path
   // to Electron so that when the protocol is invoked, it runs the correct entry point.
   // In production (packaged app), we can register without extra arguments.
@@ -89,6 +90,8 @@ if (!isAutomationMode) {
   }
 
   console.log(`[main] Registered as default protocol handler for ${PROTOCOL_SCHEME}://`);
+} else if (isTestMode) {
+  console.log(`[main] Skipping ${PROTOCOL_SCHEME}:// protocol registration in test mode`);
 }
 
 // ============================================================================

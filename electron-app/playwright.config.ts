@@ -5,6 +5,8 @@
 
 import { defineConfig } from '@playwright/test';
 
+const ELECTRON_PROJECT_TIMEOUT_MS = 120_000;
+
 export default defineConfig({
   testDir: './',
   testMatch: ['tests/**/*.spec.ts', 'src/**/__tests__/**/*.test.ts'],
@@ -28,11 +30,12 @@ export default defineConfig({
       testMatch: 'tests/**/*.spec.ts',
       // Default: uses mock server (WEBUI_URL override)
       // Electron tests need extra time for app launch + mock server startup
-      timeout: 60000,
+      timeout: ELECTRON_PROJECT_TIMEOUT_MS,
     },
     {
       name: 'electron-mock',
       testMatch: 'tests/**/*.spec.ts',
+      timeout: ELECTRON_PROJECT_TIMEOUT_MS,
       use: {
         // Mock server mode (fast, for CI)
       },
@@ -40,7 +43,7 @@ export default defineConfig({
     {
       name: 'electron-production',
       testMatch: 'tests/**/*.spec.ts',
-      timeout: 60000, // Production mode needs more time for ah webui startup
+      timeout: ELECTRON_PROJECT_TIMEOUT_MS, // Production mode needs more time for ah webui startup
       use: {
         // Production mode: Electron spawns ah webui from bundled binary
         // Set via ELECTRON_TEST_MODE=production

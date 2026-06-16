@@ -130,7 +130,9 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
 
             return (
               <div
-                class="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-10"
+                class={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 ${
+                  contextMomentId() === moment.id ? 'z-30' : 'z-10'
+                }`}
                 style={{ left: `${position()}%` }}
               >
                 {/* Clickable dot */}

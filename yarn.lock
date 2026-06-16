@@ -2,7 +2,7 @@
 # Manual changes might be lost - proceed with caution!
 
 __metadata:
-  version: 9
+  version: 8
   cacheKey: 10c0
 
 "7zip-bin@npm:~5.2.0":
@@ -117,6 +117,12 @@ __metadata:
     typescript-eslint: "npm:^8.47.0"
     vite: "npm:^7.1.9"
     zod: "npm:^4.1.13"
+  languageName: unknown
+  linkType: soft
+
+"@agent-harbor/platform@workspace:platform":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/platform@workspace:platform"
   languageName: unknown
   linkType: soft
 

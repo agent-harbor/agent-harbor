@@ -11,6 +11,7 @@ if [ "$(uname)" = "Linux" ]; then
   # leave the daemon pointing at missing helper binaries.
   cargo build --release --package ah-fs-snapshots-daemon --bins
   cargo build --release --package agentfs-daemon
+  cargo build --release --package agentfs-interpose-shim
   cargo build --release --package agentfs-fuse-host --features fuse
 
   # Some harnesses spawn their own debug daemon/host from the workspace target
@@ -23,6 +24,7 @@ elif [ "$(uname)" = "Darwin" ]; then
     echo "Building FUSE test binaries for macOS (macFUSE detected)"
     cargo build --release --package ah-fs-snapshots-daemon --bins
     cargo build --release --package agentfs-daemon
+    cargo build --release --package agentfs-interpose-shim
     cargo build --release --package agentfs-fuse-host --features fuse
     cargo build --package agentfs-fuse-host --features fuse
   else

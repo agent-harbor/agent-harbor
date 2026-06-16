@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createAsync, type RouteDefinition } from '@solidjs/router';
+import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/router';
 import { Show } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
@@ -27,10 +27,25 @@ export const route = {
 } satisfies RouteDefinition;
 
 export default function Dashboard() {
+  const [searchParams] = useSearchParams();
+  const tenantId = () => {
+    const value = searchParams['tenant_id'];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  const projectId = () => {
+    const value = searchParams['project_id'];
+    return Array.isArray(value) ? value[0] : value;
+  };
+
   // CSR mode: Fetch data directly from API on the client
   const sessionsData = createAsync(async () => {
     logger.log('[Dashboard CSR] Fetching sessions from API...');
-    const data = await apiClient.listSessions({ perPage: 50 });
+    const params: Parameters<typeof apiClient.listSessions>[0] = { perPage: 50 };
+    const currentTenantId = tenantId();
+    const currentProjectId = projectId();
+    if (currentTenantId) params.tenantId = currentTenantId;
+    if (currentProjectId) params.projectId = currentProjectId;
+    const data = await apiClient.listSessions(params);
     logger.log(`[Dashboard CSR] Fetched ${data.items.length} sessions`);
     return data;
   });

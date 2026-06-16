@@ -599,6 +599,7 @@ export class ApiClient {
    */
   async listSessions(params?: {
     status?: string;
+    tenantId?: string;
     projectId?: string;
     taskId?: string;
     page?: number;
@@ -606,7 +607,8 @@ export class ApiClient {
   }): Promise<SessionsListResponse> {
     const searchParams = new URLSearchParams();
     if (params?.status) searchParams.set('status', params.status);
-    if (params?.projectId) searchParams.set('projectId', params.projectId);
+    if (params?.tenantId) searchParams.set('tenant_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
     if (params?.taskId) searchParams.set('task_id', params.taskId);
     if (params?.page) searchParams.set('page', params.page.toString());
     if (params?.perPage) searchParams.set('perPage', params.perPage.toString());

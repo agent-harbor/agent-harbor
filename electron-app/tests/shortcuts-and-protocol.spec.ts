@@ -31,6 +31,11 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveElectronExecutable } from './helpers/electron-path';
 import { spawnMockServer, type MockServer } from './helpers/mock-server';
+import {
+  closeElectronApp,
+  ELECTRON_LAUNCH_TIMEOUT_MS,
+  ELECTRON_TEST_TIMEOUT_MS,
+} from './helpers/electron-lifecycle';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -43,6 +48,8 @@ const ciChromiumArgs = process.env.CI
 let mockServer: MockServer;
 let electronApp: ElectronApplication;
 let page: Page;
+
+test.setTimeout(ELECTRON_TEST_TIMEOUT_MS);
 
 // ============================================================================
 // Test Setup and Teardown
@@ -61,7 +68,7 @@ test.beforeAll(async () => {
   electronApp = await electron.launch({
     executablePath: electronExecutable,
     args: [...ciChromiumArgs, join(__dirname, '../dist-electron/index.js')],
-    timeout: 60000,
+    timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
     env: {
       ...process.env,
       NODE_ENV: 'test',
@@ -77,8 +84,11 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  if (electronApp) await electronApp.close();
-  if (mockServer) mockServer.kill();
+  try {
+    await closeElectronApp(electronApp);
+  } finally {
+    mockServer?.kill();
+  }
 });
 
 // ============================================================================

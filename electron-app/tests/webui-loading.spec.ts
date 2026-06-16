@@ -13,6 +13,11 @@
  */
 
 import { test, expect } from './fixtures/electron-app.fixture';
+import { ELECTRON_TEST_TIMEOUT_MS } from './helpers/electron-lifecycle';
+
+// Each test launches Electron; cold starts under aggregate load can exceed the
+// default 60s project timeout before the test body begins.
+test.setTimeout(ELECTRON_TEST_TIMEOUT_MS);
 
 test.describe('WebUI Loading', () => {
   test('should launch Electron window', async ({ electronApp, page, mode }) => {

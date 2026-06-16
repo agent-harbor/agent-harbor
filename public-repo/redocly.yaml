@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: Apache-2.0
+
 # Redocly lint configuration for the Agent Harbor public OpenAPI spec.
 #
 # `api/openapi.json` is a machine-readable *schema bundle*: it publishes the

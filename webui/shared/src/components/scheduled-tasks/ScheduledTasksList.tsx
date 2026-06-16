@@ -93,7 +93,7 @@ function Row(props: {
   row: ScheduledTaskDto;
   pending: boolean;
   vm: ScheduledTasksListVM;
-  onOpenDetail?: (id: string) => void;
+  onOpenDetail?: ((id: string) => void) | undefined;
 }) {
   const summary = () => describeScheduleSpec(props.row.schedule);
   return (
@@ -191,17 +191,17 @@ function StatusBadge(props: { status: 'Enabled' | 'Paused' | 'Disabled' }) {
  */
 export function describeScheduleSpec(spec: { trigger: unknown; timezone: string }): string {
   const trigger = spec.trigger as Record<string, unknown>;
-  const kind = trigger?.kind;
+  const kind = trigger['kind'];
   switch (kind) {
     case 'cron':
-      return `cron ${trigger.expression as string} (${spec.timezone})`;
+      return `cron ${trigger['expression'] as string} (${spec.timezone})`;
     case 'interval': {
-      const secs = Number(trigger.every_secs ?? 0);
+      const secs = Number(trigger['every_secs'] ?? 0);
       return `every ${secs}s`;
     }
     case 'r_rule':
     case 'rrule':
-      return `RRULE ${(trigger.rule as string) ?? ''} (${spec.timezone})`;
+      return `RRULE ${(trigger['rule'] as string) ?? ''} (${spec.timezone})`;
     default:
       return JSON.stringify(spec.trigger);
   }

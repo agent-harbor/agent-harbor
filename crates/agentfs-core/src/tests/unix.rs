@@ -1709,6 +1709,74 @@ fn bench_nim_like_config(
     }
 }
 
+/// Regression: interpose stat/lstat lower fallback must translate the
+/// host absolute path back into the VFS namespace before asking the
+/// lower layer.
+///
+/// The bench-nim `koch-compile` phase stats lower-only Nim library
+/// sources such as `lib/std/private/since.nim` before opening them.
+/// `fd_open` already performed this translation, but stat/lstat used
+/// the absolute host path directly with lower_fs, which only accepts
+/// VFS paths. The shim therefore returned ENOENT to stage0 Nim even
+/// though the file existed in the workspace.
+#[test]
+fn test_stat_lower_only_file_uses_interpose_vfs_path() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let log_path = temp_dir.path().join(format!(
+        "test_stat_lower_only_file_uses_interpose_vfs_path-{}.log",
+        std::process::id()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+
+    let lower_dir = temp_dir.path().join("workspace");
+    let source_path = lower_dir.join("lib/std/private/since.nim");
+    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    let payload = b"proc since*(version: string) = discard\n";
+    std::fs::write(&source_path, payload).unwrap();
+    use std::io::Write;
+    writeln!(log, "source_path={}", source_path.display()).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let stat = core.stat(&pid, &source_path).unwrap_or_else(|err| {
+        panic!(
+            "stat of lower-only interpose file failed: {err:?}; log={}",
+            log_path.display()
+        )
+    });
+    let lstat = core.lstat(&pid, &source_path).unwrap_or_else(|err| {
+        panic!(
+            "lstat of lower-only interpose file failed: {err:?}; log={}",
+            log_path.display()
+        )
+    });
+
+    writeln!(
+        log,
+        "stat_size={} lstat_size={} expected={}",
+        stat.st_size,
+        lstat.st_size,
+        payload.len()
+    )
+    .unwrap();
+    assert_eq!(
+        stat.st_size,
+        payload.len() as u64,
+        "stat should report lower file size; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        lstat.st_size,
+        payload.len() as u64,
+        "lstat should report lower file size; log={}",
+        log_path.display()
+    );
+}
+
 /// Regression test for the bench-nim koch-compile mkdir_p loop.
 ///
 /// nim's `os.createDir` walks the path from `/` downward and calls
@@ -1978,6 +2046,32 @@ fn test_mkdir_workspace_persists_to_disk_in_interpose() {
     assert!(std::fs::symlink_metadata(&nested).unwrap().is_dir());
 }
 
+/// Regression test for bench-nim's `mkdir -p csources_v3` followed by
+/// `cd csources_v3`. The mkdir request can arrive as a relative path;
+/// the VFS update worked, but the synchronous host mkdir used the raw
+/// relative path instead of resolving it under the workspace lower root.
+#[test]
+fn test_mkdir_relative_workspace_path_persists_under_lower_root() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    core.mkdir(&pid, Path::new("csources_v3"), 0o755)
+        .expect("relative mkdir workspace dir");
+
+    let created = lower_dir.join("csources_v3");
+    assert!(
+        std::fs::symlink_metadata(&created).unwrap().is_dir(),
+        "relative mkdir must persist under lower root"
+    );
+}
+
 /// Regression test for the bench-nim koch-boot `mkdir -p` open-after-create
 /// pattern. The daemon's fd_open's "exists in upper VFS" branch only
 /// tried opening the backstore upper path, which doesn't have new
@@ -2031,6 +2125,246 @@ fn test_fd_open_falls_back_to_lower_when_backstore_misses() {
     unsafe {
         libc::close(fd as libc::c_int);
     }
+}
+
+/// Regression for bench-nim's `test -x bin/nim` / shell probe path.
+/// Some libc and shell flows open an existing directory with plain
+/// `O_RDONLY`, not `O_DIRECTORY`. Lower-layer directories must return
+/// a real directory fd instead of going through file copy-up.
+#[test]
+fn test_fd_open_readonly_lower_directory_without_o_directory_succeeds() {
+    use std::io::Write;
+
+    let log_dir = std::path::PathBuf::from("target/test-logs/agentfs-core");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join(format!(
+        "test_fd_open_readonly_lower_directory_without_o_directory_succeeds-{}.log",
+        std::process::id()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let bin_dir = lower_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    writeln!(log, "lower_dir={}", lower_dir.display()).unwrap();
+    writeln!(log, "bin_dir={}", bin_dir.display()).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+
+    let fd = core.fd_open(4242, &bin_dir, libc::O_RDONLY as u32, 0).unwrap_or_else(|err| {
+        panic!(
+            "fd_open readonly lower dir failed: {err}; log={}",
+            log_path.display()
+        )
+    });
+    writeln!(log, "fd_open readonly fd={fd}").unwrap();
+
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let fstat_rc = unsafe { libc::fstat(fd as libc::c_int, stat.as_mut_ptr()) };
+    assert_eq!(
+        fstat_rc,
+        0,
+        "fstat on returned directory fd failed; log={}",
+        log_path.display()
+    );
+    let stat = unsafe { stat.assume_init() };
+    assert!(
+        (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR,
+        "returned fd must point at a directory, mode={:#o}; log={}",
+        stat.st_mode,
+        log_path.display()
+    );
+    unsafe {
+        libc::close(fd as libc::c_int);
+    }
+
+    let backstore_bin = lower_dir.parent().unwrap().join("agentfs-backstore").join("bin");
+    assert!(
+        !backstore_bin.exists(),
+        "readonly lower dir open must not copy the directory into backstore; log={}",
+        log_path.display()
+    );
+
+    let err = core
+        .fd_open(4242, &bin_dir, libc::O_WRONLY as u32, 0)
+        .expect_err("write-open of directory must fail");
+    assert!(
+        err.contains("Is a directory"),
+        "write-open directory error should be EISDIR-like, got {err:?}; log={}",
+        log_path.display()
+    );
+}
+
+/// Regression for bench-nim's nested `git init` + `git remote add`
+/// sequence. Some git writes are visible on the HostFs upper/backstore
+/// through the sandbox bind mount before the daemon has an upper VFS
+/// node for that path. A later intercepted `open(".git/config")`
+/// must recover the existing upper file instead of checking only the
+/// lower workspace and reporting ENOENT.
+#[test]
+fn test_fd_open_recovers_existing_hostfs_upper_file_when_lower_misses() {
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let csources_dir = lower_dir.join("csources_v3");
+    let git_dir = csources_dir.join(".git");
+    core.mkdir(&pid, &csources_dir, 0o755).expect("mkdir csources_v3");
+    core.mkdir(&pid, &git_dir, 0o755).expect("mkdir .git");
+
+    let backstore_config =
+        temp_dir.path().join("agentfs-backstore").join("csources_v3/.git/config");
+    std::fs::create_dir_all(backstore_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &backstore_config,
+        b"[remote \"origin\"]\n\turl = https://example.invalid/repo.git\n",
+    )
+    .unwrap();
+
+    let lower_config = git_dir.join("config");
+    assert!(
+        !lower_config.exists(),
+        "regression requires the lower workspace config to be absent"
+    );
+
+    let fd = core
+        .fd_open(4242, &lower_config, libc::O_RDONLY as u32, 0)
+        .expect("fd_open must recover existing HostFs upper file");
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).unwrap();
+    assert!(
+        contents.contains("remote \"origin\""),
+        "fd_open should read the existing upper .git/config, got {contents:?}"
+    );
+}
+
+/// Regression for nested `git init` after the `.git` directory itself was
+/// materialized only in the HostFs backstore. Recovering `.git/config` must
+/// recursively register the upper-only parent directories before linking the
+/// config file into VFS metadata.
+#[test]
+fn test_fd_open_recovers_existing_hostfs_upper_file_with_upper_only_parents() {
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+
+    let backstore_config =
+        temp_dir.path().join("agentfs-backstore").join("csources_v3/.git/config");
+    std::fs::create_dir_all(backstore_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &backstore_config,
+        b"[remote \"origin\"]\n\turl = https://example.invalid/repo.git\n",
+    )
+    .unwrap();
+
+    let workspace_config = lower_dir.join("csources_v3/.git/config");
+    assert!(
+        !workspace_config.exists(),
+        "regression requires config and parents to be absent from lower workspace"
+    );
+
+    let fd = core
+        .fd_open(4242, &workspace_config, libc::O_RDONLY as u32, 0)
+        .expect("fd_open must recover upper file and upper-only parents");
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).unwrap();
+    assert!(
+        contents.contains("remote \"origin\""),
+        "fd_open should read recovered upper-only .git/config, got {contents:?}"
+    );
+}
+
+/// Regression for bench-nim's nested git repository after an interrupted
+/// interpose run. The lower workspace can contain an empty `.git`
+/// directory while `git init`'s files live only in the HostFs backstore.
+/// Directory reads must merge those backstore children so git can discover
+/// `.git/config` and the configured `origin` remote.
+#[test]
+fn test_readdir_merges_existing_hostfs_upper_entries_for_lower_only_directory() {
+    use std::io::Write;
+
+    let log_dir = std::path::PathBuf::from("target/test-logs/agentfs-core");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let log_path = log_dir.join(format!(
+        "test_readdir_merges_existing_hostfs_upper_entries_for_lower_only_directory-{}-{unique}.log",
+        std::process::id()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let git_dir = lower_dir.join("csources_v3/.git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    writeln!(log, "lower_dir={}", lower_dir.display()).unwrap();
+    writeln!(log, "git_dir={}", git_dir.display()).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let backstore_config =
+        temp_dir.path().join("agentfs-backstore").join("csources_v3/.git/config");
+    std::fs::create_dir_all(backstore_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &backstore_config,
+        b"[remote \"origin\"]\n\turl = https://example.invalid/repo.git\n",
+    )
+    .unwrap();
+    writeln!(log, "backstore_config={}", backstore_config.display()).unwrap();
+
+    assert!(
+        !git_dir.join("config").exists(),
+        "regression requires config to be absent from lower workspace; log={}",
+        log_path.display()
+    );
+
+    let handle = core
+        .opendir(&pid, &git_dir)
+        .unwrap_or_else(|err| panic!("opendir .git failed: {err:?}; log={}", log_path.display()));
+    let entries = core.readdir_all(&pid, handle).unwrap_or_else(|err| {
+        panic!(
+            "readdir_all .git failed: {err:?}; log={}",
+            log_path.display()
+        )
+    });
+    core.closedir(&pid, handle).unwrap();
+    let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    writeln!(log, "entries={names:?}").unwrap();
+
+    assert!(
+        names.contains(&"config"),
+        "readdir should include upper-only .git/config, got {names:?}; log={}",
+        log_path.display()
+    );
 }
 
 /// Regression: lstat/stat must return the live workspace size for files

@@ -199,11 +199,39 @@ and significant disk. A failure here is usually the harness
 (`bench/ah_bench.py`, `bench/scripts/builtin/bench-nim-bootstrap.sh`) or a
 missing sandbox prerequisite, not Nim itself.
 
+When `bench-nim` exposes a sandbox or AgentFS issue, do not iterate primarily
+inside the full benchmark. First reduce the behavior to a standalone
+regression in the E2E sandbox tests or the AgentFS test suites. A focused test
+has a much shorter cycle time, gives a clearer failure, and is the right place
+to prove the product behavior. Re-run `bench-nim` after the narrow regression
+passes to confirm the real workload is also fixed.
+
+Useful homes for those narrow regressions:
+
+- E2E sandbox scenario tests:
+  `tests/e2e-tests/acp-client-runs-scenario/tests/`
+- E2E sandbox scenario definitions:
+  `tests/e2e-tests/acp-client-runs-scenario/scenarios/`
+- AH CLI sandbox + AgentFS workspace tests:
+  `crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs`,
+  `crates/ah-cli/tests/sandbox_workspace_agentfs.rs`,
+  `crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs`, and
+  `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`
+- AgentFS E2E crate: `crates/agentfs-e2e-tests/src/`
+- AgentFS core behavior tests:
+  `crates/agentfs-core/src/tests/` and
+  `crates/agentfs-core/src/test_*.rs`
+- AgentFS FUSE host integration tests:
+  `crates/agentfs-fuse-host/tests/`
+
 ## Working a Failure to Root Cause
 
 1. **Reproduce in isolation.** Narrow to the single failing test
    (`just test-rust-single <name>`, a single Playwright `--grep`, a single
-   vitest file). Confirm it fails deterministically.
+   vitest file). For benchmark failures, especially `bench-nim`, first
+   translate the observed failure into a small E2E sandbox or AgentFS
+   regression test before cycling on the full benchmark. Confirm the narrow
+   case fails deterministically.
 2. **Read the assertion and the spec.** Find what the test claims and check
    it against `specs/`. Decide: is the _test_ wrong (asserting something the
    spec doesn't require) or is the _product_ wrong (violating the spec)? Fix

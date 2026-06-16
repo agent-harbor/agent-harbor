@@ -17,6 +17,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveElectronExecutable } from '../helpers/electron-path';
 import { spawnMockServer, type MockServer } from '../helpers/mock-server';
+import { closeElectronApp, ELECTRON_LAUNCH_TIMEOUT_MS } from '../helpers/electron-lifecycle';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -60,67 +61,68 @@ export const test = base.extend<ElectronFixture>({
 
   electronApp: async ({ mode }, use) => {
     let mockServer: MockServer | null = null;
-    let electronApp: ElectronApplication;
+    let electronApp: ElectronApplication | undefined;
 
     const electronExecutable = resolveElectronExecutable();
     const distElectronPath = join(__dirname, '../../dist-electron/index.js');
 
-    if (mode === 'mock') {
-      // Mock mode: Start mock server on dynamic port and use WEBUI_URL override
-      console.log('[fixture] Starting in mock mode...');
-      mockServer = await spawnMockServer();
-      console.log(`[fixture] Mock server is ready on port ${mockServer.port}`);
+    try {
+      if (mode === 'mock') {
+        // Mock mode: Start mock server on dynamic port and use WEBUI_URL override.
+        console.log('[fixture] Starting in mock mode...');
+        mockServer = await spawnMockServer();
+        console.log(`[fixture] Mock server is ready on port ${mockServer.port}`);
 
-      electronApp = await electron.launch({
-        executablePath: electronExecutable,
-        args: [...ciChromiumArgs, distElectronPath],
-        timeout: 60000,
-        env: {
-          ...process.env,
-          NODE_ENV: 'test',
-          WEBUI_URL: mockServer.url,
-        },
-      });
-    } else {
-      // Production mode: Electron spawns ah webui from bundled binary
-      console.log('[fixture] Starting in production mode...');
-      console.log('[fixture] Electron will spawn ah webui from dist-electron/cli/');
+        electronApp = await electron.launch({
+          executablePath: electronExecutable,
+          args: [...ciChromiumArgs, distElectronPath],
+          timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
+          env: {
+            ...process.env,
+            NODE_ENV: 'test',
+            WEBUI_URL: mockServer.url,
+          },
+        });
+      } else {
+        // Production mode: Electron spawns ah webui from bundled binary.
+        console.log('[fixture] Starting in production mode...');
+        console.log('[fixture] Electron will spawn ah webui from dist-electron/cli/');
 
-      // Verify bundled binary exists
-      const { existsSync } = await import('fs');
-      const bundledBinary = join(__dirname, '../../dist-electron/cli', 'ah');
+        // Verify bundled binary exists.
+        const { existsSync } = await import('fs');
+        const bundledBinary = join(__dirname, '../../dist-electron/cli', 'ah');
 
-      if (!existsSync(bundledBinary)) {
-        throw new Error(
-          `Bundled binary not found at ${bundledBinary}. ` +
-            `Run 'just manual-test-electron-production' first to build and copy the binary.`,
-        );
+        if (!existsSync(bundledBinary)) {
+          throw new Error(
+            `Bundled binary not found at ${bundledBinary}. ` +
+              `Run 'just manual-test-electron-production' first to build and copy the binary.`,
+          );
+        }
+
+        console.log(`[fixture] Using bundled binary: ${bundledBinary}`);
+
+        electronApp = await electron.launch({
+          executablePath: electronExecutable,
+          args: [...ciChromiumArgs, distElectronPath],
+          timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
+          env: {
+            ...process.env,
+            NODE_ENV: 'test',
+            // No WEBUI_URL - Electron will spawn ah webui from bundled binary.
+          },
+        });
+
+        // In production mode, wait for ah webui to start (via PID file mechanism).
+        // The app will show ready status when WebUI is loaded.
+        console.log('[fixture] Waiting for ah webui subprocess to start...');
       }
 
-      console.log(`[fixture] Using bundled binary: ${bundledBinary}`);
-
-      electronApp = await electron.launch({
-        executablePath: electronExecutable,
-        args: [...ciChromiumArgs, distElectronPath],
-        timeout: 60000,
-        env: {
-          ...process.env,
-          NODE_ENV: 'test',
-          // No WEBUI_URL - Electron will spawn ah webui from bundled binary
-        },
-      });
-
-      // In production mode, wait for ah webui to start (via PID file mechanism)
-      // The app will show ready status when WebUI is loaded
-      console.log('[fixture] Waiting for ah webui subprocess to start...');
-    }
-
-    await use(electronApp);
-
-    // Cleanup
-    await electronApp.close();
-    if (mockServer) {
-      mockServer.kill();
+      await use(electronApp);
+    } finally {
+      await closeElectronApp(electronApp);
+      if (mockServer) {
+        mockServer.kill();
+      }
     }
   },
 

@@ -142,7 +142,7 @@ The handler:
    `https://<ah-instance>/api/v1/chat/zulip/webhook/<webhook-secret>`.
 
 **Transport selection.** The install handler defaults to `webhook`.
-To opt in to `event_queue` add `"transport": "event_queve"` to the
+To opt in to `event_queue` add `"transport": "event_queue"` to the
 request body OR, equivalently, run a follow-up
 `PATCH /chat/zulip/install/{id}` that updates
 `install_metadata.transport`. After the patch the supervisor will

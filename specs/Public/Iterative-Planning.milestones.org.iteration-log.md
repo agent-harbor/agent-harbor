@@ -159,7 +159,7 @@ pattern. Observations worth feeding back into the prompt templates:
    pattern's insistence on a review-only final pass is justified by
    this single finding alone.
 
-4. **Same-finding-twice did not fire.** The executive_summary length
+4. **Same-finding-twice did not fire.** The `executive_summary` length
    was flagged in both review passes (~586 chars in iter 1, 157 chars
    in iter 2). Since the iter-2 finding was a _new_ finding (different
    character count and different fix proposal) rather than a verbatim

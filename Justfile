@@ -2374,7 +2374,7 @@ webui-test-e2e:
 
 # Run WebUI accessibility tests only
 webui-test-a11y:
-    cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --grep "@accessibility"
+    cd webui/app && yarn test:run src/test/__tests__/accessibility.test.tsx
 
 # Run WebUI performance tests only
 webui-test-perf:
@@ -5743,7 +5743,7 @@ bench-nim *args:
       --projects nim-bootstrap \
       --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
       --sandbox both \
-      --fs disable,zfs,btrfs,agentfs-fuse,agentfs-fuse-in-memory,agentfs-fskit,agentfs-interpose,agentfs-interpose-in-memory \
+      --fs disable,zfs,btrfs,agentfs-fuse,agentfs-fuse-in-memory,agentfs-fskit,agentfs-interpose \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-nim-bootstrap.json \

@@ -10,6 +10,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { resolveElectronExecutable } from './helpers/electron-path';
 import { spawnMockServer, type MockServer } from './helpers/mock-server';
+import { closeElectronApp, ELECTRON_LAUNCH_TIMEOUT_MS } from './helpers/electron-lifecycle';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +47,7 @@ test.describe('Static WebUI Integration', () => {
     electronApp = await electron.launch({
       executablePath: electronExecutable,
       args: [...ciChromiumArgs, path.join(__dirname, '../dist-electron/index.js')],
+      timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
       env: {
         ...process.env,
         NODE_ENV: 'test',
@@ -58,8 +60,11 @@ test.describe('Static WebUI Integration', () => {
   });
 
   test.afterAll(async () => {
-    await electronApp.close();
-    mockServer.kill();
+    try {
+      await closeElectronApp(electronApp);
+    } finally {
+      mockServer?.kill();
+    }
   });
 
   test('should load Electron window successfully', async () => {
@@ -112,16 +117,13 @@ test.describe('Static WebUI Integration', () => {
   });
 
   test('should navigate to settings page', async () => {
-    // Find and click settings link (adjust selector based on actual UI)
-    const settingsLink = window.getByRole('link', { name: /settings/i });
+    const settingsLink = window.locator('nav[aria-label="Primary"] a[href="/settings"]');
 
     if ((await settingsLink.count()) > 0) {
-      await settingsLink.click();
-      await window.waitForTimeout(500);
+      await expect(settingsLink).toBeVisible();
+      await settingsLink.evaluate((link: HTMLAnchorElement) => link.click());
 
-      // Check that URL changed or content updated
-      const url = window.url();
-      expect(url).toContain('settings');
+      await expect(window).toHaveURL(/\/settings(?:[?#]|$)/);
     }
   });
 });

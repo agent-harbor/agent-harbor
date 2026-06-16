@@ -351,8 +351,10 @@ export class ApiClient {
         const searchParams = new URLSearchParams();
         if (params?.status)
             searchParams.set('status', params.status);
+        if (params?.tenantId)
+            searchParams.set('tenant_id', params.tenantId);
         if (params?.projectId)
-            searchParams.set('projectId', params.projectId);
+            searchParams.set('project_id', params.projectId);
         if (params?.taskId)
             searchParams.set('task_id', params.taskId);
         if (params?.page)

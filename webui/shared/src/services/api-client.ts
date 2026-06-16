@@ -57,6 +57,7 @@ export interface ApiClient {
    */
   readonly listSessions: (params?: {
     status?: string;
+    tenantId?: string;
     projectId?: string;
     page?: number;
     perPage?: number;
@@ -293,6 +294,7 @@ export function createApiClientService(client: RestApiClient) {
 
     listSessions: (params?: {
       status?: string;
+      tenantId?: string;
       projectId?: string;
       page?: number;
       perPage?: number;

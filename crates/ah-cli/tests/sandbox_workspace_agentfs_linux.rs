@@ -40,7 +40,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Path to the `ah` binary the integration test should drive. Cargo
 /// populates `CARGO_BIN_EXE_ah` automatically for integration tests in
@@ -279,6 +279,24 @@ fn run_sandbox(
     )
 }
 
+fn write_sandbox_output_log(test_name: &str, stdout: &str, stderr: &str) -> PathBuf {
+    let log_dir = ah_binary_path()
+        .parent()
+        .and_then(|target| target.parent())
+        .unwrap_or_else(|| Path::new("target"))
+        .join("test-logs")
+        .join("ah-cli");
+    std::fs::create_dir_all(&log_dir).expect("create ah-cli test log dir");
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = log_dir.join(format!(
+        "{test_name}-{}-{timestamp}.log",
+        std::process::id()
+    ));
+    let body = format!("stdout:\n{stdout}\n\nstderr:\n{stderr}\n");
+    std::fs::write(&path, body).expect("write sandbox output log");
+    path
+}
+
 /// The core file-isolation assertion. Mirrors the Windows variant in
 /// `sandbox_workspace_agentfs_windows.rs::assert_sandbox_does_not_leak`.
 fn assert_sandbox_does_not_leak(provider: &str) {
@@ -344,4 +362,346 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 #[test]
 fn linux_sandbox_agentfs_interpose_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentfs-interpose");
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_access_sees_overlay_git_config() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let bash_cmd = "\
+        set -euo pipefail; \
+        mkdir nested; \
+        cd nested; \
+        git init -q; \
+        git remote add origin https://example.invalid/csources_v3.git; \
+        test -r .git/config; \
+        git remote -v";
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_access_sees_overlay_git_config",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "interposed git remote/access workflow exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("origin\thttps://example.invalid/csources_v3.git (fetch)"),
+        "git remote -v did not report the overlay-created remote; log: {}",
+        log_path.display()
+    );
+    assert!(
+        !ws_path.join("nested/.git/config").exists(),
+        "overlay-created .git/config leaked to host workspace; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_statx_sees_lower_only_nested_directory() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let lower_dir = ws_path.join("lib/std/private");
+    std::fs::create_dir_all(&lower_dir).expect("create lower-only nested directory");
+    std::fs::write(lower_dir.join("since.nim"), "discard\n").expect("write lower-only file");
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let bash_cmd = "\
+        set -euo pipefail; \
+        test -f lib/std/private/since.nim; \
+        ls -ld lib/std/private; \
+        ls lib/std/private | grep -Fx since.nim";
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_statx_sees_lower_only_nested_directory",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "interposed statx/ls workflow exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("since.nim"),
+        "ls did not report the lower-only file; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_find_stats_lower_only_entries_after_fcntl_dupfd() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    std::fs::create_dir_all(ws_path.join("lib/arch")).expect("create lower-only arch dir");
+    std::fs::create_dir_all(ws_path.join("lib/pure")).expect("create lower-only pure dir");
+    std::fs::create_dir_all(ws_path.join("lib/std")).expect("create lower-only std dir");
+    std::fs::write(ws_path.join("lib/stdlib.nimble"), "version = \"0.0.0\"\n")
+        .expect("write lower-only nimble file");
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let bash_cmd = r#"set -euo pipefail
+find lib -maxdepth 1 -name '*.nimble' -print > found.txt
+grep -Fx lib/stdlib.nimble found.txt
+find lib -maxdepth 1 -type d -print > dirs.txt
+grep -Fx lib/arch dirs.txt
+grep -Fx lib/pure dirs.txt
+grep -Fx lib/std dirs.txt
+cat >agentfs-glob-probe.c <<'C'
+#include <glob.h>
+#include <stdio.h>
+
+int main(void) {
+    glob_t g = {0};
+    int rc = glob("lib/*.nimble", 0, NULL, &g);
+    if (rc != 0) {
+        return rc;
+    }
+    for (size_t i = 0; i < g.gl_pathc; i++) {
+        puts(g.gl_pathv[i]);
+    }
+    globfree(&g);
+    return 0;
+}
+C
+TMPDIR=/tmp cc agentfs-glob-probe.c -o agentfs-glob-probe
+./agentfs-glob-probe | tee glob.txt
+grep -Fx lib/stdlib.nimble glob.txt
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_find_stats_lower_only_entries_after_fcntl_dupfd",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "interposed find/fcntl workflow exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("lib/stdlib.nimble"),
+        "find did not report the lower-only nimble package file; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_fresh_branch_does_not_see_stale_backstore_entries() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let seed_cmd = r#"set -euo pipefail
+mkdir -p dist/nimble/vendor/checksums
+printf '[submodule "vendor/checksums"]\n\tpath = vendor/checksums\n\turl = https://example.invalid/checksums.git\n' > dist/nimble/.gitmodules
+printf 'gitdir: ../../.git/modules/vendor/checksums\n' > dist/nimble/vendor/checksums/.git
+test -e dist/nimble/.gitmodules
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        seed_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_fresh_branch_does_not_see_stale_backstore_entries_seed",
+        &stdout,
+        &stderr,
+    );
+    assert_eq!(
+        rc,
+        0,
+        "interposed stale-backstore seed workflow exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        !ws_path.join("dist/nimble/.gitmodules").exists(),
+        "seeded .gitmodules leaked to host workspace; log: {}",
+        log_path.display()
+    );
+
+    let fresh_cmd = r#"set -euo pipefail
+test ! -e dist/nimble/.gitmodules
+test ! -e dist/nimble/vendor/checksums/.git
+if find dist -name .gitmodules -print 2>/dev/null | grep -q .; then
+    exit 3
+fi
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        fresh_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_fresh_branch_does_not_see_stale_backstore_entries_fresh",
+        &stdout,
+        &stderr,
+    );
+    assert_eq!(
+        rc,
+        0,
+        "fresh interposed branch saw stale backstore entries ({rc}); log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let lower_dir = ws_path.join("lib/std/private");
+    std::fs::create_dir_all(&lower_dir).expect("create lower-only nested directory");
+    std::fs::write(lower_dir.join("since.nim"), "discard\n").expect("write lower-only file");
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let bash_cmd = r#"set -euo pipefail
+cat >agentfs-realpath-probe.c <<'C'
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        return 64;
+    }
+    errno = ENOENT;
+    char *resolved = realpath(argv[1], NULL);
+    if (resolved == NULL) {
+        perror("realpath");
+        return 2;
+    }
+    puts(resolved);
+    free(resolved);
+    return 0;
+}
+C
+TMPDIR=/tmp cc agentfs-realpath-probe.c -o agentfs-realpath-probe
+resolved=$(./agentfs-realpath-probe lib/std/private/since.nim)
+test "$resolved" = "$PWD/lib/std/private/since.nim"
+printf '%s\n' "$resolved"
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "interposed realpath workflow exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("lib/std/private/since.nim"),
+        "realpath did not report the lower-only file; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_can_execute_overlay_created_binary() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let bash_cmd = "\
+        set -euo pipefail; \
+        mkdir -p bin; \
+        printf '#!/usr/bin/env bash\\necho overlay-exec-ok\\n' > bin/generated-tool; \
+        chmod +x bin/generated-tool; \
+        test -x bin/generated-tool; \
+        ./bin/generated-tool";
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_can_execute_overlay_created_binary",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "overlay-created executable failed to run ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("overlay-exec-ok"),
+        "overlay-created executable did not produce expected output; log: {}",
+        log_path.display()
+    );
+    assert!(
+        !ws_path.join("bin/generated-tool").exists(),
+        "overlay-created executable leaked to host workspace; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 }

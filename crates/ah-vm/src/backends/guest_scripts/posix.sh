@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # vm-harness Tier-1 in-guest POSIX runner.
 #
 # Generic primitives only — exec a command, install/uninstall an argv-trace
