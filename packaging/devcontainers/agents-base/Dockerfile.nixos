@@ -1,0 +1,100 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC28 — Layer-2.5 `agent-harbor-agents-base` (NixOS flavor).
+#
+# Builds on top of the SC28 Family A Layer-2 base
+# (`agent-harbor-nixos-devcontainer-base`) and adds the agentic CLIs
+# from the flake's `pkgs.ai-coding-agents` bundle. Because the base
+# image is a real NixOS-style rootfs, the agentic CLIs are added by
+# layering an additional flake-built profile on top — NOT by
+# re-fetching them at image-build time via `nix profile install`.
+#
+# How the agentic CLIs land in the image (operator perspective):
+#
+#   1. Run the SC28 base image build:
+#        nix build .#packages.<system>.ah-devcontainer-nixos-base
+#   2. Run the layered flake output that adds `pkgs.ai-coding-agents`
+#      and the per-agent hook scripts on top. This Dockerfile is the
+#      Docker-driver view: the actual extra layer is provided by the
+#      caller via `--build-arg AGENTS_BASE_IMAGE=...`.
+#
+# Layer chain (NixOS flavor):
+#   Layer-1 = scratch (or upstream minimal image)
+#   Layer-2 = agent-harbor-nixos-devcontainer-base (SC28 Family A)
+#   Layer-2.5 = THIS image                         (SC28 Layer-2.5 NixOS)
+#   Layer-3 = .devcontainer/Dockerfile             (BASE_FLAVOR=nixos)
+#   Layer-4 = per-commit starting point
+
+ARG NIXOS_BASE_IMAGE=agent-harbor-nixos-devcontainer-base:latest
+FROM ${NIXOS_BASE_IMAGE}
+
+# The NixOS-style base image runs as the `agent` user (UID 605).
+USER agent
+WORKDIR /home/agent
+
+# ─── 1. Per-agent hook bridges ──────────────────────────────────────────────
+# Same hook layout as the SC11 hybrid: per-agent canonical hook scripts
+# in well-known paths so the agent runtimes discover them automatically.
+USER root
+RUN mkdir -p \
+    /home/agent/.claude/hooks \
+    /home/agent/.codex/hooks \
+    /home/agent/.config/codex/hooks \
+    /home/agent/.config/gemini-cli/hooks \
+    /home/agent/.config/cursor-cli/hooks \
+    /home/agent/.config/opencode/hooks \
+    /home/agent/.config/aider/hooks \
+    /home/agent/.local/bin \
+    && chown -R agent:agent /home/agent/.claude /home/agent/.codex /home/agent/.config /home/agent/.local
+
+COPY --chmod=755 --chown=agent:agent hooks/ah-emit-session-moment.sh \
+    /home/agent/.local/bin/ah-emit-session-moment
+COPY --chmod=644 --chown=agent:agent hooks/README.md \
+    /home/agent/.claude/hooks/README.md
+COPY --chmod=644 --chown=agent:agent hooks/README.md \
+    /home/agent/.config/codex/hooks/README.md
+
+COPY --chmod=755 --chown=agent:agent hooks/claude/on-tool-use.sh \
+    /home/agent/.claude/hooks/on-tool-use
+COPY --chmod=755 --chown=agent:agent hooks/claude/on-message.sh \
+    /home/agent/.claude/hooks/on-message
+COPY --chmod=755 --chown=agent:agent hooks/claude/on-thinking.sh \
+    /home/agent/.claude/hooks/on-thinking
+
+COPY --chmod=755 --chown=agent:agent hooks/codex/on-tool-use.sh \
+    /home/agent/.codex/hooks/on-tool-use
+COPY --chmod=755 --chown=agent:agent hooks/codex/on-message.sh \
+    /home/agent/.codex/hooks/on-message
+COPY --chmod=755 --chown=agent:agent hooks/codex/on-thinking.sh \
+    /home/agent/.codex/hooks/on-thinking
+
+# ─── 2. Agent CLI bundle from the flake's `pkgs.ai-coding-agents` ──────────
+# For the NixOS flavor, the agentic CLIs are layered in via a sibling
+# flake output (`packages.<system>.ai-coding-agents`) rather than fetched
+# at image-build time. The Dockerfile is a thin shell — the actual
+# /nix/store paths come from `dockerTools.buildLayeredImage` chaining or
+# from a build-arg-injected tarball.
+#
+# For docker-only consumers without a Nix builder, the SC11 hybrid path
+# (`Dockerfile.legacy-hybrid`) is the fallback: it `nix profile install`s
+# each agent at image-build time inside an Ubuntu+Nix base.
+ARG AGENT_CLI_LAYER_PATH=""
+COPY --chmod=755 scripts/probe.sh /usr/local/sbin/probe-agents-base.sh
+
+# ─── 3. Credential bridges ──────────────────────────────────────────────────
+# Per spec §"Credential Propagation Framework": ENV pass-through is
+# handled at `docker run` time; netrc / gh hosts.yml / ssh-agent mounts
+# are arranged by devcontainer.json on the consumer side. This Dockerfile
+# only pre-creates the destination paths so the bind mounts attach
+# cleanly.
+RUN mkdir -p \
+    /home/agent/.config/gh \
+    /home/agent/.ssh \
+    && chown -R agent:agent /home/agent/.config /home/agent/.ssh
+
+USER agent
+
+# ─── 4. Entrypoint inherited from Layer-2 ───────────────────────────────────
+# The NixOS base already declares tini + ah-container-entrypoint as
+# ENTRYPOINT; we do not need to redeclare it.

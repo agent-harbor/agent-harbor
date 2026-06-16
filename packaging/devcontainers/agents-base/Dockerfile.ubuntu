@@ -1,0 +1,117 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC28 — Layer-2.5 `agent-harbor-agents-base` (Ubuntu flavor).
+#
+# Builds on top of the SC28 Family B Layer-2 base
+# (`agent-harbor-ubuntu-devcontainer-base`) and installs the agentic
+# CLIs the SC11 hybrid manages via Nix here through native package
+# managers: npm for Node-shipped agents (claude-code, codex, etc.),
+# pip for Python-shipped agents, and direct binary download for the
+# rest. This keeps the image Nix-free, matching the Family B charter.
+#
+# Layer chain (Ubuntu flavor):
+#   Layer-1 = mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04
+#   Layer-2 = agent-harbor-ubuntu-devcontainer-base (SC28 Family B)
+#   Layer-2.5 = THIS image                          (SC28 Layer-2.5 Ubuntu)
+#   Layer-3 = .devcontainer/Dockerfile              (BASE_FLAVOR=ubuntu)
+#   Layer-4 = per-commit starting point
+
+ARG UBUNTU_BASE_IMAGE=agent-harbor-ubuntu-devcontainer-base:latest
+FROM ${UBUNTU_BASE_IMAGE}
+
+# Switch to root for the install steps; restore `agent` as default at end.
+USER root
+WORKDIR /tmp
+
+# ─── 1. Node.js + npm for the npm-shipped agents ───────────────────────────
+# claude-code, codex, codex-acp, claude-code-acp, opencode, and a few
+# others ship as npm packages. Use the NodeSource setup script for a
+# modern Node.js LTS; falls back to the Ubuntu archive `nodejs` when
+# offline (the SC15 harness path passes --build-arg OFFLINE=true).
+ARG OFFLINE=false
+RUN if [ "${OFFLINE}" = "true" ]; then \
+        apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs npm; \
+    else \
+        apt-get update \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+            && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# ─── 2. Python3 + pipx for the pip-shipped agents ──────────────────────────
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-venv \
+        pipx \
+    && rm -rf /var/lib/apt/lists/*
+
+# ─── 3. Install agentic CLIs ────────────────────────────────────────────────
+# Source of truth: `nix/package-sets/tools.nix` `aiCodingAgents`. We map
+# each Nix attribute to the upstream distribution channel:
+#
+#   claude-code        → npm i -g @anthropic-ai/claude-code
+#   codex / codex-acp  → npm i -g @openai/codex (codex-acp ships in same package)
+#   claude-code-acp    → npm i -g @anthropic-ai/claude-code-acp
+#   gemini-cli         → npm i -g @google/gemini-cli
+#   opencode           → npm i -g opencode-ai
+#   cursor-cli         → npm i -g @cursor/cli
+#   github-copilot-cli → npm i -g @githubnext/github-copilot-cli
+#   amp                → npm i -g @sourcegraph/amp
+#   qwen-code          → npm i -g @qwen/qwen-code
+#   crush              → curl install (Bubble Tea CLI; npm not used upstream)
+#   goose-cli          → curl install (uses block.github.io install script)
+#   windsurf           → x86_64 only; direct download (not implemented offline)
+#
+# Each install is independent — failure of one does not abort the layer.
+COPY --chmod=755 scripts/install-agents-ubuntu.sh /usr/local/sbin/install-agents-ubuntu.sh
+RUN /usr/local/sbin/install-agents-ubuntu.sh || \
+    (echo "WARN: some agent installs failed; the image is still usable for the agents that did install"; \
+     true)
+
+# ─── 4. Per-agent hook bridges ──────────────────────────────────────────────
+RUN mkdir -p \
+    /home/agent/.claude/hooks \
+    /home/agent/.codex/hooks \
+    /home/agent/.config/codex/hooks \
+    /home/agent/.config/gemini-cli/hooks \
+    /home/agent/.config/cursor-cli/hooks \
+    /home/agent/.config/opencode/hooks \
+    /home/agent/.config/aider/hooks \
+    /home/agent/.local/bin \
+    && chown -R agent:agent /home/agent/.claude /home/agent/.codex /home/agent/.config /home/agent/.local
+
+COPY --chmod=755 --chown=agent:agent hooks/ah-emit-session-moment.sh \
+    /home/agent/.local/bin/ah-emit-session-moment
+COPY --chmod=644 --chown=agent:agent hooks/README.md \
+    /home/agent/.claude/hooks/README.md
+COPY --chmod=644 --chown=agent:agent hooks/README.md \
+    /home/agent/.config/codex/hooks/README.md
+
+COPY --chmod=755 --chown=agent:agent hooks/claude/on-tool-use.sh \
+    /home/agent/.claude/hooks/on-tool-use
+COPY --chmod=755 --chown=agent:agent hooks/claude/on-message.sh \
+    /home/agent/.claude/hooks/on-message
+COPY --chmod=755 --chown=agent:agent hooks/claude/on-thinking.sh \
+    /home/agent/.claude/hooks/on-thinking
+
+COPY --chmod=755 --chown=agent:agent hooks/codex/on-tool-use.sh \
+    /home/agent/.codex/hooks/on-tool-use
+COPY --chmod=755 --chown=agent:agent hooks/codex/on-message.sh \
+    /home/agent/.codex/hooks/on-message
+COPY --chmod=755 --chown=agent:agent hooks/codex/on-thinking.sh \
+    /home/agent/.codex/hooks/on-thinking
+
+# ─── 5. Credential bridges ──────────────────────────────────────────────────
+RUN mkdir -p /home/agent/.config/gh /home/agent/.ssh \
+    && chown -R agent:agent /home/agent/.config /home/agent/.ssh
+
+USER agent
+WORKDIR /home/agent
+
+# ─── 6. Entrypoint inherited from Layer-2 ───────────────────────────────────
+# The Ubuntu base already declares tini + ah-container-entrypoint as
+# ENTRYPOINT; we do not need to redeclare it.
