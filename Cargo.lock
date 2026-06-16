@@ -939,6 +939,7 @@ dependencies = [
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",
+ "ah-ampa-ui-adapter-sdk",
  "ah-bot-manager",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",

@@ -5,6 +5,8 @@
 
 pub mod acquisition_service;
 pub mod commands;
+pub mod refresh;
+pub mod refresh_adapter;
 pub mod share;
 pub mod sync;
 pub mod web_reauth;

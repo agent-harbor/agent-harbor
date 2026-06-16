@@ -781,6 +781,47 @@ impl Vault {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// List every team this vault knows about, by logical (unsanitized) team id.
+    ///
+    /// Used by the M8 refresh flow to discover which team(s) a refreshed
+    /// credential has been shared with (so the new signed version is re-wrapped
+    /// + queued for sync to each). Returns an empty list when no teams exist.
+    pub fn list_team_ids(&self) -> Result<Vec<String>> {
+        let dir = self.paths.teams_dir();
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| VaultError::io(&dir, e))? {
+            let entry = entry.map_err(|e| VaultError::io(&dir, e))?;
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let state_file = entry.path().join("team.json");
+            if !state_file.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&state_file).map_err(|e| VaultError::io(&state_file, e))?;
+            if let Ok(state) = serde_json::from_slice::<TeamState>(&bytes) {
+                ids.push(state.team_id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Whether `object_id` is shared with `team_id` — i.e. the team carries a
+    /// per-secret authorized-refresher designation for it (set by
+    /// `ah credentials share`). The M8 refresh flow uses this to decide whether a
+    /// refreshed credential must be re-sealed + re-signed for the team.
+    pub fn team_shares_object(&self, team_id: &str, object_id: &str) -> Result<bool> {
+        match self.read_team(team_id) {
+            Ok(state) => Ok(state.secret_refreshers.contains_key(object_id)),
+            Err(VaultError::TeamNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Add a member to a team: wrap the current Team Key to the new member's
     /// public key. Requires the live current [`TeamKey`] (obtained via
     /// [`TeamState::unwrap_team_key`]). Does **not** re-encrypt any object.

@@ -110,6 +110,34 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
+    /// Refresh an account's credential by driving its provider-login adapter (M8).
+    ///
+    /// Runs the per-agent refresh adapter to mint a fresh credential, writes it
+    /// through the normal registry path (the locally refreshed token becomes the
+    /// authoritative copy), and — when the account is shared to a team — signs +
+    /// re-wraps the new version (M7) and queues it for sync.
+    Refresh {
+        /// Account name or alias
+        account: String,
+        /// Login flow to drive (`native` runs the agent's own login; `web`
+        /// routes the browser through an Agent Harbor browser profile).
+        #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
+        mode: ReauthMethod,
+        /// Agent Harbor browser profile used by the web flow
+        #[arg(long, default_value = "default")]
+        browser_profile: String,
+        /// Maximum time to wait for the login flow
+        #[arg(long, default_value_t = 1800)]
+        timeout_seconds: u64,
+        /// Passphrase for encrypted accounts (credential at-rest encryption)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Vault passphrase used to unlock for the shared-credential re-sign +
+        /// re-wrap (falls back to AH_VAULT_PASSPHRASE / prompt). Only needed when
+        /// the account is shared to a team.
+        #[arg(long)]
+        vault_passphrase: Option<String>,
+    },
     /// Encrypt an existing plaintext account
     Encrypt {
         /// Account name or alias
@@ -294,6 +322,15 @@ pub enum ReauthMethod {
     Web,
 }
 
+impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
+    fn from(m: ReauthMethod) -> Self {
+        match m {
+            ReauthMethod::Native => Self::Native,
+            ReauthMethod::Web => Self::Web,
+        }
+    }
+}
+
 impl CredentialsArgs {
     /// Execute the credential command set.
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
@@ -372,6 +409,26 @@ impl CredentialsArgs {
                     method,
                     &browser_profile,
                     timeout_seconds,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Refresh {
+                account,
+                mode,
+                browser_profile,
+                timeout_seconds,
+                passphrase,
+                vault_passphrase,
+            } => {
+                crate::credentials::refresh::run_refresh(
+                    &credentials_config,
+                    &account,
+                    mode.into(),
+                    &browser_profile,
+                    timeout_seconds,
+                    passphrase.as_deref(),
+                    vault_passphrase.as_deref(),
                     self.json,
                 )
                 .await
