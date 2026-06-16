@@ -40,6 +40,19 @@ struct TestEnv {
 impl TestEnv {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tmpdir");
+        // SC29 (AF 3.1): isolate AH_HOME per test so the in-process
+        // daemon opens a FRESH state DB inside this tempdir rather than
+        // the user-wide `~/.local/state/agent-harbor/<worktree>/state.db`.
+        // On a dev box that shared DB can carry a migration that was
+        // modified after it was applied, which fails the daemon's
+        // migration check at startup ("migration … was previously
+        // applied but has been modified", SC16 Caveat 1.1) — the daemon
+        // then never writes its PID file and every lifecycle assertion
+        // times out. nextest runs each test in its own process, so this
+        // process-global env var does not race with sibling tests.
+        let ah_home = tmp.path().join("ah-home");
+        std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
+        std::env::set_var("AH_HOME", &ah_home);
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         Self {
