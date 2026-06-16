@@ -237,6 +237,7 @@ out/
 .ah/*
 !.ah/vm-recipe.toml
 !.ah/devcontainer-recipe.toml
+!.ah/devcontainer-recipe-ubuntu.toml
 !.ah/vm-recipes/
 
 # Packages for third-party agent evals
