@@ -4322,9 +4322,10 @@ impl AgentStartArgs {
     /// `TartVmSessionLauncher`).
     ///
     /// This is the SC10 replacement for the pre-SC10
-    /// [`Self::run_in_devcontainer`] dual-REST-hop path. The OLD path
-    /// remains accessible via `AH_DEVCONTAINER_LEGACY_REST_HOP=1` for
-    /// one release while remaining callers migrate.
+    /// [`Self::run_in_devcontainer`] dual-REST-hop path. SC22 D4 retired
+    /// the legacy dual-REST-hop path entirely; the
+    /// `AH_DEVCONTAINER_LEGACY_REST_HOP=1` env-var escape hatch is
+    /// gone, all devcontainer dispatches now route through this method.
     ///
     /// Concretely: this method is a thin wrapper around
     /// [`Self::run_vm_task`] that overrides the
