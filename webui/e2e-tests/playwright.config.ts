@@ -178,6 +178,9 @@ export default defineConfig({
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
         '**/scheduled-tasks-dashboard.spec.ts',
+        // M17: WebUI /auth/device verification view, driven with a WebAuthn
+        // virtual authenticator (CDP) + a stateful device-grant mock.
+        '**/device-verification.spec.ts',
         // NOTE: toast-visual.spec.ts, draft-save-status.spec.ts, and
         // tom-select-components.spec.ts each carry @accessibility-tagged
         // cases but their beforeEach blocks assume the dashboard already
