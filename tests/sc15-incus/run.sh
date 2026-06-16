@@ -31,7 +31,12 @@ PROJECT="${AH_SC15_INCUS_PROJECT:-ah-sc15}"
 KEEP_CLUSTER="${AH_SC15_KEEP_CLUSTER:-}"
 SKIP_KVM="${AH_SC15_SKIP_KVM:-}"
 BASE_FAMILY="${AH_SC15_BASE_FAMILY:-nixos}"
-AH_BIN="${AH_BIN:-$(command -v ah || true)}"
+# SC29 (§2): AH_BIN is the `ah` path *inside* the role containers
+# (scenarios `incus exec ah-host -- "$AH_BIN" …`), not a host path. The
+# nixos role images install `ah` system-wide at
+# /run/current-system/sw/bin/ah. Override for the ubuntu family / a
+# custom layout.
+AH_BIN="${AH_BIN:-/run/current-system/sw/bin/ah}"
 
 log() { printf '[sc15] %s\n' "$*" >&2; }
 fail() {
@@ -72,6 +77,37 @@ probe_incus() {
   log "incus daemon reachable; using project '$PROJECT'."
 }
 
+# SC29 (§2): host-side prerequisites for running k3s/Nomad inside Incus
+# containers + DHCP on the harness bridge. Best-effort via sudo; each is
+# idempotent and a warning is logged (not a hard fail) if sudo is
+# unavailable, so the harness still runs on a host where these are
+# already provided declaratively (e.g. NixOS `boot.kernel.sysctl` +
+# `networking.firewall.trustedInterfaces`).
+#
+#   - kubelet's ContainerManager aborts if it cannot WRITE these sysctls
+#     (read-only /proc/sys in the container). Presetting them on the host
+#     to kubelet's desired values makes kubelet read-match-skip the write.
+#   - the NixOS host firewall drops DHCP on the `lxdbr0` bridge unless the
+#     interface is trusted; without a lease the instances get no IPv4.
+#   - flannel needs the `vxlan` module loaded on the host (modules are not
+#     namespaced, so the container cannot load it itself).
+host_prep() {
+  local sudo=""
+  command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && sudo="sudo"
+  if [ -z "$sudo" ]; then
+    log "host_prep: passwordless sudo unavailable — assuming the host already provides the k3s sysctls, lxdbr0 firewall trust, and vxlan module."
+    return 0
+  fi
+  $sudo sysctl -q -w vm.overcommit_memory=1 kernel.panic=10 kernel.panic_on_oops=1 2>/dev/null || \
+    log "host_prep: could not set kubelet sysctls (k3s kubelet may fail to start)"
+  $sudo modprobe vxlan 2>/dev/null || true
+  if command -v nft >/dev/null 2>&1; then
+    $sudo nft list chain inet nixos-fw input 2>/dev/null | grep -q 'iifname "lxdbr0"' || \
+      $sudo nft insert rule inet nixos-fw input iifname '"lxdbr0"' accept 2>/dev/null || \
+      log "host_prep: could not add lxdbr0 firewall trust (instances may not get DHCP leases)"
+  fi
+}
+
 probe_kvm() {
   if [ -e /dev/kvm ] && [ -r /dev/kvm ]; then
     log "/dev/kvm available; KubeVirt + Nomad-qemu scenarios will run."
@@ -100,8 +136,10 @@ ensure_bridge() {
   local bridge="lxdbr0"
   if ! incus network show "$bridge" --project default >/dev/null 2>&1; then
     log "creating Incus bridge '$bridge'..."
+    # Explicit subnet: `ipv4.address=auto` can hang probing for a free
+    # range on some hosts.
     incus network create "$bridge" --project default \
-      ipv4.address=auto ipv4.nat=true ipv6.address=none
+      ipv4.address="${AH_SC15_BRIDGE_CIDR:-10.99.0.1/24}" ipv4.nat=true ipv6.address=none
   fi
 }
 
@@ -317,10 +355,13 @@ main() {
   esac
   log "SC27 base-family: $BASE_FAMILY"
 
-  if [ -z "$AH_BIN" ] || [ ! -x "$AH_BIN" ]; then
-    fail "ah binary not found; set AH_BIN= or add 'ah' to PATH"
+  # AH_BIN is validated inside the container after bring-up (it is an
+  # in-container path), not on the host.
+  if [ -z "$AH_BIN" ]; then
+    fail "AH_BIN is empty; set AH_BIN to the in-container ah path"
   fi
   probe_incus
+  host_prep
   trap teardown EXIT
 
   bring_up_cluster

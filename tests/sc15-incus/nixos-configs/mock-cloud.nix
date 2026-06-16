@@ -41,7 +41,10 @@ let
     after = [ "network.target" ];
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      ExecStart = "${pkgs.jre_minimal}/bin/java -jar ${wiremockJar} --port ${toString port} --root-dir /var/lib/wiremock/${cloud}";
+      # wiremock needs a full JRE — `jre_minimal` omits modules it
+      # loads at runtime (e.g. `java.util.logging.Logger`), which makes
+      # it crash-loop with NoClassDefFoundError.
+      ExecStart = "${pkgs.jre}/bin/java -jar ${wiremockJar} --port ${toString port} --root-dir /var/lib/wiremock/${cloud}";
       Restart = "on-failure";
       DynamicUser = true;
       StateDirectory = "wiremock/${cloud}";
