@@ -38,6 +38,10 @@
       # in nix/packages.nix to avoid the perSystem.packages self-merge
       # cycle that `config.packages.ah` triggers.
       ahPackage = config.legacyPackages.ah-binary or null;
+      # SC31: the in-VM AgentFS control-plane daemon — baked alongside
+      # `ah` so the in-VM `InVmLocalServices::execute_agent` can wire an
+      # `AgentFsProvider` to it (closes the SC30 in-VM AgentFS gap).
+      agentfsDaemonPackage = config.legacyPackages.agentfs-daemon-binary or null;
 
       # Static `/etc/passwd` + `/etc/group` describing the SC27-pinned
       # users so the rootfs has a real user table (matters when the
@@ -66,6 +70,22 @@
         # Phase 1: SC10 carrier bootstrap.
         if [ -n "''${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ] && command -v ah >/dev/null 2>&1; then
           ah server bootstrap-from-carrier || true
+        fi
+
+        # SC31: when the image bake included `agentfs-daemon`, fork it
+        # into the background so the in-VM `InVmLocalServices::
+        # execute_agent` has a control socket to talk to. We use a
+        # deterministic path under /var/lib so the dispatcher can find
+        # it without out-of-band configuration; `AGENTFS_INTERPOSE_SOCKET`
+        # mirrors what the SC27 NixOS module sets.
+        if command -v agentfs-daemon >/dev/null 2>&1; then
+          mkdir -p /var/lib/agentfs-daemon/backstore 2>/dev/null || true
+          export AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock
+          rm -f "$AGENTFS_INTERPOSE_SOCKET" 2>/dev/null || true
+          agentfs-daemon "$AGENTFS_INTERPOSE_SOCKET" \
+              --backstore-mode HostFs \
+              --backstore-root /var/lib/agentfs-daemon/backstore \
+              >/var/log/agentfs-daemon.log 2>&1 &
         fi
 
         # Phase 2: dispatch.
@@ -107,6 +127,7 @@
             pkgs.bashInteractive
             pkgs.coreutils
             pkgs.curl
+            pkgs.fuse3
             pkgs.gitMinimal
             pkgs.gnused
             pkgs.gnugrep
@@ -117,6 +138,14 @@
             entrypointShim
             usersFiles
             mitmCaMarker
+          ]
+          # SC31: bake the in-VM AgentFS daemon into the Family A
+          # devcontainer base when the legacyPackages alias is wired.
+          # The entrypoint shim below forks `agentfs-daemon` (best
+          # effort — when the binary is absent the in-VM dispatcher
+          # falls back to the git-backed branch path).
+          ++ lib.optionals (agentfsDaemonPackage != null) [
+            agentfsDaemonPackage
           ];
 
           config = {

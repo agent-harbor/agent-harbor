@@ -1320,6 +1320,10 @@
         # in `nix/sc28-devcontainer-images.nix`. Same anti-recursion
         # rationale as `ah-followerd` above.
         ah-binary = ah-binary;
+        # SC31: surface the in-VM AgentFS daemon for the same image so
+        # the entrypoint shim can `command -v agentfs-daemon` and fork
+        # it into the background at container start.
+        agentfs-daemon-binary = agentfs-daemon-binary;
       };
 
       checks = {
