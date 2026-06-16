@@ -43,6 +43,7 @@ pub mod hex;
 pub mod object;
 pub mod paths;
 pub mod session;
+pub mod team;
 pub mod umk;
 pub mod unlock;
 pub mod vault;
@@ -56,6 +57,10 @@ pub use error::{Result, VaultError};
 pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id};
 pub use paths::VaultPaths;
 pub use session::SessionCache;
+pub use team::{
+    MemberRecord, RemovalOutcome, RotatedTeamKeys, SharedObject, TeamKey, TeamState,
+    sanitize_team_id,
+};
 pub use umk::{UnlockedVault, WrappedVault};
 pub use unlock::{
     CapabilityProbe, HostCapabilities, OsKeychainBackend, PasskeyPrfBackend, PrfEvaluator,

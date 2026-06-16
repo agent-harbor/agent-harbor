@@ -114,6 +114,28 @@ pub enum VaultError {
     /// the vault permanently unrecoverable (design §"Decryption Configuration").
     #[error("unlock policy violation: {0}")]
     UnlockPolicy(&'static str),
+
+    /// A referenced team does not exist on disk (`vault/teams/<team>/`).
+    #[error("team not found: {0}")]
+    TeamNotFound(String),
+
+    /// A referenced team member is not part of the team's roster.
+    #[error("team member not found: {0}")]
+    MemberNotFound(String),
+
+    /// A member id already exists in the team's roster (duplicate add).
+    #[error("team member already exists: {0}")]
+    MemberExists(String),
+
+    /// A team operation would leave the team with no members (e.g. removing the
+    /// last member), which is refused.
+    #[error("refusing to remove the last remaining team member")]
+    LastMember,
+
+    /// A shared object referenced a Team-Key epoch the team can no longer
+    /// decrypt (older than its `min_decryption_epoch`, i.e. archived).
+    #[error("shared object epoch {0} is older than the team's minimum decryption epoch")]
+    EpochArchived(u64),
 }
 
 impl VaultError {

@@ -23,6 +23,7 @@ use crate::error::{Result, VaultError};
 use crate::object::{SealedObject, SyncState, object_id};
 use crate::paths::VaultPaths;
 use crate::session::SessionCache;
+use crate::team::{RemovalOutcome, SharedObject, TeamKey, TeamState, sanitize_team_id};
 use crate::umk::{UnlockedVault, WrappedVault};
 use crate::unlock::{
     HostCapabilities, OsKeychainBackend, RootUnlockKey, UnlockConfig, UnlockMethod,
@@ -739,6 +740,217 @@ impl Vault {
         };
         let secs = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).ok();
         Ok(secs)
+    }
+
+    // --- Team sharing (M6) ---------------------------------------------------
+    //
+    // A team's membership + per-member wrapped Team Key + epoch live in
+    // `vault/teams/<team>/team.json`. Shared credential objects are stored in the
+    // same `vault/objects/` tree as personal objects, but as `SharedObject`s
+    // (DEK wrapped to the Team Key). The vault facade persists team state and
+    // wires the team-key lifecycle to the on-disk objects; the cryptographic
+    // model itself lives in `crate::team`.
+
+    /// Create a team rooted at this vault, generating a fresh Team Key and
+    /// wrapping it to each initial member's X25519 public key. `members` is a
+    /// list of `(member_id, x25519_public)` pairs. Persists the team state to
+    /// `vault/teams/<team>/team.json`. Returns the live [`TeamKey`] so the
+    /// creator can immediately seal shared secrets without re-unwrapping.
+    pub fn create_team(
+        &mut self,
+        team_id: &str,
+        members: &[(String, [u8; 32])],
+    ) -> Result<TeamKey> {
+        let sanitized = sanitize_team_id(team_id);
+        if self.paths.team_state_file(&sanitized).is_file() {
+            return Err(VaultError::AlreadyExists);
+        }
+        let (state, team_key) = TeamState::create(team_id, members)?;
+        self.write_team_state(&sanitized, &state)?;
+        Ok(team_key)
+    }
+
+    /// Read a team's on-disk state, or [`VaultError::TeamNotFound`] if absent.
+    pub fn read_team(&self, team_id: &str) -> Result<TeamState> {
+        let sanitized = sanitize_team_id(team_id);
+        let path = self.paths.team_state_file(&sanitized);
+        if !path.is_file() {
+            return Err(VaultError::TeamNotFound(team_id.to_string()));
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Add a member to a team: wrap the current Team Key to the new member's
+    /// public key. Requires the live current [`TeamKey`] (obtained via
+    /// [`TeamState::unwrap_team_key`]). Does **not** re-encrypt any object.
+    pub fn add_team_member(
+        &mut self,
+        team_id: &str,
+        team_key: &TeamKey,
+        member_id: &str,
+        x25519_public: [u8; 32],
+    ) -> Result<()> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        state.add_member(team_key, member_id, x25519_public)?;
+        self.write_team_state(&sanitized, &state)
+    }
+
+    /// Seal a credential into a **shared** vault object whose DEK is wrapped to
+    /// the team's Team Key, so every current member decrypts. Requires the live
+    /// current [`TeamKey`]. Records the object's version/epoch in the sync-state
+    /// ledger. Returns the object id.
+    pub fn seal_shared_credential(
+        &mut self,
+        team_id: &str,
+        team_key: &TeamKey,
+        account: &str,
+        agent: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        let id = object_id(account, agent);
+        let object = SharedObject::seal(id.clone(), team_id, team_key, plaintext)?;
+        self.ensure_objects_dir()?;
+        self.write_shared_object(&object)?;
+        let mut state = self.read_sync_state()?;
+        state.record_write(&id);
+        self.write_sync_state(&state)?;
+        Ok(id)
+    }
+
+    /// Open a previously sealed **shared** object under the team's Team Key.
+    pub fn open_shared_object(&self, object_id: &str, team_key: &TeamKey) -> Result<Vec<u8>> {
+        let object = self
+            .read_shared_object(object_id)?
+            .ok_or_else(|| VaultError::ObjectNotFound(object_id.to_string()))?;
+        object.open(team_key)
+    }
+
+    /// Read a shared object by id (`Ok(None)` when absent).
+    pub fn read_shared_object(&self, object_id: &str) -> Result<Option<SharedObject>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Remove a member from a team. This **rotates the Team Key** (epoch `+1`),
+    /// re-wraps the new Team Key to the remaining members only, and handles the
+    /// affected shared secrets per `eager`:
+    ///
+    /// - `eager == false` (lazy, default): every shared object of this team is
+    ///   marked `must_rotate`; its DEK is rewrapped forward on next access/write.
+    /// - `eager == true` ("panic" rotate-all): every shared object's DEK is
+    ///   rewrapped from the old Team Key to the new one immediately, **without
+    ///   decrypting any payload** ([`SharedObject::rewrap_dek`]).
+    ///
+    /// Requires the live current (pre-rotation) [`TeamKey`]. Returns a
+    /// [`RemovalOutcome`] that surfaces the explicit upstream-rotation follow-up
+    /// (re-wrapping does not revoke knowledge the ex-member already gained).
+    pub fn remove_team_member(
+        &mut self,
+        team_id: &str,
+        current_team_key: &TeamKey,
+        member_id: &str,
+        eager: bool,
+    ) -> Result<RemovalOutcome> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        let rotated = state.remove_member(current_team_key, member_id)?;
+
+        // Find every shared object belonging to this team and either rewrap it
+        // (eager) or mark it must-rotate (lazy).
+        let mut affected = Vec::new();
+        let objects_dir = self.paths.objects_dir();
+        if objects_dir.is_dir() {
+            let entries =
+                fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| VaultError::io(&objects_dir, e))?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+                // Only shared objects of THIS team are affected; personal objects
+                // and other teams' objects do not parse / do not match.
+                let mut object: SharedObject = match serde_json::from_slice(&bytes) {
+                    Ok(o) => o,
+                    Err(_) => continue,
+                };
+                if object.team_id != *team_id {
+                    continue;
+                }
+                if eager {
+                    object.rewrap_dek(&rotated.old, &rotated.new)?;
+                } else {
+                    object.mark_must_rotate();
+                }
+                self.write_shared_object(&object)?;
+                let mut sync = self.read_sync_state()?;
+                if let Some(os) = sync.objects.get_mut(&object.id) {
+                    os.epoch = rotated.new.epoch;
+                    os.version += 1;
+                    self.write_sync_state(&sync)?;
+                }
+                affected.push(object.id.clone());
+            }
+        }
+
+        // A lazy removal leaves objects readable only via the OLD key until they
+        // are rewrapped; advancing the team's min_decryption_epoch is deferred to
+        // an eager pass. Persist the rotated team state.
+        self.write_team_state(&sanitized, &state)?;
+
+        affected.sort();
+        let requires_upstream_rotation = !affected.is_empty();
+        Ok(RemovalOutcome {
+            new_epoch: rotated.new.epoch,
+            secrets_to_rotate_upstream: affected.clone(),
+            affected_secrets: affected,
+            requires_upstream_rotation,
+            eager_rewrap: eager,
+        })
+    }
+
+    /// Lazily rewrap a single shared object that was marked `must_rotate` by a
+    /// member removal: rewrap its DEK from the old Team Key to the new one
+    /// (without decrypting the payload) and clear the flag. A no-op (returns
+    /// `false`) when the object is not marked or is already at the new epoch.
+    pub fn lazy_rewrap_shared_object(
+        &mut self,
+        object_id: &str,
+        old_team_key: &TeamKey,
+        new_team_key: &TeamKey,
+    ) -> Result<bool> {
+        let mut object = match self.read_shared_object(object_id)? {
+            Some(o) => o,
+            None => return Err(VaultError::ObjectNotFound(object_id.to_string())),
+        };
+        if !object.must_rotate && object.team_key_epoch == new_team_key.epoch {
+            return Ok(false);
+        }
+        object.rewrap_dek(old_team_key, new_team_key)?;
+        self.write_shared_object(&object)?;
+        Ok(true)
+    }
+
+    fn write_team_state(&self, sanitized_team: &str, state: &TeamState) -> Result<()> {
+        self.ensure_vault_dir()?;
+        let dir = self.paths.team_dir(sanitized_team);
+        create_dir_private(&dir)?;
+        let path = self.paths.team_state_file(sanitized_team);
+        let json = serde_json::to_vec_pretty(state)?;
+        write_private(&path, &json)
+    }
+
+    fn write_shared_object(&self, object: &SharedObject) -> Result<()> {
+        let path = self.paths.object_file(&object.id);
+        let json = serde_json::to_vec_pretty(object)?;
+        write_private(&path, &json)
     }
 
     // --- private I/O helpers -------------------------------------------------

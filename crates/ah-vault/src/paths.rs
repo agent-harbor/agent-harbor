@@ -51,6 +51,12 @@ pub const THIS_DEVICE_FILE: &str = "this-device.json";
 /// keystore / TPM / passkey-PRF), each carrying the UMK wrapped under that
 /// backend's Root Unlock Key (milestone M5).
 pub const UNLOCK_CONFIG_FILE: &str = "unlock.json";
+/// Subdirectory holding per-team membership + wrapped Team Key state
+/// (`vault/teams/<team>/`), milestone M6.
+pub const TEAMS_DIR: &str = "teams";
+/// File name (inside `vault/teams/<team>/`) recording a team's membership,
+/// per-member wrapped Team Keys, and the current key epoch (milestone M6).
+pub const TEAM_STATE_FILE: &str = "team.json";
 
 impl VaultPaths {
     /// Construct from the credentials storage directory (e.g.
@@ -109,6 +115,24 @@ impl VaultPaths {
     /// Key (milestone M5).
     pub fn unlock_config_file(&self) -> PathBuf {
         self.vault_dir().join(UNLOCK_CONFIG_FILE)
+    }
+
+    /// The teams root (`vault/teams/`), milestone M6.
+    pub fn teams_dir(&self) -> PathBuf {
+        self.vault_dir().join(TEAMS_DIR)
+    }
+
+    /// A single team's directory (`vault/teams/<team>/`). The `team` argument is
+    /// sanitized to a single path component by the caller (see
+    /// [`crate::team::sanitize_team_id`]).
+    pub fn team_dir(&self, team: &str) -> PathBuf {
+        self.teams_dir().join(team)
+    }
+
+    /// A single team's state file (`vault/teams/<team>/team.json`): membership,
+    /// per-member wrapped Team Keys, and the current key epoch (milestone M6).
+    pub fn team_state_file(&self, team: &str) -> PathBuf {
+        self.team_dir(team).join(TEAM_STATE_FILE)
     }
 
     /// True iff a vault has been initialized here (the wrapped UMK exists).
