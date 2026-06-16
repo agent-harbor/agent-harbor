@@ -42,10 +42,13 @@ FROM ${BASE_IMAGE}
 # tini → PID-1 supervisor for the enrollment-agent (SC10 ENTRYPOINT shim).
 # curl, ca-certificates, gnupg → install.sh fetches GPG key + installer.
 # sudo → install.sh runs `sudo apt-get install` even when invoked as root.
+# fuse3 → SC31, runtime userland for the AgentFS FUSE adapter that the
+#         baked-in `agentfs-daemon` mounts on demand.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        fuse3 \
         gnupg \
         sudo \
         tini \
