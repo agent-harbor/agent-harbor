@@ -83,6 +83,7 @@ References:
 5. CI pipeline — **deferred**
 
 - Image builds, cache benchmarks (cold vs warm), credential probes, hook smoke tests, and cross‑platform matrix. The SC11 work landed the buildable Dockerfiles + recipes; CI orchestration (build + publish + scan) is the next milestone.
+- → See [../Linux-Build-Host-Required-Work.md §4 + §5](../Linux-Build-Host-Required-Work.md) for the SC28 Family A/B base-image build commands, the GHCR push-permission requirements, and the `apt.agent-harbor.com` APT-repo dependency the Family B chain inherits from SC27.
 
 ### Success criteria (acceptance)
 

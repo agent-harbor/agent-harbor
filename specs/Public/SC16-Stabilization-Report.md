@@ -238,8 +238,24 @@ Commit `205cd224d` ships the multi-drive device map + path-class verifier; commi
 - Caveat 1 (test-isolation issues in `ah-cli`): partially addressed by SC23 commit `679bfac74` which threaded `db_path` through `GenericLocalTaskManager` for tests, eliminating the `daemon_rpc.rs` / `daemon_workspace.rs` SQLite locked-DB class. The "subprocess-spawning tests missing shared fixtures" class is unchanged from SC16. D4 follow-up — deletion of `crates/ah-cli/tests/agent_start_vm.rs` — remains tracked separately per the commit body.
 - Caveat 2 (Xcode SDK missing in dev shell): closed by SC23 commit `7f79b1dc1` (`feat(flake.nix): SC23 — wire MacOSX.sdk through nix dev shell (B4)`). The `xcrun` warning no longer appears.
 
+## SC29 consolidation pointer (2026-06-16)
+
+The deferral notes in this report (SC15 deferred image wiring, MITM
+proxy ingestion endpoint, Caveat 1.2 subprocess-spawning tests) split
+into two index files:
+
+- → See [Linux-Build-Host-Required-Work.md](Linux-Build-Host-Required-Work.md)
+  for the items that need a Linux build host with substantial disk +
+  external services (SC27/SC28 base-image artifacts, SC15 live PASS
+  matrix, `apt.agent-harbor.com` publishing, live cloud + K8s/Nomad
+  verification, Caveat 1.2 CI runner verification).
+- → See [Accumulated-Followups.md](Accumulated-Followups.md) for the
+  items that can be picked up on any host (recorder `/v1/session-moments`
+  ingestion endpoint, etc.).
+
 ## See also
 
 - [AH-Server-Consolidation.plan.org](AH-Server-Consolidation.plan.org) — the plan whose SC2–SC15 deliverables this report stabilizes; SC16 itself is not a row in that plan's tracking table because it ships no new feature surface, only regression fixes + clippy cleanup of the work that landed in SC2–SC15.
 - [SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md) — the harness that exercises the SC13/SC14 adapter surface end-to-end; SC16 confirmed the harness's per-crate test sets are still green after the regression fixes documented above.
 - [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the in-VM recording stack whose `ah-recorder` + `ah-cli` test suites are part of the SC16 verification matrix.
+- [Linux-Build-Host-Required-Work.md](Linux-Build-Host-Required-Work.md) — SC29 consolidated index of every Linux-host-required item across SC1-SC28.

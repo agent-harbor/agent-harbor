@@ -131,6 +131,14 @@ raw.qemu`), which we need for the KubeVirt and Nomad-qemu lanes.
   no Docker daemon required, no host-level KVM passthrough setup
   (the privileged container inherits the host's `/dev/kvm`).
 
+## Live PASS matrix (deferred to Linux build host)
+
+→ See [Linux-Build-Host-Required-Work.md §2](Linux-Build-Host-Required-Work.md)
+for the consolidated 6-scenarios × 2-base-families = 12 PASS matrix,
+the SC27 base-image artifacts that gate it (§3), and the per-cell
+acceptance commands. SC15's per-scenario scripts SKIP cleanly with
+POSIX exit 77 on this dev host until those artifacts land.
+
 ## Failure modes
 
 - **macOS / Windows hosts** — Incus is Linux-only. Contributors on

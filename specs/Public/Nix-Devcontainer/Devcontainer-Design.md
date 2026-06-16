@@ -86,6 +86,12 @@ This document describes requirements, rationale, and implementation details. Nix
 > deprecation alias for one release window so existing consumers
 > continue to work; new consumers should pick Family A or Family B.
 > See `packaging/devcontainers/nix-on-ubuntu-base/README.md`.
+>
+> **Live build / publish.** → See
+> [`Linux-Build-Host-Required-Work.md §3` + `§4`](../Linux-Build-Host-Required-Work.md)
+> for the per-family build commands and the blockers that gate them
+> on a macOS dev host (no native aarch64-linux closure builder; no
+> public `apt.agent-harbor.com` yet).
 
 2. Agents Base Image
    - FROM: Nix Devcontainer Base.

@@ -238,6 +238,15 @@ adapter resolves `image_ref = "agent-harbor-base-<arch>"` at
 | Nomad        | HTTPS artifact at `dist.agent-harbor.com/cloud-vm/<version>/...` | `cloud-publish/nomad.sh` (publish qcow2 + sha256 + cosign sig) | Jobspec `artifact { source = "https://…/<version>/agent-harbor-base-<arch>.qcow2" checksum = "sha256:…" }`. Adapter resolves `<version>` once and pins it. | CDN-fronted (Cloudflare R2 / S3). No per-region work.                                                     | Public HTTPS; checksum + cosign verified at fetch.                                                                                 |
 | OpenStack    | Glance image in operator project (or per-tenant via §6 fallback) | `cloud-publish/openstack.sh` (Glance v2 upload)                | `openstack image list --tag agent-harbor-base-<arch> --tag stable`; newest by `created_at`.                                                                | Per-region Glance upload (operator-defined regions).                                                      | Image visibility `community` (preferred) or `public` per operator policy.                                                          |
 
+**Live-publishing status across all rows above.** No row has shipped
+a live publish yet. Each row's `Publishing tool` column describes what
+must run on a Linux build host with cloud credentials + access to the
+target registry. → See
+[Linux-Build-Host-Required-Work.md §5.3](Linux-Build-Host-Required-Work.md)
+for the per-cloud acceptance commands (and §5.1 for the
+`apt.agent-harbor.com` APT repository that several rows transitively
+depend on via the static-musl `ah` binary).
+
 A few notes that did not fit in the table:
 
 - **AWS Marketplace** publishing is _deferred_ to Phase 4. It would

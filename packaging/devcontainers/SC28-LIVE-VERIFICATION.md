@@ -148,6 +148,16 @@ as documentation until the schema body lands).
 | `packages.<system>.ah-linux-nixos-base-image` (SC27)         | eval OK       | eval OK      |
 | Family B `Dockerfile` (lint via reading; no hadolint in env) | ok            | ok           |
 
+## Cross-link to the SC29 consolidated outline
+
+→ See
+[`specs/Public/Linux-Build-Host-Required-Work.md` §4 + §5](../../specs/Public/Linux-Build-Host-Required-Work.md)
+for the consolidated SC28 base-image build commands (Family A flake
+build + Family B `docker buildx build`), the `apt.agent-harbor.com`
+APT-repo dependency the Family B chain inherits from SC27, and the
+GHCR publishing pipeline that pushes the OCI artifacts under
+`ghcr.io/agent-harbor/`.
+
 ## Commit pointers
 
 | Commit | SHA         | Subject                                                                  |

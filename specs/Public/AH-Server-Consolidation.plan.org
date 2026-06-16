@@ -1322,6 +1322,10 @@
    to fill in the 6-of-6 PASS once the base-image artifacts land
    in the local Incus image store.
 
+   → See [[file:Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]] §2 for the SC29
+   consolidated 6 × 2 = 12 PASS matrix and §3 for the SC27 base-image
+   artifact-build commands that gate it on a Linux build host.
+
 ** SC17: In-VM MITM LLM proxy + command-trace shim (skeleton)
 
    *Status*: shipped (skeleton) — see commits
@@ -1448,6 +1452,11 @@
    documents the field; schema enforcement is a separate
    non-blocking change). CI publication of the new images to
    =ghcr.io/agent-harbor/= alongside the existing SC11 tags.
+
+   → See [[file:Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]] §4 for the SC28
+   Family A/B build commands and §5 for the GHCR publishing
+   pipeline. The schema-validation follow-up (host-portable) lives in
+   [[file:Accumulated-Followups.md][Accumulated-Followups.md]].
 
 * Tests
   :PROPERTIES:

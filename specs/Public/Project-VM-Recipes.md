@@ -1022,6 +1022,15 @@ enrollment-daemon dials back.
 
 ## Examples
 
+> **Note.** The base-image artifacts these examples reference
+> (`ah-linux-ubuntu-24.04-latest`, `agent-harbor-agents-base-ubuntu:latest`,
+> the future `ah-linux-nixos-base` SC27 Family A alias) all need a
+> Linux build host to actually publish. → See
+> [`Linux-Build-Host-Required-Work.md`](Linux-Build-Host-Required-Work.md)
+> §3 (SC27 VM bases) + §4 (SC28 devcontainer bases) + §5 (publishing
+> pipeline) for what the recipe driver consumes once those artifacts
+> land in their respective registries.
+
 ### Rust crate (`flake.nix` + `cargo build`)
 
 ```toml

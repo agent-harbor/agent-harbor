@@ -144,3 +144,12 @@ options:
    `ssh + Incus` flow).
 3. Lima / WSL2 / OrbStack-hosted Linux microVM with Incus + AH
    image cache preinstalled.
+
+## Live PASS matrix (deferred to Linux build host)
+
+→ See
+[`specs/Public/Linux-Build-Host-Required-Work.md` §2](../../specs/Public/Linux-Build-Host-Required-Work.md)
+for the consolidated 6-scenarios × 2-base-families = 12 PASS matrix
+and the SC27 base-image artifacts that gate it. `SC27-LIVE-VERIFICATION.md`
+in this directory captures the latest live-run log that pinpoints
+exactly which artifacts are missing.

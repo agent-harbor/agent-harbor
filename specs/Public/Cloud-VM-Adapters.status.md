@@ -26,7 +26,9 @@ last_updated: 2026-06-15
 | `kubevirt`      | ✔ shipped                              | `kubevirt-real` (**real cluster**) | cloudInitNoCloud secret → real VMI.              |
 | `nomad-job`     | ✔ shipped                              | `nomad-real` (**real cluster**)    | Template stanza → real Nomad job.                |
 
-Live-cloud (real AWS / GCP / etc. accounts) smoke tests still live behind the per-cloud `live-<cloud>` cargo features and are out of scope. The wiremock + real-cluster path closes the validation loop without paid cloud accounts.
+Live-cloud (real AWS / GCP / etc. accounts) smoke tests still live behind the per-cloud `live-<cloud>` cargo features and are out of scope on the macOS dev host. The wiremock + real-cluster path closes the validation loop without paid cloud accounts.
+
+→ See [Linux-Build-Host-Required-Work.md §6](Linux-Build-Host-Required-Work.md) for the per-adapter credentials + smoke-test commands the live cloud lane needs, and [§7](Linux-Build-Host-Required-Work.md) for the SC14 K8s/Nomad live cluster checks beyond the SC15 harness.
 
 Status of each milestone defined in
 [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md). Implementation agents

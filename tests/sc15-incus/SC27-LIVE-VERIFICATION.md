@@ -85,3 +85,11 @@ missing, demonstrating that the harness correctly distinguishes
 "infra not ready" from "AH not installed" — once the two artifacts
 above land in the Incus image store, the same six scenario
 invocations will run to PASS without any further harness changes.
+
+## Cross-link to the SC29 consolidated outline
+
+→ See
+[`specs/Public/Linux-Build-Host-Required-Work.md` §2 + §3](../../specs/Public/Linux-Build-Host-Required-Work.md)
+for the consolidated 6 × 2 = 12 PASS matrix and the §3 base-image
+artifact-build commands; the two Blocker entries above feed those
+sections directly.
