@@ -2775,7 +2775,7 @@ diff --git a/y b/y
     /// but adds the trigger plumbing.
     #[cfg(unix)]
     #[tokio::test]
-    async fn sc31_cmdtrace_filewrite_invokes_snapshot_trigger() {
+    async fn sc31_cmdtrace_file_write_invokes_snapshot_trigger() {
         use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
         use std::sync::atomic::{AtomicU32, Ordering};
         use tokio::io::AsyncWriteExt;
