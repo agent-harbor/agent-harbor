@@ -1887,6 +1887,9 @@ impl SnapshotTrigger for AgentFsSnapshotTrigger {
     }
 }
 
+// Convenience wrapper currently exercised only by the in-crate tests (the
+// production path uses `spawn_cmdtrace_server_with_trigger` directly).
+#[allow(dead_code)]
 fn spawn_cmdtrace_server(
     socket_path: PathBuf,
     sidecar_ahr_path: PathBuf,
