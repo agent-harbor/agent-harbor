@@ -1204,6 +1204,28 @@ impl LocalServices for InVmLocalServices {
             recordings_dir.join("cmdtrace.sock")
         });
         let sidecar_ahr_path = recordings_dir.join("cmdtrace.ahr");
+        // SC31: if the session is backed by an AgentFS branch, build a
+        // `SnapshotTrigger` over its provider + workspace so each
+        // shim `FileWrite` event captures a CoW snapshot (the
+        // canonical post-mutation trigger per AHR-Event-Fusion.md
+        // §Design). When no AgentFS session was minted, the trigger
+        // is `None` and the cmdtrace stream stays AHR-only.
+        let snapshot_trigger: Option<Arc<dyn SnapshotTrigger>> =
+            if let Some(agentfs_session) = self.agentfs_sessions.read().await.get(&session_id) {
+                let provider = agentfs_session.provider.clone();
+                let workspace = Arc::new(PreparedWorkspace {
+                    exec_path: agentfs_session.workspace.exec_path.clone(),
+                    working_copy: agentfs_session.workspace.working_copy,
+                    provider: agentfs_session.workspace.provider.clone(),
+                    cleanup_token: agentfs_session.workspace.cleanup_token.clone(),
+                });
+                Some(Arc::new(AgentFsSnapshotTrigger {
+                    provider,
+                    workspace,
+                }))
+            } else {
+                None
+            };
         let cmdtrace_handle = if let Some(ref socket) = cmdtrace_socket_path {
             // Make sure no stale socket prevents binding.
             let _ = std::fs::remove_file(socket);
@@ -1211,7 +1233,11 @@ impl LocalServices for InVmLocalServices {
                 "AH_CMDTRACE_SOCKET".to_string(),
                 socket.display().to_string(),
             ));
-            spawn_cmdtrace_server(socket.clone(), sidecar_ahr_path.clone())
+            spawn_cmdtrace_server_with_trigger(
+                socket.clone(),
+                sidecar_ahr_path.clone(),
+                snapshot_trigger,
+            )
         } else {
             None
         };
@@ -1816,9 +1842,69 @@ pub(crate) async fn spawn_session_mitm_proxy(
     )))
 }
 
+/// SC31: callback invoked when the trace shim reports a completed
+/// file write. Implementations capture a "post-write" snapshot of the
+/// AgentFS branch (closes `AHR-Event-Fusion.md` §Design "the
+/// command-trace shim is the primary snapshot trigger"). The callback
+/// runs on the cmdtrace server's tokio task — keep it small.
+pub trait SnapshotTrigger: Send + Sync {
+    /// Called once per completed write. `path` is the absolute guest
+    /// path that was written; `bytes_written` is the size from the
+    /// shim. Implementations decide whether to coalesce / debounce.
+    fn on_file_written(&self, path: &Path, bytes_written: u64);
+}
+
+/// SC31: AgentFS-backed `SnapshotTrigger` implementation. Wraps a
+/// shared `AgentFsProvider` + `PreparedWorkspace` so it can call
+/// `provider.snapshot_now(&workspace, Some(label))` on each write
+/// without re-resolving the session table.
+pub struct AgentFsSnapshotTrigger {
+    pub provider: Arc<dyn FsSnapshotProvider>,
+    pub workspace: Arc<PreparedWorkspace>,
+}
+
+impl SnapshotTrigger for AgentFsSnapshotTrigger {
+    fn on_file_written(&self, path: &Path, bytes_written: u64) {
+        let label = format!("shim-filewrite:{}:{}", path.display(), bytes_written);
+        match self.provider.snapshot_now(&self.workspace, Some(&label)) {
+            Ok(snap) => {
+                debug!(
+                    component = "in-vm-local-services",
+                    snapshot_id = %snap.id,
+                    label = %label,
+                    "SC31: AgentFS snapshot captured from shim FileWrite"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    error = %err,
+                    label = %label,
+                    "SC31: failed to capture AgentFS snapshot from shim FileWrite"
+                );
+            }
+        }
+    }
+}
+
 fn spawn_cmdtrace_server(
     socket_path: PathBuf,
     sidecar_ahr_path: PathBuf,
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    spawn_cmdtrace_server_with_trigger(socket_path, sidecar_ahr_path, None)
+}
+
+/// SC31: variant of `spawn_cmdtrace_server` that fires
+/// `trigger.on_file_written(...)` per shim `FileWrite` event before
+/// (or alongside) the sidecar-AHR append. When `trigger` is `None`
+/// the function behaves identically to the SC21-A2 path.
+fn spawn_cmdtrace_server_with_trigger(
+    socket_path: PathBuf,
+    sidecar_ahr_path: PathBuf,
+    trigger: Option<Arc<dyn SnapshotTrigger>>,
 ) -> Option<(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
@@ -1860,13 +1946,28 @@ fn spawn_cmdtrace_server(
     let handler_writer = writer;
     // Per-shim event-index counter for the AHR `event_idx` field.
     let event_idx = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // SC31: snapshot trigger handle (cloned per handler invocation).
+    let trigger_for_handler = trigger.clone();
 
     let handle = tokio::spawn(async move {
         let mut server = CommandTraceServer::new(&socket_path);
         let handler = move |request: ah_command_trace_proto::Request| {
             let writer = handler_writer.clone();
             let event_idx = event_idx.clone();
+            let trigger = trigger_for_handler.clone();
             async move {
+                // SC31: trace-shim `FileWrite` is the canonical
+                // post-mutation snapshot trigger (AHR-Event-Fusion.md
+                // §Design step 4). Fire the AgentFS snapshot BEFORE
+                // we write the sidecar AHR so the snapshot id (when
+                // captured) is available for later correlation.
+                if let ah_command_trace_proto::Request::FileWrite(fw) = &request {
+                    if let Some(trigger) = trigger.as_ref() {
+                        let path =
+                            std::path::PathBuf::from(String::from_utf8_lossy(&fw.path).to_string());
+                        trigger.on_file_written(&path, fw.bytes_written);
+                    }
+                }
                 // Identify the AHR event kind for the AgentEvent tag.
                 let tag = match &request {
                     ah_command_trace_proto::Request::FileWrite(_) => EVENT_TAG_FILE_MODIFICATION,
@@ -2665,6 +2766,82 @@ diff --git a/y b/y
             .await
             .expect("fallback to default_cwd");
         assert_eq!(fallback, PathBuf::from("/tmp/this-is-the-fallback"));
+    }
+
+    /// SC31: drive a `FileWrite` event through the cmdtrace server
+    /// with a `SnapshotTrigger` attached and assert the trigger was
+    /// invoked exactly once (in addition to the existing sidecar AHR
+    /// append). Mirrors `sc21_cmdtrace_server_writes_file_write_to_sidecar_ahr`
+    /// but adds the trigger plumbing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sc31_cmdtrace_filewrite_invokes_snapshot_trigger() {
+        use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        // Counting trigger that records every on_file_written invocation.
+        struct CountingTrigger {
+            count: Arc<AtomicU32>,
+            last_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
+            last_bytes: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl SnapshotTrigger for CountingTrigger {
+            fn on_file_written(&self, path: &Path, bytes_written: u64) {
+                self.count.fetch_add(1, Ordering::Relaxed);
+                *self.last_path.lock().unwrap() = Some(path.to_path_buf());
+                self.last_bytes.store(bytes_written, Ordering::Relaxed);
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("cmdtrace.sock");
+        let ahr = tmp.path().join("cmdtrace.ahr");
+        let count = Arc::new(AtomicU32::new(0));
+        let last_path = Arc::new(std::sync::Mutex::new(None));
+        let last_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let trigger = Arc::new(CountingTrigger {
+            count: count.clone(),
+            last_path: last_path.clone(),
+            last_bytes: last_bytes.clone(),
+        });
+        let (shutdown_tx, handle) =
+            super::spawn_cmdtrace_server_with_trigger(socket.clone(), ahr.clone(), Some(trigger))
+                .expect("spawn server");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let mut stream = UnixStream::connect(&socket).await.expect("connect");
+        let req = Request::FileWrite(FileWrite {
+            command_id: 7,
+            path: b"/Users/agent/agent-harbor/sc31-write.txt".to_vec(),
+            bytes_written: 42,
+            is_create: true,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        });
+        let body = encode_ssz(&req);
+        let len = (body.len() as u32).to_le_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(stream);
+
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "SC31: SnapshotTrigger must fire once per FileWrite shim event"
+        );
+        assert_eq!(
+            last_path.lock().unwrap().as_ref().map(|p| p.display().to_string()),
+            Some("/Users/agent/agent-harbor/sc31-write.txt".to_string())
+        );
+        assert_eq!(last_bytes.load(Ordering::Relaxed), 42);
+        // Verify the trigger does NOT eat the sidecar AHR path.
+        assert!(ahr.exists(), "sidecar AHR must still be written");
     }
 
     /// `prepare_agentfs_session` must NOT panic on a dev box without
