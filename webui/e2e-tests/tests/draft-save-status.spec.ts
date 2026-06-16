@@ -1,25 +1,45 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Mock setup: every test seeds a single draft via MockServerClient so the
+ * dashboard renders [data-testid="draft-task-card"]. Without a seeded
+ * draft TaskFeedDraftsSection short-circuits its <Show when=...> guard
+ * and the textarea + save-status indicator the tests inspect never
+ * mount.
  */
 
 import { test, expect } from '@playwright/test';
+import { MockServerClient, TestContext } from '../test-helpers/mock-server';
 
 test.describe('Draft Save Status Algorithm', () => {
-  let baseURL: string;
+  let context: TestContext;
+
+  test.beforeEach(async ({ page }) => {
+    const mockServer = new MockServerClient();
+    context = mockServer.createTestContext('draft-save-status');
+
+    await context.setDraftsState([
+      {
+        id: 'draft-save-status-1',
+        prompt: '',
+        agents: ['opencode-local'],
+      },
+    ]);
+
+    await context.gotoWithMockData(page, '/', '[data-testid="draft-task-card"]');
+  });
+
+  test.afterEach(async () => {
+    await context.cleanup();
+  });
 
   test("should show 'Saved' status initially for new drafts", async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
     await expect(saveStatus).toHaveText('Saved');
   });
 
   test("should show 'Unsaved' immediately when typing starts", async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -32,9 +52,6 @@ test.describe('Draft Save Status Algorithm', () => {
   });
 
   test("should transition to 'Saving...' after 500ms of inactivity", async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -49,9 +66,6 @@ test.describe('Draft Save Status Algorithm', () => {
   });
 
   test("should show 'Saved' after successful save", async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -64,9 +78,6 @@ test.describe('Draft Save Status Algorithm', () => {
   });
 
   test('should invalidate previous save requests when typing continues', async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -86,9 +97,6 @@ test.describe('Draft Save Status Algorithm', () => {
   });
 
   test('should prevent text truncation during concurrent typing', async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -110,9 +118,6 @@ test.describe('Draft Save Status Algorithm', () => {
   });
 
   test('should handle rapid typing sessions without issues', async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -135,9 +140,6 @@ test.describe('Draft Save Status Algorithm', () => {
   });
 
   test('should maintain status consistency across interactions', async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
-
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
     const saveStatus = page.locator('[aria-label*="Save status"]').first();
 
@@ -160,9 +162,6 @@ test.describe('Draft Save Status Algorithm', () => {
     'should show save status with proper ARIA attributes',
     { tag: '@accessibility' },
     async ({ page }) => {
-      await page.goto(baseURL);
-      await page.waitForSelector('[data-testid="draft-task-card"]');
-
       const saveStatus = page.locator('[aria-label*="Save status"]').first();
       await expect(saveStatus).toHaveAttribute('role', 'status');
       await expect(saveStatus).toHaveAttribute('aria-live', 'polite');

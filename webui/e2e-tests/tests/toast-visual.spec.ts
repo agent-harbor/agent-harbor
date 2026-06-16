@@ -17,19 +17,63 @@
  * - Toast positioning (top-right corner)
  * - Toast accessibility (ARIA attributes, screen reader support)
  * - Toast integration with real user interactions
+ *
+ * Mock setup:
+ * Every test seeds a single running session via MockServerClient so the
+ * dashboard renders a task-card with a Stop / Cancel button. The Stop and
+ * Cancel API endpoints are intercepted at the browser level via
+ * `page.route()` and forced to return 500 — that's the trigger that makes
+ * the UI display the error toast each test inspects.
  */
 
 import { test, expect } from '@playwright/test';
+import { MockServerClient, TestContext } from '../test-helpers/mock-server';
 
 test.describe('Toast Visual Appearance', () => {
-  let baseURL: string;
+  let context: TestContext;
+
+  test.beforeEach(async ({ page }) => {
+    const mockServer = new MockServerClient();
+    context = mockServer.createTestContext('toast-visual');
+
+    await context.setSessionsState([
+      {
+        id: 'toast-session-1',
+        status: 'running',
+        prompt: 'Session that the toast tests will try (and fail) to stop',
+      },
+    ]);
+
+    // Force the stop + cancel API calls to fail so the UI surfaces the
+    // error toast each test is inspecting. The mock_server's real
+    // handlers would otherwise succeed and no toast would appear.
+    await page.route('**/api/v1/sessions/*/stop', async route => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Simulated stop failure' }),
+      });
+    });
+    await page.route('**/api/v1/sessions/*', async route => {
+      if (route.request().method() === 'DELETE') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Simulated cancel failure' }),
+        });
+      } else {
+        await route.fallback();
+      }
+    });
+
+    await context.gotoWithMockData(page, '/', '[data-testid="task-card"]');
+  });
+
+  test.afterEach(async () => {
+    await context.cleanup();
+  });
 
   test('should display error toast for failed session stop', async ({ page }) => {
-    await page.goto(baseURL);
-
-    // Wait for the page to load
-    await page.waitForSelector('[data-testid="task-card"]');
-
     // Find a running session and click the stop button
     const stopButton = page
       .locator('[data-testid="task-card"]')
@@ -50,11 +94,6 @@ test.describe('Toast Visual Appearance', () => {
   });
 
   test('should display error toast for failed session cancel', async ({ page }) => {
-    await page.goto(baseURL);
-
-    // Wait for the page to load
-    await page.waitForSelector('[data-testid="task-card"]');
-
     // Find a session and click the cancel button, then confirm
     const cancelButton = page
       .locator('[data-testid="task-card"]')
@@ -79,11 +118,6 @@ test.describe('Toast Visual Appearance', () => {
   });
 
   test('should allow manual dismissal of toasts', { tag: '@accessibility' }, async ({ page }) => {
-    await page.goto(baseURL);
-
-    // Wait for the page to load and trigger an error
-    await page.waitForSelector('[data-testid="task-card"]');
-
     // Trigger an error by clicking stop on a session
     const stopButton = page
       .locator('[data-testid="task-card"]')
@@ -105,11 +139,6 @@ test.describe('Toast Visual Appearance', () => {
   });
 
   test('should display toasts in top-right corner', async ({ page }) => {
-    await page.goto(baseURL);
-
-    // Wait for the page to load and trigger an error
-    await page.waitForSelector('[data-testid="task-card"]');
-
     // Trigger an error
     const stopButton = page
       .locator('[data-testid="task-card"]')
@@ -126,11 +155,6 @@ test.describe('Toast Visual Appearance', () => {
   });
 
   test('should announce toasts to screen readers', { tag: '@accessibility' }, async ({ page }) => {
-    await page.goto(baseURL);
-
-    // Wait for the page to load and trigger an error
-    await page.waitForSelector('[data-testid="task-card"]');
-
     // Trigger an error
     const stopButton = page
       .locator('[data-testid="task-card"]')

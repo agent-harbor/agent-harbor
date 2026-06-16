@@ -178,15 +178,38 @@ export default defineConfig({
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
         '**/scheduled-tasks-dashboard.spec.ts',
-        // NOTE: toast-visual.spec.ts, draft-save-status.spec.ts, and
+        // Carries one @accessibility-tagged test:
+        //   "should show save status with proper ARIA attributes" —
+        //   verifies role="status" + aria-live="polite" on the save
+        //   indicator. The beforeEach now seeds a single draft via
+        //   MockServerClient so the draft-task-card mounts.
+        '**/draft-save-status.spec.ts',
+        // NOT YET WIRED — toast-visual.spec.ts and
         // tom-select-components.spec.ts each carry @accessibility-tagged
-        // cases but their beforeEach blocks assume the dashboard already
-        // shows task-card / draft-task-card without any mock seeding.
-        // Wiring them in here currently produces 0/21 passes because the
-        // Rust mock_server returns an empty session list by default.
-        // Fixing those specs (seed via MockServerClient before the wait
-        // for [data-testid="task-card"]) is the prerequisite for adding
-        // them — and for `just webui-test-a11y` actually running them.
+        // tests too, and the mock seeding to mount the relevant card is
+        // already in place in each spec. Wiring them in surfaces deeper
+        // issues that need their own fixes first:
+        //
+        // toast-visual.spec.ts — clicking Stop on a task-card silently
+        //   bails out of stopSession() because
+        //   contexts/SessionContext.tsx checks `if (!store()) return;`
+        //   and the LiveStore signal is still `undefined` when the
+        //   test click lands (getLiveStore() is awaited in onMount).
+        //   The test never sees a fetch fire — neither success nor
+        //   error — so the page.route() 500 interception never gets
+        //   exercised and no toast appears. Fix: gate the button on
+        //   store readiness, or surface a toast for the no-store case.
+        //
+        // tom-select-components.spec.ts — the Accessibility describe
+        //   block reveals a real a11y gap: the
+        //   <div data-testid="repo-selector"> wrapper has no role,
+        //   aria-haspopup, or aria-expanded — TOM Select renders those
+        //   on a child node, not the [data-testid] anchor. Fix: either
+        //   move data-testid onto the .ts-control / .ts-wrapper that
+        //   TOM Select annotates, or proxy the ARIA attrs onto the
+        //   wrapper. The @accessibility tags stay on the tests in the
+        //   spec file so re-adding the glob here is the only thing
+        //   needed after the underlying fix lands.
       ],
     },
     {

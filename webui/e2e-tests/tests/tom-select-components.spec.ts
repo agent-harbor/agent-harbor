@@ -4,6 +4,7 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { MockServerClient, TestContext } from '../test-helpers/mock-server';
 
 /**
  * TOM Select Integration Tests
@@ -15,13 +16,32 @@ import { test, expect } from '@playwright/test';
  * - Keyboard navigation within dropdowns
  * - Proper popup positioning and backdrop
  * - Smooth animations and user experience
+ *
+ * Mock setup: every test seeds a single draft via MockServerClient so the
+ * dashboard renders [data-testid="draft-task-card"] — the draft card is
+ * what mounts the TOM Select widgets the tests interact with.
  */
 
 test.describe('TOM Select Components', () => {
+  let context: TestContext;
+
   test.beforeEach(async ({ page }) => {
-    // Navigate to dashboard and wait for draft task card
-    await page.goto('/');
-    await page.waitForSelector('[data-testid="draft-task-card"]', { timeout: 10000 });
+    const mockServer = new MockServerClient();
+    context = mockServer.createTestContext('tom-select');
+
+    await context.setDraftsState([
+      {
+        id: 'tom-select-draft-1',
+        prompt: '',
+        agents: ['opencode-local'],
+      },
+    ]);
+
+    await context.gotoWithMockData(page, '/', '[data-testid="draft-task-card"]');
+  });
+
+  test.afterEach(async () => {
+    await context.cleanup();
   });
 
   test.describe('Repository Selector', () => {
