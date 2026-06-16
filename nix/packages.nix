@@ -359,6 +359,40 @@
         };
       };
 
+      # SC31: Build the agentfs-daemon binary from the workspace.
+      # This is the in-VM AgentFS control-plane daemon (companion to
+      # `agentfs-fuse-binary`); each Layer-2 base image bakes it in so the
+      # in-VM agent process can be launched under an AgentFS branch with
+      # copy-on-write isolation + snapshot triggering driven by the
+      # SC17 command-trace shim.
+      agentfs-daemon-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "agentfs-daemon";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--package"
+          "agentfs-daemon"
+          "--bin"
+          "agentfs-daemon"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "AgentFS control-plane daemon (in-VM and host)";
+          license = licenses.agpl3Only;
+          mainProgram = "agentfs-daemon";
+        };
+      };
+
       # ==========================================================================
       # M13: Linux Package Split (updated by M2: CLI/GUI merge)
       # ==========================================================================
@@ -1293,6 +1327,10 @@
         # Cross-platform binaries (available on Linux and macOS)
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
+        # SC31: in-VM AgentFS control-plane daemon, baked into Layer-2
+        # base images alongside `ah` so an in-VM agent process can be
+        # launched under a CoW AgentFS branch with snapshot triggering.
+        agentfs-daemon = agentfs-daemon-binary;
         ah-followerd = ah-followerd-binary;
 
         # Supporting packages (cross-platform)

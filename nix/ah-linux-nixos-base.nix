@@ -57,6 +57,7 @@ in
 {
   imports = [
     ./nixos-modules/ah-enrollment-daemon.nix
+    ./nixos-modules/agentfs-daemon.nix
   ];
 
   # --------------------------------------------------------------------
@@ -133,6 +134,20 @@ in
     enable = true;
     package = ahPackage;
     stateDir = "/var/lib/ah/enrollment-daemon";
+  };
+
+  # --------------------------------------------------------------------
+  # SC31 — In-VM AgentFS control-plane daemon.
+  #
+  # Brings up `agentfs-daemon` at boot on
+  # `/var/lib/agentfs-daemon/agentfs.sock` so the in-VM
+  # `InVmLocalServices::execute_agent` can spawn the agent process under
+  # a copy-on-write AgentFS branch (closes the SC30 "in-VM AgentFS gap").
+  # Also enables FUSE kernel-module support + installs the fuse3
+  # runtime userland.
+  services.agentfs-daemon = {
+    enable = true;
+    package = pkgs.agentfs-daemon or ahPackage;
   };
 
   # The dormant-module's default state dir is
