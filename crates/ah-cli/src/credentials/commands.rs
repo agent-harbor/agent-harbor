@@ -116,6 +116,11 @@ pub enum CredentialCommands {
     /// through the normal registry path (the locally refreshed token becomes the
     /// authoritative copy), and — when the account is shared to a team — signs +
     /// re-wraps the new version (M7) and queues it for sync.
+    ///
+    /// With `--remote --executor <id>` (M9) the adapter runs on the named
+    /// executor instead of locally; the user drives its login viewport through
+    /// the WebUI remote desktop and the refreshed credential is captured from the
+    /// executor, then signed by the authorized refresher and pushed to the vault.
     Refresh {
         /// Account name or alias
         account: String,
@@ -137,6 +142,17 @@ pub enum CredentialCommands {
         /// the account is shared to a team.
         #[arg(long)]
         vault_passphrase: Option<String>,
+        /// Run the refresh adapter on a remote executor and drive it through the
+        /// WebUI remote desktop (M9). Requires `--executor`.
+        #[arg(long)]
+        remote: bool,
+        /// The executor id to run the adapter on (with `--remote`).
+        #[arg(long)]
+        executor: Option<String>,
+        /// Base URL of the executor's refresh surface (with `--remote`). Falls
+        /// back to `AH_EXECUTOR_REFRESH_URL`.
+        #[arg(long)]
+        executor_url: Option<String>,
     },
     /// Encrypt an existing plaintext account
     Encrypt {
@@ -420,18 +436,50 @@ impl CredentialsArgs {
                 timeout_seconds,
                 passphrase,
                 vault_passphrase,
+                remote,
+                executor,
+                executor_url,
             } => {
-                crate::credentials::refresh::run_refresh(
-                    &credentials_config,
-                    &account,
-                    mode.into(),
-                    &browser_profile,
-                    timeout_seconds,
-                    passphrase.as_deref(),
-                    vault_passphrase.as_deref(),
-                    self.json,
-                )
-                .await
+                if remote {
+                    let executor_id = executor
+                        .ok_or_else(|| anyhow::anyhow!("--remote requires --executor <id>"))?;
+                    let base_url = executor_url
+                        .or_else(|| std::env::var("AH_EXECUTOR_REFRESH_URL").ok())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--remote requires --executor-url or AH_EXECUTOR_REFRESH_URL"
+                            )
+                        })?;
+                    let bearer = std::env::var("AH_PLATFORM_TOKEN").ok();
+                    let endpoint = crate::credentials::remote_refresh::HttpExecutorEndpoint::new(
+                        executor_id.clone(),
+                        base_url,
+                        bearer,
+                    );
+                    crate::credentials::remote_refresh::run_remote_refresh(
+                        &credentials_config,
+                        &endpoint,
+                        &account,
+                        &executor_id,
+                        mode.into(),
+                        passphrase.as_deref(),
+                        vault_passphrase.as_deref(),
+                        self.json,
+                    )
+                    .await
+                } else {
+                    crate::credentials::refresh::run_refresh(
+                        &credentials_config,
+                        &account,
+                        mode.into(),
+                        &browser_profile,
+                        timeout_seconds,
+                        passphrase.as_deref(),
+                        vault_passphrase.as_deref(),
+                        self.json,
+                    )
+                    .await
+                }
             }
             CredentialCommands::Encrypt {
                 account,

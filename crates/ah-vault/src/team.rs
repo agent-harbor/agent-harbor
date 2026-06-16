@@ -1306,4 +1306,130 @@ mod tests {
             pt
         );
     }
+
+    /// test_remote_operator_without_refresher_role_blocked — the M9 remote-refresh
+    /// permission guarantee. The remote path runs the refresh adapter on an
+    /// executor driven by some *operator*; only the credential's **authorized
+    /// refresher** may produce a version members accept. This proves that a
+    /// remote-desktop operator who is NOT the authorized refresher cannot mint an
+    /// accepted credential, even though they can drive the executor's browser and
+    /// produce a structurally valid signed shared object.
+    ///
+    /// Concretely: the executor signs the refreshed credential with the operator's
+    /// (non-refresher) Ed25519 identity. Member clients verify against the team's
+    /// published *authorized refresher* key, so the operator's version is rejected
+    /// by the same M7 [`SharedObject::verify_provenance`] gate the local path uses
+    /// — the guarantee is the signature the server cannot forge, NOT a server ACL.
+    #[test]
+    fn test_remote_operator_without_refresher_role_blocked() {
+        // Team of two members. Alice is the designated authorized refresher; the
+        // remote-desktop operator is a *legitimate member* (can decrypt via the
+        // Team Key) but is NOT authorized to write/refresh.
+        let alice = RecipientKeypair::generate();
+        let operator = RecipientKeypair::generate();
+        let members = vec![
+            ("alice".to_string(), alice.public().to_bytes()),
+            ("operator".to_string(), operator.public().to_bytes()),
+        ];
+        let (mut state, team_key) = TeamState::create("eng", &members).expect("create team");
+
+        // Alice's published Ed25519 key is the authorized-refresher designation.
+        let alice_signer = ProvenanceSigner::generate();
+        state
+            .set_default_refresher("alice", alice_signer.verifying_key().to_bytes())
+            .expect("designate alice as authorized refresher");
+
+        // The operator has their own valid Ed25519 identity (their device's key).
+        let operator_signer = ProvenanceSigner::generate();
+        assert_ne!(
+            operator_signer.verifying_key().to_bytes(),
+            alice_signer.verifying_key().to_bytes(),
+            "operator's key differs from the authorized refresher's"
+        );
+
+        let pt = payload();
+        let id = crate::object::object_id("team-shared", "claude");
+
+        // REMOTE REFRESH BY A NON-REFRESHER: the operator drives the executor,
+        // the executor mints a fresh credential, and it is signed with the
+        // operator's key (this is what the remote path's reseal would do on a
+        // host whose vault identity is the operator, not the refresher). The
+        // operator even stamps "alice" in the signer_id, as a malicious relay
+        // might claim — verification ignores that claim and checks the key.
+        let operator_version = SharedObject::seal_signed(
+            id.clone(),
+            "eng",
+            &team_key,
+            &pt,
+            "alice", // claimed signer id — not trusted by verification
+            &operator_signer,
+            1,
+            1_750_000_000,
+        )
+        .expect("operator seals a version on the executor");
+
+        // The operator's signature IS a valid Ed25519 signature under their own
+        // key (so this is genuinely "wrong signer", not a broken signature).
+        let operator_designation = crate::provenance::RefresherDesignation::new(
+            "operator",
+            operator_signer.verifying_key().to_bytes(),
+        );
+        operator_version
+            .provenance
+            .as_ref()
+            .expect("provenance present")
+            .verify(
+                &operator_version.id,
+                &operator_version.sealed_secret,
+                &operator_designation,
+            )
+            .expect("operator's signature is valid under the operator's own key");
+
+        // CRYPTOGRAPHIC BLOCK: member clients verify against the AUTHORIZED
+        // refresher (alice). The operator's version fails the provenance gate,
+        // so members will NOT accept it — the remote operator could not mint an
+        // accepted credential.
+        assert!(
+            matches!(
+                operator_version.verify_provenance(&state),
+                Err(VaultError::ProvenanceVerification(_))
+            ),
+            "a non-refresher remote operator's signed version must be rejected by members"
+        );
+
+        // The verified-open path likewise refuses to decrypt it for any member.
+        let alice_tk = state.unwrap_team_key(&alice).expect("alice team key");
+        let operator_tk = state.unwrap_team_key(&operator).expect("operator team key");
+        assert!(matches!(
+            operator_version.open_verified(&state, &alice_tk),
+            Err(VaultError::ProvenanceVerification(_))
+        ));
+        assert!(matches!(
+            operator_version.open_verified(&state, &operator_tk),
+            Err(VaultError::ProvenanceVerification(_))
+        ));
+
+        // Contrast: when the SAME remote refresh is signed by the AUTHORIZED
+        // refresher (alice's key — i.e. the executor's vault identity IS the
+        // refresher), members accept it. This confirms the block is specific to
+        // the authorized key, not a blanket rejection of remote-minted versions.
+        let authorized_version = SharedObject::seal_signed(
+            id.clone(),
+            "eng",
+            &team_key,
+            &pt,
+            "alice",
+            &alice_signer,
+            2,
+            1_750_000_100,
+        )
+        .expect("authorized refresher seals on the executor");
+        assert_eq!(
+            authorized_version
+                .open_verified(&state, &operator_tk)
+                .expect("a member opens the authorized refresher's remote version"),
+            pt,
+            "members accept a remote version signed by the authorized refresher"
+        );
+    }
 }
