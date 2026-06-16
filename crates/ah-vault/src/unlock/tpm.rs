@@ -77,7 +77,8 @@ pub struct SealedRuk {
 /// Resolve the TCTI from the environment, falling back to the resource-managed
 /// device. Surfaces a clear error rather than panicking when nothing responds.
 fn tcti() -> Result<TctiNameConf> {
-    // `from_environment_variable` reads TPM2TOOLS_TCTI / TSS2_TCTI.
+    // `from_environment_variable` reads TPM2TOOLS_TCTI / TCTI / TEST_TCTI
+    // (it does not read TSS2_TCTI).
     if let Ok(conf) = TctiNameConf::from_environment_variable() {
         return Ok(conf);
     }
@@ -227,8 +228,10 @@ mod tests {
     ///
     /// This test needs a reachable TPM 2.0 or a software TPM (`swtpm`). It is
     /// NOT `#[ignore]`d: instead it self-skips (with a printed message) when no
-    /// TCTI is configured via `TPM2TOOLS_TCTI`/`TSS2_TCTI`, so it is a no-op on
-    /// machines without a TPM and a real assertion wherever swtpm is wired up.
+    /// TCTI is configured via `TPM2TOOLS_TCTI`/`TCTI`/`TEST_TCTI` (the variables
+    /// `tss-esapi`'s `from_environment_variable` actually reads — note it does
+    /// NOT read `TSS2_TCTI`), so it is a no-op on machines without a TPM and a
+    /// real assertion wherever swtpm is wired up.
     ///
     /// To run it against a software TPM, point the TCTI at a `swtpm` socket. The
     /// `swtpm` TCTI (not `mssim`) speaks swtpm's control protocol, and the
@@ -240,7 +243,7 @@ mod tests {
     /// swtpm socket --tpm2 --server type=tcp,port=2321 --ctrl type=tcp,port=2322 \
     ///     --flags not-need-init,startup-clear --tpmstate dir="$STATE" &
     /// export LD_LIBRARY_PATH="$(nix eval --raw nixpkgs#tpm2-tss)/lib:$LD_LIBRARY_PATH"
-    /// export TSS2_TCTI="swtpm:host=localhost,port=2321"
+    /// export TPM2TOOLS_TCTI="swtpm:host=localhost,port=2321"
     /// scripts/run-test-suite.sh cargo nextest run -p ah-vault --features tpm \
     ///     -E 'test(test_tpm_seal_unseal_roundtrip)' --no-capture
     /// ```
@@ -249,12 +252,19 @@ mod tests {
         // Self-skip when no TCTI is configured: without swtpm/a TPM there is
         // nothing to talk to, and we must not turn that into a hard failure on
         // developer machines or CI that lack a TPM.
-        if std::env::var_os("TPM2TOOLS_TCTI").is_none() && std::env::var_os("TSS2_TCTI").is_none() {
+        // Match the variables tss-esapi's `from_environment_variable` reads
+        // (TPM2TOOLS_TCTI / TCTI / TEST_TCTI) — NOT TSS2_TCTI, which it ignores.
+        // Skipping on those means "set only TSS2_TCTI" self-skips cleanly instead
+        // of falling back to /dev/tpmrm0 and hard-failing.
+        if std::env::var_os("TPM2TOOLS_TCTI").is_none()
+            && std::env::var_os("TCTI").is_none()
+            && std::env::var_os("TEST_TCTI").is_none()
+        {
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr(),
                 "skipping test_tpm_seal_unseal_roundtrip: no TPM TCTI configured \
-                 (set TSS2_TCTI/TPM2TOOLS_TCTI, e.g. swtpm:host=localhost,port=2321)"
+                 (set TPM2TOOLS_TCTI, e.g. swtpm:host=localhost,port=2321)"
             );
             return;
         }
