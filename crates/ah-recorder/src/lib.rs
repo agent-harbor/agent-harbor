@@ -13,6 +13,7 @@ pub mod event_fusion;
 pub mod format;
 pub mod ipc;
 pub mod non_interactive;
+pub mod session_moments;
 pub mod passthrough_recorder;
 pub mod pty;
 #[cfg(unix)]
