@@ -230,9 +230,18 @@ pub enum CredentialCommands {
         /// The team to share with (must already exist; you must be a member).
         #[arg(long)]
         team: String,
-        /// The authorized refresher member id (default: the sharer).
+        /// The authorized refresher member id (default: the sharer). A non-self
+        /// member is resolved against the platform team membership directory
+        /// (M15): their published Ed25519 key is fetched and bound to the
+        /// designation, so members verify the refresher's signed versions
+        /// against the right key.
         #[arg(long)]
         refresher: Option<String>,
+        /// Platform server (NAME from config or raw http(s) URL) used to resolve
+        /// a non-self `--refresher`'s published key from the membership
+        /// directory; defaults to the same resolution `ah login` uses.
+        #[arg(long)]
+        server: Option<String>,
         /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt).
         #[arg(long)]
         passphrase: Option<String>,
@@ -617,13 +626,16 @@ impl CredentialsArgs {
                 account,
                 team,
                 refresher,
+                server,
                 passphrase,
             } => {
                 crate::credentials::share::run_share(
+                    config,
                     &credentials_config,
                     &account,
                     &team,
                     refresher.as_deref(),
+                    server.as_deref(),
                     passphrase,
                     self.json,
                 )
