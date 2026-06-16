@@ -1,0 +1,56 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-vault-sync-client"
+description = "Vault sync protocol client (M4): push/pull of opaque encrypted credential objects to the platform blind relay, last-writer-wins conflict resolution keyed to the AH-Managed-Home freshness fields, and an SSE invalidation subscriber. Library-first; reuses ah-vault + ah-vault-crypto for all crypto."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The local vault model: sealed objects, the sync-state ledger, the unlocked UMK.
+ah-vault = { workspace = true }
+# Pure crypto foundation (only the SymmetricKey type is touched here directly).
+ah-vault-crypto = { workspace = true }
+
+# Transport. The object endpoints are not part of `ah-rest-api-contract`, so the
+# client speaks them directly over reqwest with the same `AuthMethod::Bearer`
+# header shape `ah-rest-client` uses.
+reqwest = { workspace = true }
+url = { workspace = true }
+
+# SSE invalidation subscriber (same client `ah-rest-client` uses for sessions).
+eventsource-client = { workspace = true }
+futures = { workspace = true }
+
+# Async runtime: the SSE subscriber spawns a background task + mpsc channel, and
+# the interval driver uses tokio timers + a watch cancel channel.
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+# Freshness parsing (RFC3339 timestamps) for the conflict resolver.
+chrono = { workspace = true }
+
+# Wire (de)serialization for the object request/response bodies.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+# Error handling.
+thiserror = { workspace = true }
+
+# Diagnostics.
+tracing = { workspace = true }
+
+[dev-dependencies]
+# In-process mock platform vault store for the shared-object round-trip e2e
+# (same axum-on-an-ephemeral-port pattern the M4 CLI e2e uses).
+axum = { version = "0.7", features = ["tokio", "macros"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "test-util",
+  "net",
+] }

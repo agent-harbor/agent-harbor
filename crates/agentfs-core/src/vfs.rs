@@ -281,6 +281,29 @@ pub(crate) struct Branch {
     /// When a file only exists in the lower layer and is unlinked, we record it here
     /// so that subsequent getattr/readdir calls don't resurrect it from lower.
     pub whiteouts: HashSet<PathBuf>,
+    /// Workspace's drive-relative POSIX prefix, e.g. `/ah/dev/agent-harbor`
+    /// for a workspace at `D:\ah\dev\agent-harbor`.  The WinFsp host uses
+    /// this to lay out the branch with the workspace files at the prefix
+    /// path inside the branch (so a per-process device map can redirect
+    /// the drive letter to the branch root and the child sees its CWD at
+    /// the original host path).  `None` preserves the legacy "workspace
+    /// at branch root" layout for non-Windows hosts and for tests that
+    /// don't go through the sandbox.  See
+    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+    pub workspace_prefix: Option<String>,
+    /// Optional per-branch `PathPolicyConfig`.  When `Some`, every VFS
+    /// access in this branch consults THIS policy tree first (workspace
+    /// / writable-carveout / blacklisted lists, default-outside).
+    /// When `None`, the host's `FsConfig.overlay.path_policy` applies
+    /// (legacy behaviour for non-sandbox use).
+    ///
+    /// The sandbox always supplies a per-branch policy compiled from
+    /// its CLI flags (`--mount-rw`, `--overlay`, `--blacklist`) plus
+    /// platform-default sensitive paths so distinct sandbox sessions
+    /// served by the same WinFsp host don't share a single host-wide
+    /// policy.  See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+    /// §5.2.
+    pub path_policy: Option<crate::config::PathPolicyConfig>,
 }
 
 /// Active byte-range lock
@@ -440,6 +463,12 @@ impl FsCore {
         // Create root directory
         core.create_root_directory()?;
         Ok(core)
+    }
+
+    /// The workspace's drive-relative POSIX prefix — see
+    /// [`FsConfig::workspace_prefix`].
+    pub fn workspace_prefix(&self) -> Option<String> {
+        self.config.workspace_prefix()
     }
 
     /// Create a new FsCore instance with a custom storage backend (test-only)
@@ -646,6 +675,8 @@ impl FsCore {
             // Default branch is NOT sealed - it uses normal overlay semantics
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
+            workspace_prefix: None,
+            path_policy: None,
         };
 
         self.nodes.lock().unwrap().insert(root_node_id, root_node);
@@ -2000,18 +2031,29 @@ impl FsCore {
         }
     }
 
-    /// Classify a path to determine access policy
+    /// Classify a path to determine access policy.
     ///
-    /// This method determines which category a path falls into for access control:
+    /// Consults the per-branch [`Branch::path_policy`] first if `branch_id`
+    /// has one set; otherwise falls back to the host-level
+    /// `FsConfig.overlay.path_policy`.  This is the per-branch
+    /// enforcement point that makes
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// classes operative across concurrent sandbox sessions served by a
+    /// single shared WinFsp host.
+    ///
+    /// Categories:
     /// - Workspace: Inside any of the configured workspace_roots (full overlay semantics)
     /// - WritableCarveout: Outside workspace but in writable carve-outs list
     /// - Blacklisted: In the blacklist (all access denied)
     /// - ReadOnlyPassthrough: Outside workspace, not blacklisted (read-only access)
-    fn classify_path(&self, path: &Path) -> PathCategory {
+    fn classify_path(&self, branch_id: BranchId, path: &Path) -> PathCategory {
         let path = Self::lexically_normalize_path(path);
+        let host_policy = &self.config.overlay.path_policy;
+        let branch_policy = self.branch_path_policy(branch_id);
+        let policy = branch_policy.as_ref().unwrap_or(host_policy);
 
         // Check blacklist first (highest priority)
-        for blacklisted in &self.config.overlay.path_policy.blacklisted_paths {
+        for blacklisted in &policy.blacklisted_paths {
             let blacklisted = Self::lexically_normalize_path(blacklisted);
             if path == blacklisted || path.starts_with(&blacklisted) {
                 return PathCategory::Blacklisted;
@@ -2035,7 +2077,7 @@ impl FsCore {
         }
 
         // Check if inside any workspace root
-        for workspace_root in &self.config.overlay.path_policy.workspace_roots {
+        for workspace_root in &policy.workspace_roots {
             let workspace_root = Self::lexically_normalize_path(workspace_root);
             if path == workspace_root || path.starts_with(&workspace_root) {
                 return PathCategory::Workspace;
@@ -2044,7 +2086,7 @@ impl FsCore {
 
         // Also check lower_root for backward compatibility
         // (if workspace_roots is empty, lower_root acts as the workspace)
-        if self.config.overlay.path_policy.workspace_roots.is_empty() {
+        if policy.workspace_roots.is_empty() {
             if let Some(ref lower_root) = self.config.overlay.lower_root {
                 let lower_root = Self::lexically_normalize_path(lower_root);
                 if path == lower_root || path.starts_with(&lower_root) {
@@ -2054,7 +2096,7 @@ impl FsCore {
         }
 
         // Check writable carve-outs
-        for carveout in &self.config.overlay.path_policy.writable_carveouts {
+        for carveout in &policy.writable_carveouts {
             let carveout = Self::lexically_normalize_path(carveout);
             if path == carveout || path.starts_with(&carveout) {
                 return PathCategory::WritableCarveout;
@@ -2917,7 +2959,7 @@ impl FsCore {
             }
             Err(FsError::NotFound) => {
                 // Fall back to lower layer only if overlay is enabled, branch is not sealed,
-                // and the path is not whiteout
+                // and the path is not whiteout.
                 if self.should_fallback_to_lower_for_branch(branch)
                     && !self.is_whiteout_in_branch(branch, path)
                 {
@@ -3807,6 +3849,37 @@ impl FsCore {
         snapshot_id: SnapshotId,
         name: Option<&str>,
     ) -> FsResult<BranchId> {
+        self.branch_create_from_snapshot_with_prefix(snapshot_id, name, None)
+    }
+
+    /// Like [`branch_create_from_snapshot`] but additionally records the
+    /// branch's workspace-prefix.  See [`Branch::workspace_prefix`] for
+    /// the semantics; in short: when the WinFsp host serves a path under
+    /// `branches/<id>/`, it consults this prefix to position the
+    /// workspace files at their drive-shaped path so the sandboxed
+    /// child's per-process device map can redirect the workspace's
+    /// drive letter to the branch root.
+    pub fn branch_create_from_snapshot_with_prefix(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+        workspace_prefix: Option<String>,
+    ) -> FsResult<BranchId> {
+        self.branch_create_from_snapshot_with_policy(snapshot_id, name, workspace_prefix, None)
+    }
+
+    /// Like [`branch_create_from_snapshot_with_prefix`] but also records
+    /// the branch's per-branch [`crate::config::PathPolicyConfig`].
+    /// When the policy is `Some`, every VFS access in this branch
+    /// consults the per-branch policy first (falling back to the host's
+    /// policy when the branch doesn't override).
+    pub fn branch_create_from_snapshot_with_policy(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+        workspace_prefix: Option<String>,
+        path_policy: Option<crate::config::PathPolicyConfig>,
+    ) -> FsResult<BranchId> {
         let snapshots = self.snapshots.lock().unwrap();
         let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
             warn!(
@@ -3864,36 +3937,80 @@ impl FsCore {
             }
         }
 
-        let materialization_mode = self.config.overlay.materialization;
+        let configured_mode = self.config.overlay.materialization;
 
-        // Apply materialization based on configuration
+        // The Eager-self-nesting case (covered in `apply_materialization`'s
+        // long comment): when the backstore lives INSIDE lower_root — the
+        // default `FsConfig::for_workspace` configuration — naive Eager
+        // materialization would copy `.ah/backstore` into itself, infinitely
+        // nesting on every subsequent branch creation.  The guard there
+        // skips materialization but the SEALING flag was still set based on
+        // the configured mode, leaving the branch with: (empty upper layer)
+        // + (sealed-from-lower = true) = a completely invisible workspace
+        // tree.  That's the regression that surfaced as "WinFSP sandbox cwd
+        // looks empty; bench-nim bails with `koch.nim missing`".  Degrade
+        // the EFFECTIVE mode to Lazy when self-nesting is detected so the
+        // sealing decision below honours the degradation.  On-write copy-up
+        // via the lazy path still gives correct CoW isolation.
+        let backstore_inside_lower = if let (Some(backstore), Some(lower_root)) =
+            (&self.backstore, self.config.overlay.lower_root.as_ref())
+        {
+            backstore.root_path().starts_with(lower_root)
+        } else {
+            false
+        };
+        let effective_mode = if matches!(configured_mode, crate::config::MaterializationMode::Eager)
+            && backstore_inside_lower
+        {
+            tracing::debug!(
+                "branch_create_from_snapshot: backstore inside lower_root, \
+                 degrading Eager → Lazy effective mode for sealing decision"
+            );
+            crate::config::MaterializationMode::Lazy
+        } else {
+            configured_mode
+        };
+
+        // Apply materialization using the configured mode — the function's
+        // own self-nesting guard still applies and is the source of truth
+        // for what actually got copied.  We pass the configured mode (not
+        // the effective one) so that, if the guard ever changes, this call
+        // site doesn't silently mask the new semantics.
         let start_time = std::time::Instant::now();
         let (materialized_count, used_reflink) =
-            self.apply_materialization(branch_root_id, materialization_mode)?;
+            self.apply_materialization(branch_root_id, configured_mode)?;
         let elapsed = start_time.elapsed();
 
         if materialized_count > 0 {
             debug!(
                 "Branch materialization complete: mode={:?}, files={}, reflink={}, elapsed={:?}",
-                materialization_mode, materialized_count, used_reflink, elapsed
+                configured_mode, materialized_count, used_reflink, elapsed
             );
         }
 
         let branch_id = BranchId::new();
         // Eager mode seals the branch from lower-layer visibility,
-        // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower = matches!(
-            materialization_mode,
-            crate::config::MaterializationMode::Eager
-        );
+        // providing ZFS-like point-in-time isolation semantics — but only
+        // when Eager actually materialized the lower into the upper.  When
+        // the self-nesting guard degraded us to Lazy semantics, sealing
+        // would strand the lower layer behind an empty upper and the
+        // branch would appear empty (the `opendir_in_branch` overlay
+        // union depends on `should_fallback_to_lower_for_branch` returning
+        // true, which it does iff sealed_from_lower=false).
+        let sealed_from_lower = matches!(effective_mode, crate::config::MaterializationMode::Eager);
         let branch = Branch {
             id: branch_id,
             root_id: branch_root_id, // Branch gets its own copy of the directory structure
             parent_snapshot: Some(snapshot_id),
             name: name.map(|s| s.to_string()),
-            materialization_mode,
+            // Record the EFFECTIVE mode (after self-nesting degradation), not
+            // the configured one — the rest of the branch's lifecycle should
+            // see the mode that actually applies to its layer semantics.
+            materialization_mode: effective_mode,
             sealed_from_lower,
             whiteouts: HashSet::new(),
+            workspace_prefix,
+            path_policy,
         };
 
         self.branches.lock().unwrap().insert(branch_id, branch);
@@ -3906,6 +4023,21 @@ impl FsCore {
         });
 
         Ok(branch_id)
+    }
+
+    /// Return the workspace prefix recorded for the given branch, if any.
+    /// See [`Branch::workspace_prefix`].
+    pub fn branch_workspace_prefix(&self, branch_id: BranchId) -> Option<String> {
+        self.branches.lock().ok()?.get(&branch_id)?.workspace_prefix.clone()
+    }
+
+    /// Return the per-branch `PathPolicyConfig` recorded for `branch_id`,
+    /// if any.  See [`Branch::path_policy`].
+    pub fn branch_path_policy(
+        &self,
+        branch_id: BranchId,
+    ) -> Option<crate::config::PathPolicyConfig> {
+        self.branches.lock().ok()?.get(&branch_id)?.path_policy.clone()
     }
 
     /// Create a branch with a fresh empty upper-VFS root.
@@ -3961,6 +4093,8 @@ impl FsCore {
             materialization_mode: self.config.overlay.materialization,
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
+            workspace_prefix: None,
+            path_policy: None,
         };
         self.branches.lock().unwrap().insert(branch_id, branch);
 
@@ -4012,6 +4146,8 @@ impl FsCore {
             materialization_mode,
             sealed_from_lower,
             whiteouts: HashSet::new(),
+            workspace_prefix: None,
+            path_policy: None,
         };
 
         self.branches.lock().unwrap().insert(branch_id, new_branch);
@@ -5549,6 +5685,39 @@ impl FsCore {
         path: &Path,
         opts: &OpenOptions,
     ) -> FsResult<HandleId> {
+        // RAII guard for the temporary pid → branch binding that lets
+        // `copy_up_from_lower` (pid-based) be reused from the branch-based
+        // entry points without duplicating its long materialization logic.
+        struct TemporaryBranchBinding<'a> {
+            core: &'a FsCore,
+            pid: u32,
+            previous: Option<BranchId>,
+        }
+        impl<'a> TemporaryBranchBinding<'a> {
+            fn new(core: &'a FsCore, pid: u32, branch: BranchId) -> Self {
+                let previous = {
+                    let mut process_branches = core.process_branches.lock().unwrap();
+                    let previous = process_branches.get(&pid).copied();
+                    process_branches.insert(pid, branch);
+                    previous
+                };
+                Self {
+                    core,
+                    pid,
+                    previous,
+                }
+            }
+        }
+        impl Drop for TemporaryBranchBinding<'_> {
+            fn drop(&mut self) {
+                let mut process_branches = self.core.process_branches.lock().unwrap();
+                if let Some(prev) = self.previous {
+                    process_branches.insert(self.pid, prev);
+                } else {
+                    process_branches.remove(&self.pid);
+                }
+            }
+        }
         let user_opt = self.user_for_process(pid);
         match self.resolve_path_impl(branch, path, user_opt.clone()) {
             Ok((node_id, _)) => {
@@ -5629,7 +5798,69 @@ impl FsCore {
                 self.handles.lock().unwrap().insert(handle_id, handle);
                 Ok(handle_id)
             }
-            Err(FsError::NotFound) => Err(FsError::NotFound),
+            Err(FsError::NotFound) => {
+                // Lazy copy-up from lower: when overlay is enabled and the
+                // branch isn't sealed, a file that exists in the workspace
+                // (lower) but not yet in this branch's upper should be
+                // materialized on first open.  Without this, the FUSE /
+                // WinFSP shells see directory listings (via the lower-
+                // fallback I added to opendir_in_branch) but stat / open
+                // for every regular file fails with NotFound — that's the
+                // exact `ls -la` "?????????" sigil + bench-nim
+                // `koch.nim missing` symptom.
+                //
+                // copy_up_from_lower takes a pid and resolves its branch
+                // from `process_branches`.  The WinFSP path doesn't pid-
+                // bind processes (it dispatches per request) so we
+                // temporarily insert a binding before the call and remove
+                // it afterwards.  Hold the binding through the recursive
+                // parent copy-up — copy_up_from_lower walks up the parent
+                // chain via `resolve_path(pid, …)` and needs the same
+                // branch context throughout.
+                if !self.should_fallback_to_lower_for_branch(branch)
+                    || self.is_whiteout_in_branch(branch, path)
+                    || self.lower_fs.is_none()
+                {
+                    return Err(FsError::NotFound);
+                }
+                let bind_guard = TemporaryBranchBinding::new(self, pid.0, branch);
+                self.copy_up_from_lower(pid, path)?;
+                drop(bind_guard);
+
+                // Now that the upper has the file, repeat the open against
+                // it.  This second resolve_path_impl is guaranteed to hit
+                // the upper layer (we just materialized it).
+                let (node_id, _) = self.resolve_path_impl(branch, path, user_opt.clone())?;
+                if self.config.security.enforce_posix_permissions {
+                    let Some(user) = user_opt else {
+                        return Err(FsError::AccessDenied);
+                    };
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+                    if !allow {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+                if self.share_mode_conflicts(node_id, opts) {
+                    return Err(FsError::AccessDenied);
+                }
+                if opts.write || opts.append || opts.truncate {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+                let handle_id = self.allocate_handle_id();
+                let handle = Handle {
+                    id: handle_id,
+                    node_id,
+                    path: self.handle_path_for_events(path),
+                    kind: HandleType::File {
+                        options: opts.clone(),
+                        deleted: false,
+                    },
+                };
+                self.handles.lock().unwrap().insert(handle_id, handle);
+                Ok(handle_id)
+            }
             Err(e) => Err(e),
         }
     }
@@ -6571,7 +6802,8 @@ impl FsCore {
             }
             Err(FsError::PathOutsideWorkspace) => {
                 // Path is outside the workspace - handle according to path category
-                let category = self.classify_path(path);
+                let branch_id = self.branch_for_process(&PID::new(pid));
+                let category = self.classify_path(branch_id, path);
 
                 match category {
                     PathCategory::Blacklisted => {
@@ -6701,7 +6933,8 @@ impl FsCore {
     ) -> Result<PathBuf, FsError> {
         // 1. Blacklist enforcement.  Done first so a blacklisted path never
         //    reaches the lower-FS / backstore code at all.
-        let category = self.classify_path(path);
+        let branch_id = self.branch_for_process(&PID::new(pid));
+        let category = self.classify_path(branch_id, path);
         if category == PathCategory::Blacklisted {
             return Err(FsError::AccessDenied);
         }
@@ -7717,7 +7950,8 @@ impl FsCore {
         // registry mkdir, etc. work the same as they do without
         // interpose.
         if self.config.interpose.enabled {
-            match self.classify_path(path) {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
                 PathCategory::WritableCarveout => {
                     // POSIX-only ownership/perm setup.  On Windows the
@@ -8397,7 +8631,8 @@ impl FsCore {
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
         if self.config.interpose.enabled {
-            let category = self.classify_path(path);
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
 
             match category {
                 PathCategory::Blacklisted => {
@@ -9788,7 +10023,8 @@ impl FsCore {
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
         if self.config.interpose.enabled {
-            let category = self.classify_path(path);
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
 
             match category {
                 PathCategory::Blacklisted => {
@@ -9995,7 +10231,8 @@ impl FsCore {
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
         if self.config.interpose.enabled {
-            let category = self.classify_path(path);
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
 
             match category {
                 PathCategory::Blacklisted => {
@@ -12129,33 +12366,73 @@ impl FsCore {
         path: &Path,
     ) -> FsResult<HandleId> {
         let user_opt = self.user_for_process(pid);
-        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        // Branch-aware overlay readdir.  Two arms:
+        //
+        // 1. Upper layer has the directory.  Permission-check the upper node,
+        //    then (if the branch is unsealed and overlay is enabled) merge
+        //    upper children with the lower-layer entries via the same shape
+        //    as `readdir_plus_overlay`.  When the branch is sealed (Eager
+        //    materialization at branch creation time) only the upper entries
+        //    are listed — that's the snapshotted point-in-time view.
+        //
+        // 2. Upper layer doesn't have the directory.  This is the case for a
+        //    fresh branch with no writes yet, where the lower workspace is
+        //    the only source.  Fall through to `lower_fs.readdir(path)`,
+        //    filtering whiteouts.  Without this branch the WinFSP cwd
+        //    `\branches\<id>\` showed up as empty because the bare branch
+        //    root has no upper-layer entries — this is exactly the
+        //    "WinFSP sandbox sees an empty workspace" regression the
+        //    fs-snapshots harness's new canary tests would have caught.
+        let upper_lookup = self.resolve_path_impl(branch, path, user_opt);
 
-        let children = match &node.kind {
-            NodeKind::Directory { children } => children.clone(),
-            _ => return Err(FsError::NotADirectory),
-        };
+        let (entries, node_id) = match upper_lookup {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let children = match &node.kind {
+                    NodeKind::Directory { children } => children.clone(),
+                    _ => return Err(FsError::NotADirectory),
+                };
 
-        if self.config.security.enforce_posix_permissions {
-            if let Some(user) = self.user_for_process(pid) {
-                if !self.allowed_for_user(node, &user, true, false, false) {
-                    return Err(FsError::AccessDenied);
+                if self.config.security.enforce_posix_permissions {
+                    if let Some(user) = self.user_for_process(pid) {
+                        if !self.allowed_for_user(node, &user, true, false, false) {
+                            return Err(FsError::AccessDenied);
+                        }
+                    }
+                }
+
+                let plus = if self.should_fallback_to_lower_for_branch(branch) {
+                    self.readdir_plus_overlay_for_branch(branch, path, &children, &nodes)?
+                } else {
+                    self.readdir_plus_upper_only(&children, &nodes)?
+                };
+                let entries: Vec<DirEntry> = plus.into_iter().map(|(entry, _)| entry).collect();
+                (entries, node_id)
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower_for_branch(branch)
+                    && !self.is_whiteout_in_branch(branch, path)
+                {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        let lower_entries = lower_fs.readdir(path)?;
+                        let entries: Vec<DirEntry> = lower_entries
+                            .into_iter()
+                            .filter(|e| !self.is_whiteout_in_branch(branch, &path.join(&e.name)))
+                            .collect();
+                        // No upper node, use a sentinel node id (matches what
+                        // opendir() does for lower-only directory handles).
+                        (entries, NodeId(0))
+                    } else {
+                        return Err(FsError::NotFound);
+                    }
+                } else {
+                    return Err(FsError::NotFound);
                 }
             }
-        }
-
-        // Populate directory entries from the node's children, mirroring
-        // the logic in opendir() which uses readdir_plus() to collect entries.
-        let entries = self
-            .readdir_plus_upper_only(&children, &nodes)?
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect();
-
-        drop(nodes);
+            Err(e) => return Err(e),
+        };
 
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
@@ -12170,6 +12447,90 @@ impl FsCore {
 
         self.handles.lock().unwrap().insert(handle_id, handle);
         Ok(handle_id)
+    }
+
+    /// Branch-aware analogue of `readdir_plus_overlay`.
+    ///
+    /// The pid-scoped version (`readdir_plus_overlay`) reads `is_whiteout(pid, …)`
+    /// which resolves whiteouts against the branch the *process* is bound to;
+    /// the WinFSP host doesn't bind processes to branches (it dispatches per
+    /// path, since each call carries the branch id in the URL) so the
+    /// resolution has to be explicit.  Same semantics otherwise: union
+    /// lower (workspace) + upper (branch CoW) entries, upper wins on name
+    /// collisions, whiteouts hide a lower entry.
+    fn readdir_plus_overlay_for_branch(
+        &self,
+        branch: BranchId,
+        path: &Path,
+        upper_children: &HashMap<String, NodeId>,
+        nodes: &HashMap<NodeId, Node>,
+    ) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        let mut entries: HashMap<String, (DirEntry, Attributes)> = HashMap::new();
+
+        if let Some(lower_fs) = &self.lower_fs {
+            if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
+                for entry in lower_dir_entries {
+                    let entry_path = path.join(&entry.name);
+                    if self.is_whiteout_in_branch(branch, &entry_path) {
+                        continue;
+                    }
+                    if let Ok(attrs) = lower_fs.stat(&entry_path) {
+                        entries.insert(entry.name.clone(), (entry, attrs));
+                    }
+                }
+            }
+        }
+
+        for (name, child_id) in upper_children {
+            if let Some(child_node) = nodes.get(child_id) {
+                let (is_dir, is_symlink, len) = match &child_node.kind {
+                    NodeKind::Directory { .. } => (true, false, 0),
+                    NodeKind::File { streams } => {
+                        let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                        (false, false, size)
+                    }
+                    NodeKind::Symlink { target } => (false, true, target.len() as u64),
+                };
+                let dir_entry = DirEntry {
+                    name: name.clone(),
+                    is_dir,
+                    is_symlink,
+                    len,
+                };
+                let perm_bits = child_node.mode & 0o777;
+                let attributes = Attributes {
+                    len,
+                    times: child_node.times,
+                    uid: child_node.uid,
+                    gid: child_node.gid,
+                    is_dir,
+                    is_symlink,
+                    special_kind: child_node.special_kind.clone(),
+                    nlink: child_node.nlink,
+                    mode_user: FileMode {
+                        read: (perm_bits & 0o400) != 0,
+                        write: (perm_bits & 0o200) != 0,
+                        exec: (perm_bits & 0o100) != 0,
+                    },
+                    mode_group: FileMode {
+                        read: (perm_bits & 0o040) != 0,
+                        write: (perm_bits & 0o020) != 0,
+                        exec: (perm_bits & 0o010) != 0,
+                    },
+                    mode_other: FileMode {
+                        read: (perm_bits & 0o004) != 0,
+                        write: (perm_bits & 0o002) != 0,
+                        exec: (perm_bits & 0o001) != 0,
+                    },
+                    mode_bits: child_node.mode,
+                };
+                entries.insert(name.clone(), (dir_entry, attributes));
+            }
+        }
+
+        let mut result: Vec<_> = entries.into_values().collect();
+        result.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        Ok(result)
     }
 
     /// Clean up process entries - removes stale process information

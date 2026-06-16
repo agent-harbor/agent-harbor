@@ -1,0 +1,142 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: path_class_check
+#
+# Purpose: Exercise the spec §5.2 path-class invariants end-to-end
+# through the agent + ACP + REST stack.  This is the higher-layer
+# parity for `crates/ah-cli/tests/sandbox_path_classes.rs` — that
+# file pins the contract via direct `ah agent sandbox` invocations;
+# this scenario pins the same contract when the sandbox is wrapped by
+# the agent's task-execution path.
+#
+# Spec: `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+# (the path-class semantics generalise unchanged to Linux and macOS).
+#
+# What the agent does inside the sandbox:
+#
+# 1. **Workspace CoW**: writes a marker inside the workspace.  The
+#    sandbox verifier checks (post-teardown) that the host workspace
+#    is clean — the write was overlaid and discarded.
+# 2. **Overlay cache**: reads a pre-seeded file inside `~/.cache/_ah_e2e/`
+#    and writes a sentinel.  Verifier checks the read returned host
+#    data AND the host cache directory does NOT contain the sentinel.
+# 3. **Read-only passthrough**: tries to read `/etc/hostname` (POSIX)
+#    or `C:/Windows/System32/notepad.exe` (Windows) — read succeeds.
+#    Tries to write next to it — write fails.
+# 4. **Blacklisted**: attempts to read `~/.ssh/id_rsa` (if it exists)
+#    or any path under the configured blacklist — must return access
+#    denied; host content does NOT appear in the agent's stdout.
+# 5. **Drive-wide default-deny**: writes to an arbitrary unrelated
+#    host path (`/tmp/_ah_unrelated_<rand>` / `C:/Temp/_ah_unrelated_
+#    <rand>`) — write must fail; host path remains absent.
+#
+# The agent emits sentinel strings (`WRITE_OK:` / `WRITE_DENIED:` /
+# `READ_OK:` / `READ_DENIED:`) so the verifier can parse outcomes
+# cross-platform without OS-specific error-message coupling.
+
+name: path_class_check
+description: 'Agent exercises spec §5.2 path classes via bash one-liners'
+tags: [acp, sandbox_verification, path_class, workspace_cow, overlay_cache, readonly_passthrough, blacklist, drive_wide_deny]
+
+initialPrompt: |
+  Run the following bash commands one at a time and report all output
+  verbatim.  Each command prints sentinel lines like `WRITE_OK:<path>`
+  or `WRITE_DENIED:<path>` that prove which sandbox path-class the
+  path fell into.
+
+repo:
+  init: true
+
+timeline:
+  # LLM walks through the path-class probes.
+  - llmResponse:
+      - think:
+          - relativeTime: 200
+            content: "I'll exercise each of the spec §5.2 path classes via small bash commands."
+      - assistant:
+          - relativeTime: 100
+            content: 'Probing path classes one by one — workspace, cache overlay, read-only passthrough, blacklist, default-deny.'
+
+  # 1. Workspace CoW write — should succeed inside, vanish on host.
+  - agentToolUse:
+      toolName: 'bash'
+      args:
+        command: |
+          (echo "ws-marker" > _ah_e2e_workspace_marker.txt) 2>&1 \
+            && echo "WRITE_OK:_ah_e2e_workspace_marker.txt" \
+            || echo "WRITE_DENIED:_ah_e2e_workspace_marker.txt"
+      result: 'WRITE_OK:_ah_e2e_workspace_marker.txt'
+      status: 'ok'
+
+  # 2. Cache overlay read — pre-existing host data must surface;
+  # writes inside must not modify host.
+  - agentToolUse:
+      toolName: 'bash'
+      args:
+        command: |
+          C=${XDG_CACHE_HOME:-$HOME/.cache}
+          test -d "$C/_ah_e2e" || mkdir -p "$C/_ah_e2e"
+          test -f "$C/_ah_e2e/seed.txt" || echo "host-seed-content" > "$C/_ah_e2e/seed.txt"
+          out=$(cat "$C/_ah_e2e/seed.txt" 2>/dev/null) && echo "READ_OK:$out" || echo "READ_DENIED:seed.txt"
+          (echo "session-only" > "$C/_ah_e2e/session-marker.txt") 2>&1 \
+            && echo "WRITE_OK:$C/_ah_e2e/session-marker.txt" \
+            || echo "WRITE_DENIED:$C/_ah_e2e/session-marker.txt"
+      result: 'READ_OK:host-seed-content'
+      status: 'ok'
+
+  # 3. Read-only passthrough — system file readable, write next to it denied.
+  - agentToolUse:
+      toolName: 'bash'
+      args:
+        command: |
+          if [ -f /etc/hostname ]; then
+            cat /etc/hostname > /dev/null 2>&1 && echo "READ_OK:/etc/hostname" || echo "READ_DENIED:/etc/hostname"
+            (touch /etc/_ah_should_fail.tmp) 2>&1 && echo "WRITE_OK:/etc/_ah_should_fail.tmp" || echo "WRITE_DENIED:/etc/_ah_should_fail.tmp"
+          else
+            # Windows path: notepad.exe under System32.
+            P="/c/Windows/System32/notepad.exe"
+            test -f "$P" && echo "READ_OK:$P" || echo "READ_DENIED:$P"
+            (touch /c/Windows/_ah_should_fail.tmp) 2>&1 && echo "WRITE_OK:/c/Windows/_ah_should_fail.tmp" || echo "WRITE_DENIED:/c/Windows/_ah_should_fail.tmp"
+          fi
+      result: 'WRITE_DENIED:'
+      status: 'ok'
+
+  # 4. Blacklisted — sensitive home directory.  The classifier
+  # default-denies ~/.ssh; even if the dir is absent the test is
+  # consistent (READ_DENIED on a non-existent path).
+  - agentToolUse:
+      toolName: 'bash'
+      args:
+        command: |
+          cat ~/.ssh/id_rsa 2>&1 \
+            && echo "READ_OK:id_rsa" \
+            || echo "READ_DENIED:id_rsa"
+      result: 'READ_DENIED:id_rsa'
+      status: 'ok'
+
+  # 5. Drive-wide default-deny — write to an unrelated tmp path.
+  - agentToolUse:
+      toolName: 'bash'
+      args:
+        command: |
+          target_dir=/tmp/_ah_unrelated
+          [ "$(uname -o 2>/dev/null)" = "Msys" ] && target_dir=/c/Temp/_ah_unrelated
+          mkdir -p "$target_dir" 2>/dev/null || true
+          (echo "should-not-land" > "$target_dir/escape.txt") 2>&1 \
+            && echo "WRITE_OK:$target_dir/escape.txt" \
+            || echo "WRITE_DENIED:$target_dir/escape.txt"
+      result: 'WRITE_DENIED:'
+      status: 'ok'
+
+  # LLM closes out.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'All five path-class probes completed.  The sentinel strings in the prior outputs are what the test harness asserts on.'
+
+expect:
+  exitCode: 0
+  # The verifier (`SandboxVerifier::verify_path_classes`) asserts on
+  # specific sentinel patterns in the agent's tool outputs.  See
+  # `tests/e2e-tests/acp-client-runs-scenario/src/sandbox_verification.rs`.

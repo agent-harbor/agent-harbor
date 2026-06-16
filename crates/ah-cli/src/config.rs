@@ -1332,6 +1332,7 @@ editor = "vim"
             skip_browser_profiles: false,
             starting_points: false,
             fuse_preflight: false,
+            caches: false,
         };
 
         let cli = Cli {

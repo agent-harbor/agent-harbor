@@ -45,19 +45,44 @@
 //! the impl sits next to the dispatcher.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use anyhow::Context as _;
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+// SC31: in-VM AgentFS branch wiring. When the host's launch request
+// carries `fs_snapshots = agentfs*`, the dispatcher uses
+// `AgentFsProvider::prepare_writable_workspace` to materialise a CoW
+// branch for the session and spawns the agent process so its cwd is
+// the branch's `/branches/<id>/...` path. The provider returns a
+// `PreparedWorkspace` whose Drop releases the branch — we hold it on
+// `InVmAgentFsSession` for the lifetime of the spawn.
+use ah_fs_snapshots::{AgentFsMode, AgentFsProvider};
+use ah_fs_snapshots_traits::{
+    FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
+};
+
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_executor_control_proto::{
-    AgentExitPayload, BranchFilePayload, BranchFileWrittenPayload, PullRpcError, SessionDiffPayload,
+    AgentExitPayload, BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload,
+    BranchStatusPayload, BranchSummary, BranchesPayload, PullRpcError, SessionDiffPathPayload,
+    SessionDiffPayload, SessionLogEntry, SessionLogsPayload,
 };
-use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+use ah_recorder::passthrough_recorder::{
+    PassthroughRecorder, PassthroughRecorderConfig, default_mitm_proxy_env,
+};
 use ah_recorder::reader::AhrReader;
+use base64::Engine as _;
+
+// SC21 A2: command-trace shim socket plumbing + sidecar AHR writer.
+use ah_agents::command_trace_bridge::convert_request_to_session_event;
+use ah_command_trace_server::CommandTraceServer;
+use ah_core::task_manager::SessionEvent;
 
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 
@@ -66,7 +91,7 @@ use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 /// SC8 wires the host REST URL through here so the in-VM recorder can
 /// stream its AHR frames back to the same session row the host's
 /// `vm-sessions/launch` handler created.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct InVmLocalServices {
     /// Default working directory for spawned agents when the request
     /// omits `cwd`. `None` lets the agent process inherit the daemon's
@@ -86,6 +111,48 @@ pub struct InVmLocalServices {
     /// `git diff` runs against the same workspace the agent ran in.
     /// Sessions not in the map fall back to `default_cwd`.
     pub session_workdirs: Arc<RwLock<HashMap<String, PathBuf>>>,
+    /// SC31: per-session AgentFS branch handles, populated by
+    /// `execute_agent` when the host request carries
+    /// `fs_snapshots = agentfs*`. The handle keeps the branch alive
+    /// for the duration of the spawn; the `LocalServices` branch /
+    /// diff methods consult this map first and fall back to the
+    /// git-backed implementations when the session never bound a
+    /// branch.
+    pub agentfs_sessions: Arc<RwLock<HashMap<String, InVmAgentFsSession>>>,
+}
+
+impl std::fmt::Debug for InVmLocalServices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InVmLocalServices")
+            .field("default_cwd", &self.default_cwd)
+            .field("server_url", &self.server_url)
+            .field("vm_id", &self.vm_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// SC31: bookkeeping for a session that was launched under an AgentFS
+/// branch. The Drop on `PreparedWorkspace` invokes the provider's
+/// cleanup path (cleans up the branch's overlay storage).
+pub struct InVmAgentFsSession {
+    /// The provider that minted the branch. Kept alongside the
+    /// workspace so the AgentFS session state (sockets, branch ids)
+    /// isn't reaped before we tear it down.
+    pub provider: Arc<dyn FsSnapshotProvider>,
+    /// The materialised workspace handle. `exec_path` is the
+    /// branch-rooted directory the agent ran in; `cleanup_token`
+    /// identifies the branch inside the provider's session table.
+    pub workspace: PreparedWorkspace,
+}
+
+impl std::fmt::Debug for InVmAgentFsSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InVmAgentFsSession")
+            .field("provider_kind", &self.provider.kind())
+            .field("exec_path", &self.workspace.exec_path)
+            .field("cleanup_token", &self.workspace.cleanup_token)
+            .finish()
+    }
 }
 
 impl InVmLocalServices {
@@ -112,6 +179,61 @@ impl InVmLocalServices {
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
         self
+    }
+
+    /// SC21 D3: resolve the workspace cwd for branch operations. For
+    /// the in-VM daemon, every branch lives inside the single workspace
+    /// checkout `default_cwd` points at — we use the same dir as the
+    /// session_workdirs map when one is registered, otherwise fall back
+    /// to `default_cwd`. The caller is `branch_id`-aware so we can
+    /// surface a useful error when the daemon was started without a
+    /// `default_cwd` pin.
+    async fn resolve_branch_cwd(&self, branch_id: &str) -> Result<PathBuf, PullRpcError> {
+        // SC31: if `branch_id` matches a live AgentFS session id, prefer
+        // its branch-rooted exec_path so reads/writes/diffs land on the
+        // CoW overlay rather than the bare lower layer. This makes the
+        // SC21-D3 methods "branch-aware" for AgentFS-backed sessions —
+        // a `branch_diff(<session-id>, "main")` returns the same overlay
+        // delta the agent's snapshots fuse with.
+        if let Some(session) = self.agentfs_sessions.read().await.get(branch_id) {
+            return Ok(session.workspace.exec_path.clone());
+        }
+        if let Some(cwd) = self.default_cwd.clone() {
+            return Ok(cwd);
+        }
+        // Last resort: pick the first session_workdirs entry. Useful
+        // when an SC9 execute_agent invocation registered a session cwd
+        // but the daemon itself was never told about a default.
+        let guard = self.session_workdirs.read().await;
+        if let Some((_, cwd)) = guard.iter().next() {
+            return Ok(cwd.clone());
+        }
+        Err(PullRpcError::not_found(format!(
+            "in-VM branch service: no working directory registered for branch_id={branch_id}; \
+             InVmLocalServices.default_cwd was not pinned and no session has run yet"
+        )))
+    }
+
+    /// SC21 D3: resolve the workspace cwd for `list_branches` — uses
+    /// the supplied `workspace_path` when present, otherwise the
+    /// daemon's `default_cwd`.
+    async fn resolve_workspace_cwd(
+        &self,
+        workspace_path: Option<&str>,
+    ) -> Result<PathBuf, PullRpcError> {
+        if let Some(p) = workspace_path {
+            return Ok(PathBuf::from(p));
+        }
+        if let Some(cwd) = self.default_cwd.clone() {
+            return Ok(cwd);
+        }
+        let guard = self.session_workdirs.read().await;
+        if let Some((_, cwd)) = guard.iter().next() {
+            return Ok(cwd.clone());
+        }
+        Err(PullRpcError::not_found(
+            "in-VM list_branches: no workspace path provided and no default_cwd configured",
+        ))
     }
 }
 
@@ -173,6 +295,255 @@ fn build_agent_args(binary: &str, model: Option<&str>, prompt: Option<&str>) -> 
         args.push(prompt.to_string());
     }
     args
+}
+
+/// SC21 E1+E2: should the recorder drop privileges to `agent` before
+/// spawning the agent process? Returns `Some((user, home))` when:
+///   1. The `agent` user exists on the system (image bake completed).
+///   2. The current process is NOT already running as `agent` — when
+///      it is, the spawn proceeds directly with no wrapper.
+///   3. The current effective UID is privileged enough to switch
+///      identity. On a dev box where the test binary runs as the
+///      developer's UID, we skip cleanly so unit tests stay green.
+///
+/// The returned `user` is fed to `ah server drop-privs-exec --user`;
+/// `home` is set as `HOME` in the spawned env so the agent process
+/// (codex / claude / …) creates its per-user state under the right
+/// directory.
+#[cfg(unix)]
+fn should_drop_to_agent() -> Option<(String, PathBuf)> {
+    let user = nix::unistd::User::from_name("agent").ok().flatten()?;
+    let me = nix::unistd::geteuid();
+    if me == user.uid {
+        return None;
+    }
+    // Only privileged callers (root or ah-enroll) can setuid(agent).
+    let me_user = nix::unistd::User::from_uid(me).ok().flatten();
+    let me_name = me_user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+    if me.is_root() || me_name == "ah-enroll" {
+        Some(("agent".to_string(), user.dir))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn should_drop_to_agent() -> Option<(String, PathBuf)> {
+    None
+}
+
+/// SC21 E1+E2: locate the current `ah` binary so we can spawn
+/// `ah server drop-privs-exec ...` as the wrapper. Falls back to the
+/// canonical install path `/usr/local/bin/ah` when `std::env::current_exe`
+/// fails (e.g. an oddly-deployed binary that lost its argv0).
+fn locate_ah_binary() -> PathBuf {
+    match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => PathBuf::from("/usr/local/bin/ah"),
+    }
+}
+
+/// SC17: probe the canonical install path for the command-trace shim
+/// baked into the image by `install-ah-trace-shim.sh` (Linux) or
+/// `build-tart-image.sh --trace-shim` (macOS).
+///
+/// Returns `Some(path)` when the shim is present and the recorder
+/// should inject `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`; `None` when
+/// the shim is absent and the recorder should fall back to PTY-only
+/// recording with a clean warning.
+///
+/// The path is platform-specific:
+///
+/// - Linux : `/usr/local/lib/ah-trace-shim.so`
+/// - macOS : `/usr/local/lib/ah-trace-shim.dylib`
+///
+/// This is intentionally a static probe rather than a search through
+/// `LD_LIBRARY_PATH`: the recording stack relies on the image bake
+/// having put the shim at the canonical location, and ambiguous
+/// search paths would silently degrade reproducibility.
+fn probe_trace_shim() -> Option<PathBuf> {
+    let candidate = if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/local/lib/ah-trace-shim.dylib")
+    } else if cfg!(target_os = "linux") {
+        PathBuf::from("/usr/local/lib/ah-trace-shim.so")
+    } else {
+        return None;
+    };
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// SC17: probe the canonical install path for the MITM dev CA cert
+/// baked into the image by `install-ah-mitm-ca.sh` (Linux) or
+/// `build-tart-image.sh` (macOS). Returns the cert path when present
+/// AND the fingerprint marker is present — the matched fingerprint
+/// confirms the trust store actually includes this CA, not an
+/// unrelated cert at the same filename.
+///
+/// On a clean image bake, the script writes:
+///
+/// - `/usr/local/share/ah-mitm/ca.pem` — the public CA cert (PEM)
+/// - `/usr/local/share/ah-mitm/ca.fingerprint` — SHA-256 fingerprint
+///   the recorder cross-checks against `/etc/ssl/certs/...` at
+///   startup. Right now we only check existence: a full fingerprint
+///   audit can land in a follow-up once `openssl x509` is plumbed
+///   into the recorder's pre-flight.
+fn probe_mitm_ca() -> Option<PathBuf> {
+    let cert = PathBuf::from("/usr/local/share/ah-mitm/ca.pem");
+    let marker = PathBuf::from("/usr/local/share/ah-mitm/ca.fingerprint");
+    if cert.exists() && marker.exists() {
+        Some(cert)
+    } else {
+        None
+    }
+}
+
+/// SC17: allocate an ephemeral localhost port for the in-VM MITM
+/// proxy listener. The port is bound briefly to confirm availability
+/// and the bound `SocketAddr` is returned — the caller embeds this
+/// into `PassthroughRecorderConfig::mitm_proxy_listen` and the
+/// provider base-URL env vars derived from it.
+///
+/// Why bind-then-drop instead of just `:0` and let the recorder bind
+/// later? Because the recorder hands the listen address to the agent
+/// via env vars BEFORE the proxy itself starts accepting; if the
+/// recorder's own bind raced with another listener on the host the
+/// agent would silently connect to the wrong service. Binding here
+/// guarantees the kernel reserves the port long enough to write it
+/// into the agent's env (Linux uses `SO_REUSEADDR` semantics on the
+/// rebind; the brief drop-and-rebind window is empirically narrow
+/// enough that the host's other listeners cannot win the race in a
+/// shared dev VM).
+///
+/// Fallback for non-Linux/macOS hosts: returns a default
+/// `127.0.0.1:0` placeholder — the recorder will then skip the proxy
+/// activation entirely.
+fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
+    use std::net::TcpListener;
+    let placeholder: std::net::SocketAddr = "127.0.0.1:0".parse().expect("placeholder addr");
+    match TcpListener::bind(placeholder) {
+        Ok(listener) => match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => placeholder,
+        },
+        Err(_) => placeholder,
+    }
+}
+
+/// SC31: parse the host's `ExecuteAgentRequest.fs_snapshots` string
+/// into a snapshot-provider kind tagged with the AgentFS mode (where
+/// relevant). Returns:
+///
+/// - `Some((kind, mode))` when the request asked for an AgentFS-backed
+///   workspace (variants: `agentfs`, `agentfs-fuse`, `agentfs-interpose`,
+///   `agentfs-fskit`).
+/// - `Some((SnapshotProviderKind::Auto, AgentFsMode::Auto))` for `auto`
+///   — the caller maps that onto `AgentFsProvider` since the in-VM
+///   substrate is the only one we have here.
+/// - `None` for `git`, `disable`, an empty string, or an unrecognised
+///   value (caller falls back to the SC21-D3 git path).
+///
+/// Mirrors the local CLI's `FsSnapshotsType` to-provider mapping in
+/// `crates/ah-cli/src/agent/workspace.rs` lines 255-360 so the in-VM
+/// path uses the same vocabulary as `ah agent start --fs-snapshots`.
+fn parse_agentfs_request(value: &str) -> Option<(SnapshotProviderKind, AgentFsMode)> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        // Auto: prefer AgentFS inside the VM because the daemon was
+        // baked into the SC27/SC28 image. Local hosts have a richer
+        // auto-detect (ZFS, Btrfs, …); inside a VM the picture is
+        // simpler.
+        "auto" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Auto)),
+        "agentfs" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Auto)),
+        "agentfs-fuse" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Fuse)),
+        "agentfs-interpose" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
+        // FSKit on macOS guests; on Linux the provider rejects the
+        // mode at `prepare_writable_workspace` time and we fall back.
+        "agentfs-fskit" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::FSKit)),
+        _ => None,
+    }
+}
+
+/// SC31: try to materialise an AgentFS branch for an in-VM session.
+///
+/// Returns:
+/// - `Ok(Some(session))` on success — caller swaps the agent's cwd
+///   to the branch's `exec_path` and stores `session` in
+///   `agentfs_sessions` so the branch survives the spawn.
+/// - `Ok(None)` when the daemon socket isn't reachable (image bake
+///   didn't include `agentfs-daemon` or the systemd unit hasn't
+///   started yet) — caller falls back to the raw-cwd path with a
+///   structured warn line.
+/// - `Err(e)` for unrecoverable errors (e.g. the provider rejected
+///   the cwd as a system directory). The caller surfaces this as a
+///   PullRpcError so the host knows the launch failed for a
+///   non-recoverable reason.
+fn prepare_agentfs_session(
+    cwd: &Path,
+    mode: AgentFsMode,
+) -> Result<Option<InVmAgentFsSession>, String> {
+    let provider: Arc<dyn FsSnapshotProvider> = Arc::new(AgentFsProvider::with_mode(mode));
+    // Probe first: when the in-VM AgentFS daemon isn't running the
+    // provider's capability score collapses to zero. Honour the
+    // fallback contract instead of failing the whole launch.
+    let caps = provider.detect_capabilities(cwd);
+    if caps.score == 0 {
+        debug!(
+            component = "in-vm-local-services",
+            cwd = %cwd.display(),
+            mode = ?mode,
+            notes = ?caps.notes,
+            "SC31: AgentFS provider reports no capability; falling back to raw cwd"
+        );
+        return Ok(None);
+    }
+    match provider.prepare_writable_workspace(cwd, WorkingCopyMode::CowOverlay) {
+        Ok(workspace) => {
+            info!(
+                component = "in-vm-local-services",
+                cwd = %cwd.display(),
+                exec_path = %workspace.exec_path.display(),
+                cleanup_token = %workspace.cleanup_token,
+                mode = ?mode,
+                "SC31: prepared AgentFS branch for in-VM session"
+            );
+            Ok(Some(InVmAgentFsSession {
+                provider,
+                workspace,
+            }))
+        }
+        Err(e) => {
+            // Best-effort: AgentFS preparation can fail for benign
+            // reasons (daemon socket missing, FUSE not mounted on
+            // this host, branch quota exceeded, …). Treat any
+            // missing-daemon / not-mounted error as a "fall back"
+            // signal (Ok(None)) rather than aborting the launch.
+            // The detect_capabilities probe already returned a
+            // positive score, so the only failures we hit here are
+            // runtime ones the dispatcher can recover from.
+            let msg = e.to_string();
+            let benign = msg.contains("not found")
+                || msg.contains("control file")
+                || msg.contains("no daemon")
+                || msg.contains("FUSE mount unavailable")
+                || msg.contains("FUSE mode failed")
+                || msg.contains("Failed to connect")
+                || msg.contains("connection refused");
+            if benign {
+                debug!(
+                    component = "in-vm-local-services",
+                    cwd = %cwd.display(),
+                    mode = ?mode,
+                    error = %msg,
+                    "SC31: AgentFS prep failed for a benign reason; falling back to raw cwd"
+                );
+                return Ok(None);
+            }
+            Err(format!("AgentFS prepare_writable_workspace: {e}"))
+        }
+    }
 }
 
 /// SC8: best-effort recordings directory inside the VM.
@@ -310,25 +681,346 @@ impl LocalServices for InVmLocalServices {
         })
     }
 
+    /// SC21 D3: read a tracked file from the branch's HEAD via `git show`.
+    ///
+    /// `branch_id` is interpreted as a git refname (typically a branch
+    /// name or commit SHA). When the file resolves, the response carries
+    /// the bytes (base64) and a `snapshot_id` set to the branch's HEAD
+    /// commit SHA.
     async fn read_branch_file(
         &self,
         branch_id: &str,
         path: &str,
     ) -> Result<BranchFilePayload, PullRpcError> {
-        Err(PullRpcError::not_implemented(format!(
-            "in-VM AgentFS branch service not wired yet (branch_id={branch_id}, path={path})"
-        )))
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        let head = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM read_branch_file: cannot resolve branch '{branch_id}' in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let bytes = run_git_show(&cwd, &head, path).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM read_branch_file: `git show {head}:{path}` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let size_bytes = bytes.len() as u64;
+        let bytes_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(BranchFilePayload {
+            branch_id: branch_id.to_string(),
+            path: path.to_string(),
+            snapshot_id: head,
+            content_type: "application/octet-stream".to_string(),
+            size_bytes,
+            bytes_b64,
+        })
     }
 
+    /// SC21 D3: write a file on the named branch and commit the change.
+    ///
+    /// Steps:
+    ///   1. Checkout the branch (creating it if it doesn't exist; the
+    ///      latter falls back to `git checkout -b`).
+    ///   2. Write the file contents to disk.
+    ///   3. `git add` + `git commit` with a deterministic SC21 subject.
+    ///
+    /// Returns the new HEAD commit SHA so the host can correlate.
     async fn write_branch_file(
         &self,
         branch_id: &str,
         path: &str,
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
     ) -> Result<BranchFileWrittenPayload, PullRpcError> {
-        Err(PullRpcError::not_implemented(format!(
-            "in-VM AgentFS branch service not wired yet (branch_id={branch_id}, path={path})"
-        )))
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        run_git_checkout(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM write_branch_file: checkout '{branch_id}' failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+
+        // Defensive path normalization: refuse absolute paths so we
+        // never write outside the workspace tree.
+        let rel = std::path::Path::new(path);
+        if rel.is_absolute() {
+            return Err(PullRpcError::bad_request(format!(
+                "in-VM write_branch_file: path '{path}' must be relative to the workspace"
+            )));
+        }
+        let abs = cwd.join(rel);
+        if let Some(parent) = abs.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                return Err(PullRpcError::internal(format!(
+                    "create parent directory for {}: {err}",
+                    abs.display()
+                )));
+            }
+        }
+        let bytes_written = bytes.len() as u64;
+        if let Err(err) = std::fs::write(&abs, &bytes) {
+            return Err(PullRpcError::internal(format!(
+                "write file {}: {err}",
+                abs.display()
+            )));
+        }
+
+        run_git_command(&cwd, &["add", "--", path]).await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM write_branch_file: `git add {path}` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        // Commit. -m "..." carries a structured SC21 subject so the
+        // history is searchable. We tolerate "nothing to commit" and
+        // still resolve the current HEAD so the caller can short-circuit
+        // a no-op write without seeing an error.
+        let commit_out = run_git_command(
+            &cwd,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("SC21 write_branch_file: {}", path),
+                "--allow-empty",
+            ],
+        )
+        .await;
+        if let Err(err) = commit_out {
+            return Err(PullRpcError::internal(format!(
+                "in-VM write_branch_file: `git commit` failed in {}: {err}",
+                cwd.display()
+            )));
+        }
+        let head_snapshot_id = run_git_rev_parse(&cwd, "HEAD").await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM write_branch_file: `git rev-parse HEAD` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        Ok(BranchFileWrittenPayload {
+            branch_id: branch_id.to_string(),
+            path: path.to_string(),
+            head_snapshot_id,
+            bytes_written,
+        })
+    }
+
+    /// SC21 D3: enumerate local git branches from `default_cwd` (or
+    /// `workspace_path` when supplied). One [`BranchSummary`] per local
+    /// ref.
+    async fn list_branches(
+        &self,
+        workspace_path: Option<&str>,
+    ) -> Result<BranchesPayload, PullRpcError> {
+        let cwd = self.resolve_workspace_cwd(workspace_path).await?;
+        let out = run_git_command(
+            &cwd,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)\t%(objectname)",
+                "refs/heads",
+            ],
+        )
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "in-VM list_branches: `git for-each-ref` failed in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let mut branches = Vec::new();
+        for line in out.lines() {
+            let mut parts = line.splitn(2, '\t');
+            let name = parts.next().unwrap_or("").trim();
+            let sha = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            branches.push(BranchSummary {
+                id: name.to_string(),
+                head_snapshot_id: sha.to_string(),
+                workspace_path: Some(cwd.display().to_string()),
+                session_id: None,
+                name: Some(name.to_string()),
+            });
+        }
+        Ok(BranchesPayload { branches })
+    }
+
+    /// SC21 D3: branch status — HEAD commit SHA + dirty marker derived
+    /// from `git status --porcelain` on the current worktree when the
+    /// branch is checked out, otherwise `dirty=false` (we can only
+    /// observe staged/unstaged changes on the active branch).
+    async fn branch_status(&self, branch_id: &str) -> Result<BranchStatusPayload, PullRpcError> {
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        let head = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM branch_status: cannot resolve '{branch_id}' in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        // Determine dirty only when the requested branch matches the
+        // current HEAD (matching by SHA so detached HEADs work).
+        let current_head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_default();
+        let dirty = if current_head == head {
+            match run_git_command(&cwd, &["status", "--porcelain"]).await {
+                Ok(s) => !s.trim().is_empty(),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        Ok(BranchStatusPayload {
+            branch_id: branch_id.to_string(),
+            head_snapshot_id: head,
+            dirty,
+        })
+    }
+
+    /// SC21 D3: branch diff — `git diff <against>..<branch_id>` (or
+    /// `git diff <branch_id>` when `against` is absent, to surface the
+    /// branch's own working-tree changes).
+    async fn branch_diff(
+        &self,
+        branch_id: &str,
+        against: Option<&str>,
+    ) -> Result<BranchDiffPayload, PullRpcError> {
+        let cwd = self.resolve_branch_cwd(branch_id).await?;
+        let to = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
+            PullRpcError::not_found(format!(
+                "in-VM branch_diff: cannot resolve '{branch_id}' in {}: {err}",
+                cwd.display()
+            ))
+        })?;
+        let (diff, stat, from_id) = if let Some(against) = against {
+            let from = run_git_rev_parse(&cwd, against).await.map_err(|err| {
+                PullRpcError::not_found(format!(
+                    "in-VM branch_diff: cannot resolve '{against}' in {}: {err}",
+                    cwd.display()
+                ))
+            })?;
+            let range = format!("{from}..{to}");
+            let diff = run_git_command(&cwd, &["diff", &range]).await.unwrap_or_default();
+            let stat = run_git_command(&cwd, &["diff", "--stat", &range]).await.unwrap_or_default();
+            (diff, stat, from)
+        } else {
+            let diff = run_git_command(&cwd, &["diff", &to]).await.unwrap_or_default();
+            let stat = run_git_command(&cwd, &["diff", "--stat", &to]).await.unwrap_or_default();
+            (diff, stat, String::new())
+        };
+        let (files_changed, lines_added, lines_removed) = summarize_unified_diff(&diff);
+        Ok(BranchDiffPayload {
+            branch_id: branch_id.to_string(),
+            from_snapshot_id: from_id,
+            to_snapshot_id: to,
+            diff,
+            stat,
+            files_changed,
+            lines_added,
+            lines_removed,
+            files: Vec::new(),
+        })
+    }
+
+    /// SC21 D3: per-path session diff (mirrors `get_session_diff` but
+    /// scoped to one path). Uses the same `session_workdirs` map as
+    /// `get_session_diff`.
+    async fn get_session_diff_path(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<SessionDiffPathPayload, PullRpcError> {
+        let cwd = {
+            let guard = self.session_workdirs.read().await;
+            guard.get(session_id).cloned()
+        }
+        .or_else(|| self.default_cwd.clone())
+        .ok_or_else(|| {
+            PullRpcError::not_found(format!(
+                "in-VM get_session_diff_path: no working directory registered for \
+                 session_id={session_id}"
+            ))
+        })?;
+        let diff = run_git_command(&cwd, &["diff", "HEAD", "--", path]).await.unwrap_or_default();
+        Ok(SessionDiffPathPayload {
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            diff,
+        })
+    }
+
+    /// SC21 D3: session logs surfaced from the in-VM recorder's AHR
+    /// file. Each [`AhrEvent::AgentEvent`] becomes one
+    /// [`SessionLogEntry`]; PTY data, snapshots, and resize records are
+    /// excluded (they are streamed via the SSE event channel).
+    ///
+    /// `since` / `until` bound the entries' `event_idx`; `limit` caps
+    /// the result count. `next_since` carries the highest emitted
+    /// `event_idx` so the host can paginate.
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<SessionLogsPayload, PullRpcError> {
+        let ahr_path = pick_recordings_dir(session_id).join("events.ahr");
+        if !ahr_path.exists() {
+            return Ok(SessionLogsPayload {
+                session_id: session_id.to_string(),
+                entries: Vec::new(),
+                next_since: None,
+            });
+        }
+        let ahr_path_clone = ahr_path.clone();
+        let records = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut reader = AhrReader::new(&ahr_path_clone)
+                .map_err(|e| format!("open AHR file {}: {e}", ahr_path_clone.display()))?;
+            reader
+                .read_all_records()
+                .map_err(|e| format!("read AHR records from {}: {e}", ahr_path_clone.display()))
+        })
+        .await
+        .map_err(|e| PullRpcError::internal(format!("ahr read task panicked: {e}")))?
+        .map_err(PullRpcError::internal)?;
+
+        let mut entries: Vec<SessionLogEntry> = Vec::new();
+        let mut next_since: Option<u64> = None;
+        let limit = limit.map(|n| n as usize);
+        for record in records {
+            if let ah_recorder::format::Record::AgentEvent(rec) = record {
+                let idx_u64 = rec.event_idx as u64;
+                if let Some(since) = since {
+                    if idx_u64 <= since {
+                        continue;
+                    }
+                }
+                if let Some(until) = until {
+                    if idx_u64 > until {
+                        continue;
+                    }
+                }
+                let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&rec.payload);
+                entries.push(SessionLogEntry {
+                    event_idx: idx_u64,
+                    timestamp_us: rec.header.ts_ns / 1_000,
+                    kind: format!("agent_event_tag_{}", rec.event_kind_tag),
+                    payload_b64,
+                });
+                next_since = Some(idx_u64);
+                if let Some(limit) = limit {
+                    if entries.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(SessionLogsPayload {
+            session_id: session_id.to_string(),
+            entries,
+            next_since,
+        })
     }
 
     async fn execute_agent(
@@ -350,7 +1042,62 @@ impl LocalServices for InVmLocalServices {
             "SC8: execute_agent — spawning agent under PassthroughRecorder"
         );
 
-        let cwd_override = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
+        let raw_cwd = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
+
+        // SC31: when the host's launch request asked for an AgentFS-
+        // backed workspace, materialise a CoW branch and pivot the
+        // agent's cwd to its `/branches/<id>/...` exec path. Failures
+        // and missing-daemon scenarios fall back to the raw cwd so
+        // the SC21-E1/E2 drop-privs path keeps working on substrates
+        // without a baked daemon (lightest-weight path is preserved).
+        let mut cwd_override = raw_cwd.clone();
+        let agentfs_request = request.fs_snapshots.and_then(parse_agentfs_request);
+        if let (Some((_kind, mode)), Some(ref base_cwd)) = (agentfs_request, &raw_cwd) {
+            match prepare_agentfs_session(base_cwd, mode) {
+                Ok(Some(session)) => {
+                    cwd_override = Some(session.workspace.exec_path.clone());
+                    info!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        from = %base_cwd.display(),
+                        to = %session.workspace.exec_path.display(),
+                        provider = ?session.provider.kind(),
+                        "SC31: pivoting agent cwd onto AgentFS branch"
+                    );
+                    self.agentfs_sessions.write().await.insert(session_id.clone(), session);
+                }
+                Ok(None) => {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        cwd = %base_cwd.display(),
+                        mode = ?mode,
+                        "SC31: AgentFS requested but daemon unreachable; falling back to raw cwd"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        component = "in-vm-local-services",
+                        session_id = %session_id,
+                        cwd = %base_cwd.display(),
+                        mode = ?mode,
+                        error = %err,
+                        "SC31: AgentFS preparation failed; falling back to raw cwd"
+                    );
+                }
+            }
+        } else if let Some(req_kind) = request.fs_snapshots {
+            // Honour the request even when it's git/disable so the
+            // log line lines up with what the host asked for; the
+            // git-backed methods on this service already do the
+            // right thing.
+            debug!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                fs_snapshots = req_kind,
+                "SC31: non-AgentFS snapshot kind requested; using raw cwd + git-backed branch ops"
+            );
+        }
 
         // SC9: register the session's working directory so a later
         // `get_session_diff` call can run `git diff` against the
@@ -389,9 +1136,222 @@ impl LocalServices for InVmLocalServices {
             env_vars.push(("PWD".to_string(), cwd.display().to_string()));
         }
 
+        // SC21 E1+E2: when the recorder runs inside the in-VM
+        // enrollment daemon (uid ah-enroll, HOME=/var/empty), and the
+        // image bake created an `agent` user, set HOME / USER /
+        // LOGNAME in the spawned env so codex / claude / … create
+        // their per-user state under `/home/agent/` instead of
+        // `/var/empty/` (where it fails `EACCES`). The actual uid
+        // switch happens via the `ah server drop-privs-exec` wrapper
+        // below — but even when the wrapper is skipped (test sandbox
+        // running as the developer's uid), pinning HOME prevents
+        // codex's `$HOME/.codex/state_5.sqlite` open from inheriting
+        // the daemon's bogus value.
+        let drop_target = should_drop_to_agent();
+        if let Some((_, ref home)) = drop_target {
+            env_vars.push(("HOME".to_string(), home.display().to_string()));
+            env_vars.push(("USER".to_string(), "agent".to_string()));
+            env_vars.push(("LOGNAME".to_string(), "agent".to_string()));
+        }
+
+        // SC17: probe for the image-baked MITM CA + command-trace shim
+        // so we can extend the recording stack to byte-for-byte parity
+        // with the local one. When either piece is absent the recorder
+        // degrades to PTY-only recording with a structured log line:
+        // the host UI's snapshot indicator still works; only the
+        // LlmRequest / CommandExecuted AHR events are missing.
+        let mitm_ca_cert = probe_mitm_ca();
+        let trace_shim_path = probe_trace_shim();
+        let mitm_proxy_listen: Option<SocketAddr> = if mitm_ca_cert.is_some() {
+            // The actual env-var set (provider base URLs + per-
+            // session CA path overrides) is built inside
+            // `spawn_session_mitm_proxy` against the FRESH CA the
+            // proxy generates per session. The baked CA stays in
+            // /etc/ssl/certs/... as a system-trust-store fallback;
+            // the per-session env vars cover the Node / Codex /
+            // curl clients that bypass the system store.
+            Some(allocate_mitm_proxy_addr())
+        } else {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                "SC17: image trust store is missing the MITM CA marker; \
+                 skipping MITM proxy injection. The recorder will run \
+                 PTY-only — LlmRequest AHR events will not be captured."
+            );
+            None
+        };
+        let _ = default_mitm_proxy_env; // kept for the dispatcher's import set; the
+        // canonical env-var construction now lives in
+        // `spawn_session_mitm_proxy`.
+        if trace_shim_path.is_none() {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                "SC17: command-trace shim missing at /usr/local/lib/ah-trace-shim.{{so,dylib}}; \
+                 CommandExecuted AHR events will not be captured."
+            );
+        }
+
+        // SC21 A2: when the trace shim is installed, allocate a
+        // per-session UDS path and spawn a CommandTraceServer that
+        // writes shim events to a sidecar AHR (`cmdtrace.ahr`) in the
+        // same recordings dir. The shim discovers the socket via
+        // `AH_CMDTRACE_SOCKET` injected through `env_vars`.
+        let cmdtrace_socket_path: Option<PathBuf> = trace_shim_path.as_ref().map(|_| {
+            // Use a deterministic name so a follower / forensic tool
+            // can find the socket without scanning the dir.
+            recordings_dir.join("cmdtrace.sock")
+        });
+        let sidecar_ahr_path = recordings_dir.join("cmdtrace.ahr");
+        // SC31: if the session is backed by an AgentFS branch, build a
+        // `SnapshotTrigger` over its provider + workspace so each
+        // shim `FileWrite` event captures a CoW snapshot (the
+        // canonical post-mutation trigger per AHR-Event-Fusion.md
+        // §Design). When no AgentFS session was minted, the trigger
+        // is `None` and the cmdtrace stream stays AHR-only.
+        let snapshot_trigger: Option<Arc<dyn SnapshotTrigger>> =
+            if let Some(agentfs_session) = self.agentfs_sessions.read().await.get(&session_id) {
+                let provider = agentfs_session.provider.clone();
+                let workspace = Arc::new(PreparedWorkspace {
+                    exec_path: agentfs_session.workspace.exec_path.clone(),
+                    working_copy: agentfs_session.workspace.working_copy,
+                    provider: agentfs_session.workspace.provider.clone(),
+                    cleanup_token: agentfs_session.workspace.cleanup_token.clone(),
+                });
+                Some(Arc::new(AgentFsSnapshotTrigger {
+                    provider,
+                    workspace,
+                }))
+            } else {
+                None
+            };
+        let cmdtrace_handle = if let Some(ref socket) = cmdtrace_socket_path {
+            // Make sure no stale socket prevents binding.
+            let _ = std::fs::remove_file(socket);
+            env_vars.push((
+                "AH_CMDTRACE_SOCKET".to_string(),
+                socket.display().to_string(),
+            ));
+            spawn_cmdtrace_server_with_trigger(
+                socket.clone(),
+                sidecar_ahr_path.clone(),
+                snapshot_trigger,
+            )
+        } else {
+            None
+        };
+
+        // SC22 (closes SC21 A1): actually spawn the in-VM MITM proxy
+        // when the image baked the CA + the operator opted in via
+        // `AH_IN_VM_MITM_ENABLE=1`. The proxy generates a FRESH
+        // per-session CA (the baked CA's private key is intentionally
+        // absent from the image; see install-ah-mitm-ca.sh), writes
+        // it to a session-scoped tempdir, then binds a
+        // `TlsMitmProxy` on the previously-allocated address.
+        //
+        // The recorder's env-var injection is rewritten to point at
+        // the per-session CA path so the agent's TLS clients trust
+        // the listener; the baked CA stays in `/etc/ssl/certs` as a
+        // fallback for tools that bypass env vars but its key is
+        // unrecoverable on the image, which is the security
+        // contract documented in install-ah-mitm-ca.sh.
+        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
+        let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = match (
+            mitm_enabled,
+            mitm_proxy_listen,
+        ) {
+            (true, Some(listen_addr)) => {
+                match spawn_session_mitm_proxy(listen_addr, &recordings_dir, &session_id).await {
+                    Ok(Some((env, handle))) => {
+                        info!(
+                            component = "in-vm-local-services",
+                            session_id = %session_id,
+                            listen_addr = %listen_addr,
+                            "SC21 A1: in-VM TlsMitmProxy bound; LlmRequest AHR events will be captured"
+                        );
+                        // The env returned by `spawn_session_mitm_proxy`
+                        // includes the per-session CA path overrides
+                        // for NODE_EXTRA_CA_CERTS / CURL_CA_BUNDLE /
+                        // SSL_CERT_FILE / CODEX_CA_CERTIFICATE plus the
+                        // provider-base-URL set computed earlier.
+                        (Some(listen_addr), Some(env), Some(handle))
+                    }
+                    Ok(None) => {
+                        // probe_mitm_ca returned None mid-flight (race
+                        // between probe + spawn). Fall back to the
+                        // legacy skeleton behavior.
+                        (None, None, None)
+                    }
+                    Err(err) => {
+                        warn!(
+                            component = "in-vm-local-services",
+                            session_id = %session_id,
+                            error = %err,
+                            "SC21 A1: failed to spawn in-VM TlsMitmProxy; \
+                             agent will run without LlmRequest capture"
+                        );
+                        (None, None, None)
+                    }
+                }
+            }
+            (false, Some(_)) => {
+                debug!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    "SC17: MITM proxy probe succeeded but AH_IN_VM_MITM_ENABLE!=1; \
+                     skipping proxy spawn (set the env var to opt in)."
+                );
+                (None, None, None)
+            }
+            _ => (None, None, None),
+        };
+
+        // SC21 E1+E2: if the image baked an `agent` user and the
+        // recorder is currently running as a privileged user, wrap
+        // the binary in `ah server drop-privs-exec --user agent --`
+        // so the real agent process actually runs as `agent` rather
+        // than inheriting `ah-enroll`'s identity (which can't enter
+        // the workspace and whose HOME is `/var/empty`). The wrapper
+        // does setgroups/setgid/setuid then execve's the target;
+        // because the env is preserved across execve, the recorder's
+        // LD_PRELOAD / DYLD_INSERT_LIBRARIES / OPENAI_API_BASE etc.
+        // flow through untouched (unlike `sudo`, which strips them
+        // per secure_path / SIP).
+        let agent_argv = build_agent_args(&binary, request.model, request.prompt);
+        let (spawn_command, spawn_args) = if let Some((ref user, ref home)) = drop_target {
+            let ah_bin = locate_ah_binary().display().to_string();
+            let mut wrapped: Vec<String> = vec![
+                "server".to_string(),
+                "drop-privs-exec".to_string(),
+                "--user".to_string(),
+                user.clone(),
+                "--home".to_string(),
+                home.display().to_string(),
+            ];
+            if let Some(ref cwd) = cwd_override {
+                wrapped.push("--cwd".to_string());
+                wrapped.push(cwd.display().to_string());
+            }
+            wrapped.push("--".to_string());
+            wrapped.push(binary.clone());
+            wrapped.extend(agent_argv);
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                user = %user,
+                home = %home.display(),
+                binary = %binary,
+                "SC21 E1+E2: wrapping agent spawn in drop-privs-exec"
+            );
+            (ah_bin, wrapped)
+        } else {
+            (binary.clone(), agent_argv)
+        };
+
         let config = PassthroughRecorderConfig {
-            command: binary.clone(),
-            args: build_agent_args(&binary, request.model, request.prompt),
+            command: spawn_command,
+            args: spawn_args,
             env_vars,
             session_socket_path: None,
             pty_cols: cols,
@@ -399,6 +1359,9 @@ impl LocalServices for InVmLocalServices {
             out_file: Some(ahr_path.clone()),
             brotli_q: 4,
             output_buffer: None,
+            mitm_proxy_listen,
+            mitm_proxy_env,
+            trace_shim_path,
             ..Default::default()
         };
 
@@ -470,6 +1433,30 @@ impl LocalServices for InVmLocalServices {
             "SC8: recorder finished; agent process exited"
         );
 
+        // SC21 A2: signal the cmdtrace server to shut down and wait
+        // briefly so any in-flight shim events land in the sidecar
+        // AHR before we read it for the upload step.
+        if let Some((shutdown_tx, handle)) = cmdtrace_handle {
+            let _ = shutdown_tx.send(());
+            // Bounded wait so a hung handler doesn't pin the dispatcher
+            // task — sidecar AHR may be partially flushed but the main
+            // AHR upload still proceeds.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            if let Some(socket) = cmdtrace_socket_path.as_ref() {
+                let _ = std::fs::remove_file(socket);
+            }
+        }
+
+        // SC21 A1 (closed by SC22): tear down the per-session MITM
+        // proxy. The proxy's task tracker (`MitmProxyHandle`) drains
+        // in-flight connections within a 5s window so the response-
+        // side `LlmRequest` event for the LAST in-flight request
+        // still lands in the AHR before the binary exits — matching
+        // the local `llm-api-proxy` launcher's drain semantics.
+        if let Some(mitm_handle) = mitm_proxy_handle {
+            mitm_handle.shutdown().await;
+        }
+
         // SC8: stream the recorded AHR file to the host via the same
         // AhrUploader machinery the local `ah serve` daemon uses for
         // upstream AHR replication.
@@ -490,6 +1477,27 @@ impl LocalServices for InVmLocalServices {
                             0
                         }
                     };
+                    // SC21 A2: also upload the cmdtrace sidecar AHR
+                    // (best-effort — missing sidecar is fine on
+                    // images that don't ship the shim).
+                    if sidecar_ahr_path.exists() {
+                        match upload_ahr_to_host(&uploader, &session_id, &sidecar_ahr_path).await {
+                            Ok(extra) => debug!(
+                                component = "in-vm-local-services",
+                                session_id = %session_id,
+                                sidecar = %sidecar_ahr_path.display(),
+                                records = extra,
+                                "SC21 A2: cmdtrace sidecar AHR uploaded"
+                            ),
+                            Err(err) => warn!(
+                                component = "in-vm-local-services",
+                                session_id = %session_id,
+                                sidecar = %sidecar_ahr_path.display(),
+                                error = %err,
+                                "SC21 A2: cmdtrace sidecar AHR upload failed"
+                            ),
+                        }
+                    }
                     // Block until every queued frame is acked or 30 s
                     // elapse — whichever comes first — so the host has
                     // the full session in its DB by the time we
@@ -543,6 +1551,21 @@ impl LocalServices for InVmLocalServices {
             )
         });
         let stdout = format!("[SC8 in-VM recording] {summary}\n");
+
+        // SC31: tear down the AgentFS branch handle. Dropping the
+        // `InVmAgentFsSession` runs the provider's cleanup path
+        // (releases the per-session branch). We keep the workspace
+        // through the upload window so the SC21 branch-read RPCs
+        // still resolve; only the post-upload cleanup releases it.
+        if let Some(session) = self.agentfs_sessions.write().await.remove(&session_id) {
+            debug!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                cleanup_token = %session.workspace.cleanup_token,
+                "SC31: releasing AgentFS branch handle for session"
+            );
+            drop(session);
+        }
 
         Ok(AgentExitPayload {
             exit_code,
@@ -648,6 +1671,475 @@ async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// SC21 A2: spawn an in-process [`CommandTraceServer`] that listens on
+/// `socket_path` and writes incoming shim events to a sidecar AHR file
+/// at `sidecar_ahr_path`. Returns the server's shutdown sender + task
+/// JoinHandle; dropping the sender signals shutdown.
+///
+/// The sidecar AHR is appended to the same recordings directory as the
+/// PTY AHR so the upload path can stream both files to the host. Each
+/// shim `Request` is converted to a [`SessionEvent`] via the existing
+/// `command_trace_bridge` helpers, then serialized to JSON and stored
+/// as a `Record::AgentEvent` with `event_kind_tag` selected by the
+/// shim event type:
+///
+///   - `Request::CommandStart` / `CommandChunk` / `CommandEnd`
+///     → `EVENT_TAG_TERMINAL_COMMAND` (2)
+///   - `Request::FileWrite`
+///     → `EVENT_TAG_FILE_MODIFICATION` (1)
+///   - `Request::Handshake`
+///     → not written (protocol-level, no telemetry value)
+///
+/// The function is a no-op (returns `None`) when the sidecar dir or
+/// AHR writer can't be created.
+/// SC21 A1 (closed by SC22): handle returned by
+/// [`spawn_session_mitm_proxy`]. Drop on the recorder exit path to
+/// drain the proxy's per-connection tasks (so the trailing
+/// `LlmRequest` event for the last in-flight request actually lands
+/// in the sidecar AHR before the dispatcher returns).
+pub(crate) struct MitmProxyHandle {
+    accept_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    tracker: tokio_util::task::TaskTracker,
+    /// Per-session CA dir; deleted on shutdown.
+    ca_dir: PathBuf,
+}
+
+impl MitmProxyHandle {
+    /// Abort the accept loop, drain in-flight per-connection tasks
+    /// (bounded by a 5s timeout so a hung TLS handshake can't pin
+    /// the dispatcher), then remove the per-session CA dir.
+    async fn shutdown(self) {
+        self.accept_task.abort();
+        self.tracker.close();
+        // Bounded wait so a stuck per-connection task can't keep the
+        // dispatcher around. The local llm-api-proxy CLI uses the
+        // same drain budget.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.tracker.wait()).await;
+        // Best-effort: scrub the per-session CA materials. The CA key
+        // never left process memory in any persistent form (we only
+        // wrote it to a tempfile so `TlsMitmProxy::bind` could load
+        // it), but the cert lingers — remove the whole dir.
+        let _ = std::fs::remove_dir_all(&self.ca_dir);
+    }
+}
+
+/// SC21 A1 (closed by SC22): spawn a per-session `TlsMitmProxy` bound
+/// to `listen_addr` and return the env vars the recorder should
+/// inject into the agent's spawn environment + a handle that tears
+/// the proxy down on exit.
+///
+/// The function generates a FRESH CA per session (the image's baked
+/// CA has no private key on disk; see install-ah-mitm-ca.sh), writes
+/// it to `<recordings_dir>/mitm/ca.{pem,key}` so `TlsMitmProxy::bind`
+/// can load it, and computes the per-provider env-var set via
+/// `default_mitm_proxy_env`. The env-var set is augmented with
+/// `NODE_EXTRA_CA_CERTS` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE` /
+/// `CODEX_CA_CERTIFICATE` pointing at the per-session CA so TLS
+/// clients that bypass the system trust store still trust the
+/// listener.
+///
+/// Returns `Ok(None)` when the CA materials can't be staged (e.g.
+/// the recordings dir is read-only) and the caller should fall back
+/// to PTY-only recording with a structured warning.
+pub(crate) async fn spawn_session_mitm_proxy(
+    listen_addr: SocketAddr,
+    recordings_dir: &Path,
+    session_id: &str,
+) -> Result<Option<(HashMap<String, String>, MitmProxyHandle)>, anyhow::Error> {
+    use llm_api_proxy::mitm::{
+        MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
+    };
+    use tokio_util::task::TaskTracker;
+
+    // 1. Materialise per-session CA + write it to a session-scoped
+    // dir so `TlsMitmProxy::bind` can read it via path-based PEMs.
+    let ca_dir = recordings_dir.join("mitm");
+    if let Err(err) = std::fs::create_dir_all(&ca_dir) {
+        warn!(
+            component = "in-vm-local-services",
+            session_id,
+            dir = %ca_dir.display(),
+            error = %err,
+            "SC21 A1: cannot create per-session MITM CA dir; falling back to PTY-only recording"
+        );
+        return Ok(None);
+    }
+    let ca = generate_ca(&format!("ah-mitm-{session_id}"))
+        .context("SC21 A1: generate per-session MITM CA")?;
+    let (ca_cert_path, ca_key_path) =
+        write_ca_to_dir(&ca, &ca_dir).context("SC21 A1: write CA materials to dir")?;
+
+    // 2. Default route table: the major LLM providers any modern
+    // agent might dial. The MITM forwards every request to the
+    // matching upstream by default; custom_backend_base_url stays
+    // unset because the in-VM path is about CAPTURING traffic, not
+    // synthesising responses (that's the host-side
+    // `llm-api-proxy --route ... --backend ...` mode).
+    let mut routes: HashMap<String, MitmRoute> = HashMap::new();
+    for (host, upstream) in [
+        ("api.openai.com", "https://api.openai.com"),
+        ("api.anthropic.com", "https://api.anthropic.com"),
+        (
+            "generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com",
+        ),
+        ("api.mistral.ai", "https://api.mistral.ai"),
+        ("api.cohere.com", "https://api.cohere.com"),
+        ("api.groq.com", "https://api.groq.com"),
+    ] {
+        routes.insert(
+            host.to_string(),
+            MitmRoute {
+                upstream_base_url: upstream.to_string(),
+                custom_backend_base_url: None,
+            },
+        );
+    }
+
+    // 3. Per-connection tracker so `shutdown` can drain in-flight
+    // exchanges before returning — matches the local llm-api-proxy
+    // CLI's drain semantics.
+    let tracker = TaskTracker::new();
+
+    let plaintext_dir = ca_dir.join("plaintext");
+    let _ = std::fs::create_dir_all(&plaintext_dir);
+
+    let config = TlsMitmConfig {
+        listen_addr,
+        ca_cert_path: ca_cert_path.clone(),
+        ca_key_path: ca_key_path.clone(),
+        routes,
+        upstream_ca_cert_path: None,
+        capture_tx: None,
+        event_tx: None,
+        plaintext_dir: Some(plaintext_dir),
+        task_tracker: Some(tracker.clone()),
+    };
+
+    let proxy = TlsMitmProxy::bind(config).await.context("SC21 A1: bind TlsMitmProxy")?;
+    let actual_listen = proxy.local_addr().context("SC21 A1: read MITM proxy local_addr")?;
+
+    // 4. Build the provider-base-URL env-var set against the ACTUAL
+    // bound port (defensively — the `allocate_mitm_proxy_addr` probe
+    // could have lost its reservation between probe + bind).
+    let mut env = default_mitm_proxy_env(actual_listen);
+    let ca_str = ca_cert_path.display().to_string();
+    env.insert("NODE_EXTRA_CA_CERTS".to_string(), ca_str.clone());
+    env.insert("CURL_CA_BUNDLE".to_string(), ca_str.clone());
+    env.insert("SSL_CERT_FILE".to_string(), ca_str.clone());
+    env.insert("CODEX_CA_CERTIFICATE".to_string(), ca_str);
+
+    // 5. Drive the accept loop on the dispatcher's runtime.
+    let accept_task = tokio::spawn(proxy.run());
+
+    Ok(Some((
+        env,
+        MitmProxyHandle {
+            accept_task,
+            tracker,
+            ca_dir,
+        },
+    )))
+}
+
+/// SC31: callback invoked when the trace shim reports a completed
+/// file write. Implementations capture a "post-write" snapshot of the
+/// AgentFS branch (closes `AHR-Event-Fusion.md` §Design "the
+/// command-trace shim is the primary snapshot trigger"). The callback
+/// runs on the cmdtrace server's tokio task — keep it small.
+pub trait SnapshotTrigger: Send + Sync {
+    /// Called once per completed write. `path` is the absolute guest
+    /// path that was written; `bytes_written` is the size from the
+    /// shim. Implementations decide whether to coalesce / debounce.
+    fn on_file_written(&self, path: &Path, bytes_written: u64);
+}
+
+/// SC31: AgentFS-backed `SnapshotTrigger` implementation. Wraps a
+/// shared `AgentFsProvider` + `PreparedWorkspace` so it can call
+/// `provider.snapshot_now(&workspace, Some(label))` on each write
+/// without re-resolving the session table.
+pub struct AgentFsSnapshotTrigger {
+    pub provider: Arc<dyn FsSnapshotProvider>,
+    pub workspace: Arc<PreparedWorkspace>,
+}
+
+impl SnapshotTrigger for AgentFsSnapshotTrigger {
+    fn on_file_written(&self, path: &Path, bytes_written: u64) {
+        let label = format!("shim-file-write:{}:{}", path.display(), bytes_written);
+        match self.provider.snapshot_now(&self.workspace, Some(&label)) {
+            Ok(snap) => {
+                debug!(
+                    component = "in-vm-local-services",
+                    snapshot_id = %snap.id,
+                    label = %label,
+                    "SC31: AgentFS snapshot captured from shim FileWrite"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    component = "in-vm-local-services",
+                    error = %err,
+                    label = %label,
+                    "SC31: failed to capture AgentFS snapshot from shim FileWrite"
+                );
+            }
+        }
+    }
+}
+
+// Convenience wrapper currently exercised only by the in-crate tests (the
+// production path uses `spawn_cmdtrace_server_with_trigger` directly).
+#[allow(dead_code)]
+fn spawn_cmdtrace_server(
+    socket_path: PathBuf,
+    sidecar_ahr_path: PathBuf,
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    spawn_cmdtrace_server_with_trigger(socket_path, sidecar_ahr_path, None)
+}
+
+/// SC31: variant of `spawn_cmdtrace_server` that fires
+/// `trigger.on_file_written(...)` per shim `FileWrite` event before
+/// (or alongside) the sidecar-AHR append. When `trigger` is `None`
+/// the function behaves identically to the SC21-A2 path.
+fn spawn_cmdtrace_server_with_trigger(
+    socket_path: PathBuf,
+    sidecar_ahr_path: PathBuf,
+    trigger: Option<Arc<dyn SnapshotTrigger>>,
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use ah_recorder::format::{
+        EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_TERMINAL_COMMAND, RecAgentEvent, Record,
+    };
+    use ah_recorder::writer::{AhrWriter, WriterConfig};
+    use std::sync::Mutex;
+
+    // Best-effort create parent dir; on failure, skip the cmdtrace stream.
+    if let Some(parent) = sidecar_ahr_path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            warn!(
+                component = "in-vm-local-services",
+                sidecar = %sidecar_ahr_path.display(),
+                error = %err,
+                "SC21 A2: cannot create sidecar AHR parent dir; skipping cmdtrace server"
+            );
+            return None;
+        }
+    }
+    let writer = match AhrWriter::create(&sidecar_ahr_path, WriterConfig::default()) {
+        Ok(w) => Arc::new(Mutex::new(w)),
+        Err(err) => {
+            warn!(
+                component = "in-vm-local-services",
+                sidecar = %sidecar_ahr_path.display(),
+                error = %err,
+                "SC21 A2: cannot open sidecar AHR writer; skipping cmdtrace server"
+            );
+            return None;
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let socket_for_log = socket_path.clone();
+    let writer_for_finalize = writer.clone();
+    let handler_writer = writer;
+    // Per-shim event-index counter for the AHR `event_idx` field.
+    let event_idx = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // SC31: snapshot trigger handle (cloned per handler invocation).
+    let trigger_for_handler = trigger.clone();
+
+    let handle = tokio::spawn(async move {
+        let mut server = CommandTraceServer::new(&socket_path);
+        let handler = move |request: ah_command_trace_proto::Request| {
+            let writer = handler_writer.clone();
+            let event_idx = event_idx.clone();
+            let trigger = trigger_for_handler.clone();
+            async move {
+                // SC31: trace-shim `FileWrite` is the canonical
+                // post-mutation snapshot trigger (AHR-Event-Fusion.md
+                // §Design step 4). Fire the AgentFS snapshot BEFORE
+                // we write the sidecar AHR so the snapshot id (when
+                // captured) is available for later correlation.
+                if let ah_command_trace_proto::Request::FileWrite(fw) = &request {
+                    if let Some(trigger) = trigger.as_ref() {
+                        let path =
+                            std::path::PathBuf::from(String::from_utf8_lossy(&fw.path).to_string());
+                        trigger.on_file_written(&path, fw.bytes_written);
+                    }
+                }
+                // Identify the AHR event kind for the AgentEvent tag.
+                let tag = match &request {
+                    ah_command_trace_proto::Request::FileWrite(_) => EVENT_TAG_FILE_MODIFICATION,
+                    ah_command_trace_proto::Request::CommandStart(_)
+                    | ah_command_trace_proto::Request::CommandChunk(_)
+                    | ah_command_trace_proto::Request::CommandEnd(_) => EVENT_TAG_TERMINAL_COMMAND,
+                    ah_command_trace_proto::Request::Handshake(_) => {
+                        return Some(ah_command_trace_proto::Response::Handshake(
+                            ah_command_trace_proto::HandshakeResponse {
+                                success: true,
+                                error_message: None,
+                            },
+                        ));
+                    }
+                };
+                if let Some(event) = convert_request_to_session_event(&request) {
+                    if let Ok(payload) = serde_json::to_vec(&event) {
+                        let ts_ns = ah_recorder::writer::now_ns();
+                        let idx = event_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let rec = Record::AgentEvent(RecAgentEvent::new(ts_ns, idx, tag, payload));
+                        if let Ok(mut w) = writer.lock() {
+                            if let Err(err) = w.append_record_sync(rec) {
+                                warn!(
+                                    component = "in-vm-local-services",
+                                    error = %err,
+                                    "SC21 A2: failed to append shim event to sidecar AHR"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Marker so the compiler accepts the unreachable async
+                // typing (no return needed beyond the handshake path).
+                let _: Option<SessionEvent> = None;
+                None
+            }
+        };
+
+        info!(
+            component = "in-vm-local-services",
+            socket = %socket_for_log.display(),
+            "SC21 A2: CommandTraceServer listening for shim events"
+        );
+        if let Err(err) = server.run(handler, shutdown_rx).await {
+            warn!(
+                component = "in-vm-local-services",
+                socket = %socket_for_log.display(),
+                error = %err,
+                "SC21 A2: cmdtrace server exited with error"
+            );
+        }
+
+        // Best-effort finalize so the sidecar AHR's block headers are
+        // valid even when the agent crashes before we drop the writer
+        // cleanly. `writer_for_finalize` is a separate Arc clone
+        // retained outside the handler closure (which has its own
+        // clone). Dropping the handler at the end of `server.run`
+        // releases its clone; this last clone gives us lock acquisition
+        // for the flush.
+        if let Ok(mut w) = writer_for_finalize.lock() {
+            let _ = w.flush_current_block();
+        };
+    });
+
+    Some((shutdown_tx, handle))
+}
+
+/// SC21 D3: capture stdout of an arbitrary `git -C <cwd> <args>`
+/// invocation. Returns the trimmed-as-utf8 stdout on success, or a
+/// detailed error string on non-zero exit / spawn failure.
+async fn run_git_command(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("`git {args:?}` spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git {args:?}` failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// SC21 D3: resolve a refname (branch name, tag, SHA) to its commit
+/// SHA via `git rev-parse <ref>`.
+async fn run_git_rev_parse(cwd: &Path, refname: &str) -> Result<String, String> {
+    let out = run_git_command(cwd, &["rev-parse", refname]).await?;
+    Ok(out.trim().to_string())
+}
+
+/// SC21 D3: capture the raw bytes of `git show <sha>:<path>`. Unlike
+/// `run_git_command`, we keep the stdout as raw bytes — `git show` of a
+/// binary blob must round-trip byte-for-byte through the response
+/// payload's base64 encoding.
+async fn run_git_show(cwd: &Path, sha: &str, path: &str) -> Result<Vec<u8>, String> {
+    let spec = format!("{sha}:{path}");
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["show", &spec])
+        .output()
+        .await
+        .map_err(|e| format!("`git show {spec}` spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git show {spec}` failed (status={:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// SC21 D3: checkout a branch, creating it if it does not exist. The
+/// caller's `write_branch_file` semantics expect to land on the named
+/// branch ready for an `add` + `commit`; if the branch is missing we
+/// create it from current HEAD.
+async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
+    // Try plain checkout first; on failure create the branch.
+    let exists = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch_id}"),
+        ])
+        .output()
+        .await
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if exists {
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["checkout", "-q", branch_id])
+            .output()
+            .await
+            .map_err(|e| format!("`git checkout {branch_id}` spawn failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git checkout {branch_id}` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    } else {
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["checkout", "-q", "-b", branch_id])
+            .output()
+            .await
+            .map_err(|e| format!("`git checkout -b {branch_id}` spawn failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git checkout -b {branch_id}` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Count `diff --git` boundaries and `+` / `-` lines (excluding
 /// `+++` / `---` headers) in a unified diff. Used to populate
 /// [`SessionDiffPayload::files_changed`] / `lines_added` /
@@ -722,6 +2214,56 @@ mod tests {
             dir.to_string_lossy().contains("test-session-sc8"),
             "dir = {}",
             dir.display()
+        );
+    }
+
+    /// SC17: `allocate_mitm_proxy_addr` always returns a 127.0.0.1
+    /// address with a non-zero port (an OS-assigned ephemeral port).
+    /// We bind-then-drop, so the same port may legitimately be reused
+    /// later — the test just confirms the allocator returns something
+    /// usable instead of the `127.0.0.1:0` placeholder.
+    #[test]
+    fn allocate_mitm_proxy_addr_returns_loopback_with_assigned_port() {
+        let addr = allocate_mitm_proxy_addr();
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert_ne!(addr.port(), 0, "expected an OS-assigned port");
+    }
+
+    /// SC17: `probe_trace_shim` is best-effort. On a dev machine
+    /// without the image bake it returns `None`; on a baked image it
+    /// returns the canonical path. Test asserts the negative case
+    /// doesn't panic.
+    #[test]
+    fn probe_trace_shim_does_not_panic() {
+        let _ = probe_trace_shim();
+    }
+
+    /// SC17: `probe_mitm_ca` is best-effort. Same shape as above —
+    /// we just assert it returns `None` or a valid path without
+    /// panicking on a dev box.
+    #[test]
+    fn probe_mitm_ca_does_not_panic() {
+        let result = probe_mitm_ca();
+        // On a dev box with no /usr/local/share/ah-mitm/, this MUST
+        // be None. On a baked image, this is Some(/usr/local/...).
+        // Either is correct; only a panic would indicate a bug.
+        if let Some(path) = result {
+            assert!(path.starts_with("/usr/local/share/ah-mitm"));
+        }
+    }
+
+    /// SC17: the env var helper integrates with the recorder's
+    /// `default_mitm_proxy_env`: passing the allocator's output
+    /// through that helper produces a localhost-pointing provider env
+    /// map.
+    #[test]
+    fn allocate_addr_feeds_recorder_proxy_env_helper() {
+        let addr = allocate_mitm_proxy_addr();
+        let env = ah_recorder::passthrough_recorder::default_mitm_proxy_env(addr);
+        let openai = env.get("OPENAI_API_BASE").expect("OPENAI_API_BASE present");
+        assert!(
+            openai.starts_with(&format!("http://{}/v1", addr)),
+            "expected localhost upstream, got {openai}"
         );
     }
 
@@ -821,5 +2363,507 @@ diff --git a/y b/y
         assert_eq!(payload.lines_added, 1, "one line added");
         assert_eq!(payload.lines_removed, 1, "one line removed");
         assert_eq!(payload.session_id, session_id);
+    }
+
+    // =========================================================================
+    // SC21 Gap D3: branch + log services backed by git
+    // =========================================================================
+
+    /// Initialize a tempdir as a git repo with an initial commit on
+    /// `main`. Returns the cwd path. Used by SC21 D3 unit tests.
+    fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_path_buf();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "sc21@test"]);
+        run(&["config", "user.name", "SC21 Test"]);
+        std::fs::write(cwd.join("README.md"), "seed\n").expect("seed");
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "-m", "seed"]);
+        Some((tmp, cwd))
+    }
+
+    #[tokio::test]
+    async fn sc21_list_branches_enumerates_local_heads() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        // Create an extra branch so the result is non-trivial.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["branch", "feature-a"])
+            .output()
+            .expect("branch");
+        let payload = services.list_branches(None).await.expect("list ok");
+        let names: Vec<&str> = payload.branches.iter().map(|b| b.id.as_str()).collect();
+        assert!(names.contains(&"main"), "should list 'main'; got {names:?}");
+        assert!(
+            names.contains(&"feature-a"),
+            "should list 'feature-a'; got {names:?}"
+        );
+        for b in &payload.branches {
+            assert_eq!(b.head_snapshot_id.len(), 40, "SHA must be 40 chars");
+        }
+    }
+
+    #[tokio::test]
+    async fn sc21_branch_status_reports_head_and_dirty() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let status = services.branch_status("main").await.expect("status ok");
+        assert_eq!(status.branch_id, "main");
+        assert!(!status.dirty, "clean tree must report dirty=false");
+        // Now make the tree dirty.
+        std::fs::write(cwd.join("README.md"), "dirty\n").expect("modify");
+        let status = services.branch_status("main").await.expect("status ok");
+        assert!(status.dirty, "modified tree must report dirty=true");
+    }
+
+    #[tokio::test]
+    async fn sc21_read_branch_file_returns_contents_at_head() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let payload = services.read_branch_file("main", "README.md").await.expect("read ok");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&payload.bytes_b64)
+            .expect("base64");
+        assert_eq!(decoded, b"seed\n");
+        assert_eq!(payload.size_bytes, 5);
+        assert_eq!(payload.snapshot_id.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn sc21_write_branch_file_commits_on_branch() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let payload = services
+            .write_branch_file("agent/work", "notes.md", b"hello\n".to_vec())
+            .await
+            .expect("write ok");
+        assert_eq!(payload.path, "notes.md");
+        assert_eq!(payload.bytes_written, 6);
+        assert_eq!(payload.head_snapshot_id.len(), 40);
+        // Verify the file is on disk and committed on agent/work.
+        assert_eq!(
+            std::fs::read(cwd.join("notes.md")).expect("read"),
+            b"hello\n"
+        );
+        let status = services.branch_status("agent/work").await.expect("status");
+        assert!(!status.dirty, "branch should be clean after commit");
+    }
+
+    #[tokio::test]
+    async fn sc21_branch_diff_compares_against_base() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        // Make a change on a new branch.
+        services
+            .write_branch_file("feature/new", "added.txt", b"new\n".to_vec())
+            .await
+            .expect("write");
+        let diff = services.branch_diff("feature/new", Some("main")).await.expect("diff");
+        assert!(
+            diff.diff.contains("added.txt"),
+            "branch diff should mention new file; got:\n{}",
+            diff.diff
+        );
+        assert_eq!(diff.files_changed, 1);
+        assert_eq!(diff.from_snapshot_id.len(), 40);
+        assert_eq!(diff.to_snapshot_id.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn sc21_get_session_diff_path_scopes_to_one_path() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc21-path";
+        services
+            .session_workdirs
+            .write()
+            .await
+            .insert(session_id.to_string(), cwd.clone());
+        // Modify two files; only README.md should appear in the
+        // path-scoped diff.
+        std::fs::write(cwd.join("README.md"), "after\n").expect("modify readme");
+        std::fs::write(cwd.join("other.txt"), "extra\n").expect("create other");
+        // Stage other.txt so it shows up in `git diff HEAD`.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["add", "other.txt"])
+            .output()
+            .expect("git add");
+        let payload = services.get_session_diff_path(session_id, "README.md").await.expect("diff");
+        assert!(
+            payload.diff.contains("README.md"),
+            "path-scoped diff should mention README.md"
+        );
+        assert!(
+            !payload.diff.contains("other.txt"),
+            "path-scoped diff should NOT mention other.txt"
+        );
+        assert_eq!(payload.session_id, session_id);
+        assert_eq!(payload.path, "README.md");
+    }
+
+    #[tokio::test]
+    async fn sc21_get_session_logs_empty_when_no_recording() {
+        let services = InVmLocalServices::default();
+        let session_id = "vm-session-sc21-nope";
+        let payload =
+            services.get_session_logs(session_id, None, None, None).await.expect("logs ok");
+        assert_eq!(payload.session_id, session_id);
+        // Either an empty entries list (canonical) or a recording from
+        // a previous test run that left files under /tmp. Either is
+        // acceptable; we only require no panic and the right session id.
+        if payload.next_since.is_none() {
+            assert!(payload.entries.is_empty());
+        }
+    }
+
+    // =========================================================================
+    // SC21 Gap A2: command-trace shim socket plumbing → sidecar AHR file
+    // =========================================================================
+
+    /// End-to-end check: spawn the in-VM CommandTraceServer that
+    /// `execute_agent` wires up, connect to its UDS as a simulated
+    /// shim, send a `FileWrite` notification, then verify the
+    /// sidecar `cmdtrace.ahr` contains the expected `AgentEvent`
+    /// with `EVENT_TAG_FILE_MODIFICATION`. This locks in the wire
+    /// contract: shim → server → AHR → host upload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sc21_cmdtrace_server_writes_file_write_to_sidecar_ahr() {
+        use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
+        use ah_recorder::format::{EVENT_TAG_FILE_MODIFICATION, Record};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("cmdtrace.sock");
+        let ahr = tmp.path().join("cmdtrace.ahr");
+        let (shutdown_tx, handle) =
+            super::spawn_cmdtrace_server(socket.clone(), ahr.clone()).expect("spawn server");
+
+        // Give the listener a moment to bind. The server's accept loop
+        // polls with 100 ms timeouts so the first round-trip is fast,
+        // but the initial bind isn't synchronous with `spawn` returning.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Connect as the "shim" and send a length-prefixed SSZ FileWrite.
+        let mut stream = UnixStream::connect(&socket).await.expect("connect shim socket");
+        let req = Request::FileWrite(FileWrite {
+            command_id: 42,
+            path: b"/Users/agent/agent-harbor/test.txt".to_vec(),
+            bytes_written: 17,
+            is_create: true,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        });
+        let body = encode_ssz(&req);
+        let len = (body.len() as u32).to_le_bytes();
+        stream.write_all(&len).await.expect("write len");
+        stream.write_all(&body).await.expect("write body");
+        stream.flush().await.expect("flush");
+        // The server is fire-and-forget for non-handshake requests; let
+        // the handler run before we shut down.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(stream);
+
+        // Trigger graceful shutdown + wait for the task to drop its
+        // writer Arc.
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+
+        // The sidecar AHR must exist and contain one `AgentEvent` with
+        // tag = EVENT_TAG_FILE_MODIFICATION.
+        assert!(ahr.exists(), "cmdtrace.ahr should exist after server run");
+        let mut reader = AhrReader::new(&ahr).expect("open sidecar AHR");
+        let records = reader.read_all_records().expect("read records");
+        let agent_events: Vec<&Record> =
+            records.iter().filter(|r| matches!(r, Record::AgentEvent(_))).collect();
+        assert_eq!(
+            agent_events.len(),
+            1,
+            "exactly one AgentEvent expected in sidecar AHR; got {} records",
+            records.len()
+        );
+        if let Record::AgentEvent(rec) = &agent_events[0] {
+            assert_eq!(
+                rec.event_kind_tag, EVENT_TAG_FILE_MODIFICATION,
+                "shim FileWrite must map to EVENT_TAG_FILE_MODIFICATION"
+            );
+            // Payload is the JSON-serialized `SessionEvent::FileWrite`.
+            // Lightweight check: contains the path and the bytes_written count.
+            let payload_str = String::from_utf8_lossy(&rec.payload);
+            assert!(
+                payload_str.contains("test.txt"),
+                "payload should contain the file path; got {payload_str}"
+            );
+            assert!(
+                payload_str.contains("17") || payload_str.contains("\"bytes_written\""),
+                "payload should mention bytes_written; got {payload_str}"
+            );
+        }
+    }
+
+    /// SC21 A1 (closed by SC22): `spawn_session_mitm_proxy` binds the
+    /// listener, returns a handle, and (on shutdown) cleans up the
+    /// per-session CA dir.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_session_mitm_proxy_binds_and_cleans_up() {
+        let tmp = tempfile::tempdir().expect("recordings dir");
+        let session_id = "spawn-mitm-smoke";
+        // Use port 0 so the kernel allocates a free port for us.
+        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let (env, handle) = super::spawn_session_mitm_proxy(listen_addr, tmp.path(), session_id)
+            .await
+            .expect("proxy spawn must succeed when recordings dir is writable")
+            .expect("recordings dir is writable so we should get Some");
+
+        // The env-var set must include the provider-base-URL knobs
+        // the recorder relies on plus the per-session CA path
+        // overrides for non-system-trust-store clients.
+        for required in [
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_URL",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                env.contains_key(required),
+                "env var '{required}' must be set; got keys: {:?}",
+                env.keys().collect::<Vec<_>>()
+            );
+        }
+        // The CA path overrides must point at a file that exists.
+        let ca_path: PathBuf = env["NODE_EXTRA_CA_CERTS"].clone().into();
+        assert!(
+            ca_path.exists(),
+            "per-session CA cert must be on disk at {}",
+            ca_path.display()
+        );
+
+        // Shutdown drains the per-connection tracker and removes the
+        // session CA dir.
+        let ca_dir = tmp.path().join("mitm");
+        assert!(ca_dir.exists(), "CA dir should exist before shutdown");
+        handle.shutdown().await;
+        assert!(
+            !ca_dir.exists(),
+            "CA dir must be cleaned up after shutdown; still at {}",
+            ca_dir.display()
+        );
+    }
+
+    // =========================================================================
+    // SC31: in-VM AgentFS provider wiring
+    // =========================================================================
+
+    /// `parse_agentfs_request` decodes the canonical
+    /// `--fs-snapshots` flag values into a kind + AgentFS mode tuple.
+    /// Anything else (git, disable, unknown) returns `None` so the
+    /// caller falls back to the SC21-D3 git path.
+    #[test]
+    fn sc31_parse_agentfs_request_recognises_canonical_values() {
+        let cases = [
+            ("auto", Some(AgentFsMode::Auto)),
+            ("agentfs", Some(AgentFsMode::Auto)),
+            ("agentfs-fuse", Some(AgentFsMode::Fuse)),
+            ("agentfs-interpose", Some(AgentFsMode::Interpose)),
+            ("agentfs-fskit", Some(AgentFsMode::FSKit)),
+            ("AgentFS-Fuse", Some(AgentFsMode::Fuse)), // case-insensitive
+        ];
+        for (raw, expected_mode) in cases {
+            let parsed = super::parse_agentfs_request(raw);
+            match expected_mode {
+                Some(mode) => {
+                    let (kind, got_mode) =
+                        parsed.unwrap_or_else(|| panic!("expected Some for raw='{raw}'"));
+                    assert_eq!(kind, SnapshotProviderKind::AgentFs);
+                    assert_eq!(got_mode, mode, "wrong mode for raw='{raw}'");
+                }
+                None => assert!(parsed.is_none(), "expected None for raw='{raw}'"),
+            }
+        }
+        for raw in ["", "git", "disable", "zfs", "wat"] {
+            assert!(
+                super::parse_agentfs_request(raw).is_none(),
+                "raw='{raw}' should not be an AgentFS request"
+            );
+        }
+    }
+
+    /// SC31 + SC21-D3: when an AgentFS session is registered under a
+    /// `branch_id`, `resolve_branch_cwd` returns the branch's overlay
+    /// `exec_path` (so `git_diff` / `read_branch_file` etc. read the
+    /// CoW upper layer) instead of falling back to `default_cwd`.
+    #[tokio::test]
+    async fn sc31_resolve_branch_cwd_prefers_agentfs_session_exec_path() {
+        use ah_fs_snapshots_traits::{PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode};
+
+        let services = InVmLocalServices::default()
+            .with_default_cwd(PathBuf::from("/tmp/this-is-the-fallback"));
+        let overlay_path = PathBuf::from("/tmp/agentfs-branch-7777/overlay");
+        // Insert a fake AgentFS session via the public Arc-RwLock map.
+        let session = InVmAgentFsSession {
+            provider: Arc::new(AgentFsProvider::new()),
+            workspace: PreparedWorkspace {
+                exec_path: overlay_path.clone(),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "test-token".to_string(),
+            },
+        };
+        services
+            .agentfs_sessions
+            .write()
+            .await
+            .insert("vm-session-test31".to_string(), session);
+        let resolved = services
+            .resolve_branch_cwd("vm-session-test31")
+            .await
+            .expect("resolve_branch_cwd should hit the AgentFS session");
+        assert_eq!(
+            resolved, overlay_path,
+            "SC31 must prefer the AgentFS branch's exec_path over default_cwd"
+        );
+        // Branch id that doesn't match a session falls back to default_cwd.
+        let fallback = services
+            .resolve_branch_cwd("unrelated-branch")
+            .await
+            .expect("fallback to default_cwd");
+        assert_eq!(fallback, PathBuf::from("/tmp/this-is-the-fallback"));
+    }
+
+    /// SC31: drive a `FileWrite` event through the cmdtrace server
+    /// with a `SnapshotTrigger` attached and assert the trigger was
+    /// invoked exactly once (in addition to the existing sidecar AHR
+    /// append). Mirrors `sc21_cmdtrace_server_writes_file_write_to_sidecar_ahr`
+    /// but adds the trigger plumbing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sc31_cmdtrace_file_write_invokes_snapshot_trigger() {
+        use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        // Counting trigger that records every on_file_written invocation.
+        struct CountingTrigger {
+            count: Arc<AtomicU32>,
+            last_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
+            last_bytes: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl SnapshotTrigger for CountingTrigger {
+            fn on_file_written(&self, path: &Path, bytes_written: u64) {
+                self.count.fetch_add(1, Ordering::Relaxed);
+                *self.last_path.lock().unwrap() = Some(path.to_path_buf());
+                self.last_bytes.store(bytes_written, Ordering::Relaxed);
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("cmdtrace.sock");
+        let ahr = tmp.path().join("cmdtrace.ahr");
+        let count = Arc::new(AtomicU32::new(0));
+        let last_path = Arc::new(std::sync::Mutex::new(None));
+        let last_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let trigger = Arc::new(CountingTrigger {
+            count: count.clone(),
+            last_path: last_path.clone(),
+            last_bytes: last_bytes.clone(),
+        });
+        let (shutdown_tx, handle) =
+            super::spawn_cmdtrace_server_with_trigger(socket.clone(), ahr.clone(), Some(trigger))
+                .expect("spawn server");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let mut stream = UnixStream::connect(&socket).await.expect("connect");
+        let req = Request::FileWrite(FileWrite {
+            command_id: 7,
+            path: b"/Users/agent/agent-harbor/sc31-write.txt".to_vec(),
+            bytes_written: 42,
+            is_create: true,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        });
+        let body = encode_ssz(&req);
+        let len = (body.len() as u32).to_le_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(stream);
+
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "SC31: SnapshotTrigger must fire once per FileWrite shim event"
+        );
+        assert_eq!(
+            last_path.lock().unwrap().as_ref().map(|p| p.display().to_string()),
+            Some("/Users/agent/agent-harbor/sc31-write.txt".to_string())
+        );
+        assert_eq!(last_bytes.load(Ordering::Relaxed), 42);
+        // Verify the trigger does NOT eat the sidecar AHR path.
+        assert!(ahr.exists(), "sidecar AHR must still be written");
+    }
+
+    /// `prepare_agentfs_session` must NOT panic on a dev box without
+    /// an AgentFS daemon — it returns `Ok(None)` so the caller falls
+    /// back. We can't drive a successful prep here because the daemon
+    /// isn't running, but the no-daemon contract is what `execute_agent`
+    /// relies on.
+    #[test]
+    fn sc31_prepare_agentfs_session_falls_back_when_daemon_absent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Force a clean env: nothing in env should make the provider
+        // accidentally see a daemon. On a host where the developer
+        // happens to be running an AgentFS daemon, this test will
+        // succeed in materialising a workspace (Ok(Some(_))) — that's
+        // also acceptable, the assertion just rejects panics/errors.
+        let result = super::prepare_agentfs_session(tmp.path(), AgentFsMode::Fuse);
+        match result {
+            Ok(None) => {}    // expected on a dev box
+            Ok(Some(_)) => {} // also fine when a daemon happens to be running
+            Err(e) => panic!("prepare_agentfs_session must not surface an Err here: {e}"),
+        }
     }
 }

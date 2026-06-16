@@ -27,9 +27,19 @@
               "clippy"
               "rust-src"
             ];
-            targets = pkgs.lib.optionals (pkgs.stdenv.isDarwin && pkgs.stdenv.isAarch64) [
-              "x86_64-apple-darwin"
-            ];
+            targets =
+              pkgs.lib.optionals (pkgs.stdenv.isDarwin && pkgs.stdenv.isAarch64) [
+                "x86_64-apple-darwin"
+              ]
+              # aarch64-linux Rust std target kept for ad-hoc
+              # cross-compilation via scripts/cross-compile/aarch64-linux.sh.
+              # NOTE: SC27 superseded the SC15 use case for this lane —
+              # the SC15 harness now boots flake-built NixOS base
+              # images (Family A) so the cross-compile workaround is
+              # no longer required there. Keeping the target available
+              # for opportunistic developer use.
+              ++ pkgs.lib.optional pkgs.stdenv.isDarwin "aarch64-unknown-linux-gnu"
+              ++ pkgs.lib.optional pkgs.stdenv.isLinux "aarch64-unknown-linux-gnu";
           };
 
           # Nightly toolchain for rustdoc JSON generation (used by cargo-test-catalog)

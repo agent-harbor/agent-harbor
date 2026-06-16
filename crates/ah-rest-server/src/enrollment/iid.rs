@@ -145,6 +145,144 @@ impl Default for AwsIidVerifier {
     }
 }
 
+// ===========================================================================
+// GCP / Azure IID (SC13 — same simplified detached-signature wire shape)
+// ===========================================================================
+
+/// Decoded fields the GCP IID asserts about the instance.
+///
+/// In production, GCP IIDs are JWTs signed by Google's metadata
+/// service; for SC13's structural-conformance scope we accept the
+/// same simplified detached-signature shape as [`AwsIidProof`], with
+/// GCP-flavored field names so the in-guest enroller can serialize
+/// the underlying metadata-server JSON document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcpIidDocument {
+    /// GCE instance id (a uint64 in production; string here).
+    #[serde(rename = "instanceId")]
+    pub instance_id: String,
+    /// Compute zone (`us-central1-a`).
+    pub zone: String,
+    /// Project number (numeric string).
+    #[serde(rename = "projectNumber")]
+    pub project_number: String,
+    /// Tenant identifier bound by the provisioner.
+    #[serde(rename = "tenantId")]
+    pub tenant_id: String,
+    /// Optional project identifier.
+    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
+    pub project_id: Option<String>,
+}
+
+/// JSON shape the daemon POSTs in `proof` for `method=iid_gcp`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcpIidProof {
+    /// Base64-encoded JSON of [`GcpIidDocument`].
+    pub document: String,
+    /// Base64-encoded Ed25519 signature over the raw document bytes.
+    pub signature: String,
+    /// Hex SHA-256 of the signer's SPKI.
+    pub key_id: String,
+}
+
+/// Decoded fields the Azure IMDS attestation document asserts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AzureIidDocument {
+    /// VM resource id (`/subscriptions/<sub>/...`).
+    #[serde(rename = "vmId")]
+    pub vm_id: String,
+    /// Subscription id (GUID).
+    #[serde(rename = "subscriptionId")]
+    pub subscription_id: String,
+    /// Resource group name.
+    #[serde(rename = "resourceGroupName")]
+    pub resource_group_name: String,
+    /// Tenant identifier bound by the provisioner.
+    #[serde(rename = "tenantId")]
+    pub tenant_id: String,
+    /// Optional project identifier.
+    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
+    pub project_id: Option<String>,
+}
+
+/// JSON shape the daemon POSTs in `proof` for `method=iid_azure`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AzureIidProof {
+    /// Base64-encoded JSON of [`AzureIidDocument`].
+    pub document: String,
+    /// Base64-encoded Ed25519 signature over the raw document bytes.
+    pub signature: String,
+    /// Hex SHA-256 of the signer's SPKI.
+    pub key_id: String,
+}
+
+/// Generic Ed25519-based detached-signature verifier. Used by both
+/// the GCP and Azure IID paths in SC13 — the production code will swap
+/// each for its native verification (Google's JWT / Azure's
+/// JWT-with-RSA-signed-attestation-document) once the live-cloud
+/// harness in SC15 lands.
+pub struct GenericIidVerifier {
+    keys: RwLock<HashMap<String, VerifyingKey>>,
+}
+
+impl GenericIidVerifier {
+    pub fn new() -> Self {
+        Self {
+            keys: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Stable key identifier used by the wire (`key_id`).
+    pub fn compute_key_id(verifying_key: &VerifyingKey) -> String {
+        let bytes = verifying_key.to_bytes();
+        let digest = Sha256::digest(bytes);
+        hex_encode(&digest)
+    }
+
+    /// Add a trusted signing key.
+    pub fn add_trusted_key(&self, key: VerifyingKey) -> String {
+        let key_id = Self::compute_key_id(&key);
+        self.keys.write().expect("trusted-key map poisoned").insert(key_id.clone(), key);
+        key_id
+    }
+
+    /// Verify a proof and return the raw document bytes. The caller
+    /// decodes the JSON into [`GcpIidDocument`] / [`AzureIidDocument`].
+    pub fn verify_raw(
+        &self,
+        document_b64: &str,
+        signature_b64: &str,
+        key_id: &str,
+    ) -> Result<Vec<u8>, AwsIidError> {
+        let key = {
+            let guard = self.keys.read().expect("trusted-key map poisoned");
+            guard.get(key_id).copied()
+        };
+        let Some(key) = key else {
+            return Err(AwsIidError::UntrustedSigner(key_id.to_string()));
+        };
+        let document_bytes = B64
+            .decode(document_b64.as_bytes())
+            .map_err(|e| AwsIidError::Malformed(format!("document b64: {e}")))?;
+        let sig_bytes = B64
+            .decode(signature_b64.as_bytes())
+            .map_err(|e| AwsIidError::Malformed(format!("signature b64: {e}")))?;
+        let sig_array: [u8; 64] = sig_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| AwsIidError::Malformed("signature length != 64".to_string()))?;
+        let signature = Signature::from_bytes(&sig_array);
+        key.verify(&document_bytes, &signature).map_err(|_| AwsIidError::BadSignature)?;
+        Ok(document_bytes)
+    }
+}
+
+impl Default for GenericIidVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

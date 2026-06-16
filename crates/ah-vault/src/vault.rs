@@ -1,0 +1,1478 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The local single-user vault facade.
+//!
+//! [`Vault`] ties the on-disk layout ([`VaultPaths`]), the UMK lifecycle
+//! ([`WrappedVault`]/[`UnlockedVault`]), the sealed-object encoding
+//! ([`SealedObject`]), and the [`SyncState`] ledger together with synchronous
+//! filesystem I/O. It deliberately performs **no network access** (that is M4)
+//! and is purely additive over the `ah-credentials` registry — it only ever
+//! reads/writes under `{credentials_dir}/vault/`.
+//!
+//! Backwards compatibility: if [`Vault::is_initialized`] is `false` (no
+//! `vault/umk.json`), the vault is "logged out" and callers fall back to the
+//! existing registry behavior. Construction never creates the `vault/`
+//! directory; only [`Vault::create`] / [`Vault::seal_registry_credential`] do.
+
+use crate::device::{
+    DeviceRecord, DeviceRoster, EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice,
+    PassphraseBackend, ThisDevice, generate_device, sign_device_invite,
+};
+use crate::error::{Result, VaultError};
+use crate::object::{SealedObject, SyncState, object_id};
+use crate::paths::VaultPaths;
+use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
+use crate::session::SessionCache;
+use crate::team::{RemovalOutcome, SharedObject, TeamKey, TeamState, sanitize_team_id};
+use crate::umk::{UnlockedVault, WrappedVault};
+use crate::unlock::{
+    HostCapabilities, OsKeychainBackend, RootUnlockKey, UnlockConfig, UnlockMethod,
+    WrappedUnlockEntry, unwrap_umk_with_ruk, wrap_umk_under_ruk,
+};
+use ah_vault_crypto::SymmetricKey;
+use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
+use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
+use rand_core::{OsRng, RngCore};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+use zeroize::Zeroize;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// A vault object read from `vault/objects/<id>.json`, discriminated by kind.
+///
+/// Personal and shared objects share the same on-disk directory and the same
+/// `id`-derived filename, so a reader that does not know the kind ahead of time
+/// (e.g. the sync client iterating the ledger) gets back the correctly-typed
+/// variant. A [`SharedObject`] is tried first because it is a strict superset of
+/// [`SealedObject`]'s fields, so a personal object never mis-parses as shared.
+#[derive(Debug, Clone)]
+pub enum LocalObject {
+    /// A personal sealed object (DEK wrapped under the UMK).
+    Personal(SealedObject),
+    /// A team-shared object (DEK wrapped under the Team Key, M7 provenance).
+    Shared(SharedObject),
+}
+
+/// The local single-user vault rooted at a credentials storage directory.
+#[derive(Debug)]
+pub struct Vault {
+    paths: VaultPaths,
+    session: SessionCache,
+    /// The passphrase captured at unlock/create time. Held in memory only while
+    /// the session is unlocked so UMK rotation (device revocation) can re-derive
+    /// the Root Unlock Key for the passphrase-path re-wrap; zeroized on lock.
+    session_passphrase: Option<String>,
+}
+
+impl Vault {
+    /// Open the vault rooted at `credentials_dir` (the same directory
+    /// `ah-credentials`' `CredentialsConfig::storage_dir()` resolves to). This
+    /// does **not** touch the filesystem; call [`is_initialized`](Vault::is_initialized)
+    /// to learn whether a vault exists here.
+    pub fn open(credentials_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            paths: VaultPaths::new(credentials_dir),
+            session: SessionCache::new(),
+            session_passphrase: None,
+        }
+    }
+
+    /// Open the vault with a custom session TTL (tests / short shells).
+    pub fn open_with_ttl(credentials_dir: impl Into<std::path::PathBuf>, ttl: Duration) -> Self {
+        Self {
+            paths: VaultPaths::new(credentials_dir),
+            session: SessionCache::with_ttl(ttl),
+            session_passphrase: None,
+        }
+    }
+
+    /// The resolved paths for this vault.
+    pub fn paths(&self) -> &VaultPaths {
+        &self.paths
+    }
+
+    /// True iff a vault has been initialized here ("logged in").
+    pub fn is_initialized(&self) -> bool {
+        self.paths.is_initialized()
+    }
+
+    /// Whether an unlocked session is currently cached.
+    pub fn is_unlocked(&self) -> bool {
+        self.session.is_unlocked()
+    }
+
+    /// Create a new vault under the passphrase unlock path, persisting the
+    /// wrapped UMK + identity keys to `vault/umk.json`, and leave the session
+    /// unlocked. Fails with [`VaultError::AlreadyExists`] if one already exists.
+    pub fn create(&mut self, passphrase: &str) -> Result<()> {
+        if self.is_initialized() {
+            return Err(VaultError::AlreadyExists);
+        }
+        let (wrapped, unlocked) = WrappedVault::create(passphrase)?;
+        self.ensure_vault_dir()?;
+        self.write_wrapped(&wrapped)?;
+        // Initialize an empty sync-state ledger alongside the UMK.
+        self.write_sync_state(&SyncState::default())?;
+        self.session.store(unlocked);
+        self.session_passphrase = Some(passphrase.to_string());
+        Ok(())
+    }
+
+    /// Unlock the vault with the passphrase, caching the session. A wrong
+    /// passphrase yields [`VaultError::Crypto`]`(Decryption)`. Returns
+    /// [`VaultError::NoVault`] when logged out.
+    pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
+        let wrapped = self.read_wrapped()?;
+        let unlocked = wrapped.unlock(passphrase)?;
+        self.session.store(unlocked);
+        self.session_passphrase = Some(passphrase.to_string());
+        Ok(())
+    }
+
+    /// Explicitly lock the session (zeroizing the cached UMK + keys, and the
+    /// in-memory passphrase used for rotation re-wraps).
+    pub fn lock(&mut self) {
+        self.session.lock();
+        if let Some(p) = self.session_passphrase.as_mut() {
+            p.zeroize();
+        }
+        self.session_passphrase = None;
+    }
+
+    /// Borrow the unlocked vault, or [`VaultError::Locked`] if no live session.
+    fn unlocked(&mut self) -> Result<&UnlockedVault> {
+        self.session.get().ok_or(VaultError::Locked)
+    }
+
+    /// Read the wrapped-UMK blob, or [`VaultError::NoVault`] if absent.
+    pub fn read_wrapped(&self) -> Result<WrappedVault> {
+        let path = self.paths.umk_file();
+        if !path.is_file() {
+            return Err(VaultError::NoVault);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    // --- Co-enrolled unlock backends (M5) -----------------------------------
+
+    /// Read the co-enrolled unlock configuration (`vault/unlock.json`),
+    /// defaulting to an empty config (passphrase-only) when absent.
+    pub fn read_unlock_config(&self) -> Result<UnlockConfig> {
+        let path = self.paths.unlock_config_file();
+        if !path.is_file() {
+            return Ok(UnlockConfig::default());
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Persist the co-enrolled unlock configuration.
+    fn write_unlock_config(&self, config: &UnlockConfig) -> Result<()> {
+        let path = self.paths.unlock_config_file();
+        let json = serde_json::to_vec_pretty(config)?;
+        write_private(&path, &json)
+    }
+
+    /// The full set of enrolled unlock methods (always includes the implicit
+    /// passphrase path). For `unlock-method show`.
+    pub fn unlock_methods(&self) -> Result<Vec<UnlockMethod>> {
+        Ok(self.read_unlock_config()?.all_methods())
+    }
+
+    /// Enroll the **OS keystore** backend: mint a fresh RUK in the OS keystore,
+    /// wrap the live UMK under it, and persist the entry. Requires an unlocked
+    /// session. Re-enrolling replaces the prior keystore entry (rotation).
+    ///
+    /// The caller must have installed a `keyring` default store
+    /// ([`crate::unlock::install_native_keystore`] in production, the mock in
+    /// tests).
+    pub fn enroll_os_keychain(&mut self) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_unlock_config()?;
+        let vault_id = config
+            .entry(UnlockMethod::OsKeychain)
+            .map(|e| e.vault_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(new_vault_id);
+
+        let backend = OsKeychainBackend::new(vault_id.clone());
+        let ruk = backend.provision_root_unlock_key()?;
+        let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
+
+        config.upsert(WrappedUnlockEntry {
+            method: UnlockMethod::OsKeychain,
+            wrapped_umk,
+            vault_id,
+            prf_salt: Vec::new(),
+            tpm_sealed_public: Vec::new(),
+            tpm_sealed_private: Vec::new(),
+        });
+        // Policy: the resulting set must still satisfy co-enrollment.
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Enroll the **passkey-PRF** backend: derive the RUK from the supplied PRF
+    /// evaluator (a per-vault PRF salt is generated and persisted), wrap the live
+    /// UMK under it, and persist the entry — but only if the resulting enrolled
+    /// set still satisfies the co-enrollment policy (passkey must keep a
+    /// non-hardware fallback, e.g. the passphrase path). Requires an unlocked
+    /// session.
+    pub fn enroll_passkey<E: crate::unlock::PrfEvaluator>(&mut self, evaluator: &E) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_unlock_config()?;
+        let salt = crate::unlock::generate_prf_salt();
+        let backend = crate::unlock::PasskeyPrfBackend::new(evaluator, salt);
+        let ruk = backend.root_unlock_key()?;
+        let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
+
+        config.upsert(WrappedUnlockEntry {
+            method: UnlockMethod::Passkey,
+            wrapped_umk,
+            vault_id: String::new(),
+            prf_salt: salt.to_vec(),
+            tpm_sealed_public: Vec::new(),
+            tpm_sealed_private: Vec::new(),
+        });
+        // CRITICAL POLICY: reject if this would leave passkey as the only path.
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Enroll the **TPM** backend (feature `tpm`): seal a fresh RUK to this
+    /// host's TPM, wrap the live UMK under it, and persist the entry. Requires an
+    /// unlocked session and a reachable TPM.
+    #[cfg(feature = "tpm")]
+    pub fn enroll_tpm(&mut self) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_unlock_config()?;
+        let ruk = SymmetricKey::generate();
+        let (_backend, sealed) = crate::unlock::TpmBackend::provision(&ruk)?;
+        let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
+
+        config.upsert(WrappedUnlockEntry {
+            method: UnlockMethod::Tpm,
+            wrapped_umk,
+            vault_id: String::new(),
+            prf_salt: Vec::new(),
+            tpm_sealed_public: sealed.public,
+            tpm_sealed_private: sealed.private,
+        });
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Unlock the vault via a co-enrolled non-passphrase backend (OS keystore or
+    /// passkey-PRF), caching the session. Returns [`VaultError::BackendUnavailable`]
+    /// when the method is not enrolled. Used by `ah credentials unlock` for the
+    /// passwordless paths.
+    pub fn unlock_with_method(
+        &mut self,
+        method: UnlockMethod,
+        passkey: Option<&dyn crate::unlock::PrfEvaluator>,
+    ) -> Result<()> {
+        let wrapped = self.read_wrapped()?;
+        let config = self.read_unlock_config()?;
+        let entry = config.entry(method).ok_or(VaultError::BackendUnavailable(
+            "unlock method is not enrolled on this vault",
+        ))?;
+
+        let ruk: RootUnlockKey = match method {
+            UnlockMethod::OsKeychain => {
+                OsKeychainBackend::new(entry.vault_id.clone()).root_unlock_key()?
+            }
+            UnlockMethod::Passkey => {
+                let evaluator = passkey.ok_or(VaultError::BackendUnavailable(
+                    "passkey unlock requires a PRF evaluator (authenticator)",
+                ))?;
+                let salt: [u8; 32] = entry.prf_salt.as_slice().try_into().map_err(|_| {
+                    VaultError::Malformed("stored passkey PRF salt has wrong length")
+                })?;
+                // Derive the RUK from the authenticator + persisted salt.
+                evaluator_to_ruk(evaluator, &salt)?
+            }
+            UnlockMethod::Tpm => crate::unlock::TpmBackend::new(
+                entry.tpm_sealed_public.clone(),
+                entry.tpm_sealed_private.clone(),
+            )
+            .root_unlock_key()?,
+            UnlockMethod::Password | UnlockMethod::Auto => {
+                return Err(VaultError::BackendUnavailable(
+                    "use unlock(passphrase) for the password path",
+                ));
+            }
+        };
+
+        let umk = unwrap_umk_with_ruk(&ruk, &entry.wrapped_umk)?;
+        let unlocked = wrapped.unlock_with_umk(umk)?;
+        self.session.store(unlocked);
+        Ok(())
+    }
+
+    /// Resolve `auto` (or report a chosen method) against probed host
+    /// capabilities. `caps` is injectable so callers/tests control the probe.
+    pub fn resolve_unlock_method(
+        &self,
+        requested: UnlockMethod,
+        caps: &HostCapabilities,
+    ) -> UnlockMethod {
+        requested.resolve_auto(caps)
+    }
+
+    /// Record the operator's preferred unlock method (`unlock-method set`),
+    /// without enrolling a backend (enrollment happens via the `enroll_*`
+    /// methods). Persists the preference for `unlock-method show`.
+    pub fn set_preferred_unlock_method(&mut self, method: UnlockMethod) -> Result<()> {
+        let mut config = self.read_unlock_config()?;
+        config.preferred = method;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Drop a co-enrolled non-passphrase backend (`unlock-method set password`
+    /// effectively, or explicit removal), refusing any change that would violate
+    /// the co-enrollment policy. Removing the OS-keystore backend also clears its
+    /// keystore entry.
+    pub fn remove_unlock_backend(&mut self, method: UnlockMethod) -> Result<bool> {
+        let mut config = self.read_unlock_config()?;
+        // Clear external state for the keystore backend before forgetting it.
+        if method == UnlockMethod::OsKeychain {
+            if let Some(entry) = config.entry(UnlockMethod::OsKeychain) {
+                let _ = OsKeychainBackend::new(entry.vault_id.clone()).remove();
+            }
+        }
+        let removed = config.remove(method);
+        // The remaining set must still satisfy the policy (removing a fallback
+        // while a hardware path remains would be a violation).
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        if removed {
+            self.write_unlock_config(&config)?;
+        }
+        Ok(removed)
+    }
+
+    // --- Device enrollment / per-device UMK wrapping (M3) -------------------
+
+    /// Create the vault as the **first device**: generate the UMK + identity
+    /// keypairs (the M1 passphrase path), generate this host's device keypair,
+    /// wrap the UMK **both** under the passphrase path and to the device's own
+    /// X25519 public key, persist the roster + this-device record, and leave the
+    /// session unlocked.
+    ///
+    /// Returns the [`EnrollmentUpload`] payload the (Pass B) platform endpoint
+    /// will accept — carrying only ciphertext + public keys, never plaintext.
+    pub fn create_first_device(
+        &mut self,
+        passphrase: &str,
+        device_name: &str,
+    ) -> Result<EnrollmentUpload> {
+        if self.is_initialized() {
+            return Err(VaultError::AlreadyExists);
+        }
+        // M1 vault material (UMK + identity keys, wrapped under the passphrase).
+        let (wrapped, unlocked) = WrappedVault::create(passphrase)?;
+
+        // This host's device keypair, sealed at rest under the passphrase RUK.
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        let gen = generate_device();
+        let device_record =
+            self.build_device_record(&gen, &unlocked.umk, device_name, Vec::new())?;
+        let (this_device, _keypair) = gen.seal_at_rest(&ruk)?;
+
+        let mut roster = DeviceRoster::default();
+        roster.devices.push(device_record.clone());
+
+        // Persist everything.
+        self.ensure_vault_dir()?;
+        self.write_wrapped(&wrapped)?;
+        self.write_sync_state(&SyncState::default())?;
+        self.write_devices(&roster)?;
+        self.write_this_device(&this_device)?;
+        self.session.store(unlocked);
+        self.session_passphrase = Some(passphrase.to_string());
+
+        Ok(EnrollmentUpload::from_record(&device_record, &wrapped))
+    }
+
+    /// Approve an additional device's [`EnrollmentRequest`] from THIS (trusted,
+    /// unlocked) device: verify the requester's self-signature, verify the
+    /// operator-confirmed fingerprint against the request's actual public keys
+    /// (a mismatch [aborts](VaultError::FingerprintMismatch)), wrap the UMK to
+    /// the new device's X25519 public key, sign the new device key with this
+    /// user's identity Ed25519 key, and add it to the roster.
+    ///
+    /// Returns the [`EnrollmentUpload`] for the newly enrolled device.
+    pub fn approve_enrollment(
+        &mut self,
+        request: &EnrollmentRequest,
+        confirmed_fingerprint: &Fingerprint,
+    ) -> Result<EnrollmentUpload> {
+        // The requester must prove control of its own key.
+        request.verify_self_signature()?;
+
+        // Out-of-band fingerprint check against the request's ACTUAL public keys
+        // (recomputed, never trusting the carried `fingerprint` field). This
+        // defends against a malicious relay substituting a public key.
+        let actual = request.computed_fingerprint();
+        if !actual.matches(confirmed_fingerprint) {
+            return Err(VaultError::FingerprintMismatch);
+        }
+
+        let mut roster = self.read_devices()?;
+
+        // Wrap the live UMK to the new device + sign its key with our identity.
+        let (umk, signature) = {
+            let unlocked = self.unlocked()?;
+            let umk = unlocked.umk.clone();
+            let signature = sign_device_invite(
+                &unlocked.ed25519,
+                &request.x25519_public,
+                &request.ed25519_public,
+            )
+            .to_vec();
+            (umk, signature)
+        };
+        let recipient = RecipientPublicKey::from_bytes(request.x25519_public);
+        let wrapped_umk = wrap_to_recipient(&recipient, &umk)?;
+
+        let record = DeviceRecord {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            x25519_public: request.x25519_public,
+            ed25519_public: request.ed25519_public,
+            wrapped_umk,
+            inviter_signature: signature,
+        };
+        // Replace any prior entry with the same id (idempotent re-approval).
+        roster.devices.retain(|d| d.id != record.id);
+        roster.devices.push(record.clone());
+        self.write_devices(&roster)?;
+
+        let wrapped = self.read_wrapped()?;
+        Ok(EnrollmentUpload::from_record(&record, &wrapped))
+    }
+
+    /// Revoke a device by id and **rotate the UMK** (design §"Device
+    /// revocation"): drop the device's roster entry, generate a fresh UMK,
+    /// re-wrap every per-secret DEK from the old UMK to the new one, re-wrap the
+    /// identity private keys + the passphrase path under the new UMK, and
+    /// re-wrap the new UMK to the REMAINING devices only. The revoked device's
+    /// old wrapped UMK can no longer open the rotated vault.
+    ///
+    /// Requires the passphrase to re-derive the Root Unlock Key for the
+    /// passphrase-path re-wrap, and an unlocked session for the old UMK.
+    pub fn revoke_device(&mut self, device_id: &str) -> Result<()> {
+        let passphrase = self.session_passphrase()?;
+        self.revoke_device_with_passphrase(device_id, &passphrase)
+    }
+
+    /// Revoke + rotate using an explicitly supplied passphrase (the headless /
+    /// non-interactive path; the interactive [`revoke_device`](Self::revoke_device)
+    /// reuses the passphrase captured at unlock time).
+    pub fn revoke_device_with_passphrase(
+        &mut self,
+        device_id: &str,
+        passphrase: &str,
+    ) -> Result<()> {
+        let mut roster = self.read_devices()?;
+        if !roster.contains(device_id) {
+            return Err(VaultError::DeviceNotFound(device_id.to_string()));
+        }
+        if roster.devices.len() <= 1 {
+            return Err(VaultError::LastDevice);
+        }
+
+        // Drop the revoked device.
+        roster.devices.retain(|d| d.id != device_id);
+
+        // Old UMK from the live session; RUK from the unchanged passphrase path.
+        let old_umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let wrapped = self.read_wrapped()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+
+        // Rotate: fresh UMK, identity keys + passphrase path re-wrapped.
+        let (new_wrapped, new_unlocked, new_umk) = wrapped.rotate_umk(&ruk, &old_umk)?;
+
+        // Re-wrap every per-secret DEK from the old UMK to the new UMK.
+        self.rewrap_all_objects(&old_umk, &new_umk)?;
+
+        // Re-wrap the new UMK to each REMAINING device's X25519 public key.
+        for dev in roster.devices.iter_mut() {
+            let recipient = RecipientPublicKey::from_bytes(dev.x25519_public);
+            dev.wrapped_umk = wrap_to_recipient(&recipient, &new_umk)?;
+        }
+        roster.umk_epoch += 1;
+
+        // Persist the rotated material.
+        self.write_wrapped(&new_wrapped)?;
+        self.write_devices(&roster)?;
+        self.session.store(new_unlocked);
+        Ok(())
+    }
+
+    /// Rename an enrolled device (non-cryptographic metadata only).
+    pub fn rename_device(&mut self, device_id: &str, new_name: &str) -> Result<()> {
+        let mut roster = self.read_devices()?;
+        let dev = roster
+            .get_mut(device_id)
+            .ok_or_else(|| VaultError::DeviceNotFound(device_id.to_string()))?;
+        dev.name = new_name.to_string();
+        self.write_devices(&roster)
+    }
+
+    /// Read the device roster, or a default empty roster if none exists.
+    pub fn read_devices(&self) -> Result<DeviceRoster> {
+        let path = self.paths.devices_file();
+        if !path.is_file() {
+            return Ok(DeviceRoster::default());
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Read this host's own device record (`vault/this-device.json`).
+    pub fn read_this_device(&self) -> Result<ThisDevice> {
+        let path = self.paths.this_device_file();
+        if !path.is_file() {
+            return Err(VaultError::NotADevice);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Test-only: expose the live UMK bytes so device tests can assert that the
+    /// upload payload contains only ciphertext (never the plaintext UMK) and
+    /// that per-device unwrapping yields the exact UMK.
+    #[cfg(test)]
+    pub(crate) fn debug_umk_bytes(&mut self) -> Result<Vec<u8>> {
+        let unlocked = self.unlocked()?;
+        Ok(unlocked.umk.as_bytes().to_vec())
+    }
+
+    /// Re-wrap every sealed object's DEK from `old_umk` to `new_umk`. The sealed
+    /// secret ciphertext is untouched (only the DEK wrapping changes); object
+    /// versions/epochs are bumped to reflect the rotation.
+    fn rewrap_all_objects(&mut self, old_umk: &SymmetricKey, new_umk: &SymmetricKey) -> Result<()> {
+        let objects_dir = self.paths.objects_dir();
+        if !objects_dir.is_dir() {
+            return Ok(());
+        }
+        let mut state = self.read_sync_state()?;
+        let entries = fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| VaultError::io(&objects_dir, e))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+            let mut object: SealedObject = serde_json::from_slice(&bytes)?;
+            // Unwrap the DEK under the old UMK, re-wrap it under the new UMK.
+            let dek = unwrap_dek(old_umk, &object.wrapped_dek)?;
+            object.wrapped_dek = wrap_dek(new_umk, &dek)?;
+            self.write_object(&object)?;
+            // Bump the object's epoch (new UMK generation) and version.
+            if let Some(os) = state.objects.get_mut(&object.id) {
+                os.epoch += 1;
+                os.version += 1;
+            }
+        }
+        self.write_sync_state(&state)?;
+        Ok(())
+    }
+
+    /// Build a [`DeviceRecord`] wrapping `umk` to a generated device's pubkey.
+    fn build_device_record(
+        &self,
+        gen: &GeneratedDevice,
+        umk: &SymmetricKey,
+        name: &str,
+        inviter_signature: Vec<u8>,
+    ) -> Result<DeviceRecord> {
+        let recipient = RecipientPublicKey::from_bytes(gen.x25519_public());
+        let wrapped_umk = wrap_to_recipient(&recipient, umk)?;
+        Ok(DeviceRecord {
+            id: gen.id.clone(),
+            name: name.to_string(),
+            x25519_public: gen.x25519_public(),
+            ed25519_public: gen.ed25519_public(),
+            wrapped_umk,
+            inviter_signature,
+        })
+    }
+
+    /// The passphrase captured at unlock/create time, for the rotation re-wrap.
+    /// `None` (→ [`VaultError::Locked`]) when no passphrase-based session exists.
+    fn session_passphrase(&self) -> Result<String> {
+        self.session_passphrase.clone().ok_or(VaultError::Locked)
+    }
+
+    /// Seal a registry credential (`keys/{account}/{agent}.json` payload bytes)
+    /// into a vault object under `vault/objects/`, recording its version/epoch in
+    /// the sync-state ledger. Requires an unlocked session. Returns the object id.
+    ///
+    /// `plaintext` is the exact bytes of the registry payload; sealing is
+    /// byte-preserving (the round-trip yields identical bytes).
+    pub fn seal_registry_credential(
+        &mut self,
+        account: &str,
+        agent: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        let id = object_id(account, agent);
+        // Clone the UMK so we don't hold a borrow of `self.session` across the
+        // subsequent `&mut self` filesystem writes.
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let object = SealedObject::seal(id.clone(), &umk, plaintext)?;
+
+        self.ensure_objects_dir()?;
+        self.write_object(&object)?;
+
+        let mut state = self.read_sync_state()?;
+        state.record_write(&id);
+        self.write_sync_state(&state)?;
+
+        Ok(id)
+    }
+
+    /// Open a previously sealed object back to its original plaintext bytes.
+    /// Requires an unlocked session; a wrong UMK / tamper yields a crypto error.
+    pub fn open_object(&mut self, object_id: &str) -> Result<Vec<u8>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Err(VaultError::ObjectNotFound(object_id.to_string()));
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        let object: SealedObject = serde_json::from_slice(&bytes)?;
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        object.open(&umk)
+    }
+
+    /// Read the sync-state ledger (defaulting to empty if missing).
+    pub fn read_sync_state(&self) -> Result<SyncState> {
+        let path = self.paths.sync_state_file();
+        if !path.is_file() {
+            return Ok(SyncState::default());
+        }
+        let text = fs::read_to_string(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(toml::from_str(&text)?)
+    }
+
+    /// Persist the sync-state ledger. Used by the sync client (M4) to advance
+    /// per-object versions and the last-sync cursor after a push/pull.
+    pub fn write_sync_state_public(&self, state: &SyncState) -> Result<()> {
+        self.write_sync_state(state)
+    }
+
+    // --- Sync-client support (M4) -------------------------------------------
+    //
+    // These expose the *opaque sealed object* (never plaintext) so the sync
+    // client can transport it without re-implementing the on-disk encoding, and
+    // let it seal/open plaintext through the unlocked session. Sealing and
+    // opening stay inside the vault so no crypto leaks into the client.
+
+    /// Read a sealed object by id, returning the parsed [`SealedObject`].
+    /// `Ok(None)` when the object file does not exist locally.
+    pub fn read_sealed_object(&self, object_id: &str) -> Result<Option<SealedObject>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Write a sealed object verbatim to `vault/objects/<id>.json` and record
+    /// its `version` in the sync-state ledger. Used by `pull` to install a
+    /// remote object (already opaque ciphertext) and stamp the authoritative
+    /// version the server returned. Does **not** require an unlocked session
+    /// (the object is opaque); opening it later does.
+    pub fn write_sealed_object(&mut self, object: &SealedObject, version: u64) -> Result<()> {
+        self.ensure_objects_dir()?;
+        self.write_object(object)?;
+        let mut state = self.read_sync_state()?;
+        state.set_version(&object.id, version);
+        self.write_sync_state(&state)?;
+        Ok(())
+    }
+
+    /// Set the recorded version for an object id without rewriting ciphertext.
+    /// Used by `push` to stamp the server-acknowledged version locally.
+    pub fn set_object_version(&mut self, object_id: &str, version: u64) -> Result<()> {
+        let mut state = self.read_sync_state()?;
+        state.set_version(object_id, version);
+        self.write_sync_state(&state)
+    }
+
+    /// Write a **shared** object verbatim to `vault/objects/<id>.json` and record
+    /// its `version` in the sync-state ledger. The team-shared analogue of
+    /// [`write_sealed_object`](Self::write_sealed_object): used by the sync
+    /// client's `pull` to install a remote shared object (already opaque
+    /// ciphertext, provenance verified by the caller) and stamp the authoritative
+    /// version the server returned. Does **not** require an unlocked session (the
+    /// object is opaque); verifying/opening it does. The object's recorded epoch
+    /// is set to its `team_key_epoch` so the ledger reflects the wrapping key.
+    pub fn write_shared_object_with_version(
+        &mut self,
+        object: &SharedObject,
+        version: u64,
+    ) -> Result<()> {
+        self.ensure_objects_dir()?;
+        self.write_shared_object(object)?;
+        let mut state = self.read_sync_state()?;
+        state.set_version(&object.id, version);
+        if let Some(os) = state.objects.get_mut(&object.id) {
+            os.epoch = object.team_key_epoch;
+        }
+        self.write_sync_state(&state)?;
+        Ok(())
+    }
+
+    /// Open an already-parsed [`SealedObject`] under the unlocked UMK, returning
+    /// its plaintext. Lets the sync client decrypt a freshly fetched remote
+    /// object before installing it (e.g. to run conflict resolution).
+    pub fn open_sealed_object(&mut self, object: &SealedObject) -> Result<Vec<u8>> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        object.open(&umk)
+    }
+
+    /// The local modification time (Unix seconds) of an object file, for the
+    /// sync client's mtime conflict-resolution fallback. `Ok(None)` when the
+    /// object does not exist or the platform does not expose an mtime.
+    pub fn object_mtime_unix(&self, object_id: &str) -> Result<Option<i64>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let meta = fs::metadata(&path).map_err(|e| VaultError::io(&path, e))?;
+        let modified = match meta.modified() {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        };
+        let secs = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).ok();
+        Ok(secs)
+    }
+
+    // --- Recovery: Emergency Kit / Shamir shards / org escrow (M11) ----------
+    //
+    // Every recovery path is another PARALLEL wrapping of the UMK (mirroring the
+    // per-device + per-unlock-method wrappings) recorded in `vault/recovery.json`.
+    // The server never gains a decryption path; org escrow is opt-in and audited
+    // because it adds an admin decryption path (a trust-model change).
+
+    /// Read the recovery configuration (`vault/recovery.json`), or
+    /// [`VaultError::NoVault`]-style `Ok(None)` semantics: returns `Ok(None)` when
+    /// no Emergency Kit has been exported yet on this vault.
+    pub fn read_recovery_config(&self) -> Result<Option<RecoveryConfig>> {
+        let path = self.paths.recovery_config_file();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Export (creating if needed) the Emergency Kit: generate a fresh recovery
+    /// key wrapping of the live UMK and persist `vault/recovery.json`. Returns the
+    /// one-time [`EmergencyKit`] (the recovery key the operator stores offline).
+    /// Idempotent re-export after one already exists is rejected — use
+    /// [`recovery_rotate`](Self::recovery_rotate) to roll the key.
+    pub fn recovery_export(&mut self) -> Result<EmergencyKit> {
+        if self.read_recovery_config()?.is_some() {
+            return Err(VaultError::AlreadyExists);
+        }
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let (config, kit) = RecoveryConfig::create(&umk, now_unix())?;
+        self.ensure_vault_dir()?;
+        self.write_recovery_config(&config)?;
+        Ok(kit)
+    }
+
+    /// Roll the recovery key: re-wrap the live UMK under a fresh recovery key,
+    /// invalidate the old Emergency Kit, drop any prior Shamir shards (they encode
+    /// the old key), and persist. Returns the new [`EmergencyKit`]. Creates the
+    /// config if none exists yet (rotate doubles as a first export).
+    pub fn recovery_rotate(&mut self) -> Result<EmergencyKit> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let now = now_unix();
+        let (config, kit) = match self.read_recovery_config()? {
+            Some(mut config) => {
+                let kit = config.rotate(&umk, now)?;
+                (config, kit)
+            }
+            None => RecoveryConfig::create(&umk, now)?,
+        };
+        self.ensure_vault_dir()?;
+        self.write_recovery_config(&config)?;
+        Ok(kit)
+    }
+
+    /// Shamir-shard the recovery key to `custodians` (`(label, x25519_public)`),
+    /// threshold `k`-of-`custodians.len()`. The caller supplies the live recovery
+    /// key (held only by the operator, never persisted in plaintext). Persists the
+    /// shard policy + encrypted shares and returns them. Requires an existing
+    /// Emergency Kit.
+    pub fn recovery_shard(
+        &mut self,
+        recovery_key: &RecoveryKey,
+        k: u8,
+        custodians: &[(String, [u8; 32])],
+    ) -> Result<Vec<CustodianShare>> {
+        let mut config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        let shares = config.shard(recovery_key, k, custodians, now_unix())?;
+        self.write_recovery_config(&config)?;
+        Ok(shares)
+    }
+
+    /// Enable **opt-in** organizational escrow: wrap the live UMK to the org's
+    /// recovery public key, making an org admin a decryption path. This changes
+    /// the trust model and is therefore explicit + audited. Requires an unlocked
+    /// session and an existing Emergency Kit. Refuses if escrow is already on.
+    pub fn recovery_enable_org_escrow(
+        &mut self,
+        org_id: &str,
+        org_recovery_public: [u8; 32],
+    ) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        config.enable_org_escrow(&umk, org_id, org_recovery_public, now_unix())?;
+        self.write_recovery_config(&config)?;
+        Ok(())
+    }
+
+    /// Disable org escrow (remove the admin decryption path), audited. Returns
+    /// `true` if escrow was previously enabled.
+    pub fn recovery_disable_org_escrow(&mut self) -> Result<bool> {
+        let mut config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        let was_enabled = config.disable_org_escrow(now_unix())?;
+        if was_enabled {
+            self.write_recovery_config(&config)?;
+        }
+        Ok(was_enabled)
+    }
+
+    /// Recover and cache the unlocked session from the Emergency-Kit recovery key
+    /// — the fresh-device, zero-knowledge, no-server path. Unwraps the UMK under
+    /// the recovery key, then unwraps the identity keys under the UMK. A wrong
+    /// recovery key fails with an opaque decryption error.
+    pub fn unlock_with_recovery_key(&mut self, recovery_key: &RecoveryKey) -> Result<()> {
+        let wrapped = self.read_wrapped()?;
+        let config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        let umk = config.recover_umk(recovery_key)?;
+        let unlocked = wrapped.unlock_with_umk(umk)?;
+        self.session.store(unlocked);
+        Ok(())
+    }
+
+    fn write_recovery_config(&self, config: &RecoveryConfig) -> Result<()> {
+        let path = self.paths.recovery_config_file();
+        let json = serde_json::to_vec_pretty(config)?;
+        write_private(&path, &json)
+    }
+
+    // --- Team sharing (M6) ---------------------------------------------------
+    //
+    // A team's membership + per-member wrapped Team Key + epoch live in
+    // `vault/teams/<team>/team.json`. Shared credential objects are stored in the
+    // same `vault/objects/` tree as personal objects, but as `SharedObject`s
+    // (DEK wrapped to the Team Key). The vault facade persists team state and
+    // wires the team-key lifecycle to the on-disk objects; the cryptographic
+    // model itself lives in `crate::team`.
+
+    /// Create a team rooted at this vault, generating a fresh Team Key and
+    /// wrapping it to each initial member's X25519 public key. `members` is a
+    /// list of `(member_id, x25519_public)` pairs. Persists the team state to
+    /// `vault/teams/<team>/team.json`. Returns the live [`TeamKey`] so the
+    /// creator can immediately seal shared secrets without re-unwrapping.
+    pub fn create_team(
+        &mut self,
+        team_id: &str,
+        members: &[(String, [u8; 32])],
+    ) -> Result<TeamKey> {
+        let sanitized = sanitize_team_id(team_id);
+        if self.paths.team_state_file(&sanitized).is_file() {
+            return Err(VaultError::AlreadyExists);
+        }
+        let (state, team_key) = TeamState::create(team_id, members)?;
+        self.write_team_state(&sanitized, &state)?;
+        Ok(team_key)
+    }
+
+    /// Read a team's on-disk state, or [`VaultError::TeamNotFound`] if absent.
+    pub fn read_team(&self, team_id: &str) -> Result<TeamState> {
+        let sanitized = sanitize_team_id(team_id);
+        let path = self.paths.team_state_file(&sanitized);
+        if !path.is_file() {
+            return Err(VaultError::TeamNotFound(team_id.to_string()));
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// List every team this vault knows about, by logical (unsanitized) team id.
+    ///
+    /// Used by the M8 refresh flow to discover which team(s) a refreshed
+    /// credential has been shared with (so the new signed version is re-wrapped
+    /// + queued for sync to each). Returns an empty list when no teams exist.
+    pub fn list_team_ids(&self) -> Result<Vec<String>> {
+        let dir = self.paths.teams_dir();
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| VaultError::io(&dir, e))? {
+            let entry = entry.map_err(|e| VaultError::io(&dir, e))?;
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let state_file = entry.path().join("team.json");
+            if !state_file.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&state_file).map_err(|e| VaultError::io(&state_file, e))?;
+            if let Ok(state) = serde_json::from_slice::<TeamState>(&bytes) {
+                ids.push(state.team_id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Whether `object_id` is shared with `team_id` — i.e. the team carries a
+    /// per-secret authorized-refresher designation for it (set by
+    /// `ah credentials share`). The M8 refresh flow uses this to decide whether a
+    /// refreshed credential must be re-sealed + re-signed for the team.
+    pub fn team_shares_object(&self, team_id: &str, object_id: &str) -> Result<bool> {
+        match self.read_team(team_id) {
+            Ok(state) => Ok(state.secret_refreshers.contains_key(object_id)),
+            Err(VaultError::TeamNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Add a member to a team: wrap the current Team Key to the new member's
+    /// public key. Requires the live current [`TeamKey`] (obtained via
+    /// [`TeamState::unwrap_team_key`]). Does **not** re-encrypt any object.
+    pub fn add_team_member(
+        &mut self,
+        team_id: &str,
+        team_key: &TeamKey,
+        member_id: &str,
+        x25519_public: [u8; 32],
+    ) -> Result<()> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        state.add_member(team_key, member_id, x25519_public)?;
+        self.write_team_state(&sanitized, &state)
+    }
+
+    /// Seal a credential into a **shared** vault object whose DEK is wrapped to
+    /// the team's Team Key, so every current member decrypts. Requires the live
+    /// current [`TeamKey`]. Records the object's version/epoch in the sync-state
+    /// ledger. Returns the object id.
+    pub fn seal_shared_credential(
+        &mut self,
+        team_id: &str,
+        team_key: &TeamKey,
+        account: &str,
+        agent: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        let id = object_id(account, agent);
+        let object = SharedObject::seal(id.clone(), team_id, team_key, plaintext)?;
+        self.ensure_objects_dir()?;
+        self.write_shared_object(&object)?;
+        let mut state = self.read_sync_state()?;
+        state.record_write(&id);
+        self.write_sync_state(&state)?;
+        Ok(id)
+    }
+
+    /// Open a previously sealed **shared** object under the team's Team Key.
+    pub fn open_shared_object(&self, object_id: &str, team_key: &TeamKey) -> Result<Vec<u8>> {
+        let object = self
+            .read_shared_object(object_id)?
+            .ok_or_else(|| VaultError::ObjectNotFound(object_id.to_string()))?;
+        object.open(team_key)
+    }
+
+    /// Unwrap a team's current Team Key using **this unlocked vault's identity
+    /// X25519 keypair** as the member recipient. The vault's identity X25519
+    /// public key must be on the team roster (i.e. this user is a member).
+    /// Requires an unlocked session. This is the facade entry the `share`/sync
+    /// flows use to obtain the live Team Key without exposing the raw keypair.
+    pub fn unwrap_team_key_as_identity(&mut self, team_id: &str) -> Result<TeamKey> {
+        let state = self.read_team(team_id)?;
+        let unlocked = self.unlocked()?;
+        state.unwrap_team_key(&unlocked.x25519)
+    }
+
+    /// This unlocked vault's **identity X25519 public key** — the recipient key a
+    /// team wraps its Team Key to when adding this user as a member. Requires an
+    /// unlocked session.
+    pub fn identity_x25519_public(&mut self) -> Result<[u8; 32]> {
+        let unlocked = self.unlocked()?;
+        Ok(unlocked.x25519.public().to_bytes())
+    }
+
+    /// Resolve **this user's member id** on a team by matching this unlocked
+    /// vault's identity X25519 public key against the team roster. Requires an
+    /// unlocked session and membership ([`VaultError::MemberNotFound`] otherwise).
+    /// Used by `share` to name the sharer as the default authorized refresher.
+    pub fn my_member_id(&mut self, team_id: &str) -> Result<String> {
+        let state = self.read_team(team_id)?;
+        let mine = {
+            let unlocked = self.unlocked()?;
+            unlocked.x25519.public().to_bytes()
+        };
+        state
+            .members
+            .values()
+            .find(|m| m.x25519_public == mine)
+            .map(|m| m.id.clone())
+            .ok_or_else(|| VaultError::MemberNotFound(crate::hex::encode(&mine)))
+    }
+
+    // --- Authorized-refresher provenance (M7) --------------------------------
+
+    /// This vault's published **identity Ed25519 public key** — the key a member
+    /// publishes so a team can designate them as an authorized refresher and so
+    /// other members can verify their signed shared-secret versions. Reads it from
+    /// `vault/umk.json` (it does not require an unlocked session). Returns
+    /// [`VaultError::NoVault`] when logged out.
+    pub fn identity_ed25519_public(&self) -> Result<[u8; 32]> {
+        Ok(self.read_wrapped()?.ed25519_public)
+    }
+
+    /// Designate the team-wide **authorized refresher** (M7): the member id +
+    /// their published Ed25519 public key authorized to write/refresh the team's
+    /// shared secrets. Persists the updated team state.
+    pub fn set_team_default_refresher(
+        &mut self,
+        team_id: &str,
+        member_id: &str,
+        ed25519_public: [u8; 32],
+    ) -> Result<()> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        state.set_default_refresher(member_id, ed25519_public)?;
+        self.write_team_state(&sanitized, &state)
+    }
+
+    /// Designate a **per-secret authorized-refresher override** (M7) for one
+    /// shared object id, taking precedence over the team default for that secret.
+    pub fn set_team_secret_refresher(
+        &mut self,
+        team_id: &str,
+        object_id: &str,
+        member_id: &str,
+        ed25519_public: [u8; 32],
+    ) -> Result<()> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        state.set_secret_refresher(object_id, member_id, ed25519_public)?;
+        self.write_team_state(&sanitized, &state)
+    }
+
+    /// Seal a credential into a **signed** shared vault object (M7): the DEK is
+    /// wrapped to the team's Team Key (so every member decrypts), and the
+    /// authorized refresher (`signer_id`, this unlocked vault's identity Ed25519
+    /// key) signs `(secret-id, version, ciphertext, timestamp)`. The signed
+    /// version is the object's next sync-state version; `timestamp` is the current
+    /// wall-clock time in Unix seconds. Requires an unlocked session. Returns the
+    /// object id.
+    ///
+    /// Refreshing an existing shared secret re-runs this: a fresh DEK + a fresh
+    /// signature at the bumped version, exactly the M7 refresh path.
+    pub fn seal_shared_credential_signed(
+        &mut self,
+        team_id: &str,
+        team_key: &TeamKey,
+        account: &str,
+        agent: &str,
+        plaintext: &[u8],
+        signer_id: &str,
+    ) -> Result<String> {
+        let id = object_id(account, agent);
+        // The version this write advances to (1 for a fresh object, else +1).
+        let next_version = {
+            let state = self.read_sync_state()?;
+            state.objects.get(&id).map(|s| s.version + 1).unwrap_or(1)
+        };
+        let timestamp = now_unix();
+
+        let signer = {
+            let unlocked = self.unlocked()?;
+            // Clone the identity signer's seed so we don't hold a session borrow
+            // across the subsequent &mut self writes. The signer zeroizes on drop.
+            unlocked.ed25519.clone_signer()
+        };
+
+        let object = SharedObject::seal_signed(
+            id.clone(),
+            team_id,
+            team_key,
+            plaintext,
+            signer_id,
+            &signer,
+            next_version,
+            timestamp,
+        )?;
+
+        self.ensure_objects_dir()?;
+        self.write_shared_object(&object)?;
+        let mut state = self.read_sync_state()?;
+        state.set_version(&id, next_version);
+        self.write_sync_state(&state)?;
+        Ok(id)
+    }
+
+    /// Open a shared object **only if** its refresher provenance verifies against
+    /// the team's authorized refresher (M7). A missing / invalid /
+    /// non-authorized-signer signature is rejected before the payload is ever
+    /// decrypted. This is the member-side gate every consumer of a shared version
+    /// must pass.
+    pub fn open_shared_object_verified(
+        &self,
+        team_id: &str,
+        object_id: &str,
+        team_key: &TeamKey,
+    ) -> Result<Vec<u8>> {
+        let team = self.read_team(team_id)?;
+        let object = self
+            .read_shared_object(object_id)?
+            .ok_or_else(|| VaultError::ObjectNotFound(object_id.to_string()))?;
+        object.open_verified(&team, team_key)
+    }
+
+    /// **Unshare** a shared object (M7): delete its `vault/objects/<id>.json`
+    /// file, drop its sync-state entry, and clear any per-secret refresher
+    /// override for it on the team. Returns `true` if a shared object file was
+    /// removed. The team's Team Key / membership is untouched (other shared
+    /// secrets remain readable); truly revoking knowledge an ex-member already
+    /// gained still requires upstream rotation (design §"True revocation").
+    pub fn unshare_object(&mut self, team_id: &str, object_id: &str) -> Result<bool> {
+        let path = self.paths.object_file(object_id);
+        let existed = path.is_file();
+        if existed {
+            fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
+        }
+        // Drop the sync-state entry so it is not re-pushed as a live object.
+        let mut state = self.read_sync_state()?;
+        if state.objects.remove(object_id).is_some() {
+            self.write_sync_state(&state)?;
+        }
+        // Clear a per-secret refresher override, if the team exists.
+        let sanitized = sanitize_team_id(team_id);
+        if let Ok(mut team) = self.read_team(team_id) {
+            if team.secret_refreshers.remove(object_id).is_some() {
+                self.write_team_state(&sanitized, &team)?;
+            }
+        }
+        Ok(existed)
+    }
+
+    /// Read an object by id without knowing its kind ahead of time, returning a
+    /// discriminated [`LocalObject`]. `Ok(None)` when the file is absent.
+    ///
+    /// A [`SharedObject`] is attempted first: its JSON carries the `team_id` /
+    /// `team_key_epoch` fields a personal [`SealedObject`] lacks, so a personal
+    /// object cannot satisfy the shared shape and falls through to the personal
+    /// parse. (The reverse is not safe — a shared object *would* parse as a
+    /// personal one because serde ignores the extra fields — which is exactly
+    /// why the shared attempt comes first.) Used by the sync client to encode the
+    /// correct tagged wire variant for each object in the ledger.
+    pub fn read_object(&self, object_id: &str) -> Result<Option<LocalObject>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        if let Ok(shared) = serde_json::from_slice::<SharedObject>(&bytes) {
+            return Ok(Some(LocalObject::Shared(shared)));
+        }
+        let personal: SealedObject = serde_json::from_slice(&bytes)?;
+        Ok(Some(LocalObject::Personal(personal)))
+    }
+
+    /// Read a shared object by id (`Ok(None)` when absent).
+    pub fn read_shared_object(&self, object_id: &str) -> Result<Option<SharedObject>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Remove a member from a team. This **rotates the Team Key** (epoch `+1`),
+    /// re-wraps the new Team Key to the remaining members only, and handles the
+    /// affected shared secrets per `eager`:
+    ///
+    /// - `eager == false` (lazy, default): every shared object of this team is
+    ///   marked `must_rotate`; its DEK is rewrapped forward on next access/write.
+    /// - `eager == true` ("panic" rotate-all): every shared object's DEK is
+    ///   rewrapped from the old Team Key to the new one immediately, **without
+    ///   decrypting any payload** ([`SharedObject::rewrap_dek`]).
+    ///
+    /// Requires the live current (pre-rotation) [`TeamKey`]. Returns a
+    /// [`RemovalOutcome`] that surfaces the explicit upstream-rotation follow-up
+    /// (re-wrapping does not revoke knowledge the ex-member already gained).
+    pub fn remove_team_member(
+        &mut self,
+        team_id: &str,
+        current_team_key: &TeamKey,
+        member_id: &str,
+        eager: bool,
+    ) -> Result<RemovalOutcome> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        let rotated = state.remove_member(current_team_key, member_id)?;
+
+        // Find every shared object belonging to this team and either rewrap it
+        // (eager) or mark it must-rotate (lazy).
+        let mut affected = Vec::new();
+        let objects_dir = self.paths.objects_dir();
+        if objects_dir.is_dir() {
+            let entries =
+                fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| VaultError::io(&objects_dir, e))?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+                // Only shared objects of THIS team are affected; personal objects
+                // and other teams' objects do not parse / do not match.
+                let mut object: SharedObject = match serde_json::from_slice(&bytes) {
+                    Ok(o) => o,
+                    Err(_) => continue,
+                };
+                if object.team_id != *team_id {
+                    continue;
+                }
+                if eager {
+                    object.rewrap_dek(&rotated.old, &rotated.new)?;
+                } else {
+                    object.mark_must_rotate();
+                }
+                self.write_shared_object(&object)?;
+                let mut sync = self.read_sync_state()?;
+                if let Some(os) = sync.objects.get_mut(&object.id) {
+                    os.epoch = rotated.new.epoch;
+                    os.version += 1;
+                    self.write_sync_state(&sync)?;
+                }
+                affected.push(object.id.clone());
+            }
+        }
+
+        // A lazy removal leaves objects readable only via the OLD key until they
+        // are rewrapped; advancing the team's min_decryption_epoch is deferred to
+        // an eager pass. Persist the rotated team state.
+        self.write_team_state(&sanitized, &state)?;
+
+        affected.sort();
+        let requires_upstream_rotation = !affected.is_empty();
+        Ok(RemovalOutcome {
+            new_epoch: rotated.new.epoch,
+            secrets_to_rotate_upstream: affected.clone(),
+            affected_secrets: affected,
+            requires_upstream_rotation,
+            eager_rewrap: eager,
+        })
+    }
+
+    /// Lazily rewrap a single shared object that was marked `must_rotate` by a
+    /// member removal: rewrap its DEK from the old Team Key to the new one
+    /// (without decrypting the payload) and clear the flag. A no-op (returns
+    /// `false`) when the object is not marked or is already at the new epoch.
+    pub fn lazy_rewrap_shared_object(
+        &mut self,
+        object_id: &str,
+        old_team_key: &TeamKey,
+        new_team_key: &TeamKey,
+    ) -> Result<bool> {
+        let mut object = match self.read_shared_object(object_id)? {
+            Some(o) => o,
+            None => return Err(VaultError::ObjectNotFound(object_id.to_string())),
+        };
+        if !object.must_rotate && object.team_key_epoch == new_team_key.epoch {
+            return Ok(false);
+        }
+        object.rewrap_dek(old_team_key, new_team_key)?;
+        self.write_shared_object(&object)?;
+        Ok(true)
+    }
+
+    fn write_team_state(&self, sanitized_team: &str, state: &TeamState) -> Result<()> {
+        self.ensure_vault_dir()?;
+        let dir = self.paths.team_dir(sanitized_team);
+        create_dir_private(&dir)?;
+        let path = self.paths.team_state_file(sanitized_team);
+        let json = serde_json::to_vec_pretty(state)?;
+        write_private(&path, &json)
+    }
+
+    fn write_shared_object(&self, object: &SharedObject) -> Result<()> {
+        let path = self.paths.object_file(&object.id);
+        let json = serde_json::to_vec_pretty(object)?;
+        write_private(&path, &json)
+    }
+
+    // --- private I/O helpers -------------------------------------------------
+
+    fn write_wrapped(&self, wrapped: &WrappedVault) -> Result<()> {
+        let path = self.paths.umk_file();
+        let json = serde_json::to_vec_pretty(wrapped)?;
+        write_private(&path, &json)
+    }
+
+    fn write_object(&self, object: &SealedObject) -> Result<()> {
+        let path = self.paths.object_file(&object.id);
+        let json = serde_json::to_vec_pretty(object)?;
+        write_private(&path, &json)
+    }
+
+    fn write_sync_state(&self, state: &SyncState) -> Result<()> {
+        let path = self.paths.sync_state_file();
+        let text = toml::to_string_pretty(state)?;
+        write_private(&path, text.as_bytes())
+    }
+
+    fn write_devices(&self, roster: &DeviceRoster) -> Result<()> {
+        let path = self.paths.devices_file();
+        let json = serde_json::to_vec_pretty(roster)?;
+        write_private(&path, &json)
+    }
+
+    fn write_this_device(&self, this: &ThisDevice) -> Result<()> {
+        let path = self.paths.this_device_file();
+        let json = serde_json::to_vec_pretty(this)?;
+        write_private(&path, &json)
+    }
+
+    fn ensure_vault_dir(&self) -> Result<()> {
+        create_dir_private(&self.paths.vault_dir())
+    }
+
+    fn ensure_objects_dir(&self) -> Result<()> {
+        self.ensure_vault_dir()?;
+        create_dir_private(&self.paths.objects_dir())
+    }
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        if let Some(p) = self.session_passphrase.as_mut() {
+            p.zeroize();
+        }
+    }
+}
+
+/// The current wall-clock time as Unix seconds (the timestamp signed into a
+/// shared-secret provenance record, M7). Falls back to `0` if the system clock
+/// is before the Unix epoch (never panics).
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A fresh random 128-bit hex token used as a stable per-vault id for the OS
+/// keystore entry (so multiple vaults on one host do not collide).
+fn new_vault_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    crate::hex::encode(&bytes)
+}
+
+/// Derive the passkey-PRF Root Unlock Key from a `&dyn` evaluator + the stored
+/// salt, mirroring [`crate::unlock::PasskeyPrfBackend`] (which is generic; this
+/// trait-object shim keeps the public unlock API object-safe).
+fn evaluator_to_ruk(
+    evaluator: &dyn crate::unlock::PrfEvaluator,
+    salt: &[u8; 32],
+) -> Result<RootUnlockKey> {
+    let ikm = evaluator.evaluate_prf(salt)?;
+    let okm: [u8; 32] = ah_vault_crypto::hkdf_util::hkdf_sha256(
+        salt,
+        ikm.as_slice(),
+        crate::unlock::INFO_PASSKEY_PRF,
+    )?;
+    Ok(SymmetricKey::from_bytes(okm))
+}
+
+/// Create a directory tree with owner-only (0700) permissions on Unix.
+fn create_dir_private(path: &Path) -> Result<()> {
+    if !path.exists() {
+        fs::create_dir_all(path).map_err(|e| VaultError::io(path, e))?;
+    }
+    #[cfg(unix)]
+    {
+        let meta = fs::metadata(path).map_err(|e| VaultError::io(path, e))?;
+        let mut perms = meta.permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(path, perms).map_err(|e| VaultError::io(path, e))?;
+    }
+    Ok(())
+}
+
+/// Atomically write `data` to `path` with owner-only (0600) permissions on Unix
+/// (write to a temp sibling then rename), mirroring `ah-credentials` storage.
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        create_dir_private(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data).map_err(|e| VaultError::io(&tmp, e))?;
+    #[cfg(unix)]
+    {
+        let meta = fs::metadata(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
+        let mut perms = meta.permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&tmp, perms).map_err(|e| VaultError::io(&tmp, e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| VaultError::io(path, e))?;
+    Ok(())
+}

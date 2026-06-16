@@ -148,6 +148,12 @@ cloud-whisper = ["ah-voice/cloud-whisper"]
 neural-vad-onnx = ["ah-voice/neural-vad-onnx"]
 voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 
+# M5 — link the platform-native OS keystore backends into ah-vault so
+# `ah credentials unlock-method set os-keychain` / `unlock` can select the real
+# OS keystore at runtime. Off by default because the native backends pull
+# platform store crates (and, on Linux, may require libdbus / Secret Service).
+vault-os-keychain = ["ah-vault/os-keychain-native"]
+
 # M15 — expose the `MockBranchService` helper from
 # `server::pull_rpc_dispatcher` to integration tests in sibling crates.
 # The `test` cfg already enables it in this crate's own test binaries; the
@@ -163,15 +169,24 @@ agent-browser-profiles-utils = { workspace = true }
 agent-client-protocol = { workspace = true }
 
 # AgentFS dependencies
+agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
+# M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
+# per-agent adapters drive a provider login through a bound browser profile.
+ah-ampa-ui-adapter-sdk = { workspace = true }
 ah-bot-manager = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }
+# SC13 — cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack).
+ah-cloud-vm = { workspace = true }
+# SC21 A2: in-VM CommandTraceServer + shim event conversion.
+ah-command-trace-proto = { workspace = true }
+ah-command-trace-server = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
@@ -187,11 +202,12 @@ ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
-ah-identity-provider = { workspace = true, features = ["spiffe"] }
+ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+ah-sandbox = { workspace = true }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }
@@ -212,6 +228,12 @@ ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
+# M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`
+# checks vault presence to decide whether there is anything to lock.
+ah-vault = { workspace = true }
+# M4 `ah credentials sync` pushes/pulls vault objects through the platform
+# blind relay using the bearer token `ah login` stored.
+ah-vault-sync-client = { workspace = true }
 ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
@@ -221,6 +243,11 @@ async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
 browser-credentials-migration = { workspace = true }
+# SC21 A1 (closed by SC22): InVmLocalServices spawns a per-session
+# TlsMitmProxy that terminates the agent's HTTPS calls against
+# api.openai.com / api.anthropic.com / etc. so they show up as
+# LlmRequest AHR events.
+llm-api-proxy = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
@@ -238,6 +265,9 @@ futures-util = "0.3"
 gethostname = { workspace = true }
 nucleo-matcher = "0.3"
 quinn = { workspace = true }
+# PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
+# `ah-vault`'s existing dependency so no new lockfile entry is introduced.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 ratatui = "0.29"
 rcgen = { workspace = true }
 
@@ -268,7 +298,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.24"
-tokio-util = { version = "0.7", features = ["compat"] }
+# SC21 A1: `rt` feature exposes `tokio_util::task::TaskTracker`, used
+# by `spawn_session_mitm_proxy` so the dispatcher can drain in-flight
+# TLS handlers before tearing the proxy down.
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

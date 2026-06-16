@@ -8,7 +8,6 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tracing::info;
@@ -17,9 +16,6 @@ use uuid;
 use anyhow::Context;
 use reqwest::Client;
 
-use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
-use ah_devcontainer::config::DevcontainerConfig;
-use ah_devcontainer::manager::DevcontainerManager;
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
 
 // Legacy-Retirement-Integration LR4: the live `ah agent start --sandbox
@@ -4283,79 +4279,17 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<()> {
-        // Step 1: Locate devcontainer.json in the workspace.
-        let dc_json_path = find_devcontainer_json(&config.working_dir)
-            .context("failed to find devcontainer.json in workspace")?;
-
-        tracing::info!(
-            devcontainer_json = %dc_json_path.display(),
-            "found devcontainer.json"
-        );
-
-        let dc_config = DevcontainerConfig::from_file(&dc_json_path)
-            .context("failed to parse devcontainer.json")?;
-
-        // Step 2: Create and start the DevcontainerManager.
-        let workspace_path = config.working_dir.clone();
-        let mut manager = DevcontainerManager::new(dc_config, workspace_path)
-            .context("failed to create devcontainer manager")?;
-
-        tracing::info!("starting devcontainer");
-        manager.start().await.context("failed to start devcontainer")?;
-        tracing::info!("devcontainer started successfully");
-
-        // Step 3: Bootstrap the REST access point inside the container.
-        // The bootstrap process starts `ah webui` bound to 0.0.0.0, waits for
-        // readiness via the health endpoint, and optionally runs a self-test.
-        let bootstrap_config = BootstrapConfig::default();
-        let bootstrap_result = bootstrap_access_point(&manager, &bootstrap_config)
-            .await
-            .context("failed to bootstrap REST access point in devcontainer")?;
-
-        if !bootstrap_result.success {
-            anyhow::bail!(
-                "REST access point failed to start in devcontainer. Warnings: {:?}",
-                bootstrap_result.warnings
-            );
-        }
-
-        let host_port = bootstrap_result.host_port;
-        tracing::info!(
-            host_port = host_port,
-            "REST access point ready in devcontainer"
-        );
-
-        // Step 4: Create a task via the container's REST API.
-        let task_request = build_devcontainer_task_request(&config, agent_software, self)?;
-
-        tracing::info!(
-            agent = ?agent_software,
-            prompt_len = task_request.prompt.as_deref().map(|s| s.len()).unwrap_or(0),
-            "creating task in devcontainer via REST API"
-        );
-
-        let task_response = create_task_via_rest(host_port, &task_request)
-            .await
-            .context("failed to create task in devcontainer")?;
-
-        tracing::info!(
-            task_id = %task_response.task_id,
-            status = %task_response.status,
-            "task created in devcontainer"
-        );
-
-        // Step 5: Poll task status until completion and stream output.
-        stream_task_output(host_port, &task_response.task_id, self.output_format)
-            .await
-            .context("failed to stream task output from devcontainer")?;
-
-        // Step 6: Stop the devcontainer (the Drop handler also cleans up).
-        tracing::info!("stopping devcontainer after task completion");
-        if let Err(err) = manager.stop().await {
-            tracing::warn!(error = %err, "failed to stop devcontainer gracefully");
-        }
-
-        Ok(())
+        // SC22 D4: the SC10 legacy dual-REST-hop devcontainer path
+        // (host daemon → in-container `ah webui` → in-container
+        // `POST /api/v1/agents/sessions`) and its
+        // `AH_DEVCONTAINER_LEGACY_REST_HOP=1` opt-in have been removed
+        // (the "one release" grace window from SC10 has expired). All
+        // devcontainer dispatches now route through the unified
+        // `POST /api/v1/vm-sessions/launch` pipeline that VMs use — the
+        // in-container enrollment-daemon dials the host's fleet QUIC
+        // port and the server dispatches `ExecuteAgent` over the
+        // retained QUIC connection.
+        self.run_in_devcontainer_via_unified_launcher(config, agent_software).await
     }
 
     /// Run legacy agent implementations (not yet migrated to ah-agents).
@@ -4375,6 +4309,83 @@ impl AgentStartArgs {
             AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
+        }
+    }
+
+    /// SC10: dispatch a `--sandbox-type devcontainer` invocation
+    /// through the same unified `POST /api/v1/vm-sessions/launch`
+    /// pipeline that `--sandbox-type vm` uses. The handler then drives
+    /// the JWT mint + bootstrap-carrier stage + container boot +
+    /// enrollment-await + `ExecuteAgent` dispatch identically — only
+    /// the launcher implementation on the server side differs
+    /// (`DevcontainerSessionLauncher` instead of
+    /// `TartVmSessionLauncher`).
+    ///
+    /// This is the SC10 replacement for the pre-SC10
+    /// [`Self::run_in_devcontainer`] dual-REST-hop path. SC22 D4 retired
+    /// the legacy dual-REST-hop path entirely; the
+    /// `AH_DEVCONTAINER_LEGACY_REST_HOP=1` env-var escape hatch is
+    /// gone, all devcontainer dispatches now route through this method.
+    ///
+    /// Concretely: this method is a thin wrapper around
+    /// [`Self::run_vm_task`] that overrides the
+    /// `vm_orchestrator` token the launcher sees on the server side
+    /// to `"devcontainer"`, so the routing launcher
+    /// (`RoutingVmSessionLauncher`) dispatches to the Docker/Podman
+    /// implementation rather than the VM one.
+    async fn run_in_devcontainer_via_unified_launcher(
+        &self,
+        config: AgentLaunchConfig,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<()> {
+        // The "vm_name" we pass into the unified launcher IS the
+        // project image's OCI reference. The VM-side code interprets
+        // it as a base-image alias; the devcontainer-side launcher
+        // interprets it as a Docker image reference. The user supplies
+        // the image either via `--vm-name <oci-ref>` (reused verbatim)
+        // or via the `AH_DEVCONTAINER_IMAGE_OVERRIDE` env var the
+        // `DevcontainerSessionLauncher` honours.
+        let image_ref = self
+            .vm_name
+            .clone()
+            .or_else(|| std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE").ok())
+            .unwrap_or_else(|| {
+                // Fall back to a well-known dev image so the SC10
+                // happy-path doesn't immediately error out on the
+                // operator's first try. The dispatched container will
+                // fail to enroll without the in-container `ah` binary
+                // baked in; the operator then sets the image
+                // explicitly.
+                "mcr.microsoft.com/devcontainers/base:ubuntu-24.04".to_string()
+            });
+
+        let mut overridden = self.clone();
+        overridden.vm_orchestrator = "devcontainer".to_string();
+
+        tracing::info!(
+            image = %image_ref,
+            "SC10: dispatching devcontainer session via unified vm-sessions/launch"
+        );
+
+        // We don't need a real `VmOrchestrator` here — the launcher on
+        // the server side does the container boot. We pass a typed
+        // image reference as the `vm_id` argument so the REST request
+        // body's `vm_name` field carries the OCI reference.
+        let dummy_orch = overridden.create_vm_orchestrator().ok();
+        let vm_id: ah_vm::VmId = image_ref.clone();
+        match dummy_orch {
+            Some(orch) => {
+                Self::run_vm_task(&*orch, &vm_id, &config, agent_software, &overridden).await
+            }
+            None => {
+                // No host-side VmOrchestrator available — that's fine
+                // for the devcontainer path because all the
+                // substrate-specific work happens on the server side.
+                // Construct a noop orchestrator so the trait object
+                // requirement of `run_vm_task` is satisfied.
+                let noop = ah_vm::mock::MockVmOrchestrator::new();
+                Self::run_vm_task(&noop, &vm_id, &config, agent_software, &overridden).await
+            }
         }
     }
 
@@ -4585,6 +4596,8 @@ impl AgentStartArgs {
                     );
                     if let Some(stdout) = response.stdout.as_deref() {
                         if !stdout.is_empty() {
+                            // CLI relay of the in-VM agent's captured stdout
+                            // is user-facing terminal output, not structured logging.
                             write_text_with_trailing_newline(
                                 std::io::stdout().lock(),
                                 stdout,
@@ -4853,10 +4866,169 @@ impl AgentStartArgs {
                      or --vm-orchestrator lima (macOS)."
                 )
             }
+            // SC13 — cloud VM adapters. Each constructs from env-var
+            // credentials; richer credential discovery (file + IMDS)
+            // is in the per-adapter `CloudCredentials` impl.
+            "aws-ec2" => {
+                use ah_cloud_vm::aws::AwsEc2Orchestrator;
+                let orch = AwsEc2Orchestrator::from_default_chain().map_err(|e| {
+                    anyhow::anyhow!(
+                        "AWS EC2 orchestrator failed to initialize: {}. \
+                         Set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION \
+                         (or use the IMDSv2 IAM role path).",
+                        e
+                    )
+                })?;
+                Ok(Box::new(orch))
+            }
+            "gcp-compute" => {
+                use ah_cloud_vm::gcp::GcpComputeOrchestrator;
+                let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                    .or_else(|_| std::env::var("GCP_PROJECT"))
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "GCP Compute orchestrator requires GOOGLE_CLOUD_PROJECT or GCP_PROJECT"
+                        )
+                    })?;
+                let zone =
+                    std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+                Ok(Box::new(GcpComputeOrchestrator::from_project_zone(
+                    project, zone,
+                )))
+            }
+            "azure-vm" => {
+                use ah_cloud_vm::azure::{AzureVmConfig, AzureVmOrchestrator};
+                let sub = std::env::var("AZURE_SUBSCRIPTION_ID").map_err(|_| {
+                    anyhow::anyhow!("Azure VM orchestrator requires AZURE_SUBSCRIPTION_ID")
+                })?;
+                let rg =
+                    std::env::var("AZURE_RESOURCE_GROUP").unwrap_or_else(|_| "ah-rg".to_string());
+                let loc = std::env::var("AZURE_LOCATION").unwrap_or_else(|_| "eastus".to_string());
+                let mut cfg = AzureVmConfig::new(sub, rg, loc);
+                cfg.bearer_token = std::env::var("AZURE_ACCESS_TOKEN").ok();
+                let orch = AzureVmOrchestrator::new(cfg).map_err(|e| anyhow::anyhow!(e))?;
+                Ok(Box::new(orch))
+            }
+            "hetzner-cloud" => {
+                use ah_cloud_vm::hetzner::HetznerCloudOrchestrator;
+                let tok = std::env::var("HCLOUD_TOKEN").map_err(|_| {
+                    anyhow::anyhow!("Hetzner Cloud orchestrator requires HCLOUD_TOKEN")
+                })?;
+                let loc = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+                Ok(Box::new(HetznerCloudOrchestrator::new(tok, loc)))
+            }
+            "digitalocean" => {
+                use ah_cloud_vm::digitalocean::DigitalOceanOrchestrator;
+                let tok = std::env::var("DIGITALOCEAN_TOKEN")
+                    .or_else(|_| std::env::var("DO_TOKEN"))
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "DigitalOcean orchestrator requires DIGITALOCEAN_TOKEN or DO_TOKEN"
+                        )
+                    })?;
+                let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+                Ok(Box::new(DigitalOceanOrchestrator::new(tok, region)))
+            }
+            "oci-compute" => {
+                use ah_cloud_vm::oci::OciComputeOrchestrator;
+                let tenancy = std::env::var("OCI_TENANCY_OCID")
+                    .map_err(|_| anyhow::anyhow!("OCI orchestrator requires OCI_TENANCY_OCID"))?;
+                let compartment = std::env::var("OCI_COMPARTMENT_OCID").map_err(|_| {
+                    anyhow::anyhow!("OCI orchestrator requires OCI_COMPARTMENT_OCID")
+                })?;
+                let region =
+                    std::env::var("OCI_REGION").unwrap_or_else(|_| "us-ashburn-1".to_string());
+                Ok(Box::new(OciComputeOrchestrator::new(
+                    tenancy,
+                    compartment,
+                    region,
+                )))
+            }
+            "ovh-cloud" => {
+                use ah_cloud_vm::ovh::OvhCloudOrchestrator;
+                let appkey = std::env::var("OVH_APPLICATION_KEY").map_err(|_| {
+                    anyhow::anyhow!("OVH orchestrator requires OVH_APPLICATION_KEY")
+                })?;
+                let appsecret = std::env::var("OVH_APPLICATION_SECRET").map_err(|_| {
+                    anyhow::anyhow!("OVH orchestrator requires OVH_APPLICATION_SECRET")
+                })?;
+                let consumer = std::env::var("OVH_CONSUMER_KEY")
+                    .map_err(|_| anyhow::anyhow!("OVH orchestrator requires OVH_CONSUMER_KEY"))?;
+                let project = std::env::var("OVH_PROJECT_ID")
+                    .map_err(|_| anyhow::anyhow!("OVH orchestrator requires OVH_PROJECT_ID"))?;
+                let region = std::env::var("OVH_REGION").unwrap_or_else(|_| "GRA".to_string());
+                Ok(Box::new(OvhCloudOrchestrator::new(
+                    appkey, appsecret, consumer, project, region,
+                )))
+            }
+            "openstack" => {
+                use ah_cloud_vm::openstack::OpenStackOrchestrator;
+                let auth_url = std::env::var("OS_AUTH_URL")
+                    .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_AUTH_URL"))?;
+                let project = std::env::var("OS_PROJECT_NAME").map_err(|_| {
+                    anyhow::anyhow!("OpenStack orchestrator requires OS_PROJECT_NAME")
+                })?;
+                let username = std::env::var("OS_USERNAME")
+                    .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_USERNAME"))?;
+                let password = std::env::var("OS_PASSWORD")
+                    .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_PASSWORD"))?;
+                let region =
+                    std::env::var("OS_REGION_NAME").unwrap_or_else(|_| "RegionOne".to_string());
+                Ok(Box::new(OpenStackOrchestrator::from_keystone(
+                    auth_url, project, username, password, region,
+                )))
+            }
+            // SC14 — Kubernetes + Nomad adapters.
+            "kube-pod" => {
+                use ah_cloud_vm::kubernetes::{KubernetesConfig, KubernetesOrchestrator};
+                let api = std::env::var("KUBE_API_SERVER")
+                    .or_else(|_| {
+                        std::env::var("KUBERNETES_SERVICE_HOST")
+                            .map(|h| format!("https://{h}:6443"))
+                    })
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Kubernetes orchestrator requires KUBE_API_SERVER (or in-cluster KUBERNETES_SERVICE_HOST)"
+                        )
+                    })?;
+                let ns = std::env::var("KUBE_NAMESPACE").unwrap_or_else(|_| "default".to_string());
+                let mut cfg = KubernetesConfig::new(api, ns);
+                cfg.bearer_token = std::env::var("KUBE_TOKEN").ok();
+                Ok(Box::new(KubernetesOrchestrator::new(cfg)))
+            }
+            "kubevirt" => {
+                use ah_cloud_vm::kubevirt::{KubeVirtConfig, KubeVirtOrchestrator};
+                let api = std::env::var("KUBE_API_SERVER")
+                    .or_else(|_| {
+                        std::env::var("KUBERNETES_SERVICE_HOST")
+                            .map(|h| format!("https://{h}:6443"))
+                    })
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "KubeVirt orchestrator requires KUBE_API_SERVER (or in-cluster KUBERNETES_SERVICE_HOST)"
+                        )
+                    })?;
+                let ns = std::env::var("KUBE_NAMESPACE").unwrap_or_else(|_| "default".to_string());
+                let mut cfg = KubeVirtConfig::new(api, ns);
+                cfg.bearer_token = std::env::var("KUBE_TOKEN").ok();
+                Ok(Box::new(KubeVirtOrchestrator::new(cfg)))
+            }
+            "nomad-job" => {
+                use ah_cloud_vm::nomad::{NomadConfig, NomadOrchestrator};
+                let addr = std::env::var("NOMAD_ADDR")
+                    .unwrap_or_else(|_| "http://127.0.0.1:4646".to_string());
+                let mut cfg = NomadConfig::new(addr);
+                cfg.token = std::env::var("NOMAD_TOKEN").ok();
+                cfg.datacenter = std::env::var("NOMAD_DC").unwrap_or_else(|_| "dc1".to_string());
+                cfg.driver = std::env::var("NOMAD_DRIVER").unwrap_or_else(|_| "docker".to_string());
+                Ok(Box::new(NomadOrchestrator::new(cfg)))
+            }
             other => {
                 anyhow::bail!(
                     "unknown VM orchestrator '{}'. \
-                     Supported: auto, tart, lima, qemu, hyperv, virtualbox",
+                     Supported: auto, tart, lima, qemu, hyperv, virtualbox, \
+                     aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                     digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                     other
                 )
             }
@@ -4925,138 +5097,16 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
 // `crate::agent::vm_provisioning`.
 
 // ---------------------------------------------------------------------------
-// Devcontainer sandbox helpers
+// SC22 D4: the SC10 legacy dual-REST-hop devcontainer helpers
+// (`find_devcontainer_json`, `DevcontainerTaskRequest`,
+// `DevcontainerTaskResponse`, `build_devcontainer_task_request`,
+// `create_task_via_rest`, `stream_task_output`) were removed when the
+// `AH_DEVCONTAINER_LEGACY_REST_HOP=1` escape hatch retired. All
+// devcontainer dispatches now flow through the unified
+// `POST /api/v1/vm-sessions/launch` pipeline; see
+// `Self::run_in_devcontainer_via_unified_launcher`.
 // ---------------------------------------------------------------------------
 
-/// Search for a `devcontainer.json` configuration file in the workspace.
-///
-/// The search follows the [devcontainer specification] conventions, checking
-/// the following locations in order:
-///
-/// 1. `.devcontainer/devcontainer.json` (recommended by the spec)
-/// 2. `.devcontainer.json` (root-level dotfile variant)
-/// 3. `devcontainer.json` (bare filename in the workspace root)
-///
-/// The search starts from `workspace` and walks up parent directories until a
-/// file is found or the filesystem root is reached. This enables monorepo
-/// setups where the devcontainer config lives in a parent directory.
-///
-/// [devcontainer specification]: https://containers.dev/implementors/json_reference/
-///
-/// # Errors
-///
-/// Returns an error if no `devcontainer.json` is found in the workspace or
-/// any of its parent directories.
-pub fn find_devcontainer_json(workspace: &Path) -> anyhow::Result<PathBuf> {
-    /// Candidate relative paths to check within each directory.
-    const CANDIDATES: &[&str] = &[
-        ".devcontainer/devcontainer.json",
-        ".devcontainer.json",
-        "devcontainer.json",
-    ];
-
-    let mut current = workspace.to_path_buf();
-    loop {
-        for candidate in CANDIDATES {
-            let path = current.join(candidate);
-            if path.is_file() {
-                tracing::debug!(
-                    path = %path.display(),
-                    "found devcontainer.json"
-                );
-                return Ok(path);
-            }
-        }
-
-        // Walk up to the parent directory.
-        if !current.pop() {
-            break;
-        }
-    }
-
-    anyhow::bail!(
-        "no devcontainer.json found in {} or its parent directories. \
-         Expected one of: .devcontainer/devcontainer.json, .devcontainer.json, \
-         or devcontainer.json",
-        workspace.display()
-    )
-}
-
-/// Request body for creating a task inside a devcontainer via the REST API.
-///
-/// This is a simplified subset of the full [`CreateTaskRequest`] from
-/// `ah-rest-api-contract`, containing only the fields relevant for
-/// devcontainer-based task creation. The container's REST access point
-/// handles workspace isolation internally.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DevcontainerTaskRequest {
-    /// Agent software type to execute (e.g. "claude", "codex").
-    pub agent: String,
-
-    /// LLM model to use, if specified.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-
-    /// Prompt text for the agent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-
-    /// Starting point mode for workspace provisioning inside the container.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub starting_point: Option<String>,
-
-    /// Working directory inside the container (typically `/workspace`).
-    pub working_dir: String,
-
-    /// Whether the agent should run in interactive mode.
-    pub interactive: bool,
-}
-
-/// Response from the container's REST API after task creation.
-///
-/// Contains the task identifier and initial status, which are used to
-/// poll for completion and stream output.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct DevcontainerTaskResponse {
-    /// Unique identifier for the created task.
-    pub task_id: String,
-
-    /// Initial task status (e.g. "queued", "running").
-    pub status: String,
-
-    /// Session IDs associated with this task, if any.
-    #[serde(default)]
-    pub session_ids: Vec<String>,
-}
-
-/// Build a [`DevcontainerTaskRequest`] from the agent launch configuration
-/// and CLI arguments.
-///
-/// Maps the agent software type, model, prompt, starting point, and
-/// interactive mode from the CLI args into the simplified request format
-/// understood by the container's REST access point.
-pub fn build_devcontainer_task_request(
-    config: &AgentLaunchConfig,
-    agent_software: AgentSoftware,
-    args: &AgentStartArgs,
-) -> anyhow::Result<DevcontainerTaskRequest> {
-    // Resolve the starting point mode to a string representation.
-    let starting_point = resolve_agent_starting_point(&args.from_snapshot, &args.starting_point);
-
-    Ok(DevcontainerTaskRequest {
-        agent: agent_software.cli_arg().to_string(),
-        model: config.model.clone(),
-        prompt: config.prompt.clone(),
-        starting_point,
-        // Inside the container, the workspace is mounted at /workspace by the
-        // DevcontainerManager (see manager::to_container_config).
-        working_dir: "/workspace".to_string(),
-        interactive: !args.non_interactive,
-    })
-}
-
-/// Create a task via the devcontainer's REST access point.
-///
 /// SC8: render the host's session-events SSE stream to stdout for a
 /// VM-resident recorder session.
 ///
@@ -5185,173 +5235,6 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
         "SC8: host SSE session-events render complete"
     );
     Ok(())
-}
-
-/// Sends a POST request to `/api/v1/tasks` on the container's REST server,
-/// converting the [`DevcontainerTaskRequest`] into the format expected by
-/// the access point's task creation endpoint.
-///
-/// # Arguments
-///
-/// * `host_port` - The host-side port where the container's REST API is exposed
-/// * `request` - The task creation request
-///
-/// # Errors
-///
-/// Returns an error if the HTTP request fails or the response indicates
-/// a server-side error.
-async fn create_task_via_rest(
-    host_port: u16,
-    request: &DevcontainerTaskRequest,
-) -> anyhow::Result<DevcontainerTaskResponse> {
-    let url = format!("http://127.0.0.1:{host_port}/api/v1/tasks");
-    let client = Client::new();
-
-    tracing::debug!(
-        url = %url,
-        agent = %request.agent,
-        "sending task creation request to devcontainer"
-    );
-
-    let response = client
-        .post(&url)
-        .json(request)
-        .send()
-        .await
-        .context("failed to send task creation request to devcontainer REST API")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let error_body = response.text().await.unwrap_or_else(|_| "<no response body>".to_string());
-        anyhow::bail!(
-            "devcontainer REST API returned error (HTTP {}): {}",
-            status.as_u16(),
-            error_body
-        );
-    }
-
-    let task_response: DevcontainerTaskResponse = response
-        .json()
-        .await
-        .context("failed to parse task creation response from devcontainer")?;
-
-    Ok(task_response)
-}
-
-/// Poll the devcontainer's REST API for task status and stream output.
-///
-/// Periodically queries the `/api/v1/sessions/<id>` endpoint to check
-/// whether the task has reached a terminal state (completed, failed, or
-/// cancelled). Depending on the output format, prints status updates to
-/// stdout.
-///
-/// The polling interval starts at 1 second and is bounded by the server's
-/// responsiveness. The loop exits when the session reaches a terminal status.
-///
-/// # Arguments
-///
-/// * `host_port` - The host-side port where the container's REST API is exposed
-/// * `task_id` - The task ID returned by the creation endpoint
-/// * `output_format` - Controls how status updates are printed
-///
-/// # Errors
-///
-/// Returns an error if polling fails repeatedly or the task enters a failed state.
-async fn stream_task_output(
-    host_port: u16,
-    task_id: &str,
-    output_format: OutputFormat,
-) -> anyhow::Result<()> {
-    let client = Client::new();
-    let poll_interval = std::time::Duration::from_secs(2);
-
-    // Terminal statuses that signal the polling loop should exit.
-    const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
-
-    tracing::info!(
-        task_id = %task_id,
-        "polling devcontainer for task completion"
-    );
-
-    loop {
-        tokio::time::sleep(poll_interval).await;
-
-        let url = format!("http://127.0.0.1:{host_port}/api/v1/sessions?task_id={task_id}");
-        let response = client.get(&url).send().await;
-
-        match response {
-            Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value =
-                    resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
-
-                // Extract session status from the response. The sessions endpoint
-                // returns an array; pick the first session's status.
-                let status = body
-                    .get("sessions")
-                    .and_then(|s| s.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|sess| sess.get("status"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unknown");
-
-                tracing::debug!(
-                    task_id = %task_id,
-                    status = %status,
-                    "polled task status"
-                );
-
-                // Emit status update based on output format.
-                // Use `writeln!` to stdout (not `println!`) to comply with
-                // the project's logging guidelines which forbid `println!`.
-                match output_format {
-                    OutputFormat::StreamJson => {
-                        let event = serde_json::json!({
-                            "type": "status",
-                            "task_id": task_id,
-                            "status": status,
-                        });
-                        let _ = writeln!(
-                            std::io::stdout(),
-                            "{}",
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                    }
-                    OutputFormat::BasicText => {
-                        let _ =
-                            writeln!(std::io::stdout(), "[devcontainer] task {task_id}: {status}");
-                    }
-                    _ => {
-                        // text and json formats: minimal output during polling.
-                        tracing::trace!(status = %status, "task polling");
-                    }
-                }
-
-                if TERMINAL_STATUSES.contains(&status) {
-                    if status == "failed" || status == "cancelled" {
-                        anyhow::bail!("task {} ended with status: {}", task_id, status);
-                    }
-                    tracing::info!(
-                        task_id = %task_id,
-                        status = %status,
-                        "task completed in devcontainer"
-                    );
-                    return Ok(());
-                }
-            }
-            Ok(resp) => {
-                tracing::warn!(
-                    status = resp.status().as_u16(),
-                    "unexpected HTTP status while polling task"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to poll task status (will retry)"
-                );
-            }
-        }
-    }
 }
 
 /// Clean up a prepared workspace after execution completes.

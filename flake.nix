@@ -70,6 +70,8 @@
         ./nix/vm-recipes
         ./nix/devshell.nix
         ./nix/nixos-modules.nix
+        ./nix/sc27-base-images.nix
+        ./nix/sc28-devcontainer-images.nix
       ];
 
       # Re-export bundler functions directly on the flake output.

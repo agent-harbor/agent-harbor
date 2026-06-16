@@ -364,6 +364,11 @@ pub struct AgentFsProvider {
     /// Default: 50 MB. Set from `BackingStorageConfig.sparse_device_size`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sparse_device_size_mb: u32,
+    /// Per-session `PathPolicyConfig` to attach to every branch this
+    /// provider creates.  When `None`, the host's policy applies
+    /// (legacy behaviour).  Set by the sandbox at session prep via
+    /// [`AgentFsProvider::with_path_policy`].
+    path_policy: Option<agentfs_core::PathPolicyConfig>,
 }
 
 impl AgentFsProvider {
@@ -380,7 +385,17 @@ impl AgentFsProvider {
             _state: Arc::new(Mutex::new(AgentFsState::default())),
             use_bump_allocator: false,
             sparse_device_size_mb: 50,
+            path_policy: None,
         }
+    }
+
+    /// Attach a per-session `PathPolicyConfig` to this provider — every
+    /// branch it creates will record this policy and consult it on
+    /// VFS accesses.  See
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
+    pub fn with_path_policy(mut self, policy: agentfs_core::PathPolicyConfig) -> Self {
+        self.path_policy = Some(policy);
+        self
     }
 
     /// Create a new AgentFsProvider with backing storage configuration.
@@ -404,6 +419,7 @@ impl AgentFsProvider {
             } else {
                 50
             },
+            path_policy: None,
         }
     }
 
@@ -2777,6 +2793,33 @@ impl AgentFsProvider {
         mode: WorkingCopyMode,
         socket_path: &Path,
     ) -> Result<PreparedWorkspace> {
+        self.prepare_writable_workspace_with_policy(
+            repo,
+            mode,
+            socket_path,
+            self.path_policy.as_ref(),
+        )
+    }
+
+    /// Like [`prepare_writable_workspace_with_socket`] but additionally
+    /// records a per-branch
+    /// [`agentfs_core::config::PathPolicyConfig`] on the new branch so
+    /// the spec §5.2 path classes (workspace / overlay-backed cache /
+    /// read-only passthrough / persistent carve-out / blacklisted /
+    /// default-deny) are enforced per-session.  The sandbox always
+    /// calls this variant; the legacy entry point keeps the old
+    /// "no per-branch policy override" behaviour for callers that
+    /// don't need it.
+    pub fn prepare_writable_workspace_with_policy(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+        socket_path: &Path,
+        // Used on Windows for branch_create_with_policy; consumed by
+        // AgentFS host on macOS/Linux via the legacy daemon-side policy.
+        #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(unused_variables))]
+        path_policy: Option<&agentfs_core::PathPolicyConfig>,
+    ) -> Result<PreparedWorkspace> {
         if !Self::experimental_flag_enabled() {
             return Err(Error::provider(
                 "AgentFS provider is not available on this platform",
@@ -2848,9 +2891,26 @@ impl AgentFsProvider {
 
             // Create new snapshot and branch from default branch state.
             // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
+            //
+            // Pass the workspace's drive-relative POSIX prefix on
+            // branch_create so the AgentFS WinFsp host lays out this
+            // branch with the workspace files at the prefix path inside
+            // the branch (e.g. `branches/<id>/ah/dev/agent-harbor/...`).
+            // The Windows sandbox then installs a per-process device map
+            // that redirects the workspace's drive letter to the branch
+            // root, so the child sees its CWD at the original host path.
+            // See `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
             let snapshot = control.snapshot_create(None, None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
-            let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
+            let workspace_prefix = Some(agentfs_core::config::workspace_prefix_for_path(
+                &workspace.workspace_path,
+            ));
+            let branch = control.branch_create_with_policy(
+                &snapshot.id,
+                Some(&branch_name),
+                workspace_prefix,
+                path_policy,
+            )?;
 
             let cleanup_token = generate_unique_id();
             let session = FuseSession {
@@ -2875,15 +2935,27 @@ impl AgentFsProvider {
                 workspace_path = %workspace.workspace_path.display(),
                 mount_root = %workspace.mount_root.display(),
                 branch_id = %branch.id,
-                "Successfully prepared AgentFS workspace with existing daemon (Linux)"
+                "Successfully prepared AgentFS workspace with existing daemon (Windows)"
             );
 
-            // F18: Return the FUSE mount root as exec_path, NOT the external workspace path.
-            // This signals to the sandbox CLI that workspace_path != exec_path, which triggers
-            // the bind-mount configuration for filesystem isolation.
-            // The sandbox will then bind-mount the FUSE view to the original workspace path.
+            // Return the per-branch exec path under the WinFSP mount, NOT the
+            // bare mount root.  Without this, the sandbox child's CWD ends up
+            // at the mount root (or, worse, at the external workspace_path on
+            // plain NTFS) and every write lands outside the branch overlay —
+            // the exact regression captured by `agentfs_prepare_snapshot_and_
+            // cleanup_cycle_winfsp` and `agentfs_provider_matrix_winfsp`.  On
+            // Linux/macOS the AH CLI bind-mounts the branch view onto
+            // `workspace_path` inside the sandbox's private mount namespace
+            // so cwd = workspace_path resolves to the branch view; Windows
+            // has no equivalent kernel primitive, so the sandbox child must
+            // be launched with cwd = the explicit branch exec_path instead.
+            let branch_exec_path = compute_branch_exec_path(
+                &workspace.mount_root,
+                &workspace.workspace_path,
+                &branch.id,
+            );
             Ok(PreparedWorkspace {
-                exec_path: workspace.mount_root,
+                exec_path: branch_exec_path,
                 working_copy: requested_mode,
                 provider: SnapshotProviderKind::AgentFs,
                 cleanup_token,
@@ -3052,12 +3124,108 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
                 Some(remainder.to_path_buf())
             }
         })
-        .unwrap_or_else(|| {
+        .or_else(|| {
             // Path is at the mount root level: relative to mount root
-            workspace_path.strip_prefix(mount_root).unwrap_or(Path::new("")).to_path_buf()
+            workspace_path
+                .strip_prefix(mount_root)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+        })
+        .unwrap_or_else(|| {
+            // Workspace is OUTSIDE the mount root — typical on Windows where
+            // the workspace lives on D:\ and the mount on C:\.  In this
+            // case the WinFsp host exposes the workspace at its drive-
+            // shaped path inside the branch (see `FsConfig::workspace_prefix`
+            // and `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`),
+            // so the branch exec_path must include the workspace's drive-
+            // relative components — otherwise cwd-into-exec_path lands at
+            // the branch root which is now a ghost directory.
+            drive_relative_components(workspace_path)
         });
 
     mount_root.join("branches").join(branch_id).join(&relative_path)
+}
+
+/// Drive-relative components of an absolute path: drops the drive-letter
+/// `Prefix` and the root separator, keeps everything else.
+///
+/// `D:\ah\dev\agent-harbor`     → `ah\dev\agent-harbor`
+/// `\\?\C:\Users\u\code`        → `Users\u\code`
+/// `/home/u/proj`               → `home/u/proj`
+fn drive_relative_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => {}
+            Component::Normal(s) => out.push(s),
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod compute_branch_exec_path_tests {
+    use super::{compute_branch_exec_path, drive_relative_components};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn workspace_at_mount_root() {
+        let mount = Path::new("/tmp/agentfs-fuse/mount");
+        let ws = Path::new("/tmp/agentfs-fuse/mount/project");
+        let out = compute_branch_exec_path(mount, ws, "br1");
+        assert_eq!(
+            out,
+            PathBuf::from("/tmp/agentfs-fuse/mount/branches/br1/project")
+        );
+    }
+
+    #[test]
+    fn workspace_under_existing_branch_dir() {
+        let mount = Path::new("/tmp/agentfs-fuse/mount");
+        let ws = Path::new("/tmp/agentfs-fuse/mount/branches/old/project");
+        let out = compute_branch_exec_path(mount, ws, "newbr");
+        assert_eq!(
+            out,
+            PathBuf::from("/tmp/agentfs-fuse/mount/branches/newbr/project")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn workspace_on_different_drive_windows() {
+        let mount = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentfs");
+        let ws = Path::new(r"D:\ah\dev\agent-harbor");
+        let out = compute_branch_exec_path(mount, ws, "abc123");
+        assert_eq!(
+            out,
+            PathBuf::from(
+                r"C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\abc123\ah\dev\agent-harbor"
+            )
+        );
+    }
+
+    #[test]
+    fn drive_relative_components_windows_style() {
+        assert_eq!(
+            drive_relative_components(Path::new(r"D:\ah\dev\agent-harbor")),
+            PathBuf::from(if cfg!(windows) {
+                r"ah\dev\agent-harbor"
+            } else {
+                "ah/dev/agent-harbor"
+            })
+        );
+    }
+
+    #[test]
+    fn drive_relative_components_posix_style() {
+        assert_eq!(
+            drive_relative_components(Path::new("/home/u/proj")),
+            PathBuf::from("home/u/proj")
+        );
+    }
 }
 
 // On Linux, FUSE is the primary mechanism for AgentFS.
@@ -3362,8 +3530,51 @@ mod fuse {
         }
 
         pub fn branch_create(&self, from: &str, name: Option<&str>) -> Result<BranchRecord> {
-            let request =
-                Request::branch_create(from.to_string(), name.map(|value| value.to_string()));
+            self.branch_create_with_prefix(from, name, None)
+        }
+
+        /// Create a branch and record the workspace's drive-relative
+        /// POSIX prefix.  See [`branch_create_with_policy`] for the
+        /// fuller per-branch policy variant.
+        pub fn branch_create_with_prefix(
+            &self,
+            from: &str,
+            name: Option<&str>,
+            workspace_prefix: Option<String>,
+        ) -> Result<BranchRecord> {
+            self.branch_create_with_policy(from, name, workspace_prefix, None)
+        }
+
+        /// Create a branch with the workspace prefix AND a per-branch
+        /// [`agentfs_core::PathPolicyConfig`] (the spec §5.2 path-class
+        /// tree compiled from sandbox CLI flags + ambient defaults).
+        /// The host serialises the policy to JSON over the control
+        /// channel; the daemon / WinFsp host store the parsed policy
+        /// on the branch and consult it on every VFS access.
+        ///
+        /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        /// §5.2 and
+        /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+        pub fn branch_create_with_policy(
+            &self,
+            from: &str,
+            name: Option<&str>,
+            workspace_prefix: Option<String>,
+            path_policy: Option<&agentfs_core::PathPolicyConfig>,
+        ) -> Result<BranchRecord> {
+            let path_policy_json =
+                match path_policy {
+                    Some(p) => Some(serde_json::to_vec(p).map_err(|e| {
+                        Error::provider(format!("serialising PathPolicyConfig: {e}"))
+                    })?),
+                    None => None,
+                };
+            let request = Request::branch_create_with_prefix_and_policy(
+                from.to_string(),
+                name.map(|value| value.to_string()),
+                workspace_prefix,
+                path_policy_json,
+            );
             match self.send_request(request)? {
                 Response::BranchCreate(resp) => Ok(BranchRecord {
                     id: utf8_from_vec(resp.branch.id)?,
@@ -3717,7 +3928,25 @@ mod fskit_control {
         }
 
         pub fn branch_create(&self, from: &str, name: Option<&str>) -> Result<BranchRecord> {
-            let request = Request::branch_create(from.to_string(), name.map(|v| v.to_string()));
+            self.branch_create_with_prefix(from, name, None)
+        }
+
+        /// FSKit / interpose-mode counterpart to FUSE's
+        /// `branch_create_with_prefix` — see that method's doc-comment
+        /// for the rationale.  FSKit / interpose hosts currently ignore
+        /// the prefix (no per-branch device-map redirect on Apple
+        /// platforms), but the wire shape stays uniform across hosts.
+        pub fn branch_create_with_prefix(
+            &self,
+            from: &str,
+            name: Option<&str>,
+            workspace_prefix: Option<String>,
+        ) -> Result<BranchRecord> {
+            let request = Request::branch_create_with_prefix(
+                from.to_string(),
+                name.map(|v| v.to_string()),
+                workspace_prefix,
+            );
             match self.send_request(request)? {
                 Response::BranchCreate(resp) => Ok(BranchRecord {
                     id: fuse::utf8_from_vec(resp.branch.id)?,

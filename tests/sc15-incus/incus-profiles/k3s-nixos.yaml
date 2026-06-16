@@ -1,0 +1,48 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC15 Incus profile for k3s-control-plane + k3s-worker instances.
+#
+# Notes:
+# - `security.nesting: true` lets KubeVirt's virt-launcher pod
+#   spawn its inner KVM process (or its software-emulation fall-
+#   back when /dev/kvm isn't passed through).
+# - `linux.kernel_modules` brings the modules k3s + CNI need into
+#   the container (br_netfilter, overlay, vxlan).
+# - `/dev/kvm` is unix-char-device passthrough; the harness checks
+#   `[ -e /dev/kvm ]` on the host before applying it.
+
+name: k3s-nixos
+description: SC15 — k3s + KubeVirt (control plane + worker) shared profile
+config:
+  limits.cpu: '4'
+  limits.memory: 4GB
+  boot.autostart: 'true'
+  security.nesting: 'true'
+  security.privileged: 'true'
+  linux.kernel_modules: br_netfilter,iptable_nat,iptable_filter,nf_conntrack,overlay,vxlan,ip_vs,ip_vs_rr,ip_vs_wrr,ip_vs_sh
+  raw.lxc: |
+    lxc.apparmor.profile=unconfined
+    lxc.cgroup2.devices.allow=a
+    lxc.cap.drop=
+  user.ah-image-alias: ah-linux-nixos-base
+  user.ah-base-family: nixos
+devices:
+  root:
+    path: /
+    pool: default
+    type: disk
+    size: 12GB
+  eth0:
+    name: eth0
+    network: lxdbr0
+    type: nic
+  kmsg:
+    path: /dev/kmsg
+    source: /dev/kmsg
+    type: unix-char
+  kvm:
+    path: /dev/kvm
+    source: /dev/kvm
+    type: unix-char
+    required: 'false'

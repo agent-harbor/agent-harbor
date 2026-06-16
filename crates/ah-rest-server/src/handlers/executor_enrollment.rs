@@ -43,7 +43,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::enrollment::EnrollmentService;
-use crate::enrollment::iid::{AwsIidError, AwsIidProof};
+use crate::enrollment::iid::{
+    AwsIidError, AwsIidProof, AzureIidDocument, AzureIidProof, GcpIidDocument, GcpIidProof,
+};
 use crate::enrollment::tokens::BootstrapTokenError;
 use crate::state::AppState;
 
@@ -137,19 +139,20 @@ pub async fn enroll(
     match req.method.as_str() {
         "jwt_token" => handle_jwt(service, req).await,
         "iid_aws" => handle_aws_iid(service, req).await,
-        // Per M13 spec: dispatcher acknowledges the request but returns
-        // 501 so callers can fall back to `jwt_token`.
-        "iid_gcp" | "iid_azure" | "iid_oci" | "k8s_projected_token" | "nomad_workload_identity" => {
-            err(
-                StatusCode::NOT_IMPLEMENTED,
-                "method_not_supported",
-                format!(
-                    "enrollment method `{}` is recognized but not yet implemented; \
+        // SC13: GCP + Azure IID handlers (structural verification, see
+        // the iid.rs module-level docs on the simplified wire shape).
+        "iid_gcp" => handle_gcp_iid(service, req).await,
+        "iid_azure" => handle_azure_iid(service, req).await,
+        // Still-stubbed methods. Callers fall back to `jwt_token`.
+        "iid_oci" | "k8s_projected_token" | "nomad_workload_identity" => err(
+            StatusCode::NOT_IMPLEMENTED,
+            "method_not_supported",
+            format!(
+                "enrollment method `{}` is recognized but not yet implemented; \
                  fall back to `jwt_token` until a future milestone wires it up",
-                    req.method
-                ),
-            )
-        }
+                req.method
+            ),
+        ),
         other => err(
             StatusCode::BAD_REQUEST,
             "invalid_method",
@@ -226,6 +229,120 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         &claims.vm_id,
         &claims.tenant_id,
         claims.project_id.as_deref(),
+    )
+    .await
+}
+
+async fn handle_gcp_iid(
+    service: EnrollmentService,
+    req: EnrollRequest,
+) -> axum::response::Response {
+    let proof: GcpIidProof = match serde_json::from_value(req.proof.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not parse iid_gcp proof: {e}"),
+            );
+        }
+    };
+    let bytes =
+        match service
+            .gcp_iid_verifier
+            .verify_raw(&proof.document, &proof.signature, &proof.key_id)
+        {
+            Ok(b) => b,
+            Err(AwsIidError::UntrustedSigner(k)) => {
+                return err(
+                    StatusCode::UNAUTHORIZED,
+                    "untrusted_signer",
+                    format!("key_id `{k}` not trusted"),
+                );
+            }
+            Err(AwsIidError::BadSignature) => {
+                return err(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "iid signature did not verify",
+                );
+            }
+            Err(AwsIidError::Malformed(d)) => {
+                return err(StatusCode::BAD_REQUEST, "invalid_proof", d);
+            }
+        };
+    let doc: GcpIidDocument = match serde_json::from_slice(&bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not decode gcp document: {e}"),
+            );
+        }
+    };
+    issue_svid_for(
+        service,
+        &doc.instance_id,
+        &doc.tenant_id,
+        doc.project_id.as_deref(),
+    )
+    .await
+}
+
+async fn handle_azure_iid(
+    service: EnrollmentService,
+    req: EnrollRequest,
+) -> axum::response::Response {
+    let proof: AzureIidProof = match serde_json::from_value(req.proof.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not parse iid_azure proof: {e}"),
+            );
+        }
+    };
+    let bytes = match service.azure_iid_verifier.verify_raw(
+        &proof.document,
+        &proof.signature,
+        &proof.key_id,
+    ) {
+        Ok(b) => b,
+        Err(AwsIidError::UntrustedSigner(k)) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "untrusted_signer",
+                format!("key_id `{k}` not trusted"),
+            );
+        }
+        Err(AwsIidError::BadSignature) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "iid signature did not verify",
+            );
+        }
+        Err(AwsIidError::Malformed(d)) => {
+            return err(StatusCode::BAD_REQUEST, "invalid_proof", d);
+        }
+    };
+    let doc: AzureIidDocument = match serde_json::from_slice(&bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not decode azure document: {e}"),
+            );
+        }
+    };
+    issue_svid_for(
+        service,
+        &doc.vm_id,
+        &doc.tenant_id,
+        doc.project_id.as_deref(),
     )
     .await
 }

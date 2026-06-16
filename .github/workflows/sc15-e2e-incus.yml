@@ -1,0 +1,134 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC15 — NixOS-in-Incus end-to-end harness.
+#
+# Runs the harness defined in tests/sc15-incus/ on a Linux runner
+# with Incus installed. Gated behind a `run-sc15-e2e` label
+# (per-PR opt-in) AND a nightly cron — NOT on every PR.
+#
+# Per CV12 (`specs/Research/Cloud-VM-Incus-Test-Harness.md`), the
+# preferred runner is `ubuntu-latest-nestedvirt` once it's GA.
+# Until then we use a self-hosted Linux runner labelled `incus`
+# that's pre-baked with `incus + zfs + nix`.
+
+name: SC15 E2E (NixOS-in-Incus)
+
+on:
+  # Per-PR opt-in: add the `run-sc15-e2e` label to a PR.
+  pull_request:
+    types: [labeled]
+  # Nightly run at 05:00 UTC.
+  schedule:
+    - cron: '0 5 * * *'
+  # Manual trigger for cluster-bringup smoke tests.
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Scenario to run (empty = all)'
+        required: false
+        default: ''
+
+concurrency:
+  group: sc15-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "pull_request" ] \
+               && [ "${{ github.event.label.name }}" = "run-sc15-e2e" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  e2e:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
+    # Self-hosted runner pre-baked with incus + zfs + nix.
+    # Once `ubuntu-latest-nestedvirt` is GA per CV12, switch to it.
+    runs-on: [self-hosted, linux, incus]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Cache the Incus image cache so the NixOS base images don't
+      # get re-downloaded every run.
+      - name: Cache Incus images
+        uses: actions/cache@v4
+        with:
+          path: /var/lib/incus/images
+          key: sc15-incus-images-${{ hashFiles('tests/sc15-incus/nixos-configs/**.nix') }}
+          restore-keys: |
+            sc15-incus-images-
+
+      # Cache the Rust target dir to keep build under 5 min on
+      # warm runs.
+      - name: Cache target/
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: sc15-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            sc15-target-
+
+      - name: Probe Incus
+        run: |
+          incus version
+          incus info | head -20
+
+      - name: Build ah
+        run: |
+          nix build .#packages.x86_64-linux.ah --print-build-logs
+          echo "AH_BIN=$(realpath result/bin/ah)" >> "$GITHUB_ENV"
+
+      - name: Run SC15 harness
+        env:
+          AH_SC15_INCUS_PROJECT: ah-sc15-ci-${{ github.run_id }}
+        run: |
+          if [ -n "${{ github.event.inputs.scenario }}" ]; then
+            ./tests/sc15-incus/run.sh "${{ github.event.inputs.scenario }}"
+          else
+            ./tests/sc15-incus/run.sh
+          fi
+
+      - name: Collect logs (always)
+        if: always()
+        run: |
+          mkdir -p sc15-logs
+          for inst in ah-host ah-executor-1 ah-executor-2 \
+                      k3s-control-plane k3s-worker-1 k3s-worker-2 \
+                      nomad-server nomad-client-1 nomad-client-2 \
+                      mock-cloud; do
+            INCUS_PROJECT="ah-sc15-ci-${{ github.run_id }}" \
+              incus exec "$inst" -- journalctl --no-pager -n 500 \
+              > "sc15-logs/$inst.journal" 2>/dev/null || true
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc15-logs-${{ github.run_id }}
+          path: sc15-logs/
+          retention-days: 7
+
+      - name: Cleanup (always)
+        if: always()
+        env:
+          AH_SC15_INCUS_PROJECT: ah-sc15-ci-${{ github.run_id }}
+        run: |
+          ./tests/sc15-incus/cleanup.sh || true
+          incus project delete "ah-sc15-ci-${{ github.run_id }}" 2>/dev/null || true

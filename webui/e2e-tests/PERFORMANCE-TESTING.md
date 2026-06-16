@@ -4,6 +4,12 @@
 
 This document describes the performance testing strategy for Agent Harbor WebUI, including performance targets, testing methodology, and monitoring approach.
 
+## Dev vs Prod budgets
+
+The targets below come from `WebUI-PRD.md` and assume a **production build** (bundled, minified, tree-shaken assets served from a static origin). The default `just webui-test-perf` recipe runs against the `vinxi dev` server — the same baseline every other E2E target uses — which serves hundreds of unbundled ESM modules per page load with a per-test fresh browser context (no HTTP cache). Wall-clock metrics in this configuration are 1.5–3× slower than they will be against a production build.
+
+Some assertions in `performance-tests.spec.ts` therefore carry **two numbers**: a `_DEV_BUDGET_MS` constant that the test asserts against, and a `_PROD_TARGET_MS` constant from the PRD that is logged but not asserted. The dev budget will tighten back to the PRD target once a `webui-test-perf-prod` recipe lands that boots a production build before running the suite. Tests that do not depend on dev-server overhead (memory, bundle size, SSE latency to a warm page) keep a single PRD-grade assertion.
+
 ## Performance Targets
 
 Based on [WebUI-PRD.md](../../specs/Public/WebUI-PRD.md) and M15 requirements:

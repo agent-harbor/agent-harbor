@@ -37,6 +37,62 @@ This document describes requirements, rationale, and implementation details. Nix
    - Provides optional shared cache mounts for common package managers (npm/pnpm/yarn, pip/pipx, cargo, go, maven/gradle, etc.).
    - Exposes a thin entrypoint that sources project devshell when present.
 
+> **SC27/SC28 — Layer 2 flavors (two-flavour devcontainer split).**
+> The Layer-2 AH base image ships in **two parallel flavors** for
+> both the VM substrate (SC27) and the devcontainer substrate
+> (SC28):
+>
+> | Substrate    | Family A (NixOS)                       | Family B (Ubuntu)                       |
+> | ------------ | -------------------------------------- | --------------------------------------- |
+> | VM (SC27)    | `ah-linux-nixos-base`                  | `ah-linux-ubuntu-base`                  |
+> |              | `packaging/sc27-base-images/nixos/`    | `packaging/sc27-base-images/ubuntu/`    |
+> | Devcontainer | `agent-harbor-nixos-devcontainer-base` | `agent-harbor-ubuntu-devcontainer-base` |
+> |              | `packaging/devcontainers/nixos-base/`  | `packaging/devcontainers/ubuntu-base/`  |
+>
+> - **Family A** — built from this repo's flake. The VM artifact is
+>   a full NixOS system (`nixosConfigurations.ah-linux-nixos-base-<arch>`);
+>   the devcontainer artifact is an OCI image produced by
+>   `pkgs.dockerTools.buildLayeredImage` (`packages.<system>.ah-devcontainer-nixos-base`).
+>   Both ship the flake-built `pkgs.ah` derivation; the binary
+>   resolves against the image's own Nix store, so it works on any
+>   host without the cross-store interpreter mismatch SC26
+>   documented.
+> - **Family B** — built via a Dockerfile that runs
+>   `install/install.sh --native`. The VM artifact is a full Ubuntu
+>   24.04 disk image; the devcontainer artifact is an OCI image
+>   layered on `mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04`.
+>   Both carry a static-musl `ah` binary from
+>   `apt.agent-harbor.com` (no `/nix/store` references; no Nix
+>   installed).
+>
+> Both flavors expose the same Layer-2 surface (`ah` CLI,
+> `ah-enrollment-daemon` systemd unit, `ah-enroll` (UID 602) /
+> `agent` (UID 605) users, the SC17 MITM CA + trace-shim install
+> paths, tini + `ah-container-entrypoint.sh` as PID-1).
+>
+> The agents-base image (Layer 2.5) and the project image (Layer 3)
+> work on top of either flavor — the recipe's `[base]` block
+> expresses the choice via the `flavor = "nixos" | "ubuntu" | "hybrid"`
+> field (see [`Project-VM-Recipes.md`](../Project-VM-Recipes.md)).
+> Layer 2.5 ships three Dockerfile variants under
+> `packaging/devcontainers/agents-base/` —
+> `Dockerfile.nixos`, `Dockerfile.ubuntu`, and `Dockerfile.legacy-hybrid`
+> — and Layer 3 (`.devcontainer/Dockerfile`) honours a
+> `BASE_FLAVOR` build arg that flips the whole chain in one step.
+>
+> **Hybrid alias (deprecated).** The SC11 `agent-harbor-nix-base`
+> image was renamed to `agent-harbor-nix-on-ubuntu-base` in SC28
+> (Ubuntu with Nix installed; **not** NixOS). It is kept as a
+> deprecation alias for one release window so existing consumers
+> continue to work; new consumers should pick Family A or Family B.
+> See `packaging/devcontainers/nix-on-ubuntu-base/README.md`.
+>
+> **Live build / publish.** → See
+> [`Linux-Build-Host-Required-Work.md §3` + `§4`](../Linux-Build-Host-Required-Work.md)
+> for the per-family build commands and the blockers that gate them
+> on a macOS dev host (no native aarch64-linux closure builder; no
+> public `apt.agent-harbor.com` yet).
+
 2. Agents Base Image
    - FROM: Nix Devcontainer Base.
    - Installs all supported agentic CLIs using Nix. The list of agents is shared with the agent-harbor Nix package, defined at the root of this repository, ensuring consistency between the devcontainer and the Nix package set.

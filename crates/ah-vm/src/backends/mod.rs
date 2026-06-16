@@ -30,6 +30,7 @@
 //! that the older Lima / Hyper-V / QEMU backends inherit via the default
 //! trait implementation (which delegates to `create_vm` + `start_vm`).
 
+pub mod docker;
 pub mod hyperv;
 pub mod lima;
 pub mod qemu_kvm;

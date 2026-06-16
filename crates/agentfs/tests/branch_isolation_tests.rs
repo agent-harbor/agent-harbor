@@ -341,19 +341,60 @@ fn check_user_namespace_available() -> bool {
     }
 }
 
-/// Verifies that non-Linux builds compile only the platform placeholder because
-/// Linux user namespaces are required for sandbox isolation.
+// ─────────────────────────────────────────────────────────────────────────────
+// Non-Linux build-configuration sanity tests
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// These tests used to be named `test_sandbox_branch_root_non_linux` and
+// `test_sandbox_symlink_contained_non_linux` and gave the misleading
+// impression of providing isolation coverage on Windows and macOS. They do
+// NOT — their entire body is `assert_non_linux_placeholder_target()` which
+// only asserts that *target_os is not Linux*. The names have been changed
+// to advertise that they are pure cfg-gate sanity checks, and a documented
+// gap marker is left for the real non-Linux isolation tests.
+//
+// **Real isolation coverage on non-Linux platforms** lives elsewhere:
+//   - Windows WinFSP: `tests/fs-snapshots-test-harness/src/scenarios.rs`
+//     `agentfs_provider_matrix_winfsp` + the canary added alongside it,
+//     and `crates/ah-fs-snapshots/tests/agentfs_provider.rs`
+//     `agentfs_prepare_snapshot_and_cleanup_cycle_winfsp` — both write a
+//     sentinel through the workspace and assert the host source repo
+//     stays clean.
+//   - macOS: the FSKit / macFUSE paths in the same harnesses.
+//
+// **Tracked gap** (what these placeholders DO NOT cover): a full
+// Windows/macOS analogue of `test_sandbox_branch_root` /
+// `test_sandbox_symlink_contained` that drives `sandbox_core`'s Windows
+// Job Object + DOS-device redirection path (resp. the macOS sandbox)
+// end-to-end through the agentfs overlay. Linux uses user namespaces +
+// mount namespaces directly; the Windows equivalent is shaped
+// differently and the test would have to be rewritten, not lifted. See
+// the design notes in `specs/Public/AgentFS/Windows-Interpose-Parity.md`
+// for the Windows shape.
+
+/// Build-cfg sanity check: on non-Linux platforms, the Linux-only
+/// `test_sandbox_branch_root` body must NOT have been compiled in. This
+/// test verifies the cfg-gating; it does NOT verify sandbox branch-root
+/// isolation on Windows or macOS — for that, see `agentfs_provider_*`
+/// tests + WinFSP canary (Windows) and FSKit harness (macOS). The
+/// reasoned `#[ignore]` makes the coverage gap explicit on sweeps.
 #[test]
 #[cfg(not(target_os = "linux"))]
-fn test_sandbox_branch_root_non_linux() {
+#[ignore = "build-cfg sanity check only — real non-Linux sandbox branch-root \
+            isolation test not yet implemented; see module-level comment above \
+            and the WinFSP / FSKit canary tests in fs-snapshots-test-harness."]
+fn test_sandbox_branch_root_compiled_as_linux_placeholder_on_non_linux() {
     assert_non_linux_placeholder_target();
 }
 
-/// Verifies that non-Linux builds compile only the platform placeholder because
-/// Linux user namespaces are required for sandbox isolation.
+/// Build-cfg sanity check: on non-Linux platforms, the Linux-only
+/// `test_sandbox_symlink_contained` body must NOT have been compiled in.
+/// Same caveats as `test_sandbox_branch_root_compiled_as_linux_placeholder_on_non_linux`.
 #[test]
 #[cfg(not(target_os = "linux"))]
-fn test_sandbox_symlink_contained_non_linux() {
+#[ignore = "build-cfg sanity check only — real non-Linux sandbox symlink \
+            containment test not yet implemented; see module-level comment above."]
+fn test_sandbox_symlink_contained_compiled_as_linux_placeholder_on_non_linux() {
     assert_non_linux_placeholder_target();
 }
 

@@ -41,5 +41,11 @@ fsevent-sys = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 agentfs-test-helper = { workspace = true }
 
+# Windows integration tests (under `tests/`) need the WinFSP host
+# auto-spawn helper plus the canonical mount-point lookup.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+ah-domain-types = { workspace = true }
+ah-fs-snapshots = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 agentfs-test-helper = { workspace = true }

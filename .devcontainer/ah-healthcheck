@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC11 — `.devcontainer/ah-healthcheck` for the agent-harbor project.
+#
+# Per `specs/Public/Nix-Devcontainer/Devcontainer-User-Setup.md
+# §"Health Check Entrypoint (Contract)"`:
+#   * Accept --json for stable, parseable JSON on stdout.
+#   * Human-readable output when --json omitted.
+#   * Exit codes:
+#       0 — all checks passed
+#       1 — one or more checks failed
+#       2 — misconfiguration (devshell/toolchain missing)
+#
+# Invoked by `ah repo check` via:
+#   devcontainer exec --workspace-folder <root> -- .devcontainer/ah-healthcheck --json
+# or directly when running inside the container.
+
+set -uo pipefail
+
+JSON=0
+for arg in "$@"; do
+  case "$arg" in
+  --json) JSON=1 ;;
+  --help | -h)
+    cat <<EOF
+Usage: .devcontainer/ah-healthcheck [--json]
+
+Per-check probes:
+  nix          — nix --version + flakes enabled
+  devshell     — nix develop -c true succeeds
+  task-runner  — just --version (or make --version)
+  git          — git --version
+  disk         — workspace free space above 5 GB threshold
+EOF
+    exit 0
+    ;;
+  esac
+done
+
+checks_json=""
+overall_passed=1
+saw_misconfig=0
+
+emit_check() {
+  local name="$1" ok="$2" details="$3" optional="${4:-false}"
+  # Strip newlines + collapse double quotes for JSON safety.
+  details="${details//$'\n'/ }"
+  details="${details//\"/\\\"}"
+  # Optional checks don't flip overall_passed when they fail; the
+  # JSON still surfaces the truth so consumers can inspect.
+  if [[ "$ok" != "true" && "$optional" != "true" ]]; then
+    overall_passed=0
+  fi
+  if (( JSON == 1 )); then
+    if [[ -n "$checks_json" ]]; then
+      checks_json+=","
+    fi
+    checks_json+="{\"name\":\"$name\",\"ok\":$ok,\"optional\":$optional,\"details\":\"$details\"}"
+  else
+    local marker="ok  "
+    if [[ "$ok" != "true" ]]; then
+      if [[ "$optional" == "true" ]]; then
+        marker="warn"
+      else
+        marker="FAIL"
+      fi
+    fi
+    printf '  %s %-13s %s\n' "$marker" "$name" "$details"
+  fi
+}
+
+# 1. nix
+if command -v nix >/dev/null 2>&1; then
+  v="$(nix --version 2>&1 | head -1 | tr -d '\n')"
+  if nix --extra-experimental-features 'nix-command flakes' eval --expr 'true' >/dev/null 2>&1; then
+    emit_check "nix" "true" "$v + flakes"
+  else
+    emit_check "nix" "false" "$v but flakes not enabled"
+  fi
+else
+  saw_misconfig=1
+  emit_check "nix" "false" "nix not on PATH"
+fi
+
+# 2. devshell — `nix develop -c true` succeeds.
+if command -v nix >/dev/null 2>&1 && [[ -f flake.nix ]]; then
+  if nix develop --command true >/dev/null 2>&1; then
+    emit_check "devshell" "true" "default shell available"
+  else
+    emit_check "devshell" "false" "nix develop failed (run nix develop -v for diagnostics)"
+  fi
+elif [[ ! -f flake.nix ]]; then
+  saw_misconfig=1
+  emit_check "devshell" "false" "no flake.nix in workspace root"
+else
+  saw_misconfig=1
+  emit_check "devshell" "false" "nix missing, devshell cannot evaluate"
+fi
+
+# 3. task-runner — prefer just, fall back to make.
+if command -v just >/dev/null 2>&1; then
+  emit_check "task-runner" "true" "$(just --version)"
+elif command -v make >/dev/null 2>&1; then
+  emit_check "task-runner" "true" "$(make --version | head -1)"
+else
+  emit_check "task-runner" "false" "neither just nor make on PATH"
+fi
+
+# 4. git
+if command -v git >/dev/null 2>&1; then
+  emit_check "git" "true" "$(git --version)"
+else
+  emit_check "git" "false" "git not on PATH"
+fi
+
+# 5. disk — free space above 5 GB (project-configurable via
+# AH_HEALTHCHECK_MIN_FREE_GB).
+threshold_gb="${AH_HEALTHCHECK_MIN_FREE_GB:-5}"
+free_kb="$(df -k . 2>/dev/null | awk 'NR==2 {print $4}')"
+if [[ -n "$free_kb" ]]; then
+  free_gb=$((free_kb / 1024 / 1024))
+  if (( free_gb >= threshold_gb )); then
+    emit_check "disk" "true" "${free_gb} GB free (threshold ${threshold_gb} GB)"
+  else
+    emit_check "disk" "false" "${free_gb} GB free (below ${threshold_gb} GB threshold)"
+  fi
+else
+  emit_check "disk" "false" "df output unreadable"
+fi
+
+# 6. ah binary (optional; SC10 expects it on PATH in the
+# devcontainer). Recorded as a check but never marks the run
+# misconfigured — projects that don't use the in-VM daemon don't
+# need `ah` baked in.
+if command -v ah >/dev/null 2>&1; then
+  emit_check "ah" "true" "$(ah --version 2>&1 | head -1)" "true"
+else
+  emit_check "ah" "false" "ah not on PATH (optional; SC10 path expects it)" "true"
+fi
+
+if (( JSON == 1 )); then
+  passed=$([ $overall_passed -eq 1 ] && echo true || echo false)
+  printf '{"passed":%s,"checks":[%s]}\n' "$passed" "$checks_json"
+fi
+
+if (( saw_misconfig == 1 )); then
+  exit 2
+fi
+if (( overall_passed != 1 )); then
+  exit 1
+fi
+exit 0

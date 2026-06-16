@@ -110,6 +110,50 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
+    /// Refresh an account's credential by driving its provider-login adapter (M8).
+    ///
+    /// Runs the per-agent refresh adapter to mint a fresh credential, writes it
+    /// through the normal registry path (the locally refreshed token becomes the
+    /// authoritative copy), and — when the account is shared to a team — signs +
+    /// re-wraps the new version (M7) and queues it for sync.
+    ///
+    /// With `--remote --executor <id>` (M9) the adapter runs on the named
+    /// executor instead of locally; the user drives its login viewport through
+    /// the WebUI remote desktop and the refreshed credential is captured from the
+    /// executor, then signed by the authorized refresher and pushed to the vault.
+    Refresh {
+        /// Account name or alias
+        account: String,
+        /// Login flow to drive (`native` runs the agent's own login; `web`
+        /// routes the browser through an Agent Harbor browser profile).
+        #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
+        mode: ReauthMethod,
+        /// Agent Harbor browser profile used by the web flow
+        #[arg(long, default_value = "default")]
+        browser_profile: String,
+        /// Maximum time to wait for the login flow
+        #[arg(long, default_value_t = 1800)]
+        timeout_seconds: u64,
+        /// Passphrase for encrypted accounts (credential at-rest encryption)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Vault passphrase used to unlock for the shared-credential re-sign +
+        /// re-wrap (falls back to AH_VAULT_PASSPHRASE / prompt). Only needed when
+        /// the account is shared to a team.
+        #[arg(long)]
+        vault_passphrase: Option<String>,
+        /// Run the refresh adapter on a remote executor and drive it through the
+        /// WebUI remote desktop (M9). Requires `--executor`.
+        #[arg(long)]
+        remote: bool,
+        /// The executor id to run the adapter on (with `--remote`).
+        #[arg(long)]
+        executor: Option<String>,
+        /// Base URL of the executor's refresh surface (with `--remote`). Falls
+        /// back to `AH_EXECUTOR_REFRESH_URL`.
+        #[arg(long)]
+        executor_url: Option<String>,
+    },
     /// Encrypt an existing plaintext account
     Encrypt {
         /// Account name or alias
@@ -131,6 +175,225 @@ pub enum CredentialCommands {
         /// Optional account filter
         account: Option<String>,
     },
+    /// Manage the vault's enrolled devices (M3)
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommands,
+    },
+    /// Inspect or change the vault's unlock method(s) (M5).
+    ///
+    /// Each method is an alternative wrapping of the UMK; several may be
+    /// co-enrolled so any one unlocks the vault. `auto` selects the strongest
+    /// available (passkey > os-keychain > tpm > password).
+    UnlockMethod {
+        #[command(subcommand)]
+        command: UnlockMethodCommands,
+    },
+    /// Unlock the vault for this session via a co-enrolled backend (M5).
+    ///
+    /// With `--method auto` (default) the strongest available backend is used.
+    /// The passwordless backends (os-keychain / passkey / tpm) need no prompt;
+    /// `password` reads the passphrase from `--passphrase` / `AH_VAULT_PASSPHRASE`
+    /// / an interactive prompt.
+    Unlock {
+        /// Which unlock method to use (auto|password|os-keychain|tpm|passkey).
+        #[arg(long, default_value = "auto")]
+        method: String,
+        /// Passphrase (password method): flag → AH_VAULT_PASSPHRASE → prompt.
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// How long to keep the session unlocked (e.g. `15m`, `1h`). Advisory:
+        /// the in-process session cache TTL; persistent agents re-unlock as
+        /// needed.
+        #[arg(long)]
+        remember: Option<String>,
+    },
+    /// Lock the vault session (zeroize the cached UMK + keys) (M5).
+    Lock,
+    /// Zero-knowledge account recovery: Emergency Kit, Shamir social-recovery
+    /// shards, and opt-in organizational escrow (M11). Every path is another
+    /// parallel wrapping of the UMK — the server never decrypts.
+    Recovery {
+        #[command(subcommand)]
+        command: RecoveryCommands,
+    },
+    /// Share a credential with a team under authorized-refresher provenance (M7).
+    ///
+    /// Seals the account's credential into a team-shared object (DEK wrapped to
+    /// the team's Team Key, so every member decrypts) and signs
+    /// `(secret-id, version, ciphertext, timestamp)` with the authorized
+    /// refresher's Ed25519 identity key. Members verify that signature before
+    /// trusting a version. The default refresher is the sharer.
+    Share {
+        /// Account name or alias to share.
+        account: String,
+        /// The team to share with (must already exist; you must be a member).
+        #[arg(long)]
+        team: String,
+        /// The authorized refresher member id (default: the sharer). A non-self
+        /// member is resolved against the platform team membership directory
+        /// (M15): their published Ed25519 key is fetched and bound to the
+        /// designation, so members verify the refresher's signed versions
+        /// against the right key.
+        #[arg(long)]
+        refresher: Option<String>,
+        /// Platform server (NAME from config or raw http(s) URL) used to resolve
+        /// a non-self `--refresher`'s published key from the membership
+        /// directory; defaults to the same resolution `ah login` uses.
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Stop sharing a credential with a team (M7): removes the shared object and
+    /// its per-secret refresher override. The Team Key is untouched.
+    Unshare {
+        /// Account name or alias to unshare.
+        account: String,
+        /// The team to unshare from.
+        #[arg(long)]
+        team: String,
+    },
+    /// Sync the vault's credential objects with the platform (M4).
+    ///
+    /// With no direction flag, runs a full bidirectional sync (push then pull).
+    /// `--push`/`--pull` restrict the direction; `--status` reports the local vs
+    /// remote object versions without changing anything; `--dry-run` previews the
+    /// actions a sync would take.
+    Sync {
+        /// Upload local objects only.
+        #[arg(long, conflicts_with_all = ["pull", "status"])]
+        push: bool,
+        /// Download remote objects only.
+        #[arg(long, conflicts_with_all = ["push", "status"])]
+        pull: bool,
+        /// Report local vs remote object versions; make no changes.
+        #[arg(long, conflicts_with_all = ["push", "pull"])]
+        status: bool,
+        /// Preview the actions a sync would take without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Platform server (NAME from config or raw http(s) URL); defaults to the
+        /// same resolution `ah login` uses.
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt) used to
+        /// unlock the vault so pulled objects can be decrypted/verified.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+}
+
+/// `ah credentials device …` — vault device management (milestone M3).
+#[derive(Debug, Clone, Subcommand)]
+pub enum DeviceCommands {
+    /// List the enrolled devices for this vault
+    List,
+    /// Rename an enrolled device (metadata only)
+    Rename {
+        /// Device id (as shown by `list`)
+        id: String,
+        /// New human-readable name
+        name: String,
+    },
+    /// Revoke an enrolled device. This drops the device's wrapped UMK AND
+    /// rotates the UMK (re-wrapping every secret + the remaining devices), so a
+    /// passphrase is required to re-derive the unlock key.
+    Revoke {
+        /// Device id (as shown by `list`)
+        id: String,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+}
+
+/// `ah credentials unlock-method …` — manage the co-enrolled unlock backends
+/// (milestone M5).
+#[derive(Debug, Clone, Subcommand)]
+pub enum UnlockMethodCommands {
+    /// Show the enrolled unlock methods + the recommended `auto` selection on
+    /// this host.
+    Show,
+    /// Enroll (or re-enroll) an additional unlock backend, or record `auto`/
+    /// `password` as the preferred method. Co-enrolling `passkey` requires a
+    /// non-hardware fallback (the passphrase path) to remain enrolled.
+    Set {
+        /// Method to set/enroll (auto|password|os-keychain|tpm|passkey).
+        method: String,
+        /// Vault passphrase (needed to unlock so the UMK can be re-wrapped to
+        /// the new backend). Flag → AH_VAULT_PASSPHRASE → prompt.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Rotate a backend's wrapping key (mint a fresh RUK for the keystore/TPM,
+    /// or a fresh PRF salt for passkey) and re-wrap the UMK under it.
+    Rotate {
+        /// Method to rotate (os-keychain|tpm|passkey).
+        method: String,
+        /// Vault passphrase to unlock for the re-wrap.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+}
+
+/// `ah credentials recovery …` — Emergency Kit, Shamir shards, org escrow (M11).
+#[derive(Debug, Clone, Subcommand)]
+pub enum RecoveryCommands {
+    /// Generate + show the Emergency Kit recovery key (ONCE) and wrap the UMK
+    /// under it. Store the printed recovery key offline; it lets a fresh device
+    /// recover access with no server-side decryption.
+    Export {
+        /// Vault passphrase to unlock for the export (flag → AH_VAULT_PASSPHRASE
+        /// → prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Roll the recovery key: re-wrap the UMK under a fresh recovery key,
+    /// invalidate the old Emergency Kit, and drop any prior Shamir shards.
+    Rotate {
+        /// Vault passphrase to unlock for the rotation.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Split the recovery key into `n` Shamir shares (threshold `k`) and encrypt
+    /// each to a custodian's X25519 public key. Any `k` custodians reconstruct;
+    /// `k-1` reveal nothing.
+    Shard {
+        /// Reconstruction threshold `k`.
+        #[arg(long)]
+        threshold: u8,
+        /// Total number of custodian shares `n`.
+        #[arg(long = "of")]
+        of: u8,
+        /// A custodian as `label=hex-x25519-public`, repeated `n` times.
+        #[arg(long = "custodian", value_name = "LABEL=HEXPUB")]
+        custodians: Vec<String>,
+        /// The recovery key (Emergency Kit hex string). Flag →
+        /// AH_VAULT_RECOVERY_KEY → prompt.
+        #[arg(long)]
+        recovery_key: Option<String>,
+    },
+    /// Enable opt-in organizational escrow (wrap the UMK to an org recovery
+    /// public key). This CHANGES THE TRUST MODEL: the org admin becomes a
+    /// decryption path. Off by default; the action is audited.
+    OrgEscrowEnable {
+        /// A label for the org / policy owning the escrow key.
+        #[arg(long)]
+        org_id: String,
+        /// The org recovery X25519 public key (hex).
+        #[arg(long)]
+        org_public: String,
+        /// Vault passphrase to unlock for the wrap.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Disable organizational escrow (remove the admin decryption path).
+    OrgEscrowDisable,
+    /// Show the current recovery status (Emergency Kit id, shard policy, whether
+    /// org escrow is enabled) and the audit trail.
+    Status,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -147,6 +410,15 @@ pub enum ReauthMethod {
     Native,
     /// Route browser-based login through an Agent Harbor browser profile
     Web,
+}
+
+impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
+    fn from(m: ReauthMethod) -> Self {
+        match m {
+            ReauthMethod::Native => Self::Native,
+            ReauthMethod::Web => Self::Web,
+        }
+    }
 }
 
 impl CredentialsArgs {
@@ -231,6 +503,58 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Refresh {
+                account,
+                mode,
+                browser_profile,
+                timeout_seconds,
+                passphrase,
+                vault_passphrase,
+                remote,
+                executor,
+                executor_url,
+            } => {
+                if remote {
+                    let executor_id = executor
+                        .ok_or_else(|| anyhow::anyhow!("--remote requires --executor <id>"))?;
+                    let base_url = executor_url
+                        .or_else(|| std::env::var("AH_EXECUTOR_REFRESH_URL").ok())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--remote requires --executor-url or AH_EXECUTOR_REFRESH_URL"
+                            )
+                        })?;
+                    let bearer = std::env::var("AH_PLATFORM_TOKEN").ok();
+                    let endpoint = crate::credentials::remote_refresh::HttpExecutorEndpoint::new(
+                        executor_id.clone(),
+                        base_url,
+                        bearer,
+                    );
+                    crate::credentials::remote_refresh::run_remote_refresh(
+                        &credentials_config,
+                        &endpoint,
+                        &account,
+                        &executor_id,
+                        mode.into(),
+                        passphrase.as_deref(),
+                        vault_passphrase.as_deref(),
+                        self.json,
+                    )
+                    .await
+                } else {
+                    crate::credentials::refresh::run_refresh(
+                        &credentials_config,
+                        &account,
+                        mode.into(),
+                        &browser_profile,
+                        timeout_seconds,
+                        passphrase.as_deref(),
+                        vault_passphrase.as_deref(),
+                        self.json,
+                    )
+                    .await
+                }
+            }
             CredentialCommands::Encrypt {
                 account,
                 passphrase,
@@ -254,8 +578,690 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Device { command } => {
+                run_device_command(&credentials_config, command, self.json)
+            }
+            CredentialCommands::Sync {
+                push,
+                pull,
+                status,
+                dry_run,
+                server,
+                passphrase,
+            } => {
+                crate::credentials::sync::run_sync_command(
+                    config,
+                    &credentials_config,
+                    crate::credentials::sync::SyncArgs {
+                        push,
+                        pull,
+                        status,
+                        dry_run,
+                        server,
+                        passphrase,
+                        json: self.json,
+                    },
+                )
+                .await
+            }
+            CredentialCommands::UnlockMethod { command } => {
+                run_unlock_method_command(&credentials_config, command, self.json)
+            }
+            CredentialCommands::Unlock {
+                method,
+                passphrase,
+                remember,
+            } => run_unlock_command(
+                &credentials_config,
+                &method,
+                passphrase,
+                remember,
+                self.json,
+            ),
+            CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
+            CredentialCommands::Recovery { command } => {
+                run_recovery_command(&credentials_config, command, self.json)
+            }
+            CredentialCommands::Share {
+                account,
+                team,
+                refresher,
+                server,
+                passphrase,
+            } => {
+                crate::credentials::share::run_share(
+                    config,
+                    &credentials_config,
+                    &account,
+                    &team,
+                    refresher.as_deref(),
+                    server.as_deref(),
+                    passphrase,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Unshare { account, team } => {
+                crate::credentials::share::run_unshare(
+                    &credentials_config,
+                    &account,
+                    &team,
+                    self.json,
+                )
+                .await
+            }
         }
     }
+}
+
+/// Open the local vault, erroring out if no vault is enrolled on this host.
+fn open_vault(config: &CredentialsConfig) -> Result<ah_vault::Vault> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let vault = ah_vault::Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        anyhow::bail!(
+            "no vault on this device (run `ah login` first); unlock management requires an enrolled vault"
+        );
+    }
+    Ok(vault)
+}
+
+/// `ah credentials unlock-method show|set|rotate`.
+fn run_unlock_method_command(
+    config: &CredentialsConfig,
+    command: UnlockMethodCommands,
+    json: bool,
+) -> Result<()> {
+    use ah_vault::{CapabilityProbe, RealCapabilityProbe, UnlockMethod};
+
+    let mut vault = open_vault(config)?;
+
+    match command {
+        UnlockMethodCommands::Show => {
+            let cfg = vault.read_unlock_config()?;
+            let methods = cfg.all_methods();
+            let caps = RealCapabilityProbe.probe();
+            let resolved = UnlockMethod::Auto.resolve_auto(&caps);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "preferred": cfg.preferred.as_str(),
+                        "enrolled": methods.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+                        "auto_resolves_to": resolved.as_str(),
+                        "capabilities": {
+                            "passkey": caps.passkey,
+                            "os_keychain": caps.os_keychain,
+                            "tpm": caps.tpm,
+                            "password": caps.password,
+                        }
+                    }))?
+                );
+            } else {
+                println!(
+                    "Preferred unlock method: {}",
+                    cfg.preferred.as_str().green()
+                );
+                println!(
+                    "Enrolled methods: {}",
+                    methods.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                println!(
+                    "`auto` resolves to: {} on this host",
+                    resolved.as_str().green()
+                );
+            }
+            Ok(())
+        }
+        UnlockMethodCommands::Set { method, passphrase } => {
+            let m = UnlockMethod::parse(&method)
+                .map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+            match m {
+                UnlockMethod::Auto | UnlockMethod::Password => {
+                    vault.set_preferred_unlock_method(m)?;
+                    report_set(m, json, "preferred")
+                }
+                UnlockMethod::OsKeychain => {
+                    let pass = resolve_vault_passphrase(passphrase)?;
+                    vault.unlock(&pass)?;
+                    #[cfg(feature = "vault-os-keychain")]
+                    ah_vault::install_native_keystore()?;
+                    vault.enroll_os_keychain()?;
+                    vault.set_preferred_unlock_method(m)?;
+                    report_set(m, json, "enrolled")
+                }
+                UnlockMethod::Tpm => {
+                    anyhow::bail!(
+                        "TPM enrollment requires a build with the ah-vault `tpm` feature and a reachable TPM; not available in this CLI build"
+                    )
+                }
+                UnlockMethod::Passkey => {
+                    anyhow::bail!(
+                        "passkey-PRF enrollment requires an interactive WebAuthn authenticator, which this CLI build does not yet drive; co-enroll via the library API"
+                    )
+                }
+            }
+        }
+        UnlockMethodCommands::Rotate { method, passphrase } => {
+            let m = UnlockMethod::parse(&method)
+                .map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+            match m {
+                UnlockMethod::OsKeychain => {
+                    let pass = resolve_vault_passphrase(passphrase)?;
+                    vault.unlock(&pass)?;
+                    #[cfg(feature = "vault-os-keychain")]
+                    ah_vault::install_native_keystore()?;
+                    // Re-enrolling mints a fresh RUK and re-wraps (rotation).
+                    vault.enroll_os_keychain()?;
+                    report_set(m, json, "rotated")
+                }
+                _ => anyhow::bail!(
+                    "rotate is only wired for os-keychain in this CLI build (tpm/passkey need hardware-driven enrollment)"
+                ),
+            }
+        }
+    }
+}
+
+fn report_set(method: ah_vault::UnlockMethod, json: bool, action: &str) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "action": action, "method": method.as_str() }))?
+        );
+    } else {
+        println!("{action} unlock method: {}", method.as_str().green());
+    }
+    Ok(())
+}
+
+/// `ah credentials unlock [--method <m>] [--remember <dur>]`.
+fn run_unlock_command(
+    config: &CredentialsConfig,
+    method: &str,
+    passphrase: Option<String>,
+    remember: Option<String>,
+    json: bool,
+) -> Result<()> {
+    use ah_vault::{CapabilityProbe, RealCapabilityProbe, UnlockMethod};
+
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+
+    let ttl = match remember.as_deref() {
+        Some(s) => Some(parse_duration(s)?),
+        None => None,
+    };
+    let mut vault = match ttl {
+        Some(d) => ah_vault::Vault::open_with_ttl(&credentials_dir, d),
+        None => ah_vault::Vault::open(&credentials_dir),
+    };
+    if !vault.is_initialized() {
+        anyhow::bail!("no vault on this device (run `ah login` first)");
+    }
+
+    let requested =
+        UnlockMethod::parse(method).map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+    let caps = RealCapabilityProbe.probe();
+    let resolved = requested.resolve_auto(&caps);
+
+    match resolved {
+        UnlockMethod::Password => {
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+        }
+        UnlockMethod::OsKeychain => {
+            #[cfg(feature = "vault-os-keychain")]
+            ah_vault::install_native_keystore()?;
+            vault.unlock_with_method(UnlockMethod::OsKeychain, None)?;
+        }
+        UnlockMethod::Tpm => {
+            vault.unlock_with_method(UnlockMethod::Tpm, None)?;
+        }
+        UnlockMethod::Passkey => {
+            anyhow::bail!(
+                "passkey unlock requires an interactive WebAuthn authenticator not driven by this CLI build"
+            );
+        }
+        UnlockMethod::Auto => {
+            // `resolve_auto` never returns `Auto`; treat defensively rather than
+            // panicking.
+            anyhow::bail!("internal: auto unlock method did not resolve to a concrete backend");
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "unlocked": true,
+                "method": resolved.as_str(),
+                "remember": remember,
+            }))?
+        );
+    } else {
+        println!("Vault unlocked via {}.", resolved.as_str().green());
+    }
+    Ok(())
+}
+
+/// `ah credentials lock`.
+///
+/// The unlock session lives in the in-process [`ah_vault::SessionCache`]; a CLI
+/// invocation does not share that cache across processes, so `lock` is primarily
+/// meaningful for long-lived embeddings. We surface it for surface-completeness
+/// and to confirm no vault is left unlocked in this process.
+fn run_lock_command(config: &CredentialsConfig, json: bool) -> Result<()> {
+    let mut vault = open_vault(config)?;
+    vault.lock();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "locked": true }))?
+        );
+    } else {
+        println!("Vault session locked.");
+    }
+    Ok(())
+}
+
+/// Dispatch `ah credentials recovery export|rotate|shard|org-escrow-*|status`
+/// against the local vault (M11).
+fn run_recovery_command(
+    config: &CredentialsConfig,
+    command: RecoveryCommands,
+    json: bool,
+) -> Result<()> {
+    use ah_vault::RecoveryKey;
+
+    let mut vault = open_vault(config)?;
+
+    match command {
+        RecoveryCommands::Export { passphrase } => {
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+            let kit = vault.recovery_export()?;
+            print_emergency_kit(&kit, json, "exported")?;
+        }
+        RecoveryCommands::Rotate { passphrase } => {
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+            let kit = vault.recovery_rotate()?;
+            print_emergency_kit(&kit, json, "rotated")?;
+        }
+        RecoveryCommands::Shard {
+            threshold,
+            of,
+            custodians,
+            recovery_key,
+        } => {
+            if custodians.len() != of as usize {
+                anyhow::bail!(
+                    "expected {of} --custodian entries (one per share), got {}",
+                    custodians.len()
+                );
+            }
+            let parsed = parse_custodians(&custodians)?;
+            let key = resolve_recovery_key(recovery_key)?;
+            let key = RecoveryKey::from_emergency_kit_string(&key)
+                .map_err(|e| anyhow::anyhow!("invalid recovery key: {e}"))?;
+            let shares = vault.recovery_shard(&key, threshold, &parsed)?;
+            if json {
+                let out: Vec<_> = shares
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "custodian": s.custodian,
+                            "custodian_public": ah_vault::hex::encode(&s.custodian_public),
+                            "x": s.x,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "threshold": threshold,
+                        "of": of,
+                        "shares": out,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Recovery key sharded {}-of-{} to {} custodians:",
+                    threshold.to_string().green(),
+                    of,
+                    shares.len()
+                );
+                for s in &shares {
+                    println!("  {} (x={})", s.custodian.clone().green(), s.x);
+                }
+                println!(
+                    "Distribute each encrypted share to its custodian; any {threshold} reconstruct the key."
+                );
+            }
+        }
+        RecoveryCommands::OrgEscrowEnable {
+            org_id,
+            org_public,
+            passphrase,
+        } => {
+            let pub_bytes = parse_x25519_public(&org_public)?;
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+            vault.recovery_enable_org_escrow(&org_id, pub_bytes)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "org_escrow_enabled": true,
+                        "org_id": org_id,
+                        "trust_model_change": "org admin is now a decryption path",
+                    }))?
+                );
+            } else {
+                println!(
+                    "{}",
+                    "WARNING: organizational escrow ENABLED — this changes the trust model:"
+                        .yellow()
+                );
+                println!(
+                    "  the org admin holding the recovery key for '{}' can now decrypt your vault.",
+                    org_id.clone().green()
+                );
+            }
+        }
+        RecoveryCommands::OrgEscrowDisable => {
+            let was = vault.recovery_disable_org_escrow()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "org_escrow_enabled": false,
+                        "was_enabled": was,
+                    }))?
+                );
+            } else if was {
+                println!("Organizational escrow disabled (admin decryption path removed).");
+            } else {
+                println!("Organizational escrow was not enabled.");
+            }
+        }
+        RecoveryCommands::Status => {
+            let cfg = vault.read_recovery_config()?;
+            match cfg {
+                None => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({ "emergency_kit": false }))?
+                        );
+                    } else {
+                        println!(
+                            "No Emergency Kit exported yet. Run `ah credentials recovery export`."
+                        );
+                    }
+                }
+                Some(cfg) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "emergency_kit": true,
+                                "recovery_key_id": cfg.recovery_key_id,
+                                "shards": cfg.shards.as_ref().map(|s| json!({
+                                    "threshold": s.threshold,
+                                    "of": s.total,
+                                    "custodians": s.shares.iter().map(|c| c.custodian.clone()).collect::<Vec<_>>(),
+                                })),
+                                "org_escrow_enabled": cfg.org_escrow_enabled(),
+                                "org_id": cfg.org_escrow.as_ref().map(|e| e.org_id.clone()),
+                                "audit": cfg.audit.iter().map(|e| json!({
+                                    "kind": format!("{:?}", e.kind),
+                                    "timestamp": e.timestamp,
+                                    "detail": e.detail,
+                                })).collect::<Vec<_>>(),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Emergency Kit recovery key id: {}",
+                            cfg.recovery_key_id.clone().green()
+                        );
+                        match &cfg.shards {
+                            Some(s) => println!(
+                                "Shamir shards: {}-of-{} ({} custodians)",
+                                s.threshold,
+                                s.total,
+                                s.shares.len()
+                            ),
+                            None => println!("Shamir shards: none"),
+                        }
+                        if cfg.org_escrow_enabled() {
+                            let org =
+                                cfg.org_escrow.as_ref().map(|e| e.org_id.as_str()).unwrap_or("");
+                            println!(
+                                "{} (org '{}' admin is a decryption path)",
+                                "Org escrow: ENABLED".yellow(),
+                                org
+                            );
+                        } else {
+                            println!("Org escrow: disabled (default)");
+                        }
+                        println!("Audit trail ({} events):", cfg.audit.len());
+                        for e in &cfg.audit {
+                            println!("  [{}] {:?} — {}", e.timestamp, e.kind, e.detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Print a freshly minted [`ah_vault::EmergencyKit`], showing the recovery key
+/// exactly once.
+fn print_emergency_kit(kit: &ah_vault::EmergencyKit, json: bool, action: &str) -> Result<()> {
+    let key_string = kit.recovery_key.to_emergency_kit_string();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "recovery_key": key_string,
+                "recovery_key_id": kit.key_id,
+            }))?
+        );
+    } else {
+        println!("Emergency Kit {action}. SAVE THIS RECOVERY KEY OFFLINE — shown ONCE:");
+        println!("  {}", key_string.green());
+        println!("  (id: {})", kit.key_id);
+    }
+    Ok(())
+}
+
+/// Parse `--custodian label=hexpub` entries into `(label, [u8;32])` pairs.
+fn parse_custodians(entries: &[String]) -> Result<Vec<(String, [u8; 32])>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let (label, hexpub) = e
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--custodian must be label=hex-x25519-public: {e}"))?;
+        let bytes = parse_x25519_public(hexpub)?;
+        out.push((label.to_string(), bytes));
+    }
+    Ok(out)
+}
+
+/// Parse a hex-encoded X25519 public key into 32 bytes.
+fn parse_x25519_public(hex: &str) -> Result<[u8; 32]> {
+    let bytes = ah_vault::hex::decode(hex.trim())
+        .map_err(|e| anyhow::anyhow!("invalid X25519 public key hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("X25519 public key must be 32 bytes"))
+}
+
+/// Resolve the recovery key string: flag → AH_VAULT_RECOVERY_KEY → prompt.
+fn resolve_recovery_key(provided: Option<String>) -> Result<String> {
+    if let Some(p) = provided {
+        return Ok(p);
+    }
+    if let Ok(v) = std::env::var("AH_VAULT_RECOVERY_KEY") {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("Recovery key (Emergency Kit): ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+/// Parse a coarse duration like `15m`, `1h`, `30s`, or a bare number of seconds.
+fn parse_duration(s: &str) -> Result<std::time::Duration> {
+    let s = s.trim();
+    let (num, mult) = if let Some(p) = s.strip_suffix('h') {
+        (p, 3600)
+    } else if let Some(p) = s.strip_suffix('m') {
+        (p, 60)
+    } else if let Some(p) = s.strip_suffix('s') {
+        (p, 1)
+    } else {
+        (s, 1)
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --remember duration: {s} (try 15m, 1h, 30s)"))?;
+    Ok(std::time::Duration::from_secs(n * mult))
+}
+
+/// Dispatch `ah credentials device …` against the local vault.
+fn run_device_command(
+    config: &CredentialsConfig,
+    command: DeviceCommands,
+    json: bool,
+) -> Result<()> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = ah_vault::Vault::open(&credentials_dir);
+
+    if !vault.is_initialized() {
+        anyhow::bail!(
+            "no vault on this device (run `ah login` first); device management requires an enrolled vault"
+        );
+    }
+
+    match command {
+        DeviceCommands::List => {
+            let roster = vault.read_devices()?;
+            let this_id = vault.read_this_device().ok().map(|d| d.id);
+            if json {
+                let devices: Vec<_> = roster
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        let fp = d.fingerprint();
+                        json!({
+                            "id": d.id,
+                            "name": d.name,
+                            "this_device": Some(&d.id) == this_id.as_ref(),
+                            "fingerprint": fp.short,
+                            "fingerprint_phrase": fp.phrase,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "umk_epoch": roster.umk_epoch,
+                        "devices": devices,
+                    }))?
+                );
+            } else if roster.devices.is_empty() {
+                println!("No enrolled devices.");
+            } else {
+                println!("Enrolled devices (UMK epoch {}):", roster.umk_epoch);
+                for d in &roster.devices {
+                    let marker = if Some(&d.id) == this_id.as_ref() {
+                        " (this device)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  {} {}{}  fp:{}",
+                        d.id.as_str().green(),
+                        d.name,
+                        marker,
+                        d.fingerprint().short
+                    );
+                }
+            }
+            Ok(())
+        }
+        DeviceCommands::Rename { id, name } => {
+            vault.rename_device(&id, &name)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "renamed": id, "name": name }))?
+                );
+            } else {
+                println!("Renamed device {} to {}", id.as_str().green(), name);
+            }
+            Ok(())
+        }
+        DeviceCommands::Revoke { id, passphrase } => {
+            // Revocation rotates the UMK, which needs the passphrase to
+            // re-derive the Root Unlock Key. Unlock first, then revoke.
+            let passphrase = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&passphrase)?;
+            vault.revoke_device(&id)?;
+            let roster = vault.read_devices()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "revoked": id,
+                        "umk_epoch": roster.umk_epoch,
+                        "remaining_devices": roster.devices.len(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Revoked device {} and rotated the UMK (epoch {}, {} device(s) remain).",
+                    id.as_str().green(),
+                    roster.umk_epoch,
+                    roster.devices.len()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolve the vault passphrase for a revocation: explicit flag →
+/// `AH_VAULT_PASSPHRASE` → interactive prompt.
+fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
+    if let Some(p) = provided {
+        return Ok(p);
+    }
+    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("Vault passphrase: ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
 }
 
 fn maybe_prompt_passphrase(

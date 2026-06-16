@@ -1,0 +1,86 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# .ah/devcontainer-recipe.toml — agent-harbor's Layer-3 devcontainer
+# project image recipe (SC11 + SC28). Sibling to `.ah/vm-recipe.toml`
+# (which targets the Tart/macOS path). `ah vm build` picks the right
+# one via explicit `--recipe PATH` or auto-detection (the dispatcher
+# prefers the devcontainer recipe on Linux hosts and the VM recipe on
+# macOS).
+#
+# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Images"` item 3 — this image extends agent-harbor-agents-base
+# (Layer-2.5) with agent-harbor-specific bits:
+#   * project devshell warmup
+#   * yarn install for ide-e2e-harness tests
+#   * ah-fs-snapshots-daemon socket directory pre-creation
+#
+# SC28: `[base].flavor` selects which Layer-2 / Layer-2.5 base chain
+# this recipe targets. Default is `"nixos"` (Family A). To build the
+# Ubuntu (Family B) variant instead:
+#
+#   ah vm build --recipe .ah/devcontainer-recipe.toml \
+#     --build-arg BASE_FLAVOR=ubuntu
+#
+# Or via Docker directly:
+#
+#   docker build --build-arg BASE_FLAVOR=ubuntu .devcontainer/
+#
+# The SC11 hybrid (Ubuntu + Nix; renamed to `nix-on-ubuntu-base`) is
+# still available as `BASE_FLAVOR=hybrid` for one release.
+
+[recipe]
+name = "agent-harbor"
+description = "Layer-3 SC11/SC28 devcontainer image: agent-harbor project devshell + yarn install + ah-fs-snapshots-daemon socket dir; flavor-aware base via BASE_FLAVOR build arg"
+output_image_pattern = "ah-{family}-{project}"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+# Default to the SC28 Family A (NixOS) Layer-2.5 image. The Dockerfile
+# substitutes `${BASE_FLAVOR}` into `agent-harbor-agents-base-${BASE_FLAVOR}:latest`,
+# so changing `flavor` here flips the whole chain in one step.
+image = "agent-harbor-agents-base-nixos:latest"
+family = "linux-nixos-24.11"
+# SC27 added the `flavor` field; SC28 honors it for the devcontainer
+# Layer-3 dispatch. Valid values: "nixos" | "ubuntu" | "hybrid".
+flavor = "nixos"
+min_ah_version = "1.6.0"
+
+# Stage 1 — in-container project bootstrap. Mirrors the substance of
+# `scripts/dev-vm/stage2-project.sh` minus the macOS-specific bits.
+[[stage]]
+name = "agent-harbor-devcontainer-bootstrap"
+script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+# SC28: the default Layer-2 user is now `agent` (UID 605) for both
+# Family A and Family B. The legacy hybrid still runs as `vscode`
+# (UID 1000); when targeting that flavor the operator overrides the
+# stage user via `--stage-user vscode` or uses the
+# `devcontainer-recipe-hybrid.toml` sibling.
+user = "agent"
+timeout_secs = 3600
+
+cache_key_inputs = [
+  "flake.lock",
+  "flake.nix",
+  "yarn.lock",
+  "package.json",
+  "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+]
+
+[stage.env]
+AH_PROJECT_ROOT = "/workspaces/agent-harbor"
+
+# Mount the host's repo root inside the container so the bootstrap
+# script can find flake.nix / yarn.lock / package.json.
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "rw"
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 30

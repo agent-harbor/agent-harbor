@@ -1,6 +1,14 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This test deliberately uses `eprintln!` for ad-hoc diagnostic dumps
+// when the verification fails — the workspace's tracing subscriber is
+// not initialised in test binaries by default, and the SC8 plan-file
+// instructs operators to read the per-failure diagnostic block on
+// stderr directly. The disallowed-methods lint is therefore not
+// applicable inside this test surface.
+#![allow(clippy::disallowed_methods)]
+
 //! SC8 in-process verification of the in-VM recording stack.
 //!
 //! The full SC8 demo wants a real Tart VM to enroll back to the host

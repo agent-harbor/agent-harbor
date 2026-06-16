@@ -112,6 +112,26 @@ enum ResolvedPath {
     BranchesContainer,
     BranchRoot(BranchId),
     BranchPath(BranchId, PathBuf),
+    /// A ghost directory inside a branch's workspace-prefix chain.
+    ///
+    /// `depth` is how many prefix components have been traversed.  At
+    /// `depth = 0` the path is `<mount>/branches/<id>` itself (which is
+    /// also returned as `BranchRoot` for code symmetry — both should be
+    /// handled identically by callers, but `BranchRoot` is kept as a
+    /// separate variant so existing call sites don't need to change
+    /// when the workspace prefix is empty / unset).  At
+    /// `depth = prefix.len()` the path equals the workspace root — but
+    /// `resolve_winfsp_path` returns `BranchPath(id, "/")` for that
+    /// case rather than `BranchPrefixGhost`.
+    ///
+    /// `BranchPrefixGhost(id, depth)` represents
+    /// `1 <= depth < prefix.len()`.
+    ///
+    /// `readdir` on a ghost dir returns a single entry: the next
+    /// prefix component.  All other ops (`getattr` → directory,
+    /// `open` → succeeds with no underlying handle,
+    /// `write` / `create` / `delete` → `ACCESS_DENIED`).
+    BranchPrefixGhost(BranchId, usize),
     ControlDir,
     ControlFile,
     WorkspacePath(PathBuf),
@@ -134,7 +154,10 @@ struct AgentFsWinFsp {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_winfsp_path(path: &Path) -> ResolvedPath {
+fn resolve_winfsp_path(
+    path: &Path,
+    branch_prefix_lookup: impl Fn(BranchId) -> Vec<String>,
+) -> ResolvedPath {
     let components: Vec<_> = path.components().collect();
 
     if components.is_empty()
@@ -187,15 +210,67 @@ fn resolve_winfsp_path(path: &Path) -> ResolvedPath {
             return ResolvedPath::BranchRoot(branch_id);
         }
 
+        // Collect the under-branch components into &str for the prefix walk.
+        let rest_components = &components[(start + 2)..];
+
+        // Look up this branch's workspace prefix.
+        let prefix_owned: Vec<String> = branch_prefix_lookup(branch_id);
+        let workspace_prefix_components: Vec<&str> =
+            prefix_owned.iter().map(|s| s.as_str()).collect();
+
+        // No workspace prefix configured — preserve legacy mapping.
+        if workspace_prefix_components.is_empty() {
+            let mut branch_path = PathBuf::from("/");
+            for component in rest_components {
+                if let Component::Normal(s) = component {
+                    branch_path.push(s);
+                } else {
+                    return ResolvedPath::NotFound;
+                }
+            }
+            return ResolvedPath::BranchPath(branch_id, branch_path);
+        }
+
+        // Walk rest against the workspace prefix.
+        let prefix_len = workspace_prefix_components.len();
+        let rest_len = rest_components.len();
+
+        // Validate every rest component is a Normal segment up to
+        // min(rest_len, prefix_len) and matches case-insensitively.
+        let compare_len = rest_len.min(prefix_len);
+        for i in 0..compare_len {
+            let seg = match rest_components[i] {
+                Component::Normal(s) => match s.to_str() {
+                    Some(s) => s,
+                    None => return ResolvedPath::NotFound,
+                },
+                _ => return ResolvedPath::NotFound,
+            };
+            if !seg.eq_ignore_ascii_case(workspace_prefix_components[i]) {
+                return ResolvedPath::NotFound;
+            }
+        }
+
+        if rest_len < prefix_len {
+            // All matched so far, still inside the ghost chain.
+            return ResolvedPath::BranchPrefixGhost(branch_id, rest_len);
+        }
+
+        if rest_len == prefix_len {
+            // Exactly the workspace root inside the branch.
+            return ResolvedPath::BranchPath(branch_id, PathBuf::from("/"));
+        }
+
+        // rest_len > prefix_len — append the trailing components after
+        // the prefix to "/".
         let mut branch_path = PathBuf::from("/");
-        for component in &components[(start + 2)..] {
+        for component in &rest_components[prefix_len..] {
             if let Component::Normal(s) = component {
                 branch_path.push(s);
             } else {
                 return ResolvedPath::NotFound;
             }
         }
-
         return ResolvedPath::BranchPath(branch_id, branch_path);
     }
 
@@ -234,6 +309,22 @@ impl AgentFsWinFsp {
         Self {
             core,
             volume_label: Mutex::new("AgentHarborFS".to_string()),
+        }
+    }
+
+    /// Components of the workspace prefix recorded for `branch_id`, or
+    /// the empty vector when the branch has no prefix (legacy "workspace
+    /// at branch root" layout).  See `Branch::workspace_prefix` in
+    /// `agentfs-core`.
+    fn branch_prefix_components(&self, branch_id: BranchId) -> Vec<String> {
+        let Some(prefix) = self.core.branch_workspace_prefix(branch_id) else {
+            return Vec::new();
+        };
+        let trimmed = prefix.trim_start_matches('/');
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed.split('/').map(|s| s.to_string()).collect()
         }
     }
 
@@ -415,7 +506,28 @@ impl AgentFsWinFsp {
                 let snapshot_id =
                     from.parse().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
-                match self.core.branch_create_from_snapshot(snapshot_id, name.as_deref()) {
+                let workspace_prefix =
+                    req.workspace_prefix.as_ref().map(|p| String::from_utf8_lossy(p).to_string());
+                let path_policy: Option<agentfs_core::PathPolicyConfig> = req
+                    .path_policy_json
+                    .as_ref()
+                    .and_then(|bytes| match serde_json::from_slice(bytes) {
+                        Ok(p) => Some(p),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "branch_create: path_policy_json decode failed; \
+                                 ignoring per-branch policy override"
+                            );
+                            None
+                        }
+                    });
+                match self.core.branch_create_from_snapshot_with_policy(
+                    snapshot_id,
+                    name.as_deref(),
+                    workspace_prefix,
+                    path_policy,
+                ) {
                     Ok(branch_id) => {
                         let branches = self.core.branch_list();
                         let branch = branches
@@ -579,6 +691,35 @@ impl AgentFsWinFsp {
         Ok(cursor)
     }
 
+    /// Synthesize a single-entry listing for a branch-prefix ghost
+    /// directory.  `depth` is the number of prefix components already
+    /// traversed; the entry returned is the branch's
+    /// `workspace_prefix_components[depth]`, marked as a directory.
+    ///
+    /// Used both for `BranchPrefixGhost(_, depth)` (depth >= 1) and
+    /// for `BranchRoot` when the workspace prefix is non-empty
+    /// (depth == 0).
+    fn list_branch_prefix_ghost(
+        &self,
+        branch_id: BranchId,
+        depth: usize,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let prefix = self.branch_prefix_components(branch_id);
+        let mut cursor = 0;
+        // depth must be < prefix.len() — guarded by resolve_winfsp_path.
+        if depth < prefix.len() && marker.is_none() {
+            let name = &prefix[depth];
+            let mut entry = DirInfo::<255>::new();
+            entry.set_name(name.as_str())?;
+            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+            let _ = entry.append_to_buffer(buffer, &mut cursor);
+        }
+        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
+    }
+
     fn list_control_dir(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
         // Only one entry: "control".  If the marker already points at it,
@@ -666,7 +807,7 @@ impl FileSystemContext for AgentFsWinFsp {
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> WinFspResult<FileSecurity> {
         let path = Self::to_virtual_path(file_name);
-        match resolve_winfsp_path(&path) {
+        match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 Ok(FileSecurity {
                     reparse: false,
@@ -674,11 +815,13 @@ impl FileSystemContext for AgentFsWinFsp {
                     attributes: FILE_ATTRIBUTE_DIRECTORY,
                 })
             }
-            ResolvedPath::BranchRoot(_) => Ok(FileSecurity {
-                reparse: false,
-                sz_security_descriptor: 0,
-                attributes: FILE_ATTRIBUTE_DIRECTORY,
-            }),
+            ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPrefixGhost(_, _) => {
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: FILE_ATTRIBUTE_DIRECTORY,
+                })
+            }
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
                 let attrs = self
@@ -726,7 +869,7 @@ impl FileSystemContext for AgentFsWinFsp {
         file_info: &mut OpenFileInfo,
     ) -> WinFspResult<Self::FileContext> {
         let path = Self::to_virtual_path(file_name);
-        match resolve_winfsp_path(&path) {
+        match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 Ok(FileContext {
@@ -736,7 +879,31 @@ impl FileSystemContext for AgentFsWinFsp {
                     pending_delete: Mutex::new(false),
                 })
             }
+            ResolvedPath::BranchPrefixGhost(_, _) => {
+                file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir: true,
+                    pending_delete: Mutex::new(false),
+                })
+            }
             ResolvedPath::BranchRoot(branch_id) => {
+                // When the workspace prefix is non-empty, the branch
+                // root is itself a ghost directory whose sole entry is
+                // the first prefix component.  Hand back a virtual
+                // (handle-less) directory context so `read_directory`
+                // can synthesize the listing.
+                if !self.branch_prefix_components(branch_id).is_empty() {
+                    file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                    return Ok(FileContext {
+                        handle_id: None,
+                        path: file_name.to_string_lossy(),
+                        is_dir: true,
+                        pending_delete: Mutex::new(false),
+                    });
+                }
+
                 let pid = self.get_client_pid();
                 let handle_id = self
                     .core
@@ -824,7 +991,7 @@ impl FileSystemContext for AgentFsWinFsp {
         file_info: &mut OpenFileInfo,
     ) -> WinFspResult<Self::FileContext> {
         let path = Self::to_virtual_path(file_name);
-        let resolved = resolve_winfsp_path(&path);
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
         let is_dir_create = (file_attributes as u32 & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
         match resolved {
@@ -911,7 +1078,7 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        match resolve_winfsp_path(&virtual_path) {
+        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
                 let result = if context.is_dir {
@@ -934,6 +1101,8 @@ impl FileSystemContext for AgentFsWinFsp {
                     error!(?err, "delete-on-close failed");
                 }
             }
+            // Ghost dirs, branch container, root, control dir: no
+            // backing entry to delete.
             _ => {}
         }
     }
@@ -962,7 +1131,7 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        match resolve_winfsp_path(&virtual_path) {
+        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
                 file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 file_info.file_size = 0;
@@ -975,7 +1144,7 @@ impl FileSystemContext for AgentFsWinFsp {
                 file_info.allocation_size = 0;
                 Ok(())
             }
-            ResolvedPath::BranchRoot(_) => {
+            ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPrefixGhost(_, _) => {
                 file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 file_info.file_size = 0;
                 file_info.allocation_size = 0;
@@ -1048,11 +1217,25 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        match resolve_winfsp_path(&virtual_path) {
+        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::Root => self.list_virtual_root(&marker, buffer),
             ResolvedPath::BranchesContainer => self.list_branches(&marker, buffer),
             ResolvedPath::ControlDir => self.list_control_dir(&marker, buffer),
-            ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPath(_, _) => {
+            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
+                self.list_branch_prefix_ghost(branch_id, depth, &marker, buffer)
+            }
+            ResolvedPath::BranchRoot(branch_id) => {
+                // With a non-empty workspace prefix, the branch root is
+                // itself a depth-0 ghost dir: synthesize a single entry
+                // and skip the AgentFS readdir.
+                if !self.branch_prefix_components(branch_id).is_empty() {
+                    return self.list_branch_prefix_ghost(branch_id, 0, &marker, buffer);
+                }
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(handle, &marker, buffer)
+            }
+            ResolvedPath::BranchPath(_, _) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 self.list_branch_path(handle, &marker, buffer)
@@ -1095,6 +1278,119 @@ impl FileSystemContext for AgentFsWinFsp {
         self.get_file_info(context, file_info)
     }
 
+    /// Set file or directory basic information.
+    ///
+    /// WinFSP invokes `SetBasicInfo` for the Windows-side equivalents of
+    /// `utime(2)` / `utimensat(2)` (e.g. `touch`, `cp -p`, `tar -p`,
+    /// `git checkout`'s `.git/index` mtime stamp).  The default
+    /// `winfsp::filesystem::FileSystemContext::set_basic_info` returns
+    /// `STATUS_INVALID_DEVICE_REQUEST`, which Cygwin / MSYS bash surfaces
+    /// as `touch: setting times of '...': Invalid request code` and breaks
+    /// every shell script that opens a file before reading it (POSIX
+    /// `touch` on a fresh path does `open(O_CREAT) + futimens()`).
+    ///
+    /// FILETIME is 100-ns ticks since 1601-01-01 UTC; AgentFS uses Unix
+    /// epoch seconds + nanoseconds.  `FILETIME == 0` means "do not change
+    /// this field" per the WinFSP / NTFS convention — we preserve the
+    /// existing timestamp in that case.
+    fn set_basic_info(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        creation_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
+        last_change_time: u64,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
+        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
+            context.path.clone()
+        } else {
+            format!("\\{}", context.path)
+        });
+        let pid = self.get_client_pid();
+
+        // Fetch current times so the "0 means leave alone" semantics are honored
+        // exactly the way NTFS does.  This also gives us the right starting
+        // point for ctime/birthtime which AgentFS tracks but the caller usually
+        // omits.
+        let current =
+            match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+                ResolvedPath::BranchPath(branch_id, ref branch_path) => self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, branch_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?,
+                ResolvedPath::WorkspacePath(ref ws_path) => {
+                    self.core.getattr(&pid, ws_path).map_err(AgentFsWinFsp::map_fs_error)?
+                }
+                // Root / branch container / control dir / branch root /
+                // ghost-dirs have no per-entry times to mutate; treat as a
+                // successful no-op so the kernel's metadata round-trip
+                // during `touch` etc. doesn't fail.
+                _ => return self.get_file_info(context, file_info),
+            };
+
+        fn ft_to_unix(ft: u64, fallback_sec: i64, fallback_nsec: u32) -> (i64, u32) {
+            const EPOCH_DIFF_100NS: u64 = 11644473600_u64 * 10_000_000;
+            if ft == 0 || ft < EPOCH_DIFF_100NS {
+                return (fallback_sec, fallback_nsec);
+            }
+            let since_unix = ft - EPOCH_DIFF_100NS; // 100-ns ticks
+            let sec = (since_unix / 10_000_000) as i64;
+            let nsec = ((since_unix % 10_000_000) * 100) as u32;
+            (sec, nsec)
+        }
+
+        let (a_sec, a_nsec) = ft_to_unix(
+            last_access_time,
+            current.times.atime,
+            current.times.atime_nsec,
+        );
+        let (m_sec, m_nsec) = ft_to_unix(
+            last_write_time,
+            current.times.mtime,
+            current.times.mtime_nsec,
+        );
+        let (c_sec, c_nsec) = ft_to_unix(
+            last_change_time,
+            current.times.ctime,
+            current.times.ctime_nsec,
+        );
+        let (b_sec, b_nsec) = ft_to_unix(
+            creation_time,
+            current.times.birthtime,
+            current.times.birthtime_nsec,
+        );
+
+        let new_times = agentfs_core::FileTimes {
+            atime: a_sec,
+            atime_nsec: a_nsec,
+            mtime: m_sec,
+            mtime_nsec: m_nsec,
+            ctime: c_sec,
+            ctime_nsec: c_nsec,
+            birthtime: b_sec,
+            birthtime_nsec: b_nsec,
+        };
+
+        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                self.core
+                    .set_times_in_branch(branch_id, &pid, &branch_path, new_times)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                self.core
+                    .set_times(&pid, &ws_path, new_times)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+            }
+            // Ghost-dirs / virtual containers: no per-entry times.
+            _ => {}
+        }
+
+        self.get_file_info(context, file_info)
+    }
+
     fn rename(
         &self,
         _context: &Self::FileContext,
@@ -1106,8 +1402,8 @@ impl FileSystemContext for AgentFsWinFsp {
         let new_path = Self::to_virtual_path(new_file_name);
 
         match (
-            resolve_winfsp_path(&old_path),
-            resolve_winfsp_path(&new_path),
+            resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id)),
+            resolve_winfsp_path(&new_path, |id| self.branch_prefix_components(id)),
         ) {
             (
                 ResolvedPath::BranchPath(old_branch, old_rel),
@@ -1133,11 +1429,12 @@ impl FileSystemContext for AgentFsWinFsp {
         out_dir_info: &mut DirInfo,
     ) -> WinFspResult<()> {
         let path = Self::to_virtual_path(file_name);
-        match resolve_winfsp_path(&path) {
+        match resolve_winfsp_path(&path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::Root
             | ResolvedPath::BranchesContainer
             | ResolvedPath::ControlDir
-            | ResolvedPath::BranchRoot(_) => {
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _) => {
                 out_dir_info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                 Ok(())
             }
@@ -1367,21 +1664,92 @@ fn main() -> Result<()> {
         let core = Arc::new(FsCore::new(config)?);
         let context = AgentFsWinFsp::new(core);
 
+        // -- Cygwin/MSYS2 fork compatibility on WinFsp overlay --
+        //
+        // Cygwin's `fork()` re-execs the parent binary in a fresh
+        // child, then replays the parent's writable address space via
+        // Windows section objects.  Every cygwin runtime DLL
+        // (`msys-2.0.dll` for Git Bash, `cygwin1.dll` for upstream
+        // Cygwin) MUST land at the same VA in the child or its
+        // `DllMain` returns FALSE → child exits 0xC0000142 /
+        // STATUS_DLL_INIT_FAILED → parent retries → bash gives up
+        // with "fork: Resource temporarily unavailable".  See
+        // <https://winfsp.dev/doc/SSHFS-Port-Case-Study/> and
+        // <https://chromium.googlesource.com/chromium/src/+/master/docs/cygwin_dll_remapping_failure.md>.
+        //
+        // When cwd is on a WinFsp mount, the kernel driver's I/O
+        // manager + cache manager keep section objects backed by
+        // user-mode VM in our address space.  Any of those that are
+        // still alive when fork-replay runs can sit at the VA the
+        // child wants for `msys-2.0.dll`, and we get the cascade.
+        // The settings below collectively drop those references at
+        // the earliest opportunity and stop the kernel from caching
+        // anything in our address space:
+        //
+        //   * `case_sensitive_search(false)` — Cygwin case-folds
+        //     internally and ships with the Windows-default
+        //     case-insensitive expectation; mismatched semantics
+        //     widen the window in which the kernel holds an extra
+        //     cached name-lookup section per affected handle.
+        //   * `AlwaysUseDoubleBuffering(0)` — winfsp-rs's
+        //     `VolumeParams::new()` forcibly sets this to 1, which
+        //     causes the WinFsp kernel driver to allocate per-IRP
+        //     double-buffer pages inside the **calling process's**
+        //     user-mode VM.  Those allocations land at exactly the
+        //     high addresses Cygwin needs, and they are the only
+        //     volume-params bit not exposed through the safe
+        //     setter list.  Flip the bit directly via the underlying
+        //     FFI struct (which is `pub(crate)` in the wrapper but
+        //     `#[repr(transparent)]`).
+        //   * `file_info_timeout(0)` — disables in-kernel caching of
+        //     file metadata: every getattr round-trips to user-mode
+        //     and the kernel never accumulates stale file-info
+        //     sections in the calling process.
+        //   * `flush_and_purge_on_cleanup(true)` — forces immediate
+        //     cache-section drop on every Cleanup IRP (i.e. when a
+        //     handle's last reference is released).  Without this,
+        //     WinFsp keeps the section alive until *last-handle*
+        //     close, which means the parent's still-open sections
+        //     are exactly the user-mode pages that collide with the
+        //     child's msys-2.0.dll remap.
+        //
+        // The combination measurably reduces the frequency of the
+        // failure (e.g. `bench-nim-bootstrap.sh` no longer dies at
+        // the first `$(grep…)`) but does NOT fully eliminate the
+        // statistical Windows-VM-layout collision — that would
+        // require Cygwin-side `rebaseall` or a kernel-mode WinFsp
+        // change beyond the user-mode adapter's reach.  Regression
+        // coverage lives in
+        // `crates/agentfs-e2e-tests/tests/winfsp_cygwin_fork.rs`.
         let mut volume_params = VolumeParams::new();
         volume_params
             .filesystem_name("AgentHarborFS")
             .case_preserved_names(true)
-            .case_sensitive_search(true)
+            .case_sensitive_search(false)
             .unicode_on_disk(true)
             .persistent_acls(false)
             .reparse_points(false)
             .named_streams(true)
             .device_control(true)
             .read_only_volume(false)
+            .file_info_timeout(0)
+            .flush_and_purge_on_cleanup(true)
             .max_component_length(255)
             .sector_size(4096)
             .sectors_per_allocation_unit(1)
             .volume_serial_number(0xA11F_5001);
+
+        // SAFETY: `winfsp::host::VolumeParams` is
+        // `#[repr(transparent)]` over `FSP_FSCTL_VOLUME_PARAMS` —
+        // see winfsp-0.11.3/src/host/volumeparams.rs.  Same layout,
+        // same size, same alignment — transmuting a
+        // `&mut VolumeParams` to `&mut FSP_FSCTL_VOLUME_PARAMS` is
+        // a documented invariant of `#[repr(transparent)]`.
+        unsafe {
+            let raw: &mut winfsp_sys::FSP_FSCTL_VOLUME_PARAMS =
+                std::mem::transmute(&mut volume_params);
+            raw.set_AlwaysUseDoubleBuffering(0);
+        }
 
         let mut host = FileSystemHost::new(volume_params, context)?;
         host.mount(args.mount_point.clone())?;
@@ -1396,5 +1764,122 @@ fn main() -> Result<()> {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod resolve_winfsp_path_tests {
+    use super::*;
+
+    fn bid(v: u64) -> BranchId {
+        BranchId(v)
+    }
+
+    /// Format a branch path string the way WinFSP delivers it:
+    /// always backslash-separated, always with a leading backslash.
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// Build a per-branch prefix lookup closure that returns the same
+    /// owned `Vec<String>` for every branch — the unit tests only
+    /// exercise the path-walk logic, not the per-branch wiring.
+    fn const_prefix(components: &[&str]) -> impl Fn(BranchId) -> Vec<String> {
+        let owned: Vec<String> = components.iter().map(|s| s.to_string()).collect();
+        move |_id| owned.clone()
+    }
+
+    #[test]
+    fn branch_root_with_empty_prefix() {
+        // \branches\0000000000000001  → BranchRoot(1)
+        let id = bid(1);
+        let path = p(&format!(r"\branches\{:016x}", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&[])),
+            ResolvedPath::BranchRoot(id)
+        );
+    }
+
+    #[test]
+    fn branch_root_with_non_empty_prefix_still_branch_root() {
+        // The variant is still BranchRoot — callers branch on
+        // the branch's workspace prefix being empty to decide whether
+        // to treat it as a depth-0 ghost dir.
+        let id = bid(2);
+        let path = p(&format!(r"\branches\{:016x}", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchRoot(id)
+        );
+    }
+
+    #[test]
+    fn first_prefix_component_becomes_ghost_depth_1() {
+        let id = bid(3);
+        let path = p(&format!(r"\branches\{:016x}\ah", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPrefixGhost(id, 1)
+        );
+    }
+
+    #[test]
+    fn full_prefix_resolves_to_branch_root_path() {
+        let id = bid(4);
+        let path = p(&format!(r"\branches\{:016x}\ah\dev", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPath(id, PathBuf::from("/"))
+        );
+    }
+
+    #[test]
+    fn trailing_component_after_prefix_is_branch_relative() {
+        let id = bid(5);
+        let path = p(&format!(r"\branches\{:016x}\ah\dev\foo", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPath(id, PathBuf::from("/foo"))
+        );
+    }
+
+    #[test]
+    fn non_matching_first_component_is_not_found() {
+        let id = bid(6);
+        let path = p(&format!(r"\branches\{:016x}\bar", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::NotFound
+        );
+    }
+
+    #[test]
+    fn prefix_match_is_case_insensitive() {
+        let id = bid(7);
+        let path = p(&format!(r"\branches\{:016x}\AH\Dev\foo", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPath(id, PathBuf::from("/foo"))
+        );
+    }
+
+    #[test]
+    fn workspace_path_is_unaffected_by_prefix() {
+        // Top-level non-branches paths still resolve to WorkspacePath
+        // verbatim regardless of the configured workspace prefix.
+        let path = p(r"\some\file.txt");
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::WorkspacePath(PathBuf::from("/some/file.txt"))
+        );
+    }
+
+    #[test]
+    fn control_dir_is_unaffected_by_prefix() {
+        let path = p(r"\.agentfs\control");
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::ControlFile
+        );
     }
 }

@@ -4,8 +4,8 @@
 ---
 
 title: Cloud VM Base Images — naming, versioning, and per-cloud distribution
-status: Draft, Phase-2 (CV15)
-last_updated: 2026-06-10
+status: SC13 (shipped) — adapters live; image-publishing pipeline still Phase-2 (CV15)
+last_updated: 2026-06-15
 
 ---
 
@@ -182,6 +182,29 @@ described in layered-image-architecture.md §"Headless dev-mode
 activation" pre-baked (Packer-side AppleScript provisioner clicks
 through the dev-mode dialog at build time).
 
+<!-- cspell:ignore buildx -->
+
+### 3.1 Linux image flavors (SC27)
+
+Per SC27, the Linux Layer-2 image ships in **two parallel flavors**.
+Both expose the same surface contract (the table above) — operators
+pick the flavor that matches their organization's policy.
+
+| Flavor                                               | Source                                                              | Build                                                       | When to pick it                                                                                                                                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Family A — `ah-linux-nixos-base`** (NixOS-based)   | This repo's flake; `nixosConfigurations.ah-linux-nixos-base-<arch>` | `nix build` + `nixos-generators --format incus`             | Organizations standardized on Nix/NixOS. Eliminates the cross-store interpreter mismatch SC26 documented (the `pkgs.ah` derivation resolves against the image's own Nix store). |
+| **Family B — `ah-linux-ubuntu-base`** (Ubuntu-based) | `packaging/sc27-base-images/ubuntu/Dockerfile`                      | `docker buildx` running `install/install.sh --native --yes` | Organizations on standard distros (Ubuntu, Debian, etc.). The `ah` binary is the static-musl build pulled as `agent-harbor.deb` from `apt.agent-harbor.com`.                    |
+
+Family A's build details + import flow are documented in
+[`packaging/sc27-base-images/nixos/README.md`](../../packaging/sc27-base-images/nixos/README.md).
+Family B's are documented in
+[`packaging/sc27-base-images/ubuntu/README.md`](../../packaging/sc27-base-images/ubuntu/README.md).
+
+The SC11 Layer-2.5 (`agent-harbor-agents-base`) and Layer-3 project
+images compose on top of either flavor — the recipe's `[base]` block
+declares which via the `flavor` field (see
+[`Project-VM-Recipes.md`](Project-VM-Recipes.md)).
+
 The Linux image is built from one of the upstream cloud-image bases
 the cloud expects (Ubuntu 24.04 LTS for AWS/GCP/Azure/OCI/Hetzner/OVH/
 DigitalOcean/OpenStack/Nomad; the same image is re-packed as a
@@ -215,6 +238,15 @@ adapter resolves `image_ref = "agent-harbor-base-<arch>"` at
 | Nomad        | HTTPS artifact at `dist.agent-harbor.com/cloud-vm/<version>/...` | `cloud-publish/nomad.sh` (publish qcow2 + sha256 + cosign sig) | Jobspec `artifact { source = "https://…/<version>/agent-harbor-base-<arch>.qcow2" checksum = "sha256:…" }`. Adapter resolves `<version>` once and pins it. | CDN-fronted (Cloudflare R2 / S3). No per-region work.                                                     | Public HTTPS; checksum + cosign verified at fetch.                                                                                 |
 | OpenStack    | Glance image in operator project (or per-tenant via §6 fallback) | `cloud-publish/openstack.sh` (Glance v2 upload)                | `openstack image list --tag agent-harbor-base-<arch> --tag stable`; newest by `created_at`.                                                                | Per-region Glance upload (operator-defined regions).                                                      | Image visibility `community` (preferred) or `public` per operator policy.                                                          |
 
+**Live-publishing status across all rows above.** No row has shipped
+a live publish yet. Each row's `Publishing tool` column describes what
+must run on a Linux build host with cloud credentials + access to the
+target registry. → See
+[Linux-Build-Host-Required-Work.md §5.3](Linux-Build-Host-Required-Work.md)
+for the per-cloud acceptance commands (and §5.1 for the
+`apt.agent-harbor.com` APT repository that several rows transitively
+depend on via the static-musl `ah` binary).
+
 A few notes that did not fit in the table:
 
 - **AWS Marketplace** publishing is _deferred_ to Phase 4. It would
@@ -230,6 +262,106 @@ A few notes that did not fit in the table:
   imported snapshot via `hcloud-upload-image` pulling from the OCI
   fallback (§6). The per-user cost is ~€0.001 for the import + the
   usual snapshot per-GB-month fee.
+
+### 4.1 SC13 adapter status
+
+The eight cloud VM adapters that consume the image catalog defined
+above shipped in SC13 (commits in this branch's history; the work
+landed under the `feat(ah-cloud-vm)` series). Each adapter implements
+the `VmOrchestrator` trait and the cloud-specific extension
+`CloudOrchestrator` from `crates/ah-cloud-vm/`. The image-lookup
+column above is the contract the adapter follows at `provision`
+time; the actual image-publishing pipeline (Packer templates, per-
+cloud upload scripts in `metacraft/ah-vm-image-templates/`) is still
+the Phase-2 CV15 deliverable.
+
+| Cloud                 | Adapter source                           | `VmOrchestrator::id` | Status             |
+| --------------------- | ---------------------------------------- | -------------------- | ------------------ |
+| AWS                   | `crates/ah-cloud-vm/src/aws.rs`          | `aws-ec2`            | **shipped (SC13)** |
+| GCP                   | `crates/ah-cloud-vm/src/gcp.rs`          | `gcp-compute`        | **shipped (SC13)** |
+| Azure                 | `crates/ah-cloud-vm/src/azure.rs`        | `azure-vm`           | **shipped (SC13)** |
+| Oracle (OCI)          | `crates/ah-cloud-vm/src/oci.rs`          | `oci-compute`        | **shipped (SC13)** |
+| Hetzner               | `crates/ah-cloud-vm/src/hetzner.rs`      | `hetzner-cloud`      | **shipped (SC13)** |
+| OVH                   | `crates/ah-cloud-vm/src/ovh.rs`          | `ovh-cloud`          | **shipped (SC13)** |
+| DigitalOcean          | `crates/ah-cloud-vm/src/digitalocean.rs` | `digitalocean`       | **shipped (SC13)** |
+| OpenStack             | `crates/ah-cloud-vm/src/openstack.rs`    | `openstack`          | **shipped (SC13)** |
+| Kubernetes (Pod)      | `crates/ah-cloud-vm/src/kubernetes.rs`   | `kube-pod`           | **shipped (SC14)** |
+| Kubernetes (KubeVirt) | `crates/ah-cloud-vm/src/kubevirt.rs`     | `kubevirt`           | **shipped (SC14)** |
+| Nomad                 | `crates/ah-cloud-vm/src/nomad.rs`        | `nomad-job`          | **shipped (SC14)** |
+
+Each shipped adapter:
+
+- Renders the BI1 `BootstrapPayload` into the platform's natural
+  carrier (UserData for AWS / GCP / Azure / OCI / Hetzner / OVH / DO
+  / OpenStack) via `ah_cloud_vm::carrier::choose_carrier`.
+- Wires `VmOrchestrator::create_vm` to the cloud SDK's
+  `RunInstances`-equivalent.
+- Supports `VmOrchestrator::start_vm` / `stop_vm` / `delete_vm` /
+  `get_vm` / `list_vms`.
+- Implements `CloudOrchestrator::create_vm_with_bootstrap` for
+  explicit bootstrap injection at create time.
+- Carries an in-process `MockServer`-based integration test suite
+  that verifies the BI1 wire shape (utf-8 cloud-init or
+  base64-encoded per the BI1 spec) and the per-cloud lifecycle
+  dispatch.
+
+Live-cloud round-trip tests against real AWS / GCP / Azure / OCI /
+Hetzner / DO / OVH accounts are gated behind per-cloud
+`live-<cloud>` cargo features and remain out of scope. The
+**equivalent end-to-end validation** for SC13 + SC14 ships as the
+[SC15 NixOS-in-Incus harness](SC15-NixOS-Incus-E2E.md)
+(`tests/sc15-incus/`): each public-cloud
+adapter is driven against a wiremock instance running inside the
+`mock-cloud` NixOS container, and the SC14 K8s + Nomad adapters
+are driven against real k3s (+ KubeVirt operator) and a real
+single-server Nomad cluster, also running as NixOS containers.
+
+The GCP and Azure IID enrollment paths shipped alongside the
+adapters (commit `feat(ah-cloud-vm,ah-rest-server): GCP + Azure
+adapters + IID handlers`); the server-side `EnrollmentService` now
+carries `gcp_iid_verifier` and `azure_iid_verifier` `Arc<>`s in
+addition to `aws_iid_verifier`. The `iid_oci`,
+`k8s_projected_token`, and `nomad_workload_identity` methods still
+return `501 method_not_supported`; SC14 ships the K8s/KubeVirt/Nomad
+**create-VM** path via static bearer tokens (`KUBE_TOKEN`,
+`NOMAD_TOKEN`) while server-side IID verification for the workload
+identities those clusters mint is deferred to a follow-up CV
+milestone — the bootstrap carrier path is decoupled from the
+enrollment verifier, so the adapters work today against any
+cluster that accepts the bearer token configured on the host.
+
+### 4.2 SC14 adapter status
+
+SC14 adds three orchestrator backends that live next to the eight
+SC13 cloud adapters. Two of them target Kubernetes:
+
+- **`kube-pod`** (`crates/ah-cloud-vm/src/kubernetes.rs`) — posts
+  a plain `Pod` whose init container runs
+  `ah server bootstrap-from-carrier`, reading the BI1 payload from
+  a `Secret` mounted as the `AH_BOOTSTRAP_PAYLOAD_BASE64` env var
+  (same env carrier as the SC10 devcontainer path). This is the
+  cluster-native equivalent of running a devcontainer in a single
+  pod, useful for SC10-style workloads that don't need a true VM.
+- **`kubevirt`** (`crates/ah-cloud-vm/src/kubevirt.rs`) — posts a
+  `VirtualMachineInstance` under `apis/kubevirt.io/v1`. The
+  bootstrap `Secret` is referenced via `cloudInitNoCloud.userDataSecretRef`,
+  the canonical KubeVirt cloud-init wire. The container disk image
+  is the same `ghcr.io/agent-harbor/cloud-vm-base-<arch>` OCI
+  artifact §4 documents for Kubernetes. This path produces a true
+  KVM-backed VM, and is the one needed for trace-recording workloads.
+- **`nomad-job`** (`crates/ah-cloud-vm/src/nomad.rs`) — registers
+  a Nomad job whose Template stanza ships
+  `AH_BOOTSTRAP_PAYLOAD_BASE64` into the task environment. The
+  `docker`, `qemu`, and `raw_exec` drivers are dispatched by
+  `NOMAD_DRIVER`.
+
+Each SC14 adapter is exercised by the same in-process
+`MockServer`-driven unit tests pattern the SC13 adapters use, plus
+`crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs` for an
+end-to-end shape verification at the CLI integration boundary.
+
+Live-cluster round-trip tests (real k3s + KubeVirt; real Nomad
+agent) land in the [SC15 NixOS-in-Incus harness](SC15-NixOS-Incus-E2E.md).
 
 ## 5. The `build_image` op contract
 

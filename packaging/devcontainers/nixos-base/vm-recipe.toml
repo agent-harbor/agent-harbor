@@ -1,0 +1,51 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC28 — Layer-2 Family A recipe: `agent-harbor-nixos-devcontainer-base`.
+#
+# Consumed by `ah vm build --recipe packaging/devcontainers/nixos-base/vm-recipe.toml`.
+# Unlike the SC11 hybrid (`nix-on-ubuntu-base`), the body of this image
+# is NOT a Dockerfile — it is the flake's `ah-devcontainer-nixos-base`
+# output. The recipe's stage is a thin probe that confirms the operator
+# already loaded the flake-built image into the local docker daemon.
+#
+# See:
+#   - packaging/devcontainers/nixos-base/README.md (build instructions).
+#   - nix/sc28-devcontainer-images.nix (flake glue).
+#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"
+#     (SC28 two-flavour split).
+
+[recipe]
+name = "agent-harbor-nixos-devcontainer-base"
+description = "Layer-2 SC28 Family A: NixOS-based devcontainer Layer-2 base produced by `nix build .#ah-devcontainer-nixos-base`"
+output_image_pattern = "agent-harbor-nixos-devcontainer-base"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-nixos-devcontainer-base:latest"
+family = "linux-nixos-24.11"
+# SC27 added the `flavor` field to express which Layer-2 base flavor
+# the project image derives from. For the Family A devcontainer base
+# itself, `flavor = "nixos"` is self-referential: this recipe IS the
+# nixos-flavor Layer-2 base.
+flavor = "nixos"
+
+# Stage 1 — sanity probe. The recipe driver's devcontainer path takes
+# this as a docker exec against the image (which must have been built
+# beforehand via `nix build .#ah-devcontainer-nixos-base &&
+# docker load < result`). Failure here means the image was not loaded.
+[[stage]]
+name = "probe-nixos-base-loaded"
+script = "scripts/probe.sh"
+user = "agent"
+timeout_secs = 60
+
+cache_key_inputs = ["Dockerfile", "scripts/probe.sh", "scripts/build.sh"]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 10

@@ -4,11 +4,31 @@
 ---
 
 title: Cloud-VM-Adapters — Implementation status
-last_updated: 2026-06-10
+last_updated: 2026-06-15
 
 ---
 
 **Phase 1 (CV1-CV12) complete as of 2026-06-10.** Aggregate: 12 research docs in specs/Research/Cloud-VM-\*.md totalling ~46k words. Protocol-design items: 55 (5 CV1 AWS, 5 GCP, 5 AZ, 5 OCI, 3 HC, 5 OVH, 6 DO, 9 KS, 7 NM, 5 OS). Mocking strategies per cloud + Incus harness per local cloud established. Phase 2 (CV13-CV15 design) ready to start.
+
+**SC13-SC15 (implementation + validation) complete as of 2026-06-15.** SC13 shipped the eight public-cloud adapters under `crates/ah-cloud-vm/src/{aws,gcp,azure,oci,hetzner,ovh,digitalocean,openstack}.rs`. SC14 shipped the three cluster adapters under `crates/ah-cloud-vm/src/{kubernetes,kubevirt,nomad}.rs`. [SC15](SC15-NixOS-Incus-E2E.md) ships the validation harness under `tests/sc15-incus/` — a NixOS-in-Incus cluster on a Linux host that drives each adapter end-to-end via real HTTP (wiremock for the public clouds; real k3s + KubeVirt for the K8s lanes; real Nomad agent for the Nomad lane). What SC15 verifies per cloud:
+
+| Adapter         | SC13/SC14 in-process tests (MockServer) | SC15 cluster scenario              | Notes                                            |
+| --------------- | --------------------------------------- | ---------------------------------- | ------------------------------------------------ |
+| `aws-ec2`       | ✔ shipped                              | `aws-mock` (wiremock)              | Tests the BI1 base64 UserData wire.              |
+| `gcp-compute`   | ✔ shipped                              | `gcp-mock` (wiremock)              | + exercises GCP IID enrollment server-side.      |
+| `azure-vm`      | ✔ shipped                              | (planned — `azure-mock`)           | Following the same pattern.                      |
+| `oci-compute`   | ✔ shipped                              | (planned — `oci-mock`)             | Following the same pattern.                      |
+| `hetzner-cloud` | ✔ shipped                              | `hetzner-mock` (wiremock)          | Shortest cloud API; fast smoke.                  |
+| `digitalocean`  | ✔ shipped                              | (planned — `do-mock`)              | Following the same pattern.                      |
+| `ovh-cloud`     | ✔ shipped                              | (planned — `ovh-mock`)             | Triple-auth REST.                                |
+| `openstack`     | ✔ shipped                              | (planned — `openstack-devstack`)   | Real DevStack-in-Incus per CV12 §10; slow.       |
+| `kube-pod`      | ✔ shipped                              | `k8s-real-k3s` (**real cluster**)  | env carrier round-trips via real init container. |
+| `kubevirt`      | ✔ shipped                              | `kubevirt-real` (**real cluster**) | cloudInitNoCloud secret → real VMI.              |
+| `nomad-job`     | ✔ shipped                              | `nomad-real` (**real cluster**)    | Template stanza → real Nomad job.                |
+
+Live-cloud (real AWS / GCP / etc. accounts) smoke tests still live behind the per-cloud `live-<cloud>` cargo features and are out of scope on the macOS dev host. The wiremock + real-cluster path closes the validation loop without paid cloud accounts.
+
+→ See [Linux-Build-Host-Required-Work.md §6](Linux-Build-Host-Required-Work.md) for the per-adapter credentials + smoke-test commands the live cloud lane needs, and [§7](Linux-Build-Host-Required-Work.md) for the SC14 K8s/Nomad live cluster checks beyond the SC15 harness.
 
 Status of each milestone defined in
 [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md). Implementation agents

@@ -156,12 +156,16 @@ test.describe('Draft Save Status Algorithm', () => {
     await expect(newTextarea).toHaveValue('Test content for consistency');
   });
 
-  test('should show save status with proper ARIA attributes', async ({ page }) => {
-    await page.goto(baseURL);
-    await page.waitForSelector('[data-testid="draft-task-card"]');
+  test(
+    'should show save status with proper ARIA attributes',
+    { tag: '@accessibility' },
+    async ({ page }) => {
+      await page.goto(baseURL);
+      await page.waitForSelector('[data-testid="draft-task-card"]');
 
-    const saveStatus = page.locator('[aria-label*="Save status"]').first();
-    await expect(saveStatus).toHaveAttribute('role', 'status');
-    await expect(saveStatus).toHaveAttribute('aria-live', 'polite');
-  });
+      const saveStatus = page.locator('[aria-label*="Save status"]').first();
+      await expect(saveStatus).toHaveAttribute('role', 'status');
+      await expect(saveStatus).toHaveAttribute('aria-live', 'polite');
+    },
+  );
 });

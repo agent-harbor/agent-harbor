@@ -855,39 +855,10 @@ describe('M12: E2E Scenario Tests', () => {
     });
   });
 
-  describe('HTTP Integration (Preparatory Tests)', () => {
-    it.skip('test_http_rust_mock_server_integration', async () => {
-      // VERIFICATION: test_http_rust_mock_server_integration
-      // Tests real HTTP communication with Rust mock-server
-      // SKIPPED: Requires Rust mock-agent binary to be built
-
-      // This test would spawn the Rust mock-agent process and make real HTTP requests
-      // See webui/app/src/test/mock-agent.ts for spawn utilities
-      // Skipped because it requires optional Rust binary dependency
-
-      expect(true).toBe(true);
-    });
-
-    it.skip('test_http_sse_via_rust_mock_server', async () => {
-      // VERIFICATION: test_http_sse_via_rust_mock_server
-      // Tests SSE streaming via Rust mock-server
-      // SKIPPED: Requires Rust mock-agent binary to be built
-
-      // This test would connect to real SSE endpoint from Rust mock-agent
-      // Skipped because it requires optional Rust binary dependency
-
-      expect(true).toBe(true);
-    });
-
-    it.skip('test_http_task_creation_via_rust_mock_server', async () => {
-      // VERIFICATION: test_http_task_creation_via_rust_mock_server
-      // Tests task creation via Rust mock-server HTTP
-      // SKIPPED: Requires Rust mock-agent binary to be built
-
-      // This test would make real HTTP POST request to create task
-      // Skipped because it requires optional Rust binary dependency
-
-      expect(true).toBe(true);
-    });
-  });
+  // The HTTP Integration block that used to live here described
+  // tests against an "HTTP mode" of the Rust mock-agent that does
+  // not exist — the agent's contract is ACP-over-stdio only. Those
+  // three placeholder cases were removed when we accepted the
+  // contract; HTTP-level scenarios run through webui/mock-server
+  // via the Playwright E2E suite (webui/e2e-tests/) instead.
 });

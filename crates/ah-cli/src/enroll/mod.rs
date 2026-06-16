@@ -66,7 +66,7 @@ pub struct EnrollArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum EnrollCommands {
     /// Add or update an enrollment row in enrollments.toml.
-    Install(InstallArgs),
+    Install(Box<InstallArgs>),
     /// Print one row per enrollment with status + last connect.
     List,
     /// Detailed status for one or all enrollments.
@@ -105,6 +105,31 @@ pub struct InstallArgs {
 
     #[arg(long = "identity-key")]
     pub identity_key: Option<PathBuf>,
+
+    /// SC20: Vault server URL for `--identity-provider vault`.
+    /// Example: `https://vault.example.com`.
+    #[arg(long = "identity-vault-addr")]
+    pub identity_vault_addr: Option<String>,
+
+    /// SC20: Vault PKI mount path. Defaults to `pki` when unset.
+    #[arg(long = "identity-vault-mount")]
+    pub identity_vault_mount: Option<String>,
+
+    /// SC20: Vault PKI role name passed to `pki/issue/<role>`.
+    #[arg(long = "identity-vault-role")]
+    pub identity_vault_role: Option<String>,
+
+    /// SC20: Vault auth token. Prefer AppRole / Kubernetes auth in
+    /// production; the production connector will accept those in a
+    /// follow-up.
+    #[arg(long = "identity-vault-token")]
+    pub identity_vault_token: Option<String>,
+
+    /// SC20: shell-style command line for `--identity-provider exec`.
+    /// The command must emit PEM blocks (cert chain, key, CA roots)
+    /// on stdout.
+    #[arg(long = "identity-exec-command")]
+    pub identity_exec_command: Option<String>,
 
     /// Mark this enrollment as the default for local sessions.
     #[arg(long)]
@@ -175,7 +200,7 @@ impl EnrollArgs {
         .context("resolve enrollment-daemon paths")?;
 
         match self.command {
-            EnrollCommands::Install(args) => run_install(&paths, args).await,
+            EnrollCommands::Install(args) => run_install(&paths, *args).await,
             EnrollCommands::List => run_list(&paths).await,
             EnrollCommands::Status(args) => run_status(&paths, args).await,
             EnrollCommands::Pause(args) => run_pause(&paths, args).await,
@@ -201,6 +226,11 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         identity_spiffe_socket: args.identity_spiffe_socket.clone(),
         identity_cert: args.identity_cert.clone(),
         identity_key: args.identity_key.clone(),
+        identity_vault_addr: args.identity_vault_addr.clone(),
+        identity_vault_mount: args.identity_vault_mount.clone(),
+        identity_vault_role: args.identity_vault_role.clone(),
+        identity_vault_token: args.identity_vault_token.clone(),
+        identity_exec_command: args.identity_exec_command.clone(),
         bootstrap_source: None,
         state: EnrollmentState::Active,
     };

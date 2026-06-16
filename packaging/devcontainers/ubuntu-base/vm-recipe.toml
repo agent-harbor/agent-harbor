@@ -1,0 +1,53 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC28 — Layer-2 Family B recipe: `agent-harbor-ubuntu-devcontainer-base`.
+#
+# Consumed by `ah vm build --recipe packaging/devcontainers/ubuntu-base/vm-recipe.toml`.
+# The body of this image is the sibling Dockerfile (recipe driver reads it
+# as the canonical build body when present). The stage is a thin probe.
+#
+# See:
+#   - packaging/devcontainers/ubuntu-base/Dockerfile (canonical body).
+#   - packaging/devcontainers/ubuntu-base/README.md (build instructions).
+#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"
+#     (SC28 two-flavour split).
+
+[recipe]
+name = "agent-harbor-ubuntu-devcontainer-base"
+description = "Layer-2 SC28 Family B: Ubuntu 24.04 + static-musl ah (from apt.agent-harbor.com via install.sh --native)"
+output_image_pattern = "agent-harbor-ubuntu-devcontainer-base"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+image = "mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04"
+family = "linux-ubuntu-24.04"
+# SC27 added the `flavor` field; this Layer-2 base IS the ubuntu flavor.
+flavor = "ubuntu"
+
+# Stage 1 — sanity probe. The recipe driver's devcontainer path treats this
+# as a RUN block on top of an image that ALREADY embeds the body of
+# `Dockerfile` (the driver reads the sibling Dockerfile as the canonical
+# body when present).
+[[stage]]
+name = "probe-ubuntu-base-installed"
+script = "scripts/probe.sh"
+user = "agent"
+timeout_secs = 60
+
+cache_key_inputs = [
+  "Dockerfile",
+  "scripts/probe.sh",
+  "scripts/build.sh",
+  "scripts/install-ah-mitm-ca.sh",
+  "scripts/install-ah-trace-shim.sh",
+  "scripts/ah-container-entrypoint.sh",
+]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 10

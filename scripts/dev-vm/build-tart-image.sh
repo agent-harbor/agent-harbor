@@ -48,6 +48,21 @@ readonly DEFAULT_BOOTSTRAP_PLIST="${BOOTSTRAP_PLIST_PATH:-./packaging/macos/com.
 readonly DEFAULT_ENROLLMENT_PLIST_NEW="${ENROLLMENT_PLIST_PATH:-./scripts/dev-vm/install-ah-enrollment-daemon.plist}"
 readonly DEFAULT_BI4_GUARD_BIN="${BI4_GUARD_BIN:-./target/release/ah-image-credential-guard}"
 
+# SC17: optional pre-built trace-shim dylib + optional pre-existing MITM
+# dev CA cert. When TRACE_SHIM is empty the in-VM recorder falls back to
+# PTY-only recording. When MITM_CA_CERT is empty the script generates a
+# placeholder CA on the host so the trust store install step still has
+# a cert to import.
+readonly DEFAULT_TRACE_SHIM="${TRACE_SHIM_PATH:-./target/release/libah_command_trace_shim.dylib}"
+readonly DEFAULT_MITM_CA_CERT="${MITM_CA_CERT_PATH:-}"
+
+# SC31: optional pre-built `agentfs-daemon` binary baked at
+# /usr/local/bin/agentfs-daemon. When present, the Tart base ships
+# the same in-VM AgentFS control-plane the Linux SC27/SC28 bases
+# install so a macOS guest running `ah server enrollment-agent` can
+# back its sessions with copy-on-write AgentFS branches.
+readonly DEFAULT_AGENTFS_DAEMON="${AGENTFS_DAEMON_PATH:-./target/release/agentfs-daemon}"
+
 DRY_RUN=0
 BASE_IMAGE="${DEFAULT_BASE_IMAGE}"
 TARGET_IMAGE="${DEFAULT_TARGET_IMAGE}"
@@ -55,6 +70,9 @@ AH_BINARY="${DEFAULT_AH_BINARY}"
 BOOTSTRAP_PLIST="${DEFAULT_BOOTSTRAP_PLIST}"
 ENROLLMENT_PLIST="${DEFAULT_ENROLLMENT_PLIST_NEW}"
 BI4_GUARD="${DEFAULT_BI4_GUARD_BIN}"
+TRACE_SHIM="${DEFAULT_TRACE_SHIM}"
+MITM_CA_CERT="${DEFAULT_MITM_CA_CERT}"
+AGENTFS_DAEMON="${DEFAULT_AGENTFS_DAEMON}"
 
 usage() {
   cat <<EOF
@@ -74,6 +92,22 @@ Options:
                                 (default: ${DEFAULT_ENROLLMENT_PLIST_NEW}).
   --bi4-guard PATH              ah-image-credential-guard binary
                                 (default: ${DEFAULT_BI4_GUARD_BIN}).
+  --trace-shim PATH             SC17: command-trace shim dylib to bake at
+                                /usr/local/lib/ah-trace-shim.dylib.
+                                If the file does not exist the step is
+                                skipped and the in-VM recorder degrades
+                                to PTY-only recording.
+                                (default: ${DEFAULT_TRACE_SHIM})
+  --mitm-ca-cert PATH           SC17: MITM dev CA PEM to bake into the
+                                guest trust store. When omitted, the
+                                script generates a placeholder CA on the
+                                host (private key discarded).
+  --agentfs-daemon PATH         SC31: agentfs-daemon binary to bake at
+                                /usr/local/bin/agentfs-daemon. When
+                                omitted (or missing) the in-VM
+                                InVmLocalServices falls back to the
+                                git-backed branch path.
+                                (default: ${DEFAULT_AGENTFS_DAEMON})
   -h, --help                    Show this message.
 EOF
 }
@@ -106,6 +140,18 @@ while [[ $# -gt 0 ]]; do
     ;;
   --bi4-guard)
     BI4_GUARD="$2"
+    shift 2
+    ;;
+  --trace-shim)
+    TRACE_SHIM="$2"
+    shift 2
+    ;;
+  --mitm-ca-cert)
+    MITM_CA_CERT="$2"
+    shift 2
+    ;;
+  --agentfs-daemon)
+    AGENTFS_DAEMON="$2"
     shift 2
     ;;
   -h | --help)
@@ -277,6 +323,119 @@ main() {
     /usr/local/bin/ah --version
   '"
 
+  # ─── SC17: bake MITM dev CA + command-trace shim into the image ───────────
+  # See specs/Public/SC8-In-VM-Recording.md §"Failure modes & gaps" for
+  # the design rationale (mirrors the Linux nix-base install-ah-mitm-ca.sh
+  # + install-ah-trace-shim.sh stages but uses macOS-native tools).
+  log_step "SC17: bake MITM dev CA + trace shim"
+  mitm_ca_local=""
+  if [[ -n "${MITM_CA_CERT}" && -f "${MITM_CA_CERT}" ]]; then
+    log_step "  using operator-provided CA cert at ${MITM_CA_CERT}"
+    mitm_ca_local="${MITM_CA_CERT}"
+  else
+    log_step "  generating placeholder MITM dev CA (private key discarded)"
+    openssl req -x509 -nodes -newkey rsa:4096 \
+      -keyout "${tmp}/ah-mitm-dev.key" \
+      -out "${tmp}/ah-mitm-dev.crt" \
+      -days 3650 \
+      -subj "/CN=Agent Harbor MITM Dev CA (placeholder; per-session key)" \
+      >/dev/null 2>&1
+    # Discard the placeholder private key — the running recorder mints
+    # a fresh CA key per session and never reads this one. Belt-and-
+    # braces: shred + rm.
+    if command -v shred >/dev/null 2>&1; then
+      shred -u "${tmp}/ah-mitm-dev.key" 2>/dev/null || rm -f "${tmp}/ah-mitm-dev.key"
+    else
+      rm -f "${tmp}/ah-mitm-dev.key"
+    fi
+    mitm_ca_local="${tmp}/ah-mitm-dev.crt"
+  fi
+  sshpass -p admin scp "${SSH_OPTS[@]}" "${mitm_ca_local}" "admin@${ip}:/tmp/ah-mitm-dev.crt"
+  sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+    set -e
+    mkdir -p /usr/local/share/ah-mitm /etc/ssl/certs
+    install -m 0644 /tmp/ah-mitm-dev.crt /usr/local/share/ah-mitm/ca.pem
+    # macOS keychain trust: add to System.keychain as a root CA. This is
+    # what curl/openssl/Node/Python/Rust rustls-native-certs all consult
+    # by default. Per-session keys still cannot forge traffic since the
+    # private key never leaves the running recorder process.
+    security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /tmp/ah-mitm-dev.crt || true
+    # Also write the fingerprint marker the recorder probes at startup.
+    openssl x509 -in /usr/local/share/ah-mitm/ca.pem -noout -fingerprint -sha256 \
+      | awk -F= "{print \$2}" \
+      | tr -d ":" \
+      | tr "[:upper:]" "[:lower:]" \
+      > /usr/local/share/ah-mitm/ca.fingerprint
+  '"
+
+  if [[ -f "${TRACE_SHIM}" ]]; then
+    log_step "  installing trace shim from ${TRACE_SHIM} → /usr/local/lib/ah-trace-shim.dylib"
+    sshpass -p admin scp "${SSH_OPTS[@]}" "${TRACE_SHIM}" "admin@${ip}:/tmp/ah-trace-shim.dylib"
+    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+      set -e
+      install -m 0644 /tmp/ah-trace-shim.dylib /usr/local/lib/ah-trace-shim.dylib
+      rm -f /usr/local/share/ah-mitm/SHIM_MISSING
+    '"
+  else
+    log_step "  trace shim not built at ${TRACE_SHIM}; recorder will run PTY-only"
+    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+      mkdir -p /usr/local/share/ah-mitm
+      cat > /usr/local/share/ah-mitm/SHIM_MISSING <<EOF
+The command-trace shim dylib was not provided at image build time.
+Rebuild with --trace-shim /path/to/libah_command_trace_shim.dylib to
+enable shim-based command tracing in the in-VM recorder.
+EOF
+    '"
+  fi
+
+  # ─── SC31: bake the in-VM AgentFS control-plane daemon ────────────────────
+  # When present, install agentfs-daemon at /usr/local/bin/agentfs-daemon
+  # and install a LaunchDaemon plist that binds it at boot on
+  # /var/lib/agentfs-daemon/agentfs.sock. Matching the Linux bases'
+  # systemd unit so the in-VM `InVmLocalServices::execute_agent` finds
+  # the socket via $AGENTFS_INTERPOSE_SOCKET without out-of-band config.
+  # The Tart base already has the FSKit extension installed for host-side
+  # AgentFS use; this step adds the in-VM daemon binary so an in-VM
+  # session can run under a CoW branch.
+  if [[ -f "${AGENTFS_DAEMON}" ]]; then
+    log_step "SC31: installing agentfs-daemon from ${AGENTFS_DAEMON} → /usr/local/bin/agentfs-daemon"
+    sshpass -p admin scp "${SSH_OPTS[@]}" "${AGENTFS_DAEMON}" "admin@${ip}:/tmp/agentfs-daemon"
+    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+      set -e
+      install -m 0755 /tmp/agentfs-daemon /usr/local/bin/agentfs-daemon
+      mkdir -p /var/lib/agentfs-daemon/backstore
+      cat > /Library/LaunchDaemons/com.agent-harbor.agentfs-daemon.plist <<PLIST
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key><string>com.agent-harbor.agentfs-daemon</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/agentfs-daemon</string>
+    <string>/var/lib/agentfs-daemon/agentfs.sock</string>
+    <string>--backstore-mode</string>
+    <string>HostFs</string>
+    <string>--backstore-root</string>
+    <string>/var/lib/agentfs-daemon/backstore</string>
+  </array>
+  <key>StandardOutPath</key><string>/var/log/agentfs-daemon.log</string>
+  <key>StandardErrorPath</key><string>/var/log/agentfs-daemon.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key><string>info</string>
+  </dict>
+</dict>
+</plist>
+PLIST
+      launchctl load -w /Library/LaunchDaemons/com.agent-harbor.agentfs-daemon.plist || true
+    '"
+  else
+    log_step "SC31: agentfs-daemon not built at ${AGENTFS_DAEMON}; in-VM AgentFS path will fall back to git-backed branches"
+  fi
+
   log_step "create ah-enroll system user + M11 groups via dscl (idempotent)"
   # sysadminctl is the macOS-recommended path for system accounts; it
   # creates record + UniqueID + PrimaryGroupID atomically. dscl -create
@@ -299,6 +458,24 @@ main() {
     if ! /usr/bin/dscl . -read /Users/ah-enroll UniqueID >/dev/null 2>&1; then
       /usr/sbin/sysadminctl -addUser ah-enroll -fullName \"AH Enrollment Daemon\" -UID 602 -GID 602 -shell /usr/bin/false -home /var/empty
     fi
+    # SC21 E1+E2: create the unprivileged \`agent\` user that the
+    # in-VM \`ah server drop-privs-exec\` wrapper drops to before
+    # spawning the agent CLI (codex, claude, …). HOME=/Users/agent
+    # so codex's \`\$HOME/.codex/state_5.sqlite\` init lands on a
+    # writable filesystem instead of \`/var/empty\` (the ah-enroll
+    # default that triggers EACCES).
+    if ! /usr/bin/dscl . -read /Groups/agent PrimaryGroupID >/dev/null 2>&1; then
+      /usr/bin/dscl . -create /Groups/agent
+      /usr/bin/dscl . -create /Groups/agent PrimaryGroupID 605
+      /usr/bin/dscl . -create /Groups/agent Password \\*
+      /usr/bin/dscl . -create /Groups/agent RealName \"Agent Harbor agent user\"
+    fi
+    if ! /usr/bin/dscl . -read /Users/agent UniqueID >/dev/null 2>&1; then
+      /usr/sbin/sysadminctl -addUser agent -fullName \"Agent Harbor agent\" -UID 605 -GID 605 -shell /bin/sh -home /Users/agent
+      /bin/mkdir -p /Users/agent
+      /usr/sbin/chown -R agent:agent /Users/agent
+      /bin/chmod 0755 /Users/agent
+    fi
     # Daemon runs as ah-enroll; must be a member of the admin + client
     # groups so it can chgrp its sockets to those gids (M11 §2.3.1).
     # $(dseditgroup -o edit -a USER -t user GROUP) writes both
@@ -311,6 +488,7 @@ main() {
     set -e
     /usr/bin/dscl . -read /Users/ah-enroll UniqueID
     /usr/bin/dscl . -read /Groups/ah-enroll PrimaryGroupID
+    /usr/bin/dscl . -read /Users/agent UniqueID
   '"
 
   # launchctl matches by Label inside the plist, so the install path

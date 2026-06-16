@@ -89,11 +89,30 @@ print(total)
 
 # ah_phase_begin <name>
 # Records the start time of a phase and emits the AH_BENCH_PHASE_START marker.
+#
+# Defensive: if a phase is already active when we're called, do NOT reset
+# `_ah_bench_phase_start_ns`. The bench-chromium.sh run on Windows has been
+# observed to produce a spurious second AH_BENCH_PHASE_START emit during
+# fetch (suspected Cygwin pipe / EXIT-trap interaction across the fetch.bat
+# child process). Resetting start_ns there would clamp the phase's elapsed
+# time to a few seconds and mask the real fetch cost. Preserving the
+# original start_ns keeps the timing honest even under that anomaly. If
+# the second call IS for a different phase, we close the open one first so
+# the harness sees a clean END/START pair instead of a stray ER marker.
 ah_phase_begin() {
-  _ah_bench_phase_name="${AH_BENCH_PHASE_PREFIX}${1}"
+  local label="${AH_BENCH_PHASE_PREFIX}${1}"
+  if [ -n "$_ah_bench_phase_name" ]; then
+    if [ "$_ah_bench_phase_name" = "$label" ]; then
+      printf 'AH_BENCH_PHASE_START=%s\n' "$label"
+      printf '\n=== phase: %s (already active — re-emit only) ===\n' "$label" >&2
+      return 0
+    fi
+    ah_phase_end || true
+  fi
+  _ah_bench_phase_name="$label"
   _ah_bench_phase_start_ns=$(_ah_bench_now_ns)
-  printf 'AH_BENCH_PHASE_START=%s\n' "$_ah_bench_phase_name"
-  printf '\n=== phase: %s ===\n' "$_ah_bench_phase_name" >&2
+  printf 'AH_BENCH_PHASE_START=%s\n' "$label"
+  printf '\n=== phase: %s ===\n' "$label" >&2
 }
 
 # ah_phase_end

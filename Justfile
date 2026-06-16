@@ -24,6 +24,19 @@ REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 PRECOMMIT_CMD := if os_family() == "windows" { "prek" } else { "pre-commit" }
 PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
 
+# Per-platform AgentFS provider list passed to `bench/ah_bench.py --fs`.
+# The CLI flag accepts both the canonical `agentfs-fuse` cross-platform
+# name and the `agentfs-winfsp` Windows-friendly alias (see
+# `ah agent sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
+# decoder).  We emit the Windows alias on Windows so bench reports
+# name the transport users actually see (WinFSP), and the canonical
+# kernel-mount name everywhere else.
+BENCH_FS_PROVIDERS := if os_family() == "windows" {
+  "disable,agentfs-winfsp,agentfs-interpose"
+} else {
+  "disable,agentfs-fuse,agentfs-interpose"
+}
+
 # macOS Code Signing Variables
 # ----------------------------
 # Sourced from ~/.config/agent-harbor-dev/env or .env (project-local).
@@ -5776,7 +5789,7 @@ bench-chromium *args:
       --projects chromium-build \
       --run-script bench/scripts/builtin/bench-chromium.sh \
       --sandbox both \
-      --fs disable,agentfs,agentfs-interpose \
+      --fs {{ BENCH_FS_PROVIDERS }} \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-chromium.json \
@@ -5784,9 +5797,48 @@ bench-chromium *args:
       --html bench-chromium.html \
       {{args}}
 
+# Most-ambitious Chromium benchmark: build the shipping browser plus the
+# install / automation / headless variants from one pristine source tree.
+# Phases: depot_tools-bootstrap, fetch (--no-history), runhooks, gn-gen,
+# then one build-<target> phase per target — currently:
+#   build-chrome, build-content_shell, build-mini_installer, build-chromedriver.
+# Expect 2–5 hours per cold cell on a fast multicore plus 80–150 GB of
+# disk per worktree. Override the target list via
+# AH_BENCH_CHROMIUM_TARGETS=<comma,separated,targets>. Use
+# AH_BENCH_CHROMIUM_OUT_ARGS to retune gn args.
+bench-chromium-multi *args:
+    python3 bench/ah_bench.py \
+      --projects chromium-multi-target \
+      --run-script bench/scripts/builtin/bench-chromium.sh \
+      --sandbox both \
+      --fs {{ BENCH_FS_PROVIDERS }} \
+      --snapshot-modes none,taken \
+      --warmup-level none \
+      --output bench-chromium-multi.json \
+      --detailed-output bench-chromium-multi-detailed.json \
+      --html bench-chromium-multi.html \
+      {{args}}
+
 # Run the full built-in benchmark suite sequentially. Each recipe writes
 # its own JSON pair (bench-<name>.json + bench-<name>-detailed.json).
 bench-builtin: bench-nim bench-llvm-subset bench-chromium
+
+# Windows-only: rebase every msys-*.dll in Git Bash so its preferred
+# ImageBase no longer overlaps WinFsp's kernel-side per-IRP allocations.
+# Required once per Git Bash install (re-run after scoop/winget upgrades).
+# MUST be invoked from a fresh cmd.exe with no bash sessions alive;
+# the script will refuse otherwise. See
+# specs/Public/AgentFS/Cygwin-Binary-Rebasing.md for the why.
+[windows]
+winfsp-rebaseall:
+    cmd /c scripts\winfsp-rebaseall.bat
+
+# Windows-only: read the PE ImageBase of the active msys-2.0.dll and
+# report whether it has been moved out of the Cygwin factory range.
+# Cheap, non-destructive, safe to run from inside bash.
+[windows]
+winfsp-rebase-check:
+    bash scripts/winfsp-rebase-check.sh
 
 # Full self-host bench: compile the entire workspace and run all rust tests
 # (`just test-rust`) under vanilla worktree vs. AgentFS-FUSE. The daemon

@@ -376,6 +376,10 @@ impl Server {
             jwt_issuers: config.jwt_issuers.clone(),
             jwt_audiences: config.jwt_audiences.clone(),
         };
+        // SC20 §2.1: emit a startup log line documenting whether
+        // authentication is enabled or whether the server will
+        // silently accept unauthenticated requests.
+        auth_config.log_startup_summary();
 
         // Build tenant middleware config
         let tenant_config = TenantMiddlewareConfig {
@@ -859,6 +863,19 @@ impl Server {
             .route(
                 "/sessions/:id/prompt",
                 post(handlers::sessions::prompt_session),
+            )
+            // SC32 RunningAgent — typed input, model selection, permission responses
+            .route(
+                "/sessions/:id/input",
+                post(handlers::running_agent::post_input),
+            )
+            .route(
+                "/sessions/:id/model",
+                post(handlers::running_agent::post_set_model),
+            )
+            .route(
+                "/sessions/:id/permissions/:req_id",
+                post(handlers::running_agent::post_respond_permission),
             )
             // Logs and events
             .route(

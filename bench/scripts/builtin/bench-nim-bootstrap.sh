@@ -104,13 +104,13 @@ esac
 
 # Windows DIY-toolchain PATH fixup.  env.ps1 / env.sh prepend the full
 # WinLibs MinGW dir to PATH, but `bash -lc` re-init under MSYS/Git Bash
-# moves `$WINDOWS_DIY_INSTALL_ROOT/bin` (the DIY shim dir, which only
+# moves `$AGENT_HARBOR_WINDOWS_DIY_INSTALL_ROOT/bin` (the DIY shim dir, which only
 # contains a one-file `gcc.exe` copy without cc1.exe / lto-plugin.dll)
 # AHEAD of the real MinGW bin dir, so `koch boot`'s linker step fails
 # with `'-fuse-linker-plugin', but liblto_plugin.dll not found`.
 # Re-prepend the real MinGW gcc dir here so it always wins.
 if [ "$is_windows" = "1" ]; then
-  diy_root="${WINDOWS_DIY_INSTALL_ROOT:-/d/blocksense-dev-deps}"
+  diy_root="${AGENT_HARBOR_WINDOWS_DIY_INSTALL_ROOT:-/d/blocksense-dev-deps}"
   if command -v cygpath >/dev/null 2>&1 && [ -d "$diy_root" ]; then
     diy_root="$(cygpath -u "$diy_root" 2>/dev/null || echo "$diy_root")"
   fi

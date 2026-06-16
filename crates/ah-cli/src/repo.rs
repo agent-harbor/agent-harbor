@@ -70,6 +70,17 @@ pub enum RepoCommands {
     /// a `[starting-point]` configuration snippet with the appropriate
     /// build command.
     Init(RepoInitArgs),
+
+    /// SC11 — run the project's `.devcontainer/ah-healthcheck`.
+    ///
+    /// Per `specs/Public/Nix-Devcontainer/Devcontainer-User-Setup.md
+    /// §"Health Check Entrypoint (Contract)"`: if a project ships a
+    /// `.devcontainer/ah-healthcheck` script, this command invokes
+    /// it (preferring `devcontainer exec` when the Dev Containers
+    /// CLI is available; falling back to direct invocation on the
+    /// host). Falls further back to `just health` / `make health`
+    /// when no healthcheck script is present.
+    Check(RepoCheckArgs),
 }
 
 /// Arguments for `ah repo list`
@@ -161,6 +172,129 @@ pub struct RepoInitArgs {
     pub path: Option<String>,
 }
 
+/// Arguments for `ah repo check` (SC11).
+#[derive(Debug, Clone, Args)]
+pub struct RepoCheckArgs {
+    /// Repository path (default: current directory).
+    pub path: Option<String>,
+
+    /// Skip the `devcontainer exec` path and run the healthcheck
+    /// directly on the host (useful when iterating on the script
+    /// without rebuilding the container).
+    #[arg(long)]
+    pub host: bool,
+}
+
+/// SC11 — run `.devcontainer/ah-healthcheck` (or fall back to
+/// `just health` / `make health`) and report the outcome.
+///
+/// Strategy (per Devcontainer-User-Setup.md §"Health Check
+/// Entrypoint (Contract)"):
+///   1. Look for `<repo>/.devcontainer/ah-healthcheck`.
+///   2. If present AND `--host` was passed AND the script is
+///      executable on the host, run it directly.
+///   3. If present AND `devcontainer exec` is available, invoke
+///      `devcontainer exec --workspace-folder <repo> --
+///      .devcontainer/ah-healthcheck --json`.
+///   4. If present AND no devcontainer CLI is available, run the
+///      script directly on the host as a fallback.
+///   5. If absent, try `just health` / `make health` in the repo
+///      root (host-side).
+///
+/// Returns the script's exit code as the function's Ok/Err disposition
+/// (Ok for 0, anyhow::bail for non-zero). The stdout is echoed
+/// verbatim so JSON consumers can parse the structured output.
+pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
+    let repo_path = match &args.path {
+        Some(p) => std::fs::canonicalize(p).with_context(|| format!("resolve repo path: {p}"))?,
+        None => std::env::current_dir().context("get cwd")?,
+    };
+
+    let healthcheck = repo_path.join(".devcontainer").join("ah-healthcheck");
+    let healthcheck_exists = healthcheck.is_file();
+    let dc_cli_available = which::which("devcontainer").is_ok();
+
+    let (cmd_label, output): (String, std::process::Output) = if healthcheck_exists {
+        if args.host || !dc_cli_available {
+            // Direct host invocation. Most useful when iterating on
+            // the script itself (no rebuild required) or when the
+            // devcontainer CLI isn't installed.
+            let mut cmd = std::process::Command::new(&healthcheck);
+            if json {
+                cmd.arg("--json");
+            }
+            cmd.current_dir(&repo_path);
+            (
+                ".devcontainer/ah-healthcheck (host-direct)".to_string(),
+                cmd.output().with_context(|| format!("invoke {}", healthcheck.display()))?,
+            )
+        } else {
+            // Preferred path: devcontainer exec.
+            let mut cmd = std::process::Command::new("devcontainer");
+            cmd.args([
+                "exec",
+                "--workspace-folder",
+                repo_path.to_string_lossy().as_ref(),
+                "--",
+                ".devcontainer/ah-healthcheck",
+            ]);
+            if json {
+                cmd.arg("--json");
+            }
+            (
+                "devcontainer exec -- .devcontainer/ah-healthcheck".to_string(),
+                cmd.output().context("invoke devcontainer exec")?,
+            )
+        }
+    } else {
+        // No healthcheck script — try `just health` / `make health`.
+        let has_just = repo_path.join("Justfile").is_file() || repo_path.join("justfile").is_file();
+        let has_make = repo_path.join("Makefile").is_file() || repo_path.join("makefile").is_file();
+        if has_just && which::which("just").is_ok() {
+            let mut cmd = std::process::Command::new("just");
+            cmd.arg("health").current_dir(&repo_path);
+            (
+                "just health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
+                cmd.output().context("invoke just health")?,
+            )
+        } else if has_make && which::which("make").is_ok() {
+            let mut cmd = std::process::Command::new("make");
+            cmd.arg("health").current_dir(&repo_path);
+            (
+                "make health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
+                cmd.output().context("invoke make health")?,
+            )
+        } else {
+            anyhow::bail!(
+                "no .devcontainer/ah-healthcheck found at {} and no Justfile/Makefile to fall back to",
+                repo_path.display()
+            );
+        }
+    };
+
+    // Echo the script output. We never re-format the JSON because
+    // consumers parse it verbatim.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.is_empty() {
+        print!("{stdout}");
+        if !stdout.ends_with('\n') {
+            println!();
+        }
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "ah repo check failed: {cmd_label} exit {}",
+            output.status.code().unwrap_or(-1)
+        );
+    }
+    Ok(())
+}
+
 /// Detect common build systems and return an appropriate build command.
 ///
 /// Checks for the presence of well-known build system files in the given
@@ -223,6 +357,20 @@ impl RepoInitArgs {
 impl RepoArgs {
     /// Execute the repository command.
     pub async fn run(self, config_path: Option<&str>) -> Result<()> {
+        // SC11: `check` and `init` are pure host-side ops; skip the
+        // database init (which would otherwise require migrations to
+        // succeed). These subcommands don't touch the repository
+        // catalog at all.
+        match &self.command {
+            RepoCommands::Check(args) => {
+                return run_repo_check(args, self.json).await;
+            }
+            RepoCommands::Init(args) => {
+                return args.run().await;
+            }
+            _ => {}
+        }
+
         // Load configuration
         let config_result = crate::config::load_config(None, config_path, None)?;
         let repo_config = config_result
@@ -269,6 +417,9 @@ impl RepoArgs {
             }
             RepoCommands::Init(args) => {
                 args.run().await?;
+            }
+            RepoCommands::Check(args) => {
+                run_repo_check(&args, self.json).await?;
             }
         }
 

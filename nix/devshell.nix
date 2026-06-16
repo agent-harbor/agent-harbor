@@ -222,6 +222,14 @@
           # Seccomp library for sandboxing functionality
           pkgs.libseccomp # Required for seccomp-based sandboxing
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
+          # TPM 2.0 sealing unlock backend (ah-vault `tpm` feature).
+          # tss-esapi-sys links the tss2-sys/tss2-esys system libraries via
+          # pkg-config; the pre-commit `clippy --all-features` hook activates the
+          # `tpm` feature, so these must be present for every Rust commit. swtpm +
+          # tpm2-tools provide a software TPM for the seal/unseal integration test.
+          pkgs.tpm2-tss # tss2-sys.pc / tss2-esys.pc for tss-esapi-sys
+          pkgs.swtpm # software TPM 2.0 for headless seal/unseal tests
+          pkgs.tpm2-tools # tpm2_* CLI utilities for TPM test setup
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
           # Sandbox runtimes for workspace isolation tests
@@ -260,15 +268,22 @@
       # due to macOS security requirements (kext approval in System Settings).
       #
       darwinPackages = pkgs.lib.optionals isDarwin [
-        # Note: We use system-installed Xcode (xcodebuild from /usr/bin/)
-        # rather than a Nix-managed Xcode environment (xcodeenv.composeXcodeWrapper)
-        # because building Xcode/Swift from source is slow and unnecessary.
-        # The DEVELOPER_DIR is explicitly unset in exportDarwinEnvVars to ensure
-        # the system Xcode is used.
+        # Nix-managed Apple SDK 15 (Sequoia). Adding this to the shell
+        # gives `cc -isysroot ...` a working sysroot AND — combined
+        # with the `DEVELOPER_DIR` export in `exportDarwinEnvVars` —
+        # lets `xcrun --sdk macosx --show-sdk-path` succeed without
+        # depending on `/Applications/Xcode.app` being installed.
+        # cc-rs probes xcrun on every build script; without the SDK
+        # being discoverable cargo prints a noisy
+        # "failed running xcrun … to find MacOSX.sdk" warning on
+        # every compilation.  SC23 B4.
+        pkgs.apple-sdk_15
+        # Note: We still rely on system-installed Xcode tooling
+        # (swift, xcodebuild) for the Electron / FSKit signing flow.
+        # The DEVELOPER_DIR export below resolves to the Nix SDK for
+        # `xcrun --sdk macosx --show-sdk-path` while the system tools
+        # remain visible via /usr/bin in PATH.
 
-        # Apple SDK frameworks
-        # pkgs.darwin.apple_sdk.frameworks.CoreFoundation
-        # pkgs.darwin.apple_sdk.frameworks.Security
         # macOS-specific tools
         pkgs.lima # Linux virtual machines on macOS
         # Xcode project generation (uses cached version to avoid building Swift)
@@ -380,15 +395,26 @@
       exportDarwinEnvVars =
         if isDarwin then
           ''
-            # Clean up environment variables that might point to wrong tools
-            unset DEVELOPER_DIR
-            unset SDKROOT
+            # SC23 B4: point `xcrun --sdk macosx` at the Nix-managed
+            # apple-sdk_15 derivation included in darwinPackages.  The
+            # SDK ships with the standard Xcode-style layout
+            # (Platforms/MacOSX.platform/Developer/SDKs/MacOSX*.sdk),
+            # so setting DEVELOPER_DIR to its prefix is enough for
+            # `xcrun` to resolve `--sdk macosx`.  cc-rs uses this on
+            # every build to embed an SDK version into the linked
+            # binary; without it cargo prints "unable to find sdk:
+            # 'macosx'" on every compile and silently falls back to
+            # the unwrapped /Applications/Xcode.app/Contents/Developer
+            # which defeats reproducibility.
+            export DEVELOPER_DIR="${pkgs.apple-sdk_15}"
+            export SDKROOT="${pkgs.apple-sdk_15}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX${pkgs.apple-sdk_15.version}.sdk"
 
-            # Ensure macOS system tools (swift, xcrun, codesign, xcodebuild,
-            # etc.) are available. The devshell uses system-installed Xcode
-            # (see comment in darwinPackages above), but nix-darwin shells
-            # don't include /usr/bin in PATH by default. This is critical
-            # for CI runners where the daemon user has a minimal PATH.
+            # Ensure macOS system tools (swift, codesign, xcodebuild,
+            # etc.) are still available. The devshell uses
+            # system-installed Xcode (see comment in darwinPackages
+            # above), but nix-darwin shells don't include /usr/bin in
+            # PATH by default. This is critical for CI runners where
+            # the daemon user has a minimal PATH.
             if [[ ":$PATH:" != *":/usr/bin:"* ]]; then
               export PATH="$PATH:/usr/bin"
             fi

@@ -404,6 +404,8 @@ pub fn import_branch_archive<R: Read>(
                 materialization_mode: crate::config::MaterializationMode::default(),
                 sealed_from_lower: false,
                 whiteouts: HashSet::new(),
+                workspace_prefix: None,
+                path_policy: None,
             };
             core.branches.lock().unwrap().insert(branch_id, branch);
             branch_id

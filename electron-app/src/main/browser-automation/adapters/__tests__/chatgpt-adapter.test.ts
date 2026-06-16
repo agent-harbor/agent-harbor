@@ -3727,31 +3727,10 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
   });
 });
 
-// ============================================================================
-// Integration Tests for Plus/Pro Features
-// Note: These tests document the expected behavior but are marked as skip
-// since they require actual Plus/Pro subscription
-// ============================================================================
-
-test.describe('ChatGptAdapter - Plus/Pro Feature Integration (skipped)', () => {
-  test.skip('Agent Mode with actual ChatGPT (requires Plus/Pro)', async () => {
-    // This test would verify Agent Mode works with actual ChatGPT
-    // It is skipped because it requires a Plus/Pro subscription
-    // To run this test manually:
-    // 1. Ensure you have a Plus/Pro subscription
-    // 2. Run with the ChatGPT profile logged in
-    // 3. Remove the test.skip annotation
-  });
-
-  test.skip('Deep Research with actual ChatGPT (requires Plus/Pro)', async () => {
-    // This test would verify Deep Research works with actual ChatGPT
-    // It is skipped because it requires a Plus/Pro subscription
-    // Deep Research can take several minutes to complete
-  });
-
-  test.skip('Chat Export with actual ChatGPT', async () => {
-    // This test would verify Chat Export works with actual ChatGPT
-    // It is skipped because it would send actual emails
-    // The export feature sends an email to the user's registered email
-  });
-});
+// The "Plus/Pro Feature Integration" cases that used to live here as
+// empty `test.skip(...)` placeholders moved out to
+// `live-chatgpt-paid-features.test.ts`. The live project in
+// playwright.config.ts owns that file; the standard
+// `electron-test-unit` target intentionally ignores `live-*.test.ts`
+// so those operator-driven cases no longer count as skipped tests in
+// the default suite.

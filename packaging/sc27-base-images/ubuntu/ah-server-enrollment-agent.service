@@ -1,0 +1,63 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC27 — Family B systemd unit for the long-lived ah-server
+# enrollment-agent (multiplexes all server enrollments per
+# Executor-Enrollment.md §2.2). Mirrors the systemd unit emitted by
+# nix/nixos-modules/ah-enrollment-daemon.nix in Family A.
+
+[Unit]
+Description=Agent Harbor enrollment-daemon (server side, multiplexed)
+Documentation=https://github.com/blocksense-network/agent-harbor
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+User=ah-enroll
+Group=ah-enroll
+
+RuntimeDirectory=agent-harbor
+RuntimeDirectoryMode=0755
+StateDirectory=agent-harbor/enrollment-daemon
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/ah/enrollment-daemon
+
+Restart=always
+RestartSec=2
+
+# Security hardening (mirrors the NixOS module).
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+
+ReadWritePaths=/var/lib/ah/enrollment-daemon
+
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+SystemCallFilter=@system-service ~@privileged ~@resources
+SystemCallErrorNumber=EPERM
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+LimitNOFILE=65536
+TasksMax=4096
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ah-enrollment-daemon
+
+Environment=RUST_LOG=info,ah_cli=debug
+Environment=XDG_RUNTIME_DIR=/run/agent-harbor
+
+[Install]
+WantedBy=multi-user.target

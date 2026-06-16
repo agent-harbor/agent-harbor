@@ -1,0 +1,61 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-vault"
+description = "Local single-user vault (M1): UMK lifecycle, identity keypairs, sealed credential objects over the ah-credentials registry, and an in-memory unlock cache. Local-only, additive over the existing registry."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Reuse the M0 crypto foundation for ALL AEAD / wrap / KDF / sign primitives.
+ah-vault-crypto = { workspace = true }
+
+# Randomness for the high-entropy Secret Key + per-vault salt.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+
+# Memory hygiene for in-cache key material.
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
+
+# Device fingerprint / verification-phrase derivation: SHA-256 over the device
+# public keys. The same hash family the crypto layer already uses.
+sha2 = { workspace = true }
+
+# On-disk metadata (sync-state.toml) and object headers.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+# Error handling.
+thiserror = { workspace = true }
+
+# OS keystore unlock backend (M5). `keyring-core` is the pure, dependency-light
+# API + the in-process mock store used in tests (no Secret Service / Keychain
+# required to run headless). The platform-native store backends (Keychain /
+# Credential Manager / Secret Service / kernel keyutils) are pulled in only by
+# the `os-keychain-native` feature via the heavier `keyring` meta-crate, so the
+# default build and the test suite stay light and headless-safe.
+keyring-core = "1.0"
+
+# TPM 2.0 sealing unlock backend (M5), behind the `tpm` feature so the default
+# build does not require the native `tpm2-tss` system libraries.
+tss-esapi = { version = "7.7", optional = true }
+
+# OS-keystore native backends (behind a feature; pulls platform store crates and,
+# on Linux, may require libdbus/Secret Service at runtime).
+keyring = { version = "4.0", optional = true }
+
+[features]
+default = []
+# Enable real TPM 2.0 sealing via tss-esapi (requires tpm2-tss system libs).
+tpm = ["dep:tss-esapi"]
+# Link the platform-native OS keystore backends so `install_native_keystore`
+# can select the real OS store at runtime (Keychain / Credential Manager /
+# Secret Service / kernel keyutils). Tests do NOT need this (they use the mock).
+os-keychain-native = ["dep:keyring"]
+
+[dev-dependencies]
+tempfile = { workspace = true }

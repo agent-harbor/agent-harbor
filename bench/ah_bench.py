@@ -2749,16 +2749,35 @@ class WarmupVariant:
 # auto-select variant; the explicit `agentfs-fuse`/`agentfs-fskit`/
 # `agentfs-interpose` entries pin a specific transport so a cross-platform
 # matrix run records each transport's overhead separately.
+#
+# `agentfs-winfsp` is the Windows-friendly alias for `agentfs-fuse` — the
+# kernel-mount backend on Windows uses WinFSP (vs libfuse on Linux,
+# macFUSE on macOS).  See `ah agent sandbox --help` and
+# `crates/ah-cli/src/sandbox.rs::FsProviderArg` for the matching decoder.
+# Both names produce the same cell so a cross-platform matrix
+# invocation can pass either.
 _ALL_FS_PROVIDERS = [
     "disable",
     "git",
     "zfs",
     "btrfs",
     "agentfs-fuse",
+    "agentfs-winfsp",
     "agentfs-fuse-in-memory",
+    "agentfs-winfsp-in-memory",
     "agentfs-fskit",
     "agentfs-interpose",
 ]
+
+# Map the Windows alias to the canonical name so the BenchConfig name
+# the rest of the harness sees stays platform-stable.  Reports / JSON /
+# HTML still surface the alias in the cell label via
+# `_build_script_matrix`'s `name = f"sandbox-{provider}"` so users see
+# "WinFSP" on Windows runs.
+_FS_PROVIDER_ALIASES: dict[str, str] = {
+    "agentfs-winfsp": "agentfs-fuse",
+    "agentfs-winfsp-in-memory": "agentfs-fuse-in-memory",
+}
 
 
 def _build_script_matrix(
@@ -2816,6 +2835,12 @@ def _build_script_matrix(
             elif provider.endswith("-hostfs") and provider.startswith("agentfs-"):
                 backstore_override = "hostfs"
                 real_provider = provider[: -len("-hostfs")]
+            # Resolve Windows-friendly alias (agentfs-winfsp →
+            # agentfs-fuse) so the ah CLI / daemon receives the
+            # canonical name they understand.  We keep `name` (the
+            # cell label) at the alias so report output reads
+            # "sandbox-agentfs-winfsp" on Windows.
+            real_provider = _FS_PROVIDER_ALIASES.get(real_provider, real_provider)
             name = f"sandbox-{provider}" if provider != "disable" else "sandbox-only"
             desc = f"AH sandbox, fs-snapshots={real_provider}"
             if backstore_override:

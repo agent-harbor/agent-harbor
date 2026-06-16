@@ -49,6 +49,30 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
+/// SC23 B1: build a per-test `GenericLocalTaskManager` whose SQLite
+/// database lives inside a fresh tempdir, so two tests running in
+/// parallel never race on the process-global default DB path.
+///
+/// The returned `TempDir` MUST outlive the manager; tests bind it to
+/// `_db_tmp` so the directory survives until the test returns.
+async fn fresh_task_manager() -> (Arc<GenericLocalTaskManager>, tempfile::TempDir) {
+    let db_tmp = tempfile::tempdir().expect("db tmpdir");
+    let db_path = db_tmp.path().join("state.db");
+    let url = format!("sqlite:{}", db_path.display());
+    let tm = GenericLocalTaskManager::new_with_db_path(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+        &url,
+    )
+    .await
+    .expect("create LocalTaskManager with per-test db");
+    (Arc::new(tm), db_tmp)
+}
+
 struct ServerHarness {
     socket_path: PathBuf,
     _tmp: tempfile::TempDir,
@@ -300,17 +324,7 @@ async fn prepare_workspace_local_parallel_yields_distinct_paths() {
     let repo_path = repo_tmp.path().to_path_buf();
     init_git_repo(&repo_path);
 
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;
@@ -425,17 +439,7 @@ async fn prepare_workspace_inplace_returns_repo_path() {
     let repo_tmp = tempfile::tempdir().expect("repo tmpdir");
     let repo_path = repo_tmp.path().to_path_buf();
 
-    let tm = GenericLocalTaskManager::new(
-        AgentExecutionConfig {
-            config_file: None,
-            mcp_config_path: None,
-            recording_disabled: false,
-        },
-        None,
-    )
-    .await
-    .expect("create LocalTaskManager");
-    let tm = Arc::new(tm);
+    let (tm, _db_tmp) = fresh_task_manager().await;
 
     let harness = spawn_server(tm.clone()).await;
     let client = connect_client(&harness).await;

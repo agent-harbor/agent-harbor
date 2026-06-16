@@ -1,0 +1,418 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Oracle Cloud Infrastructure (OCI) Compute adapter.
+//!
+//! Drives OCI Compute via its REST API at
+//! `https://iaas.<region>.oraclecloud.com/20160918`.
+//!
+//! - Bootstrap ships via `metadata.user_data` (base64-encoded per the
+//!   OCI row of Cloud-VM-Bootstrap-Wire.md §3).
+//! - Image discovery: tag query `--lifecycle-state=AVAILABLE
+//!   --display-name-contains=agent-harbor-base-<arch>` per
+//!   Cloud-VM-Base-Images.md §4.
+//! - Credentials: `~/.oci/config` (live-oci feature) or a pre-minted
+//!   request-signature in tests.
+//!
+//! # SDK choice
+//!
+//! OCI's request-signing is HMAC-based (similar to AWS SigV4) but uses
+//! a per-tenancy RSA key — the signature spec is published at
+//! <https://docs.oracle.com/en-us/iaas/Content/API/Concepts/signingrequests.htm>.
+//! Implementing it from scratch in this MVP would be a 200-LOC commit
+//! on its own; we wire the REST shape and leave the signer for the
+//! live-oci feature to plug in (a `Box<dyn Signer>` field on the
+//! orchestrator).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ah_cloud_bootstrap::{BootstrapPayload, Platform, RenderContext};
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
+};
+use serde_json::json;
+
+use crate::CloudOrchestrator;
+use crate::carrier::{BootstrapCarrier, choose_carrier};
+
+/// OCI Compute orchestrator.
+pub struct OciComputeOrchestrator {
+    tenancy_ocid: String,
+    compartment_ocid: String,
+    region: String,
+    endpoint: String,
+    /// Pre-baked signature header set by the live-oci feature; tests
+    /// leave this empty and the mock server skips signature verification.
+    signature_header: Option<String>,
+    http: reqwest::blocking::Client,
+    cache: Mutex<HashMap<String, CachedInstance>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedInstance {
+    state: VmState,
+    name: String,
+    #[allow(dead_code)]
+    shape: String,
+}
+
+impl OciComputeOrchestrator {
+    /// Construct with tenancy + compartment + region.
+    pub fn new(
+        tenancy_ocid: impl Into<String>,
+        compartment_ocid: impl Into<String>,
+        region: impl Into<String>,
+    ) -> Self {
+        let region: String = region.into();
+        let endpoint = format!("https://iaas.{}.oraclecloud.com/20160918", region);
+        Self::with_endpoint(tenancy_ocid, compartment_ocid, region, endpoint)
+    }
+
+    /// Construct with an explicit endpoint (used by tests).
+    pub fn with_endpoint(
+        tenancy_ocid: impl Into<String>,
+        compartment_ocid: impl Into<String>,
+        region: impl Into<String>,
+        endpoint: String,
+    ) -> Self {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("build http client");
+        Self {
+            tenancy_ocid: tenancy_ocid.into(),
+            compartment_ocid: compartment_ocid.into(),
+            region: region.into(),
+            endpoint,
+            signature_header: None,
+            http,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Tenancy OCID.
+    pub fn tenancy_ocid(&self) -> &str {
+        &self.tenancy_ocid
+    }
+
+    /// Compartment OCID.
+    pub fn compartment_ocid(&self) -> &str {
+        &self.compartment_ocid
+    }
+
+    /// Region.
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    fn auth(
+        &self,
+        mut req: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        // Tests bypass signing; live OCI flow attaches the
+        // `Signature` header here.
+        if let Some(sig) = &self.signature_header {
+            req = req.header("Authorization", sig);
+        } else {
+            req = req.header("Authorization", "OCI-Test");
+        }
+        req
+    }
+}
+
+impl VmOrchestrator for OciComputeOrchestrator {
+    fn id(&self) -> &'static str {
+        "oci-compute"
+    }
+    fn name(&self) -> &'static str {
+        "Oracle Cloud Infrastructure Compute"
+    }
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        &["linux"]
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        Ok(vec![])
+    }
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        let payload = crate::aws::stub_bootstrap(opts);
+        self.create_vm_with_bootstrap(opts, &payload)
+    }
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        let url = format!("{}/instances/{vm}?action=START", self.endpoint);
+        let resp = self
+            .auth(self.http.post(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("oci start: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "oci start HTTP {}",
+                resp.status()
+            )));
+        }
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = VmState::Running;
+        }
+        Ok(())
+    }
+    fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        let action = if force { "STOP" } else { "SOFTSTOP" };
+        let url = format!("{}/instances/{vm}?action={action}", self.endpoint);
+        let resp = self
+            .auth(self.http.post(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("oci stop: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "oci stop HTTP {}",
+                resp.status()
+            )));
+        }
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = VmState::Stopped;
+        }
+        Ok(())
+    }
+    fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
+        let url = format!("{}/instances/{vm}", self.endpoint);
+        let resp = self
+            .auth(self.http.delete(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("oci delete: {e}")))?;
+        if !resp.status().is_success() && resp.status().as_u16() != 204 {
+            return Err(VmError::OperationFailed(format!(
+                "oci delete HTTP {}",
+                resp.status()
+            )));
+        }
+        self.cache.lock().unwrap().remove(vm);
+        Ok(())
+    }
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        let cache = self.cache.lock().unwrap();
+        if let Some(c) = cache.get(vm) {
+            return Ok(VmInfo {
+                id: vm.clone(),
+                name: c.name.clone(),
+                state: c.state,
+                arch: Some("x86_64".to_string()),
+                os: Some("linux".to_string()),
+                ssh_endpoint: None,
+            });
+        }
+        Err(VmError::NotFound(vm.clone()))
+    }
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        let cache = self.cache.lock().unwrap();
+        Ok(cache
+            .iter()
+            .map(|(id, c)| VmInfo {
+                id: id.clone(),
+                name: c.name.clone(),
+                state: c.state,
+                arch: Some("x86_64".to_string()),
+                os: Some("linux".to_string()),
+                ssh_endpoint: None,
+            })
+            .collect())
+    }
+    fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+    fn copy_to_vm(&self, _vm: &VmId, _host_path: &Path, _guest_path: &str) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+    fn copy_from_vm(
+        &self,
+        _vm: &VmId,
+        _guest_path: &str,
+        _host_path: &Path,
+    ) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+    fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+}
+
+impl CloudOrchestrator for OciComputeOrchestrator {
+    fn cloud_id(&self) -> &'static str {
+        "oci-compute"
+    }
+
+    fn create_vm_with_bootstrap(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+    ) -> Result<VmId, VmError> {
+        let cp = choose_carrier(Platform::Oci, bootstrap, &RenderContext::default())
+            .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
+        let user_data_b64 = match &cp.carrier {
+            BootstrapCarrier::UserData { .. } => cp.carrier.user_data_base64().unwrap_or_default(),
+            BootstrapCarrier::SecondStageDescriptor { json_bytes, .. } => {
+                ah_cloud_bootstrap::base64_encode(json_bytes)
+            }
+            other => {
+                return Err(VmError::OperationFailed(format!(
+                    "OCI expects UserData carrier; got {:?}",
+                    other
+                )));
+            }
+        };
+
+        let name = opts
+            .name
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("ah-vm-{}", uuid::Uuid::new_v4()));
+        let shape = if let Some(cpus) = opts.cpus {
+            if cpus >= 8 {
+                "VM.Standard.E4.Flex"
+            } else if cpus >= 4 {
+                "VM.Standard.E3.Flex"
+            } else {
+                "VM.Standard.E2.1.Micro"
+            }
+        } else {
+            "VM.Standard.E2.1.Micro"
+        };
+        let body = json!({
+            "displayName": name,
+            "compartmentId": self.compartment_ocid,
+            "shape": shape,
+            "sourceDetails": {
+                "sourceType": "image",
+                "imageId": opts.image,
+            },
+            "metadata": {
+                "user_data": user_data_b64,
+                "ah_vm_id": bootstrap.vm_id.clone(),
+            },
+            "freeformTags": {
+                "ah-vm-id": bootstrap.vm_id.clone(),
+            },
+        });
+        let url = format!("{}/instances", self.endpoint);
+        let resp = self
+            .auth(self.http.post(&url).json(&body))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("oci create: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| VmError::OperationFailed(format!("read body: {e}")))?;
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "oci POST /instances HTTP {status}: {text}"
+            )));
+        }
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let id = body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ocid1.instance.oc1.{}.x", self.region));
+        self.cache.lock().unwrap().insert(
+            id.clone(),
+            CachedInstance {
+                state: VmState::Starting,
+                name,
+                shape: shape.to_string(),
+            },
+        );
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_http::{CannedResponse, Method, MockServer};
+
+    fn make_orch(endpoint: &str) -> OciComputeOrchestrator {
+        OciComputeOrchestrator::with_endpoint(
+            "ocid1.tenancy.oc1..ten",
+            "ocid1.compartment.oc1..comp",
+            "uk-london-1",
+            endpoint.to_string(),
+        )
+    }
+
+    #[test]
+    fn id_and_compartment() {
+        let orch = make_orch("http://localhost:0");
+        assert_eq!(orch.region(), "uk-london-1");
+        assert_eq!(orch.compartment_ocid(), "ocid1.compartment.oc1..comp");
+        assert_eq!(orch.id(), "oci-compute");
+    }
+
+    #[test]
+    fn create_vm_posts_to_instances_with_b64_user_data() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/instances", |_| {
+            CannedResponse::ok_json(serde_json::json!({"id": "ocid1.instance.oc1..x"}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("oci-vm"),
+            image: "ocid1.image.oc1..img",
+            cpus: Some(4),
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).unwrap();
+        assert_eq!(id, "ocid1.instance.oc1..x");
+
+        let captured = server.captured();
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+        assert_eq!(body["displayName"], "oci-vm");
+        assert_eq!(body["shape"], "VM.Standard.E3.Flex");
+        let user_data = body["metadata"]["user_data"].as_str().unwrap();
+        // base64-decodable into a cloud-init YAML.
+        let decoded = ah_cloud_bootstrap::base64_decode(user_data).unwrap();
+        let yaml = String::from_utf8(decoded).unwrap();
+        assert!(yaml.starts_with("#cloud-config"));
+    }
+
+    #[test]
+    fn lifecycle_round_trip() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/instances?action=", |_| {
+            CannedResponse::ok_json(serde_json::json!({}))
+        });
+        server.route(Method::Post, "/instances", |_| {
+            CannedResponse::ok_json(serde_json::json!({"id": "ocid1.instance.x"}))
+        });
+        server.route(Method::Delete, "/instances/", |_| CannedResponse {
+            status: 204,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("life"),
+            image: "ocid1.image..x",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).unwrap();
+        orch.start_vm(&id).unwrap();
+        orch.stop_vm(&id, true).unwrap();
+        orch.delete_vm(&id, true).unwrap();
+
+        let uris: Vec<String> = server.captured().iter().map(|r| r.uri.clone()).collect();
+        assert!(uris.iter().any(|u| u.contains("action=START")));
+        assert!(uris.iter().any(|u| u.contains("action=STOP")));
+    }
+}

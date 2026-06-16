@@ -23,10 +23,17 @@ export interface DraftSaveState {
 }
 
 export interface FocusState {
-  focusedElement: 'draft-textarea' | 'session-card' | 'none';
+  focusedElement: 'draft-textarea' | 'session-card' | 'modal' | 'none';
   focusedDraftId?: string;
   focusedSessionId?: string;
   focusedDraftAgentCount?: number;
+  /**
+   * Identifier of the modal currently holding focus (e.g.
+   * `'session-details'`, `'launch-options'`). Set together with
+   * `focusedElement === 'modal'` so the footer renderer can switch its
+   * shortcut hints to the modal-specific set (`Esc Cancel • Tab Next`).
+   */
+  focusedModalId?: string;
 }
 
 export type ActivityRow =

@@ -168,6 +168,97 @@ pub fn safety_net_unreachable_target(session_id: &str) -> String {
     format!(r"\Device\AgentFsSafetyNet_{cleaned}")
 }
 
+/// Per-process device-map plan for AgentFS WinFsp sandbox launches.
+///
+/// In WinFsp mode the AgentFS host exposes the workspace at its drive-
+/// shaped path inside each branch (see `FsConfig::workspace_prefix`):
+/// for a workspace at `D:\ah\dev\agent-harbor` and a mount root at
+/// `C:\Users\u\AppData\Local\AgentHarbor\agentfs`, the workspace files
+/// live at `<mount>\branches\<id>\ah\dev\agent-harbor\...`.
+///
+/// This plan installs a per-process device map on the launched child
+/// that redirects one or more drive letters into the branch root in
+/// NT-object form (`\??\<mount>\branches\<id>`), so the child sees its
+/// CWD at the original host path and every drive in scope of the spec
+/// §5.2 path-policy classes routes through the AgentFS overlay.  The
+/// per-drive policy enforcement (workspace CoW / overlay-cache / RO
+/// passthrough / blacklisted / persistent carve-out) is consulted at
+/// the AgentFS layer; the device map just makes the right drive
+/// letters point at the policy-aware overlay.
+///
+/// `drives` MUST contain at least the workspace's drive letter.  For
+/// multi-drive scope (paths under `--mount-rw`, `--overlay`, or
+/// `--blacklist` that live on other drives) the sandbox adds those
+/// drives too; otherwise the per-process device map's recursive
+/// `\??\C:\…` resolution wouldn't find the target's host volume.
+///
+/// The plan is per-process; the device map is installed before
+/// `ResumeThread` and lives only as long as the child process.  It
+/// requires no explicit teardown.
+#[derive(Debug, Clone)]
+pub struct WinFspOverlayDeviceMap {
+    /// One drive-letter → NT-target pair per drive in scope.  The first
+    /// entry is conventionally the workspace's drive (so test logs read
+    /// cleanly), but order is not semantic.
+    pub drives: Vec<WinFspOverlayDriveRedirect>,
+    /// Session identifier used to name the private device-map directory
+    /// (`\??\ah-sandbox-<session-id>`).
+    pub session_id: String,
+}
+
+/// One drive-letter symlink that gets installed in the per-process
+/// device-map directory.  See [`WinFspOverlayDeviceMap`].
+#[derive(Debug, Clone)]
+pub struct WinFspOverlayDriveRedirect {
+    /// DOS drive letter, e.g. `"D:"`.  Two ASCII chars: alphabetic +
+    /// `:`.  Validated by `device_map_per_process::validate_drive`.
+    pub drive: String,
+    /// NT object path the drive redirects to, in the form
+    /// `\??\<absolute Windows path>` — typically the branch root.
+    /// Use [`nt_symbolic_link_target_for_win32_path`] to construct.
+    pub overlay_target: String,
+}
+
+/// Convert a Win32 absolute path (e.g. `C:\Users\u\foo`) into the NT
+/// object-manager form (`\??\C:\Users\u\foo`) used as a symbolic-link
+/// target in per-process device maps.
+///
+/// Handles `\\?\` verbatim prefixes (preserved as the equivalent
+/// `\??\` form) and pre-stripped paths.  Returns the input unchanged
+/// if it already starts with `\??\`.
+pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\??\") {
+        return s.into_owned();
+    }
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    format!(r"\??\{trimmed}")
+}
+
+/// Internal: a generic per-process device-map plan applied right before
+/// the suspended child is resumed.  Both [`InterposeSafetyNet`] and
+/// [`WinFspOverlayDeviceMap`] convert to this for the inner runner.
+#[cfg(windows)]
+#[derive(Debug)]
+struct ResolvedDeviceMap<'a> {
+    drive: &'a str,
+    target: &'a str,
+    session_id: &'a str,
+    diag_label: &'static str,
+}
+
+#[cfg(windows)]
+impl<'a> ResolvedDeviceMap<'a> {
+    fn from_safety_net(plan: &'a InterposeSafetyNet) -> Self {
+        Self {
+            drive: &plan.drive,
+            target: &plan.unreachable_target,
+            session_id: &plan.session_id,
+            diag_label: "AgentFS interpose safety-net",
+        }
+    }
+}
+
 /// Run a command inside a Job Object container and return its exit code.
 ///
 /// Convenience wrapper for the no-DLL-injection case. Equivalent to
@@ -233,14 +324,91 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
     inject_dlls: &[&std::path::Path],
     safety_net: Option<&InterposeSafetyNet>,
 ) -> Result<i32, String> {
+    #[cfg(windows)]
+    let device_maps: Vec<ResolvedDeviceMap<'_>> = safety_net
+        .map(|plan| vec![ResolvedDeviceMap::from_safety_net(plan)])
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let device_maps: Vec<()> = {
+        let _ = safety_net;
+        Vec::new()
+    };
+    run_in_job_object_with_dlls_and_device_map(
+        command,
+        working_dir,
+        env_vars,
+        inject_dlls,
+        &device_maps,
+    )
+}
+
+/// Like [`run_in_job_object_with_dlls`] but additionally installs a
+/// per-process device map on the suspended child (before
+/// `ResumeThread`) that redirects `overlay.drive` to
+/// `overlay.overlay_target` — the NT-object form of the AgentFS branch
+/// root inside the WinFsp mount.  The child then sees its workspace at
+/// the original host path (e.g. `D:\ah\dev\agent-harbor`) and every
+/// I/O routes through the WinFsp overlay.  See
+/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` and
+/// [`WinFspOverlayDeviceMap`].
+///
+/// When `overlay` is `None`, behaves identically to
+/// `run_in_job_object_with_dlls`.
+pub fn run_in_job_object_with_dlls_and_winfsp_overlay(
+    command: &[String],
+    working_dir: &std::path::Path,
+    env_vars: &[(String, String)],
+    inject_dlls: &[&std::path::Path],
+    overlay: Option<&WinFspOverlayDeviceMap>,
+) -> Result<i32, String> {
+    #[cfg(windows)]
+    let device_maps: Vec<ResolvedDeviceMap<'_>> = match overlay {
+        Some(plan) => plan
+            .drives
+            .iter()
+            .map(|d| ResolvedDeviceMap {
+                drive: &d.drive,
+                target: &d.overlay_target,
+                session_id: &plan.session_id,
+                diag_label: "AgentFS WinFsp overlay",
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    #[cfg(not(windows))]
+    let device_maps: Vec<()> = {
+        let _ = overlay;
+        Vec::new()
+    };
+    run_in_job_object_with_dlls_and_device_map(
+        command,
+        working_dir,
+        env_vars,
+        inject_dlls,
+        &device_maps,
+    )
+}
+
+/// Inner runner shared by [`run_in_job_object_with_dlls_and_safety_net`]
+/// and [`run_in_job_object_with_dlls_and_winfsp_overlay`].
+///
+/// On Windows the `device_map` is a [`ResolvedDeviceMap`] that is
+/// installed on the child between `CreateProcessW (CREATE_SUSPENDED)`
+/// and `ResumeThread`.  On other platforms the parameter is bound to
+/// `Option<()>` so this function compiles to the same error path as
+/// the legacy job-object stub.
+#[cfg(windows)]
+fn run_in_job_object_with_dlls_and_device_map(
+    command: &[String],
+    working_dir: &std::path::Path,
+    env_vars: &[(String, String)],
+    inject_dlls: &[&std::path::Path],
+    device_maps: &[ResolvedDeviceMap<'_>],
+) -> Result<i32, String> {
     if command.is_empty() {
         return Err("No command specified".to_string());
     }
 
-    #[cfg(not(windows))]
-    let _ = safety_net;
-
-    #[cfg(windows)]
     {
         use std::ffi::{CString, c_void};
         use windows_sys::Win32::Foundation::{
@@ -404,17 +572,32 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
             return Err(format!("Failed to assign to Job Object: {e}"));
         }
 
-        // M4: optional belt-and-suspenders safety-net device map.  Subst
-        // is NOT the primary isolation mechanism in interpose mode — the
-        // shim's hook coverage is (every path-level Win32/NT call is
-        // intercepted and forwarded to the AgentFS daemon).  This safety
-        // net only catches unhooked syscalls that escape the shim by
-        // routing the workspace's drive letter to an unreachable NT
-        // target.  If subst were primary, we'd be running WinFsp mode
-        // (`--fs-snapshots agentfs` on Windows).
-        if let Some(plan) = safety_net {
+        // Optional per-process device map applied to the suspended child
+        // before ResumeThread.  Two modes share this code path:
+        //
+        // - **Interpose safety-net** (`agentfs-interpose` mode): redirects
+        //   the workspace's drive letter to an unreachable NT target so
+        //   any syscall that escapes the shim's hook coverage fails
+        //   closed.  Subst is NOT the primary isolation mechanism —
+        //   the shim's coverage is.
+        //
+        // - **WinFsp overlay redirect** (`agentfs` / WinFsp mode):
+        //   redirects the workspace's drive letter to the AgentFS branch
+        //   root in NT-object form.  Subst IS the primary mechanism here:
+        //   the child sees its CWD at the original host path and the
+        //   kernel routes every I/O through the WinFsp overlay.  See
+        //   `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+        // Install every drive-letter symlink in the shared private
+        // device-map directory.  All entries share the same session_id
+        // (and therefore the same directory) — the directory creation
+        // is idempotent (OBJ_OPENIF), and `replace_drive_symlink` only
+        // touches the named drive, so multiple iterations accumulate
+        // distinct drive symlinks in one directory.  The final
+        // `apply_device_map_to_pid` call (inside `apply_launch_device_map`)
+        // is idempotent too; the last one is the one that sticks.
+        for plan in device_maps.iter() {
             let directory =
-                match device_map_per_process::sandbox_device_map_directory(&plan.session_id) {
+                match device_map_per_process::sandbox_device_map_directory(plan.session_id) {
                     Ok(d) => d,
                     Err(e) => {
                         unsafe {
@@ -422,14 +605,17 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
                             CloseHandle(pi.hProcess);
                             CloseHandle(pi.hThread);
                         }
-                        return Err(format!("Safety-net directory name invalid: {e}"));
+                        return Err(format!(
+                            "{label} directory name invalid: {e}",
+                            label = plan.diag_label
+                        ));
                     }
                 };
             let apply_plan = device_map_per_process::DeviceMapLaunchPlan {
                 editor_pid: pi.dwProcessId,
                 directory,
-                drive: plan.drive.clone(),
-                target: plan.unreachable_target.clone(),
+                drive: plan.drive.to_string(),
+                target: plan.target.to_string(),
             };
             if let Err(e) = device_map_per_process::apply_launch_device_map(&apply_plan) {
                 unsafe {
@@ -438,9 +624,11 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
                     CloseHandle(pi.hThread);
                 }
                 return Err(format!(
-                    "Failed to install AgentFS interpose safety-net device map \
-                     (drive={}, target={}): {e}",
-                    plan.drive, plan.unreachable_target
+                    "Failed to install {label} device map \
+                     (drive={drive}, target={target}): {e}",
+                    label = plan.diag_label,
+                    drive = plan.drive,
+                    target = plan.target,
                 ));
             }
         }
@@ -470,12 +658,21 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
 
         Ok(exit_code)
     }
+}
 
-    #[cfg(not(windows))]
-    {
-        let _ = (working_dir, env_vars, inject_dlls);
-        Err("Job Objects are only available on Windows".to_string())
-    }
+/// Non-Windows stub: matches the safety-net runner's prior behavior so
+/// the public callers compile on Linux/macOS while remaining a clear
+/// error.
+#[cfg(not(windows))]
+fn run_in_job_object_with_dlls_and_device_map(
+    _command: &[String],
+    working_dir: &std::path::Path,
+    env_vars: &[(String, String)],
+    inject_dlls: &[&std::path::Path],
+    _device_maps: &[()],
+) -> Result<i32, String> {
+    let _ = (working_dir, env_vars, inject_dlls);
+    Err("Job Objects are only available on Windows".to_string())
 }
 
 #[async_trait]
@@ -714,5 +911,29 @@ impl SandboxProvider for WindowsSandboxProvider {
         Self: Sized,
     {
         cfg!(target_os = "windows")
+    }
+}
+
+#[cfg(test)]
+mod nt_target_tests {
+    use super::nt_symbolic_link_target_for_win32_path;
+    use std::path::Path;
+
+    #[test]
+    fn win32_path_gets_nt_prefix() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"C:\Users\u\foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    #[test]
+    fn verbatim_prefix_is_unwrapped() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\\?\C:\Users\u\foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    #[test]
+    fn already_nt_form_is_idempotent() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\??\C:\Users\u\foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
     }
 }

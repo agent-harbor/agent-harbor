@@ -1,0 +1,59 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# .ah/devcontainer-recipe-ubuntu.toml — Ubuntu-flavor variant of the
+# Layer-3 devcontainer recipe (SC28). Functionally identical to
+# `.ah/devcontainer-recipe.toml` but with `[base].flavor = "ubuntu"`
+# pre-set, so operators that prefer a dedicated file over
+# `--build-arg BASE_FLAVOR=ubuntu` can pass this recipe directly:
+#
+#   ah vm build --recipe .ah/devcontainer-recipe-ubuntu.toml
+#
+# The two recipes share their stage scripts and cache-key inputs so
+# rebuilds across flavors reuse the project-bootstrap layer where the
+# flake-resolved part doesn't differ.
+
+[recipe]
+name = "agent-harbor-ubuntu"
+description = "Layer-3 SC28 devcontainer image (Ubuntu flavor): agent-harbor project bootstrap on top of agent-harbor-agents-base-ubuntu"
+output_image_pattern = "ah-{family}-{project}"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-ubuntu:latest"
+family = "linux-ubuntu-24.04"
+flavor = "ubuntu"
+min_ah_version = "1.6.0"
+
+[[stage]]
+name = "agent-harbor-devcontainer-bootstrap"
+script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+user = "agent"
+timeout_secs = 3600
+
+cache_key_inputs = [
+  "flake.lock",
+  "flake.nix",
+  "yarn.lock",
+  "package.json",
+  "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+]
+
+[stage.env]
+AH_PROJECT_ROOT = "/workspaces/agent-harbor"
+# Ubuntu flavor has no Nix; the bootstrap script honours this and
+# skips the `nix develop` warmup step.
+AH_BASE_FLAVOR = "ubuntu"
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "rw"
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 30

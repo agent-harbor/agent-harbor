@@ -1,0 +1,25 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC15 — `ah server start` systemd unit for the Family B `ah-host`
+# role overlay. Mirror of the `systemd.services.ah-server` block in
+# tests/sc15-incus/nixos-configs/ah-host.nix.
+
+[Unit]
+Description=Agent Harbor server (SC15 harness)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=ah-enroll
+Group=ah-enroll
+WorkingDirectory=/var/lib/ah
+ExecStart=/usr/bin/ah server start --bind 0.0.0.0:3000 --fleet-bind 0.0.0.0:4433
+Restart=on-failure
+RestartSec=2
+Environment=AH_DATA_DIR=/var/lib/ah
+Environment=RUST_LOG=info,ah_rest_server=debug
+
+[Install]
+WantedBy=multi-user.target

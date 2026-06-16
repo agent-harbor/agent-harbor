@@ -82,11 +82,40 @@ pub struct RecipeMeta {
     pub maintainers: Vec<String>,
 }
 
+/// Substrate kind for the `[base]` block.
+///
+/// SC10: `BaseKind::Devcontainer` selects the Docker / Podman backend
+/// for both build (`ah vm build`) and runtime (`ah <agent>
+/// --sandbox-type devcontainer`). `BaseKind::Vm` (the default) keeps
+/// the pre-SC10 behaviour of dispatching to a `VmOrchestrator` impl
+/// chosen by `base.family`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BaseKind {
+    /// VM-backed substrate (Tart, Lima, QEMU, KubeVirt). Default.
+    #[default]
+    Vm,
+    /// Docker / Podman container. See
+    /// `specs/Public/Project-VM-Recipes.md §"In-container bootstrap"`.
+    Devcontainer,
+}
+
 /// `[base]` parent-image reference.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaseRef {
+    /// Substrate kind. Defaults to [`BaseKind::Vm`] for backward
+    /// compatibility with pre-SC10 recipes.
+    #[serde(default)]
+    pub kind: BaseKind,
+
     /// Rolling alias OR a pinned digest (`sha256:<hex>`).
+    ///
+    /// When `kind = BaseKind::Vm` this is a VM image alias (Tart
+    /// image name, Lima alias, qcow2 path). When `kind =
+    /// BaseKind::Devcontainer` this is an OCI image reference
+    /// (e.g. `debian:12-slim`,
+    /// `mcr.microsoft.com/devcontainers/base:ubuntu-24.04`).
     pub image: String,
 
     /// OS family the recipe was authored for. Driver refuses to run a
@@ -680,6 +709,51 @@ tags = ["latest"]
         let err = Recipe::from_str(bad).expect_err("should reject dual-source secret");
         let msg = format!("{err}");
         assert!(msg.contains("not both"), "got: {msg}");
+    }
+
+    /// SC10: a recipe with `[base] kind = "devcontainer"` round-trips.
+    /// Recipes WITHOUT `kind` default to `BaseKind::Vm` (back-compat).
+    #[test]
+    fn devcontainer_recipe_parses_with_base_kind() {
+        let dc = r#"
+[recipe]
+name = "demo-dc"
+description = "tiny devcontainer recipe"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "debian:12-slim"
+family = "linux-debian-12"
+
+[[stage]]
+name = "install-curl"
+script = "stages/install-curl.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(dc).expect("parse devcontainer recipe");
+        assert_eq!(recipe.base.kind, BaseKind::Devcontainer);
+        assert_eq!(recipe.base.image, "debian:12-slim");
+        assert_eq!(recipe.base.family, "linux-debian-12");
+
+        // The default kind for a recipe omitting `kind` is Vm.
+        let vm = r#"
+[recipe]
+name = "demo-vm"
+description = "tiny vm recipe"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(vm).expect("parse vm recipe");
+        assert_eq!(recipe.base.kind, BaseKind::Vm);
     }
 
     #[test]

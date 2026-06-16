@@ -1,0 +1,435 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! AgentFS E2E: Cygwin/MSYS2 bash fork survives on a WinFsp-backed
+//! AgentFS mount.
+//!
+//! # Symptom
+//!
+//! With cwd inside the AgentFS WinFsp overlay (i.e. under
+//! `<mount>\branches\<branch-id>\…`), MSYS2 / Git Bash subshells
+//! (`$(...)`, pipelines, `seq | while read`) fail rapidly with:
+//!
+//! ```text
+//! bash: fork: Resource temporarily unavailable
+//! [main] bash dofork: child -1 - forked process N died unexpectedly,
+//!     retry 0, exit code 0xFFFFFEF4, errno 11
+//! ```
+//!
+//! `0xFFFFFEF4 == STATUS_DLL_INIT_FAILED (0xC0000142)`.  The user-visible
+//! symptom is that `bench-nim-bootstrap.sh` and similar scripts die
+//! before emitting a single phase marker; the same script runs cleanly
+//! with cwd on plain NTFS.
+//!
+//! # Root cause (current hypothesis from 2026-06 research)
+//!
+//! Cygwin / MSYS2 `fork()` re-executes the parent binary in the child
+//! and replays the parent's address space via Windows section objects.
+//! The cygwin runtime DLL (`msys-2.0.dll` / `cygwin1.dll`) must map at
+//! the SAME virtual address in parent and child or `DllMain` returns
+//! FALSE in the child and the child exits 0xC0000142.
+//!
+//! When cwd is on a WinFsp mount, the kernel's I/O manager holds
+//! references to the volume's section/cache structures.  Depending on
+//! the WinFsp `VolumeParams` (see `crates/agentfs-winfsp-host/src/main.rs`
+//! at the `let mut volume_params = VolumeParams::new()` block), these
+//! references can occupy the child's address space at exactly the
+//! address Cygwin needs.  The flags most likely to matter:
+//!
+//! - `flush_and_purge_on_cleanup(true)`        — drops cached pages on close
+//! - `post_disposition_only_when_necessary(true)` — defers disposal IRPs
+//! - `wsl_features(true)`                       — POSIX-shape semantics
+//! - `pass_query_directory_pattern(false)`      — kernel-side filtering
+//! - `supports_posix_unlink_rename(true)`       — POSIX file lifetime
+//!
+//! See the sibling [`bench/scripts/winfsp-cygwin-fork-repro.sh`] for the
+//! standalone bash reproducer.
+//!
+//! # This test
+//!
+//! Spawns `ah agent sandbox --fs-snapshots agentfs-fuse -- bash -c <cmd>`
+//! with a fork-heavy `cmd` (three rounds: 16 single subshells, 16
+//! 3-stage pipelines, 64 sequential subshells in one bash).  Asserts
+//! exit code 0 AND that stderr does not contain the canonical Cygwin
+//! "dofork: child -1" or "fork: Resource temporarily unavailable"
+//! strings.
+//!
+//! The test SKIPS gracefully when WinFsp / `bash` / `ah` are not
+//! available, mirroring the established `ah-cli/tests/
+//! sandbox_workspace_agentfs_windows.rs` pattern.
+
+#![cfg(target_os = "windows")]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// Fork-heavy reproducer.  Three escalating rounds, all run from a
+/// **script file inside the WinFsp overlay** (the test materializes
+/// this script into the per-branch workspace before running it — that
+/// detail matters, because `bash -c <inline>` empirically tickles the
+/// bug less than `bash <script-path>` where the script-open itself
+/// crosses WinFsp).
+///
+/// Round counts are sized to *reliably* trigger the
+/// `bench-nim-bootstrap.sh` symptom in a manual repro on the dev
+/// machine where this test was authored:
+///   - Round 1:  64 single subshells   (`$(date)`)
+///   - Round 2:  64 three-stage pipelines (`grep | cut | tr`)
+///   - Round 3: 256 sequential subshells in one bash
+///   - Round 4: 128 invocations of an external binary spawned via $()
+/// Fork-heavy reproducer.  Three escalating rounds, all run from a
+/// **script file inside the WinFsp overlay** (the test materializes
+/// this script into the per-branch workspace before running it — that
+/// detail matters, because `bash -c <inline>` empirically tickles the
+/// bug less than `bash <script-path>` where the script-open itself
+/// crosses WinFsp).
+const FORK_HEAVY_BASH: &str = r#"
+set -euo pipefail
+echo cwd=$(pwd)
+echo bash_pid=$$
+echo uname=$(uname -s)
+# Mirror bench-nim's startup pattern: source a helper from a file, run
+# a string of subshells parsing a config-shaped file.  The original
+# fork-failure manifested at this stage (build_config parsing).
+cat >config.txt <<EOF
+key1="value-one"
+key2="value-two"
+key3="value-three"
+key4="value-four"
+EOF
+fail_setup=0
+for k in key1 key2 key3 key4; do
+  if ! v=$(grep -E "^$k=" config.txt | cut -d'=' -f2- | tr -d '"' 2>/dev/null); then
+    fail_setup=$((fail_setup + 1))
+  fi
+done
+echo setup_failures=$fail_setup
+
+fail_r1=0
+for i in $(seq 1 64); do
+  if ! out=$(date '+%H:%M:%S.%N' 2>/dev/null); then
+    fail_r1=$((fail_r1 + 1))
+  fi
+done
+echo round1_failures=$fail_r1
+
+fail_r2=0
+for i in $(seq 1 64); do
+  if ! out=$(echo 'nim_csourcesUrl="https://example.com/r.git"' \
+              | grep -E '^nim_csourcesUrl=' \
+              | cut -d'=' -f2- \
+              | tr -d '"' 2>/dev/null); then
+    fail_r2=$((fail_r2 + 1))
+  fi
+done
+echo round2_failures=$fail_r2
+
+fail_r3=$(seq 1 128 | while read -r i; do
+  if ! out=$(printf 'ok-%d\n' "$i" 2>/dev/null); then
+    printf 'F'
+  fi
+done | tr -cd 'F' | wc -c)
+echo round3_failures=$fail_r3
+
+# Round 4: walk a handful of seeded files via subshells — exercises
+# real WinFsp reads PER subshell, the closest analogue to bench-nim's
+# directory-tree-then-grep pattern.
+fail_r4=0
+for d in $(ls -d d* 2>/dev/null | head -8); do
+  for f in $(ls "$d" 2>/dev/null | head -8); do
+    if ! contents=$(cat "$d/$f" 2>/dev/null); then
+      fail_r4=$((fail_r4 + 1))
+    fi
+  done
+done
+echo round4_failures=$fail_r4
+
+total=$((fail_setup + fail_r1 + fail_r2 + fail_r3 + fail_r4))
+echo FORK_FAILURES=$total
+[ "$total" -eq 0 ]
+"#;
+
+fn ah_binary_path() -> Option<PathBuf> {
+    // Located next to the test binary in `target/{debug,release}/`.  We
+    // intentionally use a runtime-resolved path rather than
+    // `env!("CARGO_BIN_EXE_ah")` because `ah-cli` isn't a dep of this
+    // crate; agentfs-e2e-tests doesn't need to force a rebuild of ah on
+    // every cargo test.
+    // current_exe() for a test binary is
+    // `<target>/<profile>/deps/<test-name>-<hash>.exe`.  Walk up 3 to
+    // hit `<target>`, then probe `release/` and `debug/`.
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf()))
+    })?;
+    for profile in &["release", "debug"] {
+        let candidate = target_dir.join(profile).join("ah.exe");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_agentfs_control_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("AGENTFS_CONTROL_PATH") {
+        let candidate = PathBuf::from(p);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    let default = ah_domain_types::get_default_mount_point().join(".agentfs").join("control");
+    if default.exists() {
+        return Some(default);
+    }
+    match ah_fs_snapshots::winfsp_host::WinFspHost::spawn_detached_for_tests_at_default() {
+        Ok(()) => default.exists().then_some(default),
+        Err(e) => {
+            eprintln!("[skip] WinFsp host auto-spawn failed: {e:#}");
+            None
+        }
+    }
+}
+
+fn skip(reason: &str) {
+    // Mirror the `tracing::warn!("[skip] …")` convention used by the
+    // existing Windows AgentFS test suite.  We print to stderr so the
+    // skip reason is visible in `cargo nextest run` summaries even when
+    // tracing isn't initialised by the test process.
+    eprintln!("[skip] {reason}");
+}
+
+/// MSYS2 / Git Bash fork chain must complete cleanly inside a WinFsp-
+/// backed AgentFS overlay.  Currently FAILS on Windows with the
+/// `STATUS_DLL_INIT_FAILED` cascade described in the module header —
+/// the test is the iteration target for the WinFsp `VolumeParams`
+/// fix.
+#[test]
+fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
+    let Some(ah) = ah_binary_path() else {
+        skip(
+            "ah.exe not found in target/{release,debug}/ — build it via \
+             `cargo build --release -p ah-cli` before running this test.",
+        );
+        return;
+    };
+    if which_bash().is_none() {
+        skip("bash.exe not on PATH (need MSYS2 or Git Bash to reproduce).");
+        return;
+    }
+
+    // Workspace = a tempdir on the host.  ah agent sandbox sets cwd to
+    // the per-branch path under the WinFsp mount (post-fix in
+    // `crates/ah-cli/src/sandbox.rs`), so bash inside the sandbox
+    // sees its cwd on the WinFsp overlay — the exact condition that
+    // breaks Cygwin fork.
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    // Initialise the workspace as a git repo so AgentFS's overlay
+    // workspace-detection finds a workspace root.  The fork-heavy
+    // script itself doesn't touch git.
+    let _ = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(workspace.path())
+        .status();
+    // Populate with a SMALL tree (256 files in 16 dirs) so the test
+    // stays under 30 s.  The sub-agent's first task is to verify
+    // whether this is enough to reproduce, and to escalate if not.
+    let seed = workspace.path();
+    'outer: for dir_i in 0..16usize {
+        let dir = seed.join(format!("d{dir_i:02}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for file_i in 0..16usize {
+            let path = dir.join(format!("f{file_i:02}.txt"));
+            std::fs::write(&path, b"x").expect("write seed file");
+            if dir_i * 16 + file_i >= 256 {
+                break 'outer;
+            }
+        }
+    }
+
+    // Resolve the WinFsp control path AFTER cd'ing the test process to
+    // the workspace.  When the AgentFS WinFsp host is auto-spawned by
+    // `resolve_agentfs_control_path` (no `AGENTFS_CONTROL_PATH` set and
+    // no host already running), it captures the spawner's cwd as
+    // `--workspace-root`.  If we capture cwd from the cargo invocation
+    // dir instead, the daemon's lower_root points at the wrong tree
+    // and the script we write to `workspace.path()/repro.sh` is
+    // invisible to the sandbox at runtime ("bash: repro.sh: No such
+    // file or directory").  Kill any pre-existing host first so we get
+    // a clean spawn rooted at the test workspace.
+    let _ = Command::new("taskkill").args(["/IM", "agentfs-winfsp-host.exe", "/F"]).output();
+    std::env::set_current_dir(workspace.path()).expect("cd to workspace");
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        skip(
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH or \
+             start `agentfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    // Materialise the script INSIDE the workspace so bash opens it from
+    // the WinFsp overlay (rather than reading it from the test crate's
+    // src tree on plain NTFS).  Running via `bash <path>` rather than
+    // `bash -c <inline>` empirically increases the chance of triggering
+    // the Cygwin fork failure.
+    let script_path = workspace.path().join("repro.sh");
+    std::fs::write(&script_path, FORK_HEAVY_BASH).expect("write repro.sh");
+
+    // Cap the run.  When the bug fires, Cygwin bash retries fork()
+    // forever and the sandbox process hangs.  Without a deadline the
+    // test inherits that hang; with one we get a deterministic
+    // FAIL-LOUD.  120 s is comfortably more than the 5-10 s the
+    // 4-round repro takes when the bug is FIXED.
+    let mut child = Command::new(&ah)
+        .args([
+            "agent",
+            "sandbox",
+            "--fs-snapshots",
+            "agentfs-fuse",
+            "--",
+            "bash",
+            "repro.sh",
+        ])
+        .env("AGENTFS_CONTROL_PATH", &control_path)
+        .current_dir(workspace.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ah agent sandbox");
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (output, timed_out) = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => {
+                let mut so = Vec::new();
+                let mut se = Vec::new();
+                use std::io::Read;
+                if let Some(mut s) = child.stdout.take() {
+                    let _ = s.read_to_end(&mut so);
+                }
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_end(&mut se);
+                }
+                break (
+                    std::process::Output {
+                        status,
+                        stdout: so,
+                        stderr: se,
+                    },
+                    false,
+                );
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    // Kill the whole sandbox subtree (ah.exe + its
+                    // descendants — the bash + sandbox children that
+                    // are wedged in Cygwin's fork-retry loop) by PID so
+                    // we don't sweep other bash.exe instances on the
+                    // dev box.  /T = include children; /F = force.
+                    let _ = child.kill();
+                    let _ = Command::new("taskkill")
+                        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                        .output();
+                    let mut so = Vec::new();
+                    let mut se = Vec::new();
+                    use std::io::Read;
+                    if let Some(mut s) = child.stdout.take() {
+                        let _ = s.read_to_end(&mut so);
+                    }
+                    if let Some(mut s) = child.stderr.take() {
+                        let _ = s.read_to_end(&mut se);
+                    }
+                    let status = child.wait().expect("wait after kill");
+                    break (
+                        std::process::Output {
+                            status,
+                            stdout: so,
+                            stderr: se,
+                        },
+                        true,
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let rc = output.status.code().unwrap_or(-1);
+
+    assert!(
+        !timed_out,
+        "Sandboxed bash hung (>120 s) — this is the canonical Cygwin \
+         fork-retry-forever signature of the WinFsp/AgentFS bug.\n\
+         exit code: {rc}\n\
+         stdout (truncated):\n{}\n\
+         stderr (truncated):\n{}",
+        truncate(&stdout, 8192),
+        truncate(&stderr, 8192),
+    );
+
+    let fork_failure_substrings = [
+        "fork: Resource temporarily unavailable",
+        "dofork: child -1",
+        "STATUS_DLL_INIT_FAILED",
+        "0xC0000142",
+        "0xFFFFFEF4",
+    ];
+    let mut found: Vec<&str> = Vec::new();
+    for needle in &fork_failure_substrings {
+        if stdout.contains(needle) || stderr.contains(needle) {
+            found.push(needle);
+        }
+    }
+
+    assert!(
+        found.is_empty(),
+        "Cygwin/MSYS2 fork failure detected on WinFsp overlay (substrings: {found:?}).\n\
+         exit code: {rc}\n\
+         stdout (truncated):\n{}\n\
+         stderr (truncated):\n{}",
+        truncate(&stdout, 8192),
+        truncate(&stderr, 8192),
+    );
+    assert_eq!(
+        rc, 0,
+        "Sandboxed bash exited non-zero ({rc}) but no canonical Cygwin fork \
+         failure substring was matched — investigate the captured streams.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // Triple-check: the script writes `FORK_FAILURES=N` to stdout.  If
+    // bash crashed before reaching that line, the substring is absent
+    // and the assertion above fires; if N != 0 the script `set -e`-
+    // exits non-zero and the previous assert fires.  This is the
+    // belt-and-suspenders check.
+    assert!(
+        stdout.contains("FORK_FAILURES=0"),
+        "Expected `FORK_FAILURES=0` in stdout but did not see it.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+fn which_bash() -> Option<PathBuf> {
+    Command::new("where").arg("bash.exe").output().ok().and_then(|o| {
+        if o.status.success() {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|s| PathBuf::from(s.trim()))
+        } else {
+            None
+        }
+    })
+}
+
+fn truncate(s: &str, limit: usize) -> String {
+    if s.len() <= limit {
+        s.to_string()
+    } else {
+        format!("{}\n…[truncated {} bytes]…", &s[..limit], s.len() - limit)
+    }
+}

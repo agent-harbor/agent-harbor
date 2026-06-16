@@ -1,78 +1,86 @@
-FROM mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC11/SC28 — Layer-3 `agent-harbor` project image.
+#
+# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Images"` item 3: extend the agents base by adding the agent-harbor
+# project's flake.nix / devshell + project-specific tools.
+#
+# SC28 split the Layer-2 base image into two flavors: NixOS (Family A)
+# and Ubuntu (Family B). The Layer-2.5 image inherits the choice via a
+# flavor-suffixed name (e.g. agent-harbor-agents-base-nixos vs -ubuntu).
+# This Dockerfile defaults to the NixOS flavor; flip BASE_FLAVOR to
+# "ubuntu" or "hybrid" to switch:
+#
+#   docker build --build-arg BASE_FLAVOR=ubuntu .devcontainer/
+#   ah vm build --recipe .ah/devcontainer-recipe.toml --build-arg BASE_FLAVOR=ubuntu
+#
+# Layer chain (SC28 NixOS flavor):
+#   Layer-1 = scratch (NixOS-built OCI rootfs)
+#   Layer-2 = agent-harbor-nixos-devcontainer-base
+#   Layer-2.5 = agent-harbor-agents-base-nixos
+#   Layer-3 = THIS image
+#   Layer-4 = per-commit starting points
+#
+# Layer chain (SC28 Ubuntu flavor):
+#   Layer-1 = mcr.microsoft.com/vscode/devcontainers/base:ubuntu-24.04
+#   Layer-2 = agent-harbor-ubuntu-devcontainer-base
+#   Layer-2.5 = agent-harbor-agents-base-ubuntu
+#   Layer-3 = THIS image
+#   Layer-4 = per-commit starting points
+#
+# Hybrid (SC11) chain kept as a deprecation alias:
+#   Layer-2 = agent-harbor-nix-on-ubuntu-base (renamed from nix-base)
+#   Layer-2.5 = agent-harbor-agents-base-hybrid
 
-# Install system dependencies including Node.js for OpenAI Codex CLI,
-# as well as build tools for potential native dependencies
-RUN apt-get update && apt-get install -y \
-  curl \
-  git \
-  sudo \
-  xz-utils \
-  ca-certificates \
-  nodejs \
-  npm \
-  build-essential \
-  pkg-config \
-  && rm -rf /var/lib/apt/lists/*
+ARG BASE_FLAVOR=nixos
+ARG AGENTS_BASE_IMAGE=agent-harbor-agents-base-${BASE_FLAVOR}:latest
+FROM ${AGENTS_BASE_IMAGE}
 
-# Install OpenAI Codex CLI globally
-# https://github.com/openai/codex
-RUN npm install -g @openai/codex
-
-# Create vscode user if it doesn't exist
-RUN if ! id -u vscode > /dev/null 2>&1; then \
-        groupadd --gid 1000 vscode && \
-        useradd --uid 1000 --gid vscode --shell /bin/bash --create-home vscode && \
-        echo 'vscode ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers; \
-    fi
-
-# Switch to vscode user
-USER vscode
-WORKDIR /home/vscode
-
-# Install Nix (single-user installation)
-# Single-user installation is preferred in containers because:
-# 1. Containers already provide process isolation, making multi-user security benefits redundant
-# 2. No need for systemd daemon management complexity in containerized environments
-# 3. Simpler permission model without group management overhead
-# 4. Faster startup times and less resource consumption
-# 5. Easier troubleshooting without daemon-related issues
-# Reference: https://nixos.org/manual/nix/stable/installation/single-user.html
-RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
-
-# Set up Nix environment
-ENV PATH="/home/vscode/.nix-profile/bin:${PATH}"
-RUN echo 'source /home/vscode/.nix-profile/etc/profile.d/nix.sh' | sudo tee /etc/profile.d/nix.sh
-
-# Pre-create Cargo directories to ensure proper permissions
-# The cargo cache will be mounted as a volume, so we set up the structure
-RUN mkdir -p /home/vscode/.cargo/{bin,registry,git}
-
-# Configure Nix (See scripts/nix.conf for rationale for each setting)
-RUN mkdir -p /home/vscode/.config/nix
-COPY scripts/nix.conf /home/vscode/.config/nix/nix.conf
-
-# Set up development utility scripts with proper permissions
-RUN mkdir -p /home/vscode/.local/bin
-COPY --chmod=755 scripts/setup-nix-substituters.sh /home/vscode/.local/bin/setup-nix-substituters
-COPY --chmod=755 scripts/sync-cargo-caches.sh /home/vscode/.local/bin/sync-cargo-caches
-COPY --chmod=755 scripts/efficient-copy.sh /home/vscode/.local/bin/efficient-copy
-
-# Run Nix setup once during container creation (this is build-time appropriate)
-# Cargo cache seeding is intentionally NOT run here - it should be done per-session
-RUN /home/vscode/.local/bin/setup-nix-substituters
-
-# Declare volumes AFTER all setup is complete to preserve build-time directory structure
-# This ensures that Nix store directories and Cargo cache structure created during build
-# are available as base content when volumes are mounted at runtime
-VOLUME /nix/store
-VOLUME /nix/host-store
-VOLUME /host-cargo
-VOLUME /home/vscode/.cargo
-
-# Set working directory
+# The two SC28 flavors run as `agent` (UID 605); the SC11 hybrid still
+# runs as `vscode` (UID 1000). The Dockerfile picks `agent` as the
+# default; consumers using the hybrid alias override at run time via
+# devcontainer.json `remoteUser`.
+ARG WORKDIR_USER=agent
+USER ${WORKDIR_USER}
 WORKDIR /workspaces/agent-harbor
 
-# Ensure proper permissions
+# ─── 1. Project source bind-mount destination ───────────────────────────────
+# devcontainer.json bind-mounts the project source onto this path.
+# Pre-creating the directory at image build time keeps the bind mount's
+# permissions sane on hosts whose UID doesn't align with the container's
+# default user.
 USER root
-RUN chown -R vscode:vscode /home/vscode
-USER vscode
+RUN mkdir -p /workspaces/agent-harbor \
+    && chown -R "${WORKDIR_USER}:${WORKDIR_USER}" /workspaces
+USER ${WORKDIR_USER}
+
+# ─── 2. Project devshell warmup hook (postCreateCommand) ────────────────────
+# devcontainer.json's `postCreateCommand` is the canonical place to run
+# `nix develop` (which evaluates flake.nix once into the container's
+# cache). We expose it as a script so the same warmup can be invoked
+# from inside `ah vm build` stages without duplicating the command.
+#
+# On the Ubuntu (Family B) flavor `nix develop` is a no-op (no Nix in
+# the image); the script silently skips that step and only warms the
+# language-package caches.
+USER root
+RUN mkdir -p /home/${WORKDIR_USER}/.local/bin \
+    && chown -R "${WORKDIR_USER}:${WORKDIR_USER}" /home/${WORKDIR_USER}/.local
+USER ${WORKDIR_USER}
+COPY --chmod=755 \
+    scripts/devshell-warmup.sh /home/${WORKDIR_USER}/.local/bin/ah-devshell-warmup
+
+# ─── 3. ah-fs-snapshots-daemon registration ─────────────────────────────────
+# The agent-harbor project uses `ah-fs-snapshots-daemon` for capturing
+# workspace snapshots during agent sessions. The daemon is built from
+# source as part of the devshell; we just pre-create its socket dir
+# so `start-ah-fs-snapshots-daemon.sh` doesn't have to mkdir on first
+# run (which would race with the daemon's own listen attempt).
+USER root
+RUN mkdir -p /tmp/ah-fs-snapshots && chmod 1777 /tmp/ah-fs-snapshots
+USER ${WORKDIR_USER}
+
+# All other heavy lifting (Nix install, agentic CLIs, cache volume
+# decls, the tini ENTRYPOINT) is inherited from Layer-2.5 / Layer-2.

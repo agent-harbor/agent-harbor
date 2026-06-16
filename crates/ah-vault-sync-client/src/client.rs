@@ -1,0 +1,387 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The sync protocol client: push/pull of opaque vault objects over the
+//! platform blind relay, with last-writer-wins conflict resolution.
+//!
+//! ## Object encoding on the wire
+//!
+//! A local object is the JSON `ah-vault` writes to `vault/objects/<id>.json` —
+//! either a personal [`ah_vault::SealedObject`] (DEK wrapped under the UMK, M4)
+//! or a team-shared [`ah_vault::SharedObject`] (DEK wrapped under the Team Key
+//! with M7 authorized-refresher provenance, M6/M7). Both are only opaque
+//! ciphertext + non-secret headers. The client wraps the object's JSON in a
+//! small **tagged envelope** ([`crate::objectkind`]) carrying an object-kind
+//! discriminator, hex-encodes that into the platform's `ciphertext` field, and
+//! the platform stores it verbatim — it never sees plaintext nor parses the
+//! object internals (the zero-knowledge / blind-relay guarantee). On pull the
+//! reverse: hex-decode → parse the envelope → reconstruct the correct type →
+//! install + verify locally (UMK for personal; Team Key + provenance for
+//! shared).
+//!
+//! ## Versioning
+//!
+//! The platform enforces optimistic concurrency: a write must present the next
+//! version (1 for a fresh object, `stored + 1` for a replacement). The client
+//! tracks the last-acknowledged version in the local sync-state ledger and
+//! advances it on each accepted write/fetch, so a steady state is a no-op. This
+//! is identical for personal and shared objects (the platform never
+//! distinguishes them — they are both opaque rows keyed by object id).
+//!
+//! ## Conflict resolution
+//!
+//! When a push is rejected as stale (409), another device advanced the object.
+//! The client fetches the remote copy, decrypts both candidates, and applies the
+//! freshness rules in [`crate::conflict`]. If the local copy is fresher it
+//! re-pushes at `remote_version + 1`; otherwise it installs the remote copy
+//! locally (last-writer-wins). A shared object decrypts via the team's Team Key
+//! after its M7 provenance verifies; a personal object decrypts under the UMK.
+//!
+//! ## Shared-object provenance gate
+//!
+//! On pull (and during conflict resolution) a shared object is **only** accepted
+//! when its authorized-refresher provenance verifies against the team's
+//! designated refresher ([`ah_vault::SharedObject::open_verified`], reused
+//! verbatim from M7). A tampered or unauthorized version is rejected and never
+//! installed. When the vault is locked or the team is unknown, the opaque
+//! ciphertext is still installed (it cannot be verified without the Team Key),
+//! mirroring the personal path which installs locked-vault ciphertext unopened.
+
+use ah_vault::{LocalObject, SharedObject, TeamKey, TeamState, Vault, VaultError};
+
+use crate::conflict::{Candidate, Winner, resolve};
+use crate::error::{Result, SyncError};
+use crate::objectkind::{self, WireObject};
+use crate::transport::{PutOutcome, VaultSyncTransport};
+
+/// A summary of what a single `sync_once` pass did, for status/`--dry-run`
+/// reporting and tests.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Object ids pushed (newly stored or replaced on the server).
+    pub pushed: Vec<String>,
+    /// Object ids pulled (installed/updated locally from the server).
+    pub pulled: Vec<String>,
+    /// Object ids where a conflict was detected and resolved.
+    pub conflicts: Vec<String>,
+    /// Object ids already in sync (no action needed).
+    pub unchanged: Vec<String>,
+    /// Object ids rejected on pull because their shared-object provenance failed
+    /// to verify against the team's authorized refresher (M7). These are never
+    /// installed; they are surfaced so a caller can audit a relay tampering.
+    pub rejected: Vec<String>,
+}
+
+/// What a sync pass is allowed to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncDirection {
+    /// Upload local objects only.
+    Push,
+    /// Download remote objects only.
+    Pull,
+    /// Both directions (the default for the background interval + `ah login`).
+    Both,
+}
+
+/// The vault sync client: an unlocked [`Vault`] plus an authenticated
+/// [`VaultSyncTransport`].
+pub struct VaultSyncClient {
+    transport: VaultSyncTransport,
+}
+
+impl VaultSyncClient {
+    /// Build a client over a transport.
+    pub fn new(transport: VaultSyncTransport) -> Self {
+        Self { transport }
+    }
+
+    /// The underlying transport (e.g. to start an SSE subscriber).
+    pub fn transport(&self) -> &VaultSyncTransport {
+        &self.transport
+    }
+
+    /// The local recorded version for an object (0 when never synced/sealed).
+    fn local_version(vault: &Vault, object_id: &str) -> Result<u64> {
+        Ok(vault.read_sync_state()?.get(object_id).map(|s| s.version).unwrap_or(0))
+    }
+
+    /// Map a local object into a wire object (the tagged-envelope variant).
+    fn to_wire(object: LocalObject) -> WireObject {
+        match object {
+            LocalObject::Personal(o) => WireObject::Personal(o),
+            LocalObject::Shared(o) => WireObject::Shared(o),
+        }
+    }
+
+    /// Run one full sync pass in the requested direction, returning a report.
+    /// Pull/conflict resolution require an unlocked `vault`; a pure `Push` of
+    /// already-sealed objects does not decrypt and so does not strictly need an
+    /// unlocked session, but the typical caller is unlocked.
+    pub async fn sync_once(
+        &self,
+        vault: &mut Vault,
+        direction: SyncDirection,
+    ) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+
+        if matches!(direction, SyncDirection::Push | SyncDirection::Both) {
+            self.push(vault, &mut report).await?;
+        }
+        if matches!(direction, SyncDirection::Pull | SyncDirection::Both) {
+            self.pull(vault, &mut report).await?;
+        }
+        Ok(report)
+    }
+
+    /// A read-only preview of what a pass would do (`--dry-run`): it lists local
+    /// vs remote versions without writing anything on either side.
+    pub async fn dry_run(&self, vault: &Vault, direction: SyncDirection) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        let remote = self.transport.list_objects().await?;
+        let remote_versions: std::collections::BTreeMap<String, i64> =
+            remote.objects.into_iter().map(|o| (o.object_id, o.version)).collect();
+
+        let local = vault.read_sync_state()?;
+        // Push candidates: local objects whose local version exceeds the remote.
+        if matches!(direction, SyncDirection::Push | SyncDirection::Both) {
+            for (id, state) in &local.objects {
+                let rv = remote_versions.get(id).copied().unwrap_or(0);
+                if (state.version as i64) > rv {
+                    report.pushed.push(id.clone());
+                } else if (state.version as i64) == rv {
+                    report.unchanged.push(id.clone());
+                } else {
+                    report.conflicts.push(id.clone());
+                }
+            }
+        }
+        // Pull candidates: remote objects newer than (or absent) locally.
+        if matches!(direction, SyncDirection::Pull | SyncDirection::Both) {
+            for (id, rv) in &remote_versions {
+                let lv = local.objects.get(id).map(|s| s.version as i64).unwrap_or(0);
+                if *rv > lv && !report.pushed.contains(id) {
+                    report.pulled.push(id.clone());
+                }
+            }
+        }
+        report.pushed.sort();
+        report.pushed.dedup();
+        report.pulled.sort();
+        report.pulled.dedup();
+        report.conflicts.sort();
+        report.conflicts.dedup();
+        Ok(report)
+    }
+
+    /// Push every locally-sealed object (personal or shared) to the platform,
+    /// handling 409 by pulling + re-resolving (last-writer-wins).
+    pub async fn push(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
+        let state = vault.read_sync_state()?;
+        let ids: Vec<String> = state.objects.keys().cloned().collect();
+
+        for id in ids {
+            let Some(local) = vault.read_object(&id)? else {
+                continue;
+            };
+            let wire = Self::to_wire(local);
+            let local_version = Self::local_version(vault, &id)?;
+            let ciphertext = objectkind::encode(&wire)?;
+
+            // First attempt: write at the version that advances the local copy.
+            // For a never-pushed object local_version is 1 (first seal) and the
+            // server expects version 1 with base 0; for replacements we present
+            // local_version with base local_version-1.
+            let target_version = local_version.max(1) as i64;
+            let base = (target_version - 1).max(0);
+            match self
+                .transport
+                .put_object(&id, ciphertext.clone(), target_version, Some(base))
+                .await?
+            {
+                PutOutcome::Stored(resp) => {
+                    vault.set_object_version(&id, resp.version as u64)?;
+                    report.pushed.push(id.clone());
+                }
+                PutOutcome::Conflict(_) => {
+                    self.resolve_conflict(vault, &id, wire, report).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a push conflict for one object: fetch the remote copy, decrypt
+    /// both, pick the fresher, and either re-push the local winner at
+    /// `remote_version + 1` or install the remote winner locally. Works for both
+    /// personal and shared objects; a shared object decrypts via the Team Key
+    /// after its M7 provenance verifies.
+    async fn resolve_conflict(
+        &self,
+        vault: &mut Vault,
+        id: &str,
+        local_object: WireObject,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        report.conflicts.push(id.to_string());
+
+        let Some(remote) = self.transport.get_object(id).await? else {
+            // The conflict vanished (object deleted server-side); re-push fresh.
+            let ciphertext = objectkind::encode(&local_object)?;
+            if let PutOutcome::Stored(resp) =
+                self.transport.put_object(id, ciphertext, 1, Some(0)).await?
+            {
+                vault.set_object_version(id, resp.version as u64)?;
+                report.pushed.push(id.to_string());
+            }
+            return Ok(());
+        };
+
+        let remote_object = objectkind::decode(&remote.ciphertext)?;
+
+        // Decrypt both candidates to read their freshness fields, dispatching on
+        // kind. A shared object is gated by M7 provenance before it can win.
+        let local_plain = self.open_for_conflict(vault, &local_object)?;
+        let remote_plain = match self.open_for_conflict(vault, &remote_object) {
+            Ok(p) => p,
+            Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
+            | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
+                // A tampered/unauthorized remote shared version cannot win a
+                // conflict: keep the local copy authoritative by re-pushing it.
+                report.rejected.push(id.to_string());
+                let next = remote.version + 1;
+                let ciphertext = objectkind::encode(&local_object)?;
+                if let PutOutcome::Stored(resp) =
+                    self.transport.put_object(id, ciphertext, next, Some(remote.version)).await?
+                {
+                    vault.set_object_version(id, resp.version as u64)?;
+                    report.pushed.push(id.to_string());
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let local_cand = Candidate::new(local_plain, vault.object_mtime_unix(id)?);
+        // The remote object has no local mtime; rely on its embedded timestamps,
+        // with `None` mtime so an explicitly-timestamped side always decides.
+        let remote_cand = Candidate::new(remote_plain, None);
+
+        match resolve(&local_cand, &remote_cand) {
+            Winner::Local => {
+                // Re-push local at remote_version + 1 (the platform's next slot).
+                let next = remote.version + 1;
+                let ciphertext = objectkind::encode(&local_object)?;
+                match self.transport.put_object(id, ciphertext, next, Some(remote.version)).await? {
+                    PutOutcome::Stored(resp) => {
+                        vault.set_object_version(id, resp.version as u64)?;
+                        report.pushed.push(id.to_string());
+                    }
+                    PutOutcome::Conflict(detail) => {
+                        // Another writer raced us again; surface it rather than
+                        // looping unboundedly. A subsequent sync pass retries.
+                        return Err(SyncError::Conflict {
+                            object_id: id.to_string(),
+                            detail,
+                        });
+                    }
+                }
+            }
+            Winner::Remote => {
+                // Remote is fresher: install it locally at the remote version.
+                Self::install(vault, &remote_object, remote.version as u64)?;
+                report.pulled.push(id.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Pull remote objects into the local registry: for each remote object newer
+    /// than (or absent) locally, fetch, verify, and install. Personal objects are
+    /// verified to decrypt under the unlocked UMK; shared objects must pass the
+    /// M7 authorized-refresher provenance gate before being accepted — a
+    /// tampered/unauthorized shared version is rejected and not installed.
+    /// Objects already at-or-behind the local version are skipped.
+    pub async fn pull(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
+        let list = self.transport.list_objects().await?;
+        for summary in list.objects {
+            let id = summary.object_id;
+            let local_version = Self::local_version(vault, &id)?;
+            if (summary.version as u64) <= local_version && local_version != 0 {
+                if !report.pushed.contains(&id) && !report.pulled.contains(&id) {
+                    report.unchanged.push(id.clone());
+                }
+                continue;
+            }
+            let Some(remote) = self.transport.get_object(&id).await? else {
+                continue;
+            };
+            let object = objectkind::decode(&remote.ciphertext)?;
+
+            // Shared objects: gate on M7 provenance before installing, when we
+            // can (vault unlocked + team known). A failed gate rejects the object.
+            if let WireObject::Shared(shared) = &object {
+                if vault.is_unlocked() {
+                    match Self::verify_shared(vault, shared) {
+                        Ok(()) => {}
+                        Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
+                        | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
+                            // Reject: do NOT install an unverifiable shared version.
+                            if !report.rejected.contains(&id) {
+                                report.rejected.push(id.clone());
+                            }
+                            continue;
+                        }
+                        // Team unknown locally (cannot verify yet) or another
+                        // vault error: install the opaque ciphertext but do not
+                        // claim it verified — the member verifies on first open.
+                        Err(SyncError::Vault(VaultError::TeamNotFound(_))) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            Self::install(vault, &object, remote.version as u64)?;
+            if !report.pulled.contains(&id) {
+                report.pulled.push(id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Install a wire object locally at the server-acknowledged version,
+    /// dispatching on kind so the right on-disk encoding + ledger epoch are used.
+    fn install(vault: &mut Vault, object: &WireObject, version: u64) -> Result<()> {
+        match object {
+            WireObject::Personal(o) => vault.write_sealed_object(o, version)?,
+            WireObject::Shared(o) => vault.write_shared_object_with_version(o, version)?,
+        }
+        Ok(())
+    }
+
+    /// Decrypt a wire object for conflict resolution. Personal objects open under
+    /// the UMK; shared objects open under the team's Team Key only after their M7
+    /// provenance verifies (so an unauthorized version cannot influence freshness
+    /// resolution). Propagates the provenance error so the caller can reject.
+    fn open_for_conflict(&self, vault: &mut Vault, object: &WireObject) -> Result<Vec<u8>> {
+        match object {
+            WireObject::Personal(o) => Ok(vault.open_sealed_object(o)?),
+            WireObject::Shared(o) => Ok(Self::open_shared_verified(vault, o)?),
+        }
+    }
+
+    /// Verify a shared object's provenance against its team's authorized
+    /// refresher (M7), without decrypting. Reuses [`SharedObject::verify_provenance`].
+    fn verify_shared(vault: &mut Vault, object: &SharedObject) -> Result<()> {
+        let team = vault.read_team(&object.team_id)?;
+        Ok(object.verify_provenance(&team)?)
+    }
+
+    /// Verify + open a shared object under the team's Team Key (M7
+    /// [`SharedObject::open_verified`]). The team is read from disk and the Team
+    /// Key is unwrapped via this vault's identity (the member must be on the
+    /// roster). Surfaces a provenance error before ever unwrapping the DEK.
+    fn open_shared_verified(vault: &mut Vault, object: &SharedObject) -> Result<Vec<u8>> {
+        let team: TeamState = vault.read_team(&object.team_id)?;
+        let team_key: TeamKey = vault.unwrap_team_key_as_identity(&object.team_id)?;
+        Ok(object.open_verified(&team, &team_key)?)
+    }
+}

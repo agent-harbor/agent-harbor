@@ -1929,7 +1929,17 @@ mod tests {
     /// Action: `openat(fd, "file.txt", O_WRONLY)` (write operation)
     /// Assert: Triggers copy-up, creates upper layer entry
     #[test]
-    #[ignore]
+    // The bare `#[ignore]` here was previously invisible on sweeps. Upgrade to
+    // a reasoned ignore string so `cargo test -- --ignored` (and CI dashboards
+    // that scrape ignore reasons) name the gap explicitly. The underlying
+    // limitation is described in the doc comment above: this test needs the
+    // sandboxed-child runner pattern (T25.13's fork()/UDS approach) before it
+    // can actually exercise overlay copy-up. Until that runner lands, leaving
+    // the test #[ignore]'d is correct; what we don't want is the silent kind
+    // that's indistinguishable from "we don't care about this test".
+    #[ignore = "T25.11: overlay copy-up semantics — requires sandboxed child runner \
+                (the overlay is only visible to processes inside an AgentFS sandbox; \
+                a regular test process can't access it). See doc comment for design."]
     fn test_t25_11_overlay_filesystem_semantics() {
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,

@@ -43,6 +43,7 @@ members = [
   "crates/ah-ampa-placement",
   # AMPA UI-automation adapter SDK (Phase E.4 of AMPA v1.1)
   "crates/ah-ampa-ui-adapter-sdk",
+  "crates/ah-authenticator",
   # Human-cadence sampling (typing/idle pacing) for ah browser + AMPA adapters
   "crates/ah-automation-pacing",
   # Interactive background process management for agent systems
@@ -55,6 +56,8 @@ members = [
   "crates/ah-cloud-adapter-proto",
   # Per-platform first-boot bootstrap-payload renderer (BI1 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-cloud-bootstrap",
+  # Cloud VM adapters implementing VmOrchestrator for public + local clouds (SC13)
+  "crates/ah-cloud-vm",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   # Command trace shim
@@ -131,6 +134,8 @@ members = [
   "crates/ah-rest-client-mock",
   "crates/ah-rest-mock-client",
   "crates/ah-rest-server",
+  # Unified RunningAgent trait (SC32) — abstracts ACP/PTY/Remote backends
+  "crates/ah-running-agent",
   "crates/ah-sandbox",
   # Windows sandbox interpose DLL (cdylib)
   "crates/ah-sandbox-interpose-shim",
@@ -160,6 +165,12 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
+  "crates/ah-vault",
+  # Pure, I/O-free vault crypto foundation (M0 — Platform-Login-and-Credential-Sync)
+  "crates/ah-vault-crypto",
+  # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
+  "crates/ah-vault-sync-client",
   "crates/ah-vm",
   "crates/ah-vm-lifecycle",
   "crates/ah-vm-provision",
@@ -281,6 +292,7 @@ ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
 ah-ampa-ui-adapter-sdk = { path = "./crates/ah-ampa-ui-adapter-sdk" }
+ah-authenticator = { path = "./crates/ah-authenticator" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
@@ -289,6 +301,7 @@ ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
 ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
+ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
 ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }
 ah-command-trace-proto = { path = "./crates/ah-command-trace-proto" }
@@ -348,6 +361,7 @@ ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }
 ah-rest-mock-client = { path = "./crates/ah-rest-mock-client" }
 ah-rest-server = { path = "./crates/ah-rest-server" }
+ah-running-agent = { path = "./crates/ah-running-agent" }
 ah-sandbox = { path = "./crates/ah-sandbox" }
 ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
 ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
@@ -369,6 +383,9 @@ ah-tier1 = { path = "./crates/ah-tier1" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
+ah-vault = { path = "./crates/ah-vault" }
+ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
+ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
 ah-vm = { path = "./crates/ah-vm" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
@@ -459,7 +476,12 @@ quinn = { version = "0.11", default-features = false, features = [
 ] }
 ratatui = "0.29"
 raw-window-handle = "0.6"
-rcgen = "0.13"
+# SC22 D2: the `x509-parser` feature unlocks
+# `CertificateParams::from_ca_cert_pem`, which `SvidIssuer::
+# from_pem_materials` uses to reconstruct an operator-supplied CA
+# from disk so `--server-identity files / spiffe + --server-ca-cert /
+# --server-ca-key` work end-to-end.
+rcgen = { version = "0.13", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "stream",
@@ -567,7 +589,6 @@ tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", bra
   "search",
 ] }
 vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
-
 # NOTE: Use vendored copies of dependencies to keep versions in sync and enable offline builds
 # [patch."https://github.com/blocksense-network/tui-textarea"]
 # tui-textarea = { path = "./vendor/tui-textarea" }

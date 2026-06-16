@@ -1,0 +1,499 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Microsoft Azure VM adapter.
+//!
+//! Drives Azure Resource Manager (ARM) via `https://management.azure.com`.
+//!
+//! - Bootstrap ships via `properties.osProfile.customData` (base64
+//!   per BI1 §3, Azure row).
+//! - Image discovery: Shared Image Gallery (ACG) "latest" reference
+//!   per Cloud-VM-Base-Images.md §4.
+//! - Credentials: AZURE_CLIENT_ID/AZURE_TENANT_ID/AZURE_CLIENT_SECRET
+//!   (live-azure feature) or a pre-minted Bearer token in tests.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ah_cloud_bootstrap::{BootstrapPayload, Platform, RenderContext};
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
+};
+use serde_json::json;
+
+use crate::CloudOrchestrator;
+use crate::carrier::{BootstrapCarrier, choose_carrier};
+
+/// Configuration for the Azure VM orchestrator.
+#[derive(Debug, Clone)]
+pub struct AzureVmConfig {
+    /// Subscription id (GUID).
+    pub subscription_id: String,
+    /// Resource group the VMs live in.
+    pub resource_group: String,
+    /// Azure region (`eastus`, `westeurope`, …).
+    pub location: String,
+    /// Endpoint override (defaults to `https://management.azure.com`).
+    pub endpoint_override: Option<String>,
+    /// OAuth2 bearer token from `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`.
+    pub bearer_token: Option<String>,
+    /// Default VM size if `VmCreateOptions.cpus` is None.
+    pub default_vm_size: String,
+}
+
+impl AzureVmConfig {
+    /// Convenience constructor with sensible defaults.
+    pub fn new(
+        subscription_id: impl Into<String>,
+        resource_group: impl Into<String>,
+        location: impl Into<String>,
+    ) -> Self {
+        Self {
+            subscription_id: subscription_id.into(),
+            resource_group: resource_group.into(),
+            location: location.into(),
+            endpoint_override: None,
+            bearer_token: None,
+            default_vm_size: "Standard_B2ms".to_string(),
+        }
+    }
+}
+
+/// Azure VM orchestrator.
+pub struct AzureVmOrchestrator {
+    config: AzureVmConfig,
+    endpoint: String,
+    http: reqwest::blocking::Client,
+    cache: Mutex<HashMap<String, CachedInstance>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedInstance {
+    state: VmState,
+    name: String,
+    #[allow(dead_code)]
+    vm_size: String,
+}
+
+impl AzureVmOrchestrator {
+    /// Construct from a config.
+    pub fn new(config: AzureVmConfig) -> Result<Self, VmError> {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| VmError::OperationFailed(format!("build http client: {e}")))?;
+        let endpoint = config
+            .endpoint_override
+            .clone()
+            .unwrap_or_else(|| "https://management.azure.com".to_string());
+        Ok(Self {
+            config,
+            endpoint,
+            http,
+            cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Subscription.
+    pub fn subscription_id(&self) -> &str {
+        &self.config.subscription_id
+    }
+
+    /// Resource group.
+    pub fn resource_group(&self) -> &str {
+        &self.config.resource_group
+    }
+
+    /// Location.
+    pub fn location(&self) -> &str {
+        &self.config.location
+    }
+
+    fn vm_url(&self, vm_name: &str) -> String {
+        format!(
+            "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{vm_name}?api-version=2024-03-01",
+            self.endpoint, self.config.subscription_id, self.config.resource_group
+        )
+    }
+
+    fn vm_action_url(&self, vm_name: &str, action: &str) -> String {
+        format!(
+            "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{vm_name}/{action}?api-version=2024-03-01",
+            self.endpoint, self.config.subscription_id, self.config.resource_group
+        )
+    }
+
+    fn auth_req(
+        &self,
+        mut req: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        if let Some(tok) = &self.config.bearer_token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        req
+    }
+
+    fn put_json(&self, url: &str, body: &serde_json::Value) -> Result<serde_json::Value, VmError> {
+        let resp = self
+            .auth_req(self.http.put(url).json(body))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure put: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| VmError::OperationFailed(format!("read body: {e}")))?;
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "azure PUT returned HTTP {status}: {text}"
+            )));
+        }
+        serde_json::from_str(&text).or_else(|_| Ok(serde_json::json!({"raw": text})))
+    }
+
+    fn post_action(&self, url: &str) -> Result<(), VmError> {
+        let resp = self
+            .auth_req(self.http.post(url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure post: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 202 {
+            let text = resp.text().unwrap_or_default();
+            return Err(VmError::OperationFailed(format!(
+                "azure POST returned HTTP {status}: {text}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl VmOrchestrator for AzureVmOrchestrator {
+    fn id(&self) -> &'static str {
+        "azure-vm"
+    }
+    fn name(&self) -> &'static str {
+        "Azure Virtual Machines"
+    }
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        &["linux", "windows"]
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        Ok(vec![])
+    }
+
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        let payload = crate::aws::stub_bootstrap(opts);
+        self.create_vm_with_bootstrap(opts, &payload)
+    }
+
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        self.post_action(&self.vm_action_url(vm, "start"))?;
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = VmState::Running;
+        }
+        Ok(())
+    }
+
+    fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        let action = if force { "powerOff" } else { "deallocate" };
+        self.post_action(&self.vm_action_url(vm, action))?;
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = VmState::Stopped;
+        }
+        Ok(())
+    }
+
+    fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
+        let url = self.vm_url(vm);
+        let resp = self
+            .auth_req(self.http.delete(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure delete: {e}")))?;
+        if !resp.status().is_success() && resp.status().as_u16() != 202 {
+            return Err(VmError::OperationFailed(format!(
+                "azure delete returned HTTP {}",
+                resp.status()
+            )));
+        }
+        self.cache.lock().unwrap().remove(vm);
+        Ok(())
+    }
+
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        let cache = self.cache.lock().unwrap();
+        if let Some(c) = cache.get(vm) {
+            return Ok(VmInfo {
+                id: vm.clone(),
+                name: c.name.clone(),
+                state: c.state,
+                arch: Some("x86_64".to_string()),
+                os: Some("linux".to_string()),
+                ssh_endpoint: None,
+            });
+        }
+        Err(VmError::NotFound(vm.clone()))
+    }
+
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        let cache = self.cache.lock().unwrap();
+        Ok(cache
+            .iter()
+            .map(|(id, c)| VmInfo {
+                id: id.clone(),
+                name: c.name.clone(),
+                state: c.state,
+                arch: Some("x86_64".to_string()),
+                os: Some("linux".to_string()),
+                ssh_endpoint: None,
+            })
+            .collect())
+    }
+
+    fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+    fn copy_to_vm(&self, _vm: &VmId, _host_path: &Path, _guest_path: &str) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+    fn copy_from_vm(
+        &self,
+        _vm: &VmId,
+        _guest_path: &str,
+        _host_path: &Path,
+    ) -> Result<(), VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+    fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
+        Err(VmError::NotAvailable(self.id()))
+    }
+}
+
+impl CloudOrchestrator for AzureVmOrchestrator {
+    fn cloud_id(&self) -> &'static str {
+        "azure-vm"
+    }
+
+    fn create_vm_with_bootstrap(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+    ) -> Result<VmId, VmError> {
+        let cp = choose_carrier(Platform::Azure, bootstrap, &RenderContext::default())
+            .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
+        let custom_data_b64 = match &cp.carrier {
+            BootstrapCarrier::UserData { .. } => cp.carrier.user_data_base64().unwrap_or_default(),
+            BootstrapCarrier::SecondStageDescriptor { json_bytes, .. } => {
+                ah_cloud_bootstrap::base64_encode(json_bytes)
+            }
+            other => {
+                return Err(VmError::OperationFailed(format!(
+                    "Azure expects UserData carrier; got {:?}",
+                    other
+                )));
+            }
+        };
+
+        let name = opts
+            .name
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("ah-vm-{}", uuid::Uuid::new_v4()));
+        let vm_size = if let Some(cpus) = opts.cpus {
+            if cpus >= 8 {
+                "Standard_D8s_v5"
+            } else if cpus >= 4 {
+                "Standard_D4s_v5"
+            } else {
+                "Standard_B2ms"
+            }
+        } else {
+            self.config.default_vm_size.as_str()
+        };
+
+        // Azure VM resource. The image reference uses ACG ("latest") per
+        // Cloud-VM-Base-Images.md §4.
+        let image_reference = if opts.image.contains('/') {
+            // Full ACG version path.
+            json!({"id": opts.image})
+        } else {
+            json!({
+                "id": format!(
+                    "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/galleries/ahgallery/images/{}/versions/latest",
+                    self.config.subscription_id, self.config.resource_group,
+                    opts.image.split('@').next().unwrap_or(opts.image)
+                )
+            })
+        };
+        let body = json!({
+            "location": self.config.location,
+            "tags": {
+                "ah-vm-id": bootstrap.vm_id.clone(),
+            },
+            "properties": {
+                "hardwareProfile": {"vmSize": vm_size},
+                "storageProfile": {
+                    "imageReference": image_reference,
+                    "osDisk": {
+                        "createOption": "FromImage",
+                        "managedDisk": {"storageAccountType": "Premium_LRS"},
+                    },
+                },
+                "osProfile": {
+                    "computerName": name,
+                    "adminUsername": "admin",
+                    "customData": custom_data_b64,
+                    "linuxConfiguration": {
+                        "disablePasswordAuthentication": true,
+                        "ssh": {
+                            "publicKeys": [{
+                                "path": "/home/admin/.ssh/authorized_keys",
+                                "keyData": bootstrap.creator.ssh_authorized_key.clone(),
+                            }],
+                        },
+                    },
+                },
+                "networkProfile": {
+                    "networkInterfaces": [{
+                        "id": format!(
+                            "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkInterfaces/{}",
+                            self.config.subscription_id, self.config.resource_group, name
+                        ),
+                    }],
+                },
+            },
+        });
+        let url = self.vm_url(&name);
+        self.put_json(&url, &body)?;
+
+        self.cache.lock().unwrap().insert(
+            name.clone(),
+            CachedInstance {
+                state: VmState::Starting,
+                name: name.clone(),
+                vm_size: vm_size.to_string(),
+            },
+        );
+        Ok(name)
+    }
+
+    fn list_regions(&self) -> Result<Vec<String>, VmError> {
+        let url = format!(
+            "{}/subscriptions/{}/locations?api-version=2022-12-01",
+            self.endpoint, self.config.subscription_id
+        );
+        let resp = self
+            .auth_req(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure regions: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "azure regions returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(items) = body.get("value").and_then(|v| v.as_array()) {
+            for it in items {
+                if let Some(n) = it.get("name").and_then(|v| v.as_str()) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_http::{CannedResponse, Method, MockServer};
+
+    fn make_orch(endpoint: &str) -> AzureVmOrchestrator {
+        let mut cfg =
+            AzureVmConfig::new("00000000-0000-0000-0000-000000000000", "rg-test", "eastus");
+        cfg.endpoint_override = Some(endpoint.to_string());
+        cfg.bearer_token = Some("TESTTOKEN".to_string());
+        AzureVmOrchestrator::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn stub_records_subscription_and_rg() {
+        let orch = make_orch("http://localhost:0");
+        assert_eq!(orch.resource_group(), "rg-test");
+        assert_eq!(orch.location(), "eastus");
+        assert_eq!(orch.id(), "azure-vm");
+    }
+
+    #[test]
+    fn create_vm_puts_with_custom_data_base64() {
+        let server = MockServer::start();
+        server.route(Method::Put, "/subscriptions/", |_| {
+            CannedResponse::ok_json(
+                serde_json::json!({"properties": {"provisioningState": "Creating"}}),
+            )
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("az-vm"),
+            image: "agent-harbor-base-x86_64",
+            cpus: Some(4),
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).unwrap();
+        assert_eq!(id, "az-vm");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+        let custom_data =
+            body["properties"]["osProfile"]["customData"].as_str().expect("customData");
+        assert!(!custom_data.is_empty());
+        // Should be base64-decodable.
+        let decoded = ah_cloud_bootstrap::base64_decode(custom_data).unwrap();
+        let yaml = String::from_utf8(decoded).unwrap();
+        assert!(yaml.starts_with("#cloud-config"));
+    }
+
+    #[test]
+    fn start_force_stop_dispatches_power_off() {
+        let server = MockServer::start();
+        server.route(Method::Put, "/", |_| {
+            CannedResponse::ok_json(serde_json::json!({}))
+        });
+        server.route(Method::Post, "/", |_| CannedResponse {
+            status: 202,
+            body: "{}".to_string(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("life"),
+            image: "agent-harbor-base-x86_64",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).unwrap();
+        orch.start_vm(&id).unwrap();
+        orch.stop_vm(&id, true).unwrap(); // force=true → powerOff
+
+        let uris: Vec<String> = server.captured().iter().map(|r| r.uri.clone()).collect();
+        assert!(uris.iter().any(|u| u.contains("/start")));
+        assert!(uris.iter().any(|u| u.contains("/powerOff")));
+    }
+}

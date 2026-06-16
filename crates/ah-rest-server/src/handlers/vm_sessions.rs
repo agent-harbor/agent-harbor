@@ -64,7 +64,14 @@ const DEFAULT_PROJECT_ID: &str = "ah-local-default";
 /// Request body for `POST /api/v1/vm-sessions/launch`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmSessionLaunchRequest {
-    /// Backend selection (`"tart"`, `"lima"`, `"qemu"`, `"auto"`).
+    /// Backend selection (`"tart"`, `"lima"`, `"qemu"`, `"auto"`,
+    /// or — after SC10 — `"devcontainer"` / `"docker"` / `"podman"`
+    /// to dispatch through the in-container pull-RPC topology
+    /// described in `Project-VM-Recipes.md §"In-container bootstrap"`.
+    /// The handler is substrate-agnostic; the installed
+    /// `RoutingVmSessionLauncher` on the CLI side routes container
+    /// requests to the Docker/Podman implementation and everything
+    /// else to the VM implementation.
     pub vm_orchestrator: String,
     /// Stable VM identifier — surfaces in the JWT scope, the
     /// presence-registry key, and the response.

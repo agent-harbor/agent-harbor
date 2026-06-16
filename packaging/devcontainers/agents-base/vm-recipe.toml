@@ -1,0 +1,63 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC28 — Layer-2.5 `agent-harbor-agents-base` recipe (flavor-aware).
+#
+# Builds on top of the SC28 Layer-2 base image. The `[base].flavor`
+# field (added in SC27 for VM bases; reused by SC28 for devcontainers)
+# selects which Dockerfile variant the recipe driver dispatches to:
+#
+#   [base].flavor = "nixos"   → Dockerfile.nixos (FROM nixos-devcontainer-base)
+#   [base].flavor = "ubuntu"  → Dockerfile.ubuntu (FROM ubuntu-devcontainer-base)
+#   [base].flavor = "hybrid"  → Dockerfile.legacy-hybrid (SC11 nix-on-ubuntu)
+#
+# The recipe driver locates the right Dockerfile via
+# `Dockerfile.<flavor>` matching when a flavor is specified. When no
+# flavor is given, the default is `"nixos"` (Family A).
+#
+# See:
+#   - Dockerfile.nixos / Dockerfile.ubuntu / Dockerfile.legacy-hybrid.
+#   - specs/Public/Project-VM-Recipes.md §"[base] — parent image"
+#     for the `flavor` field semantics.
+#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+#     Images" for the architecture.
+
+[recipe]
+name = "agent-harbor-agents-base"
+description = "Layer-2.5 SC28: flavor-aware agentic CLI bundle on top of nixos-base / ubuntu-base / nix-on-ubuntu-base"
+output_image_pattern = "agent-harbor-agents-base"
+maintainers = ["agent-harbor-devs"]
+
+[base]
+kind = "devcontainer"
+# Default to the SC28 Family A NixOS Layer-2 base. The Dockerfile
+# variant for the chosen flavor receives this as its `${NIXOS_BASE_IMAGE}`
+# / `${UBUNTU_BASE_IMAGE}` build arg through the driver's image
+# substitution table.
+image = "agent-harbor-nixos-devcontainer-base:latest"
+family = "linux-nixos-24.11"
+flavor = "nixos"
+
+[[stage]]
+name = "probe-agents-installed"
+script = "scripts/probe.sh"
+user = "agent"
+timeout_secs = 60
+
+cache_key_inputs = [
+  "Dockerfile.nixos",
+  "Dockerfile.ubuntu",
+  "Dockerfile.legacy-hybrid",
+  "scripts/install-agents.sh",
+  "scripts/install-agents-ubuntu.sh",
+  "scripts/probe.sh",
+  "hooks/ah-emit-session-moment.sh",
+  "hooks/README.md",
+]
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+
+[shutdown]
+graceful_timeout_secs = 10

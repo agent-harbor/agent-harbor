@@ -1,0 +1,225 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! On-disk persistence of the platform login session (M2).
+//!
+//! `ah login` obtains a JWT access + refresh token pair from the platform
+//! (`specs/Public/Platform-Login-and-Credential-Sync.md` §"`ah login`" step 1)
+//! and stores it via `ah-rest-client`'s `AuthMethod::Bearer`. This module owns
+//! the *at-rest* representation of that session so `ah login` / `ah logout` and
+//! later vault-sync code can share a single source of truth.
+//!
+//! ## Location
+//!
+//! The session store lives inside the credentials tree documented in the design
+//! ("Storage Layout and Configuration") so that everything tied to the platform
+//! binding sits under one directory:
+//!
+//! ```text
+//! {config-dir}/credentials/vault/session.json   # mode 0600
+//! ```
+//!
+//! It is a small map keyed by the resolved server URL, so a single machine can
+//! hold sessions against several `--server` targets without clobbering one
+//! another. `ah login` is idempotent: re-running for the same server *replaces*
+//! that key's entry rather than appending a duplicate (design §"`ah login` is
+//! idempotent").
+//!
+//! ## Secrets
+//!
+//! The file holds bearer tokens — sensitive but not vault key material. It is
+//! written atomically with owner-only (0600) permissions, mirroring how
+//! `ah-vault` and `ah-credentials` persist their private blobs. No vault unlock
+//! secret is ever written here (design §"Secret material is never written in
+//! plaintext to config").
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// File name of the session store under `{credentials_dir}/vault/`.
+pub const SESSION_FILE: &str = "session.json";
+
+/// A single persisted platform session for one `--server` target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    /// Resolved platform base URL this session authenticates against.
+    pub server: String,
+    /// JWT access token (`Authorization: Bearer <jwt>`).
+    pub access_token: String,
+    /// JWT refresh token used to mint a fresh access token on expiry.
+    pub refresh_token: String,
+    /// Unix timestamp (seconds) at which the access token expires, if known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub access_token_expires_at: Option<i64>,
+    /// Human-readable device name advertised to the platform at login time.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub device_name: Option<String>,
+}
+
+impl SessionEntry {
+    /// Whether the access token is at or past its expiry (with a small skew so
+    /// we refresh slightly early rather than racing the server clock).
+    pub fn is_access_token_expired(&self, now_unix: i64) -> bool {
+        match self.access_token_expires_at {
+            // 30s skew: refresh just before the server would reject the token.
+            Some(exp) => now_unix >= exp - 30,
+            None => false,
+        }
+    }
+}
+
+/// The on-disk session store: a map of server-URL → [`SessionEntry`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionStore {
+    #[serde(default)]
+    sessions: BTreeMap<String, SessionEntry>,
+}
+
+impl SessionStore {
+    /// Resolve the session-file path under a credentials storage directory
+    /// (the directory `ah-credentials`' `CredentialsConfig::storage_dir()`
+    /// resolves to, e.g. `~/.config/agent-harbor/credentials`).
+    pub fn path_in(credentials_dir: &Path) -> PathBuf {
+        credentials_dir.join("vault").join(SESSION_FILE)
+    }
+
+    /// Load the store from `path`, returning an empty store when absent.
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let bytes =
+            fs::read(path).with_context(|| format!("read session store {}", path.display()))?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse session store {}", path.display()))
+    }
+
+    /// Look up the session for a server URL.
+    pub fn get(&self, server: &str) -> Option<&SessionEntry> {
+        self.sessions.get(server)
+    }
+
+    /// Insert or replace the session for its server (idempotent re-login).
+    pub fn upsert(&mut self, entry: SessionEntry) {
+        self.sessions.insert(entry.server.clone(), entry);
+    }
+
+    /// Remove the session for a server, returning it if present.
+    pub fn remove(&mut self, server: &str) -> Option<SessionEntry> {
+        self.sessions.remove(server)
+    }
+
+    /// Whether any session is stored.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// Persist atomically with owner-only (0600) permissions on Unix.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create session dir {}", parent.display()))?;
+            set_dir_private(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self).context("serialize session store")?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &json)
+            .with_context(|| format!("write temp session store {}", tmp.display()))?;
+        set_file_private(&tmp)?;
+        fs::rename(&tmp, path)
+            .with_context(|| format!("rename session store into place {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn set_file_private(path: &Path) -> Result<()> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let mut perms = meta.permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(path, perms).with_context(|| format!("chmod 0600 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_file_private(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_private(path: &Path) -> Result<()> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let mut perms = meta.permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(path, perms).with_context(|| format!("chmod 0700 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_dir_private(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample(server: &str) -> SessionEntry {
+        SessionEntry {
+            server: server.to_string(),
+            access_token: "access".to_string(),
+            refresh_token: "refresh".to_string(),
+            access_token_expires_at: Some(1_000),
+            device_name: Some("dev".to_string()),
+        }
+    }
+
+    #[test]
+    fn roundtrip_and_idempotent_upsert() {
+        let dir = tempdir().unwrap();
+        let path = SessionStore::path_in(dir.path());
+
+        let mut store = SessionStore::load(&path).unwrap();
+        assert!(store.is_empty());
+
+        store.upsert(sample("https://a"));
+        store.save(&path).unwrap();
+
+        // Re-login for the same server replaces, does not duplicate.
+        let mut store = SessionStore::load(&path).unwrap();
+        let mut updated = sample("https://a");
+        updated.access_token = "access2".to_string();
+        store.upsert(updated);
+        store.save(&path).unwrap();
+
+        let store = SessionStore::load(&path).unwrap();
+        assert_eq!(store.sessions.len(), 1);
+        assert_eq!(store.get("https://a").unwrap().access_token, "access2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_is_0600() {
+        let dir = tempdir().unwrap();
+        let path = SessionStore::path_in(dir.path());
+        let mut store = SessionStore::default();
+        store.upsert(sample("https://a"));
+        store.save(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "got 0o{mode:o}");
+    }
+
+    #[test]
+    fn expiry_uses_skew() {
+        let e = sample("https://a"); // expires_at = 1000
+        assert!(!e.is_access_token_expired(900));
+        assert!(e.is_access_token_expired(980)); // within 30s skew window
+        assert!(e.is_access_token_expired(1_000));
+    }
+}

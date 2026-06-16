@@ -38,7 +38,7 @@ use anyhow::{Result, bail};
 #[cfg(unix)]
 use chrono::Utc;
 #[cfg(unix)]
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(unix)]
 use super::serve::{
@@ -118,6 +118,18 @@ pub struct UnifiedServerConfig {
     /// that only REST endpoints see, which is fine for `ah daemon
     /// serve` (no fleet-QUIC listener) but breaks LR4 end-to-end.
     pub executor_presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
+
+    /// SC22 D1: optional pre-constructed static executor router. When
+    /// `Some`, the runtime installs this exact instance into
+    /// `AppState::executor_session_router` instead of creating a
+    /// fresh one. The fleet-side `handle_executor_connection` keeps a
+    /// clone of the same `Arc<StaticExecutorRouter>` so it can call
+    /// `forget_routes_for_executor` on disconnect — without this
+    /// sharing, the REST stack and the fleet QUIC service would
+    /// observe two different routers and the disconnect cleanup
+    /// would be a no-op for the REST side.
+    pub executor_session_router:
+        Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 }
 
 #[cfg(not(unix))]
@@ -158,6 +170,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         upgrade_from,
         svid_issuer,
         executor_presence,
+        executor_session_router,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -395,8 +408,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // `register_executor_route` default is a no-op, so the in-tree
         // `StaticExecutorRouter` is the implementation that actually
         // accepts writes.
-        let session_router =
-            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+        //
+        // SC22 D1: prefer the caller-supplied router when one is set so
+        // the fleet-side `handle_executor_connection` can call
+        // `forget_routes_for_executor` against the SAME instance the
+        // REST handlers consult. The fallback path (no shared instance)
+        // still mints a private router so the legacy `ah daemon serve`
+        // entry point keeps working.
+        let session_router = executor_session_router.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
+        });
         state.executor_session_router = Some(
             session_router
                 as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
@@ -409,23 +430,62 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // (it builds the orchestrator lazily); other platforms keep
         // the default unconfigured launcher and surface a clear
         // 200+status="error" REST response.
-        #[cfg(target_os = "macos")]
-        {
-            match ah_vm::backends::tart::TartOrchestrator::new_macos() {
-                Ok(orch) => {
-                    let launcher = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
-                        std::sync::Arc::new(orch),
-                    );
-                    state.vm_session_launcher = launcher;
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "LR3: TartOrchestrator unavailable; vm-sessions/launch will surface a configuration error"
-                    );
+        //
+        // SC10: in addition to the Tart-backed VM launcher, install a
+        // Docker/Podman-backed devcontainer launcher when one of the
+        // container runtimes is on PATH. The two launchers are wrapped
+        // in a `RoutingVmSessionLauncher` that dispatches per request
+        // by the `vm_orchestrator` token (`"devcontainer"` / `"docker"`
+        // / `"podman"` → container; anything else → VM). The endpoint
+        // shape stays identical so existing callers don't break.
+        let vm_launcher: std::sync::Arc<
+            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+        > = {
+            #[cfg(target_os = "macos")]
+            {
+                match ah_vm::backends::tart::TartOrchestrator::new_macos() {
+                    Ok(orch) => {
+                        let l = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
+                            std::sync::Arc::new(orch),
+                        );
+                        l as std::sync::Arc<
+                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                        >
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "LR3: TartOrchestrator unavailable; falling back to \
+                             UnconfiguredVmSessionLauncher for VM requests"
+                        );
+                        state.vm_session_launcher.clone()
+                    }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            {
+                state.vm_session_launcher.clone()
+            }
+        };
+
+        let dc_launcher: Option<
+            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+        > = crate::agent::devcontainer_session_launcher::DevcontainerSessionLauncher::detect().map(
+            |l| l as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+        );
+
+        if dc_launcher.is_some() {
+            tracing::info!(
+                "SC10: DevcontainerSessionLauncher available; vm-sessions/launch \
+                 routes container requests to docker/podman"
+            );
         }
+
+        state.vm_session_launcher =
+            crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::new(
+                vm_launcher,
+                dc_launcher,
+            );
 
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
@@ -771,6 +831,32 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         })
     });
 
+    // M14: start the background credential-sync driver for an enrolled,
+    // logged-in host. The driver runs `ah-vault-sync-client`'s `run_interval`
+    // on a config-driven interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon
+    // knob, default 5 min), building a `VaultSyncClient` from the bearer token
+    // `ah login` stored for the daemon's configured platform server. It is
+    // gated on session+vault presence: a host with no platform session or no
+    // initialized vault simply does not start the driver (no error). The
+    // returned handle is shut down cleanly below alongside the other tasks.
+    let vault_sync_handle = match remote_server.as_deref() {
+        Some(server) if server.starts_with("http://") || server.starts_with("https://") => {
+            match ah_credentials::CredentialsConfig::default().storage_dir() {
+                Ok(credentials_dir) => {
+                    crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, server)
+                }
+                Err(err) => {
+                    warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
+                    None
+                }
+            }
+        }
+        _ => {
+            debug!("no http(s) platform server configured; background credential sync disabled");
+            None
+        }
+    };
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all UDS bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
@@ -807,6 +893,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             Ok(())
         }
     };
+
+    // M14: stop the background credential-sync driver cleanly so its in-flight
+    // pass finishes (or is cancelled at the next tick boundary) before the
+    // daemon exits.
+    if let Some(handle) = vault_sync_handle {
+        let passes = handle.shutdown().await;
+        debug!(
+            passes,
+            "background credential sync driver stopped on daemon exit"
+        );
+    }
 
     if let Some(uploader) = shutdown_uploader.take() {
         uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;

@@ -7,6 +7,7 @@ pub mod agentfs_helpers;
 pub mod audit;
 pub mod branch;
 pub mod credential_selection;
+pub mod devcontainer_session_launcher;
 pub mod enroll;
 pub mod followers;
 pub mod fs;

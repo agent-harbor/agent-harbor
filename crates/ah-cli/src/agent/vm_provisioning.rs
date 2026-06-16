@@ -522,12 +522,29 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
 /// error whose message contains `"VM did not enroll within timeout"`
 /// so test #2 can assert on it.
 pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<ExitStatus> {
-    // The new-transport path supports the Tart backend only; other
-    // orchestrators surface a clear error so the user isn't silently
-    // bounced through a stub.
-    if cfg.vm_orchestrator != "tart" && cfg.vm_orchestrator != "auto" {
+    // SC13: in addition to tart/auto, vm_provisioning accepts the eight
+    // cloud orchestrator ids (the actual provisioning routes through
+    // `agent::start::create_vm_orchestrator`). Other locals (qemu,
+    // hyperv, virtualbox) still error out.
+    const ALLOWED_ORCH: &[&str] = &[
+        "tart",
+        "auto",
+        "aws-ec2",
+        "gcp-compute",
+        "azure-vm",
+        "oci-compute",
+        "hetzner-cloud",
+        "digitalocean",
+        "ovh-cloud",
+        "openstack",
+        // SC14
+        "kube-pod",
+        "kubevirt",
+        "nomad-job",
+    ];
+    if !ALLOWED_ORCH.contains(&cfg.vm_orchestrator.as_str()) {
         return Err(anyhow!(
-            "vm_provisioning supports the tart orchestrator only; '{}' is not implemented",
+            "vm_provisioning supports {ALLOWED_ORCH:?}; '{}' is not implemented",
             cfg.vm_orchestrator,
         ));
     }

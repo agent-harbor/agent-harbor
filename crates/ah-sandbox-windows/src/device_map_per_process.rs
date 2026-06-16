@@ -316,6 +316,19 @@ mod native {
             desired_access: u32,
             object_attributes: *mut ObjectAttributes,
         ) -> NTSTATUS;
+        /// Windows Vista+: like [`NtCreateDirectoryObject`] but accepts a
+        /// shadow directory whose entries fall through transparently for
+        /// names not found in the new directory.  This is what subst and
+        /// per-process sandboxing tools use to keep the global DOS drive
+        /// map (`C:`, `D:`, etc.) visible while overriding a subset of
+        /// drive letters in the private directory.
+        fn NtCreateDirectoryObjectEx(
+            directory_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            shadow_directory_handle: HANDLE,
+            flags: u32,
+        ) -> NTSTATUS;
         fn NtOpenDirectoryObject(
             directory_handle: *mut HANDLE,
             desired_access: u32,
@@ -360,6 +373,25 @@ mod native {
     }
 
     pub fn create_or_open_directory(path: &str) -> Result<Handle, DeviceMapError> {
+        // Open the global DOS namespace to use as a SHADOW DIRECTORY
+        // for our private device map.  Without this fall-back, the
+        // process loses access to every drive letter we don't
+        // explicitly populate — including the system drive `C:` that
+        // the loader uses for runtime DLLs, and (crucially) the drive
+        // that backs the WinFsp mount we're redirecting *to*: the
+        // target path `\??\C:\Users\…\branches\<id>` requires the
+        // private directory to know how to resolve `C:` to its
+        // underlying volume.  Using `NtCreateDirectoryObjectEx` with
+        // `\??\` as the shadow gives us that fall-through transparently.
+        //
+        // If opening the shadow directory fails (e.g. on a stripped
+        // sandbox, or pre-Vista), or if `NtCreateDirectoryObjectEx`
+        // returns STATUS_NOT_IMPLEMENTED, we fall back to plain
+        // `NtCreateDirectoryObject`; the caller's drive-letter override
+        // will still work for paths that don't depend on the global
+        // device map for their target resolution.
+        let shadow_handle = open_global_dos_namespace().unwrap_or(ptr::null_mut());
+
         let mut name = WideString::new(path)?;
         let mut attrs = object_attributes(
             ptr::null_mut(),
@@ -367,6 +399,28 @@ mod native {
             OBJ_CASE_INSENSITIVE | OBJ_OPENIF,
         );
         let mut handle = ptr::null_mut();
+
+        // Try the shadowing variant first.
+        let status_ex = if !shadow_handle.is_null() {
+            unsafe {
+                NtCreateDirectoryObjectEx(
+                    &mut handle,
+                    DIRECTORY_QUERY | DIRECTORY_TRAVERSE | DIRECTORY_CREATE_OBJECT,
+                    &mut attrs,
+                    shadow_handle,
+                    0,
+                )
+            }
+        } else {
+            -1 // sentinel: skip; fall through to plain Create
+        };
+        if status_ex == STATUS_SUCCESS || status_ex == STATUS_OBJECT_NAME_COLLISION {
+            if !shadow_handle.is_null() {
+                unsafe { CloseHandle(shadow_handle) };
+            }
+            return Ok(Handle(handle));
+        }
+        // Fall back to non-shadowing Create if Ex was unavailable.
         let status = unsafe {
             NtCreateDirectoryObject(
                 &mut handle,
@@ -374,6 +428,9 @@ mod native {
                 &mut attrs,
             )
         };
+        if !shadow_handle.is_null() {
+            unsafe { CloseHandle(shadow_handle) };
+        }
         if status == STATUS_SUCCESS || status == STATUS_OBJECT_NAME_COLLISION {
             return Ok(Handle(handle));
         }
@@ -388,6 +445,27 @@ mod native {
         };
         nt_result(open_status, "NtOpenDirectoryObject")?;
         Ok(Handle(handle))
+    }
+
+    /// Open `\??\` (the per-session DOS namespace) for use as a shadow
+    /// directory.  Returns a raw handle (caller closes) or NULL on
+    /// failure.
+    fn open_global_dos_namespace() -> Option<HANDLE> {
+        let mut name = WideString::new(r"\??\").ok()?;
+        let mut attrs = object_attributes(ptr::null_mut(), &mut name, OBJ_CASE_INSENSITIVE);
+        let mut handle = ptr::null_mut();
+        let status = unsafe {
+            NtOpenDirectoryObject(
+                &mut handle,
+                DIRECTORY_QUERY | DIRECTORY_TRAVERSE,
+                &mut attrs,
+            )
+        };
+        if status >= 0 && !handle.is_null() {
+            Some(handle)
+        } else {
+            None
+        }
     }
 
     pub fn replace_drive_symlink(

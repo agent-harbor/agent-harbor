@@ -1111,6 +1111,85 @@ impl VmOrchestrator for TartOrchestrator {
             Err(VmError::NotFound(image.to_string()))
         }
     }
+
+    /// SC22 C1a: `ah vm promote <image> --to <tag>`.
+    ///
+    /// Tart has no first-class "tag" primitive — aliasing happens by
+    /// cloning the source bundle under the new name. If `tag` already
+    /// exists we replace it (matches Tart's `tart push --replace` and
+    /// our own `finalize_as_image` semantics).
+    fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
+        let existing = self.list_tart_vms();
+        if !existing.iter().any(|v| v == image) {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if image == tag {
+            // No-op: promoting an image to its own name is harmless and
+            // happens during recipe-driver dry runs.
+            return Ok(());
+        }
+        if existing.iter().any(|v| v == tag) {
+            self.delete_tart_vm(tag);
+        }
+        self.clone_tart_vm(image, tag)
+    }
+
+    /// SC22 C1d: `tart list --format json` carries each entry's
+    /// `Size`, `State`, and (since Tart 2.x) a `Last Modified` field
+    /// we can use as a coarse creation timestamp.
+    ///
+    /// We deliberately accept either `CreatedAt` (newer Tart builds)
+    /// or `LastModified` (older builds that surface ctime only via
+    /// the file mtime of the bundle's `config.json`); the surface here
+    /// is the latest of whatever the row reports, which is what
+    /// `--older-than` should compare against.
+    fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+        let out = self.run_tart(&["list", "--format", "json"], Duration::from_secs(30))?;
+        if !out.status.success() {
+            return Err(VmError::OperationFailed(format!(
+                "tart list --format json failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let payload = String::from_utf8_lossy(&out.stdout);
+        parse_tart_image_created_at(&payload, image)
+    }
+}
+
+/// SC22 C1d: extract the `CreatedAt` / `LastModified` field for
+/// `image` from a `tart list --format json` payload. Factored out so
+/// unit tests can pin the parsing contract without spawning `tart`.
+fn parse_tart_image_created_at(
+    payload: &str,
+    image: &str,
+) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
+    let value: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|e| VmError::OperationFailed(format!("parse tart list JSON: {e}")))?;
+    let rows = value.as_array().ok_or_else(|| {
+        VmError::OperationFailed("tart list JSON: expected top-level array".to_string())
+    })?;
+    for row in rows {
+        let name = row.get("Name").and_then(|v| v.as_str());
+        if name != Some(image) {
+            continue;
+        }
+        // Try the candidate fields in priority order. Older Tart
+        // releases only report `LastModified` (mtime of the bundle);
+        // newer ones add `CreatedAt` (the wall-clock instant the
+        // bundle was minted via `tart clone`). Either is good enough
+        // for an age-based prune.
+        for key in ["CreatedAt", "Created At", "LastModified", "Last Modified"] {
+            if let Some(raw) = row.get(key).and_then(|v| v.as_str()) {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+                    return Ok(dt.with_timezone(&chrono::Utc));
+                }
+            }
+        }
+        return Err(VmError::OperationFailed(format!(
+            "tart list row for '{image}' has no parseable CreatedAt / LastModified field"
+        )));
+    }
+    Err(VmError::NotFound(image.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,6 +1341,36 @@ mod tests {
     fn test_tart_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TartOrchestrator>();
+    }
+
+    /// SC22 C1d: `parse_tart_image_created_at` walks the JSON rows
+    /// emitted by `tart list --format json` and returns the timestamp
+    /// for the matching name. We accept both the modern `CreatedAt`
+    /// field name and the older `LastModified` fallback.
+    #[test]
+    fn parse_tart_image_created_at_handles_created_at_field() {
+        let payload = r#"[
+          {"Source":"local","Name":"ah-old","Disk":40,"Size":12,"State":"stopped","CreatedAt":"2026-01-01T00:00:00Z"},
+          {"Source":"local","Name":"ah-new","Disk":40,"Size":12,"State":"running","CreatedAt":"2026-06-10T12:00:00Z"}
+        ]"#;
+        let ts = parse_tart_image_created_at(payload, "ah-old").unwrap();
+        assert_eq!(ts.to_rfc3339(), "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn parse_tart_image_created_at_falls_back_to_last_modified() {
+        let payload = r#"[
+          {"Source":"local","Name":"ah-old","LastModified":"2025-12-31T23:59:00Z"}
+        ]"#;
+        let ts = parse_tart_image_created_at(payload, "ah-old").unwrap();
+        assert_eq!(ts.to_rfc3339(), "2025-12-31T23:59:00+00:00");
+    }
+
+    #[test]
+    fn parse_tart_image_created_at_reports_not_found() {
+        let payload = "[]";
+        let err = parse_tart_image_created_at(payload, "missing").unwrap_err();
+        assert!(matches!(err, VmError::NotFound(name) if name == "missing"));
     }
 
     // ------------------------------------------------------------------

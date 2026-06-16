@@ -476,6 +476,30 @@ pub struct SnapshotInfo {
 pub struct BranchCreateRequest {
     pub from: Vec<u8>,
     pub name: Option<Vec<u8>>,
+    /// Workspace's drive-relative POSIX prefix, used by the AgentFS
+    /// WinFsp host to lay out this branch with the workspace files at
+    /// the prefix path (e.g. `/ah/dev/agent-harbor/foo.txt` inside the
+    /// branch).  The Windows sandbox needs the workspace exposed at its
+    /// original drive-shaped path so the per-process device map can
+    /// redirect the drive letter to the branch root and the child sees
+    /// its CWD at the original host path.  `None` preserves the legacy
+    /// "workspace at branch root" behavior (used by non-Windows hosts
+    /// and by tests that don't go through the sandbox).  See
+    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+    pub workspace_prefix: Option<Vec<u8>>,
+    /// Optional per-branch path-policy payload, JSON-encoded.  When
+    /// present, this is `serde_json::to_vec(&agentfs_core::PathPolicyConfig)`
+    /// — the policy tree that classifies every path access against the
+    /// six spec classes (workspace / overlay-backed cache / read-only
+    /// passthrough / persistent carve-out / blacklisted / default-deny).
+    /// `None` preserves the per-host policy (legacy behaviour for
+    /// non-sandbox use); the sandbox CLI always supplies one.
+    ///
+    /// Why JSON-as-bytes: PathPolicyConfig lives in `agentfs-core` and
+    /// keeping `agentfs-proto` free of an `agentfs-core` dependency
+    /// preserves the layering.  The daemon and host both ship in lock-
+    /// step with the proto, so wire-format brittleness is bounded.
+    pub path_policy_json: Option<Vec<u8>>,
 }
 
 /// Branch creation response payload
@@ -2009,11 +2033,30 @@ impl Request {
     }
 
     pub fn branch_create(from: String, name: Option<String>) -> Self {
+        Self::branch_create_with_prefix(from, name, None)
+    }
+
+    pub fn branch_create_with_prefix(
+        from: String,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+    ) -> Self {
+        Self::branch_create_with_prefix_and_policy(from, name, workspace_prefix, None)
+    }
+
+    pub fn branch_create_with_prefix_and_policy(
+        from: String,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+        path_policy_json: Option<Vec<u8>>,
+    ) -> Self {
         Self::BranchCreate((
             b"1".to_vec(),
             BranchCreateRequest {
                 from: from.into_bytes(),
                 name: name.map(|s| s.into_bytes()),
+                workspace_prefix: workspace_prefix.map(|s| s.into_bytes()),
+                path_policy_json,
             },
         ))
     }

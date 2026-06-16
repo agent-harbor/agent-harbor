@@ -9,6 +9,11 @@
 use async_trait::async_trait;
 
 pub mod error;
+pub mod path_classifier;
+pub mod path_policy_builder;
+
+pub use path_classifier::{PathCategory, PathClassifier, PathClassifierBuilder};
+pub use path_policy_builder::PathPolicyBuilder;
 
 /// Result type for sandbox operations.
 pub type Result<T> = std::result::Result<T, Error>;

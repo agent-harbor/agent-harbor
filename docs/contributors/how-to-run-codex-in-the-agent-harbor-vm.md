@@ -266,23 +266,48 @@ ok
 test result: ok. 1 passed; 0 failed; ...
 ```
 
-### Live VM demo — current status
+### Live VM demo — VERIFIED (SC19, June 2026)
 
-Running the full live demo against the project image still requires the
-SC3 in-VM enrollment chain to work end to end. As of this commit the
-cached `ah-macos-tahoe-agent-harbor` image carries the pre-SC8 `ah`
-binary; the in-VM daemon's `drive_connection` loop in that binary does
-not always reach `ControlMessage::Hello`, so launch can time out at the
-60s `await_enrollment` step.
+The full live demo against the project image is now verified end to end
+once the cached `ah-macos-tahoe-agent-harbor` image is rebuilt so its
+baked `/usr/local/bin/ah` matches the host build:
 
-Refreshing the image with the post-SC8 binary requires a full image
-rebuild (the recipe's bootstrap stage runs in seconds when the cache
-hits, so the cache key needs the binary digest forced via
-`ah vm rebuild --force-cache-bust`). Until the rebuild lands, the in-
-process integration test above is the canonical SC8 verification.
+```sh
+CODEX_HOST_PATH=$HOME/.cache/ah-vm-deps/codex \
+  direnv exec . target/debug/ah vm rebuild --orchestrator tart .ah/vm-recipe.toml
+```
 
-When the full chain works, the in-VM `LocalServices::execute_agent`
-emits these markers in `/var/lib/ah/enrollment-daemon-internal.log`:
+The SC5 bootstrap script (`scripts/dev-vm/stages/agent-harbor-bootstrap.sh`)
+now refreshes the in-VM `ah` binary from the host's `target/debug/ah`
+via the `host-ah` share on every rebuild, so a `cargo build -p ah-cli`
+
+- `ah vm rebuild` cycle reliably rolls the in-VM daemon forward. The
+  script also rewrites the binary's libiconv `install_name` to
+  `/usr/lib/libiconv.2.dylib` (the dyld-shared-cache stub) so the
+  Nix-linked debug build runs without the host's nix store, and
+  re-`codesign`s with the ad-hoc identity so SIP accepts the rewritten
+  binary.
+
+It also stages a world-readable mirror of the repo at
+`/var/lib/ah/agent-harbor` so the `ah-enroll`-uid in-VM agent (which
+cannot enter the admin-owned `/Users/admin/agent-harbor`) has a real
+git working copy to `cd` into for both `ExecuteAgent` and SC9's
+`git diff HEAD`.
+
+After the rebuild, launching a session reaches `status="agent_exited"`
+and the host's recordings directory carries the in-VM AHR file:
+
+```text
+$ curl -fsS http://127.0.0.1:4111/api/v1/vm-sessions/launch -d '{...,"cwd":"/var/lib/ah/agent-harbor",...}'
+{"session_id":"vm-session-ah-macos-tahoe-agent-harbor","status":"agent_exited","exit_code":1,
+ "stdout":"[SC8 in-VM recording] uploaded 4 AHR records to http://192.168.64.1:4111 …"}
+
+$ ls "/Users/zahary/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/"
+events.ahr   # AHRC magic + 4 length-prefixed records (637 bytes)
+```
+
+The in-VM `LocalServices::execute_agent` emits these markers in
+`/var/lib/ah/enrollment-daemon-internal.log` during the run:
 
 ```text
 in-vm-local-services: SC8: execute_agent — spawning agent under PassthroughRecorder
@@ -291,20 +316,16 @@ in-vm-local-services: SC8: recorder finished; agent process exited
 in-vm-local-services: SC8: uploading recorded AHR records to host
 ```
 
-And the host's `~/Library/Logs/agent-harbor.log` should show:
+The host's `~/Library/Logs/agent-harbor.log` shows:
 
 ```text
 recording append: persisted batch session_id=vm-session-... acknowledged_seq=N
 ```
 
-After a successful run, the host's recordings directory carries the
-in-VM session's AHR file:
-
-```sh
-ls /tmp/sc8/data/recordings/vm-session-<vm_id>/
-# events.ahr
-curl -fsS http://127.0.0.1:4111/api/v1/sessions | jq '.sessions[] | select(.id | startswith("vm-session-"))'
-```
+The `exit_code=1` is expected when no `OPENAI_API_KEY` is set — codex
+exits with its own "missing key" stderr inside the VM. The dispatch
+itself succeeded; the agent process was spawned inside the VM under
+the `PassthroughRecorder` and its captured AHR landed on the host.
 
 ## SC9 — session diff forwarded over the enrollment channel (June 2026)
 
@@ -355,38 +376,113 @@ direnv exec . scripts/run-test-suite.sh cargo nextest run \
   -p ah-cli --test sc9_session_diff_forwarding
 ```
 
-### Live VM demo — current status
+### Live VM demo — VERIFIED (SC19, June 2026)
 
-The live demo requires the SC3 enrollment chain to complete inside the
-VM. As of this commit, repeated attempts against
-`ah-macos-tahoe-agent-harbor` time out at the 180s
-`await_enrollment` step in `POST /api/v1/vm-sessions/launch`. The
-in-process integration test above is the canonical SC9 verification
-until the SC3 reliability work lands. The launch + diff response shapes
-the live demo would produce look like:
+With the rebuilt project image from the SC8 section above, the SC9
+diff endpoint is verified live against `ah-macos-tahoe-agent-harbor`:
 
 ```jsonc
-// POST /api/v1/vm-sessions/launch
+// POST /api/v1/vm-sessions/launch (...,"cwd":"/var/lib/ah/agent-harbor",...)
 {
-  "session_id": "vm-session-<vm_id>",
-  "executor_id": "<vm_id>",
+  "session_id": "vm-session-ah-macos-tahoe-agent-harbor",
+  "executor_id": "ah-macos-tahoe-agent-harbor",
   "status": "agent_exited",
-  "exit_code": 0,
-  ...
+  "exit_code": 1,
+  "stdout": "[SC8 in-VM recording] uploaded 4 AHR records to ..."
 }
 
-// GET /api/v1/sessions/<session_id>/diff
+// After modifying a tracked file inside the in-VM repo:
+//   ssh admin@<vm-ip> 'cd /var/lib/ah/agent-harbor && \
+//     sudo -u ah-enroll bash -c "echo \"sc19 marker line\" >> README.md"'
+// GET /api/v1/sessions/vm-session-ah-macos-tahoe-agent-harbor/diff
 {
-  "subject": { "kind": "session", "id": "vm-session-<vm_id>" },
+  "subject": { "kind": "session", "id": "vm-session-ah-macos-tahoe-agent-harbor" },
   "from":    { "kind": "snapshot", "id": "git-head",      "contentId": "git-head" },
   "to":      { "kind": "snapshot", "id": "git-worktree",  "contentId": "git-worktree" },
-  "diff":    "diff --git a/sc9-test.txt b/sc9-test.txt\n...+new-content...",
-  "stat":    " sc9-test.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+  "diff":    "diff --git a/README.md b/README.md\nindex 5847ad306..5f820768f 100644\n--- a/README.md\n+++ b/README.md\n@@ -313,3 +313,4 @@ ...\n+sc19 marker line\n",
+  "stat":    " README.md | 1 +\n 1 file changed, 1 insertion(+)\n",
   "filesChanged": 1,
   "linesAdded": 1,
-  "linesRemoved": 1
+  "linesRemoved": 0,
+  "files": []
 }
 ```
+
+The host's REST handler routed `/sessions/{id}/diff` over the
+in-VM enrollment QUIC channel as a pull-RPC and the in-VM
+`InVmLocalServices::get_session_diff` returned a real `git diff HEAD`
+against the working directory `execute_agent` recorded for the session.
+No fallback to local AgentFS state.
+
+Note that codex without an `OPENAI_API_KEY` will exit before writing
+any files, so to populate a diff for the smoke-test, modify a tracked
+file by hand (as above) or run a session with a valid key.
+
+## SC17 — MITM CA + command-trace shim inside the VM (June 2026)
+
+The SC5 bootstrap script bakes the SC17 assets into the project image
+on every `ah vm rebuild`:
+
+- **MITM dev CA placeholder.** `openssl req -x509` mints a fresh CA
+  cert (private key immediately discarded), drops it at
+  `/usr/local/share/ah-mitm/ca.pem` + `.fingerprint`, and adds it to
+  `/Library/Keychains/System.keychain` as a trusted root. The running
+  in-VM recorder mints its own per-session key — the baked cert
+  serves only as the marker `probe_mitm_ca()` requires before the
+  recorder lights up the MITM env-var injection path.
+- **Command-trace shim.** The host's
+  `target/release/libah_command_trace_shim.dylib` (built by
+  `cargo build -p ah-command-trace-shim --release`) ships into
+  `/usr/local/lib/ah-trace-shim.dylib`. The libiconv `install_name`
+  gets rewritten to the dyld-shared-cache path and the dylib is
+  re-`codesign`-ed with the ad-hoc identity so SIP accepts it under
+  `DYLD_INSERT_LIBRARIES`.
+
+### Live VM demo — VERIFIED (SC19, June 2026)
+
+After the project image rebuild lands the two assets above, an
+`agent_exited`-bound session run on the project image emits exactly
+the structured log markers the SC17 spec calls for:
+
+```text
+# /var/lib/ah/enrollment-daemon-internal.log inside the session VM
+in-vm-local-services: SC8: execute_agent — spawning agent under PassthroughRecorder
+in-vm-local-services: SC8: PassthroughRecorder started on dedicated thread
+in-vm-local-services: SC8: recorder finished; agent process exited
+in-vm-local-services: SC8: uploading recorded AHR records to host
+in-vm-local-services: SC17: MITM proxy probe succeeded but
+                       AH_IN_VM_MITM_ENABLE!=1; leaving env-var
+                       injection inert until the proxy body lands.
+```
+
+The host's AHR file carries codex's own stderr **plus** the
+trace shim's `INFO ah_command_trace_shim::core` init line —
+proof that `DYLD_INSERT_LIBRARIES=/usr/local/lib/ah-trace-shim.dylib`
+was injected into codex's spawn env and the shim's `ctor` actually
+ran inside codex's address space:
+
+```sh
+ah agent replay --fast --no-colors \
+  ~/Library/Application\ Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/events.ahr \
+  | grep ah_command_trace_shim
+#  INFO ah_command_trace_shim::core: Socket path not set or empty -
+#       disabling shim (safe default)
+```
+
+### Remaining SC17 gaps (follow-up milestones)
+
+- **MITM proxy body.** The env-var injection skeleton is gated behind
+  `AH_IN_VM_MITM_ENABLE=1`. Setting it without the proxy body would
+  break the agent's TLS handshakes — the actual `TlsMitmProxy` startup
+  inside `InVmLocalServices` is the next milestone's work (the
+  `llm-api-proxy` crate already ships the proxy; the in-VM wiring is
+  the gap).
+- **CommandExecuted AHR events.** The shim loads in propagation-only
+  mode because no command-trace listener socket is plumbed into the
+  in-VM recorder. The shim is correctly injected and signals "ready" —
+  it just has nowhere to send the captured exec data. Plumbing the
+  socket through `PassthroughRecorderConfig` is the matching
+  follow-up.
 
 ## Troubleshooting
 

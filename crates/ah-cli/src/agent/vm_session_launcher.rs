@@ -73,10 +73,31 @@ impl TartVmSessionLauncher {
 #[async_trait]
 impl VmSessionLauncher for TartVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        if spec.vm_orchestrator != "tart" && spec.vm_orchestrator != "auto" {
+        // SC13: in addition to tart/auto, accept the eight cloud
+        // orchestrator ids. The actual launch dispatch for cloud
+        // orchestrators happens through `create_vm_orchestrator` in
+        // `agent::start::Args`; this launcher just builds the BI1
+        // payload + carrier and hands off.
+        const ALLOWED: &[&str] = &[
+            "tart",
+            "auto",
+            "aws-ec2",
+            "gcp-compute",
+            "azure-vm",
+            "oci-compute",
+            "hetzner-cloud",
+            "digitalocean",
+            "ovh-cloud",
+            "openstack",
+            // SC14
+            "kube-pod",
+            "kubevirt",
+            "nomad-job",
+        ];
+        if !ALLOWED.contains(&spec.vm_orchestrator.as_str()) {
             return Err(format!(
-                "LR3 production launcher supports tart only; got '{}' (other backends \
-                 land in a follow-up milestone)",
+                "production launcher supports {ALLOWED:?}; got '{}' \
+                 (other backends land in a follow-up milestone)",
                 spec.vm_orchestrator
             ));
         }

@@ -122,6 +122,11 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         identity_spiffe_socket: args.spiffe_socket.clone(),
         identity_cert: args.cert_file.clone(),
         identity_key: args.key_file.clone(),
+        identity_vault_addr: args.vault_addr.clone(),
+        identity_vault_mount: None,
+        identity_vault_role: args.vault_pki_role.clone(),
+        identity_vault_token: None,
+        identity_exec_command: args.exec_command.clone(),
         bootstrap_source: None,
         state: EnrollmentState::Active,
     });

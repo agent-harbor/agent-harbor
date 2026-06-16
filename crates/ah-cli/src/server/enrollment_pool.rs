@@ -921,9 +921,19 @@ async fn drive_connection(
     // vm_id from the Hello identity into the LocalServices instance
     // so its recorder can stream AHR frames back to the same host
     // session row that vm-sessions/launch pre-registered.
-    let in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
+    // SC21 E1+E2: prefer the SC21-baked agent-owned workspace
+    // (`/Users/agent/agent-harbor` on macOS, `/home/agent/agent-harbor`
+    // on Linux) when present so the drop-privs-exec'd agent process
+    // can write the working tree. Fall back to the SC19 admin-owned
+    // mirror at `/var/lib/ah/agent-harbor` when the SC21 image bake
+    // hasn't run yet, so existing dev images keep working.
+    let default_cwd = pick_in_vm_default_cwd();
+    let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
         .with_vm_id(hello_ident.executor_id.clone());
+    if let Some(cwd) = default_cwd {
+        in_vm_services = in_vm_services.with_default_cwd(cwd);
+    }
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
         Arc::new(in_vm_services);
     let dispatcher_conn = conn.clone();
@@ -1007,6 +1017,32 @@ struct HelloIdentity {
     executor_id: String,
     tenant_id: String,
     project_id: Option<String>,
+}
+
+/// SC21 E1+E2: pick the in-VM default workspace path. Tries the
+/// SC21-baked agent-owned location first (`/Users/agent/agent-harbor`
+/// on macOS, `/home/agent/agent-harbor` on Linux), then the SC19
+/// admin-owned mirror, then `None` so the daemon's session-workdir map
+/// still works on dev hosts.
+fn pick_in_vm_default_cwd() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        std::path::PathBuf::from("/Users/agent/agent-harbor"),
+        std::path::PathBuf::from("/var/lib/ah/agent-harbor"),
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        std::path::PathBuf::from("/home/agent/agent-harbor"),
+        std::path::PathBuf::from("/var/lib/ah/agent-harbor"),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let candidates: [std::path::PathBuf; 0] = [];
+    for path in candidates.iter() {
+        if path.join(".git").exists() {
+            return Some(path.clone());
+        }
+    }
+    None
 }
 
 async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
@@ -1307,13 +1343,117 @@ pub mod production_connector {
                         }
                     }
                 }
-                IdentityProviderKind::Vault | IdentityProviderKind::Exec => {
-                    anyhow::bail!(
-                        "M14: identity-provider `{}` for enrollment '{}' is not \
-                         yet implemented in the production connector.",
-                        entry.identity_provider.as_str(),
-                        entry.name
+                IdentityProviderKind::Vault => {
+                    // SC20 Phase 3.E: dispatch to the Vault PKI provider.
+                    // The entry must carry the four `identity-vault-*`
+                    // fields written by `ah enroll install
+                    // --identity-provider vault` (see
+                    // crates/ah-enroll-config/src/lib.rs).
+                    use ah_identity_provider::vault_provider::{
+                        VaultAuthMethod, VaultIdentityProvider,
+                    };
+                    let vault_addr = entry
+                        .identity_vault_addr
+                        .as_deref()
+                        .context("identity-vault-addr required for `vault` provider")?;
+                    let pki_mount = entry.identity_vault_mount.as_deref().unwrap_or("pki");
+                    let role = entry
+                        .identity_vault_role
+                        .as_deref()
+                        .context("identity-vault-role required for `vault` provider")?;
+                    let token = entry
+                        .identity_vault_token
+                        .clone()
+                        .context(
+                            "identity-vault-token required for `vault` provider \
+                             (SC20: a future patch will accept AppRole / k8s auth via dedicated fields)",
+                        )?;
+                    // Peer policy: WebPKI by default; SAN allowlists are
+                    // wired in a follow-up commit once the access-point
+                    // SAN is configurable.
+                    let provider = VaultIdentityProvider::new(
+                        vault_addr,
+                        pki_mount,
+                        role,
+                        VaultAuthMethod::Token { token },
+                        entry.name.clone(),
+                        PeerPolicy::WebPki,
                     );
+                    match provider.load().await {
+                        Ok(m) => m,
+                        Err(err) => {
+                            let msg = err.to_string().to_lowercase();
+                            let revoked = msg.contains("revoked") || msg.contains("expired");
+                            self.last_revoked.store(revoked, Ordering::SeqCst);
+                            return Err(anyhow::anyhow!(
+                                "SC20: Vault identity load failed for '{}': {}",
+                                entry.name,
+                                err
+                            ));
+                        }
+                    }
+                }
+                IdentityProviderKind::Exec => {
+                    // SC20 Phase 3.F: dispatch to the Exec provider.
+                    // The entry must carry `identity-exec-command`
+                    // (a shell-style splittable command line).
+                    use ah_identity_provider::exec_provider::{
+                        DEFAULT_EXEC_REFRESH_INTERVAL, DEFAULT_EXEC_TIMEOUT, ExecIdentityProvider,
+                    };
+                    let cmdline = entry
+                        .identity_exec_command
+                        .as_deref()
+                        .context("identity-exec-command required for `exec` provider")?;
+                    let parts = shell_words::split(cmdline).context(
+                        "failed to parse identity-exec-command with shell-style splitting",
+                    )?;
+                    let (command, args) = parts
+                        .split_first()
+                        .context("identity-exec-command must include an executable")?;
+                    // SAN allowlist is required by the exec provider;
+                    // derive a minimal DNS allowlist from the remote_server
+                    // hostname so the provider's load() doesn't reject the
+                    // policy. Operators that want stricter SAN pinning
+                    // should set identity-vault-token-style additional
+                    // fields in a follow-up.
+                    let host = parse_remote_target(&entry.remote_server)
+                        .map(|t| t.host)
+                        .unwrap_or_else(|_| {
+                            entry
+                                .remote_server
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .split('/')
+                                .next()
+                                .unwrap_or("")
+                                .split(':')
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        });
+                    let provider = ExecIdentityProvider::new(
+                        command,
+                        args.to_vec(),
+                        DEFAULT_EXEC_REFRESH_INTERVAL,
+                        DEFAULT_EXEC_TIMEOUT,
+                        PeerPolicy::SanAllowlist {
+                            allowed_dns: vec![host],
+                            allowed_uris: Vec::new(),
+                        },
+                    );
+                    match provider.load().await {
+                        Ok(m) => m,
+                        Err(err) => {
+                            let msg = err.to_string().to_lowercase();
+                            let revoked = msg.contains("revoked") || msg.contains("expired");
+                            self.last_revoked.store(revoked, Ordering::SeqCst);
+                            return Err(anyhow::anyhow!(
+                                "SC20: Exec identity load failed for '{}': {}",
+                                entry.name,
+                                err
+                            ));
+                        }
+                    }
                 }
             };
 

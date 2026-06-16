@@ -118,6 +118,7 @@ pub mod opencode_session;
 
 // Public re-exports
 pub mod acp_pool;
+pub mod acp_running_agent;
 pub mod acp_session;
 pub mod agent_init;
 pub mod command_trace_bridge;
@@ -130,6 +131,7 @@ pub mod oauth_key_exchange;
 pub(crate) mod paths;
 pub mod pending_request;
 pub mod process_pool;
+pub mod pty_running_agent;
 pub mod session;
 pub mod session_entry;
 pub mod shared_process;

@@ -6,6 +6,7 @@
 
 pub(crate) mod agents;
 mod browser_profiles;
+mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;
 mod credentials;
 mod formatters;
@@ -108,6 +109,20 @@ pub struct HealthArgs {
         help = "Probe FUSE/AgentFS availability only, print a machine-readable result, and exit"
     )]
     pub(crate) fuse_preflight: bool,
+
+    /// List configured devcontainer cache mounts + sizes and exit.
+    ///
+    /// Implements the `ah health` cache observability hook required by
+    /// `specs/Public/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md`
+    /// (§Observability). Discovers mounts from
+    /// `~/.config/agent-harbor/cache-mounts.toml` (overrides) merged
+    /// with the autodetect table of well-known package-manager caches.
+    /// Use `--json` for machine-readable output.
+    #[arg(
+        long = "caches",
+        help = "Report configured devcontainer cache mounts + sizes"
+    )]
+    pub(crate) caches: bool,
 }
 
 impl HealthArgs {
@@ -123,6 +138,17 @@ impl HealthArgs {
         // health collection.
         if self.fuse_preflight {
             return Self::run_fuse_preflight(self.json);
+        }
+
+        // SC25 C4b: `ah health --caches` — short-circuit before the
+        // full report.  Honours `--json` for scripting.
+        if self.caches {
+            let mode = if self.json {
+                caches::OutputMode::Json
+            } else {
+                caches::OutputMode::Table
+            };
+            return caches::run(mode);
         }
 
         // Handle self-test mode

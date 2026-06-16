@@ -34,9 +34,19 @@ test.describe('API Key Rotation', () => {
    * Helper to navigate to tenant API keys page.
    */
   async function navigateToApiKeys(page: Page, tenantId: string) {
+    // SolidStart's streaming SSR keeps the connection open for live
+    // hydration data, so the browser's `load` event never fires —
+    // `waitForLoadState('load')` will hang to test-timeout. The
+    // domcontentloaded signal from the goto plus toBeVisible's
+    // built-in retry is what every other Playwright spec in this
+    // repo uses against this SSR sidecar (see e.g. mock-server.ts's
+    // gotoWithMockData helper, which calls out the same constraint).
     await page.goto(`/admin/tenants/${tenantId}/api-keys`, { waitUntil: 'domcontentloaded' });
-    await page.waitForLoadState('load');
-    await expect(page.getByRole('heading', { name: 'API Keys', exact: true })).toBeVisible();
+    // `exact: true` so the h2 "API Keys" matches without also matching the
+    // h3 "No API keys" that the empty-state renders below it.
+    await expect(page.getByRole('heading', { name: 'API Keys', exact: true })).toBeVisible({
+      timeout: 30000,
+    });
     await expect(page.locator('text=Loading API keys...')).toBeHidden({ timeout: 30000 });
   }
 

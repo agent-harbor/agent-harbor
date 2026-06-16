@@ -606,6 +606,26 @@ pub struct CreateTaskRequest {
     /// - Resource limits: pids=1024, memory-max=80% of host physical memory,
     ///   memory-high=50% of memory-max, cpu=80% of one core
     ///
+    /// # Filesystem path classes
+    ///
+    /// `rw-paths`, `overlay-paths`, and `blacklist-paths` correspond
+    /// 1:1 to the CLI flags `--mount-rw`, `--overlay`, and
+    /// `--blacklist` documented in
+    /// [`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They
+    /// compile into a per-session AgentFS `PathPolicyConfig` (per
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)
+    /// classifying every filesystem access as one of:
+    ///
+    /// | Field            | Class                  | Read | Write | Persists past teardown |
+    /// | ---------------- | ---------------------- | ---- | ----- | ---------------------- |
+    /// | `rw-paths`       | Persistent carve-out   | yes  | yes   | **yes**                |
+    /// | `overlay-paths`  | Overlay-backed cache   | yes  | yes (session-local) | no                     |
+    /// | `blacklist-paths`| Blacklisted            | no   | no    | n/a                    |
+    ///
+    /// The workspace itself is always full-overlay CoW.  Paths not in
+    /// any class fall under the platform's default-outside policy
+    /// (typically `read-only`).
+    ///
     /// Example:
     /// ```json
     /// {
@@ -613,7 +633,9 @@ pub struct CreateTaskRequest {
     ///     "allow-network": true,
     ///     "mode": "static",
     ///     "containers": true,
-    ///     "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    ///     "rw-paths": ["/var/agent-harbor/persistent-build-out"],
+    ///     "overlay-paths": ["~/.cargo", "~/.npm"],
+    ///     "blacklist-paths": ["~/.ssh", "~/.gnupg", "~/Documents/secrets"],
     ///     "limits": {
     ///       "pids-max": 2048,
     ///       "memory-max": "4G"

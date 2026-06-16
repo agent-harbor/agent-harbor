@@ -680,11 +680,32 @@ impl SandboxRunArgs {
         let workspace_path =
             std::env::current_dir().context("Failed to get current working directory")?;
 
+        // Compile the spec §5.2 path classes for this session.  The
+        // policy is attached to the new branch by the AgentFS provider
+        // and consulted by agentfs-core at every VFS access (workspace
+        // CoW, overlay-backed caches discarded at teardown, blacklisted
+        // paths denied).  See
+        // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
+        let session_path_policy = {
+            let mut builder = ah_sandbox::PathPolicyBuilder::new().workspace(&workspace_path);
+            for rw in &effective_config.rw_paths {
+                builder = builder.carveout(rw);
+            }
+            for ovl in &effective_config.overlay_paths {
+                builder = builder.overlay(ovl);
+            }
+            for bl in &effective_config.blacklist_paths {
+                builder = builder.blacklist(bl);
+            }
+            builder.build()
+        };
+
         let mut prepared_workspace = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
             agentfs_socket.as_deref(),
             branch_id.as_deref(),
+            Some(session_path_policy),
         )
         .await
         .context("Failed to prepare writable workspace with any provider")?;
@@ -1590,7 +1611,49 @@ impl SandboxRunArgs {
         #[cfg(target_os = "windows")]
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
-            let sandbox_working_dir = if workspace_path != exec_dir {
+            // WinFsp mode (`--fs-snapshots agentfs`): install a per-process
+            // device map on the suspended child that redirects the
+            // workspace's drive letter (e.g. `D:`) to the AgentFS branch
+            // root in NT-object form, then launch the child with
+            // cwd = workspace_path (the ORIGINAL host path like
+            // `D:\ah\dev\agent-harbor`).  The kernel resolves the child's
+            // I/O through the WinFsp overlay transparently — the child
+            // sees its workspace at the same path it had outside the
+            // sandbox, and every write routes through AgentFS.  See
+            // `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+            // for the architectural rationale.
+            //
+            // Interpose mode (`--fs-snapshots agentfs-interpose`) and
+            // every non-AgentFS provider keep the legacy
+            // cwd-into-exec_dir behavior.  In interpose mode the shim's
+            // hook coverage is the primary path-redirection mechanism;
+            // the safety-net device map (see `build_interpose_safety_net`)
+            // catches unhooked syscalls by routing the drive letter to
+            // an unreachable target.
+            let use_winfsp_overlay_redirect = provider_kind == SnapshotProviderKind::AgentFs
+                && matches!(fs_snapshots, FsSnapshotsType::Agentfs);
+            let winfsp_overlay_map = if use_winfsp_overlay_redirect {
+                // Gather every drive letter referenced by an explicit
+                // policy entry so the device map covers each one — the
+                // workspace drive is mandatory; additional drives
+                // appear when carve-outs / overlays / blacklist entries
+                // live elsewhere.  See task #39 and
+                // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+                // §5.1.
+                let mut policy_paths: Vec<PathBuf> = Vec::new();
+                policy_paths.extend(effective_config.rw_paths.iter().map(PathBuf::from));
+                policy_paths.extend(effective_config.overlay_paths.iter().map(PathBuf::from));
+                policy_paths.extend(effective_config.blacklist_paths.iter().map(PathBuf::from));
+                build_winfsp_overlay_device_map(
+                    &workspace_path,
+                    &exec_dir,
+                    &cleanup_token,
+                    &policy_paths,
+                )
+            } else {
+                None
+            };
+            let sandbox_working_dir = if winfsp_overlay_map.is_some() {
                 workspace_path.clone()
             } else {
                 exec_dir.clone()
@@ -1771,35 +1834,46 @@ impl SandboxRunArgs {
                 _interpose_daemon = Some(daemon);
             }
 
-            // M4: optional belt-and-suspenders safety-net device map.
+            // Optional per-process device map installed on the child
+            // before resume.  Two mutually-exclusive variants:
             //
-            // In `agentfs-interpose` mode the shim's hook coverage IS the
-            // primary isolation mechanism — every path-level Win32/NT
-            // call in the sandboxed child is intercepted and forwarded
-            // to the AgentFS daemon (see AgentFS.md:127-134 and
-            // Windows-FS-Hooks.md).  If subst were the primary mechanism
-            // we'd be in WinFsp mode (`--fs-snapshots agentfs` on
-            // Windows), where the kernel routes FS calls through the
-            // WinFsp adapter on a substed drive.
+            // - **WinFsp overlay redirect** (active when
+            //   `winfsp_overlay_map.is_some()`): redirects the workspace
+            //   drive to the AgentFS branch root.  Subst IS the primary
+            //   isolation mechanism here; without it the child would see
+            //   the WinFsp backing path as its CWD (the spec violation
+            //   the user described).
             //
-            // This safety net only exists to catch future hook-coverage
-            // regressions: if some unhooked syscall ever escapes the
-            // shim, redirecting the workspace's drive letter to an
-            // unreachable NT target means the call resolves to nothing
-            // instead of touching the host workspace.  Defaults ON for
-            // `agentfs-interpose` sessions; tests disable it via the
-            // `AGENTFS_INTERPOSE_SAFETY_NET=0` env var to confirm the
-            // shim's hook coverage alone provides isolation.
-            // Install the safety-net device map whenever interpose
-            // plumbing is active — same condition we use to spawn the
-            // daemon above.  The shim's hook coverage is the primary
-            // isolation, but the safety-net's unreachable target
-            // catches paths a future regression might miss.
-            let safety_net = if needs_interpose_plumbing {
+            // - **Interpose safety-net** (active when interpose plumbing
+            //   is set up AND we're NOT in WinFsp mode): redirects the
+            //   workspace drive to an unreachable NT target so unhooked
+            //   syscalls fail closed.  Defaults ON for `agentfs-interpose`
+            //   sessions; tests disable it via `AGENTFS_INTERPOSE_SAFETY_NET=0`.
+            //
+            // Both can never be active simultaneously: the WinFsp overlay
+            // map is only built for `FsSnapshotsType::Agentfs`, and the
+            // safety net is only built for `AgentfsInterpose` (gated by
+            // `needs_interpose_plumbing` AND `winfsp_overlay_map.is_none()`).
+            let safety_net = if needs_interpose_plumbing && winfsp_overlay_map.is_none() {
                 build_interpose_safety_net(&workspace_path, &cleanup_token)
             } else {
                 None
             };
+            if let Some(ref plan) = winfsp_overlay_map {
+                let drives: Vec<String> = plan
+                    .drives
+                    .iter()
+                    .map(|d| format!("{}→{}", d.drive, d.overlay_target))
+                    .collect();
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    drives = ?drives,
+                    sandbox_cwd = %sandbox_working_dir.display(),
+                    "Installing AgentFS WinFsp overlay device map (drive \
+                     letters → branch root); child will see workspace at \
+                     its original host path"
+                );
+            }
             if let Some(ref plan) = safety_net {
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
@@ -1811,13 +1885,23 @@ impl SandboxRunArgs {
                 );
             }
 
-            let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls_and_safety_net(
-                &command,
-                &sandbox_working_dir,
-                &env_vars,
-                &interpose_dll_refs,
-                safety_net.as_ref(),
-            )
+            let exit_code = if let Some(ref overlay) = winfsp_overlay_map {
+                ah_sandbox_windows::run_in_job_object_with_dlls_and_winfsp_overlay(
+                    &command,
+                    &sandbox_working_dir,
+                    &env_vars,
+                    &interpose_dll_refs,
+                    Some(overlay),
+                )
+            } else {
+                ah_sandbox_windows::run_in_job_object_with_dlls_and_safety_net(
+                    &command,
+                    &sandbox_working_dir,
+                    &env_vars,
+                    &interpose_dll_refs,
+                    safety_net.as_ref(),
+                )
+            }
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             tracing::info!(
@@ -1893,6 +1977,7 @@ pub async fn prepare_workspace_with_fallback(
         fs_snapshots,
         agentfs_socket,
         branch_id,
+        None,
     )
     .await?
     .into_workspace())
@@ -1903,6 +1988,7 @@ async fn prepare_workspace_with_fallback_owned(
     fs_snapshots: FsSnapshotsType,
     agentfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
+    path_policy: Option<agentfs_core::PathPolicyConfig>,
 ) -> Result<SandboxPreparedWorkspace> {
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
@@ -1928,7 +2014,13 @@ async fn prepare_workspace_with_fallback_owned(
                 "AgentFS provider explicitly requested for sandbox"
             );
 
-            let provider = ah_fs_snapshots::AgentFsProvider::new();
+            let provider = {
+                let p = ah_fs_snapshots::AgentFsProvider::new();
+                match path_policy.clone() {
+                    Some(policy) => p.with_path_policy(policy),
+                    None => p,
+                }
+            };
 
             // Hint the interpose daemon to place its runtime/socket inside the prepared
             // Create a workspace-local runtime directory for any auxiliary files, but do NOT
@@ -2112,12 +2204,25 @@ async fn prepare_workspace_with_fallback_owned(
             ));
         }
         FsProviderArg::AgentfsFuse => {
+            // The `agentfs-fuse` provider name is intentionally cross-platform — it
+            // refers to "AgentFS using the kernel-mount overlay backend", which is
+            // libfuse on Linux, macFUSE on macOS, and **WinFSP on Windows**. Use a
+            // platform-specific label in user-facing log messages so the operator
+            // sees the actual transport, not the cross-platform shorthand.
+            #[cfg(target_os = "windows")]
+            let transport_label = "WinFSP";
+            #[cfg(target_os = "macos")]
+            let transport_label = "macFUSE";
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            let transport_label = "FUSE";
+
             tracing::info!(
                 target: "ah::sandbox::agentfs",
                 provider_requested = "agentfs-fuse",
                 workspace_path = %workspace_path.display(),
                 platform = std::env::consts::OS,
-                "AgentFS FUSE mode explicitly requested for sandbox"
+                transport = transport_label,
+                "AgentFS {} mode explicitly requested for sandbox", transport_label
             );
 
             // Fail fast with an actionable diagnostic when the host can't mount
@@ -2156,12 +2261,13 @@ async fn prepare_workspace_with_fallback_owned(
 
                 match result {
                     Ok(workspace) => {
+                        let provider_label = format!("AgentFS-{}", transport_label);
                         tracing::info!(
                             target: "ah::sandbox::agentfs",
-                            provider = "AgentFS-FUSE",
+                            provider = %provider_label,
                             mode = ?mode,
                             exec_path = %workspace.exec_path.display(),
-                            "Successfully prepared AgentFS FUSE workspace"
+                            "Successfully prepared AgentFS {} workspace", transport_label
                         );
                         return Ok(SandboxPreparedWorkspace::with_provider(workspace, provider));
                     }
@@ -2169,15 +2275,17 @@ async fn prepare_workspace_with_fallback_owned(
                         tracing::error!(
                             target: "ah::sandbox::agentfs",
                             error = %err,
-                            "AgentFS FUSE mode failed"
+                            "AgentFS {} mode failed", transport_label
                         );
                     }
                 }
             }
             return Err(anyhow::anyhow!(
-                "AgentFS FUSE mode explicitly requested but failed. \
+                "AgentFS {} mode explicitly requested but failed. \
                      On macOS, ensure macFUSE is installed and a FUSE mount is active. \
-                     On Linux, ensure libfuse is available."
+                     On Linux, ensure libfuse is available. \
+                     On Windows, ensure WinFSP is installed and the agentfs-winfsp-host binary is present.",
+                transport_label
             ));
         }
         FsProviderArg::AgentfsInterpose => {
@@ -3645,7 +3753,15 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         // Create output buffer for capturing output
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
 
-        // Configure PassthroughRecorder with session socket
+        // Configure PassthroughRecorder with session socket.
+        //
+        // External-PTY mode (the LR3 dev-vm path that owns the agent
+        // process itself); the SC17 MITM-proxy + trace-shim env
+        // injection is intentionally NOT applied here because the
+        // recorder doesn't own the agent's environment in this mode —
+        // it relays bytes through an externally-managed PTY. Those
+        // injection points sit in the spawning path
+        // (`InVmLocalServices::execute_agent`).
         let config = PassthroughRecorderConfig {
             command: String::new(), // Not used for external PTY mode
             args: Vec::new(),
@@ -3660,6 +3776,9 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000, // 5 seconds
             output_buffer: Some(output_buffer.clone()),
+            mitm_proxy_listen: None,
+            mitm_proxy_env: None,
+            trace_shim_path: None,
         };
 
         // Spawn recorder in a separate thread with its own Tokio runtime
@@ -4512,6 +4631,121 @@ fn build_interpose_safety_net(
         unreachable_target,
         session_id,
     })
+}
+
+/// Build the per-process WinFsp overlay device-map plan for an AgentFS
+/// WinFsp sandbox launch.
+///
+/// Computes:
+/// - `drive`: the workspace's DOS drive letter (e.g. `"D:"`)
+/// - `overlay_target`: the AgentFS branch root in NT-object form
+///   (e.g. `\??\C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\<id>`).
+///   This is derived by walking up `exec_path` by the same number of
+///   path components as the workspace's drive-relative components.
+/// - `session_id`: unique per-launch identifier for the device-map
+///   directory in `\??\`.
+///
+/// Returns `None` if `workspace_path` lacks a usable drive letter (UNC,
+/// `\\?\` extended-length without drive) or if the branch root cannot
+/// be derived from the exec_path / workspace_path pair.
+///
+/// See `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` for the
+/// architectural rationale: with the workspace-prefix layout active
+/// in the WinFsp host, the branch contains the workspace at its drive-
+/// shaped path (e.g. `<branch-root>\ah\dev\agent-harbor\foo.txt`), so
+/// pointing `D:` → `<branch-root>` makes `D:\ah\dev\agent-harbor\foo.txt`
+/// resolve through the overlay transparently.
+#[cfg(target_os = "windows")]
+fn build_winfsp_overlay_device_map(
+    workspace_path: &std::path::Path,
+    exec_path: &std::path::Path,
+    cleanup_token: &str,
+    extra_policy_paths: &[std::path::PathBuf],
+) -> Option<ah_sandbox_windows::WinFspOverlayDeviceMap> {
+    fn drive_letter_for(p: &std::path::Path) -> Option<String> {
+        let raw = p.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+        let bytes = stripped.as_bytes();
+        if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+            None
+        } else {
+            Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+        }
+    }
+
+    let drive = match drive_letter_for(workspace_path) {
+        Some(d) => d,
+        None => {
+            tracing::warn!(
+                target: "ah::sandbox::agentfs",
+                workspace = %workspace_path.display(),
+                "Workspace path has no DOS drive letter; skipping WinFsp overlay \
+                 device map.  The child will be launched at the WinFsp backing \
+                 path instead — this is a spec violation but the only safe path \
+                 when no drive-letter redirection is possible."
+            );
+            return None;
+        }
+    };
+
+    // Count drive-relative path components of the workspace.  For
+    // `D:\ah\dev\agent-harbor` that's `["ah","dev","agent-harbor"]` →
+    // length 3.  We walk up `exec_path` by this many parents to find
+    // the branch root.
+    use std::path::Component;
+    let rel_count = workspace_path
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let mut branch_root = exec_path.to_path_buf();
+    for i in 0..rel_count {
+        match branch_root.parent() {
+            Some(p) => branch_root = p.to_path_buf(),
+            None => {
+                tracing::warn!(
+                    target: "ah::sandbox::agentfs",
+                    workspace = %workspace_path.display(),
+                    exec_path = %exec_path.display(),
+                    step = i,
+                    "Cannot derive WinFsp branch root: exec_path has fewer \
+                     parent levels than workspace has drive-relative \
+                     components.  Skipping overlay device map."
+                );
+                return None;
+            }
+        }
+    }
+
+    let overlay_target = ah_sandbox_windows::nt_symbolic_link_target_for_win32_path(&branch_root);
+    let session_id = format!("winfsp-overlay-{cleanup_token}-{}", std::process::id());
+
+    // Build the drive map.  The workspace drive is first
+    // (conventionally — order is not semantic).  Every additional
+    // drive surfaced by the spec §5.2 path classes (`--mount-rw`,
+    // `--overlay`, `--blacklist`) gets its own symlink in the device
+    // map so the kernel's recursive `\??\<path>` resolution finds the
+    // target's underlying NT volume.  All drives point at the same
+    // branch root — per-path policy enforcement happens inside the
+    // AgentFS branch via `agentfs_core::PathPolicyConfig`.
+    let mut drives: Vec<ah_sandbox_windows::WinFspOverlayDriveRedirect> = Vec::new();
+    drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
+        drive: drive.clone(),
+        overlay_target: overlay_target.clone(),
+    });
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(drive.clone());
+    for path in extra_policy_paths {
+        if let Some(d) = drive_letter_for(path) {
+            if seen.insert(d.clone()) {
+                drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
+                    drive: d,
+                    overlay_target: overlay_target.clone(),
+                });
+            }
+        }
+    }
+
+    Some(ah_sandbox_windows::WinFspOverlayDeviceMap { drives, session_id })
 }
 
 /// Locate the `agentfs-daemon` executable produced by the workspace build.

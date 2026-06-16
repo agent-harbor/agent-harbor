@@ -29,6 +29,7 @@ dirs = { workspace = true }
 fslock = "0.2"
 libc = "0.2"
 serde = { workspace = true }
+serde_json = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

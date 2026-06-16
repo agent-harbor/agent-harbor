@@ -306,16 +306,20 @@ enum PeerPolicy {
 
 Built‑in providers:
 
-- SPIFFE (default): Reads X.509 SVID + trust bundle from the SPIRE Workload API UDS, auto‑rotates, and enforces `PeerPolicy::SpiffeId` against the server.
-- Files: Reads PEM keypair and CA bundle from disk, watches for changes (inotify/kqueue) and hot‑reconnects; enforces `SanAllowlist` with DNS/URI and optional SPKI pins.
-- Vault: Fetches short‑lived certs from Vault PKI (AppRole/JWT/etc.), renews on TTL, and enforces `SanAllowlist`.
-- Exec: Runs an external command that prints PEM materials; refreshes on a fixed interval; enforces `SanAllowlist`.
+- SPIFFE (default): Reads X.509 SVID + trust bundle from the SPIRE Workload API UDS, auto‑rotates, and enforces `PeerPolicy::SpiffeId` against the server. Implemented in `crates/ah-identity-provider/src/spiffe_provider.rs` (feature `spiffe`). Wired in the enrollment-daemon's production connector for the bootstrap-from-carrier path (it materializes files from the redeemed JWT and feeds them through `FilesIdentityProvider`); native SPIRE Workload API dispatch from `ProductionConnector::connect` is the documented next step.
+- Files: Reads PEM keypair and CA bundle from disk, watches for changes (inotify/kqueue) and hot‑reconnects; enforces `SanAllowlist` with DNS/URI and optional SPKI pins. Shipped end-to-end (`crates/ah-identity-provider/src/lib.rs::FilesIdentityProvider`); dispatched from `ProductionConnector::connect` at `crates/ah-cli/src/server/enrollment_pool.rs:1212`.
+- Vault: Fetches short‑lived certs from Vault PKI (AppRole/JWT/etc.), renews on TTL, and enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/vault_provider.rs` is feature-complete with HTTP-API integration and unit tests; the enrollment-daemon's production dispatch bails today (`enrollment_pool.rs:1310`), so operators using Vault PKI must use `ah enroll install --identity-provider files` after pre-rotating the certs out-of-band. See [Credentials-Integration-Audit.md §1.3](Credentials-Integration-Audit.md#13-production-dispatch-the-gap) and [Credentials-Integration-Guide.md §3.3](Credentials-Integration-Guide.md#33-executor-install-the-enrollment-daemon) for the workaround and the planned wiring.
+- Exec: Runs an external command that prints PEM materials; refreshes on a fixed interval; enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/exec_provider.rs` is feature-complete and wired into `ah-cli/src/agent/enroll.rs::load_identity`; the enrollment-daemon's production dispatch path (`enrollment_pool.rs:1310`) does not yet read `--exec-command` from the enrollment registry. Same audit reference as Vault.
 
 Runtime behavior:
 
 - On start, construct the provider from CLI/config, call `load()` to build `quinn/rustls` client, and connect.
 - Subscribe to `watch()`; on update, gracefully reconnect to apply new TLS materials.
 - Always enforce peer policy (SPIFFE ID in default mode; SAN allowlist in others).
+
+For operator-facing setup walkthroughs across deployment shapes (local
+workstation, single-cloud, enterprise mixed-cloud, K8s-native,
+Nomad-native, air-gapped) see [Credentials-Integration-Guide.md](Credentials-Integration-Guide.md).
 
 ### 3.4 Token‑based user auth
 
@@ -325,6 +329,16 @@ Runtime behavior:
   - For WebSocket, token in `Authorization` header during upgrade.
 
 - **AuthZ**: RBAC mapping `user → allowed executors/projects` and `verbs` (ssh, exec, read‑logs).
+
+Implementation status: `crates/ah-rest-server/src/auth.rs::AuthConfig`
+ships HS256 JWT validation (with optional `iss`/`aud`) and constant-
+time API-key comparison; OIDC issuer-URL discovery, asymmetric JWKS,
+and a generic per-route RBAC engine are tracked in
+[Credentials-Integration-Audit.md §§2-3](Credentials-Integration-Audit.md#2-authn-surfaces).
+The `Claims::roles` field is parsed but no production handler reads
+it for an authorization decision today. Tenant isolation
+(`crates/ah-rest-server/src/middleware/tenant.rs`) is the only authz
+gate in the REST layer.
 
 ### 3.7 Ephemeral cloud-VM enrollment (one-shot bootstrap token)
 
@@ -1145,7 +1159,15 @@ The scheduler reads this table for placement; it is refreshed by the
   - Executors use OS `sshd` host keys as usual (rotate per your policy).
   - aw‑serve’s SSH client for web terminal uses short‑lived ephemeral keys or a managed keyring.
 
-- **Audit:** Server logs who opened which tunnel to which executor (and why). (Details to be filled in phase 2.)
+- **Audit:** Server logs who opened which tunnel to which executor
+  (and why). Event types live in
+  `crates/ah-local-db/src/models.rs::AuditEventType`
+  (`AuthSuccess`, `AuthFailure`, `AuthzFailure`, `TenantSwitch`,
+  `RateLimitExceeded`, etc.) and are written to the tenant-scoped
+  `audit_events` SQLite table via
+  `crates/ah-rest-server/src/security_audit.rs::SecurityAuditLogger`.
+  Wiring at the auth-middleware layer is tracked in
+  [Credentials-Integration-Audit.md §7](Credentials-Integration-Audit.md#7-audit-log).
 
 ---
 

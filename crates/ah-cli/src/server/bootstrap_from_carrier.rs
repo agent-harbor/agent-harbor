@@ -275,9 +275,30 @@ enum CarrierKind {
     /// carrier when the cloud delivers a seed.iso rather than parsed
     /// user-data.
     NoCloudIso,
+    /// SC10: `AH_BOOTSTRAP_PAYLOAD_BASE64` env var holding a base64-
+    /// encoded canonical `BootstrapPayload` JSON. Used by the
+    /// devcontainer launch path so the host can deliver the BI1
+    /// payload to the container without setting up a virtio-fs share
+    /// or a bind-mount. Stored as a synthetic `source` path
+    /// (`env://AH_BOOTSTRAP_PAYLOAD_BASE64`) for diagnostic logs.
+    ContainerEnv,
 }
 
 fn locate_carrier() -> Result<Option<FoundCarrier>> {
+    // SC10: in-container env-var carrier takes precedence over the
+    // canonical §4 paths when set, so a launcher that delivers the BI1
+    // payload as `--env AH_BOOTSTRAP_PAYLOAD_BASE64=…` doesn't need to
+    // arrange any in-guest filesystem state. The decoded JSON is held
+    // in `FoundCarrier.bytes`; we synthesize a stable source path
+    // (`env://…`) so the scrub + leak-guard steps see something they
+    // can NOOP on without crashing on a real fs entry.
+    if let Some(b64) = std::env::var_os("AH_BOOTSTRAP_PAYLOAD_BASE64") {
+        let s = b64.to_string_lossy();
+        if !s.trim().is_empty() {
+            return Ok(Some(decode_env_carrier(s.trim())?));
+        }
+    }
+
     // Env-var overrides for tests. Each takes a single absolute path
     // pointing at a file the test wrote.
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_CLOUD_INIT") {
@@ -354,6 +375,23 @@ fn read_carrier(path: &Path, kind: CarrierKind) -> Result<FoundCarrier> {
     Ok(FoundCarrier {
         source: path.to_path_buf(),
         kind,
+        bytes,
+    })
+}
+
+/// SC10: decode the `AH_BOOTSTRAP_PAYLOAD_BASE64` env carrier into the
+/// raw JSON bytes the rest of the pipeline expects. The base64 alphabet
+/// is the standard one (RFC 4648); padding is optional so callers can
+/// emit either `base64::STANDARD` or `base64::STANDARD_NO_PAD`.
+fn decode_env_carrier(b64: &str) -> Result<FoundCarrier> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64))
+        .context("decode AH_BOOTSTRAP_PAYLOAD_BASE64")?;
+    Ok(FoundCarrier {
+        source: PathBuf::from("env://AH_BOOTSTRAP_PAYLOAD_BASE64"),
+        kind: CarrierKind::ContainerEnv,
         bytes,
     })
 }
@@ -435,7 +473,9 @@ fn extract_inner_json(found: &FoundCarrier) -> Result<Vec<u8>> {
     match found.kind {
         CarrierKind::CloudInitUserData => extract_inner_from_cloud_init(&found.bytes),
         CarrierKind::FwCfgRaw => Ok(found.bytes.clone()),
-        CarrierKind::TartVirtioFs | CarrierKind::WindowsProgramData => Ok(found.bytes.clone()),
+        CarrierKind::TartVirtioFs | CarrierKind::WindowsProgramData | CarrierKind::ContainerEnv => {
+            Ok(found.bytes.clone())
+        }
         CarrierKind::NoCloudIso => {
             let (_meta, user) = nocloud::parse_iso(&found.bytes)
                 .ok_or_else(|| anyhow!("NoCloud ISO failed to parse"))?;
@@ -656,6 +696,11 @@ fn seed_enrollment(
         identity_spiffe_socket: None,
         identity_cert: None,
         identity_key: None,
+        identity_vault_addr: None,
+        identity_vault_mount: None,
+        identity_vault_role: None,
+        identity_vault_token: None,
+        identity_exec_command: None,
         bootstrap_source: Some(bootstrap_json.to_path_buf()),
         state: EnrollmentState::Active,
     });
@@ -687,6 +732,25 @@ fn scrub_carrier(found: &FoundCarrier) -> Result<()> {
     match found.kind {
         // sysfs-backed virtual file; deleting is not meaningful.
         CarrierKind::FwCfgRaw => Ok(()),
+        // SC10: the env-var carrier has no on-disk source. The
+        // ah-cloud-bootstrap §9 contract still wants `AH_BOOTSTRAP_*`
+        // env vars unset after the carrier is consumed so the
+        // in-container enrollment-daemon doesn't inherit them; we
+        // remove the var from the current process here. Other
+        // processes in the container can still observe it until they
+        // exec — that hygiene story is owned by the launcher
+        // (which only sets the env var on the bootstrap process).
+        CarrierKind::ContainerEnv => {
+            // SAFETY: `remove_var` is `unsafe` since Rust 1.81 because
+            // mutating libc env mid-thread can race; the bootstrap
+            // oneshot is single-threaded at this point so the call is
+            // sound.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::env::remove_var("AH_BOOTSTRAP_PAYLOAD_BASE64");
+            }
+            Ok(())
+        }
         // For the others, delete the file. The mountpoint itself
         // (virtio-fs share, cloud-init instance dir) is owned by other
         // code and we don't touch it.
@@ -727,6 +791,11 @@ fn post_write_leak_guards(found: &FoundCarrier) -> Result<()> {
         CarrierKind::TartVirtioFs => unmount_tart_share(&found.source),
         CarrierKind::CloudInitUserData | CarrierKind::NoCloudIso => run_scrub_azure_userdata(),
         CarrierKind::FwCfgRaw | CarrierKind::WindowsProgramData => Ok(()),
+        // SC10: containers don't ship IMDS endpoints reachable from
+        // within the container (Docker doesn't expose 169.254.x.x by
+        // default; podman is equivalent). The env-var carrier is
+        // already scrubbed in `scrub_carrier`; nothing else to do.
+        CarrierKind::ContainerEnv => Ok(()),
     }
 }
 
@@ -817,6 +886,20 @@ fn unmount_tart_share(carrier_source: &Path) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn trigger_enrollment_daemon() -> Result<()> {
+    // SC10: when running inside a container, systemctl is typically
+    // either absent or talks to a session bus that doesn't host the
+    // unit. Detect the container case (the canonical heuristic is the
+    // `/.dockerenv` marker file or a cgroup line containing
+    // `docker` / `containerd` / `podman`) and exec the enrollment
+    // agent as a child process instead — the bootstrap binary becomes
+    // the parent of the enrollment-daemon, which is good enough for
+    // single-PID-1 supervisor configurations (tini, dumb-init, or
+    // bare bash).
+    if is_running_in_container() || which::which("systemctl").is_err() {
+        spawn_enrollment_agent_child()?;
+        return Ok(());
+    }
+
     // We use `systemctl start --no-block` so the bootstrap unit exits
     // promptly. The enrollment-daemon takes over from there.
     let status = std::process::Command::new("systemctl")
@@ -826,6 +909,45 @@ fn trigger_enrollment_daemon() -> Result<()> {
     if !status.success() {
         bail!("systemctl exited with status {status}");
     }
+    Ok(())
+}
+
+/// SC10: best-effort container detection for the
+/// `trigger_enrollment_daemon` fallback. Returns `true` when either
+/// (a) `/.dockerenv` exists, or (b) `/proc/1/cgroup` mentions
+/// `docker`, `containerd`, `podman`, or `lxc`. A `false` from this
+/// function does NOT prove we're on a real host — it just means the
+/// usual heuristics didn't fire; on a non-container Linux the
+/// systemctl branch is still the right path.
+#[cfg(target_os = "linux")]
+fn is_running_in_container() -> bool {
+    if Path::new("/.dockerenv").exists() {
+        return true;
+    }
+    if let Ok(contents) = fs::read_to_string("/proc/1/cgroup") {
+        for needle in ["docker", "containerd", "podman", "lxc"] {
+            if contents.contains(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// SC10: spawn `ah server enrollment-agent` as a detached child. The
+/// child inherits stdout/stderr from the bootstrap process so its log
+/// output lands on the same stream the container runtime captures.
+/// The bootstrap oneshot exits as soon as `spawn` returns; the
+/// enrollment-agent then dials the host's fleet QUIC endpoint per its
+/// own lifecycle.
+#[cfg(target_os = "linux")]
+fn spawn_enrollment_agent_child() -> Result<()> {
+    let exe = std::env::current_exe().context("locate current ah binary")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("server").arg("enrollment-agent");
+    // Inherit env so AH_* tracing controls and the standard XDG paths
+    // reach the child.
+    let _child = cmd.spawn().context("spawn ah server enrollment-agent")?;
     Ok(())
 }
 
@@ -879,6 +1001,59 @@ mod tests {
     #[test]
     fn derive_enrollment_name_rejects_relative() {
         assert!(derive_enrollment_name("not a url").is_err());
+    }
+
+    /// SC10: a base64-encoded `BootstrapPayload` set via
+    /// `AH_BOOTSTRAP_PAYLOAD_BASE64` should round-trip through
+    /// `decode_env_carrier` + `extract_inner_json` + `serde_json::from_slice`
+    /// to the same payload shape the on-disk carriers produce.
+    #[test]
+    fn env_carrier_round_trips_canonical_payload() {
+        use ah_cloud_bootstrap::{CreatorCredential, EnrollmentDetails, EnrollmentMethod};
+        use base64::Engine as _;
+
+        let creator = CreatorCredential {
+            ssh_authorized_key: String::new(),
+            ssh_from_cidrs: vec![],
+            ssh_user: "admin".to_string(),
+            purpose: "sc10-env-carrier-test".to_string(),
+        };
+        let enrollment = EnrollmentDetails {
+            server_url: "https://ap.example.com:4111".to_string(),
+            fleet_url: Some("https://ap.example.com:4433".to_string()),
+            server_spiffe_id: "spiffe://ah.local/ah/serve/test".to_string(),
+            server_tls_pin_sha256: String::new(),
+            method: EnrollmentMethod::JwtToken,
+            token: Some("test-jwt".to_string()),
+            token_jti: Some("test-jti".to_string()),
+            token_expires_at: None,
+            iid_attestor: None,
+            feature_set_hint: vec![],
+        };
+        let payload = ah_cloud_bootstrap::BootstrapPayload::new(
+            "dc-session-1",
+            "tenant-a",
+            "project-x",
+            creator,
+            enrollment,
+        );
+
+        let json = serde_json::to_vec(&payload).expect("serialize payload");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&json);
+
+        let carrier = decode_env_carrier(&b64).expect("decode env carrier");
+        assert_eq!(carrier.kind, CarrierKind::ContainerEnv);
+        assert_eq!(
+            carrier.source,
+            PathBuf::from("env://AH_BOOTSTRAP_PAYLOAD_BASE64")
+        );
+
+        let inner = extract_inner_json(&carrier).expect("extract inner");
+        let decoded: ah_cloud_bootstrap::BootstrapPayload =
+            serde_json::from_slice(&inner).expect("parse round-tripped payload");
+        assert_eq!(decoded.vm_id, "dc-session-1");
+        assert_eq!(decoded.tenant_id, "tenant-a");
+        assert_eq!(decoded.enrollment.token.as_deref(), Some("test-jwt"));
     }
 
     #[test]
