@@ -14,7 +14,7 @@
 //! - Credentials: `HCLOUD_TOKEN` env var.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -25,8 +25,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{BuildImageOutcome, BuildImageRequest, CloudOrchestrator};
 
 /// Hetzner Cloud orchestrator.
 pub struct HetznerCloudOrchestrator {
@@ -35,6 +35,10 @@ pub struct HetznerCloudOrchestrator {
     endpoint: String,
     http: reqwest::blocking::Client,
     cache: Mutex<HashMap<String, CachedInstance>>,
+    /// Path to the `build_image` snapshot-id cache (`<arch>-<version>` →
+    /// Hetzner snapshot id). When `None`, falls back to the per-user
+    /// cache dir. See [`Self::with_image_cache_path`].
+    image_cache_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +75,15 @@ impl HetznerCloudOrchestrator {
             endpoint,
             http,
             cache: Mutex::new(HashMap::new()),
+            image_cache_path: None,
         }
+    }
+
+    /// Override the `build_image` snapshot-id cache path (tests point
+    /// this at a tempdir; production uses the per-user cache dir).
+    pub fn with_image_cache_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.image_cache_path = Some(path.into());
+        self
     }
 
     /// Configured location.
@@ -81,6 +93,77 @@ impl HetznerCloudOrchestrator {
 
     fn auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
         req.header("Authorization", format!("Bearer {}", self.api_token))
+    }
+
+    /// Resolve the `build_image` snapshot-id cache file.
+    fn image_cache_file(&self) -> PathBuf {
+        self.image_cache_path.clone().unwrap_or_else(|| {
+            let base = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+                .unwrap_or_else(std::env::temp_dir);
+            base.join("agent-harbor").join("hetzner-images.json")
+        })
+    }
+
+    /// Look up a previously-cached snapshot id by `<arch>-<version>` key.
+    fn read_cached_snapshot(&self, key: &str) -> Option<String> {
+        let data = std::fs::read_to_string(self.image_cache_file()).ok()?;
+        let map: serde_json::Value = serde_json::from_str(&data).ok()?;
+        map.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    }
+
+    /// Persist `<arch>-<version>` → snapshot id, merging into any
+    /// existing cache file.
+    fn write_cached_snapshot(&self, key: &str, id: &str) {
+        let path = self.image_cache_file();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut map = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        map.insert(key.to_string(), serde_json::Value::String(id.to_string()));
+        if let Ok(s) = serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
+            let _ = std::fs::write(&path, s);
+        }
+    }
+
+    /// Find an existing Hetzner snapshot whose `description` matches the
+    /// AH-canonical image name (idempotent reuse of a prior import).
+    /// Hetzner snapshot ids are integers; returned stringified.
+    fn find_snapshot_by_description(&self, name: &str) -> Result<Option<String>, VmError> {
+        let url = format!("{}/images?type=snapshot", self.endpoint);
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("hetzner list images: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "hetzner GET /images HTTP {}",
+                resp.status()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .map_err(|e| VmError::OperationFailed(format!("decode images: {e}")))?;
+        if let Some(arr) = body.get("images").and_then(|v| v.as_array()) {
+            for img in arr {
+                if img.get("description").and_then(|v| v.as_str()) == Some(name) {
+                    if let Some(id) = img.get("id") {
+                        if let Some(n) = id.as_i64() {
+                            return Ok(Some(n.to_string()));
+                        }
+                        if let Some(s) = id.as_str() {
+                            return Ok(Some(s.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -306,6 +389,50 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
         }
         Ok(out)
     }
+
+    /// SC29 (AF 4.2): Hetzner has no native URL-import API, so this is the
+    /// §5.2 "per-tenant import via adapter helper" pattern. The expensive
+    /// part — boot a temp server, `dd` the §6 fallback artifact, snapshot,
+    /// delete — is performed by `hcloud-upload-image` against a live
+    /// project. `build_image` makes that idempotent and cached:
+    ///
+    /// 1. return the cached snapshot id for `<arch>-<version>` if present;
+    /// 2. else reuse an existing snapshot whose description matches the
+    ///    canonical name (a prior import) and cache it;
+    /// 3. else report that the per-tenant import must run first.
+    ///
+    /// Kept distinct from [`Self::upload_image`] per the build/upload
+    /// split — `build_image` produces/locates the snapshot; uploading the
+    /// source artifact is a separate concern handled by the publishing
+    /// pipeline (§6 / §7).
+    fn build_image(&self, req: &BuildImageRequest) -> Result<BuildImageOutcome, VmError> {
+        let cache_key = format!("{}-{}", req.architecture, req.version);
+
+        if let Some(image_id) = self.read_cached_snapshot(&cache_key) {
+            return Ok(BuildImageOutcome {
+                image_id,
+                replicated_to: Vec::new(),
+                cached: true,
+            });
+        }
+
+        if let Some(image_id) = self.find_snapshot_by_description(&req.name)? {
+            self.write_cached_snapshot(&cache_key, &image_id);
+            return Ok(BuildImageOutcome {
+                image_id,
+                replicated_to: Vec::new(),
+                cached: false,
+            });
+        }
+
+        Err(VmError::OperationFailed(format!(
+            "hetzner build_image: no snapshot described '{}' in this project. \
+             Hetzner has no URL-import API; run the per-tenant import first, e.g. \
+             `hcloud-upload-image --image-url {} --architecture {} --description {}`, \
+             then re-run build_image to cache the snapshot id (Cloud-VM-Base-Images.md §5.2).",
+            req.name, req.source_url, req.architecture, req.name
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -393,5 +520,71 @@ mod tests {
         assert!(uris.iter().any(|u| u.ends_with("/poweron")));
         assert!(uris.iter().any(|u| u.ends_with("/poweroff")));
         assert!(uris.iter().any(|u| u == "/servers/12345"));
+    }
+
+    // SC29 (AF 4.2): build_image — per-tenant snapshot import (§5.2).
+    fn build_req() -> BuildImageRequest {
+        BuildImageRequest {
+            source_url: "https://ghcr.io/v2/agent-harbor/cloud-vm-base-x86_64/blobs/sha256:abc"
+                .to_string(),
+            source_sha256: None,
+            name: "agent-harbor-base-x86_64-2026.06.10".to_string(),
+            architecture: "x86_64".to_string(),
+            version: "2026.06.10".to_string(),
+        }
+    }
+
+    #[test]
+    fn build_image_reuses_existing_snapshot_and_caches() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "images": [
+                    {"id": 111, "type": "snapshot", "description": "some-other-image"},
+                    {"id": 4242, "type": "snapshot",
+                     "description": "agent-harbor-base-x86_64-2026.06.10"}
+                ]
+            }))
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("hetzner-images.json");
+        let orch =
+            HetznerCloudOrchestrator::with_endpoint("TESTTOKEN", "fsn1", server.base_url.clone())
+                .with_image_cache_path(&cache);
+
+        let out = orch.build_image(&build_req()).unwrap();
+        assert_eq!(out.image_id, "4242", "matches the snapshot by description");
+        assert!(!out.cached, "first build is a fresh API lookup");
+        assert!(cache.exists(), "snapshot id is cached to meta.json");
+
+        // A second orchestrator whose endpoint would refuse connections
+        // proves the second build is served from the cache, not the API.
+        let orch2 = HetznerCloudOrchestrator::with_endpoint(
+            "TESTTOKEN",
+            "fsn1",
+            "http://127.0.0.1:1".to_string(),
+        )
+        .with_image_cache_path(&cache);
+        let out2 = orch2.build_image(&build_req()).unwrap();
+        assert_eq!(out2.image_id, "4242");
+        assert!(out2.cached, "second build is served from the cache");
+    }
+
+    #[test]
+    fn build_image_errors_when_no_snapshot_exists() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images", |_| {
+            CannedResponse::ok_json(serde_json::json!({"images": []}))
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let orch =
+            HetznerCloudOrchestrator::with_endpoint("TESTTOKEN", "fsn1", server.base_url.clone())
+                .with_image_cache_path(tmp.path().join("c.json"));
+        let err = orch.build_image(&build_req()).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("hcloud-upload-image") && msg.contains("§5.2"),
+            "error should point at the per-tenant import; got: {msg}"
+        );
     }
 }
