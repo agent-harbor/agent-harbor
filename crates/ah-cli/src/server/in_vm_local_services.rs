@@ -1298,10 +1298,6 @@ impl LocalServices for InVmLocalServices {
         // the host UI's snapshot indicator still works; only the
         // LlmRequest / CommandExecuted AHR events are missing.
         let mitm_decision = probe_mitm_ca();
-        let mitm_ca_cert: Option<PathBuf> = match &mitm_decision {
-            MitmActivationDecision::Activate { ca_cert } => Some(ca_cert.clone()),
-            _ => None,
-        };
         let trace_shim_path = probe_trace_shim();
         let mitm_proxy_listen: Option<SocketAddr> = match &mitm_decision {
             MitmActivationDecision::Activate { .. } => {

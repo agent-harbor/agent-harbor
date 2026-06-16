@@ -139,7 +139,13 @@ fn git_available() -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sc21_branch_file_read_and_write_forward_to_in_vm_services() {
     if !git_available() {
-        eprintln!("skipping sc21_branch_file_forwarding: git not on PATH");
+        // `disallowed_methods` forbids `eprintln!` in production paths;
+        // this is a test-only skip hint (same convention as
+        // sc9_session_diff_forwarding.rs).
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("skipping sc21_branch_file_forwarding: git not on PATH");
+        }
         return;
     }
 
