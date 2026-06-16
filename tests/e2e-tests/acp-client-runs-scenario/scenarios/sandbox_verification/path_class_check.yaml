@@ -37,7 +37,17 @@
 
 name: path_class_check
 description: 'Agent exercises spec §5.2 path classes via bash one-liners'
-tags: [acp, sandbox_verification, path_class, workspace_cow, overlay_cache, readonly_passthrough, blacklist, drive_wide_deny]
+tags:
+  [
+    acp,
+    sandbox_verification,
+    path_class,
+    workspace_cow,
+    overlay_cache,
+    readonly_passthrough,
+    blacklist,
+    drive_wide_deny,
+  ]
 
 initialPrompt: |
   Run the following bash commands one at a time and report all output

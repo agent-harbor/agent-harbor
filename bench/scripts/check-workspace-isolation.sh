@@ -89,7 +89,10 @@ cmd_after() {
   # `set -u` + an EXIT trap that references `$now` is fine on this function
   # exit but the same trap fires again when the SCRIPT exits — by then `now`
   # has gone out of scope. Inline the cleanup instead.
-  cmd_status "$ws" >"$now" || { rm -f "$now"; return $?; }
+  cmd_status "$ws" >"$now" || {
+    rm -f "$now"
+    return $?
+  }
   if diff -q "$baseline" "$now" >/dev/null; then
     echo "Isolation OK — workspace at $ws is byte-identical to the pre-sandbox baseline."
     rm -f "$baseline" "$now"
@@ -135,9 +138,21 @@ if [ $# -lt 2 ]; then
 fi
 
 case "$1" in
-before) shift; cmd_before "$@" ;;
-after) shift; cmd_after "$@" ;;
-both) shift; cmd_both "$@" ;;
+before)
+  shift
+  cmd_before "$@"
+  ;;
+after)
+  shift
+  cmd_after "$@"
+  ;;
+both)
+  shift
+  cmd_both "$@"
+  ;;
 -h | --help) usage ;;
-*) echo "Unknown mode: $1" >&2; usage ;;
+*)
+  echo "Unknown mode: $1" >&2
+  usage
+  ;;
 esac

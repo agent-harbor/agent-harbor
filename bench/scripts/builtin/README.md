@@ -61,6 +61,7 @@ All three benchmarks need `bash`, `git`, and `python3`. Additionally:
 - `bench-llvm-subset`: `cmake`, `ninja`, and a C/C++ compiler (clang-cl
   preferred on Windows so we get MSVC ABI, gcc/clang on Unix). On
   Windows DIY: `DIY_NINJA_VERSION`.
+
 ## Sandbox-isolation check
 
 The bench harness (`bench/ah_bench.py`'s `run_sandboxed_script`) already runs
@@ -108,7 +109,7 @@ single `touch leaked.txt` inside the sandbox in 2 seconds.
 
   2. **Visual Studio 2022 install** (BuildTools, Community, Professional,
      Enterprise, Preview, or Insiders edition). `chromium\src\build\
-     vs_toolchain.py`'s VS-2022 path table only looks under
+vs_toolchain.py`'s VS-2022 path table only looks under
      `%ProgramFiles%\Microsoft Visual Studio\2022\<edition>`; on hosts
      where VS is installed under `%ProgramFiles(x86)%\...` (legacy
      installer media, some winget templates) the script auto-detects

@@ -3448,14 +3448,14 @@ This command enables safe experimentation with agent workflows while preserving 
 
 `--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
 
-| Class | Source | Read | Write | Persists past teardown |
-| --- | --- | --- | --- | --- |
-| **Workspace** | the cwd / repo root | yes (CoW) | yes (CoW upper) | no — discarded |
-| **Overlay-backed cache** | `--overlay <PATH>` + per-platform defaults (Cargo, npm, pip, Yarn, Maven, Gradle, …) | yes (host data passes through) | yes, but goes to session upper layer | no — discarded |
-| **Read-only passthrough** | any path NOT covered by another class, when default-outside-policy = `read-only` | yes (host data) | denied | n/a |
-| **Persistent carve-out** | `--mount-rw <PATH>` | yes (host) | yes (host) | **yes** |
-| **Blacklisted** | `--blacklist <PATH>` + per-platform sensitive defaults (`~/.ssh`, `~/.gnupg`, `~/.aws`, gcloud, `~/.kube`, `~/.netrc`, `~/.password-store`, …) | denied | denied | n/a |
-| **Default-deny** | when default-outside-policy = `deny` | denied | denied | n/a |
+| Class                     | Source                                                                                                                                         | Read                           | Write                                | Persists past teardown |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------ | ---------------------- |
+| **Workspace**             | the cwd / repo root                                                                                                                            | yes (CoW)                      | yes (CoW upper)                      | no — discarded         |
+| **Overlay-backed cache**  | `--overlay <PATH>` + per-platform defaults (Cargo, npm, pip, Yarn, Maven, Gradle, …)                                                           | yes (host data passes through) | yes, but goes to session upper layer | no — discarded         |
+| **Read-only passthrough** | any path NOT covered by another class, when default-outside-policy = `read-only`                                                               | yes (host data)                | denied                               | n/a                    |
+| **Persistent carve-out**  | `--mount-rw <PATH>`                                                                                                                            | yes (host)                     | yes (host)                           | **yes**                |
+| **Blacklisted**           | `--blacklist <PATH>` + per-platform sensitive defaults (`~/.ssh`, `~/.gnupg`, `~/.aws`, gcloud, `~/.kube`, `~/.netrc`, `~/.password-store`, …) | denied                         | denied                               | n/a                    |
+| **Default-deny**          | when default-outside-policy = `deny`                                                                                                           | denied                         | denied                               | n/a                    |
 
 Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentFS-Per-process-FS-mounts.md](AgentFS/AgentFS-Per-process-FS-mounts.md).
 

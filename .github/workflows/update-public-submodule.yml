@@ -3,12 +3,12 @@
 #
 # Update Public Repo Submodule
 #
-# Pulls the latest changes from the public agent-harbor/agent-harbor repository
+# Pulls the latest changes from the public agent-harbor/agent-harbor-public repository
 # into the private repo's submodule pointer. Runs on a schedule and can also
 # be triggered manually. Creates a PR if the submodule pointer is outdated.
 #
 # Prerequisites (GitHub Secrets):
-#   CROSS_REPO_TOKEN  - PAT with contents:read on agent-harbor/agent-harbor
+#   CI_TOKEN_PROVIDER_APP_ID / _PRIVATE_KEY - GitHub App (contents:read on -public, PR write on source)
 #                       and contents:write + pull-requests:write on this repo
 #
 # Repository Variables:
@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   update:
-    name: Update agent-harbor submodule
+    name: Update agent-harbor-public submodule
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
     permissions:
@@ -37,41 +37,49 @@ jobs:
       pull-requests: write
 
     steps:
+      - name: Generate cross-repo token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - name: Checkout private repo with submodules
         uses: actions/checkout@v5
         with:
           submodules: 'recursive'
-          token: ${{ secrets.CROSS_REPO_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Update public repo submodule
         run: |
-          # The public repo submodule is at ./agent-harbor
-          if [[ ! -f .gitmodules ]] || ! grep -q 'agent-harbor' .gitmodules; then
-            echo "No agent-harbor submodule found in .gitmodules, skipping"
+          # The public repo submodule is at ./agent-harbor-public
+          if [[ ! -f .gitmodules ]] || ! grep -q 'agent-harbor-public' .gitmodules; then
+            echo "No agent-harbor-public submodule found in .gitmodules, skipping"
             echo "CHANGES=false" >> "$GITHUB_ENV"
             exit 0
           fi
 
           # Fetch and update the submodule to latest main
-          git submodule update --remote agent-harbor
+          git submodule update --remote agent-harbor-public
 
-          if git diff --quiet agent-harbor; then
+          if git diff --quiet agent-harbor-public; then
             echo "Submodule is already up to date"
             echo "CHANGES=false" >> "$GITHUB_ENV"
           else
             echo "Submodule has new commits:"
-            git diff agent-harbor
+            git diff agent-harbor-public
             echo "CHANGES=true" >> "$GITHUB_ENV"
 
             # Capture the new commit hash for the PR description
-            NEW_HASH=$(cd agent-harbor && git rev-parse --short HEAD)
+            NEW_HASH=$(cd agent-harbor-public && git rev-parse --short HEAD)
             echo "NEW_HASH=${NEW_HASH}" >> "$GITHUB_ENV"
           fi
 
       - name: Create PR with submodule update
         if: ${{ env.CHANGES == 'true' }}
         env:
-          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           BRANCH="chore/update-public-submodule-$(date +%Y%m%d)"
           git config user.name "agent-harbor-bot"
@@ -81,12 +89,12 @@ jobs:
           if git ls-remote --heads origin "$BRANCH" | grep -q "$BRANCH"; then
             echo "Branch $BRANCH already exists, updating it"
             git checkout "$BRANCH"
-            git submodule update --remote agent-harbor
+            git submodule update --remote agent-harbor-public
           else
             git checkout -b "$BRANCH"
           fi
 
-          git add agent-harbor
+          git add agent-harbor-public
           git commit -m "chore: update public repo submodule to ${NEW_HASH}"
           git push -u origin "$BRANCH"
 
@@ -97,7 +105,7 @@ jobs:
           else
             gh pr create \
               --title "chore: update public repo submodule" \
-              --body "Updates the agent-harbor/agent-harbor submodule to latest main (${NEW_HASH}).
+              --body "Updates the agent-harbor-public submodule to latest main (${NEW_HASH}).
 
           This pulls in any community contributions or sync-triggered changes from the public repo." \
               --base main

@@ -8,7 +8,7 @@
 # crates/ah-rest-api-contract/ changes on main.
 #
 # Prerequisites (GitHub Secrets):
-#   CROSS_REPO_TOKEN       - PAT with contents:write scope on agent-harbor/agent-harbor
+#   CI_TOKEN_PROVIDER_APP_ID / _PRIVATE_KEY - GitHub App with contents:write on agent-harbor-public
 #   CACHIX_AUTH_TOKEN       - Nix binary cache authentication
 #
 # Repository Variables:
@@ -41,6 +41,14 @@ jobs:
     if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
 
     steps:
+      - name: Generate cross-repo token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - name: Checkout private repo
         uses: actions/checkout@v5
         with:
@@ -71,7 +79,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}
-          token: ${{ secrets.CROSS_REPO_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           path: public
 
       - name: Update OpenAPI spec

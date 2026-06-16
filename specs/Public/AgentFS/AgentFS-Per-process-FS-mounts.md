@@ -151,13 +151,13 @@ creation time (e.g. `D:\ah\dev\agent-harbor` → `/ah/dev/agent-harbor`).
 The WinFsp host uses this prefix to expose the branch contents at
 their drive-shaped path:
 
-| `<mount>` path                                                | Resolves to (in branch VFS)        |
-| ------------------------------------------------------------- | ---------------------------------- |
-| `<mount>\branches\<id>\`                                      | Ghost directory: lists `[ah]`      |
-| `<mount>\branches\<id>\ah\`                                   | Ghost directory: lists `[dev]`     |
-| `<mount>\branches\<id>\ah\dev\`                               | Ghost directory: lists `[agent-harbor]` |
-| `<mount>\branches\<id>\ah\dev\agent-harbor\`                  | Workspace root (real overlay)      |
-| `<mount>\branches\<id>\ah\dev\agent-harbor\Cargo.toml`        | Workspace file                     |
+| `<mount>` path                                         | Resolves to (in branch VFS)             |
+| ------------------------------------------------------ | --------------------------------------- |
+| `<mount>\branches\<id>\`                               | Ghost directory: lists `[ah]`           |
+| `<mount>\branches\<id>\ah\`                            | Ghost directory: lists `[dev]`          |
+| `<mount>\branches\<id>\ah\dev\`                        | Ghost directory: lists `[agent-harbor]` |
+| `<mount>\branches\<id>\ah\dev\agent-harbor\`           | Workspace root (real overlay)           |
+| `<mount>\branches\<id>\ah\dev\agent-harbor\Cargo.toml` | Workspace file                          |
 
 The sandbox launcher then installs a per-process device map that
 redirects the workspace's drive letter to the branch root in NT-object

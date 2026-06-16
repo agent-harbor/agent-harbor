@@ -109,10 +109,10 @@ echo
 echo "--- Round 2: 16x \`grep | cut | tr\` pipeline subshells (64 forks total) ---"
 fail_round2=0
 for i in $(seq 1 16); do
-  if ! out=$(echo "nim_csourcesUrl=\"https://example.com/r.git\"" \
-              | grep -E '^nim_csourcesUrl=' \
-              | cut -d'=' -f2- \
-              | tr -d '"' 2>/dev/null); then
+  if ! out=$(echo "nim_csourcesUrl=\"https://example.com/r.git\"" |
+    grep -E '^nim_csourcesUrl=' |
+    cut -d'=' -f2- |
+    tr -d '"' 2>/dev/null); then
     echo "iter $i: PIPELINE FAILED" >&2
     fail_round2=$((fail_round2 + 1))
   fi
@@ -126,15 +126,15 @@ echo "Round 2 failures:  $fail_round2 / 16"
 echo
 echo "--- Round 3: 64 sequential subshells in one bash ---"
 fail_round3=$(
-  seq 1 64 \
-    | while read -r i; do
-        if ! true=$(printf 'ok-%d\n' "$i" 2>/dev/null); then
-          echo "iter $i: SEQ FAILED" >&2
-          printf 'F'
-        fi
-      done \
-    | tr -cd 'F' \
-    | wc -c
+  seq 1 64 |
+    while read -r i; do
+      if ! true=$(printf 'ok-%d\n' "$i" 2>/dev/null); then
+        echo "iter $i: SEQ FAILED" >&2
+        printf 'F'
+      fi
+    done |
+    tr -cd 'F' |
+    wc -c
 )
 echo "Round 3 failures:  $fail_round3 / 64"
 
