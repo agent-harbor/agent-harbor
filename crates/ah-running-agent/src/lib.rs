@@ -29,6 +29,7 @@
 //! `specs/Public/AH-Server-Consolidation.plan.org` for the rollout plan.
 
 pub mod mock;
+pub mod remote;
 
 use std::sync::Arc;
 

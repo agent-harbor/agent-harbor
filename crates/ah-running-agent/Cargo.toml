@@ -15,6 +15,7 @@ default = []
 
 [dependencies]
 ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }

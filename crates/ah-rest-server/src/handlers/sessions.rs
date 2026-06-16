@@ -433,7 +433,7 @@ fn legacy_session_agent_from_events(events: &[SessionEvent]) -> AgentChoice {
         .unwrap_or_else(default_session_agent)
 }
 
-async fn require_tenant_session(
+pub(crate) async fn require_tenant_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,

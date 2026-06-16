@@ -1033,6 +1033,51 @@ impl RestClient {
         self.post(&url, request).await
     }
 
+    // ----------------------------------------------------------------
+    // SC32 RunningAgent endpoints
+    //
+    // We accept the input body as `serde_json::Value` so this crate does
+    // not need to depend on `ah-running-agent` (which would form a cycle
+    // through `ah-core`'s dependency on `ah-rest-client`). Callers
+    // construct the body via `serde_json::to_value(&AgentInput::...)`.
+    // ----------------------------------------------------------------
+
+    /// `POST /api/v1/sessions/{id}/input` — deliver a typed
+    /// `AgentInput` (Prompt / Keystrokes / AcpRequest). The body must
+    /// serialize to the externally-tagged shape used by `AgentInput`.
+    pub async fn running_agent_input(
+        &self,
+        session_id: &str,
+        input_body: &serde_json::Value,
+    ) -> RestClientResult<serde_json::Value> {
+        let url = format!("/api/v1/sessions/{}/input", session_id);
+        self.post(&url, input_body).await
+    }
+
+    /// `POST /api/v1/sessions/{id}/model` — switch active model.
+    pub async fn running_agent_set_model(
+        &self,
+        session_id: &str,
+        model_id: &str,
+    ) -> RestClientResult<serde_json::Value> {
+        let url = format!("/api/v1/sessions/{}/model", session_id);
+        let body = serde_json::json!({ "modelId": model_id });
+        self.post(&url, &body).await
+    }
+
+    /// `POST /api/v1/sessions/{id}/permissions/{req_id}` — respond to
+    /// an outstanding permission request.
+    pub async fn running_agent_respond_permission(
+        &self,
+        session_id: &str,
+        req_id: &str,
+        allow: bool,
+    ) -> RestClientResult<serde_json::Value> {
+        let url = format!("/api/v1/sessions/{}/permissions/{}", session_id, req_id);
+        let body = serde_json::json!({ "allow": allow });
+        self.post(&url, &body).await
+    }
+
     /// Get session logs
     pub async fn get_session_logs(
         &self,
