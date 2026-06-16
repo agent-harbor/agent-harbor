@@ -71,17 +71,19 @@ uses it to authenticate, and `--provenance` uses it to sign the provenance attes
 ### Step 3 — Bootstrap the first publish (creates the package)
 
 A package must exist before a Trusted Publisher can be attached to it, so publish
-one version manually from a trusted workstation:
+one version manually from a trusted workstation. Use the `just` target:
 
 ```bash
-cd js-libs/rest-client          # source of truth in the private repo
-npm whoami                       # confirm you are logged in (npm login if not)
-npm run build
-npm publish --access public      # approve the 2FA prompt
+npm login                                   # as an `agent-harbor` org member
+just publish-rest-client-bootstrap          # builds + npm publish --access public
+# or pass the 2FA code non-interactively:
+just publish-rest-client-bootstrap --otp=123456
 ```
 
-> `--access public` is required: scoped packages default to **private**.
+> `--access public` is applied automatically: scoped packages default to **private**.
 > Verify at <https://www.npmjs.com/package/@agent-harbor/rest-client>.
+> This manual publish is the _only_ time a credential is needed — afterwards CI uses
+> OIDC (Part B).
 
 ---
 
@@ -98,37 +100,27 @@ On the package page → **Settings → Trusted Publisher → GitHub Actions**, e
 | Workflow filename    | `publish-rest-client.yml`                   |
 | Environment          | `npm` (optional but recommended; see below) |
 
-### Step 5 — Make the workflow OIDC-ready
+### Step 5 — Workflow (already wired for OIDC)
 
-`publish-rest-client.yml` already has `permissions: id-token: write`. Two small changes:
+`publish-rest-client.yml` is **already configured for trusted publishing** — no edits
+needed. It has `permissions: id-token: write`, an `npm install -g npm@latest` step
+(OIDC needs npm ≥ 11.5.1), and `npm publish --provenance --access public` with **no
+`NODE_AUTH_TOKEN`**. Once the Trusted Publisher (Step 4) is configured, npm
+authenticates via the OIDC token. **No `NPM_TOKEN` secret is needed.**
 
-1. **Upgrade npm** (Node 20 ships npm 10.x; OIDC needs ≥ 11.5.1):
-   ```yaml
-   - run: npm install -g npm@latest
-   ```
-2. **Drop the token** and (optionally) declare the `npm` environment to match the
-   trusted-publisher config and the metacraft convention:
-   ```yaml
-   jobs:
-     publish:
-       environment: npm
-       ...
-       - name: Publish
-         working-directory: packages/rest-client
-         run: npm publish --provenance --access public   # no NODE_AUTH_TOKEN
-   ```
-
-With a Trusted Publisher configured, npm authenticates via the OIDC token from
-`id-token: write`. **No `NPM_TOKEN` secret is needed.** A `404` on publish almost
-always means the run did not match the trusted-publisher config (wrong repo,
-workflow filename, or environment).
+A `404` on publish almost always means the run did not match the trusted-publisher
+config (wrong repo, workflow filename, or environment).
 
 ---
 
 ## Part C — Granular Access Token fallback (`NPM_TOKEN`)
 
-Use this if you prefer the token-based convention (or as a backup). **Do not create a
-classic "Automation" token** — those are being removed; use a _granular_ token.
+> The CI workflow currently uses **OIDC (Part B)** and does **not** read `NPM_TOKEN`.
+> Using this path means reverting the workflow: re-add `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`
+> to the `Publish` step. Keep this only as a documented backup.
+
+Use this if you must fall back to a token. **Do not create a classic "Automation"
+token** — those are being removed; use a _granular_ token.
 
 ### Step 4′ — Create a granular access token
 

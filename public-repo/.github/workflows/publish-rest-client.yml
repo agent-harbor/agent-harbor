@@ -23,6 +23,10 @@ jobs:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
 
+      # Trusted publishing (OIDC) requires npm >= 11.5.1; Node 20 ships npm 10.x.
+      - name: Upgrade npm
+        run: npm install -g npm@latest
+
       - name: Install dependencies
         working-directory: packages/rest-client
         run: npm install
@@ -35,8 +39,9 @@ jobs:
         working-directory: packages/rest-client
         run: npx tsc --noEmit
 
+      # Authentication is via OIDC trusted publishing (configured on npmjs.com for
+      # this repo + workflow) — no NPM_TOKEN. `id-token: write` (above) powers both
+      # the OIDC auth and the --provenance attestation.
       - name: Publish
         working-directory: packages/rest-client
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

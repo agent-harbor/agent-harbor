@@ -2192,6 +2192,21 @@ webui-build-libs:
     yarn workspace @agent-harbor/sse-client run build
     yarn workspace @agent-harbor/webui-shared run build
 
+# One-time bootstrap publish of @agent-harbor/rest-client to npm.
+# CI (publish-rest-client.yml in agent-harbor-public) uses OIDC trusted publishing,
+# but a Trusted Publisher cannot be configured until the package exists — so the
+# FIRST publish must be done manually with this target. Thereafter CI publishes
+# automatically with no token.
+#
+# Prerequisites: the `agent-harbor` npm org must exist, and you must be logged in
+# (`npm login`) as a member with publish rights + 2FA. Pass --otp on the command
+# line to avoid the interactive prompt, e.g.:
+#   just publish-rest-client-bootstrap --otp=123456
+# See docs/contributors/how-to-set-up-npm-publishing.md.
+publish-rest-client-bootstrap *args:
+    yarn workspace @agent-harbor/rest-client run build
+    cd js-libs/rest-client && npm publish --access public {{args}}
+
 # Build the VS Code extension VSIX package.
 ide-build-vscode-vsix:
     yarn workspace agent-harbor-vscode-extension run vscode:package
