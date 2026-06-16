@@ -118,6 +118,7 @@ pub mod opencode_session;
 
 // Public re-exports
 pub mod acp_pool;
+pub mod acp_running_agent;
 pub mod acp_session;
 pub mod agent_init;
 pub mod command_trace_bridge;
