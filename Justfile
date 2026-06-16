@@ -2201,9 +2201,12 @@ webui-build-libs:
 # npm versions are IMMUTABLE (a published version can never be overwritten), so this
 # publishes a throwaway 0.0.0 under the `bootstrap` dist-tag — NOT `latest`. Real
 # releases (scripts/bump-version.sh) publish proper versions to `latest`, so nobody
-# ever installs 0.0.0 by default and there is no version collision. The local
-# package.json is restored afterward. You may later run:
+# ever installs 0.0.0 by default and there is no version collision. You may later run:
 #   npm deprecate @agent-harbor/rest-client@0.0.0 "bootstrap placeholder"
+#
+# `npm` cannot run inside this yarn-berry workspace (it rejects sibling `workspace:*`
+# deps), so — exactly like the CI publish does — we copy the built package to a
+# standalone temp dir and publish from there. The source tree is never modified.
 #
 # Prerequisites: the `agent-harbor` npm org must exist, and you must be logged in
 # (`npm login`) as a member with publish rights + 2FA. Pass --otp on the command
@@ -2212,7 +2215,9 @@ webui-build-libs:
 # See docs/contributors/how-to-set-up-npm-publishing.md.
 publish-rest-client-bootstrap *args:
     yarn workspace @agent-harbor/rest-client run build
-    cd js-libs/rest-client && cp package.json package.json.bak && npm version 0.0.0 --no-git-tag-version --allow-same-version >/dev/null && (npm publish --access public --tag bootstrap {{args}}; rc=$?; mv package.json.bak package.json; exit $rc)
+    rm -rf /tmp/ah-rest-client-bootstrap
+    rsync -a --exclude node_modules --exclude .yarn --exclude '*.bak' js-libs/rest-client/ /tmp/ah-rest-client-bootstrap/
+    cd /tmp/ah-rest-client-bootstrap && npm version 0.0.0 --no-git-tag-version --allow-same-version >/dev/null && npm publish --access public --tag bootstrap {{args}}
 
 # Build the VS Code extension VSIX package.
 ide-build-vscode-vsix:
