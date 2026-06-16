@@ -277,6 +277,15 @@ consolidation. On a workstation it auto-spawns and enrolls with the
 local server; on a cloud VM it auto-spawns at first boot and enrolls
 with the remote server whose URL appears in the in-VM `bootstrap.json`.
 
+**SC32 — Unified RunningAgent surface.** Each spawned agent process is
+addressed through the `RunningAgent` trait
+([`RunningAgent.md`](../specs/Public/RunningAgent.md)). The daemon
+holds `AcpRunningAgent` for ACP agents, `PtyRunningAgent` for TUI
+agents, and exposes both behind the same REST endpoints
+(`POST /sessions/{id}/input | /model | /permissions/{req_id}`) so the
+local server's in-process clients and remote `RemoteRunningAgent`
+callers share one wire protocol.
+
 **Spec.** [`Executor-Enrollment.md`](../specs/Public/Executor-Enrollment.md);
 [`Cloud-VM-Bootstrap-Wire.md`](../specs/Public/Cloud-VM-Bootstrap-Wire.md)
 for the bootstrap handoff.
@@ -745,7 +754,10 @@ ground truth for replay and review.
   (`PassthroughRecorder`, observer fusion buffer, AHR writer).
 - `crates/ah-recorder/src/passthrough_recorder.rs` — the multi-observer
   PTY wrapper consumed by both the host's `ah agent record` and the
-  in-VM `InVmLocalServices::execute_agent`.
+  in-VM `InVmLocalServices::execute_agent`. In SC32 the recorder is
+  surfaced through `PtyRunningAgent`
+  ([`RunningAgent.md`](../specs/Public/RunningAgent.md)) so the same
+  REST endpoints that drive ACP agents also drive PTY-recorded ones.
 - `crates/ah-daemon/src/uploader.rs::AhrUploader` — the streaming
   uploader; batches `EncodedFrame`s, POSTs to
   `/api/v1/sessions/{id}/recording/append` with exponential-backoff
@@ -1099,6 +1111,13 @@ closure.
 The SC6 demo
 (`ah codex --sandbox vm --project-image ah-macos-tahoe-agent-harbor`)
 is the public proof of the end-to-end loop.
+
+**What the TUI sees.** Once SC32 lands fully, the TUI's session view
+holds a `RemoteRunningAgent`
+([`RunningAgent.md`](../specs/Public/RunningAgent.md)) against the
+local daemon's REST API. Whether the agent is running in-process, in
+a devcontainer, or in an LR3 VM is invisible to the TUI: the same
+`send_input` / `subscribe_events` / `stop` calls work end-to-end.
 
 ---
 

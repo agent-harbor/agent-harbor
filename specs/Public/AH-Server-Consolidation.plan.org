@@ -1539,6 +1539,52 @@
    no-Linux-build-host caveat as SC27/SC28; see
    [[file:Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]].
 
+** SC32: Unified RunningAgent trait
+
+   *Status*: in flight (2026-06-16). The trait, the four impls
+   (Mock, Acp, Pty, Remote), and the matching REST endpoints have
+   landed; call-site migrations (TUI submit, AcpBridge internal
+   swap, =ah <agent> --sandbox=) are deferred to follow-up commits.
+
+   *What landed*:
+   - =feat(ah-running-agent): SC32 — RunningAgent trait + AgentInput
+     + capabilities + MockRunningAgent= — new crate carrying the
+     trait surface plus a scripted in-memory mock for tests.
+   - =feat(ah-running-agent,ah-agents): SC32 — AcpRunningAgent
+     wrapping AcpAgentSession= — adapter that translates the
+     session's raw broadcast through =ah_acp_bridge::parse_acp_message=
+     + =acp_message_to_session_events= into canonical
+     =ah_core::task_manager::SessionEvent= s.
+   - =feat(ah-running-agent,ah-agents): SC32 — PtyRunningAgent
+     wrapping PassthroughRecorder + session-file watcher= —
+     writer-based adapter with an attached session-file watcher
+     that bridges per-agent JSONL events into the broadcast.
+   - =feat(ah-running-agent,ah-rest-server): SC32 — RemoteRunningAgent
+     + REST endpoints for input/model/permission= —
+     =RemoteAgentTransport= trait, =RemoteRunningAgent::connect=,
+     and three new POST endpoints under =/api/v1/sessions/{id}/=
+     (=input=, =model=, =permissions/{req_id}=).
+   - =refactor(ah-rest-server): SC32 — AcpBridge gets a RunningAgent
+     adapter= — =AcpBridgeRunningAgent= wraps =Arc<AcpAgentHandle>=
+     additively without breaking the legacy direct-call path.
+   - =docs(specs,architecture): SC32 — RunningAgent trait +
+     RemoteRunningAgent over REST/QUIC= — new
+     [[file:RunningAgent.md][RunningAgent.md]] design doc; cross-links
+     in =ACP.md= and =docs/Component-Architecture.md=.
+
+   *What's deferred* (see =RunningAgent.md= §Status):
+   - Server-side dispatch of =POST /sessions/{id}/input= into a
+     =Box<dyn RunningAgent>= registry (today it emits a typed
+     =SessionEvent::Log= mirror of the request envelope).
+   - Replacement of =AcpBridge='s internal =Arc<AcpAgentHandle>=
+     fields with =Arc<dyn RunningAgent>=.
+   - TUI =task_entry= submit + =ah <agent> --sandbox= migrations
+     to the trait-based path.
+   - =PtyRunningAgent::set_model= / =respond_to_permission= via
+     per-agent keystroke macros in =output_matchers/=.
+   - =AcpRunningAgent::send_input(AcpRequest(...))= passthrough
+     pending a public =AcpAgentSession::send_raw= helper.
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
