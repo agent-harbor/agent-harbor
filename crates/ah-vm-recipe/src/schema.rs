@@ -100,6 +100,34 @@ pub enum BaseKind {
     Devcontainer,
 }
 
+/// `[base].flavor` — the AH Layer-2 base-image flavor a Linux project
+/// image is derived from (SC27 for VM bases, SC28 for devcontainer
+/// bases). macOS bases ignore the field. See
+/// `specs/Public/Project-VM-Recipes.md §"[base] block"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BaseFlavor {
+    /// Family A — `ah-linux-nixos-base` / `agent-harbor-nixos-devcontainer-base`.
+    /// Requires a `linux-nixos-*` family.
+    Nixos,
+    /// Family B — `ah-linux-ubuntu-base` / `agent-harbor-ubuntu-devcontainer-base`.
+    /// Requires a `linux-ubuntu-*` or `linux-debian-*` family.
+    Ubuntu,
+    /// SC11 alias (deprecated, devcontainer-only) — `agent-harbor-nix-on-ubuntu-base`.
+    /// Requires a `linux-ubuntu-*` family.
+    Hybrid,
+}
+
+impl std::fmt::Display for BaseFlavor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BaseFlavor::Nixos => "nixos",
+            BaseFlavor::Ubuntu => "ubuntu",
+            BaseFlavor::Hybrid => "hybrid",
+        })
+    }
+}
+
 /// `[base]` parent-image reference.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,9 +150,37 @@ pub struct BaseRef {
     /// recipe against a non-matching base.
     pub family: String,
 
+    /// Optional (SC27/SC28). For Linux bases only: which AH Layer-2 base
+    /// image flavor the project image is derived from. macOS bases ignore
+    /// the field. Unknown string values are rejected at parse time with
+    /// the allowed set in the diagnostic; [`Recipe::validate`] additionally
+    /// checks the flavor is compatible with `family`. See
+    /// [`BaseRef::effective_flavor`] for the default-resolution rule.
+    #[serde(default)]
+    pub flavor: Option<BaseFlavor>,
+
     /// Optional minimum `ah` binary version required to execute the recipe.
     #[serde(default)]
     pub min_ah_version: Option<String>,
+}
+
+impl BaseRef {
+    /// Resolve the effective [`BaseFlavor`] for this base, applying the
+    /// spec default when the field is omitted: `nixos` when `family`
+    /// starts with `linux-nixos-`, otherwise `ubuntu`. Returns `None` for
+    /// non-Linux families (macOS bases ignore the field).
+    pub fn effective_flavor(&self) -> Option<BaseFlavor> {
+        if let Some(f) = self.flavor {
+            return Some(f);
+        }
+        if self.family.starts_with("linux-nixos-") {
+            Some(BaseFlavor::Nixos)
+        } else if self.family.starts_with("linux-") {
+            Some(BaseFlavor::Ubuntu)
+        } else {
+            None
+        }
+    }
 }
 
 /// A single `[[stage]]` entry.
@@ -372,6 +428,35 @@ impl Recipe {
                     "recipe.name '{name}' contains invalid character {ch:?}; \
                      must match ^[a-z][a-z0-9-]*$"
                 )));
+            }
+        }
+
+        // `[base].flavor` compatibility (SC27/SC28). The flavor only
+        // applies to Linux families; macOS bases ignore it. When set
+        // explicitly it must match the family per the spec's
+        // §"[base] block" table.
+        if let Some(flavor) = self.base.flavor {
+            let family = self.base.family.as_str();
+            let is_macos = family.starts_with("macos-");
+            if !is_macos {
+                let compatible = match flavor {
+                    BaseFlavor::Nixos => family.starts_with("linux-nixos-"),
+                    BaseFlavor::Ubuntu => {
+                        family.starts_with("linux-ubuntu-") || family.starts_with("linux-debian-")
+                    }
+                    BaseFlavor::Hybrid => family.starts_with("linux-ubuntu-"),
+                };
+                if !compatible {
+                    let requires = match flavor {
+                        BaseFlavor::Nixos => "linux-nixos-*",
+                        BaseFlavor::Ubuntu => "linux-ubuntu-* or linux-debian-*",
+                        BaseFlavor::Hybrid => "linux-ubuntu-*",
+                    };
+                    return Err(RecipeError::Validation(format!(
+                        "base.flavor = '{flavor}' is incompatible with base.family = '{family}' \
+                         (flavor '{flavor}' requires a {requires} family)"
+                    )));
+                }
             }
         }
 
@@ -782,5 +867,110 @@ tags = ["latest"]
         let err = Recipe::from_str(bad).expect_err("should reject /etc dest");
         let msg = format!("{err}");
         assert!(msg.contains("/etc"), "got: {msg}");
+    }
+
+    // ------------------------------------------------------------------
+    // SC27/SC28 — `[base].flavor` (AF 2.1)
+    // ------------------------------------------------------------------
+
+    fn recipe_with_base(base_body: &str) -> String {
+        format!(
+            r#"
+[recipe]
+name = "flavor-demo"
+description = "flavor schema test"
+output_image_pattern = "ah-{{family}}-{{project}}"
+
+[base]
+{base_body}
+
+[output]
+tags = ["latest"]
+"#
+        )
+    }
+
+    #[test]
+    fn base_flavor_round_trips() {
+        let recipe = Recipe::from_str(&recipe_with_base(
+            "image = \"ah-linux-nixos-base\"\nfamily = \"linux-nixos-24.11\"\nflavor = \"nixos\"",
+        ))
+        .expect("parse nixos flavor");
+        assert_eq!(recipe.base.flavor, Some(BaseFlavor::Nixos));
+        // Serialize back out and confirm the lowercase token survives.
+        let toml = toml::to_string(&recipe).expect("serialize");
+        assert!(toml.contains("flavor = \"nixos\""), "got: {toml}");
+    }
+
+    #[test]
+    fn base_flavor_defaults_by_family() {
+        // Omitted flavor + a nixos family resolves to Nixos.
+        let nixos = Recipe::from_str(&recipe_with_base(
+            "image = \"ah-linux-nixos-base\"\nfamily = \"linux-nixos-24.11\"",
+        ))
+        .expect("parse");
+        assert_eq!(nixos.base.flavor, None);
+        assert_eq!(nixos.base.effective_flavor(), Some(BaseFlavor::Nixos));
+
+        // Omitted flavor + a non-nixos linux family resolves to Ubuntu.
+        let ubuntu = Recipe::from_str(&recipe_with_base(
+            "image = \"ah-linux-ubuntu-base\"\nfamily = \"linux-ubuntu-24.04\"",
+        ))
+        .expect("parse");
+        assert_eq!(ubuntu.base.effective_flavor(), Some(BaseFlavor::Ubuntu));
+
+        // macOS bases ignore the field (no effective flavor).
+        let mac = Recipe::from_str(&recipe_with_base(
+            "image = \"ah-macos-tahoe-latest\"\nfamily = \"macos-tahoe\"",
+        ))
+        .expect("parse");
+        assert_eq!(mac.base.effective_flavor(), None);
+    }
+
+    #[test]
+    fn rejects_unknown_flavor_value_with_allowed_set() {
+        let err = Recipe::from_str(&recipe_with_base(
+            "image = \"x\"\nfamily = \"linux-ubuntu-24.04\"\nflavor = \"redhat\"",
+        ))
+        .expect_err("should reject unknown flavor");
+        let msg = format!("{err}");
+        // serde enum decode names the allowed set in the diagnostic.
+        assert!(msg.contains("nixos"), "got: {msg}");
+        assert!(msg.contains("ubuntu"), "got: {msg}");
+        assert!(msg.contains("hybrid"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_flavor_incompatible_with_family() {
+        // nixos flavor against an ubuntu family.
+        let err = Recipe::from_str(&recipe_with_base(
+            "image = \"x\"\nfamily = \"linux-ubuntu-24.04\"\nflavor = \"nixos\"",
+        ))
+        .expect_err("nixos flavor needs a nixos family");
+        let msg = format!("{err}");
+        assert!(msg.contains("incompatible"), "got: {msg}");
+        assert!(msg.contains("linux-nixos-*"), "got: {msg}");
+
+        // hybrid flavor requires ubuntu, not debian.
+        let err = Recipe::from_str(&recipe_with_base(
+            "image = \"x\"\nfamily = \"linux-debian-12\"\nflavor = \"hybrid\"",
+        ))
+        .expect_err("hybrid flavor needs an ubuntu family");
+        assert!(format!("{err}").contains("incompatible"));
+    }
+
+    #[test]
+    fn accepts_compatible_flavor_and_ignores_for_macos() {
+        // ubuntu flavor + debian family is allowed.
+        Recipe::from_str(&recipe_with_base(
+            "image = \"x\"\nfamily = \"linux-debian-12\"\nflavor = \"ubuntu\"",
+        ))
+        .expect("ubuntu flavor allows debian family");
+
+        // A flavor set on a macOS base is ignored, not rejected.
+        Recipe::from_str(&recipe_with_base(
+            "image = \"ah-macos-tahoe-latest\"\nfamily = \"macos-tahoe\"\nflavor = \"nixos\"",
+        ))
+        .expect("macOS base ignores flavor");
     }
 }
