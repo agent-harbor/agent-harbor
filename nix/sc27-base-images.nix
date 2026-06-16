@@ -20,29 +20,45 @@
 # image's contents; packaging/sc27-base-images/nixos/README.md for
 # end-user build + import instructions.
 
-{ inputs, lib, ... }:
+{ inputs, lib, withSystem, ... }:
 {
   flake.nixosConfigurations =
     let
       nixpkgs = inputs.nixpkgs;
       mkConfig =
         system:
-        nixpkgs.lib.nixosSystem {
-          inherit system;
-          modules = [
-            ../nix/ah-linux-nixos-base.nix
-            # Boot configuration for a container/VM rootfs (no
-            # bootloader; the image is meant for incus, docker, or
-            # cloud-image conversion).
-            (
-              { lib, ... }:
-              {
-                boot.isContainer = lib.mkDefault true;
-                boot.kernelParams = [ "console=ttyS0" ];
-              }
-            )
-          ];
-        };
+        # `withSystem` reaches into the perSystem outputs so the image's
+        # `pkgs` can be overlaid with the flake's own `ah` derivation.
+        # `nix/ah-linux-nixos-base.nix` resolves the binary via
+        # `pkgs.agent-harbor or pkgs.ah`; the bare `inputs.nixpkgs` used
+        # to build the nixosSystem has neither attribute, so without this
+        # overlay the toplevel fails to evaluate ("attribute 'ah'
+        # missing"). Providing only `ah` (not the full `agent-harbor`
+        # bundle) keeps the base image lean — the `or` falls through.
+        withSystem system (
+          { self', ... }:
+          nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              ../nix/ah-linux-nixos-base.nix
+              # Boot configuration for a container/VM rootfs (no
+              # bootloader; the image is meant for incus, docker, or
+              # cloud-image conversion).
+              (
+                { lib, ... }:
+                {
+                  boot.isContainer = lib.mkDefault true;
+                  boot.kernelParams = [ "console=ttyS0" ];
+                  nixpkgs.overlays = [
+                    (_final: _prev: {
+                      ah = self'.packages.ah;
+                    })
+                  ];
+                }
+              )
+            ];
+          }
+        );
     in
     {
       ah-linux-nixos-base-aarch64-linux = mkConfig "aarch64-linux";

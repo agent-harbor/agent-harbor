@@ -72,16 +72,35 @@ in
     isSystemUser = lib.mkForce true;
     group = "ah-enroll";
     description = "Agent Harbor enrollment-daemon service user";
-    home = "/var/lib/agent-harbor/enrollment-daemon";
+    # mkForce + the new `/var/lib/ah` layout: the imported
+    # ah-enrollment-daemon.nix sets `home = cfg.stateDir`, and the
+    # `services.agent-harbor.enrollment-daemon.stateDir` override below
+    # pins that to `/var/lib/ah/enrollment-daemon`. Keep this explicit
+    # home in lockstep (the old `/var/lib/agent-harbor/...` value
+    # conflicted with the stateDir override and the tmpfiles rules).
+    home = lib.mkForce "/var/lib/ah/enrollment-daemon";
     createHome = false;
-    shell = "/run/current-system/sw/bin/nologin";
+    # mkForce: the imported ah-enrollment-daemon.nix module also pins a
+    # shell ("/sbin/nologin") for this service user. Both definitions
+    # carry default priority, so without mkForce the option has a
+    # conflicting-definition error and the whole NixOS config (and thus
+    # the SC27 Family A image build) fails to evaluate. Pin the
+    # store-resolved nologin so the image build is deterministic.
+    shell = lib.mkForce "${pkgs.shadow}/bin/nologin";
   };
   users.groups.ah-enroll.gid = lib.mkForce 602;
 
   # `agent` user — UID 605 per SC27 brief; SC21 E1 group memberships.
+  #
+  # NixOS forbids `isNormalUser` with a UID below 1000 (the normal-user
+  # range starts at 1000). The SC27 brief pins UID 605 to match the Tart
+  # image's UID map, so this is provisioned as a system user with an
+  # explicit interactive shell + home instead — the `agent` account still
+  # gets `/home/agent` and a login shell, it just lives in the
+  # system-UID range like the other AH service accounts.
   users.users.agent = {
     uid = 605;
-    isNormalUser = true;
+    isSystemUser = true;
     group = "agent";
     home = "/home/agent";
     createHome = true;
@@ -220,6 +239,12 @@ in
   # --------------------------------------------------------------------
   networking.useDHCP = lib.mkDefault true;
   networking.firewall.allowedTCPPorts = lib.mkDefault [ 22 ];
+
+  # `boot.isContainer` defaults `networking.useHostResolvConf = true`,
+  # which NixOS asserts is incompatible with systemd-resolved (pulled in
+  # transitively here). The image runs its own resolver, so drop the
+  # host-resolv.conf bind-mount and let resolved own /etc/resolv.conf.
+  networking.useHostResolvConf = lib.mkForce false;
 
   # --------------------------------------------------------------------
   # Sundries
