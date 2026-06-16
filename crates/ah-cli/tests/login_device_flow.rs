@@ -539,3 +539,201 @@ fn which_curl() -> Option<std::path::PathBuf> {
     }
     None
 }
+
+/// M17 — Headless device-flow + TPM-sealed, non-interactive unlock end to end.
+///
+/// This is the full-stack verification deferred from M3 (its blockers — swtpm in
+/// the dev shell + the M5 `tpm` unlock backend — are now resolved). It proves the
+/// design's *headless / SSH executor* path (design §"Headless and SSH unlock"):
+///
+/// 1. A **no-browser host** completes the RFC 8628 device-authorization grant via
+///    `ah login` against the in-process mock platform (the same mock the M2 tests
+///    drive) — no browser, no loopback, no TTY assumption. The bearer token is
+///    persisted to the session store under `{AH_HOME}/credentials`.
+/// 2. The local vault is created as the **first device**: the UMK is generated and
+///    **wrapped to this device's** X25519 public key (and the device keypair is
+///    sealed at rest), exactly as device enrollment does (M3).
+/// 3. The **TPM** unlock backend is enrolled (M5, feature `tpm`): a Root Unlock
+///    Key is sealed to the host TPM — here a **software TPM (`swtpm`)** — and the
+///    UMK is wrapped under it. The sealed blob is useless off-host.
+/// 4. The vault is locked, then **unlocked non-interactively** via the TPM backend
+///    (`unlock_with_method(Tpm, None)`) — no passphrase, no prompt — and recovers
+///    the exact same UMK. A fresh `Vault` instance over the same directory unlocks
+///    the same way, proving the sealed material persisted (no in-memory carryover).
+///
+/// ## swtpm / TCTI wiring (reused from the M5 `test_tpm_seal_unseal_roundtrip`)
+///
+/// `tss-esapi` resolves its transport (TCTI) from `TPM2TOOLS_TCTI` (then `TCTI` /
+/// `TEST_TCTI`). The dev shell provides `swtpm`, `tpm2-tss`, and the
+/// `libtss2-tcti-swtpm.so` loader; the harness exports
+/// `TPM2TOOLS_TCTI=swtpm:host=localhost,port=<p>` and adds the tpm2-tss `lib`
+/// dir to `LD_LIBRARY_PATH` so `tctildr` can `dlopen` the swtpm TCTI. When no
+/// such TCTI is configured (developer machines / CI without a TPM) the test
+/// **self-skips** with a printed message rather than failing — identical to the
+/// M5 unit test — but it RUNS for real wherever swtpm is wired up (the Nix dev
+/// shell here, and CI).
+///
+/// Run it (from the repo root, inside the Nix dev shell):
+///
+/// ```text
+/// STATE=$(mktemp -d)
+/// swtpm socket --tpm2 --server type=tcp,port=2321 --ctrl type=tcp,port=2322 \
+///     --flags not-need-init,startup-clear --tpmstate dir="$STATE" &
+/// export LD_LIBRARY_PATH="$(nix eval --raw nixpkgs#tpm2-tss)/lib:$LD_LIBRARY_PATH"
+/// export TPM2TOOLS_TCTI="swtpm:host=localhost,port=2321"
+/// AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --features vault-tpm \
+///     --test login_device_flow \
+///     -E 'test(e2e_headless_device_flow_enrolls_and_unlocks_via_tpm)' --no-capture
+/// ```
+///
+/// The test is compiled only with the `vault-tpm` feature (the ah-cli passthrough
+/// to `ah-vault/tpm`); without it there is no TPM backend to exercise.
+#[cfg(feature = "vault-tpm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_headless_device_flow_enrolls_and_unlocks_via_tpm() {
+    use ah_vault::Vault;
+    use ah_vault::unlock::UnlockMethod;
+
+    // Self-skip when no TPM TCTI is configured: without swtpm/a TPM there is
+    // nothing to seal to, and we must not turn that into a hard failure on
+    // developer machines or CI that lack a TPM. `tss-esapi` reads TPM2TOOLS_TCTI
+    // (then TCTI / TEST_TCTI); the swtpm-based harness sets TPM2TOOLS_TCTI.
+    let tcti_configured = std::env::var_os("TPM2TOOLS_TCTI").is_some()
+        || std::env::var_os("TCTI").is_some()
+        || std::env::var_os("TEST_TCTI").is_some();
+    if !tcti_configured {
+        eprintln!(
+            "skipping e2e_headless_device_flow_enrolls_and_unlocks_via_tpm: no TPM TCTI \
+             configured (set TPM2TOOLS_TCTI, e.g. swtpm:host=localhost,port=2321, and put \
+             the tpm2-tss lib dir on LD_LIBRARY_PATH)"
+        );
+        return;
+    }
+
+    let mock = start_mock().await;
+    let home = tempdir().expect("tempdir");
+
+    // --- Step 1: headless device-flow login (no browser). -------------------
+    // `--device-code` pins the RFC 8628 grant so the test never depends on a
+    // browser/TTY being present (it isn't, under nextest). This drives the same
+    // mock device endpoints as the M2 device-flow test.
+    let (ok, stdout, stderr) = run_ah(
+        home.path(),
+        &[
+            "login",
+            "--device-code",
+            "--server",
+            &mock.base_url,
+            "--device-name",
+            "headless-executor",
+        ],
+    );
+    assert!(
+        ok,
+        "headless `ah login --device-code` failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        mock.state.polls.load(Ordering::SeqCst) >= 2,
+        "device-token endpoint must have been polled through the pending state"
+    );
+
+    // The session token is stored under {AH_HOME}/credentials/vault/session.json
+    // (the same credentials tree the vault uses below).
+    let session = session_path(home.path());
+    assert!(
+        session.is_file(),
+        "device-flow login must store a session at {}",
+        session.display()
+    );
+    let parsed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&session).unwrap()).expect("parse session");
+    assert_eq!(
+        parsed
+            .get("sessions")
+            .and_then(|s| s.get(&mock.base_url))
+            .and_then(|e| e.get("access_token"))
+            .and_then(Value::as_str),
+        Some("access-token-1"),
+        "stored bearer token must be the device-flow access token"
+    );
+
+    // --- Step 2: enroll this host as the FIRST device. ----------------------
+    // The vault lives under the SAME credentials dir the login session used
+    // ({AH_HOME}/credentials). Creating the first device wraps the UMK to this
+    // device's X25519 public key and seals the device keypair at rest.
+    let credentials_dir = home.path().join("credentials");
+    let mut vault = Vault::open(&credentials_dir);
+    assert!(!vault.is_initialized(), "no vault before enrollment");
+
+    // A headless executor's enrollment passphrase is provisioned out of band
+    // (e.g. an emergency-kit-derived secret); the TPM path replaces interactive
+    // re-entry of it on every unlock.
+    let bootstrap_passphrase = "headless-executor-bootstrap-passphrase";
+    let upload = vault
+        .create_first_device(bootstrap_passphrase, "headless-executor")
+        .expect("create first device (UMK wrapped to this device)");
+    assert!(vault.is_initialized(), "vault initialized after enrollment");
+    assert!(
+        !upload.wrapped_umk.is_empty(),
+        "the UMK must be wrapped to this device (opaque ciphertext)"
+    );
+
+    // Seal a credential object so the post-unlock recovery is meaningful (we
+    // re-open it after the non-interactive TPM unlock).
+    let secret = br#"{"agent":"codex","account":"work","auth":{"access_token":"sk-headless"}}"#;
+    vault
+        .seal_registry_credential("work", "codex", secret)
+        .expect("seal a credential object");
+
+    // --- Step 3: enroll the TPM backend (RUK sealed to swtpm). --------------
+    // Enrollment seals a fresh Root Unlock Key to the host TPM (swtpm here) and
+    // wraps the UMK under it. If the (configured) TCTI is not actually reachable
+    // the seal fails with a clear TPM error; surface it rather than masking it.
+    vault.enroll_tpm().expect(
+        "enroll TPM backend (seal RUK to swtpm) — is swtpm running and TPM2TOOLS_TCTI reachable?",
+    );
+    assert!(
+        vault.unlock_methods().expect("methods").contains(&UnlockMethod::Tpm),
+        "TPM must be listed as an enrolled unlock method"
+    );
+
+    // --- Step 4: lock, then unlock NON-INTERACTIVELY via the TPM. -----------
+    vault.lock();
+    assert!(!vault.is_unlocked(), "vault locked");
+
+    // The headless unlock: no passphrase, no prompt — the RUK is unsealed from
+    // the TPM and unwraps the UMK.
+    vault
+        .unlock_with_method(UnlockMethod::Tpm, None)
+        .expect("non-interactive TPM unlock (unseal RUK from swtpm)");
+    assert!(
+        vault.is_unlocked(),
+        "vault unlocked via TPM without a passphrase"
+    );
+
+    // The credential object opens byte-for-byte after the passwordless unlock.
+    assert_eq!(
+        vault
+            .open_object(&ah_vault::object_id("work", "codex"))
+            .expect("open object after TPM unlock"),
+        secret,
+        "the sealed credential opens unchanged after the non-interactive TPM unlock"
+    );
+
+    // A FRESH Vault over the same directory unlocks the same way — proving the
+    // sealed TPM material persisted on disk (no in-memory carryover) and that a
+    // subsequent process (a rebooted executor) unlocks with no human present.
+    let mut reopened = Vault::open(&credentials_dir);
+    reopened
+        .unlock_with_method(UnlockMethod::Tpm, None)
+        .expect("reopened vault unlocks non-interactively via the TPM");
+    assert_eq!(
+        reopened
+            .open_object(&ah_vault::object_id("work", "codex"))
+            .expect("reopened vault opens the object"),
+        secret,
+        "a fresh process unseals from the TPM and recovers the same vault"
+    );
+
+    mock.stop().await;
+}

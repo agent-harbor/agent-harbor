@@ -178,6 +178,9 @@ export default defineConfig({
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
         '**/scheduled-tasks-dashboard.spec.ts',
+        // M17: WebUI /auth/device verification view, driven with a WebAuthn
+        // virtual authenticator (CDP) + a stateful device-grant mock.
+        '**/device-verification.spec.ts',
         // Carries one @accessibility-tagged test:
         //   "should show save status with proper ARIA attributes" —
         //   verifies role="status" + aria-live="polite" on the save

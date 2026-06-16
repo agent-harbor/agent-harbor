@@ -154,6 +154,14 @@ voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 # platform store crates (and, on Linux, may require libdbus / Secret Service).
 vault-os-keychain = ["ah-vault/os-keychain-native"]
 
+# M5/M17 — passthrough to ah-vault's `tpm` feature so the TPM 2.0 sealing unlock
+# backend is compiled in. Off by default because `tss-esapi` links the native
+# `tpm2-tss` system libraries (present in the Nix dev shell). Enabled when
+# running the headless device-flow + TPM-sealed-unlock e2e
+# (`crates/ah-cli/tests/login_device_flow.rs::
+#  e2e_headless_device_flow_enrolls_and_unlocks_via_tpm`).
+vault-tpm = ["ah-vault/tpm"]
+
 # M15 — expose the `MockBranchService` helper from
 # `server::pull_rpc_dispatcher` to integration tests in sibling crates.
 # The `test` cfg already enables it in this crate's own test binaries; the
