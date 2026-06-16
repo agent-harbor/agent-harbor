@@ -43,6 +43,7 @@ pub mod hex;
 pub mod object;
 pub mod paths;
 pub mod provenance;
+pub mod recovery;
 pub mod session;
 pub mod team;
 pub mod umk;
@@ -58,6 +59,11 @@ pub use error::{Result, VaultError};
 pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id};
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};
+pub use recovery::{
+    CustodianShare, EmergencyKit, OrgEscrowEntry, RECOVERY_KEY_LEN, RecoveryAuditEvent,
+    RecoveryAuditKind, RecoveryConfig, RecoveryKey, ShardPolicy, open_custodian_share,
+    reconstruct_recovery_key,
+};
 // Re-export the M0 Ed25519 provenance signer/verifier so downstream crates can
 // produce/verify shared-credential provenance without a direct dependency on
 // `ah-vault-crypto`.

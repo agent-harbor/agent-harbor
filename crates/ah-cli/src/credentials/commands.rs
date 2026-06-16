@@ -210,6 +210,13 @@ pub enum CredentialCommands {
     },
     /// Lock the vault session (zeroize the cached UMK + keys) (M5).
     Lock,
+    /// Zero-knowledge account recovery: Emergency Kit, Shamir social-recovery
+    /// shards, and opt-in organizational escrow (M11). Every path is another
+    /// parallel wrapping of the UMK — the server never decrypts.
+    Recovery {
+        #[command(subcommand)]
+        command: RecoveryCommands,
+    },
     /// Share a credential with a team under authorized-refresher provenance (M7).
     ///
     /// Seals the account's credential into a team-shared object (DEK wrapped to
@@ -320,6 +327,64 @@ pub enum UnlockMethodCommands {
         #[arg(long)]
         passphrase: Option<String>,
     },
+}
+
+/// `ah credentials recovery …` — Emergency Kit, Shamir shards, org escrow (M11).
+#[derive(Debug, Clone, Subcommand)]
+pub enum RecoveryCommands {
+    /// Generate + show the Emergency Kit recovery key (ONCE) and wrap the UMK
+    /// under it. Store the printed recovery key offline; it lets a fresh device
+    /// recover access with no server-side decryption.
+    Export {
+        /// Vault passphrase to unlock for the export (flag → AH_VAULT_PASSPHRASE
+        /// → prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Roll the recovery key: re-wrap the UMK under a fresh recovery key,
+    /// invalidate the old Emergency Kit, and drop any prior Shamir shards.
+    Rotate {
+        /// Vault passphrase to unlock for the rotation.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Split the recovery key into `n` Shamir shares (threshold `k`) and encrypt
+    /// each to a custodian's X25519 public key. Any `k` custodians reconstruct;
+    /// `k-1` reveal nothing.
+    Shard {
+        /// Reconstruction threshold `k`.
+        #[arg(long)]
+        threshold: u8,
+        /// Total number of custodian shares `n`.
+        #[arg(long = "of")]
+        of: u8,
+        /// A custodian as `label=hex-x25519-public`, repeated `n` times.
+        #[arg(long = "custodian", value_name = "LABEL=HEXPUB")]
+        custodians: Vec<String>,
+        /// The recovery key (Emergency Kit hex string). Flag →
+        /// AH_VAULT_RECOVERY_KEY → prompt.
+        #[arg(long)]
+        recovery_key: Option<String>,
+    },
+    /// Enable opt-in organizational escrow (wrap the UMK to an org recovery
+    /// public key). This CHANGES THE TRUST MODEL: the org admin becomes a
+    /// decryption path. Off by default; the action is audited.
+    OrgEscrowEnable {
+        /// A label for the org / policy owning the escrow key.
+        #[arg(long)]
+        org_id: String,
+        /// The org recovery X25519 public key (hex).
+        #[arg(long)]
+        org_public: String,
+        /// Vault passphrase to unlock for the wrap.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Disable organizational escrow (remove the admin decryption path).
+    OrgEscrowDisable,
+    /// Show the current recovery status (Emergency Kit id, shard policy, whether
+    /// org escrow is enabled) and the audit trail.
+    Status,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -545,6 +610,9 @@ impl CredentialsArgs {
                 self.json,
             ),
             CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
+            CredentialCommands::Recovery { command } => {
+                run_recovery_command(&credentials_config, command, self.json)
+            }
             CredentialCommands::Share {
                 account,
                 team,
@@ -786,6 +854,260 @@ fn run_lock_command(config: &CredentialsConfig, json: bool) -> Result<()> {
         println!("Vault session locked.");
     }
     Ok(())
+}
+
+/// Dispatch `ah credentials recovery export|rotate|shard|org-escrow-*|status`
+/// against the local vault (M11).
+fn run_recovery_command(
+    config: &CredentialsConfig,
+    command: RecoveryCommands,
+    json: bool,
+) -> Result<()> {
+    use ah_vault::RecoveryKey;
+
+    let mut vault = open_vault(config)?;
+
+    match command {
+        RecoveryCommands::Export { passphrase } => {
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+            let kit = vault.recovery_export()?;
+            print_emergency_kit(&kit, json, "exported")?;
+        }
+        RecoveryCommands::Rotate { passphrase } => {
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+            let kit = vault.recovery_rotate()?;
+            print_emergency_kit(&kit, json, "rotated")?;
+        }
+        RecoveryCommands::Shard {
+            threshold,
+            of,
+            custodians,
+            recovery_key,
+        } => {
+            if custodians.len() != of as usize {
+                anyhow::bail!(
+                    "expected {of} --custodian entries (one per share), got {}",
+                    custodians.len()
+                );
+            }
+            let parsed = parse_custodians(&custodians)?;
+            let key = resolve_recovery_key(recovery_key)?;
+            let key = RecoveryKey::from_emergency_kit_string(&key)
+                .map_err(|e| anyhow::anyhow!("invalid recovery key: {e}"))?;
+            let shares = vault.recovery_shard(&key, threshold, &parsed)?;
+            if json {
+                let out: Vec<_> = shares
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "custodian": s.custodian,
+                            "custodian_public": ah_vault::hex::encode(&s.custodian_public),
+                            "x": s.x,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "threshold": threshold,
+                        "of": of,
+                        "shares": out,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Recovery key sharded {}-of-{} to {} custodians:",
+                    threshold.to_string().green(),
+                    of,
+                    shares.len()
+                );
+                for s in &shares {
+                    println!("  {} (x={})", s.custodian.clone().green(), s.x);
+                }
+                println!(
+                    "Distribute each encrypted share to its custodian; any {threshold} reconstruct the key."
+                );
+            }
+        }
+        RecoveryCommands::OrgEscrowEnable {
+            org_id,
+            org_public,
+            passphrase,
+        } => {
+            let pub_bytes = parse_x25519_public(&org_public)?;
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+            vault.recovery_enable_org_escrow(&org_id, pub_bytes)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "org_escrow_enabled": true,
+                        "org_id": org_id,
+                        "trust_model_change": "org admin is now a decryption path",
+                    }))?
+                );
+            } else {
+                println!(
+                    "{}",
+                    "WARNING: organizational escrow ENABLED — this changes the trust model:"
+                        .yellow()
+                );
+                println!(
+                    "  the org admin holding the recovery key for '{}' can now decrypt your vault.",
+                    org_id.clone().green()
+                );
+            }
+        }
+        RecoveryCommands::OrgEscrowDisable => {
+            let was = vault.recovery_disable_org_escrow()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "org_escrow_enabled": false,
+                        "was_enabled": was,
+                    }))?
+                );
+            } else if was {
+                println!("Organizational escrow disabled (admin decryption path removed).");
+            } else {
+                println!("Organizational escrow was not enabled.");
+            }
+        }
+        RecoveryCommands::Status => {
+            let cfg = vault.read_recovery_config()?;
+            match cfg {
+                None => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({ "emergency_kit": false }))?
+                        );
+                    } else {
+                        println!(
+                            "No Emergency Kit exported yet. Run `ah credentials recovery export`."
+                        );
+                    }
+                }
+                Some(cfg) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "emergency_kit": true,
+                                "recovery_key_id": cfg.recovery_key_id,
+                                "shards": cfg.shards.as_ref().map(|s| json!({
+                                    "threshold": s.threshold,
+                                    "of": s.total,
+                                    "custodians": s.shares.iter().map(|c| c.custodian.clone()).collect::<Vec<_>>(),
+                                })),
+                                "org_escrow_enabled": cfg.org_escrow_enabled(),
+                                "org_id": cfg.org_escrow.as_ref().map(|e| e.org_id.clone()),
+                                "audit": cfg.audit.iter().map(|e| json!({
+                                    "kind": format!("{:?}", e.kind),
+                                    "timestamp": e.timestamp,
+                                    "detail": e.detail,
+                                })).collect::<Vec<_>>(),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Emergency Kit recovery key id: {}",
+                            cfg.recovery_key_id.clone().green()
+                        );
+                        match &cfg.shards {
+                            Some(s) => println!(
+                                "Shamir shards: {}-of-{} ({} custodians)",
+                                s.threshold,
+                                s.total,
+                                s.shares.len()
+                            ),
+                            None => println!("Shamir shards: none"),
+                        }
+                        if cfg.org_escrow_enabled() {
+                            let org =
+                                cfg.org_escrow.as_ref().map(|e| e.org_id.as_str()).unwrap_or("");
+                            println!(
+                                "{} (org '{}' admin is a decryption path)",
+                                "Org escrow: ENABLED".yellow(),
+                                org
+                            );
+                        } else {
+                            println!("Org escrow: disabled (default)");
+                        }
+                        println!("Audit trail ({} events):", cfg.audit.len());
+                        for e in &cfg.audit {
+                            println!("  [{}] {:?} — {}", e.timestamp, e.kind, e.detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Print a freshly minted [`ah_vault::EmergencyKit`], showing the recovery key
+/// exactly once.
+fn print_emergency_kit(kit: &ah_vault::EmergencyKit, json: bool, action: &str) -> Result<()> {
+    let key_string = kit.recovery_key.to_emergency_kit_string();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "recovery_key": key_string,
+                "recovery_key_id": kit.key_id,
+            }))?
+        );
+    } else {
+        println!("Emergency Kit {action}. SAVE THIS RECOVERY KEY OFFLINE — shown ONCE:");
+        println!("  {}", key_string.green());
+        println!("  (id: {})", kit.key_id);
+    }
+    Ok(())
+}
+
+/// Parse `--custodian label=hexpub` entries into `(label, [u8;32])` pairs.
+fn parse_custodians(entries: &[String]) -> Result<Vec<(String, [u8; 32])>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let (label, hexpub) = e
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--custodian must be label=hex-x25519-public: {e}"))?;
+        let bytes = parse_x25519_public(hexpub)?;
+        out.push((label.to_string(), bytes));
+    }
+    Ok(out)
+}
+
+/// Parse a hex-encoded X25519 public key into 32 bytes.
+fn parse_x25519_public(hex: &str) -> Result<[u8; 32]> {
+    let bytes = ah_vault::hex::decode(hex.trim())
+        .map_err(|e| anyhow::anyhow!("invalid X25519 public key hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("X25519 public key must be 32 bytes"))
+}
+
+/// Resolve the recovery key string: flag → AH_VAULT_RECOVERY_KEY → prompt.
+fn resolve_recovery_key(provided: Option<String>) -> Result<String> {
+    if let Some(p) = provided {
+        return Ok(p);
+    }
+    if let Ok(v) = std::env::var("AH_VAULT_RECOVERY_KEY") {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("Recovery key (Emergency Kit): ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
 }
 
 /// Parse a coarse duration like `15m`, `1h`, `30s`, or a bare number of seconds.

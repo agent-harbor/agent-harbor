@@ -22,6 +22,7 @@ use crate::device::{
 use crate::error::{Result, VaultError};
 use crate::object::{SealedObject, SyncState, object_id};
 use crate::paths::VaultPaths;
+use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
 use crate::session::SessionCache;
 use crate::team::{RemovalOutcome, SharedObject, TeamKey, TeamState, sanitize_team_id};
 use crate::umk::{UnlockedVault, WrappedVault};
@@ -740,6 +741,132 @@ impl Vault {
         };
         let secs = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).ok();
         Ok(secs)
+    }
+
+    // --- Recovery: Emergency Kit / Shamir shards / org escrow (M11) ----------
+    //
+    // Every recovery path is another PARALLEL wrapping of the UMK (mirroring the
+    // per-device + per-unlock-method wrappings) recorded in `vault/recovery.json`.
+    // The server never gains a decryption path; org escrow is opt-in and audited
+    // because it adds an admin decryption path (a trust-model change).
+
+    /// Read the recovery configuration (`vault/recovery.json`), or
+    /// [`VaultError::NoVault`]-style `Ok(None)` semantics: returns `Ok(None)` when
+    /// no Emergency Kit has been exported yet on this vault.
+    pub fn read_recovery_config(&self) -> Result<Option<RecoveryConfig>> {
+        let path = self.paths.recovery_config_file();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Export (creating if needed) the Emergency Kit: generate a fresh recovery
+    /// key wrapping of the live UMK and persist `vault/recovery.json`. Returns the
+    /// one-time [`EmergencyKit`] (the recovery key the operator stores offline).
+    /// Idempotent re-export after one already exists is rejected — use
+    /// [`recovery_rotate`](Self::recovery_rotate) to roll the key.
+    pub fn recovery_export(&mut self) -> Result<EmergencyKit> {
+        if self.read_recovery_config()?.is_some() {
+            return Err(VaultError::AlreadyExists);
+        }
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let (config, kit) = RecoveryConfig::create(&umk, now_unix())?;
+        self.ensure_vault_dir()?;
+        self.write_recovery_config(&config)?;
+        Ok(kit)
+    }
+
+    /// Roll the recovery key: re-wrap the live UMK under a fresh recovery key,
+    /// invalidate the old Emergency Kit, drop any prior Shamir shards (they encode
+    /// the old key), and persist. Returns the new [`EmergencyKit`]. Creates the
+    /// config if none exists yet (rotate doubles as a first export).
+    pub fn recovery_rotate(&mut self) -> Result<EmergencyKit> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let now = now_unix();
+        let (config, kit) = match self.read_recovery_config()? {
+            Some(mut config) => {
+                let kit = config.rotate(&umk, now)?;
+                (config, kit)
+            }
+            None => RecoveryConfig::create(&umk, now)?,
+        };
+        self.ensure_vault_dir()?;
+        self.write_recovery_config(&config)?;
+        Ok(kit)
+    }
+
+    /// Shamir-shard the recovery key to `custodians` (`(label, x25519_public)`),
+    /// threshold `k`-of-`custodians.len()`. The caller supplies the live recovery
+    /// key (held only by the operator, never persisted in plaintext). Persists the
+    /// shard policy + encrypted shares and returns them. Requires an existing
+    /// Emergency Kit.
+    pub fn recovery_shard(
+        &mut self,
+        recovery_key: &RecoveryKey,
+        k: u8,
+        custodians: &[(String, [u8; 32])],
+    ) -> Result<Vec<CustodianShare>> {
+        let mut config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        let shares = config.shard(recovery_key, k, custodians, now_unix())?;
+        self.write_recovery_config(&config)?;
+        Ok(shares)
+    }
+
+    /// Enable **opt-in** organizational escrow: wrap the live UMK to the org's
+    /// recovery public key, making an org admin a decryption path. This changes
+    /// the trust model and is therefore explicit + audited. Requires an unlocked
+    /// session and an existing Emergency Kit. Refuses if escrow is already on.
+    pub fn recovery_enable_org_escrow(
+        &mut self,
+        org_id: &str,
+        org_recovery_public: [u8; 32],
+    ) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        config.enable_org_escrow(&umk, org_id, org_recovery_public, now_unix())?;
+        self.write_recovery_config(&config)?;
+        Ok(())
+    }
+
+    /// Disable org escrow (remove the admin decryption path), audited. Returns
+    /// `true` if escrow was previously enabled.
+    pub fn recovery_disable_org_escrow(&mut self) -> Result<bool> {
+        let mut config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        let was_enabled = config.disable_org_escrow(now_unix())?;
+        if was_enabled {
+            self.write_recovery_config(&config)?;
+        }
+        Ok(was_enabled)
+    }
+
+    /// Recover and cache the unlocked session from the Emergency-Kit recovery key
+    /// — the fresh-device, zero-knowledge, no-server path. Unwraps the UMK under
+    /// the recovery key, then unwraps the identity keys under the UMK. A wrong
+    /// recovery key fails with an opaque decryption error.
+    pub fn unlock_with_recovery_key(&mut self, recovery_key: &RecoveryKey) -> Result<()> {
+        let wrapped = self.read_wrapped()?;
+        let config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
+        let umk = config.recover_umk(recovery_key)?;
+        let unlocked = wrapped.unlock_with_umk(umk)?;
+        self.session.store(unlocked);
+        Ok(())
+    }
+
+    fn write_recovery_config(&self, config: &RecoveryConfig) -> Result<()> {
+        let path = self.paths.recovery_config_file();
+        let json = serde_json::to_vec_pretty(config)?;
+        write_private(&path, &json)
     }
 
     // --- Team sharing (M6) ---------------------------------------------------

@@ -51,6 +51,10 @@ pub const THIS_DEVICE_FILE: &str = "this-device.json";
 /// keystore / TPM / passkey-PRF), each carrying the UMK wrapped under that
 /// backend's Root Unlock Key (milestone M5).
 pub const UNLOCK_CONFIG_FILE: &str = "unlock.json";
+/// File name of the recovery configuration (`vault/recovery.json`): the
+/// Emergency-Kit wrapping of the UMK, the optional Shamir shard policy, the
+/// opt-in org-escrow entry, and the recovery audit trail (milestone M11).
+pub const RECOVERY_CONFIG_FILE: &str = "recovery.json";
 /// Subdirectory holding per-team membership + wrapped Team Key state
 /// (`vault/teams/<team>/`), milestone M6.
 pub const TEAMS_DIR: &str = "teams";
@@ -115,6 +119,13 @@ impl VaultPaths {
     /// Key (milestone M5).
     pub fn unlock_config_file(&self) -> PathBuf {
         self.vault_dir().join(UNLOCK_CONFIG_FILE)
+    }
+
+    /// The recovery-configuration path (`vault/recovery.json`): the Emergency
+    /// Kit wrapping of the UMK, Shamir shards, opt-in org escrow, and the
+    /// recovery audit trail (milestone M11).
+    pub fn recovery_config_file(&self) -> PathBuf {
+        self.vault_dir().join(RECOVERY_CONFIG_FILE)
     }
 
     /// The teams root (`vault/teams/`), milestone M6.
