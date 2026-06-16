@@ -55,7 +55,15 @@ impl PkcePair {
 /// is usable AND stdin is a TTY (design §"Local browser + PKCE": auto-selected
 /// "when a browser and `$DISPLAY`/default-browser are detected and stdin is a
 /// TTY; otherwise the CLI falls back to device flow").
+///
+/// An explicit opener override (`AH_LOGIN_BROWSER_CMD`, see
+/// [`super::browser_flow`]) bypasses the TTY requirement: declaring a custom
+/// opener means the caller has supplied the browser equivalent itself (this is
+/// how headless automation and the M13 e2e drive the loopback flow).
 pub fn browser_mode_usable(stdin_is_tty: bool) -> bool {
+    if browser_opener_overridden() {
+        return true;
+    }
     stdin_is_tty && browser_present()
 }
 
@@ -64,11 +72,22 @@ pub fn browser_mode_usable(stdin_is_tty: bool) -> bool {
 /// by `$DISPLAY`/`$WAYLAND_DISPLAY`; macOS/Windows always have a default
 /// browser; headless boxes set neither and fall through to the device flow.
 pub fn browser_present() -> bool {
+    if browser_opener_overridden() {
+        return true;
+    }
     if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
         return true;
     }
     // Linux / other unix: require a graphical session.
     std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Whether the caller supplied an explicit browser-opener command via
+/// `AH_LOGIN_BROWSER_CMD` (a non-empty value).
+fn browser_opener_overridden() -> bool {
+    std::env::var_os(super::browser_flow::BROWSER_CMD_ENV)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

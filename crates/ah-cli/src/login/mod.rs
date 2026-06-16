@@ -10,10 +10,12 @@
 //!    pair. Two acquisition modes (design §"`ah login`"):
 //!    - **Device flow (default)** — headless / SSH safe (RFC 8628). See
 //!      [`device_flow`].
-//!    - **`--browser`** — Authorization-Code + PKCE (RFC 7636) loopback. The
-//!      client primitives exist ([`pkce`]) but the platform endpoint is not yet
-//!      shipped, so this falls back to the device flow at runtime (documented
-//!      deviation).
+//!    - **`--browser`** — Authorization-Code + PKCE (RFC 7636) loopback
+//!      (milestone M13). Opens the platform sign-in page, receives the
+//!      authorization code on an ephemeral loopback listener, and exchanges it
+//!      (with the PKCE verifier) for the token pair. See [`browser_flow`].
+//!      Auto-selected when a browser + TTY are present; otherwise (or on any
+//!      failure) the CLI falls back to the device flow.
 //! 2. Persists the token pair via [`session::SessionStore`] (mode 0600), keyed
 //!    by the resolved `--server`. Re-running refreshes in place (idempotent).
 //! 3. With `--no-sync` (the only sync behaviour available in M2) stops after
@@ -23,6 +25,7 @@
 //! accepted and threaded through for the M3 vault unlock; M2 stores no secret
 //! from it.
 
+pub mod browser_flow;
 pub mod device_flow;
 pub mod pkce;
 pub mod session;
@@ -99,21 +102,18 @@ impl LoginArgs {
         // consume it, but store nothing secret in M2.
         let _passphrase = read_passphrase_opt(self.passphrase_file.as_deref())?;
 
-        // Mode selection (design §"`ah login`"): browser+PKCE only when a
-        // browser is usable AND stdin is a TTY; otherwise device flow. The PKCE
-        // platform endpoint is not shipped yet, so even when requested we fall
-        // back to device flow and say so.
+        // Mode selection (design §"`ah login`"): the local-browser
+        // Authorization-Code + PKCE flow is used when a browser is usable AND
+        // stdin is a TTY, and it is *auto-selected* in that case unless
+        // `--device-code` pins the device grant. `--browser` makes the
+        // preference explicit (and surfaces a notice if it can't be honoured).
         let stdin_tty = std::io::stdin().is_terminal();
-        let wants_browser = self.browser && !self.device_code;
-        let browser_attempted = wants_browser && pkce::browser_mode_usable(stdin_tty);
-        if wants_browser && !browser_attempted && !self.json {
+        let browser_usable = pkce::browser_mode_usable(stdin_tty);
+        let prefer_browser = !self.device_code && (self.browser || browser_usable);
+        let use_browser = prefer_browser && browser_usable;
+        if self.browser && !use_browser && !self.device_code && !self.json {
             print_line(
                 "--browser requested but no usable browser/TTY detected; using device flow.",
-            );
-        } else if browser_attempted && !self.json {
-            print_line(
-                "Note: local-browser PKCE login is not yet available on this platform; \
-                 using device flow.",
             );
         }
 
@@ -139,7 +139,7 @@ impl LoginArgs {
                             (pair.access_token, pair.refresh_token, None, true)
                         }
                         Err(_) => {
-                            let tokens = self.acquire_via_device_flow(&server).await?;
+                            let tokens = self.acquire_tokens(&server, use_browser).await?;
                             (
                                 tokens.access_token,
                                 tokens.refresh_token,
@@ -150,7 +150,7 @@ impl LoginArgs {
                     }
                 }
                 None => {
-                    let tokens = self.acquire_via_device_flow(&server).await?;
+                    let tokens = self.acquire_tokens(&server, use_browser).await?;
                     (
                         tokens.access_token,
                         tokens.refresh_token,
@@ -203,6 +203,42 @@ impl LoginArgs {
             }
         }
         Ok(())
+    }
+
+    /// Obtain a fresh token pair, choosing the local-browser PKCE flow when
+    /// `use_browser` is set and falling back to the device flow on any failure
+    /// (so a flaky browser/loopback never blocks login). The browser result is
+    /// normalised into the same [`device_flow::DeviceTokenResponse`] carrier so
+    /// callers handle one type.
+    async fn acquire_tokens(
+        &self,
+        server: &str,
+        use_browser: bool,
+    ) -> Result<device_flow::DeviceTokenResponse> {
+        if use_browser {
+            if !self.json {
+                print_line("Opening your browser to sign in...");
+            }
+            match browser_flow::run_browser_flow(server, &browser_flow::SystemBrowserOpener).await {
+                Ok(tokens) => {
+                    return Ok(device_flow::DeviceTokenResponse {
+                        access_token: tokens.access_token,
+                        refresh_token: tokens.refresh_token,
+                        token_type: tokens.token_type,
+                        expires_in: tokens.expires_in,
+                    });
+                }
+                Err(err) => {
+                    if !self.json {
+                        print_line(&format!(
+                            "Browser sign-in did not complete ({err}); falling back to device flow."
+                        ));
+                    }
+                    // Fall through to the device grant below.
+                }
+            }
+        }
+        self.acquire_via_device_flow(server).await
     }
 
     /// Drive the RFC 8628 device-authorization grant to obtain a fresh token

@@ -17,28 +17,36 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics / use println.
 
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
+    extract::{Query, State},
+    http::{StatusCode, header::LOCATION},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
 /// Shared mock state: a poll counter so the token endpoint can return
 /// `authorization_pending` on the first poll and tokens thereafter, and a
 /// monotonically increasing access-token suffix so refreshes are observable.
+/// `pkce_codes` maps an issued authorization code to the PKCE `code_challenge`
+/// it was bound to, so the mock token endpoint can validate the S256 binding.
 #[derive(Clone, Default)]
 struct MockState {
     polls: Arc<AtomicUsize>,
     refreshes: Arc<AtomicUsize>,
+    pkce_codes: Arc<Mutex<HashMap<String, String>>>,
 }
 
 struct MockServer {
@@ -60,6 +68,10 @@ async fn start_mock() -> MockServer {
         .route("/api/v1/auth/device/code", post(device_code))
         .route("/api/v1/auth/device/token", post(device_token))
         .route("/api/v1/auth/refresh", post(refresh))
+        // PKCE browser flow (M13): authorize redirects to the loopback with a
+        // code; token validates the S256 binding and issues a bearer token.
+        .route("/api/v1/auth/authorize", get(pkce_authorize))
+        .route("/api/v1/auth/token", post(pkce_token))
         .with_state(state.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
@@ -128,18 +140,114 @@ async fn refresh(State(state): State<MockState>, _body: Json<Value>) -> Response
         .into_response()
 }
 
+/// `GET /api/v1/auth/authorize` — the PKCE authorize endpoint. Mints an
+/// authorization code bound to the supplied `code_challenge`, remembers the
+/// binding, and 302-redirects to the loopback `redirect_uri` carrying the code
+/// and the echoed `state` (the shape the CLI's loopback listener expects). In a
+/// real platform this is preceded by an interactive sign-in; the mock skips
+/// straight to issuing the code (the auth step is exercised by the device-flow
+/// tests and the platform's own integration tests).
+async fn pkce_authorize(
+    State(state): State<MockState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let challenge = params.get("code_challenge").cloned().unwrap_or_default();
+    let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
+    let state_param = params.get("state").cloned();
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256"),
+        "CLI must request S256"
+    );
+    assert_eq!(
+        params.get("response_type").map(String::as_str),
+        Some("code"),
+        "CLI must request the authorization-code grant"
+    );
+
+    // Bind a fresh opaque code to the challenge for the later exchange.
+    let code = format!("auth-code-{}", state.pkce_codes.lock().unwrap().len() + 1);
+    state.pkce_codes.lock().unwrap().insert(code.clone(), challenge);
+
+    let mut location = format!("{redirect_uri}?code={code}");
+    if let Some(s) = state_param {
+        location.push_str(&format!("&state={s}"));
+    }
+    (StatusCode::FOUND, [(LOCATION, location)]).into_response()
+}
+
+/// `POST /api/v1/auth/token` — the PKCE token-exchange endpoint. Validates the
+/// S256 binding (`BASE64URL(SHA256(verifier)) == code_challenge`) and the
+/// single-use code, then issues a bearer token pair. A wrong verifier or a
+/// reused code is rejected with `invalid_grant`.
+async fn pkce_token(State(state): State<MockState>, Json(body): Json<Value>) -> Response {
+    if body.get("grant_type").and_then(Value::as_str) != Some("authorization_code") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unsupported_grant_type" })),
+        )
+            .into_response();
+    }
+    let code = body.get("code").and_then(Value::as_str).unwrap_or_default();
+    let verifier = body.get("code_verifier").and_then(Value::as_str).unwrap_or_default();
+
+    // Single-use: remove the binding as we consume it.
+    let bound_challenge = state.pkce_codes.lock().unwrap().remove(code);
+    let Some(bound_challenge) = bound_challenge else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response();
+    };
+
+    // PKCE S256: the presented verifier's challenge must match the bound one.
+    let presented = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    if presented != bound_challenge {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": "browser-access-token-1",
+            "refresh_token": "browser-refresh-token-1",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })),
+    )
+        .into_response()
+}
+
 /// Run `ah <args>` with `AH_HOME` pointed at a temp dir so all config /
 /// credentials / session state is isolated. Returns (success, stdout, stderr).
 fn run_ah(ah_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+    run_ah_env(ah_home, args, &[])
+}
+
+/// Like [`run_ah`] but with additional `(key, value)` environment variables set
+/// on the child process (e.g. `AH_LOGIN_BROWSER_CMD` for the browser flow).
+fn run_ah_env(
+    ah_home: &std::path::Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (bool, String, String) {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("ah"));
+    command
         .args(args)
         .env("AH_HOME", ah_home)
         .env("HOME", ah_home)
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
-        .env_remove("AH_VAULT_PASSPHRASE")
-        .output()
-        .expect("spawn ah");
+        .env_remove("AH_VAULT_PASSPHRASE");
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
+    let output = command.output().expect("spawn ah");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).to_string(),
@@ -327,4 +435,107 @@ async fn e2e_ah_logout_revokes_and_locks() {
     );
 
     mock.stop().await;
+}
+
+/// `ah login --browser` completes the Authorization-Code + PKCE loopback flow
+/// against the in-process mock platform and stores a bearer token (M13).
+///
+/// ## How the loopback is driven without a real browser
+///
+/// `ah login --browser` binds an ephemeral `127.0.0.1` listener and "opens" the
+/// authorize URL. Opening the browser is abstracted behind a command named by
+/// `AH_LOGIN_BROWSER_CMD`; here we set it to `curl -sL`, so the CLI spawns
+/// `curl -sL <authorize_url>`. `curl` GETs the mock's `/api/v1/auth/authorize`,
+/// which 302-redirects to the CLI's loopback `redirect_uri` carrying the issued
+/// `code` + echoed `state`; `curl -L` follows that redirect, hitting the CLI's
+/// loopback listener and delivering the code exactly as a browser would. The
+/// CLI then POSTs `/api/v1/auth/token` with the PKCE `code_verifier`; the mock
+/// validates the S256 binding and returns the bearer token pair. No GUI browser
+/// is involved — the redirect callback is genuinely exercised over TCP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_ah_login_browser_pkce_obtains_token() {
+    // curl must be available to act as the headless "browser" that follows the
+    // authorize redirect into the loopback listener.
+    if which_curl().is_none() {
+        eprintln!("skipping: curl not found on PATH");
+        return;
+    }
+
+    let mock = start_mock().await;
+    let home = tempdir().expect("tempdir");
+
+    let (ok, stdout, stderr) = run_ah_env(
+        home.path(),
+        &[
+            "login",
+            "--browser",
+            "--server",
+            &mock.base_url,
+            "--device-name",
+            "browser-box",
+        ],
+        &[("AH_LOGIN_BROWSER_CMD", "curl -sL")],
+    );
+    assert!(
+        ok,
+        "ah login --browser failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // Exactly one authorization code must have been issued + consumed (the map
+    // is emptied on a successful single-use exchange).
+    assert!(
+        mock.state.pkce_codes.lock().unwrap().is_empty(),
+        "the authorization code must have been consumed by the token exchange"
+    );
+    // The device-flow path must NOT have been used (browser flow succeeded).
+    assert_eq!(
+        mock.state.polls.load(Ordering::SeqCst),
+        0,
+        "browser flow must not fall back to the device grant"
+    );
+
+    // The session token file exists and holds the PKCE-issued bearer token.
+    let path = session_path(home.path());
+    assert!(
+        path.is_file(),
+        "session file not created at {}",
+        path.display()
+    );
+    let parsed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("parse session json");
+    let entry = parsed
+        .get("sessions")
+        .and_then(|s| s.get(&mock.base_url))
+        .expect("session entry for server");
+    assert_eq!(
+        entry.get("access_token").and_then(Value::as_str),
+        Some("browser-access-token-1"),
+        "stored bearer token must be the PKCE-exchanged access token"
+    );
+    assert_eq!(
+        entry.get("refresh_token").and_then(Value::as_str),
+        Some("browser-refresh-token-1")
+    );
+
+    // Token file must be mode 0600 (owner-only).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected mode 0600, got 0o{mode:o}");
+    }
+
+    mock.stop().await;
+}
+
+/// Locate `curl` on `PATH` (the headless browser stand-in for the e2e).
+fn which_curl() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("curl");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
