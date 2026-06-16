@@ -5143,6 +5143,7 @@ where
 /// inspectable via `ah session show <id>` and `ah ahr`-style tools.
 async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> anyhow::Result<()> {
     use anyhow::Context;
+    use std::io::Write;
 
     let url = format!(
         "{}/api/v1/sessions/{}/events",
