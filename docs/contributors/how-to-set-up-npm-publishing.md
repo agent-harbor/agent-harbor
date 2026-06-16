@@ -80,8 +80,17 @@ just publish-rest-client-bootstrap          # builds + npm publish --access publ
 just publish-rest-client-bootstrap --otp=123456
 ```
 
-> `--access public` is applied automatically: scoped packages default to **private**.
-> Verify at <https://www.npmjs.com/package/@agent-harbor/rest-client>.
+This publishes a **throwaway `0.0.0` under the `bootstrap` dist-tag**, not `latest`.
+npm versions are **immutable** — a published version can never be overwritten — so the
+bootstrap deliberately uses a version that real releases will never reuse and a tag that
+`npm install` never resolves to. Real releases (`scripts/bump-version.sh`) publish proper
+versions to `latest`; users never get `0.0.0`. The recipe restores your local
+`package.json` afterward.
+
+> `--access public` is applied automatically (scoped packages default to **private**).
+> Verify at <https://www.npmjs.com/package/@agent-harbor/rest-client> (it'll show under
+> the `bootstrap` tag). After the first real CI release you may optionally
+> `npm deprecate @agent-harbor/rest-client@0.0.0 "bootstrap placeholder"`.
 > This manual publish is the _only_ time a credential is needed — afterwards CI uses
 > OIDC (Part B).
 

@@ -2198,6 +2198,13 @@ webui-build-libs:
 # FIRST publish must be done manually with this target. Thereafter CI publishes
 # automatically with no token.
 #
+# npm versions are IMMUTABLE (a published version can never be overwritten), so this
+# publishes a throwaway 0.0.0 under the `bootstrap` dist-tag — NOT `latest`. Real
+# releases (scripts/bump-version.sh) publish proper versions to `latest`, so nobody
+# ever installs 0.0.0 by default and there is no version collision. The local
+# package.json is restored afterward. You may later run:
+#   npm deprecate @agent-harbor/rest-client@0.0.0 "bootstrap placeholder"
+#
 # Prerequisites: the `agent-harbor` npm org must exist, and you must be logged in
 # (`npm login`) as a member with publish rights + 2FA. Pass --otp on the command
 # line to avoid the interactive prompt, e.g.:
@@ -2205,7 +2212,7 @@ webui-build-libs:
 # See docs/contributors/how-to-set-up-npm-publishing.md.
 publish-rest-client-bootstrap *args:
     yarn workspace @agent-harbor/rest-client run build
-    cd js-libs/rest-client && npm publish --access public {{args}}
+    cd js-libs/rest-client && cp package.json package.json.bak && npm version 0.0.0 --no-git-tag-version --allow-same-version >/dev/null && (npm publish --access public --tag bootstrap {{args}}; rc=$?; mv package.json.bak package.json; exit $rc)
 
 # Build the VS Code extension VSIX package.
 ide-build-vscode-vsix:
