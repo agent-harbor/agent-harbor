@@ -47,6 +47,10 @@ pub const DEVICES_FILE: &str = "devices.json";
 /// File name recording this host's own device id (so it knows which roster
 /// entry is "self" and which wrapped-UMK to unwrap with the device keypair).
 pub const THIS_DEVICE_FILE: &str = "this-device.json";
+/// File name recording the co-enrolled non-passphrase unlock backends (OS
+/// keystore / TPM / passkey-PRF), each carrying the UMK wrapped under that
+/// backend's Root Unlock Key (milestone M5).
+pub const UNLOCK_CONFIG_FILE: &str = "unlock.json";
 
 impl VaultPaths {
     /// Construct from the credentials storage directory (e.g.
@@ -97,6 +101,14 @@ impl VaultPaths {
     /// (`vault/this-device.json`).
     pub fn this_device_file(&self) -> PathBuf {
         self.vault_dir().join(THIS_DEVICE_FILE)
+    }
+
+    /// Path of the co-enrolled unlock-backend configuration
+    /// (`vault/unlock.json`): the set of non-passphrase backends (OS keystore /
+    /// TPM / passkey-PRF) plus the UMK wrapped under each backend's Root Unlock
+    /// Key (milestone M5).
+    pub fn unlock_config_file(&self) -> PathBuf {
+        self.vault_dir().join(UNLOCK_CONFIG_FILE)
     }
 
     /// True iff a vault has been initialized here (the wrapped UMK exists).

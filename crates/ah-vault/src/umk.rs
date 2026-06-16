@@ -189,6 +189,34 @@ impl WrappedVault {
         RecipientPublicKey::from_bytes(self.x25519_public)
     }
 
+    /// Reconstruct the [`UnlockedVault`] directly from an already-recovered UMK
+    /// (e.g. unwrapped via an OS-keystore / TPM / passkey-PRF backend rather than
+    /// the passphrase path). Unwraps the identity private keys under the UMK and
+    /// verifies they regenerate the published public keys.
+    pub fn unlock_with_umk(&self, umk: SymmetricKey) -> Result<UnlockedVault> {
+        if self.version != WRAPPED_VAULT_VERSION {
+            return Err(VaultError::Malformed("unsupported wrapped-vault version"));
+        }
+        let x25519_secret = unwrap_dek(&umk, &self.wrapped_x25519_secret)?;
+        let ed25519_seed = unwrap_dek(&umk, &self.wrapped_ed25519_seed)?;
+
+        let x25519 = RecipientKeypair::from_secret_bytes(*x25519_secret.as_bytes());
+        let ed25519 = ProvenanceSigner::from_seed(*ed25519_seed.as_bytes());
+
+        if x25519.public().to_bytes() != self.x25519_public
+            || ed25519.verifying_key().to_bytes() != self.ed25519_public
+        {
+            return Err(VaultError::Malformed(
+                "identity public key does not match UMK-unwrapped private key",
+            ));
+        }
+        Ok(UnlockedVault {
+            umk,
+            x25519,
+            ed25519,
+        })
+    }
+
     /// Re-wrap this vault under a freshly generated UMK, given the Root Unlock
     /// Key (re-derived from the unchanged passphrase path by the caller) and the
     /// *current* (old) UMK used to recover the identity private keys.

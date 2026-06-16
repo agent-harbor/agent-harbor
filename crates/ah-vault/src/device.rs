@@ -36,11 +36,12 @@
 //!
 //! ## Unlock-at-rest abstraction
 //!
-//! The device keypair is sealed at rest by an [`UnlockBackend`]. M3 ships the
-//! [`PassphraseBackend`] (reusing M1's Argon2id Two-Secret Key Derivation). The
-//! [`UnlockBackend::Tpm`] path is a deliberate, clearly-marked stub that returns
-//! an error documenting that TPM 2.0 sealing lands in **M5** — no real TPM code
-//! exists here.
+//! The device keypair is sealed at rest by an [`UnlockBackend`]. M3 shipped the
+//! [`PassphraseBackend`] (reusing M1's Argon2id Two-Secret Key Derivation). M5
+//! extends the backend set with the OS keystore, TPM 2.0 sealing, and the
+//! WebAuthn passkey-PRF paths (see [`crate::unlock`]); each is just an
+//! alternative way to produce the Root Unlock Key that wraps the UMK / seals the
+//! device keypair at rest.
 
 use crate::error::{Result, VaultError};
 use crate::umk::WrappedVault;
@@ -144,30 +145,34 @@ pub type RootUnlockKey = SymmetricKey;
 /// A backend that produces the Root Unlock Key sealing the device's material at
 /// rest (design §"Unlock Paths" / §"Decryption Configuration").
 ///
-/// M3 ships only [`UnlockBackend::Passphrase`]. [`UnlockBackend::Tpm`] is an
-/// explicit, documented stub: TPM 2.0 sealing is implemented in **M5**, and the
-/// backend returns [`VaultError::Malformed`] rather than panicking when invoked.
+/// M3 shipped only [`UnlockBackend::Passphrase`]. M5 adds the additional
+/// backends. Each variant is an alternative way to produce the same kind of RUK;
+/// the richer backend types and the co-enrolled on-disk configuration live in
+/// [`crate::unlock`] (this enum is the small dispatch over a *live* backend).
 pub enum UnlockBackend {
     /// Argon2id Two-Secret Key Derivation (passphrase + client Secret Key),
-    /// reusing the M1 path. This is the device-keypair-at-rest protection in M3.
+    /// reusing the M1 path. This is the always-available baseline.
     Passphrase(PassphraseBackend),
-    /// TPM 2.0 sealing — **not implemented in M3** (lands in M5). Present so the
-    /// device-at-rest seal is already backend-pluggable; invoking it returns a
-    /// clear error.
-    Tpm,
+    /// OS keystore (macOS Keychain / Windows Credential Manager / Linux Secret
+    /// Service or kernel keyring). The RUK is read from the OS-gated keystore
+    /// ([`crate::unlock::OsKeychainBackend`]); no passphrase prompt.
+    OsKeychain(crate::unlock::OsKeychainBackend),
+    /// TPM 2.0 sealing (feature `tpm`). The RUK is unsealed from this host's TPM
+    /// ([`crate::unlock::tpm`]). Without the `tpm` feature the variant carries the
+    /// sealed blob but [`root_unlock_key`](Self::root_unlock_key) returns
+    /// [`VaultError::BackendUnavailable`].
+    Tpm(crate::unlock::TpmBackend),
 }
 
 impl UnlockBackend {
-    /// Derive the Root Unlock Key from this backend.
-    ///
-    /// The TPM variant is a stub: see the type docs. It returns an error (it
-    /// never panics) so callers degrade gracefully until M5 ships real sealing.
+    /// Derive the Root Unlock Key from this backend. Backends that depend on
+    /// host hardware/state return a typed error (they never panic) so callers
+    /// can fall back to another co-enrolled path.
     pub fn root_unlock_key(&self) -> Result<RootUnlockKey> {
         match self {
             UnlockBackend::Passphrase(p) => p.root_unlock_key(),
-            UnlockBackend::Tpm => Err(VaultError::Malformed(
-                "TPM unlock backend is not implemented until M5; use the passphrase backend",
-            )),
+            UnlockBackend::OsKeychain(k) => k.root_unlock_key(),
+            UnlockBackend::Tpm(t) => t.root_unlock_key(),
         }
     }
 }

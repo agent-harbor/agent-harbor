@@ -44,6 +44,7 @@ pub mod object;
 pub mod paths;
 pub mod session;
 pub mod umk;
+pub mod unlock;
 pub mod vault;
 
 pub use device::{
@@ -56,6 +57,11 @@ pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id};
 pub use paths::VaultPaths;
 pub use session::SessionCache;
 pub use umk::{UnlockedVault, WrappedVault};
+pub use unlock::{
+    CapabilityProbe, HostCapabilities, OsKeychainBackend, PasskeyPrfBackend, PrfEvaluator,
+    RealCapabilityProbe, TpmBackend, UnlockConfig, UnlockMethod, WrappedUnlockEntry,
+    install_native_keystore, os_keychain_available, tpm_available,
+};
 pub use vault::Vault;
 
 #[cfg(test)]

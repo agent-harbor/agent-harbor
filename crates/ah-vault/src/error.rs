@@ -89,6 +89,31 @@ pub enum VaultError {
     /// the last remaining device), which is refused.
     #[error("refusing to revoke the last remaining device")]
     LastDevice,
+
+    /// An OS keystore (Keychain / Credential Manager / Secret Service / kernel
+    /// keyring) operation failed (no backend configured, access denied, or the
+    /// stored entry was missing/corrupt). The string is a non-secret reason.
+    #[error("OS keystore unlock backend error: {0}")]
+    Keystore(String),
+
+    /// A requested unlock backend is not available on this host (e.g. `tpm`
+    /// without TPM hardware/libraries, or `passkey` without an authenticator),
+    /// or the binary was built without the feature that provides it.
+    #[error("unlock backend unavailable: {0}")]
+    BackendUnavailable(&'static str),
+
+    /// A TPM 2.0 operation failed (sealing/unsealing, or no TPM/TCTI present).
+    /// The string is a non-secret reason.
+    #[error("TPM unlock backend error: {0}")]
+    Tpm(String),
+
+    /// The requested unlock-method configuration violates the co-enrollment
+    /// policy: a hardware-only path (passkey-PRF, and likewise a recovery
+    /// shard) must always be co-enrolled with a non-hardware fallback
+    /// (passphrase or recovery key), otherwise a lost authenticator would make
+    /// the vault permanently unrecoverable (design §"Decryption Configuration").
+    #[error("unlock policy violation: {0}")]
+    UnlockPolicy(&'static str),
 }
 
 impl VaultError {

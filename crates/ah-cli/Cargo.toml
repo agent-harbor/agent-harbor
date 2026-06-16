@@ -148,6 +148,12 @@ cloud-whisper = ["ah-voice/cloud-whisper"]
 neural-vad-onnx = ["ah-voice/neural-vad-onnx"]
 voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 
+# M5 — link the platform-native OS keystore backends into ah-vault so
+# `ah credentials unlock-method set os-keychain` / `unlock` can select the real
+# OS keystore at runtime. Off by default because the native backends pull
+# platform store crates (and, on Linux, may require libdbus / Secret Service).
+vault-os-keychain = ["ah-vault/os-keychain-native"]
+
 # M15 — expose the `MockBranchService` helper from
 # `server::pull_rpc_dispatcher` to integration tests in sibling crates.
 # The `test` cfg already enables it in this crate's own test binaries; the

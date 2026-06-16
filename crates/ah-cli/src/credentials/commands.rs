@@ -136,6 +136,36 @@ pub enum CredentialCommands {
         #[command(subcommand)]
         command: DeviceCommands,
     },
+    /// Inspect or change the vault's unlock method(s) (M5).
+    ///
+    /// Each method is an alternative wrapping of the UMK; several may be
+    /// co-enrolled so any one unlocks the vault. `auto` selects the strongest
+    /// available (passkey > os-keychain > tpm > password).
+    UnlockMethod {
+        #[command(subcommand)]
+        command: UnlockMethodCommands,
+    },
+    /// Unlock the vault for this session via a co-enrolled backend (M5).
+    ///
+    /// With `--method auto` (default) the strongest available backend is used.
+    /// The passwordless backends (os-keychain / passkey / tpm) need no prompt;
+    /// `password` reads the passphrase from `--passphrase` / `AH_VAULT_PASSPHRASE`
+    /// / an interactive prompt.
+    Unlock {
+        /// Which unlock method to use (auto|password|os-keychain|tpm|passkey).
+        #[arg(long, default_value = "auto")]
+        method: String,
+        /// Passphrase (password method): flag → AH_VAULT_PASSPHRASE → prompt.
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// How long to keep the session unlocked (e.g. `15m`, `1h`). Advisory:
+        /// the in-process session cache TTL; persistent agents re-unlock as
+        /// needed.
+        #[arg(long)]
+        remember: Option<String>,
+    },
+    /// Lock the vault session (zeroize the cached UMK + keys) (M5).
+    Lock,
     /// Sync the vault's credential objects with the platform (M4).
     ///
     /// With no direction flag, runs a full bidirectional sync (push then pull).
@@ -185,6 +215,35 @@ pub enum DeviceCommands {
         /// Device id (as shown by `list`)
         id: String,
         /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+}
+
+/// `ah credentials unlock-method …` — manage the co-enrolled unlock backends
+/// (milestone M5).
+#[derive(Debug, Clone, Subcommand)]
+pub enum UnlockMethodCommands {
+    /// Show the enrolled unlock methods + the recommended `auto` selection on
+    /// this host.
+    Show,
+    /// Enroll (or re-enroll) an additional unlock backend, or record `auto`/
+    /// `password` as the preferred method. Co-enrolling `passkey` requires a
+    /// non-hardware fallback (the passphrase path) to remain enrolled.
+    Set {
+        /// Method to set/enroll (auto|password|os-keychain|tpm|passkey).
+        method: String,
+        /// Vault passphrase (needed to unlock so the UMK can be re-wrapped to
+        /// the new backend). Flag → AH_VAULT_PASSPHRASE → prompt.
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Rotate a backend's wrapping key (mint a fresh RUK for the keystore/TPM,
+    /// or a fresh PRF salt for passkey) and re-wrap the UMK under it.
+    Rotate {
+        /// Method to rotate (os-keychain|tpm|passkey).
+        method: String,
+        /// Vault passphrase to unlock for the re-wrap.
         #[arg(long)]
         passphrase: Option<String>,
     },
@@ -337,8 +396,256 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::UnlockMethod { command } => {
+                run_unlock_method_command(&credentials_config, command, self.json)
+            }
+            CredentialCommands::Unlock {
+                method,
+                passphrase,
+                remember,
+            } => run_unlock_command(
+                &credentials_config,
+                &method,
+                passphrase,
+                remember,
+                self.json,
+            ),
+            CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
         }
     }
+}
+
+/// Open the local vault, erroring out if no vault is enrolled on this host.
+fn open_vault(config: &CredentialsConfig) -> Result<ah_vault::Vault> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let vault = ah_vault::Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        anyhow::bail!(
+            "no vault on this device (run `ah login` first); unlock management requires an enrolled vault"
+        );
+    }
+    Ok(vault)
+}
+
+/// `ah credentials unlock-method show|set|rotate`.
+fn run_unlock_method_command(
+    config: &CredentialsConfig,
+    command: UnlockMethodCommands,
+    json: bool,
+) -> Result<()> {
+    use ah_vault::{CapabilityProbe, RealCapabilityProbe, UnlockMethod};
+
+    let mut vault = open_vault(config)?;
+
+    match command {
+        UnlockMethodCommands::Show => {
+            let cfg = vault.read_unlock_config()?;
+            let methods = cfg.all_methods();
+            let caps = RealCapabilityProbe.probe();
+            let resolved = UnlockMethod::Auto.resolve_auto(&caps);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "preferred": cfg.preferred.as_str(),
+                        "enrolled": methods.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+                        "auto_resolves_to": resolved.as_str(),
+                        "capabilities": {
+                            "passkey": caps.passkey,
+                            "os_keychain": caps.os_keychain,
+                            "tpm": caps.tpm,
+                            "password": caps.password,
+                        }
+                    }))?
+                );
+            } else {
+                println!(
+                    "Preferred unlock method: {}",
+                    cfg.preferred.as_str().green()
+                );
+                println!(
+                    "Enrolled methods: {}",
+                    methods.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                println!(
+                    "`auto` resolves to: {} on this host",
+                    resolved.as_str().green()
+                );
+            }
+            Ok(())
+        }
+        UnlockMethodCommands::Set { method, passphrase } => {
+            let m = UnlockMethod::parse(&method)
+                .map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+            match m {
+                UnlockMethod::Auto | UnlockMethod::Password => {
+                    vault.set_preferred_unlock_method(m)?;
+                    report_set(m, json, "preferred")
+                }
+                UnlockMethod::OsKeychain => {
+                    let pass = resolve_vault_passphrase(passphrase)?;
+                    vault.unlock(&pass)?;
+                    #[cfg(feature = "vault-os-keychain")]
+                    ah_vault::install_native_keystore()?;
+                    vault.enroll_os_keychain()?;
+                    vault.set_preferred_unlock_method(m)?;
+                    report_set(m, json, "enrolled")
+                }
+                UnlockMethod::Tpm => {
+                    anyhow::bail!(
+                        "TPM enrollment requires a build with the ah-vault `tpm` feature and a reachable TPM; not available in this CLI build"
+                    )
+                }
+                UnlockMethod::Passkey => {
+                    anyhow::bail!(
+                        "passkey-PRF enrollment requires an interactive WebAuthn authenticator, which this CLI build does not yet drive; co-enroll via the library API"
+                    )
+                }
+            }
+        }
+        UnlockMethodCommands::Rotate { method, passphrase } => {
+            let m = UnlockMethod::parse(&method)
+                .map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+            match m {
+                UnlockMethod::OsKeychain => {
+                    let pass = resolve_vault_passphrase(passphrase)?;
+                    vault.unlock(&pass)?;
+                    #[cfg(feature = "vault-os-keychain")]
+                    ah_vault::install_native_keystore()?;
+                    // Re-enrolling mints a fresh RUK and re-wraps (rotation).
+                    vault.enroll_os_keychain()?;
+                    report_set(m, json, "rotated")
+                }
+                _ => anyhow::bail!(
+                    "rotate is only wired for os-keychain in this CLI build (tpm/passkey need hardware-driven enrollment)"
+                ),
+            }
+        }
+    }
+}
+
+fn report_set(method: ah_vault::UnlockMethod, json: bool, action: &str) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "action": action, "method": method.as_str() }))?
+        );
+    } else {
+        println!("{action} unlock method: {}", method.as_str().green());
+    }
+    Ok(())
+}
+
+/// `ah credentials unlock [--method <m>] [--remember <dur>]`.
+fn run_unlock_command(
+    config: &CredentialsConfig,
+    method: &str,
+    passphrase: Option<String>,
+    remember: Option<String>,
+    json: bool,
+) -> Result<()> {
+    use ah_vault::{CapabilityProbe, RealCapabilityProbe, UnlockMethod};
+
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+
+    let ttl = match remember.as_deref() {
+        Some(s) => Some(parse_duration(s)?),
+        None => None,
+    };
+    let mut vault = match ttl {
+        Some(d) => ah_vault::Vault::open_with_ttl(&credentials_dir, d),
+        None => ah_vault::Vault::open(&credentials_dir),
+    };
+    if !vault.is_initialized() {
+        anyhow::bail!("no vault on this device (run `ah login` first)");
+    }
+
+    let requested =
+        UnlockMethod::parse(method).map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+    let caps = RealCapabilityProbe.probe();
+    let resolved = requested.resolve_auto(&caps);
+
+    match resolved {
+        UnlockMethod::Password => {
+            let pass = resolve_vault_passphrase(passphrase)?;
+            vault.unlock(&pass)?;
+        }
+        UnlockMethod::OsKeychain => {
+            #[cfg(feature = "vault-os-keychain")]
+            ah_vault::install_native_keystore()?;
+            vault.unlock_with_method(UnlockMethod::OsKeychain, None)?;
+        }
+        UnlockMethod::Tpm => {
+            vault.unlock_with_method(UnlockMethod::Tpm, None)?;
+        }
+        UnlockMethod::Passkey => {
+            anyhow::bail!(
+                "passkey unlock requires an interactive WebAuthn authenticator not driven by this CLI build"
+            );
+        }
+        UnlockMethod::Auto => {
+            // `resolve_auto` never returns `Auto`; treat defensively rather than
+            // panicking.
+            anyhow::bail!("internal: auto unlock method did not resolve to a concrete backend");
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "unlocked": true,
+                "method": resolved.as_str(),
+                "remember": remember,
+            }))?
+        );
+    } else {
+        println!("Vault unlocked via {}.", resolved.as_str().green());
+    }
+    Ok(())
+}
+
+/// `ah credentials lock`.
+///
+/// The unlock session lives in the in-process [`ah_vault::SessionCache`]; a CLI
+/// invocation does not share that cache across processes, so `lock` is primarily
+/// meaningful for long-lived embeddings. We surface it for surface-completeness
+/// and to confirm no vault is left unlocked in this process.
+fn run_lock_command(config: &CredentialsConfig, json: bool) -> Result<()> {
+    let mut vault = open_vault(config)?;
+    vault.lock();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "locked": true }))?
+        );
+    } else {
+        println!("Vault session locked.");
+    }
+    Ok(())
+}
+
+/// Parse a coarse duration like `15m`, `1h`, `30s`, or a bare number of seconds.
+fn parse_duration(s: &str) -> Result<std::time::Duration> {
+    let s = s.trim();
+    let (num, mult) = if let Some(p) = s.strip_suffix('h') {
+        (p, 3600)
+    } else if let Some(p) = s.strip_suffix('m') {
+        (p, 60)
+    } else if let Some(p) = s.strip_suffix('s') {
+        (p, 1)
+    } else {
+        (s, 1)
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --remember duration: {s} (try 15m, 1h, 30s)"))?;
+    Ok(std::time::Duration::from_secs(n * mult))
 }
 
 /// Dispatch `ah credentials device …` against the local vault.

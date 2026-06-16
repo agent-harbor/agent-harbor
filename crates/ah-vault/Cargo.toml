@@ -32,5 +32,30 @@ toml = { workspace = true }
 # Error handling.
 thiserror = { workspace = true }
 
+# OS keystore unlock backend (M5). `keyring-core` is the pure, dependency-light
+# API + the in-process mock store used in tests (no Secret Service / Keychain
+# required to run headless). The platform-native store backends (Keychain /
+# Credential Manager / Secret Service / kernel keyutils) are pulled in only by
+# the `os-keychain-native` feature via the heavier `keyring` meta-crate, so the
+# default build and the test suite stay light and headless-safe.
+keyring-core = "1.0"
+
+# TPM 2.0 sealing unlock backend (M5), behind the `tpm` feature so the default
+# build does not require the native `tpm2-tss` system libraries.
+tss-esapi = { version = "7.7", optional = true }
+
+# OS-keystore native backends (behind a feature; pulls platform store crates and,
+# on Linux, may require libdbus/Secret Service at runtime).
+keyring = { version = "4.0", optional = true }
+
+[features]
+default = []
+# Enable real TPM 2.0 sealing via tss-esapi (requires tpm2-tss system libs).
+tpm = ["dep:tss-esapi"]
+# Link the platform-native OS keystore backends so `install_native_keystore`
+# can select the real OS store at runtime (Keychain / Credential Manager /
+# Secret Service / kernel keyutils). Tests do NOT need this (they use the mock).
+os-keychain-native = ["dep:keyring"]
+
 [dev-dependencies]
 tempfile = { workspace = true }

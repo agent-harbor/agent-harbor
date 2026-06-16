@@ -24,9 +24,14 @@ use crate::object::{SealedObject, SyncState, object_id};
 use crate::paths::VaultPaths;
 use crate::session::SessionCache;
 use crate::umk::{UnlockedVault, WrappedVault};
+use crate::unlock::{
+    HostCapabilities, OsKeychainBackend, RootUnlockKey, UnlockConfig, UnlockMethod,
+    WrappedUnlockEntry, unwrap_umk_with_ruk, wrap_umk_under_ruk,
+};
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
 use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
+use rand_core::{OsRng, RngCore};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -134,6 +139,216 @@ impl Vault {
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    // --- Co-enrolled unlock backends (M5) -----------------------------------
+
+    /// Read the co-enrolled unlock configuration (`vault/unlock.json`),
+    /// defaulting to an empty config (passphrase-only) when absent.
+    pub fn read_unlock_config(&self) -> Result<UnlockConfig> {
+        let path = self.paths.unlock_config_file();
+        if !path.is_file() {
+            return Ok(UnlockConfig::default());
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Persist the co-enrolled unlock configuration.
+    fn write_unlock_config(&self, config: &UnlockConfig) -> Result<()> {
+        let path = self.paths.unlock_config_file();
+        let json = serde_json::to_vec_pretty(config)?;
+        write_private(&path, &json)
+    }
+
+    /// The full set of enrolled unlock methods (always includes the implicit
+    /// passphrase path). For `unlock-method show`.
+    pub fn unlock_methods(&self) -> Result<Vec<UnlockMethod>> {
+        Ok(self.read_unlock_config()?.all_methods())
+    }
+
+    /// Enroll the **OS keystore** backend: mint a fresh RUK in the OS keystore,
+    /// wrap the live UMK under it, and persist the entry. Requires an unlocked
+    /// session. Re-enrolling replaces the prior keystore entry (rotation).
+    ///
+    /// The caller must have installed a `keyring` default store
+    /// ([`crate::unlock::install_native_keystore`] in production, the mock in
+    /// tests).
+    pub fn enroll_os_keychain(&mut self) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_unlock_config()?;
+        let vault_id = config
+            .entry(UnlockMethod::OsKeychain)
+            .map(|e| e.vault_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(new_vault_id);
+
+        let backend = OsKeychainBackend::new(vault_id.clone());
+        let ruk = backend.provision_root_unlock_key()?;
+        let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
+
+        config.upsert(WrappedUnlockEntry {
+            method: UnlockMethod::OsKeychain,
+            wrapped_umk,
+            vault_id,
+            prf_salt: Vec::new(),
+            tpm_sealed_public: Vec::new(),
+            tpm_sealed_private: Vec::new(),
+        });
+        // Policy: the resulting set must still satisfy co-enrollment.
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Enroll the **passkey-PRF** backend: derive the RUK from the supplied PRF
+    /// evaluator (a per-vault PRF salt is generated and persisted), wrap the live
+    /// UMK under it, and persist the entry — but only if the resulting enrolled
+    /// set still satisfies the co-enrollment policy (passkey must keep a
+    /// non-hardware fallback, e.g. the passphrase path). Requires an unlocked
+    /// session.
+    pub fn enroll_passkey<E: crate::unlock::PrfEvaluator>(&mut self, evaluator: &E) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_unlock_config()?;
+        let salt = crate::unlock::generate_prf_salt();
+        let backend = crate::unlock::PasskeyPrfBackend::new(evaluator, salt);
+        let ruk = backend.root_unlock_key()?;
+        let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
+
+        config.upsert(WrappedUnlockEntry {
+            method: UnlockMethod::Passkey,
+            wrapped_umk,
+            vault_id: String::new(),
+            prf_salt: salt.to_vec(),
+            tpm_sealed_public: Vec::new(),
+            tpm_sealed_private: Vec::new(),
+        });
+        // CRITICAL POLICY: reject if this would leave passkey as the only path.
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Enroll the **TPM** backend (feature `tpm`): seal a fresh RUK to this
+    /// host's TPM, wrap the live UMK under it, and persist the entry. Requires an
+    /// unlocked session and a reachable TPM.
+    #[cfg(feature = "tpm")]
+    pub fn enroll_tpm(&mut self) -> Result<()> {
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let mut config = self.read_unlock_config()?;
+        let ruk = SymmetricKey::generate();
+        let (_backend, sealed) = crate::unlock::TpmBackend::provision(&ruk)?;
+        let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
+
+        config.upsert(WrappedUnlockEntry {
+            method: UnlockMethod::Tpm,
+            wrapped_umk,
+            vault_id: String::new(),
+            prf_salt: Vec::new(),
+            tpm_sealed_public: sealed.public,
+            tpm_sealed_private: sealed.private,
+        });
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Unlock the vault via a co-enrolled non-passphrase backend (OS keystore or
+    /// passkey-PRF), caching the session. Returns [`VaultError::BackendUnavailable`]
+    /// when the method is not enrolled. Used by `ah credentials unlock` for the
+    /// passwordless paths.
+    pub fn unlock_with_method(
+        &mut self,
+        method: UnlockMethod,
+        passkey: Option<&dyn crate::unlock::PrfEvaluator>,
+    ) -> Result<()> {
+        let wrapped = self.read_wrapped()?;
+        let config = self.read_unlock_config()?;
+        let entry = config.entry(method).ok_or(VaultError::BackendUnavailable(
+            "unlock method is not enrolled on this vault",
+        ))?;
+
+        let ruk: RootUnlockKey = match method {
+            UnlockMethod::OsKeychain => {
+                OsKeychainBackend::new(entry.vault_id.clone()).root_unlock_key()?
+            }
+            UnlockMethod::Passkey => {
+                let evaluator = passkey.ok_or(VaultError::BackendUnavailable(
+                    "passkey unlock requires a PRF evaluator (authenticator)",
+                ))?;
+                let salt: [u8; 32] = entry.prf_salt.as_slice().try_into().map_err(|_| {
+                    VaultError::Malformed("stored passkey PRF salt has wrong length")
+                })?;
+                // Derive the RUK from the authenticator + persisted salt.
+                evaluator_to_ruk(evaluator, &salt)?
+            }
+            UnlockMethod::Tpm => crate::unlock::TpmBackend::new(
+                entry.tpm_sealed_public.clone(),
+                entry.tpm_sealed_private.clone(),
+            )
+            .root_unlock_key()?,
+            UnlockMethod::Password | UnlockMethod::Auto => {
+                return Err(VaultError::BackendUnavailable(
+                    "use unlock(passphrase) for the password path",
+                ));
+            }
+        };
+
+        let umk = unwrap_umk_with_ruk(&ruk, &entry.wrapped_umk)?;
+        let unlocked = wrapped.unlock_with_umk(umk)?;
+        self.session.store(unlocked);
+        Ok(())
+    }
+
+    /// Resolve `auto` (or report a chosen method) against probed host
+    /// capabilities. `caps` is injectable so callers/tests control the probe.
+    pub fn resolve_unlock_method(
+        &self,
+        requested: UnlockMethod,
+        caps: &HostCapabilities,
+    ) -> UnlockMethod {
+        requested.resolve_auto(caps)
+    }
+
+    /// Record the operator's preferred unlock method (`unlock-method set`),
+    /// without enrolling a backend (enrollment happens via the `enroll_*`
+    /// methods). Persists the preference for `unlock-method show`.
+    pub fn set_preferred_unlock_method(&mut self, method: UnlockMethod) -> Result<()> {
+        let mut config = self.read_unlock_config()?;
+        config.preferred = method;
+        self.ensure_vault_dir()?;
+        self.write_unlock_config(&config)
+    }
+
+    /// Drop a co-enrolled non-passphrase backend (`unlock-method set password`
+    /// effectively, or explicit removal), refusing any change that would violate
+    /// the co-enrollment policy. Removing the OS-keystore backend also clears its
+    /// keystore entry.
+    pub fn remove_unlock_backend(&mut self, method: UnlockMethod) -> Result<bool> {
+        let mut config = self.read_unlock_config()?;
+        // Clear external state for the keystore backend before forgetting it.
+        if method == UnlockMethod::OsKeychain {
+            if let Some(entry) = config.entry(UnlockMethod::OsKeychain) {
+                let _ = OsKeychainBackend::new(entry.vault_id.clone()).remove();
+            }
+        }
+        let removed = config.remove(method);
+        // The remaining set must still satisfy the policy (removing a fallback
+        // while a hardware path remains would be a violation).
+        UnlockConfig::check_coenrollment(&config.all_methods())?;
+        if removed {
+            self.write_unlock_config(&config)?;
+        }
+        Ok(removed)
     }
 
     // --- Device enrollment / per-device UMK wrapping (M3) -------------------
@@ -574,6 +789,30 @@ impl Drop for Vault {
             p.zeroize();
         }
     }
+}
+
+/// A fresh random 128-bit hex token used as a stable per-vault id for the OS
+/// keystore entry (so multiple vaults on one host do not collide).
+fn new_vault_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    crate::hex::encode(&bytes)
+}
+
+/// Derive the passkey-PRF Root Unlock Key from a `&dyn` evaluator + the stored
+/// salt, mirroring [`crate::unlock::PasskeyPrfBackend`] (which is generic; this
+/// trait-object shim keeps the public unlock API object-safe).
+fn evaluator_to_ruk(
+    evaluator: &dyn crate::unlock::PrfEvaluator,
+    salt: &[u8; 32],
+) -> Result<RootUnlockKey> {
+    let ikm = evaluator.evaluate_prf(salt)?;
+    let okm: [u8; 32] = ah_vault_crypto::hkdf_util::hkdf_sha256(
+        salt,
+        ikm.as_slice(),
+        crate::unlock::INFO_PASSKEY_PRF,
+    )?;
+    Ok(SymmetricKey::from_bytes(okm))
 }
 
 /// Create a directory tree with owner-only (0700) permissions on Unix.
