@@ -95,14 +95,29 @@ fn ah_binary() -> PathBuf {
         }
     }
     let exe = if cfg!(windows) { "ah.exe" } else { "ah" };
-    for candidate in [
-        PathBuf::from("target/release").join(exe),
-        PathBuf::from("target/debug").join(exe),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.join(exe)))
-            .unwrap_or_default(),
-    ] {
+    // The `ah` binary built by the same `cargo build` lives in the cargo
+    // output directory `<target>/<profile>/`. This test binary lives in
+    // `<target>/<profile>/deps/`, so the binary is the grandparent of
+    // `current_exe()` joined with `ah`. Resolve it that way first, because
+    // nextest runs each test with its working directory set to the crate
+    // manifest dir (`crates/ah-cli`), not the workspace root — so the
+    // workspace-root-relative `target/...` paths below only resolve when a
+    // test is invoked directly from the workspace root.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(deps_dir) = exe_path.parent() {
+            // `<target>/<profile>/deps/` -> `<target>/<profile>/ah`
+            if let Some(profile_dir) = deps_dir.parent() {
+                candidates.push(profile_dir.join(exe));
+            }
+            // Fallback for runners that place the binary next to the test.
+            candidates.push(deps_dir.join(exe));
+        }
+    }
+    // Workspace-root-relative fallbacks (direct `cargo test` from the root).
+    candidates.push(PathBuf::from("target/release").join(exe));
+    candidates.push(PathBuf::from("target/debug").join(exe));
+    for candidate in candidates {
         if candidate.exists() {
             return candidate;
         }
