@@ -44,9 +44,13 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# In-process mock platform vault store for the shared-object round-trip e2e
+# (same axum-on-an-ephemeral-port pattern the M4 CLI e2e uses).
+axum = { version = "0.7", features = ["tokio", "macros"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",
   "test-util",
+  "net",
 ] }

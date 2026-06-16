@@ -42,6 +42,21 @@ use zeroize::Zeroize;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+/// A vault object read from `vault/objects/<id>.json`, discriminated by kind.
+///
+/// Personal and shared objects share the same on-disk directory and the same
+/// `id`-derived filename, so a reader that does not know the kind ahead of time
+/// (e.g. the sync client iterating the ledger) gets back the correctly-typed
+/// variant. A [`SharedObject`] is tried first because it is a strict superset of
+/// [`SealedObject`]'s fields, so a personal object never mis-parses as shared.
+#[derive(Debug, Clone)]
+pub enum LocalObject {
+    /// A personal sealed object (DEK wrapped under the UMK).
+    Personal(SealedObject),
+    /// A team-shared object (DEK wrapped under the Team Key, M7 provenance).
+    Shared(SharedObject),
+}
+
 /// The local single-user vault rooted at a credentials storage directory.
 #[derive(Debug)]
 pub struct Vault {
@@ -715,6 +730,30 @@ impl Vault {
         self.write_sync_state(&state)
     }
 
+    /// Write a **shared** object verbatim to `vault/objects/<id>.json` and record
+    /// its `version` in the sync-state ledger. The team-shared analogue of
+    /// [`write_sealed_object`](Self::write_sealed_object): used by the sync
+    /// client's `pull` to install a remote shared object (already opaque
+    /// ciphertext, provenance verified by the caller) and stamp the authoritative
+    /// version the server returned. Does **not** require an unlocked session (the
+    /// object is opaque); verifying/opening it does. The object's recorded epoch
+    /// is set to its `team_key_epoch` so the ledger reflects the wrapping key.
+    pub fn write_shared_object_with_version(
+        &mut self,
+        object: &SharedObject,
+        version: u64,
+    ) -> Result<()> {
+        self.ensure_objects_dir()?;
+        self.write_shared_object(object)?;
+        let mut state = self.read_sync_state()?;
+        state.set_version(&object.id, version);
+        if let Some(os) = state.objects.get_mut(&object.id) {
+            os.epoch = object.team_key_epoch;
+        }
+        self.write_sync_state(&state)?;
+        Ok(())
+    }
+
     /// Open an already-parsed [`SealedObject`] under the unlocked UMK, returning
     /// its plaintext. Lets the sync client decrypt a freshly fetched remote
     /// object before installing it (e.g. to run conflict resolution).
@@ -1169,6 +1208,29 @@ impl Vault {
             }
         }
         Ok(existed)
+    }
+
+    /// Read an object by id without knowing its kind ahead of time, returning a
+    /// discriminated [`LocalObject`]. `Ok(None)` when the file is absent.
+    ///
+    /// A [`SharedObject`] is attempted first: its JSON carries the `team_id` /
+    /// `team_key_epoch` fields a personal [`SealedObject`] lacks, so a personal
+    /// object cannot satisfy the shared shape and falls through to the personal
+    /// parse. (The reverse is not safe — a shared object *would* parse as a
+    /// personal one because serde ignores the extra fields — which is exactly
+    /// why the shared attempt comes first.) Used by the sync client to encode the
+    /// correct tagged wire variant for each object in the ledger.
+    pub fn read_object(&self, object_id: &str) -> Result<Option<LocalObject>> {
+        let path = self.paths.object_file(object_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        if let Ok(shared) = serde_json::from_slice::<SharedObject>(&bytes) {
+            return Ok(Some(LocalObject::Shared(shared)));
+        }
+        let personal: SealedObject = serde_json::from_slice(&bytes)?;
+        Ok(Some(LocalObject::Personal(personal)))
     }
 
     /// Read a shared object by id (`Ok(None)` when absent).

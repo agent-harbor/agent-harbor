@@ -2896,6 +2896,7 @@ version = "0.2.0"
 dependencies = [
  "ah-vault",
  "ah-vault-crypto",
+ "axum 0.7.9",
  "chrono",
  "eventsource-client",
  "futures",

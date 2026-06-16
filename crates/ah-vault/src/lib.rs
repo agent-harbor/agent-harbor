@@ -81,7 +81,7 @@ pub use unlock::{
     RealCapabilityProbe, TpmBackend, UnlockConfig, UnlockMethod, WrappedUnlockEntry,
     install_native_keystore, os_keychain_available, tpm_available,
 };
-pub use vault::Vault;
+pub use vault::{LocalObject, Vault};
 
 #[cfg(test)]
 mod tests {
