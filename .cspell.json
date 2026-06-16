@@ -2444,6 +2444,14 @@
     "opendev",
     "Kolla",
     "triggerability",
-    "vcpu"
+    "vcpu",
+    "vmpackage",
+    "vmpackages",
+    "reprobuild",
+    "bitness",
+    "microbench",
+    "keypairs",
+    "HKDF",
+    "Shamir"
   ]
 }
