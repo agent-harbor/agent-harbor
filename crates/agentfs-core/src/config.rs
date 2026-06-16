@@ -293,18 +293,26 @@ mod workspace_prefix_tests {
     use super::workspace_prefix_for_path;
     use std::path::Path;
 
+    // `std::path::Path` only recognises drive prefixes (`D:`), verbatim
+    // prefixes (`\\?\`), and `\` separators when compiled for Windows. On
+    // other targets these strings parse as a single opaque component, so the
+    // Windows-syntax assertions below are only meaningful — and only correct —
+    // on Windows. The posix_* tests cover Unix targets.
+    #[cfg(windows)]
     #[test]
     fn windows_drive_letter_path() {
         let p = Path::new(r"D:\ah\dev\agent-harbor");
         assert_eq!(workspace_prefix_for_path(p), "/ah/dev/agent-harbor");
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_root_only() {
         let p = Path::new(r"D:\");
         assert_eq!(workspace_prefix_for_path(p), "/");
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_with_verbatim_prefix() {
         let p = Path::new(r"\\?\C:\Users\u\code");
