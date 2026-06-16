@@ -452,7 +452,15 @@
       # 3. The .deb/.rpm bundlers can detect and declare the system package dependency
       agent-harbor-fs = pkgs.symlinkJoin {
         name = "agent-harbor-fs";
-        paths = [ agentfs-fuse-binary ];
+        # SC31: bundle the in-VM AgentFS control-plane daemon
+        # alongside the FUSE host so a single `apt install
+        # agent-harbor-fs` (or Nix `agent-harbor-fs` derivation)
+        # provides everything the in-VM image needs to mount and
+        # serve AgentFS branches.
+        paths = [
+          agentfs-fuse-binary
+          agentfs-daemon-binary
+        ];
         # Note: symlinkJoin doesn't natively support propagatedBuildInputs,
         # but we can add it via passthru for introspection by packaging tools.
         # The actual fuse3 library is a runtime dependency that must be present
@@ -463,7 +471,7 @@
           runtimeDependencies = [ pkgs.fuse3 ];
         };
         meta = with pkgs.lib; {
-          description = "Agent Harbor FUSE filesystem host";
+          description = "Agent Harbor FUSE filesystem host + AgentFS daemon";
           license = licenses.agpl3Only;
           mainProgram = "agentfs-fuse";
         };

@@ -31,11 +31,13 @@ FROM ubuntu:24.04
 
 # Standard tooling needed by the install script. systemd is needed
 # because the resulting image carries systemd units for the
-# enrollment daemon + bootstrap oneshot.
+# enrollment daemon + bootstrap oneshot. SC31 adds `fuse3` so the
+# in-VM `agentfs-daemon` can mount its FUSE adapter.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         ca-certificates \
         curl \
+        fuse3 \
         gnupg \
         systemd \
         systemd-sysv \
@@ -87,14 +89,21 @@ RUN set -eux; \
 # Drop in the AH systemd units. We ship our own copies here rather
 # than relying on the .deb's units, so the same image works whether
 # the package's post-install ran systemctl daemon-reload or not.
+# SC31 adds `agentfs-daemon.service` for the in-VM AgentFS daemon
+# (closes the SC30 in-VM AgentFS gap).
 COPY ah-server-enrollment-agent.service /etc/systemd/system/
 COPY ah-bootstrap-from-carrier.service /etc/systemd/system/
+COPY agentfs-daemon.service /etc/systemd/system/
 
 # Enable the long-lived enrollment-agent unit + the first-boot
-# bootstrap oneshot. The oneshot has a ConditionPathExists guard so
-# rebooted containers do not redo bootstrap work.
+# bootstrap oneshot + the SC31 in-VM AgentFS daemon. The bootstrap
+# oneshot has a ConditionPathExists guard so rebooted containers do
+# not redo bootstrap work; agentfs-daemon orders Before= the
+# enrollment-agent so the socket exists by the time
+# InVmLocalServices::execute_agent runs.
 RUN systemctl enable ah-server-enrollment-agent.service \
-        ah-bootstrap-from-carrier.service
+        ah-bootstrap-from-carrier.service \
+        agentfs-daemon.service
 
 # Some environments (Incus, kubernetes) launch this image as a
 # container with PID 1 = systemd. Others (docker run) use bash.
