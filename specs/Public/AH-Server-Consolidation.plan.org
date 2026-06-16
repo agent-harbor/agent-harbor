@@ -1392,6 +1392,63 @@
    are unaffected; only =LlmRequest= + =CommandExecuted= AHR events
    go missing.
 
+** SC28: Two-flavour devcontainer Layer-2 split
+
+   *Status*: shipped (2026-06-16). Mirrors the SC27 VM-image
+   two-flavour pattern into the devcontainer substrate so the
+   SC11 single Layer-2 (Ubuntu+Nix hybrid) becomes a clean
+   two-axis matrix:
+
+   - *Family A* — =agent-harbor-nixos-devcontainer-base= built by
+     the flake via =packages.<system>.ah-devcontainer-nixos-base=
+     (uses =pkgs.dockerTools.buildLayeredImage=). =/bin/ah=
+     resolves against the image's own Nix store. See
+     =packaging/devcontainers/nixos-base/=.
+   - *Family B* — =agent-harbor-ubuntu-devcontainer-base= built by
+     a Dockerfile that runs =install/install.sh --native=; carries
+     a static-musl =ah= from =apt.agent-harbor.com=. See
+     =packaging/devcontainers/ubuntu-base/=.
+
+   The SC11 hybrid (=agent-harbor-nix-base=) was renamed to
+   =agent-harbor-nix-on-ubuntu-base= to clearly label what it is
+   (Ubuntu with Nix installed, *NOT* NixOS); kept for one release
+   as a deprecation alias with a compat symlink at the old path.
+
+   Layer-2.5 (=packaging/devcontainers/agents-base/=) gains three
+   flavour-specific variants — =Dockerfile.nixos=,
+   =Dockerfile.ubuntu=, =Dockerfile.legacy-hybrid= — dispatched by
+   the recipe driver based on =[base].flavor=. Layer-3
+   (=.devcontainer/Dockerfile= +
+   =.ah/devcontainer-recipe.toml=) accepts a =BASE_FLAVOR=
+   build arg that flips the whole chain in one step; an Ubuntu
+   sibling recipe =.ah/devcontainer-recipe-ubuntu.toml= is shipped
+   for operators that prefer a dedicated file.
+
+   Spec docs updated:
+   =specs/Public/Nix-Devcontainer/Devcontainer-Design.md=
+   §"Layered Images" describes the two-flavour matrix and the
+   hybrid alias; =specs/Public/Project-VM-Recipes.md= §"Examples"
+   gains a devcontainer Ubuntu example; =[base].flavor= docstring
+   adds the =hybrid= value and the devcontainer artifact names.
+   Status doc =Devcontainer-Design.status.md= deliverable 1 flips
+   to "two flavours shipped" with commit pointers; deliverable 3
+   notes the =BASE_FLAVOR= build arg.
+
+   *Live verification 2026-06-16*: =nix eval
+   .#packages.aarch64-linux.ah-devcontainer-nixos-base= succeeds
+   (eval-only; full build of the cross-arch Nix closure deferred to
+   a host with a remote Linux builder). Family B
+   =./packaging/devcontainers/ubuntu-base/scripts/build.sh
+   --apt-repo-url=local= dry-checks the Dockerfile but cannot
+   complete without a populated local APT mirror; the wiring is
+   ready for the SC15 harness driver to flip on.
+
+   *Out of scope / follow-up*: =[base].flavor= field validation
+   in =crates/ah-vm-recipe/src/schema.rs= (the spec text already
+   documents the field; schema enforcement is a separate
+   non-blocking change). CI publication of the new images to
+   =ghcr.io/agent-harbor/= alongside the existing SC11 tags.
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking

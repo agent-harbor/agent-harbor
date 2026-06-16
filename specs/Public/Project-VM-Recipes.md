@@ -185,23 +185,38 @@ image = "ah-macos-tahoe-latest"
 # linux-debian-12, linux-nixos-24.11.
 family = "macos-tahoe"
 
-# Optional (SC27). For Linux bases only: pick which AH Layer-2 base
-# image flavor to derive the project image from. Valid values:
+# Optional (SC27/SC28). For Linux bases only: pick which AH Layer-2
+# base image flavor to derive the project image from. SC27 introduced
+# the field for VM bases; SC28 extended it to devcontainer bases.
+# Valid values:
 #
-#   "nixos"  — Family A. ah-linux-nixos-base; built from the AH flake's
-#              nixosConfigurations.ah-linux-nixos-base-<arch>. The
-#              `ah` binary is pkgs.ah and resolves against the image's
-#              own Nix store (no cross-store interpreter mismatch).
-#              See packaging/sc27-base-images/nixos/README.md.
-#   "ubuntu" — Family B. ah-linux-ubuntu-base; built via Dockerfile
-#              that runs install/install.sh --native (static-musl
-#              `ah` from apt.agent-harbor.com). See
-#              packaging/sc27-base-images/ubuntu/README.md.
+#   "nixos"  — Family A. VM artifact: ah-linux-nixos-base; devcontainer
+#              artifact: agent-harbor-nixos-devcontainer-base. Both
+#              built from the AH flake's
+#              nixosConfigurations.ah-linux-nixos-base-<arch> /
+#              packages.<system>.ah-devcontainer-nixos-base outputs.
+#              The `ah` binary is pkgs.ah and resolves against the
+#              image's own Nix store (no cross-store interpreter
+#              mismatch). See packaging/sc27-base-images/nixos/ and
+#              packaging/devcontainers/nixos-base/ for the two
+#              substrates.
+#   "ubuntu" — Family B. VM artifact: ah-linux-ubuntu-base; devcontainer
+#              artifact: agent-harbor-ubuntu-devcontainer-base. Both
+#              built via Dockerfile that runs install/install.sh --native
+#              (static-musl `ah` from apt.agent-harbor.com; no Nix
+#              installed). See packaging/sc27-base-images/ubuntu/ and
+#              packaging/devcontainers/ubuntu-base/.
+#   "hybrid" — SC11 alias (deprecated). Devcontainer-only:
+#              agent-harbor-nix-on-ubuntu-base — Ubuntu 24.04 with Nix
+#              installed on top. Kept for one release for existing
+#              consumers. New recipes should pick "nixos" or "ubuntu".
+#              See packaging/devcontainers/nix-on-ubuntu-base/.
 #
 # Default: "nixos" when `family` starts with `linux-nixos-`, else
 # "ubuntu". The flavor must be compatible with `family`: nixos flavor
 # requires `linux-nixos-*`; ubuntu flavor requires `linux-ubuntu-*` or
-# `linux-debian-*`. macOS bases ignore this field.
+# `linux-debian-*`; hybrid flavor requires `linux-ubuntu-*`. macOS
+# bases ignore this field.
 flavor = "nixos"
 
 # Optional. Minimum AH binary version required to execute this recipe.
@@ -1083,6 +1098,53 @@ mode = "ro"
 
 [output]
 tags = ["latest"]
+```
+
+### Devcontainer with `flavor = "ubuntu"` (SC28 Family B)
+
+```toml
+[recipe]
+name = "my-app-ubuntu-devcontainer"
+description = "Layer-3 project devcontainer on the SC28 Family B (Ubuntu, no Nix) base"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+# Layer-2.5 image name follows the SC28 convention
+# agent-harbor-agents-base-<flavor>:latest.
+image = "agent-harbor-agents-base-ubuntu:latest"
+family = "linux-ubuntu-24.04"
+# SC27/SC28 [base].flavor — pick Family B (Ubuntu, no Nix) so the
+# project image inherits the static-musl `ah` from the apt deb
+# instead of the flake-built Nix-store binary.
+flavor = "ubuntu"
+
+[[stage]]
+name = "project-bootstrap"
+script = ".ah/build-stages/ubuntu-bootstrap.sh"
+user = "agent"
+timeout_secs = 1800
+cache_key_inputs = ["package.json", "yarn.lock", ".ah/build-stages/ubuntu-bootstrap.sh"]
+
+[[stage.share]]
+host = "."
+tag = "src"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+retention = { keep_count = 3 }
+```
+
+```sh
+# .ah/build-stages/ubuntu-bootstrap.sh
+#!/usr/bin/env bash
+set -euo pipefail
+# Family B carries `ah` as a static-musl binary; no `nix develop`
+# step needed. Project-specific tooling installs via apt / npm.
+sudo mkdir -p /workspaces/my-app && sudo chown agent:agent /workspaces/my-app
+rsync -a /mnt/src/ /workspaces/my-app/
+cd /workspaces/my-app && yarn install --frozen-lockfile
 ```
 
 ### Python with `uv`

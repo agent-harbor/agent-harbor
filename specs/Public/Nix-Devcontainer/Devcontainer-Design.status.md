@@ -18,25 +18,61 @@ References:
 
 ### Deliverables
 
-1. `agent-harbor-nix-base` image (GHCR) — **shipped (SC11 Commit 1)**
+1. Layer-2 base image — **two flavours shipped (SC28)**
 
-- Nix with flakes enabled, substituters/cachix configured.
-- Declared persistent volumes for `/nix` and common caches.
-- Minimal init and entrypoint that sources project devshell if present.
-- Location: `packaging/devcontainers/nix-base/{Dockerfile,vm-recipe.toml}`. Buildable via `docker build packaging/devcontainers/nix-base` or `ah vm build --recipe packaging/devcontainers/nix-base/vm-recipe.toml`. GHCR publication: TODO (CI pipeline, deliverable 5 below).
+   The SC11 single hybrid base was split in SC28 into two parallel
+   flavours plus a deprecation alias for the original hybrid:
+   - **Family A (NixOS)** — `agent-harbor-nixos-devcontainer-base`.
+     Flake-built OCI image produced by
+     `packages.<system>.ah-devcontainer-nixos-base` via
+     `pkgs.dockerTools.buildLayeredImage`. `/bin/ah` resolves
+     against the image's own Nix store. Location:
+     `packaging/devcontainers/nixos-base/`. Status: **shipped
+     (SC28 Commit 1, SHA `9a2968695`)**.
+   - **Family B (Ubuntu)** — `agent-harbor-ubuntu-devcontainer-base`.
+     Dockerfile that runs `install/install.sh --native` against
+     `apt.agent-harbor.com`; carries a static-musl `/usr/bin/ah`
+     with no `/nix/store` references. Location:
+     `packaging/devcontainers/ubuntu-base/`. Status: **shipped
+     (SC28 Commit 2, SHA `753314e0d`)**.
+   - **Hybrid (deprecated alias)** — `agent-harbor-nix-on-ubuntu-base`,
+     renamed from the SC11 `agent-harbor-nix-base`. Ubuntu 24.04
+     with Nix installed on top. Kept for one release window for
+     existing consumers. Location:
+     `packaging/devcontainers/nix-on-ubuntu-base/` (with
+     `nix-base/` as a compat symlink). Status: **deprecated alias
+     (SC28 Commit 5, SHA `db925112d`)**.
 
-2. `agent-harbor-agents-base` image (GHCR) — **shipped (SC11 Commit 2)**
+   GHCR publication: TODO (CI pipeline, deliverable 5 below).
 
-- FROM nix base, installs supported agentic CLIs via Nix; aligns versions with repository's Nix package set (the canonical list is `aiCodingAgents` in `nix/package-sets/tools.nix`).
-- Integrations with agent‑provided hook mechanisms (e.g., Claude Code hooks) to emit SessionMoments and trigger FsSnapshots. Shell‑level hooks are out of scope. **SC25 commit `737edbf93` promoted the SC11 stub into real per-agent hook scripts that POST `SessionMoment` events to the in-VM recorder UDS**; per-agent hook directories + `ah-emit-session-moment` helper now back a working SessionMoment emission path. Recorder-side `/v1/session-moments` ingestion endpoint is the remaining piece (AHR Event Fusion follow-up).
-- Credential bridges via env pass‑through and read‑only mounts; no secrets in layers.
-- Location: `packaging/devcontainers/agents-base/{Dockerfile,vm-recipe.toml,hooks/,scripts/}`.
+2. `agent-harbor-agents-base` image (GHCR) — **flavour-aware (SC28 Commit 3, SHA `7a3187b02`)**
 
-3. Reference project devcontainer — **shipped (SC11 Commit 3 + Commit 5)**
+- Three Dockerfile variants under `packaging/devcontainers/agents-base/`:
+  `Dockerfile.nixos` (Family A; agentic CLIs from the flake's
+  `pkgs.ai-coding-agents`), `Dockerfile.ubuntu` (Family B; agentic
+  CLIs installed via npm/pip/curl in `scripts/install-agents-ubuntu.sh`),
+  and `Dockerfile.legacy-hybrid` (renamed from the SC11 single
+  Dockerfile; FROM `agent-harbor-nix-on-ubuntu-base:latest`).
+- All three variants align with `aiCodingAgents` in
+  `nix/package-sets/tools.nix` (the canonical agent list).
+- Integrations with agent‑provided hook mechanisms (e.g., Claude
+  Code hooks) to emit SessionMoments and trigger FsSnapshots.
+  Shell‑level hooks are out of scope. **SC25 commit `737edbf93`
+  promoted the SC11 stub into real per-agent hook scripts that
+  POST `SessionMoment` events to the in-VM recorder UDS**;
+  per-agent hook directories + `ah-emit-session-moment` helper
+  now back a working SessionMoment emission path. Recorder-side
+  `/v1/session-moments` ingestion endpoint is the remaining piece
+  (AHR Event Fusion follow-up).
+- Credential bridges via env pass‑through and read‑only mounts;
+  no secrets in layers.
+
+3. Reference project devcontainer — **shipped (SC11 Commit 3 + Commit 5; flavor-aware in SC28 Commit 4, SHA `03816082d`)**
 
 - `devcontainer.json` consuming Agents Base via `build.dockerfile` + `AGENTS_BASE_IMAGE` arg; named volumes for npm/yarn/pnpm/pip/go-build/go-mod (plus the pre-existing nix-store + cargo cache); `postCreateCommand` calls `ah-devshell-warmup` (single source of truth shared with the in-container bootstrap stage).
 - `.devcontainer/ah-healthcheck` implementing the health contract with `--json` output (Commit 5). Probes nix + flakes, devshell, task-runner (just/make), git, disk free space, and an optional `ah` check. Exit codes: 0 (passed), 1 (failed), 2 (misconfiguration).
 - Layer-3 recipe at `.ah/devcontainer-recipe.toml` (sibling to `.ah/vm-recipe.toml`); `ah vm build` auto-detects the right one by host platform (Tart on macOS, devcontainer on Linux), with `--recipe PATH` override.
+- **SC28**: `.devcontainer/Dockerfile` now accepts `--build-arg BASE_FLAVOR={nixos,ubuntu,hybrid}` (default `nixos`) to flip between the SC28 Family A / Family B / SC11 hybrid Layer-2.5 chains in one step. A sibling recipe `.ah/devcontainer-recipe-ubuntu.toml` carries `flavor = "ubuntu"` pre-set for operators that prefer a dedicated file.
 - Layer-4 starting-point materialization via `ah vm starting-point [--clean | --dirty] [--ref REF]` (Commit 4); driven by `scripts/dev-vm/stages/agent-harbor-starting-point.sh` and tagged `<recipe>-startingpoint-<sha>` (or `<recipe>-startingpoint-<sha>-dirty` in dirty mode).
 
 4. AH CLI integration — **shipped (SC11 Commit 5; `ah health --caches` shipped in SC25)**
