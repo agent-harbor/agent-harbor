@@ -2,6 +2,8 @@
 
 This document captures how Agent Harbor implements the Agent Client Protocol (ACP) when acting as a **server** or as an **ACP-aware client**. It consolidates requirements from `ACP.server.status.md`, `ACP.client.status.md`, `ACP.extensions.md`, and the sandbox / FS snapshot specs to describe the expected end-to-end behavior going forward.
 
+> **SC32 note**: as of the SC32 _Unified-RunningAgent-Trait_ campaign, the hybrid ACP server is being expressed in terms of the [`RunningAgent`](RunningAgent.md) trait. The legacy `AcpAgentHandle` API is still live and the contracts in this document are unchanged; the trait is an additive layer that lets clients address ACP sessions, PTY sessions, and remote-VM sessions through one Rust surface. See `RunningAgent.md` for the trait, the capability matrix, and the new `POST /sessions/{id}/input | /model | /permissions/{req_id}` endpoints.
+
 ---
 
 ## Roles and Transports
