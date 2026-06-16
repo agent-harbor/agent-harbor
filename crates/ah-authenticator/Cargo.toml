@@ -1,0 +1,50 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-authenticator"
+description = "Authenticator services for the automation API (M10): the pluggable AuthenticatorService trait with Human-attention, TOTP (RFC 6238), and WebAuthn implementations, plus policy selection and mandatory audit on every 2FA-secret decryption."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Envelope encryption + the zeroizing SymmetricKey: 2FA seeds are sealed exactly
+# like every other vault secret, in a separate stricter-tier collection.
+ah-vault-crypto = { workspace = true }
+
+# Reuse the existing requestHumanAttention bridge + NotificationRouter for the
+# human-attention authenticator (kind: two_factor, structured response_schema).
+ah-notification-routing = { workspace = true }
+
+# Async trait surface for AuthenticatorService::satisfy.
+async-trait = { workspace = true }
+
+# RFC 6238 / RFC 4226: HOTP is HMAC-SHA1 (default) over the moving factor;
+# RFC 6238 §1.2 also permits SHA-256 / SHA-512.
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = { workspace = true }
+
+# Base32 decoding of the otpauth/key-uri seed (RFC 4648, no padding) and
+# base64url encoding of WebAuthn assertion fields.
+data-encoding = "2"
+
+# Memory hygiene for decrypted seed bytes.
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
+
+# Provenance + audit metadata.
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+# Structured audit rows + the human response_schema.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+# Error handling.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

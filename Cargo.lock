@@ -861,6 +861,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-authenticator"
+version = "0.2.0"
+dependencies = [
+ "ah-notification-routing",
+ "ah-vault-crypto",
+ "async-trait",
+ "chrono",
+ "data-encoding",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-automation-pacing"
 version = "0.2.0"
 dependencies = [
