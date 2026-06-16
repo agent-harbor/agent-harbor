@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ah_bench  # noqa: E402
+
+
+class InterposeStatusTests(unittest.TestCase):
+    def test_interpose_status_matches_expected_running_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            status = {
+                "state": "running",
+                "healthy": True,
+                "repo_root": str(repo),
+            }
+
+            self.assertTrue(ah_bench._interpose_status_matches_repo(status, repo))
+
+    def test_interpose_status_rejects_stale_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            stale = repo / "stale"
+            status = {
+                "state": "running",
+                "healthy": True,
+                "repo_root": str(stale),
+            }
+
+            self.assertFalse(ah_bench._interpose_status_matches_repo(status, repo))
+
+    def test_interpose_status_rejects_unhealthy_or_not_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            self.assertFalse(
+                ah_bench._interpose_status_matches_repo(
+                    {"state": "running", "healthy": False, "repo_root": str(repo)},
+                    repo,
+                )
+            )
+            self.assertFalse(
+                ah_bench._interpose_status_matches_repo(
+                    {"state": "not_ready", "healthy": True, "repo_root": str(repo)},
+                    repo,
+                )
+            )
+
+    def test_parse_interpose_status_requires_json_object(self) -> None:
+        self.assertEqual(
+            ah_bench._parse_interpose_status('{"state":"running"}'),
+            {"state": "running"},
+        )
+        self.assertIsNone(ah_bench._parse_interpose_status("not json"))
+        self.assertIsNone(ah_bench._parse_interpose_status("[]"))
+
+    def test_interpose_backstore_root_is_optional_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backstore = Path(tmp) / "backstore"
+            status = {"backstore_root": str(backstore)}
+
+            self.assertEqual(
+                ah_bench._interpose_backstore_root(status),
+                backstore.resolve(),
+            )
+            self.assertIsNone(ah_bench._interpose_backstore_root({}))
+            self.assertIsNone(ah_bench._interpose_backstore_root(None))
+
+    def test_interpose_status_is_unmounted(self) -> None:
+        self.assertTrue(ah_bench._interpose_status_is_unmounted(None))
+        self.assertTrue(
+            ah_bench._interpose_status_is_unmounted(
+                {"state": "unmounted", "socket_path": ""}
+            )
+        )
+        self.assertFalse(
+            ah_bench._interpose_status_is_unmounted(
+                {"state": "running", "socket_path": "/tmp/agentfs.sock"}
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

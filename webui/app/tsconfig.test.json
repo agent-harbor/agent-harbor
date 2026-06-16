@@ -27,7 +27,9 @@
     "paths": {
       "~/*": ["./src/*"],
       "@agent-harbor/rest-client": ["../../js-libs/rest-client/src/index.ts"],
-      "@agent-harbor/platform/*": ["../../platform/*"]
+      "@agent-harbor/platform/*": ["../../platform/*"],
+      "@agent-harbor/webui-shared": ["../shared/src/index.ts"],
+      "@agent-harbor/webui-shared/*": ["../shared/src/*"]
     }
   },
   "include": [

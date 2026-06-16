@@ -188,6 +188,7 @@ export declare class ApiClient {
      */
     listSessions(params?: {
         status?: string;
+        tenantId?: string;
         projectId?: string;
         taskId?: string;
         page?: number;

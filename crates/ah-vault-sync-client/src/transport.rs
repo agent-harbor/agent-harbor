@@ -136,6 +136,12 @@ impl VaultSyncTransport {
     pub fn bearer(&self) -> &str {
         &self.bearer
     }
+
+    /// The configured tenant id, if any (used by the SSE subscriber to send the
+    /// same `X-Tenant-Id` header the object endpoints receive).
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
 }
 
 /// Turn a non-success response into a [`SyncError::Server`] with a best-effort

@@ -247,6 +247,16 @@ unsafe fn set_errno(val: c_int) {
     unsafe { *libc::__errno_location() = val };
 }
 
+/// Clear errno after a daemon-synthesized success.
+///
+/// Native syscalls are allowed to leave errno unchanged on success, but the
+/// shim can perform many failed daemon probes before a later successful virtual
+/// lookup. Clearing here prevents that internal search state from leaking to
+/// callers that observe errno after the interposed operation reports success.
+unsafe fn clear_errno_after_interpose_success() {
+    unsafe { set_errno(0) };
+}
+
 /// Return the errno for invalid path arguments that libc rejects before filesystem lookup.
 ///
 /// POSIX path-based operations treat an empty pathname as no pathname, so the shim must
@@ -257,6 +267,19 @@ fn invalid_path_argument_errno(path: &CStr) -> Option<c_int> {
         Some(libc::ENOENT)
     } else {
         None
+    }
+}
+
+fn fstatat_allows_empty_path(flags: c_int) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        flags & libc::AT_EMPTY_PATH != 0
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = flags;
+        false
     }
 }
 
@@ -2384,6 +2407,37 @@ mod interpose {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn stat_data_to_libc_statx(stat_data: &StatData, mask: libc::c_uint) -> libc::statx {
+        fn timestamp(sec: u64, nsec: u32) -> libc::statx_timestamp {
+            let mut ts: libc::statx_timestamp = unsafe { std::mem::zeroed() };
+            ts.tv_sec = sec as i64;
+            ts.tv_nsec = nsec;
+            ts
+        }
+
+        let mut s: libc::statx = unsafe { std::mem::zeroed() };
+        s.stx_mask = mask | libc::STATX_BASIC_STATS;
+        s.stx_blksize = stat_data.st_blksize;
+        s.stx_nlink = stat_data.st_nlink;
+        s.stx_uid = stat_data.st_uid;
+        s.stx_gid = stat_data.st_gid;
+        s.stx_mode = stat_data.st_mode as u16;
+        s.stx_ino = stat_data.st_ino;
+        s.stx_size = stat_data.st_size;
+        s.stx_blocks = stat_data.st_blocks;
+        s.stx_attributes_mask = 0;
+        s.stx_atime = timestamp(stat_data.st_atime, stat_data.st_atime_nsec);
+        s.stx_ctime = timestamp(stat_data.st_ctime, stat_data.st_ctime_nsec);
+        s.stx_mtime = timestamp(stat_data.st_mtime, stat_data.st_mtime_nsec);
+        s
+    }
+
+    #[cfg(target_os = "linux")]
+    fn statx_flags_for_fstatat(flags: c_int) -> c_int {
+        flags & libc::AT_SYMLINK_NOFOLLOW
+    }
+
     /// Convert StatfsData to libc::statfs in a platform-aware way.
     fn statfs_data_to_libc_statfs(statfs_data: &StatfsData) -> libc::statfs {
         #[cfg(target_os = "macos")]
@@ -3841,6 +3895,10 @@ mod interpose {
         /// pointer was actually allocated by us (vs. an inherited DIR*
         /// from a process that ran before the shim loaded).
         magic: u64,
+        /// Kernel fd consumed by `fdopendir`, if this handle was built
+        /// from one. Keep it open until `closedir` so code that duplicates
+        /// `dirfd` internally can still resolve relative paths.
+        owned_fd: Option<c_int>,
         fscore_handle: u64,
         entries: Vec<DirEntry>,
         position: usize,
@@ -3856,9 +3914,10 @@ mod interpose {
     /// Wrap an FsCore directory handle in an owned [`AgentFsDirHandle`]
     /// and leak it as `*mut libc::DIR`. The matching `closedir` hook
     /// reclaims the allocation.
-    fn allocate_dir_handle(fscore_handle: u64) -> *mut libc::DIR {
+    fn allocate_dir_handle(fscore_handle: u64, owned_fd: Option<c_int>) -> *mut libc::DIR {
         let boxed = Box::new(AgentFsDirHandle {
             magic: AGENTFS_DIR_MAGIC,
+            owned_fd,
             fscore_handle,
             entries: Vec::new(),
             position: 0,
@@ -3895,6 +3954,167 @@ mod interpose {
         Some(r)
     }
 
+    fn path_component_has_glob_magic(component: &str) -> bool {
+        component.as_bytes().iter().any(|b| matches!(*b, b'*' | b'?' | b'['))
+    }
+
+    fn malloc_c_string(value: &str) -> Option<*mut c_char> {
+        let bytes = value.as_bytes();
+        let ptr = unsafe { libc::malloc(bytes.len() + 1) as *mut c_char };
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            *ptr.add(bytes.len()) = 0;
+        }
+        Some(ptr)
+    }
+
+    unsafe fn write_glob_results(
+        pglob: *mut libc::glob_t,
+        flags: c_int,
+        matches: &[String],
+    ) -> c_int {
+        let offset = if flags & libc::GLOB_DOOFFS != 0 {
+            unsafe { (*pglob).gl_offs }
+        } else {
+            0
+        };
+        let pointer_count = offset + matches.len() + 1;
+        let pathv = unsafe {
+            libc::calloc(pointer_count, std::mem::size_of::<*mut c_char>()) as *mut *mut c_char
+        };
+        if pathv.is_null() {
+            return libc::GLOB_NOSPACE;
+        }
+
+        for (index, matched_path) in matches.iter().enumerate() {
+            let Some(path_ptr) = malloc_c_string(matched_path) else {
+                for cleanup_index in 0..index {
+                    let existing = unsafe { *pathv.add(offset + cleanup_index) };
+                    if !existing.is_null() {
+                        unsafe { libc::free(existing.cast()) };
+                    }
+                }
+                unsafe { libc::free(pathv.cast()) };
+                return libc::GLOB_NOSPACE;
+            };
+            unsafe { *pathv.add(offset + index) = path_ptr };
+        }
+        unsafe {
+            (*pglob).gl_pathc = matches.len();
+            (*pglob).gl_pathv = pathv;
+            (*pglob).gl_flags = flags;
+        }
+        0
+    }
+
+    fn synthesize_glob_matches(pattern: &CStr, flags: c_int) -> Result<Vec<String>, c_int> {
+        if flags & libc::GLOB_APPEND != 0 {
+            return Err(libc::GLOB_NOMATCH);
+        }
+
+        let pattern_text = pattern.to_str().map_err(|_| libc::GLOB_NOMATCH)?;
+        let pattern_path = Path::new(pattern_text);
+        let leaf_pattern = pattern_path
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .ok_or(libc::GLOB_NOMATCH)?;
+        let parent = pattern_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_text = if parent.as_os_str().is_empty() {
+            "."
+        } else {
+            parent.to_str().ok_or(libc::GLOB_NOMATCH)?
+        };
+        if path_component_has_glob_magic(parent_text) {
+            return Err(libc::GLOB_NOMATCH);
+        }
+
+        let parent_cstr = CString::new(parent_text.as_bytes()).map_err(|_| libc::GLOB_NOMATCH)?;
+        let abs_parent = absolutize_path_for_daemon(parent_cstr.as_c_str());
+        let abs_parent_cstr =
+            CString::new(abs_parent.as_bytes()).map_err(|_| libc::GLOB_NOMATCH)?;
+        let leaf_cstr = CString::new(leaf_pattern.as_bytes()).map_err(|_| libc::GLOB_NOMATCH)?;
+
+        let handle =
+            send_dir_open_request(abs_parent_cstr.as_c_str()).map_err(|_| libc::GLOB_NOMATCH)?;
+        let entries = match send_dir_read_request(handle) {
+            Ok(entries) => entries,
+            Err(_) => {
+                let _ = send_dir_close_request(handle);
+                return Err(libc::GLOB_NOMATCH);
+            }
+        };
+        let _ = send_dir_close_request(handle);
+
+        let mut matches = Vec::new();
+        for entry in entries {
+            let Ok(name_cstr) = CString::new(entry.name.as_slice()) else {
+                continue;
+            };
+            let matched = unsafe { libc::fnmatch(leaf_cstr.as_ptr(), name_cstr.as_ptr(), 0) == 0 };
+            if !matched {
+                continue;
+            }
+            let name = name_cstr.to_string_lossy();
+            let matched_path = if parent_text == "." {
+                name.into_owned()
+            } else {
+                parent.join(name.as_ref()).to_string_lossy().into_owned()
+            };
+            matches.push(matched_path);
+        }
+
+        if flags & libc::GLOB_NOSORT == 0 {
+            matches.sort();
+        }
+
+        Ok(matches)
+    }
+
+    type GlobErrFunc = Option<extern "C" fn(*const c_char, c_int) -> c_int>;
+
+    /// Interposed glob function.
+    ///
+    /// glibc's `glob(3)` walks directories through libc-internal symbols, so
+    /// our public `opendir`/`readdir` hooks do not see those lookups. Nim's
+    /// `walkFiles` uses `glob`, including package discovery via
+    /// `walkFiles(d / "*.nimble")`; synthesize simple basename-pattern matches
+    /// from AgentFS when native glob cannot see lower-layer entries.
+    stackable_hooks::hook! {
+        unsafe fn glob(
+            pattern: *const c_char,
+            flags: c_int,
+            errfunc: GlobErrFunc,
+            pglob: *mut libc::glob_t
+        ) -> c_int => my_glob {
+            let native = stackable_hooks::call_next!(pattern, flags, errfunc, pglob);
+            if native != libc::GLOB_NOMATCH || pattern.is_null() || pglob.is_null() {
+                return native;
+            }
+
+            let pattern_cstr = unsafe { CStr::from_ptr(pattern) };
+            log_message(&format!(
+                "interposing glob({}, {:#x}) after native GLOB_NOMATCH",
+                pattern_cstr.to_string_lossy(),
+                flags
+            ));
+
+            match synthesize_glob_matches(pattern_cstr, flags) {
+                Ok(matches) if !matches.is_empty() => {
+                    let rc = unsafe { write_glob_results(pglob, flags, &matches) };
+                    if rc == 0 {
+                        log_message(&format!("glob synthesized {} AgentFS match(es)", matches.len()));
+                        unsafe { clear_errno_after_interpose_success() };
+                    }
+                    rc
+                }
+                Ok(_) | Err(_) => native,
+            }
+        }
+    }
+
     /// Interposed opendir function
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
@@ -3926,7 +4146,7 @@ mod interpose {
             match send_dir_open_request(abs_cpath.as_c_str()) {
                 Ok(fscore_handle) => {
                     log_message(&format!("FsCore returned directory handle {}", fscore_handle));
-                    let dir_ptr = allocate_dir_handle(fscore_handle);
+                    let dir_ptr = allocate_dir_handle(fscore_handle, None);
                     log_message(&format!(
                         "returning AgentFsDirHandle for FsCore handle {} at {:?}",
                         fscore_handle, dir_ptr
@@ -3972,9 +4192,7 @@ mod interpose {
                     match send_dir_open_request(&c_path) {
                         Ok(fscore_handle) => {
                             log_message(&format!("fdopendir({}) got FsCore directory handle {}", fd, fscore_handle));
-                            // Remove the FD from tracking since fdopendir takes ownership of it
-                            with_dirfd_mapping(|mapping| { mapping.remove_path(fd); });
-                            allocate_dir_handle(fscore_handle)
+                            allocate_dir_handle(fscore_handle, Some(fd))
                         }
                         Err(err) => {
                             log_message(&format!("fdopendir({}) dir_open failed: {} - failing with errno (no fallback)", fd, err));
@@ -4229,8 +4447,8 @@ mod interpose {
             // dir_handle_from_ptr's magic check distinguishes inherited
             // DIR* from the wrapper struct `opendir` builds — pass
             // those straight through to the real `closedir`.
-            let fscore_handle = match unsafe { dir_handle_from_ptr(dirp) } {
-                Some(d) => d.fscore_handle,
+            let (fscore_handle, owned_fd) = match unsafe { dir_handle_from_ptr(dirp) } {
+                Some(d) => (d.fscore_handle, d.owned_fd),
                 None => {
                     log_message(&format!(
                         "closedir({:?}) - not an AgentFS DIR handle, calling next hook",
@@ -4256,6 +4474,28 @@ mod interpose {
                     -1
                 }
             };
+            let dir_close_errno = if close_rc < 0 {
+                unsafe { get_errno() }
+            } else {
+                0
+            };
+
+            let fd_close_rc = if let Some(fd) = owned_fd {
+                with_dirfd_mapping(|mapping| {
+                    mapping.remove_path(fd);
+                    log_message(&format!("removed fd {} from tracking after closedir", fd));
+                });
+                FD_HANDLE_MAP.lock().unwrap().remove(&fd);
+                let rc = stackable_hooks::call_real!(close, fd);
+                if rc < 0 {
+                    log_message(&format!("closedir failed to close owned fd {}", fd));
+                } else {
+                    log_message(&format!("closedir closed owned fd {}", fd));
+                }
+                rc
+            } else {
+                0
+            };
 
             // Drop the wrapper allocation regardless of close_rc.
             // Leaking it would keep the entry cache around forever and
@@ -4263,7 +4503,14 @@ mod interpose {
             // — we already told the kernel-side caller that the dir is
             // closed.
             unsafe { drop(Box::from_raw(dirp as *mut AgentFsDirHandle)) };
-            close_rc
+            if close_rc < 0 {
+                unsafe { set_errno(dir_close_errno) };
+                close_rc
+            } else if fd_close_rc < 0 {
+                -1
+            } else {
+                0
+            }
         }
     }
 
@@ -4282,6 +4529,129 @@ mod interpose {
             || p.starts_with("/run/booted-system/")
             || p.starts_with("/etc/static/")
             || p == "/etc/resolv.conf"
+    }
+
+    fn normalize_interpose_realpath(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+                std::path::Component::RootDir => normalized.push(Path::new("/")),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    let _ = normalized.pop();
+                }
+                std::path::Component::Normal(part) => normalized.push(part),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            normalized
+        }
+    }
+
+    unsafe fn copy_realpath_result(resolved: &CString, resolved_path: *mut c_char) -> *mut c_char {
+        let bytes = resolved.as_bytes_with_nul();
+        let destination = if resolved_path.is_null() {
+            unsafe { libc::malloc(bytes.len()) as *mut c_char }
+        } else {
+            resolved_path
+        };
+        if destination.is_null() {
+            unsafe { set_errno(libc::ENOMEM) };
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(resolved.as_ptr(), destination, bytes.len());
+        }
+        destination
+    }
+
+    /// Interposed realpath function.
+    ///
+    /// Native realpath only sees the interpose backstore mount. Lower-layer
+    /// AgentFS files may be visible to daemon-mediated stat/open while absent
+    /// from that backstore, which breaks resolvers such as Nim's
+    /// `expandFilename`. Try libc first for exact host behavior, then synthesize
+    /// a daemon-validated absolute path for virtual lower entries.
+    stackable_hooks::hook! {
+        unsafe fn realpath(path: *const c_char, resolved_path: *mut c_char) -> *mut c_char => my_realpath {
+            if path.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("realpath: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return std::ptr::null_mut();
+            }
+
+            let path_text = c_path.to_string_lossy();
+            log_message(&format!("interposing realpath({})", path_text));
+
+            if is_system_passthrough_path(&path_text) {
+                log_message(&format!(
+                    "fast-path: realpath({}) routed to libc (kernel/system path)",
+                    path_text
+                ));
+                return stackable_hooks::call_next!(path, resolved_path);
+            }
+
+            let native = stackable_hooks::call_next!(path, resolved_path);
+            if !native.is_null() {
+                return native;
+            }
+            let native_errno = unsafe { get_errno() };
+            if native_errno != libc::ENOENT && native_errno != libc::ENOTDIR {
+                return std::ptr::null_mut();
+            }
+
+            let absolute = absolutize_path_for_daemon(c_path);
+            let absolute_cstr = match CString::new(absolute.as_str()) {
+                Ok(path) => path,
+                Err(_) => {
+                    unsafe { set_errno(libc::EINVAL) };
+                    return std::ptr::null_mut();
+                }
+            };
+
+            match send_stat_request_typed(absolute_cstr.as_c_str()) {
+                Ok(_) => {
+                    let normalized = normalize_interpose_realpath(Path::new(&absolute));
+                    let resolved = match CString::new(normalized.to_string_lossy().as_bytes()) {
+                        Ok(path) => path,
+                        Err(_) => {
+                            unsafe { set_errno(libc::EINVAL) };
+                            return std::ptr::null_mut();
+                        }
+                    };
+                    let result = unsafe { copy_realpath_result(&resolved, resolved_path) };
+                    if !result.is_null() {
+                        log_message(&format!(
+                            "realpath synthesized daemon-visible path {}",
+                            resolved.to_string_lossy()
+                        ));
+                        unsafe { clear_errno_after_interpose_success() };
+                    }
+                    result
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    unsafe { set_errno(native_errno) };
+                    std::ptr::null_mut()
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    std::ptr::null_mut()
+                }
+                Err(_) => {
+                    unsafe { set_errno(libc::EIO) };
+                    std::ptr::null_mut()
+                }
+            }
+        }
     }
 
     /// Interposed readlink function
@@ -4703,6 +5073,117 @@ mod interpose {
         })?
     }
 
+    fn valid_access_mode(mode: c_int) -> bool {
+        mode & !(libc::R_OK | libc::W_OK | libc::X_OK) == 0
+    }
+
+    fn current_groups_contain(gid: gid_t) -> bool {
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count <= 0 {
+            return false;
+        }
+
+        let mut groups = vec![0 as gid_t; count as usize];
+        let actual = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if actual <= 0 {
+            return false;
+        }
+        groups.truncate(actual as usize);
+        groups.into_iter().any(|group| group == gid)
+    }
+
+    fn access_bits_for_identity(stat: &StatData, uid: uid_t, gid: gid_t) -> c_int {
+        if uid == stat.st_uid as uid_t {
+            ((stat.st_mode >> 6) & 0o7) as c_int
+        } else if gid == stat.st_gid as gid_t || current_groups_contain(stat.st_gid as gid_t) {
+            ((stat.st_mode >> 3) & 0o7) as c_int
+        } else {
+            (stat.st_mode & 0o7) as c_int
+        }
+    }
+
+    fn access_is_allowed(stat: &StatData, mode: c_int, use_effective_ids: bool) -> bool {
+        if mode == libc::F_OK {
+            return true;
+        }
+
+        let uid = if use_effective_ids {
+            unsafe { libc::geteuid() }
+        } else {
+            unsafe { libc::getuid() }
+        };
+        let gid = if use_effective_ids {
+            unsafe { libc::getegid() }
+        } else {
+            unsafe { libc::getgid() }
+        };
+
+        // Match Linux access(2) root semantics closely enough for interpose
+        // workloads: read/write are allowed by DAC override, but execute
+        // still requires at least one execute bit on regular files.
+        if uid == 0 {
+            return (mode & libc::X_OK) == 0 || (stat.st_mode & 0o111) != 0;
+        }
+
+        let allowed = access_bits_for_identity(stat, uid, gid);
+        if (mode & libc::R_OK) != 0 && (allowed & 0o4) == 0 {
+            return false;
+        }
+        if (mode & libc::W_OK) != 0 && (allowed & 0o2) == 0 {
+            return false;
+        }
+        if (mode & libc::X_OK) != 0 && (allowed & 0o1) == 0 {
+            return false;
+        }
+        true
+    }
+
+    fn finish_access_check(
+        stat_result: Result<StatData, InterposeError>,
+        mode: c_int,
+        use_effective_ids: bool,
+        syscall_name: &str,
+    ) -> c_int {
+        match stat_result {
+            Ok(stat) => {
+                if access_is_allowed(&stat, mode, use_effective_ids) {
+                    log_message(&format!("{syscall_name} succeeded"));
+                    unsafe { clear_errno_after_interpose_success() };
+                    0
+                } else {
+                    log_message(&format!("{syscall_name} denied by mode bits"));
+                    unsafe { set_errno(libc::EACCES) };
+                    -1
+                }
+            }
+            Err(InterposeError::DaemonError(err)) => {
+                log_message(&format!("{syscall_name} failed (daemon error): {err}"));
+                unsafe { set_errno(daemon_error_to_errno(&err)) };
+                -1
+            }
+            Err(InterposeError::InheritedFd(_)) => {
+                log_message(&format!(
+                    "{syscall_name} failed: unexpected InheritedFd error for path operation"
+                ));
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+            Err(InterposeError::ConnectionFailed(err)) => {
+                log_message(&format!(
+                    "{syscall_name} failed (connection): {err} - failing with EIO"
+                ));
+                unsafe { set_errno(libc::EIO) };
+                -1
+            }
+            Err(InterposeError::NeverConnected(_)) => {
+                // Caller must provide the native fallback because access(2)
+                // and faccessat(2) have different argument lists.
+                unsafe { set_errno(0) };
+                -2
+            }
+        }
+    }
+
     /// Send chown request to change file owner and group
     fn send_chown_request(path: &CStr, uid: uid_t, gid: gid_t) -> Result<(), String> {
         let path_str = absolutize_path_for_daemon(path);
@@ -5033,12 +5514,105 @@ mod interpose {
 
     /// Interposed stat function
     stackable_hooks::hook! {
+        unsafe fn access(path: *const c_char, mode: c_int) -> c_int => my_access {
+            if path.is_null() {
+                unsafe { set_errno(libc::EFAULT) };
+                return -1;
+            }
+            if !valid_access_mode(mode) {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
+            log_message(&format!(
+                "interposing access({}, {:#x})",
+                c_path.to_string_lossy(),
+                mode
+            ));
+
+            let result = finish_access_check(
+                send_stat_request_typed(c_path),
+                mode,
+                false,
+                "access",
+            );
+            if result == -2 {
+                log_message("access: socket not configured, falling back to native syscall");
+                stackable_hooks::call_next!(path, mode)
+            } else {
+                result
+            }
+        }
+    }
+
+    stackable_hooks::hook! {
+        unsafe fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int => my_faccessat {
+            if path.is_null() {
+                unsafe { set_errno(libc::EFAULT) };
+                return -1;
+            }
+            if !valid_access_mode(mode) {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            let supported_flags = libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW;
+            if flags & !supported_flags != 0 {
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
+            log_message(&format!(
+                "interposing faccessat({}, {}, {:#x}, {:#x})",
+                dirfd,
+                c_path.to_string_lossy(),
+                mode,
+                flags
+            ));
+
+            let stat_flags = flags & libc::AT_SYMLINK_NOFOLLOW;
+            let stat_result = send_fstatat_request(dirfd, c_path, stat_flags)
+                .map_err(InterposeError::DaemonError);
+            let result = finish_access_check(
+                stat_result,
+                mode,
+                (flags & libc::AT_EACCESS) != 0,
+                "faccessat",
+            );
+            if result == -2 {
+                log_message("faccessat: socket not configured, falling back to native syscall");
+                stackable_hooks::call_next!(dirfd, path, mode, flags)
+            } else {
+                result
+            }
+        }
+    }
+
+    /// Interposed stat function
+    stackable_hooks::hook! {
         unsafe fn stat(path: *const c_char, buf: *mut libc::stat) -> c_int => my_stat {
             if path.is_null() || buf.is_null() {
                 return -1;
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("stat: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
             log_message(&format!("interposing stat({})", c_path.to_string_lossy()));
 
             match send_stat_request_typed(c_path) {
@@ -5048,6 +5622,7 @@ mod interpose {
 
                     unsafe { *buf = libc_stat };
                     log_message("stat succeeded");
+                    unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5088,6 +5663,11 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("lstat: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
             log_message(&format!("interposing lstat({})", c_path.to_string_lossy()));
 
             match send_lstat_request_typed(c_path) {
@@ -5097,6 +5677,7 @@ mod interpose {
 
                     unsafe { *buf = libc_stat };
                     log_message("lstat succeeded");
+                    unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5158,6 +5739,7 @@ mod interpose {
 
                     unsafe { *buf = libc_stat };
                     log_message(&format!("fstat succeeded for fd {}", fd));
+                    unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5197,6 +5779,13 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                if !fstatat_allows_empty_path(flags) {
+                    log_message("fstatat: empty path argument, failing before daemon forwarding");
+                    unsafe { set_errno(errno) };
+                    return -1;
+                }
+            }
             log_message(&format!("interposing fstatat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
 
             match send_fstatat_request(dirfd, c_path, flags) {
@@ -5206,6 +5795,7 @@ mod interpose {
 
                     unsafe { *buf = libc_stat };
                     log_message("fstatat succeeded");
+                    unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
                 Err(err) => {
@@ -5213,6 +5803,50 @@ mod interpose {
                     log_message(&format!("fstatat failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
                     unsafe { set_errno(errno) };
+                    -1
+                }
+            }
+        }
+    }
+
+    /// Interposed Linux statx.
+    ///
+    /// GNU coreutils increasingly calls `statx` directly for pathname
+    /// metadata. Without this hook, tools such as `ls` bypass the daemon and
+    /// report ENOENT for lower-layer paths whose AgentFS view has been
+    /// virtualized into the interpose backstore.
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: libc::c_uint, buf: *mut libc::statx) -> c_int => my_statx {
+            if path.is_null() || buf.is_null() {
+                unsafe { set_errno(libc::EFAULT) };
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if c_path.to_bytes().is_empty() && flags & libc::AT_EMPTY_PATH == 0 {
+                unsafe { set_errno(libc::ENOENT) };
+                return -1;
+            }
+
+            log_message(&format!(
+                "interposing statx({}, {}, {:#x}, {:#x})",
+                dirfd,
+                c_path.to_string_lossy(),
+                flags,
+                mask
+            ));
+
+            match send_fstatat_request(dirfd, c_path, statx_flags_for_fstatat(flags)) {
+                Ok(stat_data) => {
+                    unsafe { *buf = stat_data_to_libc_statx(&stat_data, mask) };
+                    log_message("statx succeeded");
+                    unsafe { clear_errno_after_interpose_success() };
+                    0
+                }
+                Err(err) => {
+                    log_message(&format!("statx failed: {} - failing with errno (no fallback)", err));
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
             }
@@ -5247,6 +5881,11 @@ mod interpose {
                 return -1;
             }
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("stat64: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
             log_message(&format!("interposing stat64({})", c_path.to_string_lossy()));
             match send_stat_request_typed(c_path) {
                 Ok(stat_data) => {
@@ -5254,6 +5893,7 @@ mod interpose {
                     // SAFETY: libc::stat and libc::stat64 are layout-identical
                     // on x86_64 Linux (same size, same field order).
                     unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5283,11 +5923,17 @@ mod interpose {
                 return -1;
             }
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("lstat64: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
             log_message(&format!("interposing lstat64({})", c_path.to_string_lossy()));
             match send_lstat_request_typed(c_path) {
                 Ok(stat_data) => {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
                     unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5329,6 +5975,7 @@ mod interpose {
                     };
                     let libc_stat = stat_data_to_libc_stat(&stat_data, Some(real_size));
                     unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5357,11 +6004,19 @@ mod interpose {
                 return -1;
             }
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                if !fstatat_allows_empty_path(flags) {
+                    log_message("fstatat64: empty path argument, failing before daemon forwarding");
+                    unsafe { set_errno(errno) };
+                    return -1;
+                }
+            }
             log_message(&format!("interposing fstatat64({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
             match send_fstatat_request(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
                     unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(err) => {
@@ -5388,10 +6043,16 @@ mod interpose {
                 return -1;
             }
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("__xstat: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
             log_message(&format!("interposing __xstat({}, {})", version, c_path.to_string_lossy()));
             match send_stat_request_typed(c_path) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5415,10 +6076,16 @@ mod interpose {
                 return -1;
             }
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("__lxstat: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
             log_message(&format!("interposing __lxstat({}, {})", version, c_path.to_string_lossy()));
             match send_lstat_request_typed(c_path) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(InterposeError::DaemonError(err)) => {
@@ -5445,6 +6112,7 @@ mod interpose {
             match send_fstat_request_typed(fd) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(InterposeError::InheritedFd(_)) => {
@@ -5471,10 +6139,18 @@ mod interpose {
                 return -1;
             }
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                if !fstatat_allows_empty_path(flags) {
+                    log_message("__fxstatat: empty path argument, failing before daemon forwarding");
+                    unsafe { set_errno(errno) };
+                    return -1;
+                }
+            }
             log_message(&format!("interposing __fxstatat({}, {}, {}, {:#x})", version, dirfd, c_path.to_string_lossy(), flags));
             match send_fstatat_request(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    unsafe { clear_errno_after_interpose_success() };
                     0
                 }
                 Err(err) => {
@@ -6991,6 +7667,29 @@ mod interpose {
                     log_message(&format!("duplicated fd {} -> {} with dup3", oldfd, newfd));
                 });
                 dup_fd_handle(oldfd, newfd);
+            }
+            result
+        }
+    }
+
+    /// Interposed fcntl function (for F_DUPFD fd tracking).
+    ///
+    /// Directory walkers such as GNU find duplicate directory fds through
+    /// `fcntl(F_DUPFD*)` before issuing relative `fstatat` calls. Preserve the
+    /// AgentFS dirfd mapping for those duplicates just like `dup(2)`.
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn fcntl(fd: c_int, cmd: c_int, arg: libc::c_ulong) -> c_int => my_fcntl_fd_tracking {
+            let result = stackable_hooks::call_next!(fd, cmd, arg);
+            if result >= 0 && (cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC) {
+                with_dirfd_mapping(|mapping| {
+                    mapping.dup_fd(fd, result);
+                    log_message(&format!(
+                        "duplicated fd {} -> {} with fcntl({})",
+                        fd, result, cmd
+                    ));
+                });
+                dup_fd_handle(fd, result);
             }
             result
         }

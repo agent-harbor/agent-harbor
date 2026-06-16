@@ -44,11 +44,11 @@ export interface ScheduledTasksDetailClient {
 // =============================================================================
 
 export interface ScheduledTaskDetailState {
-  task?: ScheduledTaskDto;
+  task: ScheduledTaskDto | undefined;
   runs: ScheduledTaskRunDto[];
   loading: boolean;
   runsLoading: boolean;
-  error?: string;
+  error: string | undefined;
   /** Set of run ids currently being cancelled. */
   pendingRunActions: Set<string>;
 }
@@ -71,15 +71,17 @@ export interface ScheduledTaskDetailVMConfig {
 
 export class ScheduledTaskDetailVM {
   private state: ScheduledTaskDetailState = {
+    task: undefined,
     runs: [],
     loading: false,
     runsLoading: false,
+    error: undefined,
     pendingRunActions: new Set<string>(),
   };
   private readonly subscribers = new Set<ScheduledTaskDetailSubscriber>();
   private readonly client: ScheduledTasksDetailClient;
   private readonly taskId: string;
-  private readonly runsParams?: ListRunsParams;
+  private readonly runsParams: ListRunsParams | undefined;
   private readonly confirmDelete: (task: ScheduledTaskDto) => boolean | Promise<boolean>;
 
   constructor(config: ScheduledTaskDetailVMConfig) {

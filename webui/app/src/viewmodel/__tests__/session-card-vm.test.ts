@@ -168,6 +168,11 @@ describe('SessionCard ViewModel Tests', () => {
       expect(truncatePrompt('')).toBe('');
     });
 
+    it('test_prompt_missing: handles missing prompt text', () => {
+      expect(truncatePrompt(undefined)).toBe('');
+      expect(truncatePrompt(null)).toBe('');
+    });
+
     it('test_prompt_custom_max: respects custom max length', () => {
       const prompt = 'Hello World, this is a test prompt';
       expect(truncatePrompt(prompt, 10)).toBe('Hello Worl...');
@@ -548,6 +553,19 @@ describe('SessionCard ViewModel Tests', () => {
       );
       expect(vm.truncatedPrompt).toBe('');
       expect(vm.prompt).toBe('');
+    });
+
+    it('test_edge_missing_prompt: handles REST sessions without prompt text', () => {
+      const { prompt: _prompt, ...sessionWithoutPrompt } = createTestSession();
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: sessionWithoutPrompt as Session,
+        }),
+      );
+      expect(vm.prompt).toBe('');
+      expect(vm.truncatedPrompt).toBe('');
+      expect(vm.viewProps.prompt).toBe('');
+      expect(vm.viewProps.truncatedPrompt).toBe('');
     });
 
     // Note: Status display mapping (status → icons/colors) is now a View-layer

@@ -992,7 +992,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                                         "Connecting to existing AgentFS daemon via daemon interpose status"
                                     );
                                     match runtime::AgentFsHarness::connect_to_socket(&socket, repo, None) {
-                                        Ok(h) => return Some(h),
+                                        Ok(h) => {
+                                            h.set_backstore_root_from_bytes(&status.backstore_root);
+                                            return Some(h);
+                                        }
                                         Err(e) => {
                                             tracing::warn!(
                                                 socket = %socket.display(),
@@ -4559,6 +4562,16 @@ mod runtime {
         /// Mode Critical Requirements" for the isolation contract).
         pub fn backstore_root(&self) -> Option<PathBuf> {
             self.inner.backstore_root.lock().ok().and_then(|g| g.clone())
+        }
+
+        pub fn set_backstore_root_from_bytes(&self, raw: &[u8]) {
+            if raw.is_empty() {
+                return;
+            }
+            let backstore = PathBuf::from(String::from_utf8_lossy(raw).into_owned());
+            if let Ok(mut guard) = self.inner.backstore_root.lock() {
+                *guard = Some(backstore);
+            }
         }
 
         #[allow(dead_code)]

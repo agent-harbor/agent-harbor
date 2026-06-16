@@ -21,6 +21,11 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 import { resolveElectronExecutable } from '../helpers/electron-path';
 import { spawnMockServer, type MockServer } from '../helpers/mock-server';
+import {
+  closeElectronApp,
+  ELECTRON_LAUNCH_TIMEOUT_MS,
+  ELECTRON_TEST_TIMEOUT_MS,
+} from '../helpers/electron-lifecycle';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +36,8 @@ const ciChromiumArgs = process.env.CI
   : [];
 
 let mockServer: MockServer;
+
+test.setTimeout(ELECTRON_TEST_TIMEOUT_MS);
 
 // Helper to create isolated test environment
 function createTestDataDir(): string {
@@ -52,7 +59,7 @@ async function launchElectronApp(
   const app = await electron.launch({
     executablePath: electronExecutable,
     args: [appPath, userDataArg, ...ciChromiumArgs],
-    timeout: 60000,
+    timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
     env: {
       ...process.env,
       AH_HOME: dataDir,
@@ -126,7 +133,7 @@ test.describe('Onboarding Wizard', () => {
       });
       await expect(wizardWindow.locator('text=Get Started')).toBeVisible();
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       // Cleanup
       fs.rmSync(testDir, { recursive: true, force: true });
@@ -238,7 +245,7 @@ test.describe('Onboarding Wizard', () => {
       // For now, just verify we can navigate through the wizard steps
       console.log('[TEST] Wizard flow test completed successfully');
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
@@ -293,7 +300,7 @@ test.describe('Onboarding Wizard', () => {
       );
 
       // Close app without completing
-      await app.close();
+      await closeElectronApp(app);
 
       // Second launch: wizard should resume at the same step
       ({ app } = await launchElectronApp(testDir));
@@ -308,7 +315,7 @@ test.describe('Onboarding Wizard', () => {
         { timeout: 10000 },
       );
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
@@ -364,7 +371,7 @@ version = "0.1.0"
       // Main window should be shown
       await expect(page.locator('#app')).toBeVisible({ timeout: 3000 });
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
@@ -419,7 +426,7 @@ version = "0.1.0"
       // For now, verify wizard doesn't auto-open when config exists
       expect(true).toBe(true);
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
@@ -461,7 +468,7 @@ version = "0.1.0"
         expect(hasAgentSetup || hasFskitSetup).toBe(true);
       }
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
@@ -520,7 +527,7 @@ version = "0.1.0"
       const continueButton = page.locator('button:has-text("Continue")');
       await expect(continueButton).toBeDisabled({ timeout: 5000 });
 
-      await app.close();
+      await closeElectronApp(app);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }

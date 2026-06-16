@@ -68,7 +68,7 @@ export interface SchedulingState {
   /** ISO-8601 UTC timestamps for the upcoming wall-clock fires. */
   previewNextFires: string[];
   /** Human-readable error string, populated when =previewStatus === 'error'=. */
-  previewError?: string;
+  previewError: string | undefined;
 }
 
 // =============================================================================

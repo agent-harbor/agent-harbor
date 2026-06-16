@@ -257,10 +257,10 @@ mod tests {
     #[test]
     fn capabilities_presets_are_distinct() {
         assert_ne!(AgentCapabilities::ACP, AgentCapabilities::PTY);
-        assert!(AgentCapabilities::ACP.set_model);
-        assert!(!AgentCapabilities::PTY.set_model);
-        assert!(AgentCapabilities::PTY.raw_terminal_input);
-        assert!(!AgentCapabilities::ACP.raw_terminal_input);
+        const { assert!(AgentCapabilities::ACP.set_model) };
+        const { assert!(!AgentCapabilities::PTY.set_model) };
+        const { assert!(AgentCapabilities::PTY.raw_terminal_input) };
+        const { assert!(!AgentCapabilities::ACP.raw_terminal_input) };
     }
 
     #[test]

@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Cygwin Binary Rebasing for the AgentFS WinFsp Overlay
 
-**Status:** Provisional. This document describes a *workaround* needed
+**Status:** Provisional. This document describes a _workaround_ needed
 on Windows hosts that run benchmarks or production agents under Cygwin
 or MSYS2 bash inside the AgentFS WinFsp overlay sandbox. A permanent
 fix is tracked in [[AgentFS-WinFsp-Adapter]] under the per-process DOS
@@ -33,10 +33,10 @@ work runs.
 
 Cygwin and MSYS2 emulate POSIX `fork()` on top of Win32's
 `CreateProcessW` by **replaying the parent's address space in the
-child**. The parent first creates the child as a *suspended* process,
+child**. The parent first creates the child as a _suspended_ process,
 opens a named section object backed by the parent's data segments,
 and the child's Cygwin runtime (`msys-2.0.dll`) maps each section at
-the *same virtual address* it had in the parent — heap, stack, BSS,
+the _same virtual address_ it had in the parent — heap, stack, BSS,
 TLS, and every loaded DLL.
 
 This is only sound if every DLL the parent loaded can also load at
@@ -79,8 +79,8 @@ the range WinFsp uses for its kernel-side allocations.
 
 Concretely, on a stock Git-for-Windows 2.54 install:
 
-| Before                              | After (typical)                     |
-| ----------------------------------- | ----------------------------------- |
+| Before                                | After (typical)                       |
+| ------------------------------------- | ------------------------------------- |
 | `msys-2.0.dll` @ `0x0000000210040000` | `msys-2.0.dll` @ `0x00000004D0000000` |
 
 After rebaseall the loader can map `msys-2.0.dll` at its preferred
@@ -105,12 +105,12 @@ just winfsp-rebase-check
 
 Both wrappers live under `scripts/`:
 
-* `scripts/winfsp-rebaseall.bat` — kills leftover Cygwin processes,
+- `scripts/winfsp-rebaseall.bat` — kills leftover Cygwin processes,
   invokes `/usr/bin/rebaseall -v` through `dash.exe` (the rebase
   driver requires a non-Cygwin parent shell), and prints the
   before/after ImageBase. Returns non-zero with a diagnostic if any
   Cygwin process is still alive.
-* `scripts/winfsp-rebase-check.sh` — reads the PE optional-header
+- `scripts/winfsp-rebase-check.sh` — reads the PE optional-header
   `ImageBase` of the active `msys-2.0.dll` directly with `od` (no
   dependency on `/usr/bin/rebase`) and compares it to the documented
   Cygwin factory range `[0x180040000, 0x2F0000000]`. Exits 0 if the
@@ -124,12 +124,12 @@ failing WinFsp bench.
 
 ## Relationship to the broader AgentFS spec
 
-This document describes a *host-OS-level* fix. AgentFS's design intent
+This document describes a _host-OS-level_ fix. AgentFS's design intent
 (see [[AgentFS-Per-process-FS-mounts]] and [[AgentFS-WinFsp-Adapter]])
 is that the sandbox creates a per-process DOS device map redirecting
 the workspace's original drive letter to the overlay, so the launched
 process — including bash and its forked children — sees the workspace
-at the *same path it had outside the sandbox* and never knowingly
+at the _same path it had outside the sandbox_ and never knowingly
 operates against `C:\Users\…\AppData\…\agentfs\branches\…\`.
 
 Once the per-process DOS device map is implemented, the typical bash
@@ -137,26 +137,26 @@ process tree no longer issues file I/O directly through the
 WinFsp-mount path: it issues I/O against the substituted drive letter,
 which the kernel redirects to the same volume via Object-Manager
 symbolic links. Whether that fully eliminates the WinFsp / Cygwin
-ImageBase collision for *all* call paths is an open question; until
+ImageBase collision for _all_ call paths is an open question; until
 the device-map work lands and we measure, rebasing remains the
 correct mitigation for any developer running bench / agent workloads
 against the WinFsp overlay.
 
 In other words:
 
-* **Today (provisional):** `rebaseall` is required on every Windows
+- **Today (provisional):** `rebaseall` is required on every Windows
   developer host that runs Cygwin/MSYS2 bash inside the WinFsp
   overlay. The `just winfsp-rebase-check` recipe gates the bench
   pre-flight; if it fails, the bench harness should refuse to run
   the WinFsp configuration with a clear error message.
-* **After per-process DOS device map:** revisit whether the collision
+- **After per-process DOS device map:** revisit whether the collision
   still occurs at all. If it does, keep `rebaseall` as a permanent
   prereq; if it doesn't, retire this document.
 
 ## See also
 
-* [[AgentFS-WinFsp-Adapter]] — the host that mounts the overlay.
-* [[AgentFS-Per-process-FS-mounts]] — the long-term design that
+- [[AgentFS-WinFsp-Adapter]] — the host that mounts the overlay.
+- [[AgentFS-Per-process-FS-mounts]] — the long-term design that
   makes this workaround obsolete in the common case.
-* [Cygwin docs: `rebaseall`](https://cygwin.com/cygwin-ug-net/setup-net.html#setup-rebaseall)
-* [Cygwin docs: `fork()` implementation](https://cygwin.com/cygwin-ug-net/highlights.html)
+- [Cygwin docs: `rebaseall`](https://cygwin.com/cygwin-ug-net/setup-net.html#setup-rebaseall)
+- [Cygwin docs: `fork()` implementation](https://cygwin.com/cygwin-ug-net/highlights.html)

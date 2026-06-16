@@ -165,12 +165,16 @@ if [ ! -d "$csources_dir/.git" ]; then
   # commit checked out, same remote configured.  Tracked in the
   # M3+ milestones doc as "git clone HEAD-materialisation".
   mkdir -p "$csources_dir"
-  (
-    cd "$csources_dir" || exit 1
-    git init -q
-    git remote add origin "$csources_url"
-  )
 fi
+(
+  cd "$csources_dir" || exit 1
+  git init -q
+  if git remote get-url origin >/dev/null 2>&1; then
+    git remote set-url origin "$csources_url"
+  else
+    git remote add origin "$csources_url"
+  fi
+)
 
 # Fetch the pinned commit directly; fall back to fetching the named
 # branch (and then unshallow) so that older git servers that refuse

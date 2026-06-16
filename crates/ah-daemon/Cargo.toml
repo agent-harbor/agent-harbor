@@ -18,6 +18,9 @@ ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
+# Background vault credential sync (M14): the daemon drives `run_interval` /
+# `sync_once` on a config-driven timer for an enrolled, logged-in host.
+ah-vault-sync-client = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
@@ -45,6 +48,8 @@ tokio = { workspace = true, features = [
   "macros",
   "time",
   "net",
+  # Virtual/paused time for the deterministic periodic-sync test.
+  "test-util",
 ] }
 
 [target.'cfg(unix)'.dependencies]

@@ -116,8 +116,8 @@ Internally this executes the M2 → M3 → M4 → M5 → M6 chain end-to-end:
    for each present-on-host row.
 5. **M4 — Agent invocation.** The composed remote shell command is
    `chmod +x /tmp/ah-vm-cred-bootstrap && /tmp/ah-vm-cred-bootstrap
- && AH_DAEMON_URL=http://127.0.0.1:<port> exec ah agent start --agent
- claude-code --prompt 'create a file at /tmp/hello.txt …'`. The
+&& AH_DAEMON_URL=http://127.0.0.1:<port> exec ah agent start --agent
+claude-code --prompt 'create a file at /tmp/hello.txt …'`. The
    in-VM `ah` reads the standard ah-agents per-session HOME from the
    mounted source paths the bootstrap script symlinked into place.
 

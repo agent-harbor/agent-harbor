@@ -35,7 +35,9 @@
 
 #![cfg(unix)]
 
+use std::io::Write as _;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_cli::server::in_vm_local_services::InVmLocalServices;
@@ -91,13 +93,34 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
+fn create_test_log(test_name: &str) -> (PathBuf, std::fs::File) {
+    let dir = PathBuf::from("target/test-logs/ah-cli");
+    std::fs::create_dir_all(&dir).expect("create SC8 test log directory");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time should be after Unix epoch")
+        .as_nanos();
+    let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+    let mut file = std::fs::File::create(&path).expect("create SC8 test log");
+    writeln!(file, "test_name={test_name}").expect("write SC8 test log header");
+    writeln!(file, "pid={}", std::process::id()).expect("write SC8 test log pid");
+    (path, file)
+}
+
+fn test_log_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sc8_in_vm_local_services_uploads_recording_to_host() {
+    let (log_path, mut log) = create_test_log("sc8_in_vm_local_services_uploads_recording_to_host");
     let tmp = tempfile::tempdir().expect("tmp");
     let recordings_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).unwrap();
+    writeln!(log, "recordings_dir={}", recordings_dir.display()).expect("write SC8 test log");
 
     let (base_url, db, server_handle) = spawn_recording_server(&recordings_dir).await;
+    writeln!(log, "base_url={base_url}").expect("write SC8 test log");
 
     // ---- Pre-register a session row (vm-sessions/launch's SC8 step). ----
     let session_id = "vm-session-sc8-test";
@@ -130,6 +153,7 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
     // The in-VM service derives its session id from vm_id
     // (`vm-session-sc8-test`), which matches what we pre-registered.
     let result = svc.execute_agent(req).await.expect("execute_agent ok");
+    writeln!(log, "execute_agent_result={result:?}").expect("write SC8 test log");
     assert_eq!(
         result.exit_code, 0,
         "agent should exit 0; stdout summary: {:?}",
@@ -162,6 +186,7 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
     // `recording/append` POST and the writer's flush of the in-memory
     // buffer.
     let server_ahr_path = recordings_dir.join(session_id).join("events.ahr");
+    writeln!(log, "server_ahr_path={}", server_ahr_path.display()).expect("write SC8 test log");
     let mut last_size = 0u64;
     for _ in 0..50 {
         if server_ahr_path.exists() {
@@ -175,17 +200,24 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
     if !server_ahr_path.exists() || last_size == 0 {
         // Dump diagnostic information before failing so future runs can
         // see what landed on disk even when the assertion blows up.
-        eprintln!("SC8 diagnostic dump for failed test:");
-        eprintln!("  expected: {}", server_ahr_path.display());
-        eprintln!("  recordings_dir: {}", recordings_dir.display());
+        writeln!(log, "SC8 diagnostic dump for failed test:").expect("write SC8 test log");
+        writeln!(log, "  expected: {}", server_ahr_path.display()).expect("write SC8 test log");
+        writeln!(log, "  recordings_dir: {}", recordings_dir.display())
+            .expect("write SC8 test log");
         if let Ok(entries) = std::fs::read_dir(&recordings_dir) {
             for entry in entries.flatten() {
-                eprintln!("    entry: {}", entry.path().display());
+                writeln!(log, "    entry: {}", entry.path().display()).expect("write SC8 test log");
                 if let Ok(sub) = std::fs::read_dir(entry.path()) {
                     for sub_entry in sub.flatten() {
                         let size =
                             std::fs::metadata(sub_entry.path()).map(|m| m.len()).unwrap_or(0);
-                        eprintln!("      sub: {} ({} bytes)", sub_entry.path().display(), size);
+                        writeln!(
+                            log,
+                            "      sub: {} ({} bytes)",
+                            sub_entry.path().display(),
+                            size
+                        )
+                        .expect("write SC8 test log");
                     }
                 }
             }
@@ -193,12 +225,16 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
     }
     assert!(
         server_ahr_path.exists(),
-        "host's events.ahr should exist at {}",
-        server_ahr_path.display()
+        "host's events.ahr should exist at {}; diagnostic log: {} ({} bytes)",
+        server_ahr_path.display(),
+        log_path.display(),
+        test_log_size(&log_path)
     );
     assert!(
         last_size > 0,
-        "host's events.ahr should contain at least one block of records"
+        "host's events.ahr should contain at least one block of records; diagnostic log: {} ({} bytes)",
+        log_path.display(),
+        test_log_size(&log_path)
     );
 
     // SC8 evidence dump — when AH_DEMO_PERSIST_DIR is set, copy the
@@ -224,13 +260,20 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
                 let _ = std::fs::copy(candidate, format!("{dir}/events.local.ahr"));
             }
         }
-        eprintln!("SC8 evidence persisted to {dir}");
-        eprintln!("  host events.ahr size = {} bytes", last_size);
-        eprintln!("  host expected path   = {}", server_ahr_path.display());
-        eprintln!(
+        writeln!(log, "SC8 evidence persisted to {dir}").expect("write SC8 test log");
+        writeln!(log, "  host events.ahr size = {} bytes", last_size).expect("write SC8 test log");
+        writeln!(
+            log,
+            "  host expected path   = {}",
+            server_ahr_path.display()
+        )
+        .expect("write SC8 test log");
+        writeln!(
+            log,
             "  execute_agent stdout = {:?}",
             result.stdout.lines().next().unwrap_or("")
-        );
+        )
+        .expect("write SC8 test log");
     }
 
     server_handle.abort();

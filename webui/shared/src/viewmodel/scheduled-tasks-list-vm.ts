@@ -51,7 +51,7 @@ export interface ScheduledTasksListClient {
 export interface ScheduledTasksListState {
   items: ScheduledTaskDto[];
   loading: boolean;
-  error?: string;
+  error: string | undefined;
   /** Set of row ids currently being acted upon (per-row spinner). */
   pendingActions: Set<string>;
 }
@@ -90,11 +90,12 @@ export class ScheduledTasksListVM {
   private state: ScheduledTasksListState = {
     items: [],
     loading: false,
+    error: undefined,
     pendingActions: new Set<string>(),
   };
   private readonly subscribers = new Set<ScheduledTasksListSubscriber>();
   private readonly client: ScheduledTasksListClient;
-  private readonly listParams?: ListScheduledTasksParams;
+  private readonly listParams: ListScheduledTasksParams | undefined;
   private readonly confirmDelete: (row: ScheduledTaskDto) => boolean | Promise<boolean>;
 
   constructor(config: ScheduledTasksListVMConfig) {

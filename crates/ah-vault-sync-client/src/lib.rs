@@ -27,8 +27,9 @@
 //! - [`conflict`] — last-writer-wins resolution keyed to
 //!   `last_refresh` → `expiresAt`/`expires_at` → mtime, the same freshness
 //!   semantics `ah-credentials` applies (study/reuse, do not fork).
-//! - [`sse`] — the SSE invalidation subscriber (with a documented poll fallback
-//!   when the platform SSE endpoint is absent).
+//! - [`sse`] — the SSE invalidation subscriber + [`subscribe_and_pull`] driver
+//!   that turns each platform invalidation into a `pull`, reconnecting with
+//!   backoff when the stream drops (M14).
 //! - [`interval`] — a reusable background-sync interval driver for the daemon.
 //!
 //! See `specs/Public/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
@@ -50,5 +51,5 @@ pub use conflict::{Candidate, Winner, resolve};
 pub use error::{Result, SyncError};
 pub use interval::run_interval;
 pub use objectkind::WireObject;
-pub use sse::{Invalidation, InvalidationStream};
+pub use sse::{Invalidation, InvalidationStream, subscribe_and_pull};
 pub use transport::{PutOutcome, VaultSyncTransport};

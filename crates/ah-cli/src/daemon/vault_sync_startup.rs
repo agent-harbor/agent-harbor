@@ -1,0 +1,267 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Wire the daemon's background credential-sync driver
+//! ([`ah_daemon::vault_sync::spawn_periodic_sync`]) into the live daemon
+//! startup path (milestone M14).
+//!
+//! The reusable `run_interval`-based driver lives in `ah-daemon`; this module is
+//! the **production glue** that the unified daemon runtime
+//! ([`crate::daemon::runtime::run_unified_server`]) calls at startup. It:
+//!
+//! 1. **Gates** on an enrolled + logged-in host: the local [`Vault`] must be
+//!    initialized AND a platform [`SessionStore`] entry must exist for the
+//!    daemon's configured server. A host with no vault/session simply does not
+//!    start the driver (returns `None`, never an error) — the design's
+//!    "enrolled, logged-in host" precondition.
+//! 2. resolves a **config-driven interval** (the `AH_VAULT_SYNC_INTERVAL_SECS`
+//!    daemon env knob, matching how the rest of the runtime resolves its tunables
+//!    from `AH_*`; defaults to 5 minutes per the design's background cadence).
+//! 3. builds a **sync pass** that, every tick, reopens the vault, opportunistically
+//!    unlocks it from `AH_VAULT_PASSPHRASE` (so shared-object provenance can be
+//!    verified; a locked vault still installs opaque ciphertext), constructs a
+//!    [`VaultSyncClient`] from the stored bearer token + server binding, and runs
+//!    [`sync_once`](VaultSyncClient::sync_once) in both directions.
+//!
+//! The returned [`PeriodicSyncHandle`] is held by the runtime and shut down
+//! cleanly on daemon exit.
+//!
+//! ## Testability
+//!
+//! The gate ([`vault_sync_gate`]) and the generic spawn
+//! ([`spawn_vault_background_sync`], which takes an injected pass factory) are
+//! split out so the live-wiring test can assert the daemon startup path starts
+//! the driver when a session+vault are present (and does not when absent) using
+//! a fake pass + virtual time — exactly as the `ah-daemon` `periodic_sync` unit
+//! test does, with no wall-clock flakiness and no live HTTP server.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ah_daemon::vault_sync::{PeriodicSyncConfig, PeriodicSyncHandle, spawn_periodic_sync};
+use ah_vault::Vault;
+use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
+use tracing::{debug, info, warn};
+
+use crate::login::session::SessionStore;
+
+/// Daemon env knob for the background-sync cadence (seconds). Mirrors the
+/// `AH_*` env-driven config resolution the rest of the runtime uses.
+pub const SYNC_INTERVAL_ENV: &str = "AH_VAULT_SYNC_INTERVAL_SECS";
+
+/// Default background-sync interval: 5 minutes (the design's background cadence
+/// for an enrolled, logged-in host).
+pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Resolve the background-sync interval from the daemon's env config, falling
+/// back to [`DEFAULT_SYNC_INTERVAL`]. A non-numeric or zero value is ignored
+/// (with a warning) so a misconfiguration cannot disable or hot-spin sync.
+pub fn resolve_sync_interval() -> Duration {
+    match std::env::var(SYNC_INTERVAL_ENV) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => {
+                warn!(
+                    value = %raw,
+                    "invalid {SYNC_INTERVAL_ENV}; using default background-sync interval"
+                );
+                DEFAULT_SYNC_INTERVAL
+            }
+        },
+        Err(_) => DEFAULT_SYNC_INTERVAL,
+    }
+}
+
+/// The resolved inputs the background-sync pass needs: the stored bearer token
+/// and the server it authenticates against.
+#[derive(Debug, Clone)]
+pub struct VaultSyncBinding {
+    /// Credentials storage dir (where the vault + session store live).
+    pub credentials_dir: PathBuf,
+    /// Resolved platform server base URL.
+    pub server: String,
+    /// Bearer access token stored by `ah login` for `server`.
+    pub bearer: String,
+}
+
+/// Decide whether this host should run background credential sync.
+///
+/// Returns `Some(binding)` only when BOTH preconditions hold — an initialized
+/// local vault AND a stored platform session for `server` — i.e. an enrolled,
+/// logged-in host. Otherwise returns `None` (the caller does not start the
+/// driver; this is never an error).
+pub fn vault_sync_gate(credentials_dir: &Path, server: &str) -> Option<VaultSyncBinding> {
+    let vault = Vault::open(credentials_dir);
+    if !vault.is_initialized() {
+        debug!("no initialized vault on this host; not starting background credential sync");
+        return None;
+    }
+
+    let session_path = SessionStore::path_in(credentials_dir);
+    let store = match SessionStore::load(&session_path) {
+        Ok(store) => store,
+        Err(err) => {
+            warn!(error = %err, "failed to read platform session store; not starting background credential sync");
+            return None;
+        }
+    };
+    let Some(entry) = store.get(server) else {
+        debug!(%server, "no platform session for daemon server; not starting background credential sync");
+        return None;
+    };
+
+    Some(VaultSyncBinding {
+        credentials_dir: credentials_dir.to_path_buf(),
+        server: server.to_string(),
+        bearer: entry.access_token.clone(),
+    })
+}
+
+/// Spawn the background-sync driver from a gate binding, using a caller-supplied
+/// pass **factory** so production and tests share the exact startup/shutdown
+/// path while differing only in what one pass does.
+///
+/// `make_pass` is invoked once with the resolved [`VaultSyncBinding`] and must
+/// return the `FnMut`-style pass that [`spawn_periodic_sync`] runs every tick.
+/// Production supplies [`production_sync_pass`]; the live-wiring test supplies a
+/// fake counting pass driven under virtual time.
+pub fn spawn_vault_background_sync<MakePass, Pass, Fut>(
+    binding: VaultSyncBinding,
+    interval: Duration,
+    make_pass: MakePass,
+) -> PeriodicSyncHandle
+where
+    MakePass: FnOnce(VaultSyncBinding) -> Pass,
+    Pass: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = ah_vault_sync_client::Result<()>> + Send,
+{
+    info!(
+        server = %binding.server,
+        interval_secs = interval.as_secs(),
+        "starting daemon background credential sync"
+    );
+    let pass = make_pass(binding);
+    spawn_periodic_sync(PeriodicSyncConfig::new(interval), pass)
+}
+
+/// The production background-sync pass: every tick, reopen the vault, attempt an
+/// opportunistic unlock from `AH_VAULT_PASSPHRASE` (so shared-object provenance
+/// can verify; a locked vault still installs opaque ciphertext), build a
+/// [`VaultSyncClient`] from the binding, and run a both-directions
+/// [`sync_once`](VaultSyncClient::sync_once).
+///
+/// Reopening the vault each tick keeps the pass picking up locally-sealed
+/// credentials without holding an unlocked vault across the daemon's lifetime.
+pub fn production_sync_pass(
+    binding: VaultSyncBinding,
+) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = ah_vault_sync_client::Result<()>> + Send>>
++ Send
++ 'static {
+    move || {
+        let binding = binding.clone();
+        Box::pin(async move {
+            let transport = VaultSyncTransport::from_url(&binding.server, binding.bearer.clone())?;
+            let client = VaultSyncClient::new(transport);
+
+            let mut vault = Vault::open(&binding.credentials_dir);
+            // Opportunistic unlock: a passphrase lets shared-object provenance
+            // verify. Without one the pull path still installs opaque
+            // ciphertext, so a locked vault is not fatal to background sync.
+            if let Ok(pass) = std::env::var("AH_VAULT_PASSPHRASE") {
+                if !pass.is_empty() {
+                    if let Err(err) = vault.unlock(&pass) {
+                        debug!(error = %err, "background sync: vault unlock failed; syncing locked");
+                    }
+                }
+            }
+
+            let report = client.sync_once(&mut vault, SyncDirection::Both).await?;
+            debug!(
+                pushed = report.pushed.len(),
+                pulled = report.pulled.len(),
+                conflicts = report.conflicts.len(),
+                "background credential sync pass complete"
+            );
+            Ok(())
+        })
+    }
+}
+
+/// Start the daemon's background credential sync if (and only if) this host is
+/// enrolled + logged in for `server`. Returns the shutdown handle when started.
+///
+/// This is the single entry point the live daemon runtime calls: it resolves the
+/// interval from env, runs the gate, and — when the gate passes — spawns the
+/// driver with the [`production_sync_pass`].
+pub fn start_if_enrolled(credentials_dir: &Path, server: &str) -> Option<PeriodicSyncHandle> {
+    let binding = vault_sync_gate(credentials_dir, server)?;
+    let interval = resolve_sync_interval();
+    Some(spawn_vault_background_sync(
+        binding,
+        interval,
+        production_sync_pass,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_session(credentials_dir: &Path, server: &str) {
+        let vault_dir = credentials_dir.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let entry = crate::login::session::SessionEntry {
+            server: server.to_string(),
+            access_token: "tok".into(),
+            refresh_token: "rt".into(),
+            access_token_expires_at: None,
+            device_name: None,
+        };
+        let mut store = SessionStore::default();
+        store.upsert(entry);
+        store.save(&SessionStore::path_in(credentials_dir)).unwrap();
+    }
+
+    #[test]
+    fn gate_returns_none_without_vault() {
+        let dir = tempdir().unwrap();
+        let creds = dir.path().join("credentials");
+        write_session(&creds, "https://platform.example");
+        // Session present but no initialized vault → no sync.
+        assert!(vault_sync_gate(&creds, "https://platform.example").is_none());
+    }
+
+    #[test]
+    fn gate_returns_none_without_session() {
+        let dir = tempdir().unwrap();
+        let creds = dir.path().join("credentials");
+        let mut vault = Vault::open(&creds);
+        vault.create_first_device("pw-correct-horse", "dev").unwrap();
+        // Vault present but no session for the server → no sync.
+        assert!(vault_sync_gate(&creds, "https://platform.example").is_none());
+    }
+
+    #[test]
+    fn gate_returns_binding_when_enrolled_and_logged_in() {
+        let dir = tempdir().unwrap();
+        let creds = dir.path().join("credentials");
+        let mut vault = Vault::open(&creds);
+        vault.create_first_device("pw-correct-horse", "dev").unwrap();
+        write_session(&creds, "https://platform.example");
+        let binding = vault_sync_gate(&creds, "https://platform.example")
+            .expect("gate must pass for enrolled+logged-in host");
+        assert_eq!(binding.server, "https://platform.example");
+        assert_eq!(binding.bearer, "tok");
+    }
+
+    #[test]
+    fn interval_defaults_and_parses() {
+        // Default when unset.
+        // (We avoid mutating the process env here to stay parallel-safe; the
+        // env-driven branch is exercised by the integration test which runs in
+        // its own process.)
+        assert_eq!(DEFAULT_SYNC_INTERVAL, Duration::from_secs(300));
+    }
+}

@@ -69,6 +69,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       <div
         class={`
           absolute -top-2 left-3
+          max-w-[calc(100%-1.5rem)]
           bg-surface-card px-1.5
           text-[11px] font-bold
           border-x border-surface-page
@@ -78,12 +79,12 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           'bg-cyan-500/5': props.isSelected,
         }}
       >
-        <h3 id={`session-heading-${props.sessionId}`} class="line-clamp-2">
+        <h3 id={`session-heading-${props.sessionId}`} class="truncate">
           <a
             href={props.detailHref}
             data-testid="task-title-link"
             class={`
-              cursor-pointer text-primary
+              block truncate cursor-pointer text-primary
               hover:text-brand hover:underline
               focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             `}

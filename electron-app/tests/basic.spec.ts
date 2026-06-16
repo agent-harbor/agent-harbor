@@ -9,6 +9,11 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveElectronExecutable } from './helpers/electron-path';
 import { spawnMockServer, type MockServer } from './helpers/mock-server';
+import {
+  closeElectronApp,
+  ELECTRON_LAUNCH_TIMEOUT_MS,
+  ELECTRON_TEST_TIMEOUT_MS,
+} from './helpers/electron-lifecycle';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -19,64 +24,70 @@ const ciChromiumArgs = process.env.CI
   : [];
 
 let mockServer: MockServer;
-let electronApp: ElectronApplication;
+let electronApp: ElectronApplication | undefined;
 let page: Page;
 const errors: string[] = [];
 const warnings: string[] = [];
 
+test.setTimeout(ELECTRON_TEST_TIMEOUT_MS);
+
 test.beforeAll(async () => {
-  console.log('Starting mock server...');
-  mockServer = await spawnMockServer();
-  console.log(`Mock server is ready on port ${mockServer.port}`);
+  try {
+    console.log('Starting mock server...');
+    mockServer = await spawnMockServer();
+    console.log(`Mock server is ready on port ${mockServer.port}`);
 
-  const electronExecutable = resolveElectronExecutable();
+    const electronExecutable = resolveElectronExecutable();
 
-  console.log('Launching Electron...');
-  console.log('  Executable:', electronExecutable);
+    console.log('Launching Electron...');
+    console.log('  Executable:', electronExecutable);
 
-  // Launch Electron app
-  // Native addon is copied to dist-electron/node_modules by copy-native-addon.sh script
-  // This allows Electron to find it without needing PnP resolution
-  electronApp = await electron.launch({
-    executablePath: electronExecutable,
-    args: [...ciChromiumArgs, join(__dirname, '../dist-electron/index.js')],
-    timeout: 60000,
-    env: {
-      ...process.env,
-      NODE_ENV: 'test',
-      // Point Electron to the mock server instead of trying to start ah webui subprocess
-      WEBUI_URL: mockServer.url,
-    },
-  });
+    // Native addon is copied to dist-electron/node_modules by copy-native-addon.sh script.
+    // This allows Electron to find it without needing PnP resolution.
+    electronApp = await electron.launch({
+      executablePath: electronExecutable,
+      args: [...ciChromiumArgs, join(__dirname, '../dist-electron/index.js')],
+      timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        WEBUI_URL: mockServer.url,
+      },
+    });
 
-  console.log('Electron launched, waiting for first window...');
-  // Wait for the first window
-  page = await electronApp.firstWindow();
-  console.log('Got first window!');
+    console.log('Electron launched, waiting for first window...');
+    page = await electronApp.firstWindow();
+    console.log('Got first window!');
 
-  // Set up error listeners BEFORE the page loads
-  page.on('pageerror', error => {
-    errors.push(`Page error: ${error.message}\n${error.stack}`);
-  });
+    page.on('pageerror', error => {
+      errors.push(`Page error: ${error.message}\n${error.stack}`);
+    });
 
-  page.on('console', msg => {
-    const text = msg.text();
-    const type = msg.type();
+    page.on('console', msg => {
+      const text = msg.text();
+      const type = msg.type();
 
-    if (type === 'error') {
-      errors.push(`Console error: ${text}`);
-    } else if (type === 'warning') {
-      warnings.push(`Console warning: ${text}`);
-    }
-  });
+      if (type === 'error') {
+        errors.push(`Console error: ${text}`);
+      } else if (type === 'warning') {
+        warnings.push(`Console warning: ${text}`);
+      }
+    });
 
-  // Wait for the app to be ready
-  await page.waitForLoadState('domcontentloaded');
+    await page.waitForLoadState('domcontentloaded');
+  } catch (error) {
+    await closeElectronApp(electronApp);
+    mockServer?.kill();
+    throw error;
+  }
 });
 
 test.afterAll(async () => {
-  if (electronApp) await electronApp.close();
-  if (mockServer) mockServer.kill();
+  try {
+    await closeElectronApp(electronApp);
+  } finally {
+    mockServer?.kill();
+  }
 });
 
 test('should launch electron app', async () => {

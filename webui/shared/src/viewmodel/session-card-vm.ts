@@ -49,16 +49,22 @@ const PROMPT_TRUNCATION_LENGTH = 60;
 
 /**
  * Truncates a prompt string to a maximum length, appending ellipsis if needed.
+ * Missing prompts are treated as empty text so partially populated REST/mock
+ * session rows cannot crash the task feed while data is still loading.
  *
  * @param prompt - The full prompt text
  * @param maxLength - Maximum character length before truncation (default: 60)
  * @returns The possibly-truncated prompt string
  */
-export const truncatePrompt = (prompt: string, maxLength = PROMPT_TRUNCATION_LENGTH): string => {
-  if (prompt.length > maxLength) {
-    return `${prompt.slice(0, maxLength)}...`;
+export const truncatePrompt = (
+  prompt: string | null | undefined,
+  maxLength = PROMPT_TRUNCATION_LENGTH,
+): string => {
+  const promptText = prompt ?? '';
+  if (promptText.length > maxLength) {
+    return `${promptText.slice(0, maxLength)}...`;
   }
-  return prompt;
+  return promptText;
 };
 
 /**
@@ -360,7 +366,7 @@ export class SessionCardVM {
 
   /** Full prompt text. */
   get prompt(): string {
-    return this.config.session.prompt;
+    return this.config.session.prompt ?? '';
   }
 
   /** Prompt text truncated for card display. */

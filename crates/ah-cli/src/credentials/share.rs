@@ -13,9 +13,11 @@
 //!
 //! - `ah credentials share <account> --team <team> [--refresher <member>]` —
 //!   default refresher is the sharer (this device's vault identity). A non-self
-//!   `--refresher` is only accepted when this build can resolve that member's
-//!   published Ed25519 key; otherwise it errors rather than silently weakening
-//!   the guarantee.
+//!   `--refresher` is resolved against the platform **team membership directory**
+//!   (M15): the CLI fetches that member's published Ed25519 key from
+//!   `GET /api/v1/vault/teams/{team}/members` and binds it to the designation. If
+//!   the member is not in the directory (or the key is malformed) it errors
+//!   rather than silently weakening the guarantee.
 //! - `ah credentials unshare <account> --team <team>` — removes the shared
 //!   object + its per-secret refresher override (the Team Key is untouched).
 
@@ -26,6 +28,9 @@ use anyhow::{Context, Result};
 use crossterm::style::Stylize;
 use serde_json::json;
 use std::io::Write;
+
+use crate::config::ConfigResult;
+use crate::login::session::SessionStore;
 
 /// Open the local vault, erroring out if no vault is enrolled on this host.
 fn open_vault(config: &CredentialsConfig) -> Result<ah_vault::Vault> {
@@ -62,23 +67,112 @@ fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
     Ok(pass)
 }
 
+/// A team member's published directory entry (M15), as returned by the platform
+/// `GET /api/v1/vault/teams/{team}/members` endpoint. Public keys only.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryMember {
+    member_id: String,
+    ed25519_public: String,
+    #[allow(dead_code)]
+    x25519_public: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DirectoryResponse {
+    members: Vec<DirectoryMember>,
+}
+
+/// Resolve a member's **published Ed25519 public key** from the platform team
+/// membership directory (M15).
+///
+/// Queries `GET /api/v1/vault/teams/{team}/members` against the platform server
+/// resolved the same way `ah login`/`ah credentials sync` resolve it, using the
+/// bearer token `ah login` stored for that server. Returns the 32-byte Ed25519
+/// public key for `member_id`, erroring clearly when the member is absent from
+/// the directory or its published key is malformed — never silently weakening
+/// the authorized-refresher guarantee by designating an unverifiable key.
+async fn resolve_refresher_key_from_directory(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    team: &str,
+    member_id: &str,
+    server_override: Option<&str>,
+) -> Result<[u8; 32]> {
+    let credentials_dir = credentials_config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+
+    // Resolve server + bearer exactly like `ah credentials sync`.
+    let server = crate::login::resolve_server(server_override, config)?;
+    let session_path = SessionStore::path_in(&credentials_dir);
+    let store = SessionStore::load(&session_path)?;
+    let entry = store.get(&server).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no platform session for {server}; run `ah login --server {server}` first \
+             (designating a non-self --refresher needs the member directory)"
+        )
+    })?;
+
+    let base = server.trim_end_matches('/');
+    let url = format!("{base}/api/v1/vault/teams/{team}/members");
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&url)
+        .header("authorization", format!("Bearer {}", entry.access_token))
+        .send()
+        .await
+        .with_context(|| format!("query team membership directory at {url}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "team membership directory query failed ({}): could not resolve --refresher '{member_id}' for team '{team}'",
+            resp.status()
+        );
+    }
+    let body: DirectoryResponse =
+        resp.json().await.context("parse team membership directory response")?;
+
+    let member = body.members.iter().find(|m| m.member_id == member_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "member '{member_id}' is not published in team '{team}'s directory; \
+             have them run `ah login` + publish their keys, or omit --refresher to use yourself"
+        )
+    })?;
+
+    let bytes = ah_vault::hex::decode(member.ed25519_public.trim()).map_err(|_| {
+        anyhow::anyhow!(
+            "member '{member_id}' has a malformed published Ed25519 key in the directory"
+        )
+    })?;
+    let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "member '{member_id}' published an Ed25519 key of the wrong length ({} bytes, expected 32)",
+            bytes.len()
+        )
+    })?;
+    Ok(key)
+}
+
 /// `ah credentials share <account> --team <team> [--refresher <member>]`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_share(
-    config: &CredentialsConfig,
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
     account: &str,
     team: &str,
     refresher: Option<&str>,
+    server: Option<&str>,
     passphrase: Option<String>,
     json: bool,
 ) -> Result<()> {
     // Resolve the account + read its stored credential payload bytes.
-    let registry = AccountRegistry::new(config.clone());
+    let registry = AccountRegistry::new(credentials_config.clone());
     registry.load().await?;
     let acct = registry
         .find_account(account)
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", account))?;
-    let value = read_account_credentials(config, &acct, passphrase.as_deref())
+    let value = read_account_credentials(credentials_config, &acct, passphrase.as_deref())
         .await
         .with_context(|| format!("read credentials for account '{}'", acct.name))?;
     let plaintext = serde_json::to_vec(&value).context("serialize credential payload")?;
@@ -87,7 +181,7 @@ pub async fn run_share(
 
     // Open + unlock the vault (signing needs the identity Ed25519 key; unwrapping
     // the Team Key needs the identity X25519 key).
-    let mut vault = open_vault(config)?;
+    let mut vault = open_vault(credentials_config)?;
     let pass = resolve_vault_passphrase(passphrase)?;
     vault.unlock(&pass).context("unlock vault")?;
 
@@ -97,29 +191,51 @@ pub async fn run_share(
         .unwrap_team_key_as_identity(team)
         .with_context(|| format!("unwrap Team Key for '{team}' (are you a member?)"))?;
 
-    // Resolve the authorized refresher. Default = the sharer (this vault), named
-    // by the member id matching this vault's identity on the team roster. A
-    // non-self refresher requires that member's published Ed25519 key, which this
-    // CLI build does not maintain a directory for — so we accept only the sharer
-    // to keep the cryptographic guarantee honest rather than designating an
-    // unverifiable key.
-    let sharer_ed25519 = vault.identity_ed25519_public()?;
+    // Resolve the authorized refresher + the Ed25519 key its signed versions are
+    // verified against. Default = the sharer (this vault), named by the member id
+    // matching this vault's identity on the team roster, bound to this vault's own
+    // published Ed25519 key. A non-self `--refresher` (M15) is resolved against
+    // the platform membership directory: we fetch that member's PUBLISHED Ed25519
+    // key and bind the designation to it, so members verify the refresher's signed
+    // versions against the correct key — never an unverifiable one.
     let my_id = vault
         .my_member_id(team)
         .with_context(|| format!("resolve your member id on team '{team}'"))?;
-    let designated_id = match refresher {
-        None => my_id.clone(),
-        Some(r) if r == my_id => my_id.clone(),
-        Some(other) => anyhow::bail!(
-            "this CLI build can only designate the sharer ('{my_id}') as the authorized \
-             refresher; designating member '{other}' needs their published Ed25519 key, \
-             which is not yet resolvable here. Omit --refresher to use yourself."
-        ),
+    let (designated_id, refresher_ed25519) = match refresher {
+        None => (my_id.clone(), vault.identity_ed25519_public()?),
+        Some(r) if r == my_id => (my_id.clone(), vault.identity_ed25519_public()?),
+        Some(other) => {
+            let key = resolve_refresher_key_from_directory(
+                config,
+                credentials_config,
+                team,
+                other,
+                server,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "resolve published Ed25519 key for --refresher '{other}' from the directory"
+                )
+            })?;
+            (other.to_string(), key)
+        }
     };
 
+    // Persist the designation FIRST (member id + the resolved published Ed25519
+    // key) so it is the key the object is signed for and verified against.
+    let id = ah_vault::object_id(&acct.name, agent);
+    vault
+        .set_team_secret_refresher(team, &id, &designated_id, refresher_ed25519)
+        .context("designate authorized refresher")?;
+
     // Seal the credential as a SIGNED shared object: DEK wrapped to the Team Key,
-    // tuple signed by the refresher's (our) Ed25519 identity key.
-    let id = vault
+    // tuple signed by THIS vault's Ed25519 identity key. NOTE: this device can
+    // only produce a valid signature when it IS the designated refresher — the
+    // signature is over the bytes members verify against the designated key. When
+    // designating a different member, this device cannot forge that member's
+    // signature; the member produces the signed version themselves on a refresh.
+    let _ = vault
         .seal_shared_credential_signed(
             team,
             &team_key,
@@ -129,12 +245,6 @@ pub async fn run_share(
             &designated_id,
         )
         .context("seal signed shared credential")?;
-
-    // Record the refresher designation so members can verify future refreshes
-    // against the authorized published key.
-    vault
-        .set_team_secret_refresher(team, &id, &designated_id, sharer_ed25519)
-        .context("designate authorized refresher")?;
 
     if json {
         println!(

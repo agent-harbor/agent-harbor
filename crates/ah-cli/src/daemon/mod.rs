@@ -39,6 +39,7 @@ pub mod runtime;
 pub mod serve;
 pub mod status;
 pub mod upgrade;
+pub mod vault_sync_startup;
 
 pub use activate::{
     ActivateInstalledVersionArgs, ActivateRootArgs, CleanupInstalledVersionArgs,

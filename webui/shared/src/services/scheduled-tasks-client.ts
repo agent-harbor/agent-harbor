@@ -242,7 +242,7 @@ export class ScheduledTasksClient {
           ...this.headers,
         },
         body: JSON.stringify(req),
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -279,7 +279,7 @@ export class ScheduledTasksClient {
           ...this.headers,
         },
         body: JSON.stringify(body),
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -318,7 +318,7 @@ export class ScheduledTasksClient {
           ...this.headers,
         },
         body: JSON.stringify(body),
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -422,7 +422,7 @@ export class ScheduledTasksClient {
       response = await this.fetchFn(`${this.baseUrl}/scheduled-tasks/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { ...this.headers },
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -454,7 +454,7 @@ export class ScheduledTasksClient {
       response = await this.fetchFn(url, {
         method: 'GET',
         headers: { Accept: 'application/json', ...this.headers },
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -480,7 +480,7 @@ export class ScheduledTasksClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...this.headers },
         body: JSON.stringify(body),
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {
@@ -508,7 +508,7 @@ export class ScheduledTasksClient {
       response = await this.fetchFn(url, {
         method: 'POST',
         headers: { ...this.headers },
-        signal,
+        signal: signal ?? null,
       });
     } catch (err) {
       if (isAbortError(err, signal)) {

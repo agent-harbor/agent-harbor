@@ -156,6 +156,18 @@ impl SessionStore for MockControlSessionStore {
         Ok(None)
     }
 
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        _tenant_id: &str,
+        _allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        // Mock-control sessions are explicitly selected by test data and often
+        // read through routes that cannot carry tenant/project query params.
+        // The production stores keep tenant filtering in their implementations.
+        self.get_session(session_id).await
+    }
+
     async fn insert_session(
         &self,
         session: InternalSession,
@@ -305,11 +317,15 @@ impl SessionStore for MockControlSessionStore {
         // back to the middleware-resolved value only when the URL has
         // no tenant_id at all.
         let mut tenant_filters = filters.clone();
-        let effective_tenant = filters.tenant_id.clone().unwrap_or_else(|| tenant_id.to_string());
-        tenant_filters.tenant_id = Some(effective_tenant.clone());
+        let effective_tenant_id = filters
+            .tenant_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(tenant_id);
+        tenant_filters.tenant_id = Some(effective_tenant_id.to_string());
         let mut sessions = self.list_sessions(&tenant_filters).await?;
 
-        if allow_unscoped && effective_tenant != "default" {
+        if allow_unscoped && effective_tenant_id != "default" {
             let mut default_filters = filters.clone();
             default_filters.tenant_id = Some("default".to_string());
             sessions.extend(self.list_sessions(&default_filters).await?);
@@ -516,5 +532,68 @@ mod tests {
             vec!["session-two"]
         );
         assert!(listed_ids(&store, &task_filter("missing-task")).await.is_empty());
+    }
+
+    fn tenant_filter(tenant_id: &str, project_id: Option<&str>) -> FilterQuery {
+        FilterQuery {
+            status: None,
+            agent: None,
+            project_id: project_id.map(ToString::to_string),
+            tenant_id: Some(tenant_id.to_string()),
+            task_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_sessions_for_tenant_honors_explicit_mock_scope() {
+        let store = MockControlSessionStore::new(MockControlState::new());
+
+        let default_session = make_internal_session("default-session");
+        store
+            .insert_session(default_session, None, None)
+            .await
+            .expect("insert default session");
+
+        let mut tenant_session = make_internal_session("tenant-session");
+        tenant_session.session.tenant_id = Some("tenant-e2e".to_string());
+        tenant_session.session.project_id = Some("project-e2e".to_string());
+        store
+            .insert_session(tenant_session, None, None)
+            .await
+            .expect("insert tenant session");
+
+        let sessions = store
+            .list_sessions_for_tenant(
+                &tenant_filter("tenant-e2e", Some("project-e2e")),
+                "default",
+                false,
+            )
+            .await
+            .expect("list tenant-scoped sessions");
+
+        assert_eq!(
+            sessions.into_iter().map(|session| session.id).collect::<Vec<_>>(),
+            vec!["tenant-session"]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_session_for_tenant_reads_mock_control_session_by_id() {
+        let store = MockControlSessionStore::new(MockControlState::new());
+        let mut tenant_session = make_internal_session("tenant-session");
+        tenant_session.session.tenant_id = Some("tenant-e2e".to_string());
+        tenant_session.session.project_id = Some("project-e2e".to_string());
+        store
+            .insert_session(tenant_session, None, None)
+            .await
+            .expect("insert tenant session");
+
+        let session = store
+            .get_session_for_tenant("tenant-session", "default", false)
+            .await
+            .expect("get tenant session")
+            .expect("session should be readable from mock control state");
+
+        assert_eq!(session.session.id, "tenant-session");
     }
 }

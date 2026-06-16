@@ -32,6 +32,15 @@ sha2 = { workspace = true }
 # base64url encoding of WebAuthn assertion fields.
 data-encoding = "2"
 
+# M16 production WebAuthn assertion signer: ES256 (COSE alg -7,
+# ECDSA-P256-SHA256) is the universal WebAuthn assertion algorithm. p256 (with
+# ecdsa + pkcs8) and sha2 are already in the workspace lockfile, so the
+# soft-token signer adds no heavy transitive deps (unlike
+# webauthn-authenticator-rs, which pulls OpenSSL + USB/HID transports).
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+# OsRng for soft-token credential key generation.
+rand_core = { version = "0.6", features = ["getrandom"] }
+
 # Memory hygiene for decrypted seed bytes.
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 

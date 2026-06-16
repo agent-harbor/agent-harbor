@@ -19,10 +19,10 @@ pushes (the tag is created in the mirror when the release lands there), builds
 `@agent-harbor/rest-client` is **org-scoped**, so the npm organization **`agent-harbor`**
 must exist and own the scope. Publishing requires one of two authentication methods:
 
-| Method | Secret(s) | Pros | Status |
-| ------ | --------- | ---- | ------ |
-| **Trusted Publishing (OIDC)** — *recommended* | none | No long-lived secret; short-lived per-run credential; provenance built in | GA since 2025-07-31 |
-| **Granular Access Token** (`NPM_TOKEN`) | `NPM_TOKEN` | Simple; matches the metacraft-labs convention (`NPM_TOKEN` + `environment: npm`) | Supported; classic tokens are being removed — use *granular* tokens only |
+| Method                                        | Secret(s)   | Pros                                                                             | Status                                                                   |
+| --------------------------------------------- | ----------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| **Trusted Publishing (OIDC)** — _recommended_ | none        | No long-lived secret; short-lived per-run credential; provenance built in        | GA since 2025-07-31                                                      |
+| **Granular Access Token** (`NPM_TOKEN`)       | `NPM_TOKEN` | Simple; matches the metacraft-labs convention (`NPM_TOKEN` + `environment: npm`) | Supported; classic tokens are being removed — use _granular_ tokens only |
 
 Both require the workflow to have `permissions: id-token: write` (already set) — OIDC
 uses it to authenticate, and `--provenance` uses it to sign the provenance attestation.
@@ -42,12 +42,12 @@ uses it to authenticate, and `--provenance` uses it to sign the provenance attes
 
 ## Prerequisites
 
-| Requirement | Notes |
-| ----------- | ----- |
-| An npm account | Use a **shared/role account** (e.g. `npm@agent-harbor.com`), not a personal one, as the org owner |
-| Authenticator app (TOTP) | npm now requires 2FA for publishing |
-| GitHub admin on `agent-harbor/agent-harbor-public` | To set the secret / environment |
-| Node ≥ 20 and npm ≥ 11.5.1 | Trusted publishing needs npm 11.5.1+ (Node 20 ships npm 10.x — upgrade in CI) |
+| Requirement                                        | Notes                                                                                             |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| An npm account                                     | Use a **shared/role account** (e.g. `npm@agent-harbor.com`), not a personal one, as the org owner |
+| Authenticator app (TOTP)                           | npm now requires 2FA for publishing                                                               |
+| GitHub admin on `agent-harbor/agent-harbor-public` | To set the secret / environment                                                                   |
+| Node ≥ 20 and npm ≥ 11.5.1                         | Trusted publishing needs npm 11.5.1+ (Node 20 ships npm 10.x — upgrade in CI)                     |
 
 ---
 
@@ -91,12 +91,12 @@ npm publish --access public      # approve the 2FA prompt
 
 On the package page → **Settings → Trusted Publisher → GitHub Actions**, enter:
 
-| Field | Value |
-| ----- | ----- |
-| Organization or user | `agent-harbor` |
-| Repository | `agent-harbor-public` |
-| Workflow filename | `publish-rest-client.yml` |
-| Environment | `npm` (optional but recommended; see below) |
+| Field                | Value                                       |
+| -------------------- | ------------------------------------------- |
+| Organization or user | `agent-harbor`                              |
+| Repository           | `agent-harbor-public`                       |
+| Workflow filename    | `publish-rest-client.yml`                   |
+| Environment          | `npm` (optional but recommended; see below) |
 
 ### Step 5 — Make the workflow OIDC-ready
 
@@ -128,18 +128,18 @@ workflow filename, or environment).
 ## Part C — Granular Access Token fallback (`NPM_TOKEN`)
 
 Use this if you prefer the token-based convention (or as a backup). **Do not create a
-classic "Automation" token** — those are being removed; use a *granular* token.
+classic "Automation" token** — those are being removed; use a _granular_ token.
 
 ### Step 4′ — Create a granular access token
 
 **Account → Access Tokens → Generate New Token → Granular Access Token:**
 
-| Setting | Value |
-| ------- | ----- |
-| Expiration | ≤ 90 days (set a calendar reminder to rotate) |
-| Packages and scopes | **Read and write**, restricted to the `@agent-harbor` scope |
-| Organizations | `agent-harbor` (read/write if the workflow manages org settings) |
-| Bypass 2FA | **Enabled** (required so CI is not blocked by a 2FA prompt) |
+| Setting             | Value                                                            |
+| ------------------- | ---------------------------------------------------------------- |
+| Expiration          | ≤ 90 days (set a calendar reminder to rotate)                    |
+| Packages and scopes | **Read and write**, restricted to the `@agent-harbor` scope      |
+| Organizations       | `agent-harbor` (read/write if the workflow manages org settings) |
+| Bypass 2FA          | **Enabled** (required so CI is not blocked by a 2FA prompt)      |
 
 Copy the token (`npm_…`) — it is shown once.
 

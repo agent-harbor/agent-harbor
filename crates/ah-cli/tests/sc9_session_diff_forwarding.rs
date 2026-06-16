@@ -182,13 +182,10 @@ async fn sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff() {
         .map(|out| !out.status.success())
         .unwrap_or(true)
     {
-        #[allow(clippy::disallowed_methods)]
-        {
-            eprintln!(
-                "skipping sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff: \
-                       git not available on PATH"
-            );
-        }
+        tracing::debug!(
+            "skipping sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff: \
+                   git not available on PATH"
+        );
         return;
     }
 

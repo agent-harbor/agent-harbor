@@ -28,6 +28,7 @@ import {
   type VoiceAudioMode,
   type VoiceCallConnectionState,
   type VoiceCallState,
+  type VoiceLeaderPhraseConfig,
   type VoicePermissionState,
   type VoiceScreenContextMode,
   type VoiceSpeaker,
@@ -327,11 +328,16 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
     );
   const permissionPrompts = () =>
     buildVoicePermissionPrompts(microphonePermission(), screenContextPermission());
-  const leaderPhrase = () =>
-    buildVoiceLeaderPhraseVM({
-      leaderPhrase: props.leaderPhrase,
-      wakePhrase: props.wakePhrase,
-    });
+  const leaderPhrase = () => {
+    const config: Partial<VoiceLeaderPhraseConfig> = {};
+    if (props.leaderPhrase !== undefined) {
+      config.leaderPhrase = props.leaderPhrase;
+    }
+    if (props.wakePhrase !== undefined) {
+      config.wakePhrase = props.wakePhrase;
+    }
+    return buildVoiceLeaderPhraseVM(config);
+  };
   const hasAssistantFindings = () => (props.assistantFindings?.length ?? 0) > 0;
   const hasTranscript = () => (props.transcript?.length ?? 0) > 0;
 

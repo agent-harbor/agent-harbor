@@ -113,7 +113,7 @@ export interface UseActivityTimelineOptions {
   onError?: (error: Error) => void;
 
   /** Host-provided SSE subscription bridge. */
-  subscribeToSessionEvents?: SessionEventSubscriber;
+  subscribeToSessionEvents?: SessionEventSubscriber | undefined;
 }
 
 // =============================================================================

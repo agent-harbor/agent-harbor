@@ -33,6 +33,7 @@ impl WebAuthnAssertionSigner for SoftwareSigner {
         Ok(WebAuthnAssertion {
             signature: sig,
             authenticator_data: vec![0x01, 0x00, 0x00, 0x00, 0x01],
+            client_data_json: Vec::new(),
             credential_id: b"cred-1".to_vec(),
         })
     }

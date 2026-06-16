@@ -2306,10 +2306,9 @@ diff --git a/y b/y
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
-            #[allow(clippy::disallowed_methods)]
-            {
-                eprintln!("skipping: git not available on PATH");
-            }
+            debug!(
+                "skipping get_session_diff_reports_changes_against_session_cwd: git not available on PATH"
+            );
             return;
         }
 

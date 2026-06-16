@@ -155,6 +155,7 @@ export default function TaskDetailsPage() {
   const { capabilities } = usePlatform();
 
   const taskId = createMemo(() => params['id']);
+  const browserTaskId = createMemo(() => (typeof window === 'undefined' ? undefined : taskId()));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
@@ -183,14 +184,17 @@ export default function TaskDetailsPage() {
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
-  const [taskSessionsData, { refetch: refetchTaskSessions }] = createResource(taskId, async id => {
-    if (!id) return null;
-    try {
-      return await apiClient.getTaskSessions(id);
-    } catch {
-      return null;
-    }
-  });
+  const [taskSessionsData, { refetch: refetchTaskSessions }] = createResource(
+    browserTaskId,
+    async id => {
+      if (!id) return null;
+      try {
+        return await apiClient.getTaskSessions(id);
+      } catch {
+        return null;
+      }
+    },
+  );
 
   const standaloneSessionId = createMemo(() => {
     if (taskSessionsData.loading) return undefined;
@@ -307,7 +311,7 @@ export default function TaskDetailsPage() {
   });
 
   // Fetch milestone progress from the REST API
-  const [milestoneData] = createResource(taskId, async id => {
+  const [milestoneData] = createResource(browserTaskId, async id => {
     if (!id) return null;
     try {
       return await apiClient.getTaskMilestones(id);
@@ -317,7 +321,7 @@ export default function TaskDetailsPage() {
   });
 
   // Fetch pending feedback from the REST API
-  const [feedbackData, { refetch: refetchFeedback }] = createResource(taskId, async id => {
+  const [feedbackData, { refetch: refetchFeedback }] = createResource(browserTaskId, async id => {
     if (!id) return null;
     try {
       return await apiClient.listFeedback(id, { status: 'pending' });
@@ -784,7 +788,7 @@ export default function TaskDetailsPage() {
   // live-agents row, but the breadcrumb path needs the *full* topology
   // including completed sessions; we keep an independent createResource so
   // the two surfaces don't get coupled.
-  const [taskSessions] = createResource(taskId, async id => {
+  const [taskSessions] = createResource(browserTaskId, async id => {
     if (!id) return null;
     try {
       return await apiClient.getTaskSessions(id);

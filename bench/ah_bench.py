@@ -115,12 +115,6 @@ CONFIGS: list[BenchConfig] = [
         agentfs_backstore="hostfs",
     ),
     BenchConfig(
-        name="ah-agentfs-interpose-in-memory",
-        description="Agent Harbor sandbox, AgentFS interpose overlay (in-memory backstore)",
-        fs_snapshots="agentfs-interpose",
-        agentfs_backstore="in-memory",
-    ),
-    BenchConfig(
         name="ah-zfs",
         description="Agent Harbor sandbox, ZFS snapshots",
         fs_snapshots="zfs",
@@ -280,11 +274,25 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
     if not _SKIP_REBUILD:
         pkg = _CARGO_PACKAGES.get(name, name)
         features = _CARGO_FEATURES.get(name, [])
-        # Build the interpose shim alongside ah so LD_PRELOAD picks up
-        # the release build instead of a stale debug one.
-        extra_pkgs = ["-p", "agentfs-interpose-shim"] if name == "ah" else []
+        # Build the interpose serving binaries alongside ah so LD_PRELOAD
+        # and the snapshots-daemon supervisor pick up release artifacts from
+        # this checkout instead of stale debug or PATH-installed binaries.
+        extra_pkgs = (
+            [
+                "-p",
+                "agentfs-interpose-shim",
+                "-p",
+                "agentfs-daemon",
+                "-p",
+                "ah-fs-snapshots-daemon",
+            ]
+            if name == "ah"
+            else []
+        )
         label = f"cargo build --release -p {pkg}" + (
-            " -p agentfs-interpose-shim" if extra_pkgs else ""
+            " -p agentfs-interpose-shim -p agentfs-daemon -p ah-fs-snapshots-daemon"
+            if extra_pkgs
+            else ""
         )
         print(f"  Building {name} ({label}) ...")
         cmd = ["cargo", "build", "--release", "-p", pkg] + extra_pkgs
@@ -331,6 +339,29 @@ class RunResult:
     # cost — vs phase_disk which is the logical working-tree upper
     # bound. Empty when the backend doesn't introspect snapshots.
     phase_snap_usage: dict[str, dict[str, object]] = field(default_factory=dict)
+
+
+def save_failed_run_logs(
+    project_name: str,
+    config_name: str,
+    stdout_text: str,
+    stderr_text: str,
+) -> None:
+    """Persist captured failed-run output for post-run debugging."""
+    import re
+
+    log_dir = REPO_ROOT / "bench" / "failed-runs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe_project = re.sub(r"[^A-Za-z0-9_.-]+", "-", project_name)
+    safe_config = re.sub(r"[^A-Za-z0-9_.-]+", "-", config_name)
+    base = log_dir / f"{safe_project}-{safe_config}-{stamp}"
+    base.with_suffix(".stderr.log").write_text(stderr_text, encoding="utf-8")
+    base.with_suffix(".stdout.log").write_text(stdout_text, encoding="utf-8")
+    print(
+        f"    [Full stderr/stdout saved to {base}.{{stderr,stdout}}.log]",
+        file=sys.stderr,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -388,8 +419,8 @@ def verify_snapshot_cleanup(ah_binary: Path, repo_dir: Path, config_name: str) -
 def _git_full_status(repo_dir: Path) -> tuple[bool, str]:
     """Return (ok, stdout) of a max-visibility git status.
 
-    Both `--ignored` and the default `--untracked-files=normal` are
-    enabled so that every category of change is visible:
+    Both `--ignored=matching` and the default `--untracked-files=normal`
+    are enabled so that every category of change is visible:
       * modified tracked files
       * untracked (new) files
       * ignored files that happen to exist on disk
@@ -403,7 +434,7 @@ def _git_full_status(repo_dir: Path) -> tuple[bool, str]:
     """
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo_dir), "status", "--porcelain", "--ignored"],
+            ["git", "-C", str(repo_dir), "status", "--porcelain", "--ignored=matching"],
             capture_output=True, text=True, timeout=60,
         )
     except subprocess.TimeoutExpired:
@@ -449,13 +480,13 @@ def check_workspace_clean(repo_dir: Path) -> str | None:
     project's `.gitignore` would normally hide (build artifacts,
     fetched submodules, generated intermediate state) are all
     violations. Earlier versions of this check passed
-    `--untracked-files=no` to git status and omitted `--ignored`,
+    `--untracked-files=no` to git status and omitted `--ignored=matching`,
     which silently masked sandbox leakage: on Nim — whose
     `.gitignore` lists `*.exe`, `csources_v3/`, `bin/*` etc. — a
     sandbox whose write-interposition was broken would dump a full
     Nim bootstrap into the source repo, the next cell's
     `git clean -ffdx` reset would purge it, and the integrity check
-    would happily report "clean". With `--porcelain --ignored`, the
+    would happily report "clean". With `--porcelain --ignored=matching`, the
     leak is visible immediately.
     """
     ok, out = _git_full_status(repo_dir)
@@ -618,21 +649,135 @@ def _maybe_create_btrfs_subvolume(path: Path) -> None:
         pass  # Not on Btrfs or subvolume creation failed; clone will work as regular dir.
 
 
-_INTERPOSE_WARMED = False
+_INTERPOSE_WARMED_REPO: Path | None = None
 
 
-def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
+def _interpose_status_matches_repo(status: dict[str, Any] | None, repo_dir: Path) -> bool:
+    """Return True when daemonctl status describes the requested repo."""
+    if not status:
+        return False
+    if status.get("state") != "running" or status.get("healthy") is False:
+        return False
+    repo_root = status.get("repo_root")
+    if not repo_root:
+        return False
+    try:
+        return Path(str(repo_root)).resolve() == repo_dir.resolve()
+    except OSError:
+        return False
+
+
+def _interpose_backstore_root(status: dict[str, Any] | None) -> Path | None:
+    """Return the interpose HostFs backstore root reported by daemonctl."""
+    if not status:
+        return None
+    raw = status.get("backstore_root")
+    if not raw:
+        return None
+    try:
+        return Path(str(raw)).resolve()
+    except OSError:
+        return None
+
+
+def _interpose_status_is_unmounted(status: dict[str, Any] | None) -> bool:
+    """Return True once no running interpose session remains."""
+    if not status:
+        return True
+    return status.get("state") != "running" and not status.get("socket_path")
+
+
+def _parse_interpose_status(stdout: str) -> dict[str, Any] | None:
+    try:
+        status = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return status if isinstance(status, dict) else None
+
+
+def _query_interpose_status(daemonctl: Path, socket: str) -> dict[str, Any] | None:
+    try:
+        result = subprocess.run(
+            [
+                str(daemonctl),
+                "--socket-path",
+                socket,
+                "interpose",
+                "status",
+                "--json",
+                "--allow-not-ready",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _parse_interpose_status(result.stdout)
+
+
+def _wait_interpose_unmounted(daemonctl: Path, socket: str, timeout_sec: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _interpose_status_is_unmounted(_query_interpose_status(daemonctl, socket)):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> bool:
     """Pre-spawn the AgentFS interpose daemon once.
 
     The interpose daemon is a long-lived process managed by the
     ah-fs-snapshots-daemon supervisor. Pre-spawning it avoids a
     ~500ms cold-start penalty on the first benchmark run. Only
-    needs to be called once — subsequent runs reuse the same daemon.
+    needs to be called once per repo root — subsequent runs reuse the
+    same daemon until the benchmark switches projects.
     """
-    global _INTERPOSE_WARMED
-    if _INTERPOSE_WARMED:
-        return
-    _INTERPOSE_WARMED = True
+    global _INTERPOSE_WARMED_REPO
+    normalized_repo = repo_dir.resolve()
+    if _INTERPOSE_WARMED_REPO == normalized_repo:
+        return True
+
+    daemonctl = find_binary("ah-fs-snapshots-daemonctl")
+    if not daemonctl:
+        return False
+
+    socket = _find_daemon_socket(ah_binary)
+    if not socket:
+        return False
+
+    try:
+        cmd = [str(daemonctl)]
+        cmd += ["--socket-path", socket]
+        cmd += ["interpose", "mount", "--repo-root", str(repo_dir), "--json"]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode == 0:
+            status = _parse_interpose_status(result.stdout)
+            if not _interpose_status_matches_repo(status, normalized_repo):
+                status = _query_interpose_status(daemonctl, socket)
+            if _interpose_status_matches_repo(status, normalized_repo):
+                _INTERPOSE_WARMED_REPO = normalized_repo
+                print(f"  Pre-spawned interpose daemon")
+                return True
+            print(
+                "  Interpose pre-spawn failed verification "
+                f"(expected repo {normalized_repo})",
+                file=sys.stderr,
+            )
+        else:
+            print(f"  Interpose pre-spawn failed (non-critical): {result.stderr[:100]}")
+    except (subprocess.TimeoutExpired, Exception) as e:
+        print(f"  Interpose pre-spawn failed (non-critical): {e}")
+    return False
+
+
+def reset_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
+    """Restart the interpose daemon so each benchmark cell gets a clean backstore."""
+    global _INTERPOSE_WARMED_REPO
+    _INTERPOSE_WARMED_REPO = None
 
     daemonctl = find_binary("ah-fs-snapshots-daemonctl")
     if not daemonctl:
@@ -642,19 +787,43 @@ def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
     if not socket:
         return
 
-    try:
-        cmd = [str(daemonctl)]
-        cmd += ["--socket-path", socket]
-        cmd += ["interpose", "mount", "--repo-root", str(repo_dir)]
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=15,
-        )
-        if result.returncode == 0:
-            print(f"  Pre-spawned interpose daemon")
-        else:
-            print(f"  Interpose pre-spawn failed (non-critical): {result.stderr[:100]}")
-    except (subprocess.TimeoutExpired, Exception) as e:
-        print(f"  Interpose pre-spawn failed (non-critical): {e}")
+    old_status = _query_interpose_status(daemonctl, socket)
+    old_backstore = _interpose_backstore_root(old_status)
+
+    for attempt in range(3):
+        try:
+            subprocess.run(
+                [str(daemonctl), "--socket-path", socket, "interpose", "unmount"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, Exception):
+            pass
+
+        if not _wait_interpose_unmounted(daemonctl, socket):
+            _INTERPOSE_WARMED_REPO = None
+            if attempt == 2:
+                break
+            time.sleep(0.25)
+            continue
+
+        if warm_interpose_daemon(repo_dir, ah_binary):
+            status = _query_interpose_status(daemonctl, socket)
+            new_backstore = _interpose_backstore_root(status)
+            if old_backstore and new_backstore and old_backstore == new_backstore:
+                _INTERPOSE_WARMED_REPO = None
+                old_backstore = new_backstore
+                if attempt == 2:
+                    break
+                time.sleep(0.25)
+                continue
+            return
+        _INTERPOSE_WARMED_REPO = None
+        if attempt < 2:
+            time.sleep(0.25)
+
+    raise RuntimeError(f"failed to reset AgentFS interpose daemon for {repo_dir}")
 
 
 def warm_project(project: ProjectDef, repo_dir: Path, level: str = "full") -> None:
@@ -1001,12 +1170,12 @@ def run_ah_sandbox(
             except Exception as _e:
                 print(f"    (could not save failed-run logs: {_e})", file=sys.stderr)
 
-        # Workspace integrity check for non-in-place modes.
-        workspace_dirty = None
-        if config.fs_snapshots != "disable":
-            workspace_dirty = check_workspace_clean(repo_dir)
-            if workspace_dirty:
-                print(f"\n    WARNING: {workspace_dirty}", file=sys.stderr)
+        # Workspace integrity check for sandbox modes.  `fs_snapshots=disable`
+        # still runs in-place inside the project repo, so it must be cleaned
+        # before later cells bind or snapshot the same cache path.
+        workspace_dirty = check_workspace_clean(repo_dir)
+        if workspace_dirty:
+            print(f"\n    WARNING: {workspace_dirty}", file=sys.stderr)
 
         # Verify snapshot cleanup (no leaked branches/snapshots).
         snapshot_leak = verify_snapshot_cleanup(ah_binary, repo_dir, config.name)
@@ -1277,10 +1446,12 @@ def run_custom_script(
                 ansi = re.compile(r'\x1b\[[0-9;]*m')
                 for line in err_lines[-3:]:
                     print(f"      {ansi.sub('', line).strip()}", file=sys.stderr)
+            try:
+                save_failed_run_logs(repo_dir.name, config.name, stdout_text, stderr_text)
+            except Exception as e:
+                print(f"    (could not save failed-run logs: {e})", file=sys.stderr)
 
-        workspace_dirty = None
-        if config.fs_snapshots != "disable":
-            workspace_dirty = check_workspace_clean(repo_dir)
+        workspace_dirty = check_workspace_clean(repo_dir)
 
         return RunResult(
             config_name=config.name, project_name=repo_dir.name,
@@ -1559,9 +1730,7 @@ def run_agent_ah(
             if err_snippet:
                 print(f"\n    Agent error: {err_snippet[:150]}", file=sys.stderr)
 
-        workspace_dirty = None
-        if config.fs_snapshots != "disable":
-            workspace_dirty = check_workspace_clean(repo_dir)
+        workspace_dirty = check_workspace_clean(repo_dir)
 
         return RunResult(
             config_name=config.name,
@@ -1934,7 +2103,6 @@ _CONFIG_FS_ROOTS: dict[str, str | None] = {
     "ah-agentfs-fuse": "fuse",
     "ah-agentfs-fuse-in-memory": "fuse",
     "ah-agentfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
-    "ah-agentfs-interpose-in-memory": None,
 }
 
 
@@ -2254,13 +2422,21 @@ def _provider_availability(name: str) -> tuple[bool, str]:
             if ok:
                 return True, f"auto-selects {variant}: {reason}"
         return False, "no agentfs transport available on this platform"
-    # Backstore-mode suffixes on the agentfs providers: just delegate to
-    # the base provider's check.  The bench harness translates the
-    # suffix into an `AH_AGENTFS_BACKSTORE` env var (see
-    # `_build_script_matrix`).
+    if name == "agentfs-interpose-in-memory":
+        return False, "supervised AgentFS interpose currently supports HostFs backstores only"
+    # Backstore-mode suffixes on the AgentFS providers: just delegate
+    # to the base provider's check. The bench harness translates the
+    # suffix into an `AH_AGENTFS_BACKSTORE` env var where the provider
+    # supports it. Interpose is intentionally excluded above because
+    # ah-fs-snapshots-daemon launches `agentfs-daemon --backstore-mode HostFs`.
     for suffix in ("-in-memory", "-hostfs"):
         if name.endswith(suffix) and name.startswith("agentfs-"):
             base = name[: -len(suffix)]
+            if base == "agentfs-interpose" and suffix == "-in-memory":
+                return (
+                    False,
+                    "supervised AgentFS interpose currently supports HostFs backstores only",
+                )
             ok, reason = _provider_availability(base)
             if ok:
                 bs = suffix[1:]  # strip leading hyphen
@@ -2591,7 +2767,6 @@ _ALL_FS_PROVIDERS = [
     "agentfs-winfsp-in-memory",
     "agentfs-fskit",
     "agentfs-interpose",
-    "agentfs-interpose-in-memory",
 ]
 
 # Map the Windows alias to the canonical name so the BenchConfig name
@@ -2643,17 +2818,15 @@ def _build_script_matrix(
 
     # Sandboxed configs — one per fs provider.
     #
-    # Supports a backstore-mode suffix on agentfs provider names:
-    # `agentfs-fuse-in-memory` and `agentfs-interpose-in-memory` map
-    # to the same fs-snapshots provider (`agentfs-fuse` or
-    # `agentfs-interpose`) but request the in-memory backstore via
-    # the `AH_AGENTFS_BACKSTORE` env var.  Without the suffix the
-    # host picks `FsConfig::for_workspace`'s default (HostFs at
-    # `<workspace>/.ah/backstore`).  Pass both forms to A/B the
-    # backstore modes in one run: e.g.
-    # `--fs agentfs-interpose,agentfs-interpose-in-memory`.
+    # Supports a backstore-mode suffix on AgentFS providers that can
+    # select a backstore in-process. `agentfs-fuse-in-memory` maps to
+    # `agentfs-fuse` and requests the in-memory backstore via the
+    # `AH_AGENTFS_BACKSTORE` env var. Interpose is excluded because
+    # the supervised interpose manager launches HostFs unconditionally.
     if sandbox in ("yes", "both"):
         for provider in fs_providers:
+            if not _provider_availability(provider)[0]:
+                continue
             backstore_override: str | None = None
             real_provider = provider
             if provider.endswith("-in-memory") and provider.startswith("agentfs-"):
@@ -3147,10 +3320,6 @@ def main() -> None:
                             stderr=subprocess.DEVNULL, timeout=1200,
                         )
 
-                # Pre-spawn interpose daemon (once, reused across all runs).
-                if any(c.fs_snapshots == "agentfs-interpose" for c in script_configs):
-                    warm_interpose_daemon(default_repo_dir, ah_binary)
-
                 # Iterate over snapshot modes × configs. The mode env is
                 # merged into the child env so the same script binary
                 # exercises both arms without script-side branching beyond
@@ -3179,6 +3348,9 @@ def main() -> None:
                             or config.fs_snapshots == "disable"
                         ):
                             continue
+
+                        if config.fs_snapshots == "agentfs-interpose":
+                            reset_interpose_daemon(repo_dir, ah_binary)
 
                         result = run_custom_script(
                             script_path, repo_dir, config, ah_binary,
@@ -3350,6 +3522,13 @@ def main() -> None:
                 detailed_json, benchmark_json, html_path,
                 sidecar_data_url=sidecar,
             )
+
+        failed_cells = [(key, r) for key, r in all_script_results.items() if r.exit_code != 0]
+        if failed_cells:
+            print(f"\n=== FAILED BENCHMARK CELLS ({len(failed_cells)}) ===\n", file=sys.stderr)
+            for key, r in failed_cells:
+                print(f"  {key}: exit={r.exit_code}", file=sys.stderr)
+            sys.exit(1)
 
         return
 

@@ -238,6 +238,7 @@ mod unix_only {
         log_path: String,
         runtime_dir: String,
         repo_root: String,
+        backstore_root: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         last_error: Option<String>,
     }
@@ -535,6 +536,7 @@ mod unix_only {
             log_path: String::from_utf8_lossy(&status.log_path).into_owned(),
             runtime_dir: String::from_utf8_lossy(&status.runtime_dir).into_owned(),
             repo_root: String::from_utf8_lossy(&status.repo_root).into_owned(),
+            backstore_root: String::from_utf8_lossy(&status.backstore_root).into_owned(),
             last_error: if status.last_error.is_empty() {
                 None
             } else {
@@ -553,6 +555,7 @@ mod unix_only {
             writeln!(io::stdout(), "  log_path    : {}", output.log_path)?;
             writeln!(io::stdout(), "  runtime_dir : {}", output.runtime_dir)?;
             writeln!(io::stdout(), "  repo_root   : {}", output.repo_root)?;
+            writeln!(io::stdout(), "  backstore   : {}", output.backstore_root)?;
             if let Some(err) = &output.last_error {
                 writeln!(io::stdout(), "  last_error  : {}", err)?;
             }

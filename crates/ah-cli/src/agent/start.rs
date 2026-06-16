@@ -4597,26 +4597,21 @@ impl AgentStartArgs {
                     if let Some(stdout) = response.stdout.as_deref() {
                         if !stdout.is_empty() {
                             // CLI relay of the in-VM agent's captured stdout
-                            // — this is user-facing terminal output, not
-                            // structured logging.
-                            #[allow(clippy::disallowed_methods)]
-                            {
-                                print!("{}", stdout);
-                                if !stdout.ends_with('\n') {
-                                    println!();
-                                }
-                            }
+                            // is user-facing terminal output, not structured logging.
+                            write_text_with_trailing_newline(
+                                std::io::stdout().lock(),
+                                stdout,
+                                "failed to write VM agent stdout",
+                            )?;
                         }
                     }
                     if let Some(stderr) = response.stderr.as_deref() {
                         if !stderr.is_empty() {
-                            #[allow(clippy::disallowed_methods)]
-                            {
-                                eprint!("{}", stderr);
-                                if !stderr.ends_with('\n') {
-                                    eprintln!();
-                                }
-                            }
+                            write_text_with_trailing_newline(
+                                std::io::stderr().lock(),
+                                stderr,
+                                "failed to write VM agent stderr",
+                            )?;
                         }
                     }
 
@@ -4660,13 +4655,11 @@ impl AgentStartArgs {
                     // user sees the agent diagnostic even on failure.
                     if let Some(stderr) = response.stderr.as_deref() {
                         if !stderr.is_empty() {
-                            #[allow(clippy::disallowed_methods)]
-                            {
-                                eprint!("{}", stderr);
-                                if !stderr.ends_with('\n') {
-                                    eprintln!();
-                                }
-                            }
+                            write_text_with_trailing_newline(
+                                std::io::stderr().lock(),
+                                stderr,
+                                "failed to write VM agent error stderr",
+                            )?;
                         }
                     }
                     return Err(anyhow::anyhow!(
@@ -5117,6 +5110,22 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
 /// SC8: render the host's session-events SSE stream to stdout for a
 /// VM-resident recorder session.
 ///
+fn write_text_with_trailing_newline<W>(
+    mut writer: W,
+    text: &str,
+    error_context: &'static str,
+) -> anyhow::Result<()>
+where
+    W: std::io::Write,
+{
+    writer.write_all(text.as_bytes()).context(error_context)?;
+    if !text.ends_with('\n') {
+        writer.write_all(b"\n").context(error_context)?;
+    }
+    writer.flush().context(error_context)?;
+    Ok(())
+}
+
 /// After `vm-sessions/launch` returns `agent_exited`, the in-VM
 /// recorder has already streamed AHR records to the host's
 /// `recording/append` endpoint. This helper opens the host's existing
@@ -5208,10 +5217,8 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
                         // only contains PTY data — no SessionEvent
                         // payloads. The path still proves the SSE
                         // subscription is reaching the right session.
-                        #[allow(clippy::disallowed_methods)]
-                        {
-                            println!("[session-event] {rest}");
-                        }
+                        writeln!(std::io::stdout().lock(), "[session-event] {rest}")
+                            .context("failed to write session event")?;
                     }
                 }
             }

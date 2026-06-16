@@ -5,7 +5,9 @@
 //! subcommands. Provides the accept-vs-idle `tokio::select!` loop, a
 //! `SocketCleanup` Drop guard for the bound UDS, a `setsid()`-based
 //! detached-spawn primitive, the PID-file shape and read/write helpers,
-//! and the CLI-side discovery + on-demand spawn helper.
+//! the CLI-side discovery + on-demand spawn helper, and (M14) the
+//! [`vault_sync`] background credential-sync driver that runs
+//! `ah-vault-sync-client`'s `run_interval` on the daemon's lifecycle.
 
 pub mod client;
 pub mod lifecycle;
@@ -16,6 +18,7 @@ pub mod recorder;
 pub mod rpc;
 pub mod spawn;
 pub mod uploader;
+pub mod vault_sync;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};
 pub use port::{CurrentPortOptions, current_port, current_port_with_options};

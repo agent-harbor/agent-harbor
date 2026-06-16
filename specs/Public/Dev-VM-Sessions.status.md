@@ -57,8 +57,8 @@ before commit.
         `ah_daemon::client::ensure_daemon_running` (same discovery loop,
         same per-PID-file advisory lock that already converges
         concurrent spawns) plus a final PID-file → REST-port projection.
-        `from_env()` builds the standard `ah daemon serve
-    --daemon-child` argv from `std::env::current_exe()`, matching
+        `from_env()` builds the standard `ah daemon serve --daemon-child`
+        argv from `std::env::current_exe()`, matching
         the existing `acp.rs::ensure_unified_daemon` and
         `webui.rs::run_thin` call sites so no other crate (e.g.
         `ah-logging`) needs to be pulled into `ah-daemon`.
@@ -237,8 +237,8 @@ failed, 7 skipped` (same 23-failure baseline, no new categories).
         in-place — net 242 lines removed / 78 added in `start.rs`.
         `crates/ah-cli/src/agent/mod.rs` exposes the new `in_vm_tunnel`
         module.
-  - [x] **Modified** `crates/ah-vm/src/lib.rs`: dropped the `pub mod
-    bootstrap;` line and replaced it with a comment pointing future
+  - [x] **Modified** `crates/ah-vm/src/lib.rs`: dropped the
+        `pub mod bootstrap;` line and replaced it with a comment pointing future
         readers at `ah_cli::agent::in_vm_tunnel`.
   - [x] **Deleted**: - `crates/ah-vm/src/bootstrap.rs` (~950 LOC) — the pre-M4
         `ah webui`-in-VM bootstrapper and its private helpers
@@ -340,40 +340,34 @@ failed, 7 skipped`; `comm -3` between the two sorted failure
     - New `VmMountMode { ReadOnly, ReadWrite }` enum (serde+Copy)
       with `is_writable()` helper.
     - `VmMount<'a>` gained two fields: `name: &'a str` (the
-      orchestrator-specific mount tag — `--dir <name>:…` for Tart,
-      9P tag for libvirt, SMB share name for Hyper-V) and `mode:
-VmMountMode` (replaces the old `writable: bool`). The single
-      pre-existing test in `orchestrator.rs` was updated to construct
-      the new shape and additionally pins both `VmMountMode` variants,
-      `is_writable()`, and serde round-trip. All in-crate
-      `mounts: vec![]` / `Vec::new()` call sites are unaffected (no
-      callers were constructing `VmMount` directly).
+      orchestrator-specific mount tag — `--dir <name>:…` for Tart, 9P
+      tag for libvirt, SMB share name for Hyper-V) and
+      `mode: VmMountMode` (replaces the old `writable: bool`). The
+      single pre-existing test in `orchestrator.rs` was updated to
+      construct the new shape and additionally pins both
+      `VmMountMode` variants, `is_writable()`, and serde round-trip.
+      All in-crate `mounts: vec![]` / `Vec::new()` call sites are
+      unaffected (no callers were constructing `VmMount` directly).
   - [x] **Added** `crates/ah-cli/src/agent/cred_mounts.rs` (~290 LOC):
-    - `pub struct CredentialMount { host_path, guest_mount_name,
-guest_canonical_path, mode }`.
-    - `pub struct CredentialMountManifest { entries:
-Vec<CredentialMount> }` with `len`/`is_empty`/`find`.
-    - `pub fn standard_credential_manifest_with_home(home: &Path)`
-      and `pub fn standard_credential_manifest()` — the canonical M5
-      table:
-
-      | Host path | Guest mount name | Mode |
-      |---|---|---|
-      | `$HOME/.config/agent-harbor` | `ah-config` | rw |
-      | `$HOME/.config/agent-harbor/agent-homes` | `agent-homes` | rw |
-      | `$HOME/.codex` | `codex-home` | rw |
-      | `$HOME/.claude` | `claude-home` | rw |
-      | `$HOME/.config/gemini-cli` | `gemini-config` | rw |
-      | `$HOME/.config/github-copilot` | `copilot-config` | ro |
-
-    - `pub fn filter_present` and `pub async fn ensure_credential_mounts(
-orchestrator, vm_id, manifest)` — the latter validates the VM
-      exists via `get_vm`, partitions the manifest into `present` /
-      `missing`, logs each (INFO for present, WARN for missing —
-      "user doesn't use this agent" case), and returns the
-      `EnsureCredentialMountsReport`. Hot-mount is intentionally NOT
-      attempted (Tart doesn't support it); the doc comment points
-      callers at the create-time `prepare.sh` flow.
+    - `pub struct CredentialMount { host_path, guest_mount_name, guest_canonical_path, mode }`.
+    - `pub struct CredentialMountManifest { entries: Vec<CredentialMount> }`
+      with `len`/`is_empty`/`find`.
+    - `pub fn standard_credential_manifest_with_home(home: &Path)` and
+      `pub fn standard_credential_manifest()` — the canonical M5 table:
+      - `$HOME/.config/agent-harbor` → `ah-config` (rw)
+      - `$HOME/.config/agent-harbor/agent-homes` → `agent-homes` (rw)
+      - `$HOME/.codex` → `codex-home` (rw)
+      - `$HOME/.claude` → `claude-home` (rw)
+      - `$HOME/.config/gemini-cli` → `gemini-config` (rw)
+      - `$HOME/.config/github-copilot` → `copilot-config` (ro)
+    - `pub fn filter_present` and
+      `pub async fn ensure_credential_mounts(orchestrator, vm_id, manifest)`
+      — the latter validates the VM exists via `get_vm`, partitions the
+      manifest into `present` / `missing`, logs each (INFO for present,
+      WARN for missing — "user doesn't use this agent" case), and
+      returns the `EnsureCredentialMountsReport`. Hot-mount is
+      intentionally NOT attempted (Tart doesn't support it); the doc
+      comment points callers at the create-time `prepare.sh` flow.
     - `pub const BOOTSTRAP_SCRIPT_SOURCE` (embedded via
       `include_str!("../../scripts/ah-vm-cred-bootstrap")`) and
       `pub const REMOTE_BOOTSTRAP_PATH = "/tmp/ah-vm-cred-bootstrap"`.
@@ -390,29 +384,30 @@ orchestrator, vm_id, manifest)` — the latter validates the VM
         `/Volumes/My Shared Files`) so the M5 shell test (and future
         libvirt/Hyper-V) can repoint `$SHARE` to a tempdir.
   - [x] **Extended** `crates/ah-cli/src/agent/in_vm_tunnel.rs`:
-    - `pub fn build_scp_upload_args(ssh, local_source, remote_path)`
-      — builds the `scp` argv (capital `-P` for the port, matching
+    - `pub fn build_scp_upload_args(ssh, local_source, remote_path)` —
+      builds the `scp` argv (capital `-P` for the port, matching
       `ssh`'s `-p`, plus the standard host-key / log-level / identity
       policy already used by the agent-exec argv).
     - `pub async fn upload_bootstrap_script(ssh)` — writes
-      `BOOTSTRAP_SCRIPT_SOURCE` to a `tempfile::NamedTempFile` on
-      the host, scp's it into the VM at `REMOTE_BOOTSTRAP_PATH`,
-      and returns the temp-file handle so it lives until scp
-      finishes.
+      `BOOTSTRAP_SCRIPT_SOURCE` to a `tempfile::NamedTempFile` on the
+      host, scp's it into the VM at `REMOTE_BOOTSTRAP_PATH`, and
+      returns the temp-file handle so it lives until scp finishes.
     - `build_remote_agent_command` was modified to prepend the
-      bootstrap step: `chmod +x <path> && <path> && export
-AH_DAEMON_URL=… && exec ah agent start …`. The bootstrap MUST
-      run before `AH_DAEMON_URL` is exported and before `ah` is
-      `exec`'d so credentials are visible at agent startup.
+      bootstrap step:
+      `chmod +x <path> && <path> && export AH_DAEMON_URL=… && exec ah agent start …`.
+      The bootstrap MUST run before `AH_DAEMON_URL` is exported and
+      before `ah` is `exec`'d so credentials are visible at agent
+      startup.
     - `run_vm_task_via_host_daemon` now calls
       `upload_bootstrap_script(&ssh).await?` between the SSH
-      reverse-tunnel spawn and the agent invocation (the temp file
-      is held in `_bootstrap_local` for the lifetime of the call).
+      reverse-tunnel spawn and the agent invocation (the temp file is
+      held in `_bootstrap_local` for the lifetime of the call).
   - [x] **Added** `crates/ah-cli/tests/agent_cred_mounts.rs` (~480 LOC),
         6 integration tests (5 mandated by M5 + 1 env-resolution sanity):
     1. `standard_credential_manifest_lists_six_entries` — pins the
-       6-row M5 table (host*path, guest_mount_name, mode) in
-       lexical/spec order; also maps each row through `VmMount<'*>`to confirm the new`name`+`mode` fields round-trip.
+       6-row M5 table (`host_path`, `guest_mount_name`, mode) in
+       lexical/spec order; also maps each row through `VmMount<'_>` to
+       confirm the new `name`+`mode` fields round-trip.
     2. `ensure_credential_mounts_skips_missing_host_paths` — uses a
        `tempfile::tempdir()` fake `$HOME` with only 2 of 6 source
        paths created (`~/.claude` + `~/.codex`); drives a
@@ -449,6 +444,7 @@ AH_DAEMON_URL=… && exec ah agent start …`. The bootstrap MUST
        reads `$HOME` (guarded by a module-level Mutex so the
        env-var mutation doesn't race the other tests in the same
        binary).
+
 - **Verification (2026-06-10, impl agent)**:
   - `nix develop --command cargo build -p ah-cli -p ah-vm --tests`
     → green (one `non_snake_case` warning on the existing
@@ -553,56 +549,58 @@ claude-code --prompt "echo hello > /tmp/hello"` succeeds end-to-end.
         — the named-VM WARN emitter (described above).
   - [x] **Added** `crates/ah-cli/tests/agent_start_vm_smoke.rs` (5
         smoke tests, no `#[ignore]`, no env-gating, no smoke-only
-        assertions; all 5 PASS in the targeted nextest run below): 1. `smoke_full_call_chain_with_stub_orchestrator` — drives the
-        full M2 → M5 → M6 chain: `current_port()` returns a non-zero
-        port (in-process spawner), `standard_credential_manifest_with_home`
-        against a fake `$HOME` with 2 of 6 dirs present yields a
-        2-entry `present` set, `credential_mounts_as_vm_mounts`
-        builds the borrowed slice, the stub orchestrator's
-        `create_vm` records `mounts=[claude-home=…, codex-home=…]`,
-        the reverse-tunnel argv contains `-R <port>:127.0.0.1:<port>`
-        with the daemon port, the scp argv ends at
-        `REMOTE_BOOTSTRAP_PATH`, and the remote shell command
-        sequences `chmod → bootstrap → AH_DAEMON_URL → exec ah agent
-       start` in that exact order. 2. `smoke_credentials_propagate_to_remote_env` — pins the
-        per-row mapping (`guest_mount_name`, in-guest canonical
-        path, mode) for all 6 manifest entries against both the
-        `VmMount<'_>` shape AND the embedded `BOOTSTRAP_SCRIPT_SOURCE`
-        bytes. Catches a future edit that drops a row from either
-        side (Rust manifest vs. shell script). 3. `smoke_temporary_vm_created_with_credential_mounts` —
-        reproduces the temp-VM branch of `run_in_vm` against a
-        `RecordingStubOrchestrator` that snapshots the
-        `VmCreateOptions::mounts` slice into owned form, then
-        asserts: 3 of 6 present-on-host paths land as 3 captured
-        mounts with the right names, the right modes (RW for
-        claude/codex, RO for copilot), and `host_path` actually
-        exists on disk (proves the runner passes operator-resolved
-        paths, not placeholders). 4. `smoke_named_vm_logs_warning_if_mounts_missing` — exercises
-        `warn_if_named_vm_may_lack_credential_mounts` with a custom
-        `tracing_subscriber::fmt` `MakeWriter` that captures the
-        log buffer; asserts WARN level, the VM name appears, both
-        mount names appear in the message, and NO WARN is emitted
-        when `present` is empty (no credentials = nothing to warn
-        about). Captures the M6 behaviour for the named-VM branch
-        directly so a regression that swallows the WARN (or
-        upgrades it to an ERROR that blocks the run) fails this
-        test. 5. `smoke_full_workflow_produces_expected_ssh_invocation` —
-        pins the FULL argv shape of every command the runner would
-        feed to `ssh`/`bash` (`-N`, `-T`, `-R 9911:127.0.0.1:9911`,
-        `-p 2222`, `StrictHostKeyChecking=no`,
-        `ExitOnForwardFailure=yes`, `ServerAliveInterval=30`,
-        identity file path, `admin@127.0.0.1` as final arg) plus
-        the strict ordering of `chmod → bootstrap → AH_DAEMON_URL
-       → exec ah → --agent claude → --prompt <text>` inside the
-        remote command. Banned-substring guard: `ah webui --host`
-        and `/api/v1/tasks` must NOT appear anywhere (regression
-        guard against reviving the deleted in-VM `ah webui`
-        bootstrap).
+        assertions; all 5 PASS in the targeted nextest run below):
+    1. `smoke_full_call_chain_with_stub_orchestrator` — drives the
+       full M2 → M5 → M6 chain: `current_port()` returns a non-zero
+       port (in-process spawner), `standard_credential_manifest_with_home`
+       against a fake `$HOME` with 2 of 6 dirs present yields a 2-entry
+       `present` set, `credential_mounts_as_vm_mounts` builds the
+       borrowed slice, the stub orchestrator's `create_vm` records
+       `mounts=[claude-home=…, codex-home=…]`, the reverse-tunnel argv
+       contains `-R <port>:127.0.0.1:<port>` with the daemon port, the
+       scp argv ends at `REMOTE_BOOTSTRAP_PATH`, and the remote shell
+       command sequences
+       `chmod → bootstrap → AH_DAEMON_URL → exec ah agent start` in
+       that exact order.
+    2. `smoke_credentials_propagate_to_remote_env` — pins the per-row
+       mapping (`guest_mount_name`, in-guest canonical path, mode) for
+       all 6 manifest entries against both the `VmMount<'_>` shape AND
+       the embedded `BOOTSTRAP_SCRIPT_SOURCE` bytes. Catches a future
+       edit that drops a row from either side (Rust manifest vs. shell
+       script).
+    3. `smoke_temporary_vm_created_with_credential_mounts` — reproduces
+       the temp-VM branch of `run_in_vm` against a
+       `RecordingStubOrchestrator` that snapshots the
+       `VmCreateOptions::mounts` slice into owned form, then asserts: 3
+       of 6 present-on-host paths land as 3 captured mounts with the
+       right names, the right modes (RW for claude/codex, RO for
+       copilot), and `host_path` actually exists on disk (proves the
+       runner passes operator-resolved paths, not placeholders).
+    4. `smoke_named_vm_logs_warning_if_mounts_missing` — exercises
+       `warn_if_named_vm_may_lack_credential_mounts` with a custom
+       `tracing_subscriber::fmt` `MakeWriter` that captures the log
+       buffer; asserts WARN level, the VM name appears, both mount
+       names appear in the message, and NO WARN is emitted when
+       `present` is empty (no credentials = nothing to warn about).
+       Captures the M6 behaviour for the named-VM branch directly so a
+       regression that swallows the WARN (or upgrades it to an ERROR
+       that blocks the run) fails this test.
+    5. `smoke_full_workflow_produces_expected_ssh_invocation` — pins
+       the FULL argv shape of every command the runner would feed to
+       `ssh`/`bash` (`-N`, `-T`, `-R 9911:127.0.0.1:9911`, `-p 2222`,
+       `StrictHostKeyChecking=no`, `ExitOnForwardFailure=yes`,
+       `ServerAliveInterval=30`, identity file path, `admin@127.0.0.1`
+       as final arg) plus the strict ordering of
+       `chmod → bootstrap → AH_DAEMON_URL → exec ah → --agent claude → --prompt <text>`
+       inside the remote command. Banned-substring guard:
+       `ah webui --host` and `/api/v1/tasks` must NOT appear anywhere
+       (regression guard against reviving the deleted in-VM `ah webui`
+       bootstrap).
   - [x] **Added** `specs/Public/Dev-VM-Sessions.smoke-procedure.md`
         (~1200 words) — the operator-facing recipe for the manual
         half: prerequisites (FSKit dev-mode, base image, credentials,
-        named VM), step-by-step procedure (daemon ensure → `ah agent
-    start` → AHR file check → `ah session view` → in-VM
+        named VM), step-by-step procedure (daemon ensure →
+        `ah agent start` → AHR file check → `ah session view` → in-VM
         side-effect check), expected output, and a diagnostics table
         covering the common failure modes (FSKit dev-mode off, port
         collision, AH_DAEMON_URL not propagating, named-VM mounts
@@ -635,8 +633,9 @@ cargo nextest run -p ah-cli --no-fail-fast --lib cred_mounts'` →
     addition of `credential_mounts_as_vm_mounts` +
     `warn_if_named_vm_may_lack_credential_mounts`).
 - **Spec verification gates covered by this M6**:
-  - [x] The `current_port → manifest → mounts → ssh tunnel → bootstrap
-    script → remote agent invocation` call chain is exercised end
+  - [x] The
+        `current_port → manifest → mounts → ssh tunnel → bootstrap script → remote agent invocation`
+        call chain is exercised end
         to end against a stub orchestrator and an in-process daemon.
   - [x] `VmCreateOptions::mounts` carries the present-on-host
         manifest entries at temp-VM create time (the M5-deferred
