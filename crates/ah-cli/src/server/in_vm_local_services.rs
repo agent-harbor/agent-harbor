@@ -189,6 +189,15 @@ impl InVmLocalServices {
     /// surface a useful error when the daemon was started without a
     /// `default_cwd` pin.
     async fn resolve_branch_cwd(&self, branch_id: &str) -> Result<PathBuf, PullRpcError> {
+        // SC31: if `branch_id` matches a live AgentFS session id, prefer
+        // its branch-rooted exec_path so reads/writes/diffs land on the
+        // CoW overlay rather than the bare lower layer. This makes the
+        // SC21-D3 methods "branch-aware" for AgentFS-backed sessions —
+        // a `branch_diff(<session-id>, "main")` returns the same overlay
+        // delta the agent's snapshots fuse with.
+        if let Some(session) = self.agentfs_sessions.read().await.get(branch_id) {
+            return Ok(session.workspace.exec_path.clone());
+        }
         if let Some(cwd) = self.default_cwd.clone() {
             return Ok(cwd);
         }
@@ -2614,6 +2623,48 @@ diff --git a/y b/y
                 "raw='{raw}' should not be an AgentFS request"
             );
         }
+    }
+
+    /// SC31 + SC21-D3: when an AgentFS session is registered under a
+    /// `branch_id`, `resolve_branch_cwd` returns the branch's overlay
+    /// `exec_path` (so `git_diff` / `read_branch_file` etc. read the
+    /// CoW upper layer) instead of falling back to `default_cwd`.
+    #[tokio::test]
+    async fn sc31_resolve_branch_cwd_prefers_agentfs_session_exec_path() {
+        use ah_fs_snapshots_traits::{PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode};
+
+        let services = InVmLocalServices::default()
+            .with_default_cwd(PathBuf::from("/tmp/this-is-the-fallback"));
+        let overlay_path = PathBuf::from("/tmp/agentfs-branch-7777/overlay");
+        // Insert a fake AgentFS session via the public Arc-RwLock map.
+        let session = InVmAgentFsSession {
+            provider: Arc::new(AgentFsProvider::new()),
+            workspace: PreparedWorkspace {
+                exec_path: overlay_path.clone(),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "test-token".to_string(),
+            },
+        };
+        services
+            .agentfs_sessions
+            .write()
+            .await
+            .insert("vm-session-test31".to_string(), session);
+        let resolved = services
+            .resolve_branch_cwd("vm-session-test31")
+            .await
+            .expect("resolve_branch_cwd should hit the AgentFS session");
+        assert_eq!(
+            resolved, overlay_path,
+            "SC31 must prefer the AgentFS branch's exec_path over default_cwd"
+        );
+        // Branch id that doesn't match a session falls back to default_cwd.
+        let fallback = services
+            .resolve_branch_cwd("unrelated-branch")
+            .await
+            .expect("fallback to default_cwd");
+        assert_eq!(fallback, PathBuf::from("/tmp/this-is-the-fallback"));
     }
 
     /// `prepare_agentfs_session` must NOT panic on a dev box without
