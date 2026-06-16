@@ -379,8 +379,7 @@ indistinguishable from a local one.
 - trace-shim bake + recorder env-injection: shipped (SC17). Live MITM
   proxy startup: gated behind `AH_IN_VM_MITM_ENABLE=1`; the production
   body is tracked as SC22-D11. AgentFS snapshot triggering from the
-  shim's `FileWritten` events: tracked as
-  [`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentfs-snapshot).
+  shim's `FileWritten` events: shipped (SC31) — see §9 below.
 
 ### 2.3 Pull-RPC dispatcher
 
@@ -1057,12 +1056,26 @@ overlay semantics through API interposition.
 - **Snapshot export:** native ZFS/BtrFS/ReFS where available; falls
   back to selective file copying.
 
-**Status note.** In-VM AgentFS is the missing piece of the in-VM
-recording stack — today an in-VM session uses the host workspace via
-virtio-fs share. Native AgentFS in the VM (with snapshot triggering
-fed from the trace shim's `FileWritten` events) is the
-[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentfs-snapshot)
-follow-up.
+**Status note.** SC31 closes the in-VM AgentFS gap. The SC27 Family
+A (NixOS) + Family B (Ubuntu) Layer-2 base images, the three SC28
+devcontainer base flavours, and the Tart macOS image all bake
+`agentfs-daemon` and start it at boot on
+`/var/lib/agentfs-daemon/agentfs.sock` (NixOS module
+`nix/nixos-modules/agentfs-daemon.nix`; Ubuntu systemd unit
+`packaging/sc27-base-images/ubuntu/agentfs-daemon.service`;
+devcontainer entrypoint shim forks the daemon when the binary is
+present). `InVmLocalServices::execute_agent` instantiates an
+`AgentFsProvider` per session (kind chosen from
+`ExecuteAgentRequest.fs_snapshots`), pivots the agent's cwd to the
+branch's `/branches/<id>/...` exec path, and threads an
+`AgentFsSnapshotTrigger` into the SC17 command-trace shim handler so
+each `FileWrite` event captures a CoW snapshot — completing the
+`AHR-Event-Fusion.md` §Design primary trigger contract and closing
+[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentfs-snapshot).
+The dispatcher's `LocalServices` methods (`read_branch_file`,
+`branch_diff`, `branch_status`, …) now consult `agentfs_sessions`
+first so they operate on the live CoW overlay; sessions without an
+AgentFS branch retain the SC21-D3 git-backed fallback.
 
 ---
 
