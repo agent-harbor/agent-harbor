@@ -33,7 +33,7 @@
 let
   wiremockJar = pkgs.fetchurl {
     url = "https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/3.10.0/wiremock-standalone-3.10.0.jar";
-    sha256 = lib.fakeSha256; # Replaced by the flake build that pins this.
+    sha256 = "sha256-MnACoA2dXdV4ObCsRPIxBoxiSu5aGmw4bhjnCXQ0Ghk=";
   };
 
   mkWiremock = port: cloud: {

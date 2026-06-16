@@ -57,13 +57,25 @@ wraps the steps below:
 # the toplevel into a `.tar.xz` here).
 nix-store --export $(nix-store -qR result) | xz > ah-linux-nixos-base-aarch64.nar.xz
 
-# (Recommended) Use nixos-generators-style `image` derivations to
-# produce a proper rootfs tarball:
-nix run nixpkgs#nixos-generators -- --format incus --flake .#ah-linux-nixos-base-aarch64-linux \
-  -o ah-linux-nixos-base-aarch64.tar.xz
+# (Recommended) Use nixos-generators to produce the rootfs + metadata
+# tarballs Incus imports. nixos-generators has no `incus` format; its
+# container formats are `lxc` (rootfs) and `lxc-metadata` (metadata),
+# which `incus image import <metadata> <rootfs>` consumes directly:
+nix run nixpkgs#nixos-generators -- --format lxc --flake .#ah-linux-nixos-base-x86_64-linux \
+  -o ./ah-nixos-rootfs
+nix run nixpkgs#nixos-generators -- --format lxc-metadata --flake .#ah-linux-nixos-base-x86_64-linux \
+  -o ./ah-nixos-meta
 
-# Import into Incus:
-incus image import ah-linux-nixos-base-aarch64.tar.xz --alias ah-linux-nixos-base-aarch64
+# Import into Incus (metadata tarball first, then rootfs tarball):
+incus image import \
+  ./ah-nixos-meta/tarball/nixos-image-lxc-*.tar.xz \
+  ./ah-nixos-rootfs/tarball/nixos-image-lxc-*.tar.xz \
+  --alias ah-linux-nixos-base
+
+# Verify (this is the §3 "what done looks like" gate):
+incus image list | grep ah-linux-nixos-base
+incus launch ah-linux-nixos-base ah-base-smoke && \
+  incus exec ah-base-smoke -- ah --version   # → ah <version>
 ```
 
 ## Use from the SC15 harness

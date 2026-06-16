@@ -61,6 +61,21 @@ use serde_json::json;
 use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 
+/// SC29 (AF 2.2): how the orchestrator materializes a guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KubeVirtCreateMode {
+    /// SC14 default — POST a `VirtualMachineInstance` directly. The VMI
+    /// is the running entity; `stop_vm` deletes it (no graceful stop).
+    #[default]
+    Vmi,
+    /// POST a persistent `VirtualMachine` (`spec.running = true`) that
+    /// owns a VMI template. `stop_vm` patches `spec.running = false`
+    /// (graceful shutdown, VM resource retained) and `start_vm` patches
+    /// it back to `true`; `delete_vm` removes the parent VM, which
+    /// garbage-collects its VMI.
+    VirtualMachine,
+}
+
 /// Configuration for the KubeVirt orchestrator.
 #[derive(Debug, Clone)]
 pub struct KubeVirtConfig {
@@ -78,6 +93,8 @@ pub struct KubeVirtConfig {
     pub default_cpus: u32,
     /// Memory default (Mi).
     pub default_memory_mi: u32,
+    /// SC29 (AF 2.2): VMI-only vs VirtualMachine + VMI split.
+    pub create_mode: KubeVirtCreateMode,
 }
 
 impl KubeVirtConfig {
@@ -90,6 +107,7 @@ impl KubeVirtConfig {
             default_image: "ghcr.io/agent-harbor/cloud-vm-base-x86_64:stable".to_string(),
             default_cpus: 2,
             default_memory_mi: 2048,
+            create_mode: KubeVirtCreateMode::Vmi,
         }
     }
 }
@@ -147,6 +165,50 @@ impl KubeVirtOrchestrator {
         }
     }
 
+    fn virtualmachines_url(&self, name: Option<&str>) -> String {
+        let base = format!(
+            "{}/apis/kubevirt.io/v1/namespaces/{}/virtualmachines",
+            self.config.api_server.trim_end_matches('/'),
+            self.config.namespace
+        );
+        if let Some(n) = name {
+            format!("{base}/{n}")
+        } else {
+            base
+        }
+    }
+
+    /// SC29 (AF 2.2): graceful start/stop of a `VirtualMachine` via a
+    /// `spec.running` merge-patch (only valid in
+    /// [`KubeVirtCreateMode::VirtualMachine`]).
+    fn patch_vm_running(&self, vm: &VmId, running: bool) -> Result<(), VmError> {
+        let url = self.virtualmachines_url(Some(vm));
+        let body = json!({ "spec": { "running": running } }).to_string();
+        let resp = self
+            .auth(
+                self.http
+                    .patch(&url)
+                    .header("Content-Type", "application/merge-patch+json")
+                    .body(body),
+            )
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("kubevirt patch VM running: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "kubevirt patch VirtualMachine spec.running={running} HTTP {}",
+                resp.status()
+            )));
+        }
+        if let Some(c) = self.cache.lock().unwrap().get_mut(vm) {
+            c.state = if running {
+                VmState::Starting
+            } else {
+                VmState::Stopped
+            };
+        }
+        Ok(())
+    }
+
     fn secrets_url(&self, name: Option<&str>) -> String {
         let base = format!(
             "{}/api/v1/namespaces/{}/secrets",
@@ -191,18 +253,32 @@ impl VmOrchestrator for KubeVirtOrchestrator {
         let payload = crate::aws::stub_bootstrap(opts);
         self.create_vm_with_bootstrap(opts, &payload)
     }
-    fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
-        // VMIs auto-start at create time.
-        Ok(())
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        match self.config.create_mode {
+            // VMIs auto-start at create time; nothing to do.
+            KubeVirtCreateMode::Vmi => Ok(()),
+            // AF 2.2: re-start a stopped VirtualMachine.
+            KubeVirtCreateMode::VirtualMachine => self.patch_vm_running(vm, true),
+        }
     }
     fn stop_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
-        // For SC14 we model stop as delete (the VMI is the running
-        // entity; KubeVirt's persistent VirtualMachine + VMI split is
-        // a follow-up).
-        self.delete_vm(vm, false)
+        match self.config.create_mode {
+            // SC14 VMI-only: the VMI is the running entity, so stop is
+            // modeled as delete (no graceful stop without a parent VM).
+            KubeVirtCreateMode::Vmi => self.delete_vm(vm, false),
+            // AF 2.2: graceful stop — patch the parent VM's
+            // `spec.running=false`; the VM resource (and its config)
+            // is retained so `start_vm` can bring it back.
+            KubeVirtCreateMode::VirtualMachine => self.patch_vm_running(vm, false),
+        }
     }
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
-        let url = self.vmis_url(Some(vm));
+        // In VirtualMachine mode, deleting the parent VM garbage-collects
+        // the owned VMI; in VMI-only mode we delete the VMI directly.
+        let url = match self.config.create_mode {
+            KubeVirtCreateMode::Vmi => self.vmis_url(Some(vm)),
+            KubeVirtCreateMode::VirtualMachine => self.virtualmachines_url(Some(vm)),
+        };
         let resp = self
             .auth(self.http.delete(&url))
             .send()
@@ -339,74 +415,109 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
         let cpus = opts.cpus.unwrap_or(self.config.default_cpus);
         let memory_mi = opts.memory_mb.unwrap_or(self.config.default_memory_mi);
 
-        let vmi_body = json!({
-            "apiVersion": "kubevirt.io/v1",
-            "kind": "VirtualMachineInstance",
-            "metadata": {
-                "name": vmi_name,
-                "namespace": self.config.namespace,
-                "labels": {"ah-vm-id": bootstrap.vm_id.clone()},
-            },
-            "spec": {
-                "domain": {
-                    "cpu": {"cores": cpus},
-                    "resources": {
-                        "requests": {
-                            "memory": format!("{memory_mi}Mi"),
-                        },
-                    },
-                    "devices": {
-                        "disks": [
-                            {
-                                "name": "containerdisk",
-                                "disk": {"bus": "virtio"},
-                            },
-                            {
-                                "name": "cloudinitdisk",
-                                "disk": {"bus": "virtio"},
-                            },
-                        ],
-                        "interfaces": [{
-                            "name": "default",
-                            "masquerade": {},
-                        }],
+        // The `spec` is shared between the bare-VMI path and the
+        // `VirtualMachine.spec.template.spec` path (AF 2.2), so the two
+        // modes never drift.
+        let vmi_spec = json!({
+            "domain": {
+                "cpu": {"cores": cpus},
+                "resources": {
+                    "requests": {
+                        "memory": format!("{memory_mi}Mi"),
                     },
                 },
-                "networks": [{
-                    "name": "default",
-                    "pod": {},
-                }],
-                "terminationGracePeriodSeconds": 30,
-                "volumes": [
-                    {
-                        "name": "containerdisk",
-                        "containerDisk": {
-                            "image": image,
+                "devices": {
+                    "disks": [
+                        {
+                            "name": "containerdisk",
+                            "disk": {"bus": "virtio"},
                         },
-                    },
-                    {
-                        "name": "cloudinitdisk",
-                        "cloudInitNoCloud": {
-                            "userDataSecretRef": {
-                                "name": secret_name,
-                            },
+                        {
+                            "name": "cloudinitdisk",
+                            "disk": {"bus": "virtio"},
                         },
-                    },
-                ],
+                    ],
+                    "interfaces": [{
+                        "name": "default",
+                        "masquerade": {},
+                    }],
+                },
             },
+            "networks": [{
+                "name": "default",
+                "pod": {},
+            }],
+            "terminationGracePeriodSeconds": 30,
+            "volumes": [
+                {
+                    "name": "containerdisk",
+                    "containerDisk": {
+                        "image": image,
+                    },
+                },
+                {
+                    "name": "cloudinitdisk",
+                    "cloudInitNoCloud": {
+                        "userDataSecretRef": {
+                            "name": secret_name,
+                        },
+                    },
+                },
+            ],
         });
-        let vmi_url = self.vmis_url(None);
-        let vmi_resp = self
-            .auth(self.http.post(&vmi_url).json(&vmi_body))
+
+        let labels = json!({"ah-vm-id": bootstrap.vm_id.clone()});
+        let (url, body, kind) = match self.config.create_mode {
+            KubeVirtCreateMode::Vmi => (
+                self.vmis_url(None),
+                json!({
+                    "apiVersion": "kubevirt.io/v1",
+                    "kind": "VirtualMachineInstance",
+                    "metadata": {
+                        "name": vmi_name,
+                        "namespace": self.config.namespace,
+                        "labels": labels,
+                    },
+                    "spec": vmi_spec,
+                }),
+                "VMI",
+            ),
+            // AF 2.2: a persistent VirtualMachine owning the VMI template.
+            // `running: true` brings the VMI up immediately, matching the
+            // VMI-only path's semantics while retaining a parent resource
+            // that `stop_vm`/`start_vm` can patch.
+            KubeVirtCreateMode::VirtualMachine => (
+                self.virtualmachines_url(None),
+                json!({
+                    "apiVersion": "kubevirt.io/v1",
+                    "kind": "VirtualMachine",
+                    "metadata": {
+                        "name": vmi_name,
+                        "namespace": self.config.namespace,
+                        "labels": labels,
+                    },
+                    "spec": {
+                        "running": true,
+                        "template": {
+                            "metadata": {"labels": labels},
+                            "spec": vmi_spec,
+                        },
+                    },
+                }),
+                "VirtualMachine",
+            ),
+        };
+        let resp = self
+            .auth(self.http.post(&url).json(&body))
             .send()
-            .map_err(|e| VmError::OperationFailed(format!("create VMI: {e}")))?;
-        let status = vmi_resp.status();
-        let text = vmi_resp
+            .map_err(|e| VmError::OperationFailed(format!("create {kind}: {e}")))?;
+        let status = resp.status();
+        let text = resp
             .text()
-            .map_err(|e| VmError::OperationFailed(format!("read VMI body: {e}")))?;
+            .map_err(|e| VmError::OperationFailed(format!("read {kind} body: {e}")))?;
         if !status.is_success() {
             return Err(VmError::OperationFailed(format!(
-                "kubevirt create VMI HTTP {status}: {text}"
+                "kubevirt create {kind} HTTP {status}: {text}"
             )));
         }
         self.cache.lock().unwrap().insert(
@@ -506,6 +617,84 @@ mod tests {
                 Some("Bearer TESTTOKEN")
             );
         }
+    }
+
+    // SC29 (AF 2.2): VirtualMachine + VMI split mode.
+    fn make_vm_orch(api: &str) -> KubeVirtOrchestrator {
+        let mut cfg = KubeVirtConfig::new(api, "ah-test");
+        cfg.bearer_token = Some("TESTTOKEN".to_string());
+        cfg.create_mode = KubeVirtCreateMode::VirtualMachine;
+        KubeVirtOrchestrator::new(cfg)
+    }
+
+    #[test]
+    fn vm_mode_create_posts_virtualmachine_with_running_template() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/api/v1/namespaces/ah-test/secrets", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "metadata": {"name": "ah-bootstrap-x"},
+            }))
+        });
+        server.route(
+            Method::Post,
+            "/apis/kubevirt.io/v1/namespaces/ah-test/virtualmachines",
+            |_| {
+                CannedResponse::ok_json(serde_json::json!({
+                    "metadata": {"name": "kv-vm", "uid": "uid-1"},
+                }))
+            },
+        );
+
+        let orch = make_vm_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("kv-vm"),
+            image: "ghcr.io/agent-harbor/cloud-vm-base-x86_64:stable",
+            cpus: Some(2),
+            memory_mb: Some(2048),
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        assert_eq!(orch.create_vm(&opts).unwrap(), "kv-vm");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 2, "secret POST then VirtualMachine POST");
+        let vm_body: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
+        assert_eq!(vm_body["kind"], "VirtualMachine");
+        // VM is created already running…
+        assert_eq!(vm_body["spec"]["running"], true);
+        // …and the template carries the same VMI spec the VMI-only path
+        // posts directly.
+        let tspec = &vm_body["spec"]["template"]["spec"];
+        assert_eq!(tspec["domain"]["cpu"]["cores"], 2);
+        let vols = tspec["volumes"].as_array().unwrap();
+        assert_eq!(vols.len(), 2);
+    }
+
+    #[test]
+    fn vm_mode_stop_patches_running_false_instead_of_delete() {
+        let server = MockServer::start();
+        server.route(
+            Method::Patch,
+            "/apis/kubevirt.io/v1/namespaces/ah-test/virtualmachines/",
+            |_| {
+                CannedResponse::ok_json(serde_json::json!({
+                    "metadata": {"name": "kv-vm"},
+                }))
+            },
+        );
+        let orch = make_vm_orch(&server.base_url);
+        orch.stop_vm(&"kv-vm".to_string(), false).unwrap();
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1, "graceful stop is a single PATCH, no DELETE");
+        assert!(
+            captured[0].uri.contains("/virtualmachines/kv-vm"),
+            "stop must PATCH the parent VirtualMachine, got {}",
+            captured[0].uri
+        );
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+        assert_eq!(body["spec"]["running"], false);
     }
 
     #[test]

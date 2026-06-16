@@ -65,6 +65,12 @@ pub struct EnrollmentService {
     pub gcp_iid_verifier: Arc<GenericIidVerifier>,
     /// Azure IID verifier (SC13).
     pub azure_iid_verifier: Arc<GenericIidVerifier>,
+    /// OCI instance-principal verifier (SC29 AF 4.1).
+    pub oci_iid_verifier: Arc<GenericIidVerifier>,
+    /// Kubernetes projected-service-account-token verifier (SC29 AF 4.1).
+    pub k8s_token_verifier: Arc<GenericIidVerifier>,
+    /// Nomad workload-identity verifier (SC29 AF 4.1).
+    pub nomad_workload_verifier: Arc<GenericIidVerifier>,
     pub db: Arc<Database>,
     /// SPIFFE trust domain to use when constructing leaf SVID
     /// SAN URIs (e.g. `"example.org"` →
@@ -100,6 +106,9 @@ impl EnrollmentService {
             aws_iid_verifier: Arc::new(AwsIidVerifier::new()),
             gcp_iid_verifier: Arc::new(GenericIidVerifier::new()),
             azure_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            oci_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            k8s_token_verifier: Arc::new(GenericIidVerifier::new()),
+            nomad_workload_verifier: Arc::new(GenericIidVerifier::new()),
             db,
             trust_domain: "ah.local".to_string(),
             svid_ttl_secs: DEFAULT_SVID_TTL_SECS,

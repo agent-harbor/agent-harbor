@@ -74,6 +74,9 @@ async fn spawn_test_server() -> (String, JoinHandle<()>, EnrollmentService) {
         aws_iid_verifier,
         gcp_iid_verifier,
         azure_iid_verifier,
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
         svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
@@ -489,6 +492,94 @@ async fn enroll_gcp_iid_validates_against_signing_keys() {
         Some("spiffe://ah.local/ah/executor/gce-9876543210")
     );
     assert_eq!(body["tenant_id"].as_str(), Some("tenant-gcp"));
+
+    handle.abort();
+}
+
+// =============================================================================
+// SC29 (AF 4.1): workload-identity enrollment methods
+// =============================================================================
+
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_workload_identity_methods_validate_and_issue_svids() {
+    use ah_rest_server::enrollment::iid::{WorkloadIdentityDocument, WorkloadIdentityProof};
+
+    let (base, handle, service) = spawn_test_server().await;
+    let client = Client::new();
+
+    // Each method verifies against its own trusted-signer table and
+    // issues an SVID bound to the asserted workload id.
+    let cases: [(&str, &ah_rest_server::enrollment::iid::GenericIidVerifier, &str); 3] = [
+        ("iid_oci", &service.oci_iid_verifier, "ocid1.instance.oc1..abc"),
+        ("k8s_projected_token", &service.k8s_token_verifier, "pod-uid-1234"),
+        (
+            "nomad_workload_identity",
+            &service.nomad_workload_verifier,
+            "alloc-5678",
+        ),
+    ];
+    for (method, verifier, instance) in cases {
+        let sk = SigningKey::generate(&mut OsRng);
+        let key_id = verifier.add_trusted_key(sk.verifying_key());
+        let doc = WorkloadIdentityDocument {
+            instance_id: instance.to_string(),
+            tenant_id: "tenant-wi".to_string(),
+            project_id: Some("ah-prod".to_string()),
+        };
+        let doc_bytes = serde_json::to_vec(&doc).unwrap();
+        let sig = sk.sign(&doc_bytes);
+        let proof = WorkloadIdentityProof {
+            document: B64.encode(&doc_bytes),
+            signature: B64.encode(sig.to_bytes()),
+            key_id,
+        };
+        let r = client
+            .post(format!("{}/api/v1/executors/enroll", base))
+            .json(&json!({"method": method, "proof": proof}))
+            .send()
+            .await
+            .expect("POST enroll");
+        let status = r.status().as_u16();
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(
+            status,
+            200,
+            "method {method}: {}",
+            serde_json::to_string_pretty(&body).unwrap()
+        );
+        assert_eq!(
+            body["spiffe_id"].as_str(),
+            Some(format!("spiffe://ah.local/ah/executor/{instance}").as_str()),
+        );
+        assert_eq!(body["tenant_id"].as_str(), Some("tenant-wi"));
+    }
+
+    // An untrusted signer fails closed (401), not a 200.
+    let sk = SigningKey::generate(&mut OsRng);
+    let doc = WorkloadIdentityDocument {
+        instance_id: "x".into(),
+        tenant_id: "t".into(),
+        project_id: None,
+    };
+    let doc_bytes = serde_json::to_vec(&doc).unwrap();
+    let sig = sk.sign(&doc_bytes);
+    let proof = WorkloadIdentityProof {
+        document: B64.encode(&doc_bytes),
+        signature: B64.encode(sig.to_bytes()),
+        key_id: "deadbeef-not-trusted".to_string(),
+    };
+    let r = client
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({"method": "iid_oci", "proof": proof}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        401,
+        "untrusted signer must be rejected",
+    );
 
     handle.abort();
 }

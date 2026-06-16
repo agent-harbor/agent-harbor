@@ -45,6 +45,7 @@ use tracing::{debug, warn};
 use crate::enrollment::EnrollmentService;
 use crate::enrollment::iid::{
     AwsIidError, AwsIidProof, AzureIidDocument, AzureIidProof, GcpIidDocument, GcpIidProof,
+    GenericIidVerifier, WorkloadIdentityDocument, WorkloadIdentityProof,
 };
 use crate::enrollment::tokens::BootstrapTokenError;
 use crate::state::AppState;
@@ -143,16 +144,22 @@ pub async fn enroll(
         // the iid.rs module-level docs on the simplified wire shape).
         "iid_gcp" => handle_gcp_iid(service, req).await,
         "iid_azure" => handle_azure_iid(service, req).await,
-        // Still-stubbed methods. Callers fall back to `jwt_token`.
-        "iid_oci" | "k8s_projected_token" | "nomad_workload_identity" => err(
-            StatusCode::NOT_IMPLEMENTED,
-            "method_not_supported",
-            format!(
-                "enrollment method `{}` is recognized but not yet implemented; \
-                 fall back to `jwt_token` until a future milestone wires it up",
-                req.method
-            ),
-        ),
+        // SC29 (AF 4.1): workload-identity proof types. Each verifies a
+        // detached-signature document against its own trusted-signer
+        // table (the structural-conformance shape shared with GCP/Azure)
+        // and issues an SVID for the asserted workload.
+        "iid_oci" => {
+            let v = service.oci_iid_verifier.clone();
+            handle_workload_identity(service, &v, "iid_oci", req).await
+        }
+        "k8s_projected_token" => {
+            let v = service.k8s_token_verifier.clone();
+            handle_workload_identity(service, &v, "k8s_projected_token", req).await
+        }
+        "nomad_workload_identity" => {
+            let v = service.nomad_workload_verifier.clone();
+            handle_workload_identity(service, &v, "nomad_workload_identity", req).await
+        }
         other => err(
             StatusCode::BAD_REQUEST,
             "invalid_method",
@@ -341,6 +348,67 @@ async fn handle_azure_iid(
     issue_svid_for(
         service,
         &doc.vm_id,
+        &doc.tenant_id,
+        doc.project_id.as_deref(),
+    )
+    .await
+}
+
+/// SC29 (AF 4.1): shared handler for the workload-identity enrollment
+/// methods (`iid_oci`, `k8s_projected_token`, `nomad_workload_identity`).
+/// Mirrors [`handle_gcp_iid`] / [`handle_azure_iid`]: parse the proof,
+/// verify the detached signature against `verifier`'s trusted-signer
+/// table, decode the [`WorkloadIdentityDocument`], and issue an SVID for
+/// the asserted workload.
+async fn handle_workload_identity(
+    service: EnrollmentService,
+    verifier: &GenericIidVerifier,
+    method: &str,
+    req: EnrollRequest,
+) -> axum::response::Response {
+    let proof: WorkloadIdentityProof = match serde_json::from_value(req.proof.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not parse {method} proof: {e}"),
+            );
+        }
+    };
+    let bytes = match verifier.verify_raw(&proof.document, &proof.signature, &proof.key_id) {
+        Ok(b) => b,
+        Err(AwsIidError::UntrustedSigner(k)) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "untrusted_signer",
+                format!("key_id `{k}` not trusted"),
+            );
+        }
+        Err(AwsIidError::BadSignature) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "iid signature did not verify",
+            );
+        }
+        Err(AwsIidError::Malformed(d)) => {
+            return err(StatusCode::BAD_REQUEST, "invalid_proof", d);
+        }
+    };
+    let doc: WorkloadIdentityDocument = match serde_json::from_slice(&bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not decode {method} document: {e}"),
+            );
+        }
+    };
+    issue_svid_for(
+        service,
+        &doc.instance_id,
         &doc.tenant_id,
         doc.project_id.as_deref(),
     )

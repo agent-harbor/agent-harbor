@@ -216,6 +216,39 @@ pub struct AzureIidProof {
     pub key_id: String,
 }
 
+/// SC29 (AF 4.1): shared decoded document for the workload-identity
+/// enrollment methods (`iid_oci`, `k8s_projected_token`,
+/// `nomad_workload_identity`). As with the GCP/Azure paths, the
+/// structural-conformance scope accepts the simplified detached-
+/// signature wire shape; production swaps each verifier for its native
+/// proof (OCI instance principal, the K8s TokenReview API, Nomad's
+/// workload-identity JWKS) once the live-cloud harness lands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadIdentityDocument {
+    /// Stable workload identifier — OCI instance OCID, K8s pod UID, or
+    /// Nomad allocation id — bound into the issued SVID.
+    #[serde(rename = "instanceId")]
+    pub instance_id: String,
+    /// Tenant identifier bound by the provisioner.
+    #[serde(rename = "tenantId")]
+    pub tenant_id: String,
+    /// Optional project identifier.
+    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
+    pub project_id: Option<String>,
+}
+
+/// JSON shape the daemon POSTs in `proof` for the workload-identity
+/// methods. Identical wire shape to [`GcpIidProof`] / [`AzureIidProof`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadIdentityProof {
+    /// Base64-encoded JSON of [`WorkloadIdentityDocument`].
+    pub document: String,
+    /// Base64-encoded Ed25519 signature over the raw document bytes.
+    pub signature: String,
+    /// Hex SHA-256 of the signer's SPKI.
+    pub key_id: String,
+}
+
 /// Generic Ed25519-based detached-signature verifier. Used by both
 /// the GCP and Azure IID paths in SC13 — the production code will swap
 /// each for its native verification (Google's JWT / Azure's

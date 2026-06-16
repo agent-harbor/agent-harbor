@@ -87,6 +87,42 @@ use ah_vm::{VmCreateOptions, VmError, VmId, VmOrchestrator};
 // CloudOrchestrator trait
 // ---------------------------------------------------------------------------
 
+/// Request for the [`CloudOrchestrator::build_image`] op
+/// ([Cloud-VM-Base-Images.md §5](../../../specs/Public/Cloud-VM-Base-Images.md)).
+///
+/// `build_image` is the **build** half of the build/upload split: it
+/// produces or imports the cloud-native image for an AH-canonical name
+/// and returns the id `provision` references. It is distinct from
+/// [`CloudOrchestrator::upload_image`], which pushes an already-built
+/// local artifact to a registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildImageRequest {
+    /// Source artifact URL (the §6 OCI / dist fallback the AH publishing
+    /// pipeline produces, e.g. a GHCR blob URL).
+    pub source_url: String,
+    /// Expected lowercase-hex SHA-256 of the source artifact, if known.
+    pub source_sha256: Option<String>,
+    /// AH-canonical image name (e.g. `agent-harbor-base-x86_64-2026.06.10`).
+    pub name: String,
+    /// Target architecture (`x86_64`, `arm64`, …).
+    pub architecture: String,
+    /// Image version tag used for cache keying (`<arch>-<version>`).
+    pub version: String,
+}
+
+/// Outcome of [`CloudOrchestrator::build_image`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildImageOutcome {
+    /// Cloud-native image / snapshot id subsequent `provision` calls
+    /// reference.
+    pub image_id: String,
+    /// Regions the image was replicated to (empty when N/A).
+    pub replicated_to: Vec<String>,
+    /// `true` when the id was served from the adapter's local cache
+    /// rather than freshly built/imported (idempotent re-build).
+    pub cached: bool,
+}
+
 /// Cloud-specific extension to [`VmOrchestrator`].
 ///
 /// Implementations wrap a public-cloud or local-cloud compute API
@@ -144,8 +180,27 @@ pub trait CloudOrchestrator: VmOrchestrator {
 
     /// Upload a local image artifact and return the cloud-native id.
     /// Default: not available.
+    ///
+    /// This is the **upload** half of the build/upload split — it pushes
+    /// an already-built local artifact. See [`Self::build_image`] for the
+    /// build half.
     fn upload_image(&self, local_path: &std::path::Path, name: &str) -> Result<String, VmError> {
         let _ = (local_path, name);
+        Err(VmError::NotAvailable(self.cloud_id()))
+    }
+
+    /// Build / import the cloud-native image for an AH-canonical name and
+    /// return the id `provision` references, per
+    /// [Cloud-VM-Base-Images.md §5](../../../specs/Public/Cloud-VM-Base-Images.md).
+    ///
+    /// Three patterns exist across clouds (§5.1 native URL import, §5.2
+    /// per-tenant snapshot import via an embedded helper, §5.3
+    /// pre-published-only). The default here is the §5.3 behaviour:
+    /// pre-published clouds report `NotAvailable` (the wire `not_supported`
+    /// code) and reference the publishing pipeline; `provision` then uses
+    /// the AH-owned public image directly.
+    fn build_image(&self, req: &BuildImageRequest) -> Result<BuildImageOutcome, VmError> {
+        let _ = req;
         Err(VmError::NotAvailable(self.cloud_id()))
     }
 }
