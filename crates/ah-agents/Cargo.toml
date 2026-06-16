@@ -107,6 +107,9 @@ path = "../ah-logging"
 [dependencies.ah-recorder]
 path = "../ah-recorder"
 
+[dependencies.ah-running-agent]
+path = "../ah-running-agent"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
 

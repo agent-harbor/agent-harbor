@@ -777,6 +777,7 @@ dependencies = [
  "ah-logging",
  "ah-recorder",
  "ah-repo",
+ "ah-running-agent",
  "anyhow",
  "async-trait",
  "chrono",
