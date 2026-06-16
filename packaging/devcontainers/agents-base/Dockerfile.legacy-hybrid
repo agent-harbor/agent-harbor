@@ -13,7 +13,10 @@
 # agents is shared with the agent-harbor Nix package, defined at the
 # root of this repository, ensuring consistency".
 
-ARG NIX_BASE_IMAGE=agent-harbor-nix-base:latest
+# SC28: the Layer-2 hybrid was renamed to `agent-harbor-nix-on-ubuntu-base`;
+# the legacy `agent-harbor-nix-base` tag is kept for one release as a
+# publication alias. Accept either via the build arg.
+ARG NIX_BASE_IMAGE=agent-harbor-nix-on-ubuntu-base:latest
 FROM ${NIX_BASE_IMAGE}
 
 USER vscode

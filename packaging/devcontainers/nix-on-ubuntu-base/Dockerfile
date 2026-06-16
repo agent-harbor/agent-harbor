@@ -1,21 +1,37 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# SC11 — Layer-2 `agent-harbor-nix-base` image.
+# SC11/SC28 — Layer-2 `agent-harbor-nix-on-ubuntu-base` image (renamed
+# from `agent-harbor-nix-base` in SC28; old name kept as a publication
+# alias for one release).
+#
+# **DEPRECATION ALIAS.** This is the SC11 hybrid: Ubuntu 24.04 with
+# Nix installed on top. SC28 introduced two cleaner Layer-2 flavours
+# that new consumers should prefer:
+#   * Family A — `agent-harbor-nixos-devcontainer-base`
+#     (pure NixOS rootfs; `packaging/devcontainers/nixos-base/`).
+#   * Family B — `agent-harbor-ubuntu-devcontainer-base`
+#     (Ubuntu without Nix; `packaging/devcontainers/ubuntu-base/`).
+#
+# Existing consumers of `agent-harbor-nix-base:latest` continue to
+# work — the publication CI tags the new
+# `agent-harbor-nix-on-ubuntu-base` image with both names for one
+# release window. New recipes should declare `[base].flavor = "nixos"`
+# or `"ubuntu"` instead of `"hybrid"`.
 #
 # Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
 # Images"` item 1: standardize Nix, declare cache mount points, ship
 # `ah` + the enrollment-agent supervisor as ENTRYPOINT-recommended.
 #
-# Layer plan:
+# Layer plan (hybrid):
 #   Layer-1 = upstream OCI base (mcr.microsoft.com/devcontainers/base:ubuntu-24.04)
 #   Layer-2 = THIS image (nix installed, caches declared, ah baked in)
-#   Layer-2.5 = `agent-harbor-agents-base` (Nix-installed agentic CLIs)
+#   Layer-2.5 = `agent-harbor-agents-base-hybrid` (Nix-installed agentic CLIs)
 #   Layer-3 = project image (project devshell warmup, FSKit, etc.)
 #   Layer-4 = per-commit starting point (Session-Starting-Points.md)
 #
 # This Dockerfile can be built directly with `docker build` OR consumed
-# by `ah vm build` via packaging/devcontainers/nix-base/vm-recipe.toml
+# by `ah vm build` via packaging/devcontainers/nix-on-ubuntu-base/vm-recipe.toml
 # (which materialises the same stage as a `RUN` block when the recipe
 # driver dispatches `BaseKind::Devcontainer` via Dockerfile generation).
 
