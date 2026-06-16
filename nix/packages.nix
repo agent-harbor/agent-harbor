@@ -1274,6 +1274,10 @@
       # (e.g., ubuntu-vms.nix) without causing infinite recursion through config.packages
       legacyPackages = {
         ah-followerd = ah-followerd-binary;
+        # SC28: surface `ah-binary` for the devcontainer-nixos-base image
+        # in `nix/sc28-devcontainer-images.nix`. Same anti-recursion
+        # rationale as `ah-followerd` above.
+        ah-binary = ah-binary;
       };
 
       checks = {
