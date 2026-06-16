@@ -53,7 +53,7 @@
 #   R2_SECRET_ACCESS_KEY       - R2 API secret access key
 #
 # Public Release Repository (M5):
-#   CROSS_REPO_TOKEN              - PAT with contents:write scope on agent-harbor/agent-harbor
+#   CI_TOKEN_PROVIDER_APP_ID / CI_TOKEN_PROVIDER_PRIVATE_KEY - "CI Token Provider" GitHub App
 #                                   Required for uploading release artifacts to the public repo
 #
 # Optional Repository Variables:
@@ -744,13 +744,21 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64"
 
-      # M5: Push to public repository GHCR (agent-harbor/agent-harbor)
-      # This is guarded by the ENABLE_PUBLIC_RELEASE variable and requires
-      # a CROSS_REPO_TOKEN with packages:write scope on the public org.
+      # M5: Push to public repository GHCR (agent-harbor/agent-harbor-public)
+      # Guarded by ENABLE_PUBLIC_RELEASE; uses the CI Token Provider GitHub App
+      # (packages:write on the public org) instead of a PAT.
+      - name: Generate cross-repo token
+        id: app-token
+        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
       - name: Push to public GHCR
         if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
         env:
-          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
           PUBLIC_ORG="${PUBLIC_REPO%%/*}"
@@ -1907,12 +1915,20 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
 
       # M5: Upload release artifacts to the public repository.
-      # This creates a matching release in agent-harbor/agent-harbor with
+      # This creates a matching release in agent-harbor/agent-harbor-public with
       # the same tag and artifacts. Guarded by ENABLE_PUBLIC_RELEASE variable.
+      - name: Generate cross-repo token
+        id: app-token
+        if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
       - name: Upload release to public repository
         if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
         env:
-          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
           TAG="${GITHUB_REF_NAME}"
