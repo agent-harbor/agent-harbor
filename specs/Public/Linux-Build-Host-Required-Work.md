@@ -345,14 +345,23 @@ The SC15 harness inside an Ubuntu Tart VM is the **standing** way to
 exercise these — the items here are for verifying against a non-toy
 cluster (multi-node k3s; KubeVirt on hardware; HA Nomad).
 
-## 8. Pre-existing test-infra failures (B1 follow-up)
+## 8. Pre-existing test-infra failures (B1 follow-up) — Linux-CI confirmation
 
 [SC16-Stabilization-Report.md](SC16-Stabilization-Report.md) §"Caveat
 1" documents that 67 of 1529 `ah-cli` integration tests fail under
 default parallelism on macOS. SC23 commit `679bfac74` closed the
 SQLite DB-path collision class (Caveat 1.1). The "subprocess-spawning
-tests missing shared fixtures" class (Caveat 1.2) is unchanged and may
-be partially Linux-CI-specific:
+tests missing shared fixtures" class (Caveat 1.2) is unchanged.
+
+**Scope of THIS section.** Verify the suite passes on a Linux CI
+runner under the standard nestedvirt parallelism budget. (The
+implementation work to fix the per-test isolation pattern is host-
+portable and lives separately in
+[`Accumulated-Followups.md §3.1 + §3.2`](Accumulated-Followups.md);
+this section is the acceptance gate for that work, run on a Linux
+CI host.)
+
+The suites involved:
 
 - **`daemon_lifecycle`, `daemon_discovery`, `daemon_recording`,
   `daemon_acp`, `daemon_reconnect`, `daemon_rest`,

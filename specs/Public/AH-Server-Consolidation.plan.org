@@ -1532,13 +1532,13 @@
   | SC14      | nomad_job_wire_shape_matches_sc14_bi1_contract  | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
   | SC14      | sc14_orchestrator_ids_are_stable                | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
   | SC14      | kube_pod_delete_is_idempotent_and_cleans_up_secret | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs               | passing             |
-  | SC15      | scenario_aws_mock                               | tests/sc15-incus/scenarios/aws-mock.sh                                 | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
-  | SC15      | scenario_gcp_mock                               | tests/sc15-incus/scenarios/gcp-mock.sh                                 | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
-  | SC15      | scenario_hetzner_mock                           | tests/sc15-incus/scenarios/hetzner-mock.sh                             | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
-  | SC15      | scenario_k8s_real_k3s                           | tests/sc15-incus/scenarios/k8s-real-k3s.sh                             | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_aws_mock                               | tests/sc15-incus/scenarios/aws-mock.sh                                 | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_gcp_mock                               | tests/sc15-incus/scenarios/gcp-mock.sh                                 | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_hetzner_mock                           | tests/sc15-incus/scenarios/hetzner-mock.sh                             | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_k8s_real_k3s                           | tests/sc15-incus/scenarios/k8s-real-k3s.sh                             | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
   | SC15      | scenario_kubevirt_real                          | tests/sc15-incus/scenarios/kubevirt-real.sh                            | ships; SKIPs unconditionally without /dev/kvm + SC15 image wiring |
-  | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
-  | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; SKIPs (exit 77) until SC15 image wiring lands; see SC26 reconciliation |
+  | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
   | SC15      | sc15_substrate_readiness                        | tests/sc15-incus/substrate-readiness.sh                                | SC26: passing live on aarch64 Tart Ubuntu VM (Incus + k3s + Nomad all green) |
   | SC17      | default_mitm_proxy_env_covers_known_providers   | crates/ah-recorder/src/passthrough_recorder.rs                         | passing             |
   | SC17      | compose_recorder_env_overlays_proxy_env_on_baseline | crates/ah-recorder/src/passthrough_recorder.rs                     | passing             |
@@ -1548,6 +1548,51 @@
   | SC17      | probe_trace_shim_does_not_panic                 | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
   | SC17      | probe_mitm_ca_does_not_panic                    | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
   | SC17      | allocate_addr_feeds_recorder_proxy_env_helper   | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
+  | SC18      | spec_cross_link_graph_complete                  | (docs-only milestone; spec-graph reconciliation)                       | shipped (commit e9700fcc5) |
+  | SC19      | substrate_readiness_passes_live                 | tests/sc15-incus/substrate-readiness.sh                                | passing live on aarch64 Tart Ubuntu VM (Incus + k3s + Nomad) |
+  | SC19      | dev_vm_mitm_ca_and_trace_shim_baked_in          | scripts/dev-vm/...                                                     | shipped (commit f0324fccc) |
+  | SC20      | exec_identity_provider_round_trip               | crates/ah-identity-provider/                                           | shipped (commit 2710308b4) |
+  | SC20      | rest_server_logs_auth_mode_at_startup           | crates/ah-rest-server/                                                 | shipped (commit a1a25fc59) |
+  | SC20      | rest_server_emits_auth_success_failure_events   | crates/ah-rest-server/                                                 | shipped (commit 989023ca2) |
+  | SC21      | in_vm_local_services_drops_to_agent_user        | crates/ah-cli/src/server/in_vm_local_services.rs                       | shipped (commit 71b1703c2; unit-tested) |
+  | SC21      | in_vm_local_services_seven_pull_rpc_methods     | crates/ah-cli/src/server/in_vm_local_services.rs                       | shipped (commit 70b618e2e; unit-tested per method) |
+  | SC21      | passthrough_recorder_spawns_mitm_proxy          | crates/ah-recorder/                                                    | shipped (commit 74b3ee7b5); integration-level deferred to SC29 follow-ups §3.3 |
+  | SC22      | server_consolidation_smoke                      | crates/ah-cli/tests/server_consolidation_smoke.rs                      | shipped (SC2 + SC22; covered by per-test isolation pattern) |
+  | SC22      | ah_vm_promote_tag_image_round_trip              | crates/ah-cli/src/vm/                                                  | shipped (commit b5838ddb5) |
+  | SC22      | ah_vm_shell_resolves_image_alias                | crates/ah-cli/src/vm/                                                  | shipped (commit 4461efcab) |
+  | SC22      | ah_vm_import_sideload_validates_artifact        | crates/ah-cli/src/vm/                                                  | shipped (commit 0d89c1b02) |
+  | SC22      | ah_vm_gc_older_than_image_created_at            | crates/ah-cli/src/vm/                                                  | shipped (commit 515a35832) |
+  | SC22      | per_stage_cache_keys_chain_is_deterministic     | crates/ah-vm-recipe/src/cache.rs                                       | shipped (commit 17354834f) |
+  | SC22      | per_stage_cache_key_changes_only_from_modified_stage_forward | crates/ah-vm-recipe/src/cache.rs                          | shipped (commit 17354834f) |
+  | SC22      | svid_issuer_from_pem_materials_round_trips_ca_identity | crates/ah-rest-server/src/enrollment/svid.rs                    | shipped (commit 085e0aeb4) |
+  | SC22      | svid_issuer_from_pem_materials_rejects_malformed_input | crates/ah-rest-server/src/enrollment/svid.rs                    | shipped (commit 085e0aeb4) |
+  | SC22      | static_executor_router_cleans_routes_on_disconnect | crates/ah-rest-server/                                              | shipped (commit 6d7d6abd4) |
+  | SC22      | ah_server_install_plists                        | crates/ah-cli/                                                         | shipped (commit 93126d38c) |
+  | SC22      | legacy_dual_rest_hop_path_removed               | crates/ah-cli/src/agent/start.rs                                       | shipped (commits ae7bba240 + aa00117b0 docstring cleanup) |
+  | SC22      | tls_mitm_proxy_actually_spawned_in_vm           | crates/ah-cli/src/server/                                              | shipped (commit 053102def; closes SC21 A1 gap) |
+  | SC22      | sandbox_path_class_contract                     | crates/sandbox/tests/sandbox_path_classes.rs                           | pinned failing per design; tracked in SC29 follow-ups §5.1 |
+  | SC23      | per_test_db_path_threaded_through_generic_local_task_manager | crates/ah-cli/tests/daemon_rpc.rs                          | shipped (commit 679bfac74; closes Caveat 1.1) |
+  | SC23      | llm_api_proxy_build_dep_resolution_in_ah_agents | crates/ah-agents/src/test_utils.rs                                     | shipped (commit 9612ec434) |
+  | SC23      | macosx_sdk_threaded_through_nix_dev_shell       | flake.nix                                                              | shipped (commit 7f79b1dc1; closes Caveat 2) |
+  | SC23      | ah_rest_server_clippy_clean                     | crates/ah-rest-server/                                                 | shipped (commit 5a4790b0a) |
+  | SC24      | aarch64_linux_cross_compile_lane                | scripts/cross-compile/aarch64-linux.sh                                 | shipped (commit 0c1d7c62e); retired by SC27 per b8373aa8d |
+  | SC24      | run_sh_honours_posix_exit_77_as_skip            | tests/sc15-incus/run.sh                                                | shipped (commit 92809643d) |
+  | SC25      | ah_health_caches_lists_cache_mounts             | crates/ah-cli/                                                         | shipped (commit eb7d967ae; closes C4b) |
+  | SC25      | docker_orchestrator_implements_vm_orchestrator_trait | crates/ah-vm/                                                     | shipped (commit 22d7a7e8e; closes C3) |
+  | SC25      | per_agent_hooks_post_session_moment_to_recorder_uds | packaging/devcontainers/agents-base/hooks/                         | shipped (commit 737edbf93); recorder ingestion endpoint tracked in SC29 follow-ups §1.1 |
+  | SC26      | sc17_to_sc25_deferrals_reconciled               | specs/Public/SC16-Stabilization-Report.md §"SC17–SC26 reconciliation"  | shipped (commit 4294761e1) |
+  | SC26      | substrate_readiness_aarch64_fix                 | tests/sc15-incus/                                                      | shipped (commit 1431710b4) |
+  | SC27      | ah_linux_nixos_base_evaluatable                 | nix/sc27-base-images.nix                                               | shipped (commit 9072a21a0); live build tracked in SC29 §3 (Family A) |
+  | SC27      | ah_linux_ubuntu_base_dockerfile_lints           | packaging/sc27-base-images/ubuntu/                                     | shipped (commit ef0b14225); live build tracked in SC29 §3 (Family B) |
+  | SC27      | run_sh_two_flavor_base_image_support            | tests/sc15-incus/run.sh                                                | shipped (commit 3089c1b02) |
+  | SC28      | ah_devcontainer_nixos_base_evaluatable          | nix/sc28-devcontainer-images.nix                                       | shipped (commit 432f60104); live build tracked in SC29 §4 (Family A) |
+  | SC28      | ah_devcontainer_ubuntu_base_dockerfile_lints    | packaging/devcontainers/ubuntu-base/                                   | shipped (commit 1fdd34f7c); live build tracked in SC29 §4 (Family B) |
+  | SC28      | layer_25_agents_base_flavor_aware               | packaging/devcontainers/agents-base/                                   | shipped (commit baa2db674) |
+  | SC28      | layer_3_project_devcontainer_accepts_base_flavor | .devcontainer/Dockerfile                                              | shipped (commit ecafccfba) |
+  | SC29      | linux_build_host_required_work_outline_present  | specs/Public/Linux-Build-Host-Required-Work.md                         | shipped (commit d400af48d) |
+  | SC29      | accumulated_followups_catalog_present           | specs/Public/Accumulated-Followups.md                                  | shipped (commit e4a981056) |
+  | SC29      | every_status_doc_cross_links_consolidated_outline | specs/Public/*.md + tests/sc15-incus/*.md + packaging/devcontainers/SC28-LIVE-VERIFICATION.md | shipped (commit 84f25b6e3) |
+  | SC29      | legacy_devcontainer_rest_hop_docstring_purged   | crates/ah-cli/src/agent/start.rs                                       | shipped (commit aa00117b0) |
 
 * Open questions
 
