@@ -222,6 +222,14 @@
           # Seccomp library for sandboxing functionality
           pkgs.libseccomp # Required for seccomp-based sandboxing
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
+          # TPM 2.0 sealing unlock backend (ah-vault `tpm` feature).
+          # tss-esapi-sys links the tss2-sys/tss2-esys system libraries via
+          # pkg-config; the pre-commit `clippy --all-features` hook activates the
+          # `tpm` feature, so these must be present for every Rust commit. swtpm +
+          # tpm2-tools provide a software TPM for the seal/unseal integration test.
+          pkgs.tpm2-tss # tss2-sys.pc / tss2-esys.pc for tss-esapi-sys
+          pkgs.swtpm # software TPM 2.0 for headless seal/unseal tests
+          pkgs.tpm2-tools # tpm2_* CLI utilities for TPM test setup
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
           # Sandbox runtimes for workspace isolation tests
