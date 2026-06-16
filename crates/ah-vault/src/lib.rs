@@ -44,6 +44,7 @@ pub mod object;
 pub mod paths;
 pub mod provenance;
 pub mod recovery;
+pub mod scaling;
 pub mod session;
 pub mod team;
 pub mod umk;
@@ -68,6 +69,7 @@ pub use recovery::{
 // produce/verify shared-credential provenance without a direct dependency on
 // `ah-vault-crypto`.
 pub use ah_vault_crypto::sign::{ProvenanceSigner, ProvenanceVerifier};
+pub use scaling::{MLS_GRADUATION_THRESHOLD_MEMBERS, RewrapCost, measure_removal_rewrap};
 pub use session::SessionCache;
 pub use team::{
     MemberRecord, RemovalOutcome, RotatedTeamKeys, SharedObject, TeamKey, TeamState,
