@@ -827,6 +827,182 @@ impl Vault {
         object.open(team_key)
     }
 
+    /// Unwrap a team's current Team Key using **this unlocked vault's identity
+    /// X25519 keypair** as the member recipient. The vault's identity X25519
+    /// public key must be on the team roster (i.e. this user is a member).
+    /// Requires an unlocked session. This is the facade entry the `share`/sync
+    /// flows use to obtain the live Team Key without exposing the raw keypair.
+    pub fn unwrap_team_key_as_identity(&mut self, team_id: &str) -> Result<TeamKey> {
+        let state = self.read_team(team_id)?;
+        let unlocked = self.unlocked()?;
+        state.unwrap_team_key(&unlocked.x25519)
+    }
+
+    /// This unlocked vault's **identity X25519 public key** — the recipient key a
+    /// team wraps its Team Key to when adding this user as a member. Requires an
+    /// unlocked session.
+    pub fn identity_x25519_public(&mut self) -> Result<[u8; 32]> {
+        let unlocked = self.unlocked()?;
+        Ok(unlocked.x25519.public().to_bytes())
+    }
+
+    /// Resolve **this user's member id** on a team by matching this unlocked
+    /// vault's identity X25519 public key against the team roster. Requires an
+    /// unlocked session and membership ([`VaultError::MemberNotFound`] otherwise).
+    /// Used by `share` to name the sharer as the default authorized refresher.
+    pub fn my_member_id(&mut self, team_id: &str) -> Result<String> {
+        let state = self.read_team(team_id)?;
+        let mine = {
+            let unlocked = self.unlocked()?;
+            unlocked.x25519.public().to_bytes()
+        };
+        state
+            .members
+            .values()
+            .find(|m| m.x25519_public == mine)
+            .map(|m| m.id.clone())
+            .ok_or_else(|| VaultError::MemberNotFound(crate::hex::encode(&mine)))
+    }
+
+    // --- Authorized-refresher provenance (M7) --------------------------------
+
+    /// This vault's published **identity Ed25519 public key** — the key a member
+    /// publishes so a team can designate them as an authorized refresher and so
+    /// other members can verify their signed shared-secret versions. Reads it from
+    /// `vault/umk.json` (it does not require an unlocked session). Returns
+    /// [`VaultError::NoVault`] when logged out.
+    pub fn identity_ed25519_public(&self) -> Result<[u8; 32]> {
+        Ok(self.read_wrapped()?.ed25519_public)
+    }
+
+    /// Designate the team-wide **authorized refresher** (M7): the member id +
+    /// their published Ed25519 public key authorized to write/refresh the team's
+    /// shared secrets. Persists the updated team state.
+    pub fn set_team_default_refresher(
+        &mut self,
+        team_id: &str,
+        member_id: &str,
+        ed25519_public: [u8; 32],
+    ) -> Result<()> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        state.set_default_refresher(member_id, ed25519_public)?;
+        self.write_team_state(&sanitized, &state)
+    }
+
+    /// Designate a **per-secret authorized-refresher override** (M7) for one
+    /// shared object id, taking precedence over the team default for that secret.
+    pub fn set_team_secret_refresher(
+        &mut self,
+        team_id: &str,
+        object_id: &str,
+        member_id: &str,
+        ed25519_public: [u8; 32],
+    ) -> Result<()> {
+        let sanitized = sanitize_team_id(team_id);
+        let mut state = self.read_team(team_id)?;
+        state.set_secret_refresher(object_id, member_id, ed25519_public)?;
+        self.write_team_state(&sanitized, &state)
+    }
+
+    /// Seal a credential into a **signed** shared vault object (M7): the DEK is
+    /// wrapped to the team's Team Key (so every member decrypts), and the
+    /// authorized refresher (`signer_id`, this unlocked vault's identity Ed25519
+    /// key) signs `(secret-id, version, ciphertext, timestamp)`. The signed
+    /// version is the object's next sync-state version; `timestamp` is the current
+    /// wall-clock time in Unix seconds. Requires an unlocked session. Returns the
+    /// object id.
+    ///
+    /// Refreshing an existing shared secret re-runs this: a fresh DEK + a fresh
+    /// signature at the bumped version, exactly the M7 refresh path.
+    pub fn seal_shared_credential_signed(
+        &mut self,
+        team_id: &str,
+        team_key: &TeamKey,
+        account: &str,
+        agent: &str,
+        plaintext: &[u8],
+        signer_id: &str,
+    ) -> Result<String> {
+        let id = object_id(account, agent);
+        // The version this write advances to (1 for a fresh object, else +1).
+        let next_version = {
+            let state = self.read_sync_state()?;
+            state.objects.get(&id).map(|s| s.version + 1).unwrap_or(1)
+        };
+        let timestamp = now_unix();
+
+        let signer = {
+            let unlocked = self.unlocked()?;
+            // Clone the identity signer's seed so we don't hold a session borrow
+            // across the subsequent &mut self writes. The signer zeroizes on drop.
+            unlocked.ed25519.clone_signer()
+        };
+
+        let object = SharedObject::seal_signed(
+            id.clone(),
+            team_id,
+            team_key,
+            plaintext,
+            signer_id,
+            &signer,
+            next_version,
+            timestamp,
+        )?;
+
+        self.ensure_objects_dir()?;
+        self.write_shared_object(&object)?;
+        let mut state = self.read_sync_state()?;
+        state.set_version(&id, next_version);
+        self.write_sync_state(&state)?;
+        Ok(id)
+    }
+
+    /// Open a shared object **only if** its refresher provenance verifies against
+    /// the team's authorized refresher (M7). A missing / invalid /
+    /// non-authorized-signer signature is rejected before the payload is ever
+    /// decrypted. This is the member-side gate every consumer of a shared version
+    /// must pass.
+    pub fn open_shared_object_verified(
+        &self,
+        team_id: &str,
+        object_id: &str,
+        team_key: &TeamKey,
+    ) -> Result<Vec<u8>> {
+        let team = self.read_team(team_id)?;
+        let object = self
+            .read_shared_object(object_id)?
+            .ok_or_else(|| VaultError::ObjectNotFound(object_id.to_string()))?;
+        object.open_verified(&team, team_key)
+    }
+
+    /// **Unshare** a shared object (M7): delete its `vault/objects/<id>.json`
+    /// file, drop its sync-state entry, and clear any per-secret refresher
+    /// override for it on the team. Returns `true` if a shared object file was
+    /// removed. The team's Team Key / membership is untouched (other shared
+    /// secrets remain readable); truly revoking knowledge an ex-member already
+    /// gained still requires upstream rotation (design §"True revocation").
+    pub fn unshare_object(&mut self, team_id: &str, object_id: &str) -> Result<bool> {
+        let path = self.paths.object_file(object_id);
+        let existed = path.is_file();
+        if existed {
+            fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
+        }
+        // Drop the sync-state entry so it is not re-pushed as a live object.
+        let mut state = self.read_sync_state()?;
+        if state.objects.remove(object_id).is_some() {
+            self.write_sync_state(&state)?;
+        }
+        // Clear a per-secret refresher override, if the team exists.
+        let sanitized = sanitize_team_id(team_id);
+        if let Ok(mut team) = self.read_team(team_id) {
+            if team.secret_refreshers.remove(object_id).is_some() {
+                self.write_team_state(&sanitized, &team)?;
+            }
+        }
+        Ok(existed)
+    }
+
     /// Read a shared object by id (`Ok(None)` when absent).
     pub fn read_shared_object(&self, object_id: &str) -> Result<Option<SharedObject>> {
         let path = self.paths.object_file(object_id);
@@ -1001,6 +1177,16 @@ impl Drop for Vault {
             p.zeroize();
         }
     }
+}
+
+/// The current wall-clock time as Unix seconds (the timestamp signed into a
+/// shared-secret provenance record, M7). Falls back to `0` if the system clock
+/// is before the Unix epoch (never panics).
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// A fresh random 128-bit hex token used as a stable per-vault id for the OS

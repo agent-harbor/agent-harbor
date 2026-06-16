@@ -60,8 +60,10 @@
 //! pretends re-wrapping alone revokes knowledge.
 
 use crate::error::{Result, VaultError};
+use crate::provenance::{RefresherDesignation, SharedProvenance};
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{generate_dek, open_secret, seal_secret, unwrap_dek, wrap_dek};
+use ah_vault_crypto::sign::ProvenanceSigner;
 use ah_vault_crypto::wrap::{
     RecipientKeypair, RecipientPublicKey, unwrap_with_recipient, wrap_to_recipient,
 };
@@ -155,6 +157,16 @@ pub struct TeamState {
     pub min_decryption_epoch: u64,
     /// Enrolled members keyed by member id (`BTreeMap` keeps the JSON stable).
     pub members: BTreeMap<String, MemberRecord>,
+    /// The team-wide **authorized refresher** (M7): the member id + published
+    /// Ed25519 key authorized to write/refresh shared secrets that do not carry a
+    /// per-secret override. `None` until a refresher is designated.
+    #[serde(default)]
+    pub default_refresher: Option<RefresherDesignation>,
+    /// Per-secret authorized-refresher overrides (M7), keyed by the shared
+    /// object's id. An entry here takes precedence over [`Self::default_refresher`]
+    /// for that one secret.
+    #[serde(default)]
+    pub secret_refreshers: BTreeMap<String, RefresherDesignation>,
 }
 
 impl TeamState {
@@ -213,8 +225,56 @@ impl TeamState {
             epoch: 1,
             min_decryption_epoch: 1,
             members: roster,
+            default_refresher: None,
+            secret_refreshers: BTreeMap::new(),
         };
         Ok((state, team_key))
+    }
+
+    /// Designate the team-wide **authorized refresher** (M7): the member id +
+    /// their published Ed25519 key authorized to write/refresh shared secrets.
+    /// Applies to every shared secret without a per-secret override. The
+    /// `member_id` must be a current member.
+    pub fn set_default_refresher(
+        &mut self,
+        member_id: &str,
+        ed25519_public: [u8; 32],
+    ) -> Result<()> {
+        if !self.members.contains_key(member_id) {
+            return Err(VaultError::MemberNotFound(member_id.to_string()));
+        }
+        self.default_refresher = Some(RefresherDesignation::new(member_id, ed25519_public));
+        Ok(())
+    }
+
+    /// Designate a **per-secret authorized-refresher override** (M7) for one
+    /// shared object id, taking precedence over the team default for that secret.
+    /// The `member_id` must be a current member.
+    pub fn set_secret_refresher(
+        &mut self,
+        object_id: &str,
+        member_id: &str,
+        ed25519_public: [u8; 32],
+    ) -> Result<()> {
+        if !self.members.contains_key(member_id) {
+            return Err(VaultError::MemberNotFound(member_id.to_string()));
+        }
+        self.secret_refreshers.insert(
+            object_id.to_string(),
+            RefresherDesignation::new(member_id, ed25519_public),
+        );
+        Ok(())
+    }
+
+    /// Resolve the **authorized refresher** for a shared object id: the per-secret
+    /// override if present, else the team default. Returns
+    /// [`VaultError::NoRefresher`] if neither is designated — a member must not
+    /// trust a shared version when no published key exists to verify it against.
+    pub fn authorized_refresher(&self, object_id: &str) -> Result<&RefresherDesignation> {
+        self.secret_refreshers
+            .get(object_id)
+            .or(self.default_refresher.as_ref())
+            .ok_or_else(|| VaultError::NoRefresher(object_id.to_string()))
     }
 
     /// Unwrap the **current-epoch** Team Key for a member, using that member's
@@ -419,6 +479,13 @@ pub struct SharedObject {
     /// including its algorithm id and commitment tag).
     #[serde(with = "crate::hex::vec")]
     pub sealed_secret: Vec<u8>,
+    /// The **authorized-refresher provenance** for this version (M7): who signed
+    /// it, at what version + timestamp, and the Ed25519 signature over
+    /// `(secret-id, version, ciphertext, timestamp)`. `None` only for the legacy
+    /// M6 unsigned [`seal`](Self::seal) path; members reject an unsigned version
+    /// via [`verify_provenance`](Self::verify_provenance).
+    #[serde(default)]
+    pub provenance: Option<SharedProvenance>,
 }
 
 impl SharedObject {
@@ -437,7 +504,77 @@ impl SharedObject {
             must_rotate: false,
             wrapped_dek,
             sealed_secret,
+            provenance: None,
         })
+    }
+
+    /// Seal `plaintext` into a new **signed** shared object (M7): like
+    /// [`seal`](Self::seal), but the authorized refresher then signs the tuple
+    /// `(secret-id, version, ciphertext, timestamp)` with their Ed25519 key and
+    /// the signature is attached as [`SharedProvenance`]. The signed `secret-id`
+    /// is the object's stable id; `ciphertext` is the object's `sealed_secret`
+    /// AEAD blob (so the signature binds to the exact encrypted payload);
+    /// `version` and `timestamp` are recorded on the provenance record.
+    ///
+    /// `signer_id` is the refresher's member id; `signer` is their Ed25519
+    /// identity signer. Member clients later verify with
+    /// [`verify_provenance`](Self::verify_provenance).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_signed(
+        id: String,
+        team_id: &str,
+        team_key: &TeamKey,
+        plaintext: &[u8],
+        signer_id: &str,
+        signer: &ProvenanceSigner,
+        version: u64,
+        timestamp: i64,
+    ) -> Result<Self> {
+        let mut object = Self::seal(id, team_id, team_key, plaintext)?;
+        object.provenance = Some(SharedProvenance::sign(
+            signer_id,
+            signer,
+            &object.id,
+            version,
+            &object.sealed_secret,
+            timestamp,
+        ));
+        Ok(object)
+    }
+
+    /// **Member-side provenance gate** (M7): verify this object's refresher
+    /// signature against the team's *authorized refresher* designation, returning
+    /// `Ok(())` only when the signature is present, well-formed, and verifies over
+    /// this object's own `(id, version, sealed_secret, timestamp)`.
+    ///
+    /// Rejections:
+    /// - [`VaultError::MissingProvenance`] — no signature attached at all;
+    /// - [`VaultError::NoRefresher`] — the team designated no refresher to check
+    ///   against (surfaced by [`TeamState::authorized_refresher`]);
+    /// - [`VaultError::ProvenanceVerification`] — the signature is invalid,
+    ///   tampered, or from a key other than the authorized refresher's (i.e. a
+    ///   non-authorized member's write, even if relayed by the server).
+    ///
+    /// A member MUST call this and require `Ok(())` before trusting/using a new
+    /// shared version. This is the authoritative guarantee; any server-side ACL
+    /// is advisory.
+    pub fn verify_provenance(&self, team: &TeamState) -> Result<()> {
+        let prov = self
+            .provenance
+            .as_ref()
+            .ok_or_else(|| VaultError::MissingProvenance(self.id.clone()))?;
+        let authorized = team.authorized_refresher(&self.id)?;
+        prov.verify(&self.id, &self.sealed_secret, authorized)
+    }
+
+    /// Open this shared object **only if** its refresher provenance verifies
+    /// against the team's authorized refresher (M7). Combines
+    /// [`verify_provenance`](Self::verify_provenance) with [`open`](Self::open) so
+    /// a caller cannot accidentally use an unverified version. Returns the
+    /// provenance error before ever unwrapping the DEK on a bad signature.
+    pub fn open_verified(&self, team: &TeamState, team_key: &TeamKey) -> Result<Vec<u8>> {
+        self.verify_provenance(team)?;
+        self.open(team_key)
     }
 
     /// Open this shared object under `team_key`, returning the original
@@ -932,5 +1069,241 @@ mod tests {
         let state = v.read_team("ops").expect("team");
         let new_tk = state.unwrap_team_key(&alice).expect("alice new key");
         assert_eq!(v.open_shared_object(&id, &new_tk).expect("open"), pt);
+    }
+
+    /// test_shared_credential_provenance_required — a member REJECTS a
+    /// shared-credential update that lacks a valid refresher signature, whether
+    /// the signature is entirely missing or tampered. Proves the member-side gate
+    /// requires a present, well-formed, authorized signature before trusting a
+    /// version, and that a tampered ciphertext/version/timestamp/signature all
+    /// fail.
+    #[test]
+    fn test_shared_credential_provenance_required() {
+        let alice = RecipientKeypair::generate();
+        let bob = RecipientKeypair::generate();
+        let members = vec![
+            ("alice".to_string(), alice.public().to_bytes()),
+            ("bob".to_string(), bob.public().to_bytes()),
+        ];
+        let (mut state, team_key) = TeamState::create("eng", &members).expect("create team");
+
+        // Alice is the authorized refresher, identified by her Ed25519 key.
+        let alice_signer = ProvenanceSigner::generate();
+        state
+            .set_default_refresher("alice", alice_signer.verifying_key().to_bytes())
+            .expect("designate refresher");
+
+        let pt = payload();
+        let id = crate::object::object_id("team-shared", "claude");
+
+        // (1) A correctly SIGNED version verifies and opens for a member (Bob).
+        let signed = SharedObject::seal_signed(
+            id.clone(),
+            "eng",
+            &team_key,
+            &pt,
+            "alice",
+            &alice_signer,
+            1,
+            1_750_000_000,
+        )
+        .expect("seal signed");
+        signed.verify_provenance(&state).expect("valid signature verifies");
+        let bob_tk = state.unwrap_team_key(&bob).expect("bob team key");
+        assert_eq!(
+            signed.open_verified(&state, &bob_tk).expect("bob opens verified"),
+            pt
+        );
+
+        // (2) MISSING provenance: the legacy unsigned seal path is rejected by a
+        // member. The DEK still opens (it is a structurally valid shared object),
+        // but the member-side gate refuses it BEFORE trusting the version.
+        let unsigned =
+            SharedObject::seal(id.clone(), "eng", &team_key, &pt).expect("seal unsigned");
+        assert!(unsigned.provenance.is_none());
+        assert!(
+            matches!(
+                unsigned.verify_provenance(&state),
+                Err(VaultError::MissingProvenance(_))
+            ),
+            "a member must reject an unsigned shared version"
+        );
+        assert!(
+            matches!(
+                unsigned.open_verified(&state, &bob_tk),
+                Err(VaultError::MissingProvenance(_))
+            ),
+            "open_verified must refuse to decrypt an unsigned version"
+        );
+
+        // (3) TAMPERED ciphertext: take the valid signed object but mutate the
+        // sealed payload after signing. The signature no longer covers these
+        // bytes, so verification fails (and we never reach a decrypt).
+        let mut tampered_ct = signed.clone();
+        tampered_ct.sealed_secret[0] ^= 0x01;
+        assert!(
+            matches!(
+                tampered_ct.verify_provenance(&state),
+                Err(VaultError::ProvenanceVerification(_))
+            ),
+            "tampering the ciphertext invalidates the signature"
+        );
+
+        // (4) TAMPERED signature byte.
+        let mut tampered_sig = signed.clone();
+        if let Some(p) = tampered_sig.provenance.as_mut() {
+            p.signature[0] ^= 0x01;
+        }
+        assert!(matches!(
+            tampered_sig.verify_provenance(&state),
+            Err(VaultError::ProvenanceVerification(_))
+        ));
+
+        // (5) TAMPERED committed version / timestamp (the signature commits to
+        // the exact version + timestamp; changing either breaks it).
+        let mut tampered_ver = signed.clone();
+        if let Some(p) = tampered_ver.provenance.as_mut() {
+            p.version += 1;
+        }
+        assert!(matches!(
+            tampered_ver.verify_provenance(&state),
+            Err(VaultError::ProvenanceVerification(_))
+        ));
+        let mut tampered_ts = signed.clone();
+        if let Some(p) = tampered_ts.provenance.as_mut() {
+            p.timestamp += 1;
+        }
+        assert!(matches!(
+            tampered_ts.verify_provenance(&state),
+            Err(VaultError::ProvenanceVerification(_))
+        ));
+
+        // (6) NO refresher designated: a team that designated no refresher has no
+        // key to verify against, so even a signed version is refused (the member
+        // cannot establish authority). Build a separate team without a refresher.
+        let (no_ref_state, no_ref_key) =
+            TeamState::create("eng2", &[("alice".to_string(), alice.public().to_bytes())])
+                .expect("create team 2");
+        let signed2 = SharedObject::seal_signed(
+            crate::object::object_id("team-shared", "claude"),
+            "eng2",
+            &no_ref_key,
+            &pt,
+            "alice",
+            &alice_signer,
+            1,
+            1_750_000_000,
+        )
+        .expect("seal signed 2");
+        assert!(matches!(
+            signed2.verify_provenance(&no_ref_state),
+            Err(VaultError::NoRefresher(_))
+        ));
+    }
+
+    /// test_non_refresher_write_rejected_cryptographically — an update SIGNED by a
+    /// NON-authorized member is not accepted by member clients even if a malicious
+    /// server relays it as the right version. This proves the guarantee is the
+    /// CRYPTOGRAPHIC signature (verified against the authorized refresher's key),
+    /// not merely an ACL: the non-refresher's signature is a perfectly valid
+    /// Ed25519 signature, yet it fails because it is verified against alice's key.
+    #[test]
+    fn test_non_refresher_write_rejected_cryptographically() {
+        let alice = RecipientKeypair::generate();
+        let mallory = RecipientKeypair::generate();
+        let members = vec![
+            ("alice".to_string(), alice.public().to_bytes()),
+            // Mallory is a *legitimate team member* (she can decrypt via the Team
+            // Key) but is NOT the authorized refresher.
+            ("mallory".to_string(), mallory.public().to_bytes()),
+        ];
+        let (mut state, team_key) = TeamState::create("eng", &members).expect("create team");
+
+        // Alice is the sole authorized refresher.
+        let alice_signer = ProvenanceSigner::generate();
+        state
+            .set_default_refresher("alice", alice_signer.verifying_key().to_bytes())
+            .expect("designate alice");
+
+        // Mallory has her own (valid) Ed25519 identity key.
+        let mallory_signer = ProvenanceSigner::generate();
+        assert_ne!(
+            mallory_signer.verifying_key().to_bytes(),
+            alice_signer.verifying_key().to_bytes()
+        );
+
+        let pt = payload();
+        let id = crate::object::object_id("team-shared", "claude");
+
+        // MALLORY forges a "refresh": she seals a version and signs it with HER
+        // OWN key, even stamping alice's id in the signer_id field (as a malicious
+        // relay might). The signature itself is a valid Ed25519 signature over the
+        // tuple under Mallory's key.
+        let malicious = SharedObject::seal_signed(
+            id.clone(),
+            "eng",
+            &team_key,
+            &pt,
+            "alice", // lies about the signer id
+            &mallory_signer,
+            1,
+            1_750_000_000,
+        )
+        .expect("mallory seals");
+
+        // Sanity: Mallory's signature IS valid under Mallory's own key — so this
+        // is not a broken/empty signature; the rejection is purely "wrong signer".
+        let mallory_designation = crate::provenance::RefresherDesignation::new(
+            "mallory",
+            mallory_signer.verifying_key().to_bytes(),
+        );
+        malicious
+            .provenance
+            .as_ref()
+            .expect("provenance present")
+            .verify(
+                &malicious.id,
+                &malicious.sealed_secret,
+                &mallory_designation,
+            )
+            .expect("mallory's sig is valid under mallory's own key");
+
+        // CRYPTOGRAPHIC REJECTION: the member verifies against the AUTHORIZED
+        // refresher (alice). Mallory's signature does not verify against alice's
+        // key, so the member rejects the version — even though the server relayed
+        // it claiming signer_id = "alice". This is the signature, not an ACL.
+        assert!(
+            matches!(
+                malicious.verify_provenance(&state),
+                Err(VaultError::ProvenanceVerification(_))
+            ),
+            "a non-refresher's write must fail cryptographic verification against the authorized key"
+        );
+
+        // And the verified-open path likewise refuses to decrypt it for a member.
+        let alice_tk = state.unwrap_team_key(&alice).expect("alice team key");
+        assert!(matches!(
+            malicious.open_verified(&state, &alice_tk),
+            Err(VaultError::ProvenanceVerification(_))
+        ));
+
+        // Whereas a genuine refresh signed by ALICE (the authorized key) is
+        // accepted — confirming the gate is specific to the authorized key, not a
+        // blanket rejection.
+        let genuine = SharedObject::seal_signed(
+            id.clone(),
+            "eng",
+            &team_key,
+            &pt,
+            "alice",
+            &alice_signer,
+            1,
+            1_750_000_000,
+        )
+        .expect("alice seals");
+        assert_eq!(
+            genuine.open_verified(&state, &alice_tk).expect("alice's signed version opens"),
+            pt
+        );
     }
 }

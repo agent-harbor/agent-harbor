@@ -46,6 +46,15 @@ impl ProvenanceSigner {
         }
     }
 
+    /// Produce an independent copy of this signer (same Ed25519 seed). Lets a
+    /// caller obtain an owned signer without holding a borrow of the structure
+    /// the original lives in; both copies zeroize their seed on drop.
+    pub fn clone_signer(&self) -> Self {
+        Self {
+            signing: self.signing.clone(),
+        }
+    }
+
     /// The public verifying key, safe to publish.
     pub fn verifying_key(&self) -> ProvenanceVerifier {
         ProvenanceVerifier {

@@ -166,6 +166,35 @@ pub enum CredentialCommands {
     },
     /// Lock the vault session (zeroize the cached UMK + keys) (M5).
     Lock,
+    /// Share a credential with a team under authorized-refresher provenance (M7).
+    ///
+    /// Seals the account's credential into a team-shared object (DEK wrapped to
+    /// the team's Team Key, so every member decrypts) and signs
+    /// `(secret-id, version, ciphertext, timestamp)` with the authorized
+    /// refresher's Ed25519 identity key. Members verify that signature before
+    /// trusting a version. The default refresher is the sharer.
+    Share {
+        /// Account name or alias to share.
+        account: String,
+        /// The team to share with (must already exist; you must be a member).
+        #[arg(long)]
+        team: String,
+        /// The authorized refresher member id (default: the sharer).
+        #[arg(long)]
+        refresher: Option<String>,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Stop sharing a credential with a team (M7): removes the shared object and
+    /// its per-secret refresher override. The Team Key is untouched.
+    Unshare {
+        /// Account name or alias to unshare.
+        account: String,
+        /// The team to unshare from.
+        #[arg(long)]
+        team: String,
+    },
     /// Sync the vault's credential objects with the platform (M4).
     ///
     /// With no direction flag, runs a full bidirectional sync (push then pull).
@@ -411,6 +440,31 @@ impl CredentialsArgs {
                 self.json,
             ),
             CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
+            CredentialCommands::Share {
+                account,
+                team,
+                refresher,
+                passphrase,
+            } => {
+                crate::credentials::share::run_share(
+                    &credentials_config,
+                    &account,
+                    &team,
+                    refresher.as_deref(),
+                    passphrase,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Unshare { account, team } => {
+                crate::credentials::share::run_unshare(
+                    &credentials_config,
+                    &account,
+                    &team,
+                    self.json,
+                )
+                .await
+            }
         }
     }
 }

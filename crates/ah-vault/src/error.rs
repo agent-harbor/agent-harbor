@@ -136,6 +136,27 @@ pub enum VaultError {
     /// decrypt (older than its `min_decryption_epoch`, i.e. archived).
     #[error("shared object epoch {0} is older than the team's minimum decryption epoch")]
     EpochArchived(u64),
+
+    /// A shared-credential update arrived without any refresher provenance
+    /// signature (M7). A member MUST refuse to trust/use an unsigned shared
+    /// version — the authoritative guarantee is the client-verified Ed25519
+    /// signature, not a server ACL.
+    #[error("shared object {0} carries no refresher provenance signature")]
+    MissingProvenance(String),
+
+    /// A shared-credential update's provenance signature did not verify against
+    /// the team's *authorized refresher* public key (M7): the signature is
+    /// missing-valid, tampered, signed by a non-authorized member, or covers a
+    /// different `(secret-id, version, ciphertext, timestamp)` tuple than the
+    /// object presents. The member rejects the version cryptographically.
+    #[error("shared object {0} provenance signature is invalid or from a non-authorized signer")]
+    ProvenanceVerification(String),
+
+    /// A shared secret has no authorized refresher designated for the team
+    /// (neither a per-secret override nor a team default), so no published key
+    /// exists to verify a refresh against.
+    #[error("no authorized refresher is designated for shared secret {0}")]
+    NoRefresher(String),
 }
 
 impl VaultError {
