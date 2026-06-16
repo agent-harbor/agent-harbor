@@ -66,6 +66,7 @@ ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
+ah-running-agent = { workspace = true }
 ah-sandbox-windows = { workspace = true }
 ah-scenario-format = { workspace = true }
 # Schedule-spec parser (Phase S.3) for the validate-schedule and

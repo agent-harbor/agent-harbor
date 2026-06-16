@@ -2357,6 +2357,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-mock-client",
+ "ah-running-agent",
  "ah-sandbox-windows",
  "ah-scenario-format",
  "ah-scheduled-tasks-parser",
@@ -2443,6 +2444,7 @@ name = "ah-running-agent"
 version = "0.2.0"
 dependencies = [
  "ah-core",
+ "ah-domain-types",
  "anyhow",
  "async-trait",
  "chrono",
