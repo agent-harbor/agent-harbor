@@ -243,7 +243,78 @@ Useful homes for those narrow regressions:
    — not a reason to retry until green.
 4. **Fix the cause, re-run the narrow case, then re-run the whole suite** to
    confirm no regression elsewhere.
-5. **Never** resolve a failure by skipping, ignoring, loosening, or deleting.
+5. **Publish every confirmed improvement immediately** (see
+   [Publishing Confirmed Improvements](#publishing-confirmed-improvements)).
+   As soon as the status quo is verified to be better — some previously
+   failing tests now pass, and no new regressions were introduced — commit
+   the fix and advance all release branches to that commit. Do this
+   incrementally, after each confirmed step, not only at the very end.
+6. **Never** resolve a failure by skipping, ignoring, loosening, or deleting.
+
+## Publishing Confirmed Improvements
+
+Fixing tests is incremental. Every time you confirm the status quo has
+genuinely improved — **one or more previously failing tests now pass _and_ no
+new regressions were introduced** — treat that as a checkpoint to publish, not
+a private milestone to sit on. Don't batch a day's worth of fixes into a single
+end-of-session push; the longer a confirmed improvement stays only on your
+working branch, the more the release branches drift and the harder the eventual
+merge becomes.
+
+The rule: after each confirmed improvement, **`dev`, `agents`, `main`, and
+`agent-dev` must all point at the same commit** — the commit that contains your
+fix. Advance them together, merging where a fast-forward isn't possible.
+
+1. **Confirm the improvement.** Re-run the narrow case and the relevant suite.
+   Compare the skip report (`.ci-skipped-tests/`) before and after to prove you
+   added no skips. Only proceed once "more passing, nothing newly broken" is
+   established — never push to make a _suspected_ improvement disappear.
+2. **Commit the fix** with a root-cause explanation in the message.
+3. **Bring the four branches to one commit.** From the branch holding your
+   verified commit (call it `$FIX`):
+
+   ```bash
+   git fetch --all --prune
+   FIX=$(git rev-parse HEAD)        # the verified commit
+
+   for b in dev agents main agent-dev; do
+     git checkout "$b"
+     git pull --ff-only 2>/dev/null || true   # sync with upstream first
+     # Advance this branch to the fix. Fast-forward if possible…
+     git merge --ff-only "$FIX" 2>/dev/null \
+       || git merge --no-edit "$FIX"          # …otherwise create a merge commit
+   done
+   ```
+
+   If a `merge` surfaces conflicts, resolve them so the branch still contains
+   the fix and still builds/tests clean — do **not** drop the fix to make the
+   merge trivial, and do **not** discard unrelated sibling-repo or branch work
+   you didn't author (see the workspace publication-boundary rules).
+
+4. **Converge to a single tip.** After all four branches contain the fix,
+   confirm they agree:
+
+   ```bash
+   for b in dev agents main agent-dev; do echo "$b $(git rev-parse "$b")"; done
+   ```
+
+   If merge commits left them at different SHAs, fast-forward the laggards onto
+   the most-advanced branch (or merge so they converge) until all four print
+   the **same** commit.
+
+5. **Push all four.**
+
+   ```bash
+   git push origin dev agents main agent-dev
+   ```
+
+   Pushing is the reproducibility boundary (the pre-push hook checks sibling
+   repos are clean and published, and that the workspace lock is current).
+   Resolve those gates honestly rather than bypassing them.
+
+If you cannot reach the "same commit" state without weakening the fix,
+discarding others' work, or papering over a conflict — stop and escalate, just
+as you would for a test you can't fix without disabling it.
 
 ## Definition of Done
 
@@ -257,6 +328,9 @@ Useful homes for those narrow regressions:
 - `just bench-nim` builds and runs its workload to completion.
 - Every fix has a root-cause explanation, and no assertion was weakened or
   disabled to get there.
+- Every confirmed improvement was published as it landed, leaving `dev`,
+  `agents`, `main`, and `agent-dev` all pointing at the same commit (see
+  [Publishing Confirmed Improvements](#publishing-confirmed-improvements)).
 
 ## Related Guides
 
