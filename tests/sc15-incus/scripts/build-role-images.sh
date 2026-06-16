@@ -39,10 +39,12 @@ for role in "${ROLES[@]}"; do
   rootfs_dir="$(mktemp -d)"
   meta_dir="$(mktemp -d)"
 
+  # nixos-generate's `--flake <ref>#<attr>` resolves <attr> against
+  # `nixosConfigurations` itself, so pass the bare config name.
   nix run --accept-flake-config nixpkgs#nixos-generators -- \
-    --format lxc --flake ".#nixosConfigurations.${cfg}" -o "${rootfs_dir}/out"
+    --format lxc --flake ".#${cfg}" -o "${rootfs_dir}/out"
   nix run --accept-flake-config nixpkgs#nixos-generators -- \
-    --format lxc-metadata --flake ".#nixosConfigurations.${cfg}" -o "${meta_dir}/out"
+    --format lxc-metadata --flake ".#${cfg}" -o "${meta_dir}/out"
 
   rootfs="$(ls "${rootfs_dir}/out"/tarball/*.tar.* | head -1)"
   meta="$(ls "${meta_dir}/out"/tarball/*.tar.* | head -1)"

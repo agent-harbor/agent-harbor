@@ -92,6 +92,19 @@ ensure_project() {
   export INCUS_PROJECT="$PROJECT"
 }
 
+# SC29 (§2): the role profiles attach `eth0` to `lxdbr0` (the legacy LXD
+# default). `incus admin init` creates `incusbr0` instead, so create
+# `lxdbr0` on demand if it is missing. Networks are project-agnostic, so
+# create it in the default project.
+ensure_bridge() {
+  local bridge="lxdbr0"
+  if ! incus network show "$bridge" --project default >/dev/null 2>&1; then
+    log "creating Incus bridge '$bridge'..."
+    incus network create "$bridge" --project default \
+      ipv4.address=auto ipv4.nat=true ipv6.address=none
+  fi
+}
+
 apply_profiles() {
   # SC27: apply ONLY the active base-family's profile variants so
   # the per-instance --profile arg resolves to a freshly synced YAML.
@@ -141,17 +154,22 @@ launch_instance() {
   local profile="${role}-${BASE_FAMILY}"
   local image="${3:-}"
   if [ -z "$image" ]; then
-    # Prefer the family-specific image alias built by
-    # build-base-images.sh; fall back to the stock distro image so
-    # substrate-readiness probes can still run without a pre-built
-    # AH base image.
+    # SC29 (§2): prefer the per-role image `sc15-<role>` built by
+    # scripts/build-role-images.sh (carries the role's services —
+    # k3s / nomad / wiremock / ah server). Fall back to the family
+    # base image, then the stock distro image so substrate-readiness
+    # probes still run without any pre-built AH image.
+    local role_alias="sc15-${role}"
     local preferred
     preferred="$(default_image_for_family)"
-    if incus image list --format csv -c l 2>/dev/null | grep -qx "$preferred"; then
+    if incus image list --format csv -c l 2>/dev/null | grep -qx "$role_alias"; then
+      image="$role_alias"
+    elif incus image list --format csv -c l 2>/dev/null | grep -qx "$preferred"; then
       image="$preferred"
+      log "per-role image '$role_alias' not found — using base image '$image' (role services will be absent; run scripts/build-role-images.sh)"
     else
       image="$(fallback_image_for_family)"
-      log "image alias '$preferred' not found locally — falling back to '$image' (run scripts/build-base-images.sh to build the AH base image)"
+      log "image alias '$role_alias'/'$preferred' not found locally — falling back to '$image' (run scripts/build-role-images.sh)"
     fi
   fi
   if incus list --format csv -c n | grep -qx "$name"; then
@@ -172,23 +190,29 @@ launch_instance() {
 
 bring_up_cluster() {
   ensure_project
+  ensure_bridge
   apply_profiles
 
+  # SC29 (§2): pass the explicit per-config `sc15-<config>` image to
+  # each instance — the instance/profile name ("k3s", "nomad") is not
+  # 1:1 with the role config (k3s-control vs k3s-worker, nomad-server
+  # vs nomad-client), so the image cannot be derived from the role arg
+  # alone.
   log "launching core cluster (base-family=$BASE_FAMILY)..."
-  launch_instance ah-host ah-host
-  launch_instance ah-executor-1 ah-executor
-  launch_instance ah-executor-2 ah-executor
-  launch_instance mock-cloud mock-cloud
+  launch_instance ah-host ah-host sc15-ah-host
+  launch_instance ah-executor-1 ah-executor sc15-ah-executor
+  launch_instance ah-executor-2 ah-executor sc15-ah-executor
+  launch_instance mock-cloud mock-cloud sc15-mock-cloud
 
   log "launching k3s cluster..."
-  launch_instance k3s-control-plane k3s
-  launch_instance k3s-worker-1 k3s
-  launch_instance k3s-worker-2 k3s
+  launch_instance k3s-control-plane k3s sc15-k3s-control
+  launch_instance k3s-worker-1 k3s sc15-k3s-worker
+  launch_instance k3s-worker-2 k3s sc15-k3s-worker
 
   log "launching Nomad cluster..."
-  launch_instance nomad-server nomad
-  launch_instance nomad-client-1 nomad
-  launch_instance nomad-client-2 nomad
+  launch_instance nomad-server nomad sc15-nomad-server
+  launch_instance nomad-client-1 nomad sc15-nomad-client
+  launch_instance nomad-client-2 nomad sc15-nomad-client
 
   log "cluster up; current instances:"
   incus list -c ns4
