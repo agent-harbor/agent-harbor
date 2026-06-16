@@ -1677,7 +1677,9 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
         azure_iid_verifier,
         oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
         k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
-        nomad_workload_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
         db: Arc::clone(&state.db),
         trust_domain: trust_domain.clone(),
         svid_ttl_secs: ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,

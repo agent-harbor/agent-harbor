@@ -80,9 +80,7 @@ async fn spawn_server(
         .await;
     state.executor_session_router = Some(router as Arc<dyn ExecutorSessionRouter>);
 
-    presence
-        .register(executor_id, executor_id, std::time::Instant::now())
-        .await;
+    presence.register(executor_id, executor_id, std::time::Instant::now()).await;
 
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
@@ -169,8 +167,12 @@ async fn sc21_branch_file_read_and_write_forward_to_in_vm_services() {
     let executor_id = "sc21-executor";
     let services = Arc::new(InVmLocalServices::default().with_default_cwd(cwd.clone()));
 
-    let (base_url, _server) =
-        spawn_server(branch_id, executor_id, services.clone() as Arc<dyn LocalServices>).await;
+    let (base_url, _server) = spawn_server(
+        branch_id,
+        executor_id,
+        services.clone() as Arc<dyn LocalServices>,
+    )
+    .await;
     let client = Client::new();
 
     // ----- read_branch_file: GET an existing tracked file. -----

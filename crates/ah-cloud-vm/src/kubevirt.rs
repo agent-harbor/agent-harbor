@@ -687,7 +687,11 @@ mod tests {
         orch.stop_vm(&"kv-vm".to_string(), false).unwrap();
 
         let captured = server.captured();
-        assert_eq!(captured.len(), 1, "graceful stop is a single PATCH, no DELETE");
+        assert_eq!(
+            captured.len(),
+            1,
+            "graceful stop is a single PATCH, no DELETE"
+        );
         assert!(
             captured[0].uri.contains("/virtualmachines/kv-vm"),
             "stop must PATCH the parent VirtualMachine, got {}",

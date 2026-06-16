@@ -163,8 +163,7 @@ async fn handle_conn(
     // The hook ignores the response body; reply with an empty,
     // Connection: close envelope so every transport (HTTP/1.0 and 1.1)
     // sees a clean end-of-message.
-    let resp =
-        format!("HTTP/1.0 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let resp = format!("HTTP/1.0 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
@@ -281,9 +280,7 @@ mod tests {
         let sock_srv = sock.clone();
         let fusion_srv = fusion.clone();
         let server =
-            tokio::spawn(
-                async move { serve_session_moments(&sock_srv, fusion_srv, tx).await },
-            );
+            tokio::spawn(async move { serve_session_moments(&sock_srv, fusion_srv, tx).await });
 
         // Wait for the listener to bind.
         for _ in 0..100 {

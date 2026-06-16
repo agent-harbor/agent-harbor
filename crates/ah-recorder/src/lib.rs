@@ -13,7 +13,6 @@ pub mod event_fusion;
 pub mod format;
 pub mod ipc;
 pub mod non_interactive;
-pub mod session_moments;
 pub mod passthrough_recorder;
 pub mod pty;
 #[cfg(unix)]
@@ -21,6 +20,7 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+pub mod session_moments;
 pub mod snapshot_association;
 pub mod snapshot_payload;
 pub mod snapshots;

@@ -76,7 +76,9 @@ async fn spawn_test_server() -> (String, JoinHandle<()>, EnrollmentService) {
         azure_iid_verifier,
         oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
         k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
-        nomad_workload_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
         svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
@@ -510,9 +512,21 @@ async fn enroll_workload_identity_methods_validate_and_issue_svids() {
 
     // Each method verifies against its own trusted-signer table and
     // issues an SVID bound to the asserted workload id.
-    let cases: [(&str, &ah_rest_server::enrollment::iid::GenericIidVerifier, &str); 3] = [
-        ("iid_oci", &service.oci_iid_verifier, "ocid1.instance.oc1..abc"),
-        ("k8s_projected_token", &service.k8s_token_verifier, "pod-uid-1234"),
+    let cases: [(
+        &str,
+        &ah_rest_server::enrollment::iid::GenericIidVerifier,
+        &str,
+    ); 3] = [
+        (
+            "iid_oci",
+            &service.oci_iid_verifier,
+            "ocid1.instance.oc1..abc",
+        ),
+        (
+            "k8s_projected_token",
+            &service.k8s_token_verifier,
+            "pod-uid-1234",
+        ),
         (
             "nomad_workload_identity",
             &service.nomad_workload_verifier,

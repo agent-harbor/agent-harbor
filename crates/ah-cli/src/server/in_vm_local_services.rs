@@ -472,9 +472,8 @@ fn audit_mitm_ca(
         }
     };
 
-    let trust_store_holds_ca = pem_certificate_ders(&bundle)
-        .iter()
-        .any(|der| sha256_hex(der) == expected);
+    let trust_store_holds_ca =
+        pem_certificate_ders(&bundle).iter().any(|der| sha256_hex(der) == expected);
     if !trust_store_holds_ca {
         return MitmActivationDecision::AuditFailed {
             reason: format!(
@@ -2330,10 +2329,7 @@ fn summarize_unified_diff(diff: &str) -> (u32, u32, u32) {
 /// zero added/removed lines (git emits no `+`/`-` hunks for them).
 fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
     fn strip_ab(p: &str) -> String {
-        p.strip_prefix("a/")
-            .or_else(|| p.strip_prefix("b/"))
-            .unwrap_or(p)
-            .to_string()
+        p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p).to_string()
     }
     fn header_paths(header: &str) -> Option<(String, String)> {
         let rest = header.strip_prefix("diff --git ")?;
@@ -2414,9 +2410,7 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
         }
         .unwrap_or_default();
         let old_path = if rename {
-            a_path
-                .clone()
-                .filter(|a| Some(a.as_str()) != b_path.as_deref())
+            a_path.clone().filter(|a| Some(a.as_str()) != b_path.as_deref())
         } else {
             None
         };
@@ -2550,7 +2544,9 @@ mod tests {
 
         assert_eq!(
             audit_mitm_ca(&ca_pem, &marker, &bundle),
-            MitmActivationDecision::Activate { ca_cert: ca_pem.clone() }
+            MitmActivationDecision::Activate {
+                ca_cert: ca_pem.clone()
+            }
         );
     }
 
