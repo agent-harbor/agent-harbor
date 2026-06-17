@@ -1,0 +1,19 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPathPattern": "/projects/[^/]+/zones/[^/]+/instances"
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": {
+      "kind": "compute#operation",
+      "name": "operation-ah-mock-insert",
+      "operationType": "insert",
+      "status": "DONE",
+      "targetId": "5551212001",
+      "progress": 100
+    }
+  }
+}

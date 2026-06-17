@@ -3,9 +3,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # SC15 scenario: aws-mock
-# Drives the SC13 `aws-ec2` adapter against the mock-cloud
-# wiremock listening on :4566. Verifies the BI1 base64
-# UserData round-trips across the lxdbr0 bridge.
+# Drives the SC13 `aws-ec2` adapter against the mock-cloud Moto EC2
+# simulator on :4566. Moto is stateful, so this verifies the adapter's
+# DescribeImages→RunInstances wire-shape AND that the BI1 bootstrap
+# carrier round-trips in the instance UserData. The live-agent path
+# (enrollment → agent_exited → AHR) belongs to the k3s/nomad/real-VM
+# lanes; here the fake instance never enrolls, so we bound the launch
+# and assert on Moto's recorded state.
 
 SC15_SCENARIO_NAME="aws-mock"
 SCENARIO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,10 +25,13 @@ MOCK_IP="$(scenario_get_instance_ip mock-cloud)"
   scenario_log "FAIL — mock-cloud has no IP"
   exit 1
 }
-scenario_log "mock-cloud reachable at $MOCK_IP:4566"
+scenario_log "mock-cloud Moto reachable at $MOCK_IP:4566"
 
-scenario_log "launching session via aws-ec2 adapter (target wiremock)"
-status_json="$(INCUS_PROJECT="$PROJECT" incus exec ah-host -- \
+# The carrier-bearing create_vm runs before the enrollment wait and the
+# temporary-VM cleanup; bound the launch so it is interrupted during the
+# (doomed) enrollment wait, leaving the created instance in Moto.
+scenario_log "launching create via aws-ec2 adapter against Moto (wire-shape only)"
+INCUS_PROJECT="$PROJECT" timeout 60 incus exec ah-host -- \
   env \
   AWS_ACCESS_KEY_ID=test \
   AWS_SECRET_ACCESS_KEY=test \
@@ -34,9 +41,9 @@ status_json="$(INCUS_PROJECT="$PROJECT" incus exec ah-host -- \
   --sandbox-type vm \
   --vm-orchestrator aws-ec2 \
   "say hello and exit" \
-  --output-format json 2>&1)" || true
+  --output-format json >/dev/null 2>&1 || true
 
-scenario_assert_status_agent_exited "$status_json"
-scenario_assert_ahr_landed ah-host
+scenario_assert_moto_instance_created "$MOCK_IP" 4566
+scenario_assert_moto_carrier_roundtrip "$MOCK_IP" 4566
 
 scenario_log "PASS"
