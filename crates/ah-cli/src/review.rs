@@ -2257,11 +2257,17 @@ async fn run_reviewer_process_with_timeout(
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to launch {reviewer} reviewer"))?;
+    #[cfg(unix)]
+    let process_group_id = child.id().map(|pid| pid as libc::pid_t);
 
     match tokio::time::timeout(Duration::from_secs(timeout_seconds), child.wait()).await {
-        Ok(status) => Ok(ReviewerProcessStatus::Exited(
-            status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?,
-        )),
+        Ok(status) => {
+            let status =
+                status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?;
+            #[cfg(unix)]
+            cleanup_reviewer_process_group_after_exit(process_group_id).await;
+            Ok(ReviewerProcessStatus::Exited(status))
+        }
         Err(_) => {
             tracing::warn!(
                 reviewer,
@@ -2281,6 +2287,14 @@ fn configure_reviewer_process_group(command: &mut Command) {
 
 #[cfg(not(unix))]
 fn configure_reviewer_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+async fn cleanup_reviewer_process_group_after_exit(process_group_id: Option<libc::pid_t>) {
+    let Some(pgid) = process_group_id else {
+        return;
+    };
+    terminate_reviewer_process_group_members(pgid).await;
+}
 
 #[cfg(unix)]
 async fn terminate_reviewer_process_tree(child: &mut tokio::process::Child) {
@@ -2322,6 +2336,40 @@ async fn terminate_reviewer_process_tree(child: &mut tokio::process::Child) {
         child.wait(),
     )
     .await;
+}
+
+#[cfg(unix)]
+async fn terminate_reviewer_process_group_members(pgid: libc::pid_t) {
+    if pgid <= 0 || !reviewer_process_group_exists(pgid) {
+        return;
+    }
+
+    signal_reviewer_process_group(pgid, libc::SIGTERM);
+    wait_for_reviewer_process_group_exit(
+        pgid,
+        Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
+    )
+    .await;
+
+    if reviewer_process_group_exists(pgid) {
+        signal_reviewer_process_group(pgid, libc::SIGKILL);
+        wait_for_reviewer_process_group_exit(
+            pgid,
+            Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
+        )
+        .await;
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_reviewer_process_group_exit(pgid: libc::pid_t, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while reviewer_process_group_exists(pgid) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -5523,6 +5571,63 @@ mod tests {
         let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
         panic!(
             "timed-out reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
+            log_file.display(),
+            size
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewer_process_success_cleans_up_child_process_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let child_pid_file = dir.path().join("successful-reviewer-child.pid");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-success-cleanup-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting successful reviewer subprocess cleanup regression\n",
+        )
+        .expect("write log");
+
+        let script = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; exit 0",
+            shell_escape(&child_pid_file.display().to_string())
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let status = run_reviewer_process_with_timeout(&mut command, 10, "process-tree-success")
+            .await
+            .expect("reviewer process status");
+        assert!(status.success());
+
+        let child_pid_text = fs::read_to_string(&child_pid_file).unwrap_or_else(|err| {
+            let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "child pid file was not written: {err}. full log: {} ({} bytes)",
+                log_file.display(),
+                size
+            );
+        });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().expect("child pid should parse");
+
+        for _ in 0..50 {
+            if !process_is_live(child_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "successful reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
             log_file.display(),
             size
         );
