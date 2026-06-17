@@ -235,12 +235,33 @@ fn session_event_to_record(event: &SessionEvent, event_idx: u32) -> Record {
 /// to `SessionEvent`. Events that fail to deserialize are skipped with a
 /// warning.
 pub fn reconstruct_session_events(events_ahr_path: &Path) -> Result<Vec<SessionEvent>> {
+    let mut session_events = Vec::new();
+    visit_session_events(events_ahr_path, |event| session_events.push(event))?;
+
+    debug!(
+        path = %events_ahr_path.display(),
+        event_count = session_events.len(),
+        "Reconstructed session events from AHR"
+    );
+
+    Ok(session_events)
+}
+
+/// Visit decoded [`SessionEvent`] records in an AHR events file without
+/// materializing the whole file in memory.
+///
+/// This is used by list/status surfaces that only need session metadata. Full
+/// replay endpoints should keep using [`reconstruct_session_events`].
+pub fn visit_session_events(
+    events_ahr_path: &Path,
+    mut visit: impl FnMut(SessionEvent),
+) -> Result<usize> {
     if !events_ahr_path.exists() {
         debug!(
             path = %events_ahr_path.display(),
             "Events AHR file does not exist, returning empty event list"
         );
-        return Ok(Vec::new());
+        return Ok(0);
     }
 
     let mut reader = AhrReader::new(events_ahr_path).with_context(|| {
@@ -250,24 +271,31 @@ pub fn reconstruct_session_events(events_ahr_path: &Path) -> Result<Vec<SessionE
         )
     })?;
 
-    let ahr_events = reader.read_all_events().with_context(|| {
-        format!(
-            "Failed to read events from AHR file at {}",
-            events_ahr_path.display()
-        )
-    })?;
-
-    let mut session_events = Vec::new();
-    for ahr_event in ahr_events {
-        if let ah_recorder::ahr_events::AhrEvent::AgentEvent { payload, .. } = ahr_event {
-            match serde_json::from_slice::<SessionEvent>(&payload) {
-                Ok(event) => session_events.push(event),
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        path = %events_ahr_path.display(),
-                        "Failed to deserialize SessionEvent from AHR payload, skipping"
-                    );
+    let mut count = 0;
+    loop {
+        let block_events = reader.read_next_block().with_context(|| {
+            format!(
+                "Failed to read events from AHR file at {}",
+                events_ahr_path.display()
+            )
+        })?;
+        let Some(block_events) = block_events else {
+            break;
+        };
+        for ahr_event in block_events {
+            if let ah_recorder::ahr_events::AhrEvent::AgentEvent { payload, .. } = ahr_event {
+                match serde_json::from_slice::<SessionEvent>(&payload) {
+                    Ok(event) => {
+                        count += 1;
+                        visit(event);
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            path = %events_ahr_path.display(),
+                            "Failed to deserialize SessionEvent from AHR payload, skipping"
+                        );
+                    }
                 }
             }
         }
@@ -275,11 +303,11 @@ pub fn reconstruct_session_events(events_ahr_path: &Path) -> Result<Vec<SessionE
 
     debug!(
         path = %events_ahr_path.display(),
-        event_count = session_events.len(),
-        "Reconstructed session events from AHR"
+        event_count = count,
+        "Visited session events from AHR"
     );
 
-    Ok(session_events)
+    Ok(count)
 }
 
 /// Build the path to a session's events AHR file.

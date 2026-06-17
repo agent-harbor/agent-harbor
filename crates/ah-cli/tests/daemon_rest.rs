@@ -304,6 +304,47 @@ async fn daemon_serves_health_endpoint() {
     let _ = std::fs::remove_file(&env.webui_pid_file);
 }
 
+/// Regression for live review observability: REST-enabled daemons must not
+/// remove `server.pid` just because the UDS accept loop is idle. Session CLI
+/// discovery talks to REST and may be the only observer traffic while review
+/// agents are running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn rest_enabled_daemon_stays_discoverable_past_uds_idle_timeout() {
+    let env = TestEnv::new();
+    let args = env.serve_args_with_rest(1);
+
+    let handle = tokio::spawn(args.run());
+
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("PID file with REST endpoint should appear");
+    let rest = pid.rest.clone().expect("REST endpoint in PID file");
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("REST should be healthy before idle window elapses");
+
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    assert!(
+        env.pid_file.exists(),
+        "REST-enabled daemon must keep its PID file while REST is serving"
+    );
+    wait_for_rest_health(&rest, Duration::from_secs(3))
+        .await
+        .expect("REST should remain healthy after the UDS idle window");
+    assert!(
+        !handle.is_finished(),
+        "REST-enabled daemon should not exit on UDS idle timeout"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&env.pid_file);
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
 /// E2: daemon.pid contains rest.host/rest.port; webui.pid shim has the
 /// matching JSON shape with the same pid/host/port/started_at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

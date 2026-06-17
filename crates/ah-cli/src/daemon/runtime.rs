@@ -671,7 +671,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             uploader,
         );
         if should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref()) {
-            aggregator.spawn_startup_stale_recording_reconciliation();
+            let marked = aggregator.reconcile_stale_recordings_on_startup();
+            if marked > 0 {
+                info!(
+                    marked,
+                    "marked stale non-terminal recording sessions as stopped before publishing daemon PID file"
+                );
+            }
         }
         info!(
             path = %tm_pre.socket_path.display(),
@@ -710,11 +716,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // `PreBoundListeners` (so its `SocketCleanup` guards unlink the
     // socket files when the accept loop ends, regardless of how it
     // ended).
-    let daemon_handle = tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers(
-        handlers,
-        pre_bound,
-        idle_timeout,
-    ));
+    let daemon_handle = if rest_endpoint.is_some() {
+        tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers_without_idle(
+            handlers, pre_bound,
+        ))
+    } else {
+        tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers(
+            handlers,
+            pre_bound,
+            idle_timeout,
+        ))
+    };
 
     // Phase 4: write the PID file. At this point all three invariants
     // hold simultaneously:

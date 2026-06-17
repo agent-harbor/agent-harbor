@@ -162,7 +162,7 @@ impl RecordingAggregator {
             if !grace.is_zero() {
                 tokio::time::sleep(grace).await;
             }
-            let marked = this.mark_stale_recordings_stopped();
+            let marked = this.reconcile_stale_recordings_on_startup();
             if marked > 0 {
                 tracing::info!(
                     marked,
@@ -174,6 +174,14 @@ impl RecordingAggregator {
 
     #[doc(hidden)]
     pub fn mark_stale_recordings_stopped_for_tests(&self) -> usize {
+        self.reconcile_stale_recordings_on_startup()
+    }
+
+    /// Immediately reconcile non-terminal recordings left by a previous daemon.
+    ///
+    /// Daemon startup calls this before publishing the PID file so REST clients
+    /// never observe old orphaned foreground sessions as still running.
+    pub fn reconcile_stale_recordings_on_startup(&self) -> usize {
         self.mark_stale_recordings_stopped()
     }
 
@@ -366,10 +374,10 @@ impl RecordingAggregator {
             }
 
             let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
-            let Ok(events) = reconstruct_session_events(&events_path) else {
+            let Ok(status) = latest_status_from_events_file(&events_path) else {
                 continue;
             };
-            let Some(status) = latest_status(&events) else {
+            let Some(status) = status else {
                 continue;
             };
             if is_terminal_status(&status) {
@@ -654,14 +662,14 @@ fn is_terminal_status(status: &SessionStatus) -> bool {
     )
 }
 
-fn latest_status(events: &[SessionEvent]) -> Option<SessionStatus> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::Status(status) => Some(status.status.clone()),
-            _ => None,
-        })
-        .next_back()
+fn latest_status_from_events_file(path: &std::path::Path) -> Result<Option<SessionStatus>> {
+    let mut latest = None;
+    ah_rest_server::ahr_events::visit_session_events(path, |event| {
+        if let SessionEvent::Status(status) = event {
+            latest = Some(status.status);
+        }
+    })?;
+    Ok(latest)
 }
 
 fn variant_name(msg: &TaskManagerMessage) -> &'static str {

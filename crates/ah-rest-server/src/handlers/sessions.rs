@@ -396,41 +396,57 @@ struct LegacySessionMetadataPayload {
     workspace_path: Option<String>,
 }
 
-fn legacy_session_workspace_path_from_events(events: &[SessionEvent]) -> Option<String> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::Orchestration(orchestration)
-                if orchestration.kind.as_slice() == b"session_metadata" =>
-            {
-                orchestration.payload.as_deref().and_then(|payload| {
-                    serde_json::from_slice::<LegacySessionMetadataPayload>(payload)
-                        .ok()
-                        .and_then(|metadata| metadata.workspace_path)
-                })
-            }
-            _ => None,
-        })
-        .next_back()
+#[derive(Debug, Clone, Default)]
+struct LegacySessionEventSummary {
+    event_count: usize,
+    started_at: Option<DateTime<Utc>>,
+    latest_event_at: Option<DateTime<Utc>>,
+    status: Option<SessionStatus>,
+    agent: Option<AgentChoice>,
+    workspace_path: Option<String>,
 }
 
-fn legacy_session_agent_from_events(events: &[SessionEvent]) -> AgentChoice {
-    events
-        .iter()
-        .filter_map(|event| match event {
+impl LegacySessionEventSummary {
+    fn observe(&mut self, event: &SessionEvent) {
+        self.event_count += 1;
+        if let Some(ts) = session_event_datetime(event) {
+            self.started_at = Some(self.started_at.map_or(ts, |current| current.min(ts)));
+            self.latest_event_at = Some(self.latest_event_at.map_or(ts, |current| current.max(ts)));
+        }
+
+        match event {
+            SessionEvent::Status(status) => {
+                self.status = Some(status.status.clone());
+            }
             SessionEvent::Orchestration(orchestration)
                 if orchestration.kind.as_slice() == b"session_metadata" =>
             {
-                orchestration.payload.as_deref().and_then(|payload| {
-                    serde_json::from_slice::<LegacySessionMetadataPayload>(payload)
-                        .ok()
-                        .and_then(|metadata| metadata.agent)
-                })
+                if let Some(payload) = orchestration.payload.as_deref() {
+                    if let Ok(metadata) =
+                        serde_json::from_slice::<LegacySessionMetadataPayload>(payload)
+                    {
+                        if let Some(agent) = metadata.agent {
+                            self.agent = Some(agent);
+                        }
+                        if let Some(workspace_path) = metadata.workspace_path {
+                            self.workspace_path = Some(workspace_path);
+                        }
+                    }
+                }
             }
-            _ => None,
-        })
-        .next_back()
-        .unwrap_or_else(default_session_agent)
+            _ => {}
+        }
+    }
+}
+
+fn legacy_session_summary_from_events<'a>(
+    events: impl IntoIterator<Item = &'a SessionEvent>,
+) -> LegacySessionEventSummary {
+    let mut summary = LegacySessionEventSummary::default();
+    for event in events {
+        summary.observe(event);
+    }
+    summary
 }
 
 pub(crate) async fn require_tenant_session(
@@ -540,16 +556,20 @@ fn legacy_internal_session_from_events(
     session_id: &str,
     events: &[SessionEvent],
 ) -> InternalSession {
+    let summary = legacy_session_summary_from_events(events);
+    let mut internal = legacy_internal_session_from_summary(tenant_ctx, session_id, summary);
+    internal.events = events.to_vec();
+    internal
+}
+
+fn legacy_internal_session_from_summary(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+) -> InternalSession {
     let now = Utc::now();
-    let started_at = events.iter().filter_map(session_event_datetime).min().or(Some(now));
-    let status = events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::Status(status) => Some(status.status.clone()),
-            _ => None,
-        })
-        .next_back()
-        .unwrap_or(SessionStatus::Completed);
+    let started_at = summary.started_at.or(Some(now));
+    let status = summary.status.unwrap_or(SessionStatus::Completed);
     let ended_at = if matches!(
         status,
         SessionStatus::Completed
@@ -557,7 +577,7 @@ fn legacy_internal_session_from_events(
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
     ) {
-        events.iter().filter_map(session_event_datetime).max().or(started_at)
+        summary.latest_event_at.or(started_at)
     } else {
         None
     };
@@ -572,7 +592,7 @@ fn legacy_internal_session_from_events(
                 attachments: HashMap::new(),
                 labels: HashMap::new(),
             },
-            agent: legacy_session_agent_from_events(events),
+            agent: summary.agent.unwrap_or_else(default_session_agent),
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,
                 devcontainer_path: None,
@@ -580,8 +600,7 @@ fn legacy_internal_session_from_events(
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "in_place".to_string(),
-                mount_path: legacy_session_workspace_path_from_events(events)
-                    .unwrap_or_else(|| "/tmp/workspace".to_string()),
+                mount_path: summary.workspace_path.unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
             },
@@ -610,7 +629,7 @@ fn legacy_internal_session_from_events(
         created_at: started_at.unwrap_or(now),
         updated_at: ended_at.unwrap_or(now),
         logs: Vec::new(),
-        events: events.to_vec(),
+        events: Vec::new(),
         observed_timeline: None,
         fleet_assignment: None,
     }
@@ -1411,14 +1430,10 @@ fn append_legacy_recording_sessions(
         if existing_ids.contains(session_id) {
             continue;
         }
-        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-        let Ok(events) = ahr_events::reconstruct_session_events(&events_path) else {
+        let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
             continue;
         };
-        if events.is_empty() {
-            continue;
-        }
-        let legacy = legacy_internal_session_from_events(tenant_ctx, session_id, &events).session;
+        let legacy = legacy_internal_session_from_summary(tenant_ctx, session_id, summary).session;
         if filters
             .status
             .as_deref()
@@ -1428,6 +1443,27 @@ fn append_legacy_recording_sessions(
         }
         existing_ids.insert(session_id.to_string());
         sessions.push(legacy);
+    }
+}
+
+fn legacy_recording_summary(
+    recordings_dir: &FsPath,
+    session_id: &str,
+) -> Option<LegacySessionEventSummary> {
+    let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+    let mut summary = LegacySessionEventSummary::default();
+    match ahr_events::visit_session_events(&events_path, |event| summary.observe(&event)) {
+        Ok(0) => None,
+        Ok(_) => Some(summary),
+        Err(err) => {
+            warn!(
+                session_id = %session_id,
+                path = %events_path.display(),
+                error = %err,
+                "failed to read legacy recording events while listing sessions"
+            );
+            None
+        }
     }
 }
 
@@ -3667,6 +3703,67 @@ mod session_logs_tests {
             session.workspace.mount_path, "/home/me/.cache/ah/git-worktrees/ah_123_456_0_main",
             "session.workspace.mount_path must reflect the launcher's --cwd, not the /tmp/workspace placeholder"
         );
+    }
+
+    #[test]
+    fn legacy_recording_summary_uses_latest_status_and_metadata() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let payload = serde_json::json!({
+            "agent": AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.4-mini".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            "workspace_path": "/tmp/live-review-workspace",
+        });
+        let metadata = SessionEvent::Orchestration(SessionOrchestrationEvent {
+            kind: b"session_metadata".to_vec(),
+            target_session_id: Some(b"legacy-live".to_vec()),
+            description: None,
+            payload: Some(serde_json::to_vec(&payload).expect("metadata payload")),
+            timestamp: 1_700_000_000_000,
+        });
+        registry.write_event("legacy-live", &metadata, 0).expect("write metadata");
+        registry
+            .write_event(
+                "legacy-live",
+                &SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+                1,
+            )
+            .expect("write running");
+        registry
+            .write_event(
+                "legacy-live",
+                &SessionEvent::status(SessionStatus::Stopped, 1_700_000_002_000),
+                2,
+            )
+            .expect("write stopped");
+        registry.flush_session("legacy-live");
+
+        let summary = legacy_recording_summary(&recordings_dir, "legacy-live")
+            .expect("summary from legacy recording");
+        assert_eq!(summary.status, Some(SessionStatus::Stopped));
+
+        let session =
+            legacy_internal_session_from_summary(&TenantContext::default(), "legacy-live", summary)
+                .session;
+        assert_eq!(session.status, SessionStatus::Stopped);
+        assert_eq!(session.agent.agent.software, AgentSoftware::Codex);
+        assert_eq!(session.agent.model, "gpt-5.4-mini");
+        assert_eq!(session.workspace.mount_path, "/tmp/live-review-workspace");
+        assert!(session.ended_at.is_some());
     }
 
     /// When the session_metadata event is missing `workspace_path` (older

@@ -12,6 +12,7 @@
 //! inside that prepared workspace so cleanup is explicit and auditable.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -400,6 +401,9 @@ impl ReviewInvocation {
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
         validate_review_timeout(self.common.reviewer_timeout_seconds)?;
+        if !self.common.dry_run {
+            validate_live_review_launch(&self.common, execution).await?;
+        }
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
@@ -1265,6 +1269,133 @@ fn resolve_review_execution(
 fn validate_review_timeout(timeout_seconds: u64) -> anyhow::Result<()> {
     if timeout_seconds == 0 {
         anyhow::bail!("--reviewer-timeout-seconds must be at least 1");
+    }
+    Ok(())
+}
+
+async fn validate_live_review_launch(
+    common: &ReviewCommonArgs,
+    execution: ReviewExecution,
+) -> anyhow::Result<()> {
+    if execution.concurrent_sessions > 1 {
+        validate_review_multiplexer_for_live_launch(common.multiplexer.as_ref())?;
+    }
+    ensure_review_recording_daemon().await
+}
+
+fn validate_review_multiplexer_for_live_launch(
+    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
+) -> anyhow::Result<()> {
+    if matches!(multiplexer, Some(crate::tui::TerminalMultiplexer::Ah)) {
+        anyhow::bail!(
+            "`ah review --multiplexer ah` is not supported by the external review-pane launcher yet; \
+             use --multiplexer tmux, --multiplexer zellij, or --multiplexer screen"
+        );
+    }
+    if multiplexer.is_some() {
+        let _ = build_review_multiplexer(multiplexer)?;
+    }
+    Ok(())
+}
+
+async fn ensure_review_recording_daemon() -> anyhow::Result<()> {
+    let opts = review_recording_daemon_options()
+        .context("building daemon launch options for review session recording")?;
+    let pid_file_path = opts.pid_file_path.clone();
+    let stream = ah_daemon::client::ensure_daemon_running(opts)
+        .await
+        .context("ensuring local Agent Harbor daemon is running for review session recording")?;
+    drop(stream);
+
+    let pid_file = crate::daemon::read_pid_file(&pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?;
+    validate_review_recording_daemon_pid_file(&pid_file, &pid_file_path)
+}
+
+fn review_recording_daemon_options() -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
+    let executable = std::env::var_os("AH_BIN")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
+    let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+    if let Some(parent) = log_file.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating daemon log directory {}", parent.display()))?;
+    }
+
+    Ok(review_recording_daemon_options_for(
+        executable,
+        log_file,
+        crate::daemon::resolve_pid_file_path(None),
+        crate::daemon::resolve_control_socket_path(None),
+        ah_core::task_manager_wire::task_manager_socket_path(),
+        std::env::vars_os().collect(),
+    ))
+}
+
+fn review_recording_daemon_options_for(
+    executable: PathBuf,
+    log_file: PathBuf,
+    pid_file_path: PathBuf,
+    control_sock_path: PathBuf,
+    task_manager_sock_path: PathBuf,
+    spawn_env: Vec<(OsString, OsString)>,
+) -> ah_daemon::client::EnsureDaemonOptions {
+    ah_daemon::client::EnsureDaemonOptions {
+        pid_file_path: pid_file_path.clone(),
+        control_sock_path: control_sock_path.clone(),
+        spawn_args: vec![
+            executable.into_os_string(),
+            "--log-file".into(),
+            log_file.into_os_string(),
+            "daemon".into(),
+            "serve".into(),
+            "--daemon-child".into(),
+            "--pid-file".into(),
+            pid_file_path.into_os_string(),
+            "--control-sock".into(),
+            control_sock_path.into_os_string(),
+            "--task-manager-sock".into(),
+            task_manager_sock_path.into_os_string(),
+            "--rest-port".into(),
+            "0".into(),
+        ],
+        spawn_env,
+        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    }
+}
+
+fn validate_review_recording_daemon_pid_file(
+    pid_file: &crate::daemon::DaemonPidFile,
+    pid_file_path: &Path,
+) -> anyhow::Result<()> {
+    let Some(rest) = pid_file.rest.as_ref() else {
+        anyhow::bail!(
+            "local daemon PID file {} does not advertise a REST endpoint; \
+             review session monitoring requires a recording daemon started with REST enabled",
+            pid_file_path.display()
+        );
+    };
+    if rest.host.trim().is_empty() || rest.port == 0 {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an invalid REST endpoint: host='{}' port={}",
+            pid_file_path.display(),
+            rest.host,
+            rest.port
+        );
+    }
+    let Some(task_manager_sock) = pid_file.task_manager_sock.as_ref() else {
+        anyhow::bail!(
+            "local daemon PID file {} does not advertise task_manager_sock; \
+             review session recording requires a daemon started with --task-manager-sock",
+            pid_file_path.display()
+        );
+    };
+    if task_manager_sock.as_os_str().is_empty() {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an empty task_manager_sock",
+            pid_file_path.display()
+        );
     }
     Ok(())
 }
@@ -3261,7 +3392,7 @@ fn build_review_shell_script(
 ) -> String {
     let status_tmp = status_file.with_extension("status.tmp");
     format!(
-        "cd {cwd}\n{env_prelude}{command} &\nreview_pid=$!\nstatus=\nstart_time=$(date +%s)\ntimeout_seconds={timeout_seconds}\nwhile kill -0 \"$review_pid\" 2>/dev/null; do\n  now=$(date +%s)\n  if [ $((now - start_time)) -ge \"$timeout_seconds\" ]; then\n    echo 'ah review reviewer timed out after' \"$timeout_seconds\" 'seconds' >&2\n    kill \"$review_pid\" 2>/dev/null || true\n    sleep 1\n    if kill -0 \"$review_pid\" 2>/dev/null; then\n      kill -KILL \"$review_pid\" 2>/dev/null || true\n    fi\n    wait \"$review_pid\" 2>/dev/null || true\n    status=124\n    break\n  fi\n  if [ -s {output_file} ]; then\n    report_size_before=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    sleep 5\n    report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    if [ \"$report_size_before\" = \"$report_size_after\" ] && [ \"$report_size_after\" -gt 0 ]; then\n      kill \"$review_pid\" 2>/dev/null || true\n      sleep 1\n      if kill -0 \"$review_pid\" 2>/dev/null; then\n        kill -KILL \"$review_pid\" 2>/dev/null || true\n      fi\n      wait \"$review_pid\" 2>/dev/null || true\n      status=0\n      break\n    fi\n  else\n    sleep 2\n  fi\ndone\nif [ -z \"$status\" ]; then\n  wait \"$review_pid\"\n  status=$?\nfi\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\ncd {return_cwd}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
+        "cd {cwd}\nterminate_review_process_tree() {{\n  root_pid=\"$1\"\n  descendants=\n  frontier=\"$root_pid\"\n  while [ -n \"$frontier\" ]; do\n    next_frontier=\n    for parent_pid in $frontier; do\n      children=$(pgrep -P \"$parent_pid\" 2>/dev/null || true)\n      if [ -n \"$children\" ]; then\n        descendants=\"$descendants $children\"\n        next_frontier=\"$next_frontier $children\"\n      fi\n    done\n    frontier=\"$next_frontier\"\n  done\n  for pid in $descendants \"$root_pid\"; do\n    kill \"$pid\" 2>/dev/null || true\n  done\n  sleep 1\n  for pid in $descendants \"$root_pid\"; do\n    if kill -0 \"$pid\" 2>/dev/null; then\n      kill -KILL \"$pid\" 2>/dev/null || true\n    fi\n  done\n  wait \"$root_pid\" 2>/dev/null || true\n}}\n{env_prelude}{command} &\nreview_pid=$!\nstatus=\nstart_time=$(date +%s)\ntimeout_seconds={timeout_seconds}\nwhile kill -0 \"$review_pid\" 2>/dev/null; do\n  now=$(date +%s)\n  if [ $((now - start_time)) -ge \"$timeout_seconds\" ]; then\n    echo 'ah review reviewer timed out after' \"$timeout_seconds\" 'seconds' >&2\n    terminate_review_process_tree \"$review_pid\"\n    status=124\n    break\n  fi\n  if [ -s {output_file} ]; then\n    report_size_before=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    sleep 5\n    report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    if [ \"$report_size_before\" = \"$report_size_after\" ] && [ \"$report_size_after\" -gt 0 ]; then\n      terminate_review_process_tree \"$review_pid\"\n      status=0\n      break\n    fi\n  else\n    sleep 2\n  fi\ndone\nif [ -z \"$status\" ]; then\n  wait \"$review_pid\"\n  status=$?\nfi\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\ncd {return_cwd}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
         cwd = shell_escape(&cwd.display().to_string()),
         env_prelude = env_prelude,
         command = command,
@@ -4435,6 +4566,110 @@ mod tests {
     }
 
     #[test]
+    fn review_recording_daemon_options_start_recording_rest_daemon() {
+        let opts = review_recording_daemon_options_for(
+            PathBuf::from("/tmp/test-ah"),
+            PathBuf::from("/tmp/test-ah-daemon.log"),
+            PathBuf::from("/tmp/test-server.pid"),
+            PathBuf::from("/tmp/test-daemon.sock"),
+            PathBuf::from("/tmp/test-task-manager.sock"),
+            vec![("AH_TEST_ENV".into(), "1".into())],
+        );
+
+        assert_eq!(opts.pid_file_path, PathBuf::from("/tmp/test-server.pid"));
+        assert_eq!(
+            opts.control_sock_path,
+            PathBuf::from("/tmp/test-daemon.sock")
+        );
+        assert_eq!(
+            opts.overall_timeout,
+            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        );
+        assert_eq!(
+            opts.spawn_env,
+            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))]
+        );
+
+        let args: Vec<&OsStr> = opts.spawn_args.iter().map(OsString::as_os_str).collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("/tmp/test-ah"),
+                OsStr::new("--log-file"),
+                OsStr::new("/tmp/test-ah-daemon.log"),
+                OsStr::new("daemon"),
+                OsStr::new("serve"),
+                OsStr::new("--daemon-child"),
+                OsStr::new("--pid-file"),
+                OsStr::new("/tmp/test-server.pid"),
+                OsStr::new("--control-sock"),
+                OsStr::new("/tmp/test-daemon.sock"),
+                OsStr::new("--task-manager-sock"),
+                OsStr::new("/tmp/test-task-manager.sock"),
+                OsStr::new("--rest-port"),
+                OsStr::new("0"),
+            ],
+            "review launches must start the recording daemon shape, not a bare REST daemon"
+        );
+    }
+
+    #[test]
+    fn review_recording_daemon_pid_validation_requires_rest_and_task_manager_sock() {
+        let pid_path = PathBuf::from("/tmp/test-server.pid");
+        let mut pid = crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".to_string(),
+            started_at: "2026-06-17T00:00:00Z".to_string(),
+            control_sock: PathBuf::from("/tmp/test-daemon.sock"),
+            rest: Some(crate::daemon::RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 43210,
+            }),
+            acp_sock: None,
+            task_manager_sock: Some(PathBuf::from("/tmp/test-task-manager.sock")),
+        };
+
+        validate_review_recording_daemon_pid_file(&pid, &pid_path)
+            .expect("REST plus task_manager_sock is sufficient for review monitoring");
+
+        pid.rest = None;
+        let err = validate_review_recording_daemon_pid_file(&pid, &pid_path)
+            .expect_err("missing REST endpoint must be rejected");
+        assert!(
+            format!("{err:#}").contains("does not advertise a REST endpoint"),
+            "error should explain missing REST endpoint: {err:#}"
+        );
+
+        pid.rest = Some(crate::daemon::RestEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 43210,
+        });
+        pid.task_manager_sock = None;
+        let err = validate_review_recording_daemon_pid_file(&pid, &pid_path)
+            .expect_err("missing task_manager_sock must be rejected");
+        assert!(
+            format!("{err:#}").contains("does not advertise task_manager_sock"),
+            "error should explain missing task_manager_sock: {err:#}"
+        );
+    }
+
+    #[test]
+    fn ah_native_multiplexer_is_rejected_for_review_launch() {
+        let err =
+            validate_review_multiplexer_for_live_launch(Some(&crate::tui::TerminalMultiplexer::Ah))
+                .expect_err("ah-native review panes are not wired to the external pane launcher");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("`ah review --multiplexer ah` is not supported"),
+            "error should name the unsupported review flag: {message}"
+        );
+        assert!(
+            message.contains("--multiplexer tmux"),
+            "error should point at supported alternatives: {message}"
+        );
+    }
+
+    #[test]
     fn default_reviewers_match_non_conditional_set() {
         let args = common_args();
         assert_eq!(
@@ -4918,7 +5153,9 @@ mod tests {
         assert!(command.contains("review_pid=$!"));
         assert!(command.contains("timeout_seconds=1800"));
         assert!(command.contains("report_size_before=$(wc -c <"));
-        assert!(command.contains("kill -KILL \"$review_pid\""));
+        assert!(command.contains("terminate_review_process_tree \"$review_pid\""));
+        assert!(command.contains("children=$(pgrep -P \"$parent_pid\""));
+        assert!(command.contains("kill -KILL \"$pid\""));
         assert!(command.contains("ah-review-security.json"));
     }
 

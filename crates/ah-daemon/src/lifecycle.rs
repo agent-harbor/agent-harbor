@@ -15,7 +15,6 @@ use tracing::warn;
 use {
     std::os::unix::fs::PermissionsExt,
     tokio::net::{UnixListener, UnixStream},
-    tokio::time::Instant,
 };
 
 #[derive(Debug, Clone)]
@@ -201,6 +200,28 @@ pub async fn run_bound_with_handlers(
     cleanups: PreBoundListeners,
     idle_timeout: Duration,
 ) -> Result<()> {
+    run_bound_with_handlers_inner(handlers, cleanups, Some(idle_timeout)).await
+}
+
+/// Run the accept loop until its owning task is aborted or a listener errors.
+///
+/// REST-enabled daemons use this path because REST requests do not touch the
+/// Unix-domain control/task sockets and therefore cannot safely participate in
+/// the UDS idle timer.
+#[cfg(unix)]
+pub async fn run_bound_with_handlers_without_idle(
+    handlers: Vec<BoundListenerWithHandler>,
+    cleanups: PreBoundListeners,
+) -> Result<()> {
+    run_bound_with_handlers_inner(handlers, cleanups, None).await
+}
+
+#[cfg(unix)]
+async fn run_bound_with_handlers_inner(
+    handlers: Vec<BoundListenerWithHandler>,
+    cleanups: PreBoundListeners,
+    idle_timeout: Option<Duration>,
+) -> Result<()> {
     if handlers.is_empty() {
         anyhow::bail!("run_bound_with_handlers requires at least one listener");
     }
@@ -210,9 +231,6 @@ pub async fn run_bound_with_handlers(
         .map(|h| (h.listener, std::sync::Arc::new(h.accept_handler)))
         .collect();
 
-    let idle = tokio::time::sleep(idle_timeout);
-    tokio::pin!(idle);
-
     let result: Result<()> = loop {
         let mut accept_futures = Vec::with_capacity(bound.len());
         for (i, (l, _)) in bound.iter().enumerate() {
@@ -220,22 +238,35 @@ pub async fn run_bound_with_handlers(
         }
         let any_accept = futures_util::future::select_all(accept_futures);
 
-        tokio::select! {
-            ((idx, res), _, _) = any_accept => {
-                let (stream, _) = match res {
-                    Ok(v) => v,
-                    Err(e) => break Err(e.into()),
-                };
-                idle.as_mut().reset(Instant::now() + idle_timeout);
-                let handler = bound[idx].1.clone();
-                tokio::spawn(async move {
-                    (handler)(stream).await;
-                });
+        if let Some(idle_timeout) = idle_timeout {
+            let idle = tokio::time::sleep(idle_timeout);
+            tokio::pin!(idle);
+            tokio::select! {
+                ((idx, res), _, _) = any_accept => {
+                    let (stream, _) = match res {
+                        Ok(v) => v,
+                        Err(e) => break Err(e.into()),
+                    };
+                    let handler = bound[idx].1.clone();
+                    tokio::spawn(async move {
+                        (handler)(stream).await;
+                    });
+                }
+                _ = &mut idle => {
+                    warn!("daemon idle timeout reached; shutting down");
+                    break Ok(());
+                }
             }
-            _ = &mut idle => {
-                warn!("daemon idle timeout reached; shutting down");
-                break Ok(());
-            }
+        } else {
+            let ((idx, res), _, _) = any_accept.await;
+            let (stream, _) = match res {
+                Ok(v) => v,
+                Err(e) => break Err(e.into()),
+            };
+            let handler = bound[idx].1.clone();
+            tokio::spawn(async move {
+                (handler)(stream).await;
+            });
         }
     };
 
