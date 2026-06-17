@@ -859,6 +859,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah-fs-snapshots-daemon`",
             aliases: &["`ah-fs-snapshots-daemon`"],
         },
+        "agentfs-daemon" | "agentfs-daemon-binary" | "agentfs-daemon-musl" => {
+            ComponentRequirement {
+                canonical: "`agentfs-daemon`",
+                aliases: &["`agentfs-daemon`"],
+            }
+        }
         "service-metadata" => ComponentRequirement {
             canonical: "systemd and launchd service metadata",
             aliases: &["systemd and launchd service metadata"],
