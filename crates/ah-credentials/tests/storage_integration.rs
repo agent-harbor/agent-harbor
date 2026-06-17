@@ -7,8 +7,8 @@ use ah_credentials::{
     config::CredentialsConfig,
     crypto::KdfParams,
     storage::{
-        ensure_credentials_dirs, load_registry, read_account_credentials, save_registry,
-        validate_permissions, write_account_credentials, write_credential_file,
+        credential_file_path, ensure_credentials_dirs, load_registry, read_account_credentials,
+        save_registry, validate_permissions, write_account_credentials, write_credential_file,
     },
     test_utils,
     types::{Account, AccountRegistry, AgentSoftware},
@@ -351,6 +351,142 @@ async fn test_credential_file_permissions_and_validation() {
 
     if let Err(e) = std::fs::write(&log_path, "Credential file permission test completed\n") {
         panic!("Failed to write to test log {}: {}", log_path.display(), e);
+    }
+}
+
+/// Rejects raw account names that would escape keys/{account}/.
+#[tokio::test]
+async fn test_credential_path_rejects_account_name_traversal() {
+    let log_path =
+        test_utils::setup_test_logging("test_credential_path_rejects_account_name_traversal");
+    if let Err(e) = std::fs::write(&log_path, "Testing account-name traversal rejection\n") {
+        panic!("Failed to write to test log {}: {}", log_path.display(), e);
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = test_config(&temp_dir);
+
+    let err = credential_file_path(
+        &config,
+        "../outside",
+        &ah_credentials::AgentSoftware::Codex,
+        false,
+    )
+    .expect_err("path traversal account names must be rejected");
+    assert!(
+        matches!(err, ah_credentials::Error::InvalidAccountName(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !temp_dir.path().join("outside").exists(),
+        "path construction must not create outside directories"
+    );
+
+    if let Err(e) = std::fs::write(&log_path, "Account-name traversal rejection completed\n") {
+        panic!(
+            "Failed to write completion to test log {}: {}",
+            log_path.display(),
+            e
+        );
+    }
+}
+
+/// Existing symlinks at a credential path must not receive secret bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_write_credential_file_rejects_symlink_redirection() {
+    use std::os::unix::fs::symlink;
+
+    let log_path =
+        test_utils::setup_test_logging("test_write_credential_file_rejects_symlink_redirection");
+    if let Err(e) = std::fs::write(&log_path, "Testing symlink redirection rejection\n") {
+        panic!("Failed to write to test log {}: {}", log_path.display(), e);
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = test_config(&temp_dir);
+    ensure_credentials_dirs(&config).await.unwrap();
+
+    let account_dir = config.keys_dir().unwrap().join("symlinked");
+    std::fs::create_dir_all(&account_dir).unwrap();
+    let leak_target = temp_dir.path().join("outside-leak.json");
+    std::fs::write(&leak_target, b"original").unwrap();
+    let credential_path = account_dir.join("codex.json");
+    symlink(&leak_target, &credential_path).unwrap();
+
+    let err = write_credential_file(
+        &config,
+        "symlinked",
+        &ah_credentials::AgentSoftware::Codex,
+        false,
+        br#"{ "access_token": "sk-symlink-leak" }"#,
+    )
+    .await
+    .expect_err("credential writer must reject an existing symlink");
+    assert!(
+        matches!(err, ah_credentials::Error::PermissionDenied(ref p) if p == &credential_path),
+        "unexpected error: {err:?}"
+    );
+
+    let leaked = std::fs::read_to_string(&leak_target).unwrap();
+    assert_eq!(leaked, "original", "symlink target must not be modified");
+    assert!(
+        !leaked.contains("sk-symlink-leak"),
+        "secret bytes must not be written through the symlink"
+    );
+
+    if let Err(e) = std::fs::write(&log_path, "Symlink redirection rejection completed\n") {
+        panic!(
+            "Failed to write completion to test log {}: {}",
+            log_path.display(),
+            e
+        );
+    }
+}
+
+/// A symlinked keys directory must not redirect account subdirectory creation.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_write_credential_file_rejects_symlinked_keys_dir() {
+    use std::os::unix::fs::symlink;
+
+    let log_path =
+        test_utils::setup_test_logging("test_write_credential_file_rejects_symlinked_keys_dir");
+    if let Err(e) = std::fs::write(&log_path, "Testing symlinked keys-dir rejection\n") {
+        panic!("Failed to write to test log {}: {}", log_path.display(), e);
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = test_config(&temp_dir);
+    let keys_dir = config.keys_dir().unwrap();
+    let redirected_keys = temp_dir.path().join("redirected-keys");
+    std::fs::create_dir_all(&redirected_keys).unwrap();
+    symlink(&redirected_keys, &keys_dir).unwrap();
+
+    let err = write_credential_file(
+        &config,
+        "linkedkeys",
+        &ah_credentials::AgentSoftware::Codex,
+        false,
+        br#"{ "access_token": "sk-keysdir-leak" }"#,
+    )
+    .await
+    .expect_err("credential writer must reject a symlinked keys directory");
+    assert!(
+        matches!(err, ah_credentials::Error::PermissionDenied(ref p) if p == &keys_dir),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !redirected_keys.join("linkedkeys").exists(),
+        "account directory must not be created through a symlinked keys directory"
+    );
+
+    if let Err(e) = std::fs::write(&log_path, "Symlinked keys-dir rejection completed\n") {
+        panic!(
+            "Failed to write completion to test log {}: {}",
+            log_path.display(),
+            e
+        );
     }
 }
 

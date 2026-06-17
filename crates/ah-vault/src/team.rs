@@ -88,6 +88,23 @@ pub fn sanitize_team_id(team: &str) -> String {
         .collect()
 }
 
+/// Validate that a team id is already in the canonical single-component form
+/// accepted for `vault/teams/<team>/team.json`.
+pub fn validate_team_id(team_id: &str) -> Result<()> {
+    if team_id.is_empty() {
+        return Err(VaultError::Malformed("team id must not be empty"));
+    }
+    if matches!(team_id, "." | "..") {
+        return Err(VaultError::Malformed("team id must not be a dot segment"));
+    }
+    if sanitize_team_id(team_id) != team_id {
+        return Err(VaultError::Malformed(
+            "team id must be a single canonical filesystem-safe path component",
+        ));
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Team Key
 // =============================================================================
@@ -200,6 +217,7 @@ impl TeamState {
     /// are rejected with [`VaultError::MemberExists`]; an empty set is rejected
     /// with [`VaultError::LastMember`] (a team must have at least one member).
     pub fn create(team_id: &str, members: &[(String, [u8; 32])]) -> Result<(Self, TeamKey)> {
+        validate_team_id(team_id)?;
         if members.is_empty() {
             return Err(VaultError::LastMember);
         }
@@ -496,6 +514,7 @@ impl SharedObject {
     /// is tagged with the team id and the Team Key's epoch.
     pub fn seal(id: String, team_id: &str, team_key: &TeamKey, plaintext: &[u8]) -> Result<Self> {
         validate_object_id(&id)?;
+        validate_team_id(team_id)?;
         let dek = generate_dek();
         let sealed_secret = seal_secret(&dek, plaintext)?;
         let wrapped_dek = wrap_dek(&team_key.key, &dek)?;
@@ -648,6 +667,36 @@ mod tests {
             return false;
         }
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn write_test_log(test_name: &str, message: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent-harbor-ah-vault-{test_name}-{}-{nonce}.log",
+            std::process::id(),
+        ));
+        std::fs::write(&path, message).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn test_validate_team_id_rejects_noncanonical_path_components() {
+        let log_path = write_test_log(
+            "test_validate_team_id_rejects_noncanonical_path_components",
+            "Testing team id canonicality\n",
+        );
+
+        for team_id in ["", ".", "..", "eng/prod", "eng prod"] {
+            assert!(
+                matches!(validate_team_id(team_id), Err(VaultError::Malformed(message)) if message.contains("team id")),
+                "team id {team_id:?} must be rejected"
+            );
+        }
+        assert!(validate_team_id("eng_prod").is_ok());
+        std::fs::write(&log_path, "Team id canonicality completed\n").expect("write test log");
     }
 
     /// test_team_key_shared_dek_wrap_to_members — two members (two X25519
@@ -1025,6 +1074,66 @@ mod tests {
             v.open_shared_object(&id, &new_tk).expect("alice opens new"),
             pt
         );
+    }
+
+    /// Team ids become directory names under vault/teams/ and must not be able to
+    /// escape that tree through dot segments.
+    #[test]
+    fn test_vault_rejects_dot_segment_team_id_before_writing() {
+        use crate::vault::Vault;
+
+        let log_path = write_test_log(
+            "test_vault_rejects_dot_segment_team_id_before_writing",
+            "Testing dot-segment team id rejection\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+        let mut v = Vault::open(&creds);
+
+        let alice = RecipientKeypair::generate();
+        let members = vec![("alice".to_string(), alice.public().to_bytes())];
+        let result = v.create_team("..", &members);
+
+        assert!(
+            matches!(result, Err(VaultError::Malformed(message)) if message.contains("team id")),
+            "dot-segment team id must be rejected before filesystem writes, got {result:?}"
+        );
+        assert!(
+            !creds.join("vault").join("team.json").exists(),
+            "team id '..' must not write vault/team.json outside vault/teams/"
+        );
+        std::fs::write(&log_path, "Dot-segment team id rejection completed\n")
+            .expect("write test log");
+    }
+
+    /// Team ids that sanitize to another team's directory must not read that
+    /// team's state.
+    #[test]
+    fn test_read_team_rejects_sanitized_id_collision() {
+        use crate::vault::Vault;
+
+        let log_path = write_test_log(
+            "test_read_team_rejects_sanitized_id_collision",
+            "Testing sanitized team id collision rejection\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+        let mut v = Vault::open(&creds);
+
+        let alice = RecipientKeypair::generate();
+        let members = vec![("alice".to_string(), alice.public().to_bytes())];
+        v.create_team("eng_prod", &members).expect("create team");
+
+        let result = v.read_team("eng/prod");
+        assert!(
+            matches!(result, Err(VaultError::Malformed(message)) if message.contains("team id")),
+            "non-canonical team id must not resolve to eng_prod state, got {result:?}"
+        );
+        std::fs::write(
+            &log_path,
+            "Sanitized team id collision rejection completed\n",
+        )
+        .expect("write test log");
     }
 
     /// Vault-facade coverage: the eager/"panic" path rewraps every shared secret

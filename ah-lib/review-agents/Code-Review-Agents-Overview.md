@@ -6,7 +6,9 @@ last_updated: 2025-12-13
 
 # Code Review Agents
 
-This directory contains prompt specifications for the automated code review agents used by Agent Harbor's [Long-Horizon Task Execution](../Long-Horizon-Task-Execution.md) system. These agents are launched at milestone boundaries to validate code quality, security, and correctness before the supervisor advances to the next milestone.
+This directory contains prompt specifications for automated code review agents.
+These agents validate code quality, security, and correctness before a
+supervisor or human reviewer advances a task.
 
 ## Design Principles
 
@@ -24,10 +26,12 @@ control, execution boundaries, injection/input validation, sensitive data, and
 lifecycle/race conditions. They should not name Agent Harbor-specific resources,
 routes, or invariants.
 
-Project-specific security knowledge belongs in custom reviewers under
-`.agents/reviewers/`, where a repository can describe its own threat model,
-domain objects, protocols, compliance obligations, and unacceptable failure
-modes. Built-ins provide broad coverage; custom reviewers provide local
+Project-specific security knowledge belongs in ah-lib overlays. The optional
+`review-agents/fragments/Project-Instructions.md` fragment can describe local
+verification commands, threat-model context, domain objects, protocols,
+compliance obligations, and unacceptable failure modes. Full reviewer templates
+can also be overridden in an overlay when a project needs deeper customization.
+Built-ins provide broad coverage; project fragments and overlays provide local
 precision.
 
 The security suite follows the public practice of splitting review into focused

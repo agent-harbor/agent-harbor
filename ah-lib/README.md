@@ -9,6 +9,7 @@ workflow commands.
 ```
 ah-lib/
   review-agents/    — Shared harness + reviewer prompts (12 reviewers)
+    fragments/      — Optional prompt fragments injected by commands
   skills/           — Skill files (e.g. Desktop-Automation.md)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
   workflows/        — Prompt templates for workflow commands
@@ -32,6 +33,31 @@ These flags are useful for:
 - Testing modified prompts without rebuilding the binary.
 - Organizations that want to ship custom reviewer prompts or skill files.
 - Plugin authors who extend the standard library.
+
+## Review Prompt Overrides
+
+`ah review` loads its shared harness, reviewer role prompts, and optional
+fragments through this same ah-lib resolution order. Built-in review prompts
+must stay project-agnostic: do not put repository-specific test commands,
+directory names, services, or workflow rules in `ah-lib/review-agents/*.md`.
+
+Use an overlay for project-specific guidance. The optional fragment
+`review-agents/fragments/Project-Instructions.md` is appended to generated
+reviewer prompts when present. It is the right place for repository-specific
+verification commands, platform notes, environment requirements, and local
+process conventions.
+
+For example, a repository can add:
+
+```toml
+[ah-lib]
+overlay-path = ".ah/ah-lib-overlay"
+```
+
+and provide `.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md`.
+Full prompt templates can also be replaced in the overlay, such as
+`review-agents/Shared-Review-Harness.md` or
+`review-agents/Security-Reviewer.md`.
 
 ## Relationship to specs/
 

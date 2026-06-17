@@ -27,7 +27,7 @@ use tokio::process::Command;
 
 use ah_domain_types::AgentSoftware;
 use ah_fs_snapshots::WorkingCopyMode;
-use ah_lib_loader::AhLib;
+use ah_lib_loader::{AhLib, AhLibError};
 use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 
 use crate::agent::start::HomeIsolationMode;
@@ -56,6 +56,7 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const DEFAULT_REVIEWER_TIMEOUT_SECONDS: u64 = 30 * 60;
 const REVIEWER_STATUS_GRACE_SECONDS: u64 = 5;
+const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "CODEX_API_KEY",
@@ -1001,10 +1002,12 @@ fn build_reviewer_prompt_with_report_path(
         .review_harness()
         .context("failed to load shared review harness from ah-lib")?;
     let dynamic_context = dynamic_prompt_context(subject, common, paths);
+    let project_context = review_project_instructions(ah_lib)?;
     build_reviewer_prompt_with_context(
         ah_lib,
         &harness,
         &dynamic_context,
+        project_context.as_deref(),
         reviewer,
         output_file,
         output_file_for_prompt,
@@ -1015,6 +1018,7 @@ fn build_reviewer_prompt_with_context(
     ah_lib: &AhLib,
     harness: &str,
     dynamic_context: &str,
+    project_context: Option<&str>,
     reviewer: &str,
     output_file: &Path,
     output_file_for_prompt: &Path,
@@ -1040,12 +1044,29 @@ fn build_reviewer_prompt_with_context(
         ),
         dynamic_context.to_string(),
     ];
+    if let Some(project_context) = project_context {
+        parts.push(project_context.to_string());
+    }
     parts.extend(role_prompts);
     Ok(ReviewerPrompt {
         reviewer: reviewer.to_string(),
         body: parts.join("\n\n"),
         output_file: output_file.to_path_buf(),
     })
+}
+
+fn review_project_instructions(ah_lib: &AhLib) -> anyhow::Result<Option<String>> {
+    match ah_lib.review_fragment("Project-Instructions") {
+        Ok(content) if content.trim().is_empty() => Ok(None),
+        Ok(content) => Ok(Some(format!(
+            "# PROJECT-SPECIFIC REVIEW INSTRUCTIONS\n\n{}",
+            content.trim()
+        ))),
+        Err(AhLibError::NotFound { .. }) => Ok(None),
+        Err(err) => {
+            Err(err).context("failed to load review project instructions fragment from ah-lib")
+        }
+    }
 }
 
 fn dynamic_prompt_context(
@@ -3392,12 +3413,104 @@ fn build_review_shell_script(
 ) -> String {
     let status_tmp = status_file.with_extension("status.tmp");
     format!(
-        "cd {cwd}\nterminate_review_process_tree() {{\n  root_pid=\"$1\"\n  descendants=\n  frontier=\"$root_pid\"\n  while [ -n \"$frontier\" ]; do\n    next_frontier=\n    for parent_pid in $frontier; do\n      children=$(pgrep -P \"$parent_pid\" 2>/dev/null || true)\n      if [ -n \"$children\" ]; then\n        descendants=\"$descendants $children\"\n        next_frontier=\"$next_frontier $children\"\n      fi\n    done\n    frontier=\"$next_frontier\"\n  done\n  for pid in $descendants \"$root_pid\"; do\n    kill \"$pid\" 2>/dev/null || true\n  done\n  sleep 1\n  for pid in $descendants \"$root_pid\"; do\n    if kill -0 \"$pid\" 2>/dev/null; then\n      kill -KILL \"$pid\" 2>/dev/null || true\n    fi\n  done\n  wait \"$root_pid\" 2>/dev/null || true\n}}\n{env_prelude}{command} &\nreview_pid=$!\nstatus=\nstart_time=$(date +%s)\ntimeout_seconds={timeout_seconds}\nwhile kill -0 \"$review_pid\" 2>/dev/null; do\n  now=$(date +%s)\n  if [ $((now - start_time)) -ge \"$timeout_seconds\" ]; then\n    echo 'ah review reviewer timed out after' \"$timeout_seconds\" 'seconds' >&2\n    terminate_review_process_tree \"$review_pid\"\n    status=124\n    break\n  fi\n  if [ -s {output_file} ]; then\n    report_size_before=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    sleep 5\n    report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    if [ \"$report_size_before\" = \"$report_size_after\" ] && [ \"$report_size_after\" -gt 0 ]; then\n      terminate_review_process_tree \"$review_pid\"\n      status=0\n      break\n    fi\n  else\n    sleep 2\n  fi\ndone\nif [ -z \"$status\" ]; then\n  wait \"$review_pid\"\n  status=$?\nfi\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\ncd {return_cwd}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
+        r#"cd {cwd}
+collect_review_process_tree() {{
+  root_pid="$1"
+  seen="$root_pid"
+  frontier="$root_pid"
+  while [ -n "$frontier" ]; do
+    next_frontier=
+    for parent_pid in $frontier; do
+      children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
+      for child_pid in $children; do
+        case " $seen " in
+          *" $child_pid "*) ;;
+          *)
+            seen="$seen $child_pid"
+            next_frontier="$next_frontier $child_pid"
+            ;;
+        esac
+      done
+    done
+    frontier="$next_frontier"
+  done
+  printf '%s\n' $seen
+}}
+terminate_review_process_tree() {{
+  root_pid="$1"
+  tracked=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
+  for pid in $tracked; do
+    kill "$pid" 2>/dev/null || true
+  done
+  cleanup_start=$(date +%s)
+  cleanup_timeout_seconds={cleanup_timeout_seconds}
+  while :; do
+    fresh=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
+    tracked="$tracked $fresh"
+    survivors=
+    for pid in $tracked; do
+      case " $survivors " in
+        *" $pid "*) continue ;;
+      esac
+      if kill -0 "$pid" 2>/dev/null; then
+        survivors="$survivors $pid"
+      fi
+    done
+    if [ -z "$survivors" ]; then
+      break
+    fi
+    now=$(date +%s)
+    if [ $((now - cleanup_start)) -ge "$cleanup_timeout_seconds" ]; then
+      for pid in $survivors; do
+        kill -KILL "$pid" 2>/dev/null || true
+      done
+      break
+    fi
+    sleep 1
+  done
+  wait "$root_pid" 2>/dev/null || true
+}}
+{env_prelude}{command} &
+review_pid=$!
+status=
+start_time=$(date +%s)
+timeout_seconds={timeout_seconds}
+while kill -0 "$review_pid" 2>/dev/null; do
+  now=$(date +%s)
+  if [ $((now - start_time)) -ge "$timeout_seconds" ]; then
+    echo 'ah review reviewer timed out after' "$timeout_seconds" 'seconds' >&2
+    terminate_review_process_tree "$review_pid"
+    status=124
+    break
+  fi
+  if [ -s {output_file} ]; then
+    report_size_before=$(wc -c < {output_file} 2>/dev/null || printf '0')
+    sleep 5
+    report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')
+    if [ "$report_size_before" = "$report_size_after" ] && [ "$report_size_after" -gt 0 ]; then
+      terminate_review_process_tree "$review_pid"
+      status=0
+      break
+    fi
+  else
+    sleep 2
+  fi
+done
+if [ -z "$status" ]; then
+  wait "$review_pid"
+  status=$?
+fi
+printf '%s\n' "$status" > {status_tmp}
+mv {status_tmp} {status_file}
+cd {return_cwd}
+echo 'ah review finished with status' "$status"
+exec ${{SHELL:-sh}}"#,
         cwd = shell_escape(&cwd.display().to_string()),
         env_prelude = env_prelude,
         command = command,
         output_file = shell_escape(&output_file.display().to_string()),
         timeout_seconds = reviewer_timeout_seconds,
+        cleanup_timeout_seconds = REVIEWER_PROCESS_TERM_GRACE_SECONDS,
         status_tmp = shell_escape(&status_tmp.display().to_string()),
         status_file = shell_escape(&status_file.display().to_string()),
         return_cwd = shell_escape(&return_cwd.display().to_string()),
@@ -4759,6 +4872,54 @@ mod tests {
         assert!(prompt.contains("services/api"));
         assert!(prompt.contains("Treat the path filter as the authoritative review target"));
         assert!(prompt.contains("Do not expand into unrelated subsystems"));
+        assert!(
+            !prompt.contains("test-rust-package"),
+            "built-in review prompts must stay project-agnostic"
+        );
+        assert!(
+            !prompt.contains("test-rust-single"),
+            "built-in review prompts must stay project-agnostic"
+        );
+    }
+
+    #[test]
+    fn codebase_prompt_includes_project_fragment_from_ah_lib_overlay() {
+        let mut args = common_args();
+        args.security = true;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let overlay = dir.path();
+        std::fs::create_dir_all(overlay.join("review-agents/fragments"))
+            .expect("create fragment dir");
+        std::fs::write(
+            overlay.join("review-agents/fragments/Project-Instructions.md"),
+            "Use `project-test --case scoped-auth` for focused verification.",
+        )
+        .expect("write project fragment");
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over services/api\nTracked files: 1".to_string(),
+            file_list: vec!["services/api/src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let paths = vec![PathBuf::from("services/api")];
+        let ah_lib = AhLib::new(None, Some(overlay.to_path_buf()));
+
+        let prompts = build_prompt_package(
+            &ah_lib,
+            &subject,
+            &args,
+            &paths,
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        let prompt = &prompts[0].body;
+        assert!(prompt.contains("# PROJECT-SPECIFIC REVIEW INSTRUCTIONS"));
+        assert!(prompt.contains("Use `project-test --case scoped-auth`"));
     }
 
     #[test]
@@ -5154,7 +5315,9 @@ mod tests {
         assert!(command.contains("timeout_seconds=1800"));
         assert!(command.contains("report_size_before=$(wc -c <"));
         assert!(command.contains("terminate_review_process_tree \"$review_pid\""));
-        assert!(command.contains("children=$(pgrep -P \"$parent_pid\""));
+        assert!(command.contains("collect_review_process_tree()"));
+        assert!(command.contains("fresh=$(collect_review_process_tree \"$root_pid\""));
+        assert!(command.contains("cleanup_timeout_seconds=5"));
         assert!(command.contains("kill -KILL \"$pid\""));
         assert!(command.contains("ah-review-security.json"));
     }
@@ -5674,7 +5837,7 @@ mod tests {
             fixes_applied: vec![serde_json::json!({
                 "path": "src/auth.rs",
                 "description": "Tightened auth check",
-                "verification": "Added regression test rejects_cross_tenant_access and ran `just test-rust-single rejects_cross_tenant_access`; it passes"
+                "verification": "Added regression test rejects_cross_tenant_access and ran `cargo test rejects_cross_tenant_access`; it passes"
             })],
             blocking_issues: vec![],
             warnings: vec![],

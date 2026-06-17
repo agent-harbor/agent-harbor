@@ -24,7 +24,9 @@ use crate::object::{SealedObject, SyncState, object_id, validate_object_id};
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
 use crate::session::SessionCache;
-use crate::team::{RemovalOutcome, SharedObject, TeamKey, TeamState, sanitize_team_id};
+use crate::team::{
+    RemovalOutcome, SharedObject, TeamKey, TeamState, sanitize_team_id, validate_team_id,
+};
 use crate::umk::{UnlockedVault, WrappedVault};
 use crate::unlock::{
     HostCapabilities, OsKeychainBackend, RootUnlockKey, UnlockConfig, UnlockMethod,
@@ -930,7 +932,7 @@ impl Vault {
         team_id: &str,
         members: &[(String, [u8; 32])],
     ) -> Result<TeamKey> {
-        let sanitized = sanitize_team_id(team_id);
+        let sanitized = Self::team_path_component(team_id)?;
         if self.paths.team_state_file(&sanitized).is_file() {
             return Err(VaultError::AlreadyExists);
         }
@@ -941,13 +943,17 @@ impl Vault {
 
     /// Read a team's on-disk state, or [`VaultError::TeamNotFound`] if absent.
     pub fn read_team(&self, team_id: &str) -> Result<TeamState> {
-        let sanitized = sanitize_team_id(team_id);
+        let sanitized = Self::team_path_component(team_id)?;
         let path = self.paths.team_state_file(&sanitized);
         if !path.is_file() {
             return Err(VaultError::TeamNotFound(team_id.to_string()));
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let state: TeamState = serde_json::from_slice(&bytes)?;
+        if state.team_id != team_id {
+            return Err(VaultError::TeamNotFound(team_id.to_string()));
+        }
+        Ok(state)
     }
 
     /// List every team this vault knows about, by logical (unsanitized) team id.
@@ -1001,7 +1007,7 @@ impl Vault {
         member_id: &str,
         x25519_public: [u8; 32],
     ) -> Result<()> {
-        let sanitized = sanitize_team_id(team_id);
+        let sanitized = Self::team_path_component(team_id)?;
         let mut state = self.read_team(team_id)?;
         state.add_member(team_key, member_id, x25519_public)?;
         self.write_team_state(&sanitized, &state)
@@ -1094,7 +1100,7 @@ impl Vault {
         member_id: &str,
         ed25519_public: [u8; 32],
     ) -> Result<()> {
-        let sanitized = sanitize_team_id(team_id);
+        let sanitized = Self::team_path_component(team_id)?;
         let mut state = self.read_team(team_id)?;
         state.set_default_refresher(member_id, ed25519_public)?;
         self.write_team_state(&sanitized, &state)
@@ -1110,7 +1116,7 @@ impl Vault {
         ed25519_public: [u8; 32],
     ) -> Result<()> {
         validate_object_id(object_id)?;
-        let sanitized = sanitize_team_id(team_id);
+        let sanitized = Self::team_path_component(team_id)?;
         let mut state = self.read_team(team_id)?;
         state.set_secret_refresher(object_id, member_id, ed25519_public)?;
         self.write_team_state(&sanitized, &state)
@@ -1195,6 +1201,7 @@ impl Vault {
     /// gained still requires upstream rotation (design §"True revocation").
     pub fn unshare_object(&mut self, team_id: &str, object_id: &str) -> Result<bool> {
         let path = self.object_file_checked(object_id)?;
+        let sanitized = Self::team_path_component(team_id)?;
         let existed = path.is_file();
         if existed {
             fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
@@ -1205,7 +1212,6 @@ impl Vault {
             self.write_sync_state(&state)?;
         }
         // Clear a per-secret refresher override, if the team exists.
-        let sanitized = sanitize_team_id(team_id);
         if let Ok(mut team) = self.read_team(team_id) {
             if team.secret_refreshers.remove(object_id).is_some() {
                 self.write_team_state(&sanitized, &team)?;
@@ -1267,7 +1273,7 @@ impl Vault {
         member_id: &str,
         eager: bool,
     ) -> Result<RemovalOutcome> {
-        let sanitized = sanitize_team_id(team_id);
+        let sanitized = Self::team_path_component(team_id)?;
         let mut state = self.read_team(team_id)?;
         let rotated = state.remove_member(current_team_key, member_id)?;
 
@@ -1407,6 +1413,11 @@ impl Vault {
     fn object_file_checked(&self, object_id: &str) -> Result<std::path::PathBuf> {
         validate_object_id(object_id)?;
         Ok(self.paths.object_file(object_id))
+    }
+
+    fn team_path_component(team_id: &str) -> Result<String> {
+        validate_team_id(team_id)?;
+        Ok(sanitize_team_id(team_id))
     }
 }
 

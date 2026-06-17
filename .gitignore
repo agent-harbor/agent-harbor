@@ -239,6 +239,10 @@ out/
 !.ah/devcontainer-recipe.toml
 !.ah/devcontainer-recipe-ubuntu.toml
 !.ah/vm-recipes/
+!.ah/ah-lib-overlay/
+!.ah/ah-lib-overlay/review-agents/
+!.ah/ah-lib-overlay/review-agents/fragments/
+!.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md
 
 # Packages for third-party agent evals
 .venv-evals

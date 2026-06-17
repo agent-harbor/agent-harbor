@@ -158,8 +158,27 @@ async fn server_error(status: StatusCode, _resp: reqwest::Response) -> SyncError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use tokio::{net::TcpListener, task::JoinHandle};
+
+    fn write_test_log(test_name: &str, message: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent-harbor-ah-vault-sync-client-{test_name}-{}-{nonce}.log",
+            std::process::id(),
+        ));
+        std::fs::write(&path, message).expect("write test log");
+        path
+    }
 
     async fn start_bad_object_server() -> (String, JoinHandle<()>) {
         async fn bad_list() -> impl IntoResponse {
@@ -194,5 +213,57 @@ mod tests {
         assert!(!rendered.contains("bearer-leaked"));
         assert!(!rendered.contains("sk-sync-leaked"));
         assert!(!rendered.contains("rt-sync-leaked"));
+    }
+
+    async fn start_dot_segment_server() -> (String, Arc<AtomicBool>, JoinHandle<()>) {
+        async fn escaped_endpoint(State(touched): State<Arc<AtomicBool>>) -> impl IntoResponse {
+            touched.store(true, Ordering::SeqCst);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "objectId": "..",
+                    "version": 1,
+                    "ciphertext": "00"
+                })),
+            )
+        }
+
+        let touched = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .route("/api/v1/vault/", get(escaped_endpoint))
+            .with_state(touched.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, touched, handle)
+    }
+
+    #[tokio::test]
+    async fn dot_segment_object_id_is_rejected_before_url_join() {
+        let log_path = write_test_log(
+            "dot_segment_object_id_is_rejected_before_url_join",
+            "Testing vault-sync dot-segment object id rejection\n",
+        );
+        let (base_url, touched, handle) = start_dot_segment_server().await;
+        let transport = VaultSyncTransport::from_url(&base_url, "bearer").unwrap();
+
+        let err = transport
+            .get_object("..")
+            .await
+            .expect_err("dot-segment object ids must be rejected before issuing a request");
+        let rendered = err.to_string();
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            !touched.load(Ordering::SeqCst),
+            "dot-segment object id must not be normalized into an adjacent endpoint request"
+        );
+        assert!(rendered.contains("object id"));
+        std::fs::write(&log_path, "Vault-sync dot-segment rejection completed\n")
+            .expect("write test log");
     }
 }

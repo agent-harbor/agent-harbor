@@ -18,6 +18,7 @@ The invocation context will state whether this is a changed-code review with a d
    - Don't guess. Create a reproduction script or test case to confirm the issue.
    - Prefer an automated regression test that fails before the fix and passes after it.
    - Do not weaken assertions, ignore tests, mark tests skipped, or introduce graceful skips to make verification pass.
+   - Follow the repository's testing and verification instructions from the invocation context, project guidance, and configured project fragments. Use the narrowest command that exercises the issue without weakening coverage.
    - For security fixes, manual inspection is not verification. Cite the automated test or exact test command that proves the attack is blocked after the fix.
    - If you cannot verify it, mark it as a "Potential Issue" or "Question".
 3. **FIX**:
@@ -64,7 +65,7 @@ Use this exact shape:
     {
       "path": "path/to/file.ext",
       "description": "Description of the fix",
-      "verification": "Automated verification used (e.g., 'Added regression test X and ran `just test-rust-single X`; it passes')"
+      "verification": "Automated verification used (e.g., 'Added regression test X and ran the project-scoped test command that exercises X; it passes')"
     }
   ],
   "blocking_issues": [

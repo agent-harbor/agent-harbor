@@ -73,7 +73,7 @@ pub use scaling::{MLS_GRADUATION_THRESHOLD_MEMBERS, RewrapCost, measure_removal_
 pub use session::SessionCache;
 pub use team::{
     MemberRecord, RemovalOutcome, RotatedTeamKeys, SharedObject, TeamKey, TeamState,
-    sanitize_team_id,
+    sanitize_team_id, validate_team_id,
 };
 pub use umk::{UnlockedVault, WrappedVault};
 pub use unlock::{

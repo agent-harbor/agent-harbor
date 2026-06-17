@@ -5848,6 +5848,26 @@ OPTIONS
   --dry-run               Generate prompts and command lines without launching
                            review agents
 
+PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES
+  `ah review` loads its shared harness, role prompts, and optional fragments
+  through ah-lib. All review prompt templates are overridable by the global
+  `--ah-lib <PATH>` and `--ah-lib-overlay <PATH>` flags, or by config file
+  values under `[ah-lib]` (`path` and `overlay-path`).
+
+  Built-in review templates must be project-agnostic. They must not mention
+  repository-specific commands, directory names, products, services, or local
+  workflow rules. Project-specific review guidance belongs in an ah-lib overlay,
+  preferably in `review-agents/fragments/Project-Instructions.md`. When that
+  fragment exists, `ah review` appends it to each generated reviewer prompt
+  after the invocation context and before the reviewer role prompt.
+
+  A project fragment may define local verification commands, environment
+  requirements, paths that must be present, and repository process conventions.
+  It must not weaken the shared harness requirements: reviewers still need to
+  confirm issues, create focused fixes, run automated verification for claimed
+  fixes, commit their changes in isolated workspaces, and write the strict JSON
+  report.
+
 EXAMPLES
   # Review current changes
   ah review changes

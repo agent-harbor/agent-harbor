@@ -9,11 +9,12 @@ use crate::{
     error::{Error, Result},
     types::Account,
     types::AccountRegistry,
-    validation::cleanup_stale_metadata,
+    validation::{cleanup_stale_metadata, validate_account_name, validate_agent_type},
 };
 use std::fs;
 use std::path::Path;
 use tokio::fs as async_fs;
+use tokio::io::AsyncWriteExt;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -34,8 +35,20 @@ pub async fn ensure_credentials_dirs(config: &CredentialsConfig) -> Result<()> {
 
 /// Create a directory with specific permissions
 async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
-    if !path.exists() {
-        async_fs::create_dir_all(path).await?;
+    match async_fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(Error::PermissionDenied(path.to_path_buf()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            async_fs::create_dir_all(path).await?;
+            let metadata = async_fs::symlink_metadata(path).await?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(Error::PermissionDenied(path.to_path_buf()));
+            }
+        }
+        Err(e) => return Err(Error::Io(e)),
     }
 
     // Set permissions on Unix-like systems
@@ -210,6 +223,9 @@ pub fn credential_file_path(
     agent: &crate::types::AgentSoftware,
     encrypted: bool,
 ) -> Result<std::path::PathBuf> {
+    validate_account_name(account_name)?;
+    validate_agent_type(agent)?;
+
     let keys_dir = config.keys_dir()?;
     let extension = if encrypted { "enc" } else { "json" };
     let agent_filename = agent.cli_arg(); // e.g., "codex", "claude", "cursor"
@@ -271,25 +287,74 @@ pub async fn write_credential_file(
 
     let path = credential_file_path(config, account_name, agent, encrypted)?;
 
-    // Create account subdirectory if it doesn't exist
+    let keys_dir = config.keys_dir()?;
+    create_dir_with_permissions(&keys_dir, 0o700).await?;
+
     if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            create_dir_with_permissions(parent, 0o700).await?;
-        }
+        create_dir_with_permissions(parent, 0o700).await?;
     }
 
-    async_fs::write(&path, data).await?;
-
-    // Restrict permissions to owner read/write
-    #[cfg(unix)]
-    {
-        let metadata = async_fs::metadata(&path).await?;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o600);
-        async_fs::set_permissions(&path, permissions).await?;
+    reject_unsafe_existing_file(&path)?;
+    let temp_path = credential_temp_file_path(&path)?;
+    write_private_temp_file(&temp_path, data).await?;
+    if let Err(e) = async_fs::rename(&temp_path, &path).await {
+        let _ = async_fs::remove_file(&temp_path).await;
+        return Err(Error::Io(e));
     }
 
     Ok(path)
+}
+
+fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::PermissionDenied(path.to_path_buf()))?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    Ok(path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        unique
+    )))
+}
+
+fn reject_unsafe_existing_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(Error::PermissionDenied(path.to_path_buf()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
+    let mut file = async_fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
+
+    #[cfg(unix)]
+    {
+        let metadata = async_fs::metadata(path).await?;
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        async_fs::set_permissions(path, permissions).await?;
+    }
+
+    if let Err(e) = file.write_all(data).await {
+        let _ = async_fs::remove_file(path).await;
+        return Err(Error::Io(e));
+    }
+    if let Err(e) = file.flush().await {
+        let _ = async_fs::remove_file(path).await;
+        return Err(Error::Io(e));
+    }
+
+    Ok(())
 }
 
 /// Check if a credential file exists for an account

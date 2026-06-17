@@ -242,7 +242,10 @@ async fn accept_callback(listener: &TcpListener) -> Result<Callback> {
             )
             .await
             .ok();
-            bail!("authorization server returned error: {err}");
+            bail!(
+                "authorization server returned error: {}",
+                callback_oauth_error_summary(err)
+            );
         }
 
         let code = params.get("code").cloned();
@@ -275,6 +278,12 @@ async fn accept_callback(listener: &TcpListener) -> Result<Callback> {
             }
         }
     }
+}
+
+fn callback_oauth_error_summary(value: &str) -> String {
+    super::safe_oauth_error_code(value)
+        .map(|code| format!("oauth error {code}"))
+        .unwrap_or_else(|| super::REDACTED_RESPONSE_BODY.to_string())
 }
 
 /// Read just enough of the HTTP request to extract the request target (the
@@ -445,6 +454,19 @@ mod tests {
     use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
     use tokio::{net::TcpListener, task::JoinHandle};
 
+    fn write_test_log(test_name: &str, message: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent-harbor-ah-cli-browser-flow-{test_name}-{}-{nonce}.log",
+            std::process::id(),
+        ));
+        std::fs::write(&path, message).expect("write test log");
+        path
+    }
+
     async fn start_bad_token_server() -> (String, JoinHandle<()>) {
         async fn bad_token() -> impl IntoResponse {
             (
@@ -530,5 +552,40 @@ mod tests {
         assert!(!rendered.contains("sk-browser-leaked"));
         assert!(!rendered.contains("rt-browser-leaked"));
         assert!(!rendered.contains("verifier-leaked"));
+    }
+
+    #[tokio::test]
+    async fn loopback_error_query_redacts_unsafe_oauth_error() {
+        let log_path = write_test_log(
+            "loopback_error_query_redacts_unsafe_oauth_error",
+            "Testing OAuth callback error redaction\n",
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /callback?error=access_token%3Dsk-loopback-leaked%26refresh_token%3Drt-loopback-leaked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let err = match accept_callback(&listener).await {
+            Ok(_) => panic!("unsafe OAuth callback error should fail without leaking its value"),
+            Err(err) => err,
+        };
+        let rendered = err.to_string();
+
+        client.await.unwrap();
+
+        assert!(rendered.contains("authorization server returned error"));
+        assert!(rendered.contains(super::super::REDACTED_RESPONSE_BODY));
+        assert!(!rendered.contains("sk-loopback-leaked"));
+        assert!(!rendered.contains("rt-loopback-leaked"));
+        std::fs::write(&log_path, "OAuth callback error redaction completed\n")
+            .expect("write test log");
     }
 }

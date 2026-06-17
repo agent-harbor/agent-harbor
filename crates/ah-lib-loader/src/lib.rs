@@ -94,6 +94,16 @@ impl AhLib {
         self.load("review-agents", "Code-Review-Agents-Overview.md")
     }
 
+    /// Load a review prompt fragment by name.
+    ///
+    /// Fragments are optional prompt sections stored under
+    /// `review-agents/fragments/`. The name should match the filename stem
+    /// (e.g. `"Project-Instructions"` loads
+    /// `review-agents/fragments/Project-Instructions.md`).
+    pub fn review_fragment(&self, name: &str) -> Result<String, AhLibError> {
+        self.load("review-agents/fragments", &format!("{name}.md"))
+    }
+
     /// Load a skill file by name.
     ///
     /// The name should match the filename stem (e.g. `"Desktop-Automation"`
@@ -355,6 +365,40 @@ mod tests {
         assert!(
             !result.unwrap().is_empty(),
             "Shared review harness should not be empty"
+        );
+    }
+
+    /// Review prompt templates and fragments are overridable through ah-lib.
+    #[test]
+    fn test_review_prompt_templates_and_fragments_are_overridable() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path();
+        std::fs::create_dir_all(overlay.join("review-agents/fragments")).unwrap();
+        std::fs::write(
+            overlay.join("review-agents/Shared-Review-Harness.md"),
+            "# Overlay harness",
+        )
+        .unwrap();
+        std::fs::write(
+            overlay.join("review-agents/Security-Reviewer.md"),
+            "# Overlay security reviewer",
+        )
+        .unwrap();
+        std::fs::write(
+            overlay.join("review-agents/fragments/Project-Instructions.md"),
+            "# Overlay project instructions",
+        )
+        .unwrap();
+
+        let ah_lib = AhLib::new(None, Some(overlay.to_path_buf()));
+        assert_eq!(ah_lib.review_harness().unwrap(), "# Overlay harness");
+        assert_eq!(
+            ah_lib.review_agent("Security-Reviewer").unwrap(),
+            "# Overlay security reviewer"
+        );
+        assert_eq!(
+            ah_lib.review_fragment("Project-Instructions").unwrap(),
+            "# Overlay project instructions"
         );
     }
 

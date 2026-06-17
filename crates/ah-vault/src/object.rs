@@ -62,6 +62,9 @@ pub fn validate_object_id(object_id: &str) -> Result<()> {
     if object_id.is_empty() {
         return Err(VaultError::Malformed("object id must not be empty"));
     }
+    if matches!(object_id, "." | "..") {
+        return Err(VaultError::Malformed("object id must not be a dot segment"));
+    }
     let safe = object_id
         .chars()
         .all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.'));
@@ -115,6 +118,42 @@ impl SealedObject {
         }
         let dek = unwrap_dek(umk, &self.wrapped_dek)?;
         Ok(open_secret(&dek, &self.sealed_secret)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_log(test_name: &str, message: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent-harbor-ah-vault-object-{test_name}-{}-{nonce}.log",
+            std::process::id(),
+        ));
+        std::fs::write(&path, message).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn validate_object_id_rejects_dot_segments() {
+        let log_path = write_test_log(
+            "validate_object_id_rejects_dot_segments",
+            "Testing object id dot-segment rejection\n",
+        );
+        assert!(matches!(
+            validate_object_id("."),
+            Err(VaultError::Malformed(message)) if message.contains("dot segment")
+        ));
+        assert!(matches!(
+            validate_object_id(".."),
+            Err(VaultError::Malformed(message)) if message.contains("dot segment")
+        ));
+        std::fs::write(&log_path, "Object id dot-segment rejection completed\n")
+            .expect("write test log");
     }
 }
 
