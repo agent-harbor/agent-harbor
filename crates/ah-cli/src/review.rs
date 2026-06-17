@@ -2253,6 +2253,7 @@ async fn run_reviewer_process_with_timeout(
     timeout_seconds: u64,
     reviewer: &str,
 ) -> anyhow::Result<ReviewerProcessStatus> {
+    configure_reviewer_process_group(command);
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to launch {reviewer} reviewer"))?;
@@ -2267,11 +2268,91 @@ async fn run_reviewer_process_with_timeout(
                 timeout_seconds,
                 "reviewer exceeded timeout; terminating"
             );
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            terminate_reviewer_process_tree(&mut child).await;
             Ok(ReviewerProcessStatus::TimedOut)
         }
     }
+}
+
+#[cfg(unix)]
+fn configure_reviewer_process_group(command: &mut Command) {
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_reviewer_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+async fn terminate_reviewer_process_tree(child: &mut tokio::process::Child) {
+    let Some(pgid) = child.id().map(|pid| pid as libc::pid_t) else {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
+            child.wait(),
+        )
+        .await;
+        return;
+    };
+
+    signal_reviewer_process_group(pgid, libc::SIGTERM);
+    let root_wait = tokio::time::timeout(
+        Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
+        child.wait(),
+    )
+    .await;
+
+    if reviewer_process_group_exists(pgid) {
+        signal_reviewer_process_group(pgid, libc::SIGKILL);
+    }
+
+    if root_wait.is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
+            child.wait(),
+        )
+        .await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_reviewer_process_tree(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
+        child.wait(),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn signal_reviewer_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    if pgid <= 0 {
+        return;
+    }
+    let rc = unsafe { libc::kill(-pgid, signal) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ESRCH)) {
+            tracing::debug!(
+                pgid,
+                signal,
+                "failed to signal timed-out reviewer process group: {err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reviewer_process_group_exists(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    !matches!(err.raw_os_error(), Some(libc::ESRCH))
 }
 
 fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
@@ -5388,6 +5469,77 @@ mod tests {
         assert!(!status.success());
         assert_eq!(status.status_code(), 124);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewer_process_timeout_terminates_child_process_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let child_pid_file = dir.path().join("reviewer-child.pid");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-timeout-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting timed reviewer subprocess cleanup regression\n",
+        )
+        .expect("write log");
+
+        let script = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string())
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let status = run_reviewer_process_with_timeout(&mut command, 1, "process-tree")
+            .await
+            .expect("reviewer process status");
+        assert_eq!(status.status_code(), 124);
+
+        let child_pid_text = fs::read_to_string(&child_pid_file).unwrap_or_else(|err| {
+            let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "child pid file was not written: {err}. full log: {} ({} bytes)",
+                log_file.display(),
+                size
+            );
+        });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().expect("child pid should parse");
+
+        for _ in 0..50 {
+            if !process_is_live(child_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "timed-out reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
+            log_file.display(),
+            size
+        );
+    }
+
+    #[cfg(unix)]
+    fn process_is_live(pid: libc::pid_t) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps should run");
+        if !output.status.success() {
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        !state.is_empty() && !state.starts_with('Z')
     }
 
     #[test]
