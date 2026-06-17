@@ -892,8 +892,19 @@
           ''
             mkdir -p $out/bin $out/lib/claude-code-acp
 
-            # Copy the npm package contents (without the Nix wrapper)
-            cp -r ${claude-code-acp}/lib/node_modules/@zed-industries/claude-code-acp/* $out/lib/claude-code-acp/
+            # Copy the npm package contents (without the Nix wrapper).
+            # Upstream renamed the npm package from @zed-industries/claude-code-acp
+            # to @agentclientprotocol/claude-agent-acp (both the scope and the name
+            # changed). Match any scope + either name instead of hard-coding the old
+            # path (which made the glob expand to nothing and `cp` fail with
+            # "missing destination file operand").
+            acp_src=$(ls -d ${claude-code-acp}/lib/node_modules/*/claude-*-acp 2>/dev/null | head -1)
+            if [ -z "$acp_src" ]; then
+              echo "ERROR: no */claude-*-acp npm dir under ${claude-code-acp}/lib/node_modules" >&2
+              ls -R ${claude-code-acp}/lib/node_modules >&2 || true
+              exit 1
+            fi
+            cp -r "$acp_src"/* $out/lib/claude-code-acp/
 
             # Create a wrapper script that uses system Node.js
             cat > $out/bin/claude-code-acp << 'WRAPPER'
