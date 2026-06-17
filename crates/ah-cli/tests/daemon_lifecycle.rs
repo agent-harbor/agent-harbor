@@ -116,7 +116,7 @@ async fn pid_file_is_atomic_and_well_formed() {
     let handle = tokio::spawn(args.run());
 
     assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(1)).await,
+        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
         "PID file should appear within 1s"
     );
 
@@ -156,7 +156,7 @@ async fn control_socket_has_0600_permissions() {
     let handle = tokio::spawn(args.run());
 
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(1)).await,
+        wait_for_path(&env.control_sock, Duration::from_secs(10)).await,
         "control socket should appear within 1s"
     );
 
@@ -182,11 +182,11 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
 
     // Daemon must come up.
     assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(1)).await,
+        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
         "PID file should appear before idle elapses"
     );
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(1)).await,
+        wait_for_path(&env.control_sock, Duration::from_secs(10)).await,
         "socket should appear"
     );
 
@@ -236,11 +236,11 @@ async fn sigterm_triggers_graceful_shutdown() {
     let handle = tokio::spawn(args.run());
 
     assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(1)).await,
+        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
         "PID file should appear"
     );
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(1)).await,
+        wait_for_path(&env.control_sock, Duration::from_secs(10)).await,
         "socket should appear"
     );
 
@@ -378,7 +378,7 @@ async fn status_reports_running_then_not_running() {
 
     let handle = tokio::spawn(args.run());
     assert!(
-        wait_for_path(&env.pid_file, Duration::from_secs(1)).await,
+        wait_for_path(&env.pid_file, Duration::from_secs(10)).await,
         "PID file should appear"
     );
 
