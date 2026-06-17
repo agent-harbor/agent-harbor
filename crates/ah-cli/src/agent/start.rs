@@ -2462,11 +2462,20 @@ impl AgentStartArgs {
             // Validate VM orchestrator flag when using VM sandbox type.
             if self.sandbox_type == "vm" {
                 match self.vm_orchestrator.as_str() {
-                    "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox" => {}
+                    // Local backends.
+                    "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
+                    // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
+                    // These are constructed in `create_vm_orchestrator`; keep
+                    // this whitelist in sync with that match's arms.
+                    | "aws-ec2" | "gcp-compute" | "azure-vm" | "oci-compute"
+                    | "hetzner-cloud" | "digitalocean" | "ovh-cloud" | "openstack"
+                    | "kube-pod" | "kubevirt" | "nomad-job" => {}
                     other => {
                         return Err(anyhow::anyhow!(
                             "Unsupported --vm-orchestrator '{}'. \
-                             Supported values: auto, tart, lima, qemu, hyperv, virtualbox",
+                             Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
+                             aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                             digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                             other
                         ));
                     }
@@ -4367,26 +4376,12 @@ impl AgentStartArgs {
             "SC10: dispatching devcontainer session via unified vm-sessions/launch"
         );
 
-        // We don't need a real `VmOrchestrator` here — the launcher on
-        // the server side does the container boot. We pass a typed
-        // image reference as the `vm_id` argument so the REST request
-        // body's `vm_name` field carries the OCI reference.
-        let dummy_orch = overridden.create_vm_orchestrator().ok();
+        // We don't need a `VmOrchestrator` here — the launcher on the
+        // server side does the container boot. Pass a typed image
+        // reference as the `vm_id` argument so the REST request body's
+        // `vm_name` field carries the OCI reference.
         let vm_id: ah_vm::VmId = image_ref.clone();
-        match dummy_orch {
-            Some(orch) => {
-                Self::run_vm_task(&*orch, &vm_id, &config, agent_software, &overridden).await
-            }
-            None => {
-                // No host-side VmOrchestrator available — that's fine
-                // for the devcontainer path because all the
-                // substrate-specific work happens on the server side.
-                // Construct a noop orchestrator so the trait object
-                // requirement of `run_vm_task` is satisfied.
-                let noop = ah_vm::mock::MockVmOrchestrator::new();
-                Self::run_vm_task(&noop, &vm_id, &config, agent_software, &overridden).await
-            }
-        }
+        Self::run_vm_task(&vm_id, &config, agent_software, &overridden).await
     }
 
     /// Run the agent inside a virtual machine using the VM orchestrator.
@@ -4415,77 +4410,89 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<()> {
-        // Step 1: Create the VM orchestrator backend.
-        let orchestrator = self.create_vm_orchestrator()?;
+        // Steps 1+2: Construct the VM orchestrator and get/create the VM.
+        //
+        // SC13 cloud orchestrators use a `reqwest::blocking` client, which
+        // panics if it is constructed, used, or dropped inside a tokio
+        // async context ("Cannot drop a runtime in a context where blocking
+        // is not allowed"). Run the entire synchronous orchestrator
+        // interaction on a blocking thread via `spawn_blocking`, so the
+        // blocking client both lives and dies off the async runtime. The
+        // orchestrator is intentionally not returned (it would be dropped on
+        // the async thread); temporary-VM teardown reconstructs it below.
+        let (vm_id, is_temporary) = {
+            let args = self.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool)> {
+                let orchestrator = args.create_vm_orchestrator()?;
+                tracing::info!(
+                    orchestrator_id = orchestrator.id(),
+                    orchestrator_name = orchestrator.name(),
+                    "using VM orchestrator"
+                );
 
-        tracing::info!(
-            orchestrator_id = orchestrator.id(),
-            orchestrator_name = orchestrator.name(),
-            "using VM orchestrator"
-        );
-
-        // Step 2: Get or create the VM. Credentials are no longer wired via
-        // host-mounted `--dir` shares (the M4–M6 cred-mount transport was
-        // retired in LR4); per-session secrets land via the enrollment-
-        // channel `LaunchSession` payload instead.
-        let (vm_id, is_temporary) = if let Some(ref name) = self.vm_name {
-            // Use an existing VM specified by the user.
-            let vm_info = orchestrator
-                .get_vm(name)
-                .map_err(|e| anyhow::anyhow!("failed to find VM '{}': {}", name, e))?;
-
-            tracing::info!(
-                vm_id = %vm_info.id,
-                vm_state = %vm_info.state,
-                "using existing VM"
-            );
-
-            // Start the VM if it is not already running.
-            if vm_info.state != VmState::Running {
-                tracing::info!(vm_id = %name, "starting stopped VM");
-                orchestrator
-                    .start_vm(name)
-                    .map_err(|e| anyhow::anyhow!("failed to start VM '{}': {}", name, e))?;
-            }
-
-            (name.clone(), false)
-        } else {
-            // Create a temporary VM for this agent session.
-            let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
-            tracing::info!(
-                vm_name = %vm_name,
-                "creating temporary VM"
-            );
-
-            let opts = VmCreateOptions {
-                name: Some(&vm_name),
-                image: "default",
-                cpus: None,
-                memory_mb: None,
-                disk_gb: None,
-                mounts: vec![],
-                cloud_init: None,
-            };
-
-            let id = orchestrator
-                .create_vm(&opts)
-                .map_err(|e| anyhow::anyhow!("failed to create temporary VM: {}", e))?;
-
-            orchestrator
-                .start_vm(&id)
-                .map_err(|e| anyhow::anyhow!("failed to start temporary VM '{}': {}", id, e))?;
-
-            tracing::info!(vm_id = %id, "temporary VM created and started");
-            (id, true)
+                // Credentials are no longer wired via host-mounted `--dir`
+                // shares (the M4–M6 cred-mount transport was retired in LR4);
+                // per-session secrets land via the enrollment-channel
+                // `LaunchSession` payload instead.
+                if let Some(ref name) = args.vm_name {
+                    let vm_info = orchestrator
+                        .get_vm(name)
+                        .map_err(|e| anyhow::anyhow!("failed to find VM '{}': {}", name, e))?;
+                    tracing::info!(
+                        vm_id = %vm_info.id,
+                        vm_state = %vm_info.state,
+                        "using existing VM"
+                    );
+                    if vm_info.state != VmState::Running {
+                        tracing::info!(vm_id = %name, "starting stopped VM");
+                        orchestrator
+                            .start_vm(name)
+                            .map_err(|e| anyhow::anyhow!("failed to start VM '{}': {}", name, e))?;
+                    }
+                    Ok((name.clone(), false))
+                } else {
+                    let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
+                    tracing::info!(vm_name = %vm_name, "creating temporary VM");
+                    let opts = VmCreateOptions {
+                        name: Some(&vm_name),
+                        image: "default",
+                        cpus: None,
+                        memory_mb: None,
+                        disk_gb: None,
+                        mounts: vec![],
+                        cloud_init: None,
+                    };
+                    let id = orchestrator
+                        .create_vm(&opts)
+                        .map_err(|e| anyhow::anyhow!("failed to create temporary VM: {}", e))?;
+                    orchestrator
+                        .start_vm(&id)
+                        .map_err(|e| anyhow::anyhow!("failed to start temporary VM '{}': {}", id, e))?;
+                    tracing::info!(vm_id = %id, "temporary VM created and started");
+                    Ok((id, true))
+                }
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("VM orchestrator task panicked: {e}"))??
         };
 
         // Run the main VM execution flow, capturing any error so we can
         // clean up the temporary VM regardless of success or failure.
-        let result = Self::run_vm_task(&*orchestrator, &vm_id, &config, agent_software, self).await;
+        let result = Self::run_vm_task(&vm_id, &config, agent_software, self).await;
 
-        // Step 6: Clean up the temporary VM if we created one.
+        // Step 6: Clean up the temporary VM if we created one. Cloud
+        // orchestrator teardown is also blocking, so reconstruct the
+        // orchestrator and delete the VM on a blocking thread.
         if is_temporary {
-            cleanup_temporary_vm(&*orchestrator, &vm_id);
+            let args = self.clone();
+            let vid = vm_id.clone();
+            let _ = tokio::task::spawn_blocking(move || match args.create_vm_orchestrator() {
+                Ok(orch) => cleanup_temporary_vm(&*orch, &vid),
+                Err(e) => {
+                    tracing::warn!(error = %e, vm_id = %vid, "cleanup: could not construct orchestrator")
+                }
+            })
+            .await;
         } else {
             tracing::info!(
                 vm_id = %vm_id,
@@ -4514,7 +4521,6 @@ impl AgentStartArgs {
     /// silent stub.
     ///
     async fn run_vm_task(
-        _orchestrator: &dyn VmOrchestrator,
         vm_id: &ah_vm::VmId,
         _config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
@@ -8741,6 +8747,26 @@ mod tests {
 
         let args = vm_orch_test_args("vm", "auto", "auto");
         args.validate_args().expect("--vm-orchestrator auto must still be accepted");
+
+        // SC13/SC14: cloud + Kubernetes/Nomad adapters are now accepted
+        // (they are constructed in create_vm_orchestrator).
+        for orch in [
+            "aws-ec2",
+            "gcp-compute",
+            "azure-vm",
+            "oci-compute",
+            "hetzner-cloud",
+            "digitalocean",
+            "ovh-cloud",
+            "openstack",
+            "kube-pod",
+            "kubevirt",
+            "nomad-job",
+        ] {
+            let args = vm_orch_test_args("vm", orch, "auto");
+            args.validate_args()
+                .unwrap_or_else(|e| panic!("--vm-orchestrator {orch} must be accepted: {e}"));
+        }
 
         let args = vm_orch_test_args("vm", "definitely-not-a-backend", "auto");
         let err = args
