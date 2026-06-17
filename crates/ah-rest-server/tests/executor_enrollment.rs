@@ -414,17 +414,22 @@ async fn bootstrap_pickup_unknown_vm_rejected() {
 }
 
 // =============================================================================
-// Coverage: 501 fallback for stubbed IID methods
+// Coverage: malformed-proof rejection for workload-identity IID methods
 // =============================================================================
 
 #[tokio::test]
 #[serial(m13_api_test)]
-async fn enroll_unsupported_iid_returns_501() {
+async fn enroll_workload_identity_malformed_proof_returns_400() {
     let (base, handle, _service) = spawn_test_server().await;
     let client = Client::new();
 
-    // SC13: GCP and Azure are now supported; only OCI / K8s / Nomad
-    // still return 501.
+    // SC13 made GCP + Azure supported; SC29 (AF 4.1) then implemented the
+    // OCI / K8s / Nomad workload-identity verifiers, so none of these
+    // methods return `501 method_not_supported` any longer (see
+    // specs/Public/Accumulated-Followups.md §4.1 — DONE). A request that
+    // names a supported method but carries an unparseable proof body is
+    // now rejected with a structured `400 invalid_proof` rather than a
+    // 501, matching the GCP/Azure/AWS handlers' contract.
     for method in ["iid_oci", "k8s_projected_token", "nomad_workload_identity"] {
         let r = client
             .post(format!("{}/api/v1/executors/enroll", base))
@@ -434,12 +439,12 @@ async fn enroll_unsupported_iid_returns_501() {
             .expect("POST");
         assert_eq!(
             r.status().as_u16(),
-            501,
-            "method `{}` should return 501",
+            400,
+            "method `{}` should reject a malformed proof with 400",
             method
         );
         let body: serde_json::Value = r.json().await.expect("err body");
-        assert_eq!(body["error"].as_str(), Some("method_not_supported"));
+        assert_eq!(body["error"].as_str(), Some("invalid_proof"));
     }
 
     handle.abort();
