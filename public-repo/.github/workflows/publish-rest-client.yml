@@ -12,6 +12,9 @@ jobs:
   publish:
     name: Publish @agent-harbor/rest-client
     runs-on: ubuntu-latest
+    # Must match the GitHub Actions environment named in the npm Trusted Publisher
+    # config; the OIDC token carries this `environment` claim for npm to verify.
+    environment: npm
     permissions:
       contents: read
       id-token: write
