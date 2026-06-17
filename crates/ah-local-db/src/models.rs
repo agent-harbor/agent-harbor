@@ -898,6 +898,29 @@ impl<'a> SessionStore<'a> {
         Ok(())
     }
 
+    /// Mark persisted `running` sessions for this tenant as stopped.
+    ///
+    /// The local daemon calls this once during startup to reconcile session rows
+    /// that were owned by a previous daemon process. New sessions created by the
+    /// current daemon are not present yet when this runs, so this only affects
+    /// stale rows left behind by an unclean shutdown.
+    pub async fn mark_running_sessions_stopped(&self, ended_at: &str) -> crate::Result<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE sessions
+            SET status = 'stopped',
+                ended_at = COALESCE(ended_at, ?)
+            WHERE tenant_id = ?
+              AND status = 'running'
+            "#,
+        )
+        .bind(ended_at)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Update a session record with all fields.
     ///
     /// Only updates the session if it belongs to the current tenant.
@@ -2774,6 +2797,55 @@ mod tests {
             })
             .await
             .expect("Failed to insert test task");
+    }
+
+    #[tokio::test]
+    async fn mark_running_sessions_stopped_reconciles_only_running_rows() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let tenant_id = tenant_ctx.tenant_id().as_str();
+
+        test_insert_minimal_session_row(db.pool(), "stale-running-session", tenant_id)
+            .await
+            .expect("insert stale running session");
+        test_insert_minimal_session_row(db.pool(), "already-stopped-session", tenant_id)
+            .await
+            .expect("insert already stopped session");
+        session_store
+            .update_status(
+                "already-stopped-session",
+                "stopped",
+                Some("2026-06-01T00:00:00Z"),
+            )
+            .await
+            .expect("mark control session stopped");
+
+        let marked = session_store
+            .mark_running_sessions_stopped("2026-06-17T05:00:00Z")
+            .await
+            .expect("mark running sessions stopped");
+
+        assert_eq!(marked, 1);
+
+        let stale = session_store
+            .get("stale-running-session")
+            .await
+            .expect("get stale session")
+            .expect("stale session exists");
+        assert_eq!(stale.status, "stopped");
+        assert_eq!(stale.ended_at.as_deref(), Some("2026-06-17T05:00:00Z"));
+
+        let already_stopped = session_store
+            .get("already-stopped-session")
+            .await
+            .expect("get stopped session")
+            .expect("stopped session exists");
+        assert_eq!(already_stopped.status, "stopped");
+        assert_eq!(
+            already_stopped.ended_at.as_deref(),
+            Some("2026-06-01T00:00:00Z")
+        );
     }
 
     // =========================================================================

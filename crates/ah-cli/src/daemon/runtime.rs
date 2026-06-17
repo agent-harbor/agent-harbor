@@ -269,6 +269,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             resolve_active_threshold(),
         ),
     );
+    let reconcile_stale_sessions_on_startup =
+        should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref());
 
     // Probe a free REST port (drop the probe listener, then let the REST
     // server re-bind it). The brief window between probe-drop and rebind
@@ -293,6 +295,29 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
         let database_path = daemon_db_path.to_string_lossy().into_owned();
+
+        if reconcile_stale_sessions_on_startup {
+            let db_url = format!("sqlite:{database_path}");
+            let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(
+                || format!("opening daemon DB for session reconciliation at {db_url}"),
+            )?;
+            let ended_at = Utc::now().to_rfc3339();
+            let marked = {
+                let tenant = ah_local_db::TenantContext::default();
+                let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+                session_store
+                    .mark_running_sessions_stopped(&ended_at)
+                    .await
+                    .context("marking stale persisted running sessions stopped")?
+            };
+            db.close().await;
+            if marked > 0 {
+                info!(
+                    marked,
+                    "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
+                );
+            }
+        }
 
         // Master key for the M1 TokenCipher (encrypts bot tokens at rest).
         // Honors AH_TOKEN_ENCRYPTION_KEY_PATH; without it the Telegram
@@ -670,7 +695,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             Some(tray_metrics.clone()),
             uploader,
         );
-        if should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref()) {
+        if reconcile_stale_sessions_on_startup {
             let marked = aggregator.reconcile_stale_recordings_on_startup();
             if marked > 0 {
                 info!(

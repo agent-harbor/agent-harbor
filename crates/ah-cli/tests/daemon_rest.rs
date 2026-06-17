@@ -24,6 +24,7 @@ use ah_cli::webui::{WebuiArgs, run_thin};
 use ah_core::task_manager_wire::{RegisterSessionPayload, TaskManagerMessage};
 use ah_daemon::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
 use ah_daemon::pidfile::WebuiPidShim;
+use ah_local_db::{DEFAULT_TENANT_ID, Database, test_insert_minimal_session_row};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -178,6 +179,28 @@ async fn wait_for_rest_health(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     bail!("timed out waiting for REST health endpoint at {url}")
+}
+
+async fn rest_session_list(rest: &ah_cli::daemon::RestEndpoint, status: &str) -> Result<Value> {
+    let url = format!(
+        "http://{}:{}/api/v1/sessions?status={}",
+        rest.host, rest.port, status
+    );
+    let response = reqwest::get(&url).await?;
+    let status_code = response.status();
+    let body = response.text().await?;
+    if !status_code.is_success() {
+        bail!("GET {url} failed with {status_code}: {body}");
+    }
+    serde_json::from_str(&body).with_context(|| format!("parse session list JSON from {url}"))
+}
+
+async fn seed_running_session_row(env: &TestEnv, session_id: &str) -> Result<()> {
+    let db_url = format!("sqlite:{}", env._db.path().display());
+    let db = Database::open(&db_url, &Default::default()).await?;
+    test_insert_minimal_session_row(db.pool(), session_id, DEFAULT_TENANT_ID).await?;
+    db.close().await;
+    Ok(())
 }
 
 fn session_list_command(ah_home: &std::path::Path, pid_file: &std::path::Path) -> Command {
@@ -741,6 +764,87 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
         item["agent"]["model"], "gpt-test-model",
         "session list should preserve recorded agent model metadata: {json}"
     );
+    Ok(())
+}
+
+/// Persisted local/ACP sessions from a previous daemon must not survive startup
+/// reconciliation as `running` rows in either REST or CLI session listings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    std::fs::create_dir_all(&ah_home)?;
+    let stale_session_id = "persisted-stale-running-session";
+    seed_running_session_row(&env, stale_session_id).await?;
+
+    let handle = tokio::spawn(env.serve_args_with_rest(30).run());
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+
+    let running_rest = rest_session_list(&rest, "running").await?;
+    assert!(
+        !running_rest["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["id"] == stale_session_id),
+        "stale persisted session must not appear in REST running list: {running_rest}"
+    );
+
+    let stopped_rest = rest_session_list(&rest, "stopped").await?;
+    let stopped_item = stopped_rest["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["id"] == stale_session_id)
+        .with_context(|| {
+            format!(
+                "stale persisted session should be marked stopped by startup reconciliation: {stopped_rest}"
+            )
+        })?;
+    assert!(
+        stopped_item["ended_at"].is_string(),
+        "startup reconciliation should stamp ended_at on stale persisted sessions: {stopped_rest}"
+    );
+
+    let running_cli = session_list_command(&ah_home, &env.pid_file)
+        .arg("--status")
+        .arg("running")
+        .output()
+        .context("run ah session list --status running")?;
+    assert!(
+        running_cli.status.success(),
+        "running session list failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        running_cli.status.code(),
+        String::from_utf8_lossy(&running_cli.stdout),
+        String::from_utf8_lossy(&running_cli.stderr)
+    );
+    let running_cli_json: Value =
+        serde_json::from_slice(&running_cli.stdout).with_context(|| {
+            format!(
+                "parse running session list JSON\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&running_cli.stdout),
+                String::from_utf8_lossy(&running_cli.stderr)
+            )
+        })?;
+    assert!(
+        !running_cli_json["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["id"] == stale_session_id),
+        "stale persisted session must not appear in CLI running list: {running_cli_json}"
+    );
+
+    terminate_daemon_from_pid_file(&env.pid_file).await;
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
     Ok(())
 }
 
