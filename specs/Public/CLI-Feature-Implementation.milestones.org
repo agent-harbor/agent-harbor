@@ -1010,7 +1010,7 @@
 *** Verification
     - test_name: test_voice_channel_capabilities
       description: Verify VoiceChannel declares real_time=true, rich_content=false
-      status: implemented
+      status: passing
 
 *** Implementation Details
 
@@ -1687,6 +1687,11 @@
     - [X] Auto-generated SUMMARY.md with pass/fail per verification layer
     - [X] =just test-unified-e2e= Justfile target
     - [X] CI workflow snippet in the design doc
+
+*** Verification
+    - test_name: test_evidence_capture_writes_dump_and_summary
+      description: Run the unified e2e harness and verify the evidence dump directory is created with proxy logs, session transcripts, channel evidence, and an auto-generated SUMMARY.md reporting pass/fail per verification layer
+      status: passing
 
 *** Key Source Files
     - tests/unified-e2e/src/evidence.rs

@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate their Slack workspace with the Manager Agent, with the same UX shape as Telegram: a "Connect Slack" button mints an onboarding flow, users bind their identity, and group channels can be pinned to workspaces. Both single-workspace tenants and Enterprise Grid tenants are supported.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
   Slack is the second chat-platform adapter after Telegram. The

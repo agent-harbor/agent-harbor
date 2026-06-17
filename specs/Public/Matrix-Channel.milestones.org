@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate a Matrix homeserver (matrix.org, a self-hosted Synapse/dendrite/conduit, or an EMS-hosted instance) with the Manager Agent.  Users from any federated homeserver can interact with the bot in rooms it's been invited to.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
 
   Matrix is the **tenth conversational-channel adapter** and the

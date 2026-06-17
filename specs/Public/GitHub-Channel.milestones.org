@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate their GitHub organizations + repositories with the Manager Agent. The agent responds to @-mentions in issue / PR / discussion comments by fetching the full thread, invoking the LLM with that context, and posting a reply comment on the same thread. Same routing model as chat, different conversation unit (BoundedThread vs. SlidingWindow).
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
   GitHub is the **first issue-tracker / code-collab adapter** and the

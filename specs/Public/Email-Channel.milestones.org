@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate an email mailbox with the Manager Agent.  The agent responds to direct email — "send a message to agent@mycompany.com and the agent replies threaded onto the original message" — using the same ConversationalChannel abstraction the chat + issue-tracker adapters use.  Per-user bindings establish identity (only known senders can invoke); per-organization mailbox bindings cover team distribution lists.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Linear-Channel.milestones.org][Linear-Channel.milestones.org]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]]
   :END:
 
   Email is the **sixth conversational-channel adapter** and

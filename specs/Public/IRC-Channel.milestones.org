@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate an IRC server (Libera.Chat, OFTC, EsperNet, or a private corporate IRC daemon) with the Manager Agent.  The agent joins channels the tenant binds and responds to mentions (=@bot=, =bot:= prefix, or PMs).  Per-user bindings established via PRIVMSG to the bot with a signed token.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
   IRC is the **eighth conversational-channel adapter** and introduces

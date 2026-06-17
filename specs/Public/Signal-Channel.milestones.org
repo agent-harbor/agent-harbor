@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Demonstrate desktop UI-automation against a privacy-focused, ToS-restrictive platform. Signal use cases: internal team notifications where Signal is the org's standard, customer-facing bots where end-to-end encryption is a value proposition, agents in privacy-conscious communities. Operator accepts the ban risk.
+  :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA v1.1]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]], [[file:iMessage-Channel.milestones.org][iMessage-Channel.milestones.org]] (sibling pattern)
   :END:
 
   Signal differs from iMessage in:

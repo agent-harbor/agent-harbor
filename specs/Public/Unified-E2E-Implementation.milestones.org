@@ -183,6 +183,11 @@
     - [x] Document the complete 18-step production flow
     - [x] Document three-layer verification (SSE events, channel delivery, workspace state)
 
+*** Verification
+    - test_name: test_design_doc_reflects_final_architecture
+      description: Manual review confirming Unified-E2E-Test-Design.md documents the loop driver flow, llmProvider propagation, role identification, the 18-step production flow, and three-layer verification
+      status: pending
+
 *** Key Source Files
     - tests/unified-e2e/Unified-E2E-Test-Design.md
 
@@ -502,15 +507,15 @@
     - [ ] Document in =REST-Service/API.md=
 
 *** Verification
-    - test_name: test_milestone_progress_api
+    - test_name: test_milestone_progress_handler_structured_response
       description: Create task with seeded workspace containing .milestones.org, call GET /api/v1/tasks/{id}/milestones, verify structured progress with correct counts
       status: pending
 
-    - test_name: test_milestone_progress_multiple_files
+    - test_name: test_milestone_progress_handler_multiple_files
       description: Workspace with 2 milestone files, verify both returned with independent progress
       status: pending
 
-    - test_name: test_milestone_progress_includes_feedback
+    - test_name: test_milestone_progress_handler_includes_feedback
       description: Create feedback request, verify it appears in pendingFeedback array
       status: pending
 
@@ -563,6 +568,11 @@
     - [ ] Implement real-time updates: subscribe to =GET /api/v1/tasks/{id}/milestones/stream=
           and =GET /api/v1/tasks/{id}/feedback= polling/SSE
     - [ ] Document UI patterns in the WebUI PRD
+
+*** Verification
+    - test_name: test_webui_task_progress_bar_and_feedback_indicator
+      description: WebUI renders the task card progress bar with milestone counts, shows the "Feedback Required" badge when feedback is pending, and exposes the inline feedback response form matching the feedback type
+      status: pending
 
 *** Key Source Files
     - webui/app/src/components/TaskCard.tsx (progress bar)

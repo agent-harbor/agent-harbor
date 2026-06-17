@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate their GitLab groups + projects with the Manager Agent. The agent responds to @-mentions in issue / MR / discussion / epic notes by fetching the full thread, invoking the LLM with that context, and posting a reply note on the same thread. Same routing model as GitHub-Channel, different install model + mandatory per-tenant base URL.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
   GitLab is the **second issue-tracker adapter** after GitHub. The

@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Demonstrate the desktop UI-automation pattern against a high-value but ToS-tricky platform. iMessage cannot be reached by any public bot API; UI automation is the only path. Useful for: customer-support agents in regions where iMessage dominates, family-channel bots, internal-team notification bots that share an Apple ID.
+  :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA v1.1]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]], [[file:Computer-Use/Computer-Use.md][Computer-Use.md]]
   :END:
 
   iMessage is fundamentally different from Mastodon/Bluesky:

@@ -126,7 +126,7 @@
       status: passed
     - test_name: ah_desktop_works_from_unified_package
       description: ah agent start --with-desktop works from the unified package
-      status: deferred
+      status: pending
 
 ** M3: Packaging audit — classify and package all runtime components
    :PROPERTIES:
@@ -203,7 +203,7 @@
 
 ** M4: Public repository setup (agent-harbor/agent-harbor)
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :END:
 
    Set up the public agent-harbor/agent-harbor repository with the right content
@@ -273,7 +273,7 @@
       status: pending (publishConfig added, CI workflow staged)
     - test_name: docs_site_builds_from_public_repo
       description: Nextra docs site builds successfully from public repo sources
-      status: blocked (requires docs migration decision)
+      status: pending (blocked — requires docs migration decision)
 
 ** M5: Release artifacts to public repository
    :PROPERTIES:

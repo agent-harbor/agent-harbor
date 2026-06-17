@@ -948,7 +948,7 @@
       description: Runs the real `ah daemon activate-installed-version --storage-mode managed` command against a live daemon and live runner reference, injects `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` after successor takeover, and verifies the command restores daemon N from the previous current root while current_version/current_root remain on N, the live runner and follower stay usable, and a post-failure runner is accepted by daemon N using root N.
       status: completed
       evidence: `just test-rust-single e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure` passed on 2026-05-28 with 1 test passed, 0 failed, and 0 ignored. This is Linux-local public activation coverage only and does not claim package-manager, container, Incus, VM, macOS, Windows, AppImage rollback, or full release rollback coverage.
-    - test_name: e2e_linux_local_installed_version_real_acp_adapters_survive_activation
+    - test_name: e2e_linux_local_installed_version_real_acp_adapters_survive_activation_release_gate
       description: Runs real OpenCode, Codex, and Claude ACP adapters through the production nFPM stable launcher with a mocked LLM proxy, activates external immutable root N+1 while an old multi-turn ACP session from N is still live, and verifies a new session launches from N+1 wrapper metadata.
       status: completed
       evidence: `just test-installed-version-real-adapter-activation` added on 2026-05-27. This is Linux-local and does not claim package-manager real-adapter sessions, Docker/Incus/VM package upgrades, macOS, Windows, AppImage real-adapter sessions, rollback package-manager fault injection, or full M6 release gates.

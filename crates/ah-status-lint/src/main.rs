@@ -1,10 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Status file linter for Agent Harbor `.status.org` files.
+//! Milestone file linter for Agent Harbor `.milestones.org` files (also
+//! handles legacy `.status.org` and `.plan.org` files).
 //!
-//! This tool validates status files according to the specification in
-//! `specs/Public/Status-Files.md`. It checks:
+//! This tool validates milestone files according to the specification in
+//! `specs/Public/Milestones-Files.md`. It checks:
 //!
 //! - Property syntax (must use :PROPERTIES: blocks, not #+PROPERTY:)
 //! - Document structure (required sections: Document, Introduction, Milestones)
@@ -114,19 +115,30 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Whether the path is an AH-specific structured file the linter handles:
+/// `.status.org` (legacy), `.milestones.org`, or `.plan.org`. The milestone
+/// rename (commit 7f9093e9) moved active files to `.milestones.org`; the
+/// pre-commit `milestone-lint` hook passes those, so they must be accepted
+/// here or the linter silently validates nothing.
+fn is_ah_lint_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "org")
+        && path.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n.contains(".status.") || n.contains(".milestones.") || n.contains(".plan.")
+        })
+}
+
 /// Collect all files to lint based on arguments.
 fn collect_files(paths: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
 
     for path in paths {
         if path.is_file() {
-            if path.extension().is_some_and(|e| e == "org")
-                && path.file_name().is_some_and(|n| n.to_string_lossy().contains(".status."))
-            {
+            if is_ah_lint_file(path) {
                 files.push(path.clone());
             } else {
                 eprintln!(
-                    "{}: {} is not a .status.org file",
+                    "{}: {} is not a .milestones.org / .plan.org / .status.org file",
                     "Warning".yellow(),
                     path.display()
                 );
@@ -137,10 +149,7 @@ fn collect_files(paths: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
                     WalkDir::new(path).follow_links(true).into_iter().filter_map(|e| e.ok())
                 {
                     let p = entry.path();
-                    if p.is_file()
-                        && p.extension().is_some_and(|e| e == "org")
-                        && p.file_name().is_some_and(|n| n.to_string_lossy().contains(".status."))
-                    {
+                    if p.is_file() && is_ah_lint_file(p) {
                         files.push(p.to_path_buf());
                     }
                 }

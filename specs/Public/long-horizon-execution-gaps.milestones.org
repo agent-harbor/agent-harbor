@@ -1,10 +1,12 @@
-#+TITLE: Long-Horizon Task Execution — Implementation Gaps
-#+PROPERTY: next_steps Verify M0-M2 deliverables, then implement M3-M7 properly
-#+PROPERTY: last_updated 2026-04-27
-#+PROPERTY: current_milestone M0
-#+PROPERTY: executive_summary 72 tests total (63 unit/integration + 9 E2E). 56/96 deliverables verified. Remaining 40 need real AI agents or missing features.
+#+TITLE: Long-Horizon Task Execution — Implementation Gaps Milestones
 
 * Document
+  :PROPERTIES:
+  :next_steps: Verify M0-M2 deliverables, then implement M3-M7 properly
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: 72 tests total (63 unit/integration + 9 E2E). 56/96 deliverables verified. Remaining 40 need real AI agents or missing features.
+  :END:
 
 Milestones to close gaps between the documented long-horizon task execution
 architecture and the current CLI implementation. Covers =ah plan= extensions,
@@ -12,6 +14,17 @@ architecture and the current CLI implementation. Covers =ah plan= extensions,
 (transparent workspace and opaque API).
 
 See [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] for the full specification.
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Close the gaps between the documented long-horizon task execution architecture and the current CLI implementation, so that =ah plan= can generate coordinated multi-track milestone files, =ah implement= can drive real agent execution, and both manager agent execution modes (transparent workspace and opaque API) work end to end.
+  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files]]
+  :END:
+
+  This initiative tracks the implementation gaps between the long-horizon
+  task execution specification and the current CLI behavior. Each milestone
+  covers a discrete slice of =ah plan= / =ah implement= functionality and the
+  two manager agent execution modes.
 
 * Milestones
 

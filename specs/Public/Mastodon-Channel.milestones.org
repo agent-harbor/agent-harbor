@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Ship the first AMPA UI-automation adapter — drives the Mastodon web client as a bot account, observes inbound via DOM mutations, sends outbound via human-cadence typing. Marketing agents can post, reply, boost, and engage in real Mastodon conversations under draft-for-approval or hybrid mode. The pattern validates the SDK and primitive enhancements (M7-M11 of AH-Browser) and becomes the template for the social-media adapter family.
+  :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA v1.1]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]], [[file:Browser-Automation/README.md][Browser-Automation]], [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]]
   :END:
 
   Mastodon is the **first UI-automation adapter** in AMPA's adapter

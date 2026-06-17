@@ -2,6 +2,7 @@
 
 * Document
   :PROPERTIES:
+  :next_steps: Complete S.5 run-history persistence + concurrency policy, then proceed to S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, and S.8 WebUI + TUI integration.
   :current_milestone: S.5
   :last_updated: 2026-06-11
   :executive_summary: Phase S implements the Scheduled Tasks subsystem per Scheduled-Tasks.md.  A Scheduled Task is a regular Agent Harbor task whose trigger is a time-based schedule (cron, interval, or RRULE subset) rather than a direct operator invocation.  Phase S subsumes the "delegated agent that wakes up periodically" use case (marketing hashtag scans, daily security checks, periodic competitor visits) while remaining orthogonal to AMPA (the manifest layer) and the Delegated Agent layer (event-driven sessions): a scheduled run can target a delegated agent's session machinery, or it can launch a regular workspace task with no delegated-agent involvement at all.  The plan groups Scheduled-Tasks.md's 26 verification entries across 8 milestones: S.1 DB schema + Rust types, S.2 REST CRUD, S.3 schedule parser + next-fire computation, S.4 scheduler runtime, S.5 run-history persistence + concurrency policy, S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, S.8 WebUI + TUI integration.  Reuses Phase F's JSON-blob persistence convention (postcard cannot round-trip adjacently-tagged enums without an envelope), Phase B M8.f executor placement, Phase A Notification Routing for failure alerts, and the regular task pipeline for downstream execution.
@@ -11,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Stand up the Scheduled Tasks subsystem -- the time-driven counterpart to the event-driven Delegated Agent layer.  Scheduled Tasks reuse the full ah-task parameter set (prompt, executor, agent / model, sandbox profile, workspace, fleet, delivery) and add scheduling options (cron / interval / RRULE + timezone + jitter + concurrency + misfire + history retention).  Operator UX is the load-bearing concern: the manager agent should be able to author "every weekday at 9am Berlin" → a working schedule in a single chat turn via manager.scheduled_task.parse_natural + manager.scheduled_task.create.  The cron syntax is GitHub-Actions-compatible so paste-from-Actions works; the interval syntax is ISO 8601; the RRULE subset matches Temporal / Prefect / Airflow.  Each scheduled run goes through the regular POST /api/v1/tasks pipeline (executor placement, sandbox provisioning, snapshot creation, delivery) so the existing observability surfaces -- WebUI, TUI, CLI, time travel -- work unchanged on scheduled runs.
+  :related_specs: [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:CLI.md][CLI]], [[file:TUI-PRD.md][TUI-PRD]], [[file:WebUI-PRD.md][WebUI-PRD]]
   :END:
 
   Phase S composes existing primitives:

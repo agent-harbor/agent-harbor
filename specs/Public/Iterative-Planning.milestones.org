@@ -111,12 +111,7 @@
     orchestrator-side modes. This keeps the existing
     =engine= / =nodejsInterpreter= surface unchanged.
 
-* Milestones
-
-** Architecture revision (2026-06-05)
-   :PROPERTIES:
-   :status: completed
-   :END:
+* Architecture Revision (2026-06-05)
 
    The iterative-planning feature was reshaped from a custom
    TypeScript-orchestrated multi-stage execution mode into a *prompt
@@ -195,6 +190,8 @@
      timeline component are unchanged.
    - IP-M14 (Documentation sync) — re-run with the simplified
      architecture.
+
+* Milestones
 
 ** IP-M0: Scope freeze + decision record
    :PROPERTIES:
