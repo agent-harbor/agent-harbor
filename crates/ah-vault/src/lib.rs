@@ -57,7 +57,7 @@ pub use device::{
     new_enrollment_request, sign_device_invite, verify_device_invite,
 };
 pub use error::{Result, VaultError};
-pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id};
+pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id, validate_object_id};
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};
 pub use recovery::{

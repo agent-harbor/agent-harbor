@@ -60,6 +60,7 @@
 //! pretends re-wrapping alone revokes knowledge.
 
 use crate::error::{Result, VaultError};
+use crate::object::validate_object_id;
 use crate::provenance::{RefresherDesignation, SharedProvenance};
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{generate_dek, open_secret, seal_secret, unwrap_dek, wrap_dek};
@@ -256,6 +257,7 @@ impl TeamState {
         member_id: &str,
         ed25519_public: [u8; 32],
     ) -> Result<()> {
+        validate_object_id(object_id)?;
         if !self.members.contains_key(member_id) {
             return Err(VaultError::MemberNotFound(member_id.to_string()));
         }
@@ -493,6 +495,7 @@ impl SharedObject {
     /// DEK seals the secret, and the DEK is wrapped to the Team Key. The object
     /// is tagged with the team id and the Team Key's epoch.
     pub fn seal(id: String, team_id: &str, team_key: &TeamKey, plaintext: &[u8]) -> Result<Self> {
+        validate_object_id(&id)?;
         let dek = generate_dek();
         let sealed_secret = seal_secret(&dek, plaintext)?;
         let wrapped_dek = wrap_dek(&team_key.key, &dek)?;

@@ -70,6 +70,7 @@ impl VaultSyncTransport {
     }
 
     fn object_url(&self, object_id: &str) -> Result<Url> {
+        ah_vault::validate_object_id(object_id)?;
         Ok(self.base_url.join(&format!("/api/v1/vault/objects/{object_id}"))?)
     }
 

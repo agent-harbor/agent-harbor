@@ -47,7 +47,9 @@
 //! ciphertext is still installed (it cannot be verified without the Team Key),
 //! mirroring the personal path which installs locked-vault ciphertext unopened.
 
-use ah_vault::{LocalObject, SharedObject, TeamKey, TeamState, Vault, VaultError};
+use ah_vault::{
+    LocalObject, SharedObject, TeamKey, TeamState, Vault, VaultError, validate_object_id,
+};
 
 use crate::conflict::{Candidate, Winner, resolve};
 use crate::error::{Result, SyncError};
@@ -113,6 +115,33 @@ impl VaultSyncClient {
         }
     }
 
+    fn validate_object_id_for_sync(object_id: &str) -> Result<()> {
+        validate_object_id(object_id)
+            .map_err(|e| SyncError::Malformed(format!("object id {object_id:?} is invalid: {e}")))
+    }
+
+    fn ensure_object_id_matches(context: &str, expected: &str, actual: &str) -> Result<()> {
+        Self::validate_object_id_for_sync(actual)?;
+        if actual != expected {
+            return Err(SyncError::Malformed(format!(
+                "{context}: object id mismatch: expected {expected}, got {actual}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_wire_object_matches(
+        context: &str,
+        expected: &str,
+        object: &WireObject,
+    ) -> Result<()> {
+        Self::ensure_object_id_matches(context, expected, object.id())
+    }
+
+    fn ensure_stored_response_matches(context: &str, expected: &str, actual: &str) -> Result<()> {
+        Self::ensure_object_id_matches(context, expected, actual)
+    }
+
     /// Run one full sync pass in the requested direction, returning a report.
     /// Pull/conflict resolution require an unlocked `vault`; a pure `Push` of
     /// already-sealed objects does not decrypt and so does not strictly need an
@@ -138,8 +167,12 @@ impl VaultSyncClient {
     pub async fn dry_run(&self, vault: &Vault, direction: SyncDirection) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         let remote = self.transport.list_objects().await?;
-        let remote_versions: std::collections::BTreeMap<String, i64> =
-            remote.objects.into_iter().map(|o| (o.object_id, o.version)).collect();
+        let mut remote_versions: std::collections::BTreeMap<String, i64> =
+            std::collections::BTreeMap::new();
+        for object in remote.objects {
+            Self::validate_object_id_for_sync(&object.object_id)?;
+            remote_versions.insert(object.object_id, object.version);
+        }
 
         let local = vault.read_sync_state()?;
         // Push candidates: local objects whose local version exceeds the remote.
@@ -180,10 +213,12 @@ impl VaultSyncClient {
         let ids: Vec<String> = state.objects.keys().cloned().collect();
 
         for id in ids {
+            Self::validate_object_id_for_sync(&id)?;
             let Some(local) = vault.read_object(&id)? else {
                 continue;
             };
             let wire = Self::to_wire(local);
+            Self::ensure_wire_object_matches("local object", &id, &wire)?;
             let local_version = Self::local_version(vault, &id)?;
             let ciphertext = objectkind::encode(&wire)?;
 
@@ -199,6 +234,7 @@ impl VaultSyncClient {
                 .await?
             {
                 PutOutcome::Stored(resp) => {
+                    Self::ensure_stored_response_matches("put response", &id, &resp.object_id)?;
                     vault.set_object_version(&id, resp.version as u64)?;
                     report.pushed.push(id.clone());
                 }
@@ -222,6 +258,8 @@ impl VaultSyncClient {
         local_object: WireObject,
         report: &mut SyncReport,
     ) -> Result<()> {
+        Self::validate_object_id_for_sync(id)?;
+        Self::ensure_wire_object_matches("local conflict object", id, &local_object)?;
         report.conflicts.push(id.to_string());
 
         let Some(remote) = self.transport.get_object(id).await? else {
@@ -230,13 +268,16 @@ impl VaultSyncClient {
             if let PutOutcome::Stored(resp) =
                 self.transport.put_object(id, ciphertext, 1, Some(0)).await?
             {
+                Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
                 vault.set_object_version(id, resp.version as u64)?;
                 report.pushed.push(id.to_string());
             }
             return Ok(());
         };
 
+        Self::ensure_stored_response_matches("get response", id, &remote.object_id)?;
         let remote_object = objectkind::decode(&remote.ciphertext)?;
+        Self::ensure_wire_object_matches("remote object body", id, &remote_object)?;
 
         // Decrypt both candidates to read their freshness fields, dispatching on
         // kind. A shared object is gated by M7 provenance before it can win.
@@ -253,6 +294,7 @@ impl VaultSyncClient {
                 if let PutOutcome::Stored(resp) =
                     self.transport.put_object(id, ciphertext, next, Some(remote.version)).await?
                 {
+                    Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
                     vault.set_object_version(id, resp.version as u64)?;
                     report.pushed.push(id.to_string());
                 }
@@ -272,6 +314,7 @@ impl VaultSyncClient {
                 let ciphertext = objectkind::encode(&local_object)?;
                 match self.transport.put_object(id, ciphertext, next, Some(remote.version)).await? {
                     PutOutcome::Stored(resp) => {
+                        Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
                         vault.set_object_version(id, resp.version as u64)?;
                         report.pushed.push(id.to_string());
                     }
@@ -304,6 +347,7 @@ impl VaultSyncClient {
         let list = self.transport.list_objects().await?;
         for summary in list.objects {
             let id = summary.object_id;
+            Self::validate_object_id_for_sync(&id)?;
             let local_version = Self::local_version(vault, &id)?;
             if (summary.version as u64) <= local_version && local_version != 0 {
                 if !report.pushed.contains(&id) && !report.pulled.contains(&id) {
@@ -314,7 +358,9 @@ impl VaultSyncClient {
             let Some(remote) = self.transport.get_object(&id).await? else {
                 continue;
             };
+            Self::ensure_stored_response_matches("get response", &id, &remote.object_id)?;
             let object = objectkind::decode(&remote.ciphertext)?;
+            Self::ensure_wire_object_matches("remote object body", &id, &object)?;
 
             // Shared objects: gate on M7 provenance before installing, when we
             // can (vault unlocked + team known). A failed gate rejects the object.
@@ -350,6 +396,7 @@ impl VaultSyncClient {
     /// Install a wire object locally at the server-acknowledged version,
     /// dispatching on kind so the right on-disk encoding + ledger epoch are used.
     fn install(vault: &mut Vault, object: &WireObject, version: u64) -> Result<()> {
+        Self::validate_object_id_for_sync(object.id())?;
         match object {
             WireObject::Personal(o) => vault.write_sealed_object(o, version)?,
             WireObject::Shared(o) => vault.write_shared_object_with_version(o, version)?,

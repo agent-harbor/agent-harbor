@@ -20,7 +20,7 @@ use crate::device::{
     PassphraseBackend, ThisDevice, generate_device, sign_device_invite,
 };
 use crate::error::{Result, VaultError};
-use crate::object::{SealedObject, SyncState, object_id};
+use crate::object::{SealedObject, SyncState, object_id, validate_object_id};
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
 use crate::session::SessionCache;
@@ -661,7 +661,7 @@ impl Vault {
     /// Open a previously sealed object back to its original plaintext bytes.
     /// Requires an unlocked session; a wrong UMK / tamper yields a crypto error.
     pub fn open_object(&mut self, object_id: &str) -> Result<Vec<u8>> {
-        let path = self.paths.object_file(object_id);
+        let path = self.object_file_checked(object_id)?;
         if !path.is_file() {
             return Err(VaultError::ObjectNotFound(object_id.to_string()));
         }
@@ -700,7 +700,7 @@ impl Vault {
     /// Read a sealed object by id, returning the parsed [`SealedObject`].
     /// `Ok(None)` when the object file does not exist locally.
     pub fn read_sealed_object(&self, object_id: &str) -> Result<Option<SealedObject>> {
-        let path = self.paths.object_file(object_id);
+        let path = self.object_file_checked(object_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -714,6 +714,7 @@ impl Vault {
     /// version the server returned. Does **not** require an unlocked session
     /// (the object is opaque); opening it later does.
     pub fn write_sealed_object(&mut self, object: &SealedObject, version: u64) -> Result<()> {
+        validate_object_id(&object.id)?;
         self.ensure_objects_dir()?;
         self.write_object(object)?;
         let mut state = self.read_sync_state()?;
@@ -725,6 +726,7 @@ impl Vault {
     /// Set the recorded version for an object id without rewriting ciphertext.
     /// Used by `push` to stamp the server-acknowledged version locally.
     pub fn set_object_version(&mut self, object_id: &str, version: u64) -> Result<()> {
+        validate_object_id(object_id)?;
         let mut state = self.read_sync_state()?;
         state.set_version(object_id, version);
         self.write_sync_state(&state)
@@ -743,6 +745,7 @@ impl Vault {
         object: &SharedObject,
         version: u64,
     ) -> Result<()> {
+        validate_object_id(&object.id)?;
         self.ensure_objects_dir()?;
         self.write_shared_object(object)?;
         let mut state = self.read_sync_state()?;
@@ -769,7 +772,7 @@ impl Vault {
     /// sync client's mtime conflict-resolution fallback. `Ok(None)` when the
     /// object does not exist or the platform does not expose an mtime.
     pub fn object_mtime_unix(&self, object_id: &str) -> Result<Option<i64>> {
-        let path = self.paths.object_file(object_id);
+        let path = self.object_file_checked(object_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1106,6 +1109,7 @@ impl Vault {
         member_id: &str,
         ed25519_public: [u8; 32],
     ) -> Result<()> {
+        validate_object_id(object_id)?;
         let sanitized = sanitize_team_id(team_id);
         let mut state = self.read_team(team_id)?;
         state.set_secret_refresher(object_id, member_id, ed25519_public)?;
@@ -1190,7 +1194,7 @@ impl Vault {
     /// secrets remain readable); truly revoking knowledge an ex-member already
     /// gained still requires upstream rotation (design §"True revocation").
     pub fn unshare_object(&mut self, team_id: &str, object_id: &str) -> Result<bool> {
-        let path = self.paths.object_file(object_id);
+        let path = self.object_file_checked(object_id)?;
         let existed = path.is_file();
         if existed {
             fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
@@ -1221,7 +1225,7 @@ impl Vault {
     /// why the shared attempt comes first.) Used by the sync client to encode the
     /// correct tagged wire variant for each object in the ledger.
     pub fn read_object(&self, object_id: &str) -> Result<Option<LocalObject>> {
-        let path = self.paths.object_file(object_id);
+        let path = self.object_file_checked(object_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1235,7 +1239,7 @@ impl Vault {
 
     /// Read a shared object by id (`Ok(None)` when absent).
     pub fn read_shared_object(&self, object_id: &str) -> Result<Option<SharedObject>> {
-        let path = self.paths.object_file(object_id);
+        let path = self.object_file_checked(object_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1354,7 +1358,7 @@ impl Vault {
     }
 
     fn write_shared_object(&self, object: &SharedObject) -> Result<()> {
-        let path = self.paths.object_file(&object.id);
+        let path = self.object_file_checked(&object.id)?;
         let json = serde_json::to_vec_pretty(object)?;
         write_private(&path, &json)
     }
@@ -1368,7 +1372,7 @@ impl Vault {
     }
 
     fn write_object(&self, object: &SealedObject) -> Result<()> {
-        let path = self.paths.object_file(&object.id);
+        let path = self.object_file_checked(&object.id)?;
         let json = serde_json::to_vec_pretty(object)?;
         write_private(&path, &json)
     }
@@ -1398,6 +1402,11 @@ impl Vault {
     fn ensure_objects_dir(&self) -> Result<()> {
         self.ensure_vault_dir()?;
         create_dir_private(&self.paths.objects_dir())
+    }
+
+    fn object_file_checked(&self, object_id: &str) -> Result<std::path::PathBuf> {
+        validate_object_id(object_id)?;
+        Ok(self.paths.object_file(object_id))
     }
 }
 

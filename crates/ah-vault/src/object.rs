@@ -55,6 +55,24 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// Validate that an object id is the canonical single-component form accepted
+/// by [`object_id`]. Remote sync responses and public vault APIs must call this
+/// before using an id as a filesystem component or sync-state key.
+pub fn validate_object_id(object_id: &str) -> Result<()> {
+    if object_id.is_empty() {
+        return Err(VaultError::Malformed("object id must not be empty"));
+    }
+    let safe = object_id
+        .chars()
+        .all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.'));
+    if !safe {
+        return Err(VaultError::Malformed(
+            "object id must be a single filesystem-safe path component",
+        ));
+    }
+    Ok(())
+}
+
 /// A sealed credential object as stored under `vault/objects/<id>.json`. Every
 /// field is opaque ciphertext or non-secret metadata; the plaintext credential
 /// never appears here.
@@ -77,6 +95,7 @@ impl SealedObject {
     /// Seal `plaintext` into a new object under `umk`: fresh DEK seals the
     /// secret, DEK wrapped under the UMK.
     pub fn seal(id: String, umk: &SymmetricKey, plaintext: &[u8]) -> Result<Self> {
+        validate_object_id(&id)?;
         let dek = generate_dek();
         let sealed_secret = seal_secret(&dek, plaintext)?;
         let wrapped_dek = wrap_dek(umk, &dek)?;
