@@ -221,7 +221,6 @@ ensure_synced() {
   local cargo_sort_exe="$install_root/cargo/bin/cargo-sort.exe"
   local taplo_exe="$install_root/cargo/bin/taplo.exe"
   local nixfmt_exe="$install_root/cargo/bin/nixpkgs-fmt-rnix.exe"
-  local ah_status_lint_exe="$install_root/cargo/bin/ah-status-lint.exe"
   local shfmt_exe="$custom_tools_dir/shfmt.exe"
   local addlicense_exe="$custom_tools_dir/addlicense.exe"
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
@@ -261,7 +260,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") || (-n "$dendrite_exe" && (! -f "$dendrite_exe" || ! -f "$generate_keys_exe" || ! -f "$generate_config_exe")) ]]; then
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") || (-n "$dendrite_exe" && (! -f "$dendrite_exe" || ! -f "$generate_keys_exe" || ! -f "$generate_config_exe")) ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -342,7 +341,7 @@ activate_env() {
     echo "Custom hook tools not found under $custom_tools_dir" >&2
     return 1
   fi
-  if [[ ! -f "$CARGO_HOME/bin/cargo-sort.exe" || ! -f "$CARGO_HOME/bin/taplo.exe" || ! -f "$CARGO_HOME/bin/nixpkgs-fmt-rnix.exe" || ! -f "$CARGO_HOME/bin/ah-status-lint.exe" ]]; then
+  if [[ ! -f "$CARGO_HOME/bin/cargo-sort.exe" || ! -f "$CARGO_HOME/bin/taplo.exe" || ! -f "$CARGO_HOME/bin/nixpkgs-fmt-rnix.exe" ]]; then
     echo "Cargo hook tools not found under $CARGO_HOME/bin" >&2
     return 1
   fi

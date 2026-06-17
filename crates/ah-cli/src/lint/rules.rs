@@ -7,7 +7,7 @@
 //! `specs/Public/Milestones-Files.md` (also applied to legacy `.status.org`
 //! and `.plan.org` files).
 
-use crate::parser::{StatusFile, VerificationEntry};
+use super::parser::{StatusFile, VerificationEntry};
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
@@ -617,8 +617,8 @@ fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Optio
 
 #[cfg(test)]
 mod tests {
+    use super::super::parser::StatusFile;
     use super::*;
-    use crate::parser::StatusFile;
     use std::path::PathBuf;
 
     fn lint_content(content: &str) -> LintResult {

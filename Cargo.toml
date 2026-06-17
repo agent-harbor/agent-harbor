@@ -159,7 +159,6 @@ members = [
   # Agent stall detector for anti-halting system (thinking progress watchdog)
   "crates/ah-stall-detector",
   "crates/ah-starting-point",
-  "crates/ah-status-lint",
   "crates/ah-test-scenarios",
   "crates/ah-tier1",
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture

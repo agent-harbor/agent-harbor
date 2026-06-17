@@ -114,6 +114,20 @@ path = "src/bin/cross_proc_dup_probe.rs"
 name = "daemon_deployed_version_activation"
 path = "tests/daemon_installed_version_activation.rs"
 
+# Rename test target so the produced .exe filename does not contain
+# `installed` — Windows' loader applies an installer-detection UAC
+# heuristic to any test binary whose filename matches `install*`,
+# `setup*`, `update*`, `patch*`, etc.  Without an embedded manifest
+# declaring `asInvoker`, an unelevated `cargo nextest list` fails
+# with `os error 740: The requested operation requires elevation`.
+# Keep the source file name to preserve git history; only the Cargo
+# target name (which becomes the .exe basename) changes.  This is the
+# folded-in milestone linter's repo-doc consistency test (the former
+# standalone status-linter's `installed_version_activation_docs`).
+[[test]]
+name = "milestone_lint_deployed_version_activation_docs"
+path = "tests/milestone_lint_installed_version_activation_docs.rs"
+
 [features]
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
@@ -262,6 +276,8 @@ chrono = { workspace = true }
 # Workspace dependencies
 clap = { workspace = true, features = ["derive"] }
 clap_complete = { workspace = true }
+# `ah lint` (milestone-file linter, in-process) colorized output.
+colored = "2.1"
 config-core = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
@@ -278,6 +294,8 @@ quinn = { workspace = true }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 ratatui = "0.29"
 rcgen = { workspace = true }
+# `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
+regex = "1"
 
 # HTTP client
 once_cell = "1.19"

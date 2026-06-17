@@ -3548,7 +3548,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "Windows NSIS/MSI",
         "Docker image",
         "M7 remains planned",
-        "`just test-rust-package ah-status-lint --test installed_version_activation_docs`",
+        "`just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs`",
     ] {
         assert!(
             status_lint.description.contains(term)
@@ -3584,7 +3584,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "Homebrew/macOS/Windows",
         "Docker rolling replacement",
         "cleanup/forced uninstall",
-        "`just test-rust-package ah-status-lint --test installed_version_activation_docs`",
+        "`just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs`",
     ] {
         assert!(
             user_docs.description.contains(term)
@@ -3790,7 +3790,7 @@ fn verify_installed_version_milestones_do_not_overclaim_completion() {
         "M2/M3/M6 remain in progress",
         "M4/M5/M7 remain planned",
         "M7 keeps the production package-family activation gate pending",
-        "`just test-rust-package ah-status-lint --test installed_version_activation_docs`",
+        "`just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs`",
     ] {
         assert!(
             status_audit.description.contains(term)
@@ -4252,7 +4252,7 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .expect("crate must live under <repo>/crates/ah-status-lint")
+        .expect("crate must live under <repo>/crates/ah-cli")
         .to_path_buf()
 }
 
@@ -4276,7 +4276,7 @@ struct TestLog {
 
 impl TestLog {
     fn new(test_name: &str) -> Self {
-        let log_dir = repo_root().join("target/test-logs/ah-status-lint");
+        let log_dir = repo_root().join("target/test-logs/ah-cli-milestone-lint");
         fs::create_dir_all(&log_dir).expect("create log dir");
         let path = log_dir.join(format!(
             "{test_name}-{}-{}.log",

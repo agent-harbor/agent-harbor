@@ -20,7 +20,7 @@
 #   - nixfmt, prettier, eslint (via yarn), shfmt, taplo
 #   - cargo, rustfmt, clippy, cargo-sort
 #   - markdownlint-cli2, cspell, addlicense
-#   - ah-status-lint (from this project's cargo build)
+#   - ah (the Agent Harbor CLI; `ah lint` runs the milestone-file linter)
 #   - rg (ripgrep), git, bash, just
 
 # Use minimum_pre_commit_version to ensure compatibility
@@ -288,10 +288,11 @@ repos:
       # ========================================================================
       - id: milestone-lint
         name: Lint milestone and plan files
-        # Uses pre-built binary from cargo build for fast execution.
-        # The --skip-test-check flag avoids slow test verification on every commit.
+        # Uses the `ah` CLI's in-process milestone linter for fast execution.
+        # `ah lint` defaults to skipping test/path verification (structure and
+        # vocabulary only); prek appends the matched filenames.
         # Full test verification can be done via `just lint-milestone-files`
-        entry: ah-status-lint --skip-test-check --skip-path-check
+        entry: ah lint
         language: system
         files: \.(milestones|plan)\.org$
         types: [file]

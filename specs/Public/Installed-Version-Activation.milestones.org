@@ -2107,7 +2107,7 @@
 *** Verification
     - test_name: verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint
       description: Verifies Daemon-Hot-Upgrades.md documents operator-visible upgrade event semantics and common failure outcomes, Packaging.md documents cleanup/final-uninstall/forced-destructive-uninstall policy for Nix/Home Manager, native Linux packages, Linux AppImage, portable tarball, macOS DMG/cask, Homebrew formula, Windows NSIS/MSI, and Docker image, and M7 remains planned because the package-family activation release gate remains pending.
-      evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused documentation status-lint slice.
+      evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused documentation status-lint slice.
       status: completed
     - test_name: package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage
       description: Verifies the top-level package activation release-gate policy checker and fixture-backed self-test exist, require Nix Home Manager, NixOS system package, agent-harbor/nixpkgs fork, Debian, RPM, APK, Pacman, Linux portable tarball/AppImage, Homebrew, macOS app bundle/DMG or cask, Windows NSIS, Windows MSI, and Docker rolling-replacement package families, and fail closed for missing, malformed, failing, non-release, local-simulator-only, stale, wrong-family, wrong-producer, Linux-only, missing rollback coverage, failing rollback coverage, missing post-takeover publication-failure rollback coverage, failing post-takeover publication-failure rollback coverage, and Docker in-place-hot-upgrade evidence. Standard non-Docker summaries must pass `coverage.activation`, `coverage.upgrade`, `coverage.rollback`, `coverage.post_takeover_rollback`, and `coverage.cleanup`; Docker rolling-replacement summaries remain boundary-only and are not required to provide in-place package rollback coverage. This is fixture evidence only and does not claim the production release gate is satisfied.
@@ -2115,14 +2115,14 @@
       status: completed
     - test_name: verify_user_install_upgrade_docs_describe_installed_version_model
       description: Verifies README.md links the new docs/Installing-And-Upgrading.md guide and that the guide explains the installed-version activation model, Nix/Home Manager smooth-upgrade workflow, native Linux, AppImage, portable tarball, Homebrew/macOS/Windows release-evidence limits, Docker rolling replacement, and cleanup/forced uninstall behavior.
-      evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused status-lint documentation slice.
+      evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused status-lint documentation slice.
       status: completed
     - test_name: verify_all_package_activation_gates_green
       description: Verifies every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup coverage, and Docker has passing rolling-replacement boundary coverage.
       status: pending
     - test_name: verify_installed_version_milestones_do_not_overclaim_completion
       description: Verifies only M0 and M1 are completed, completed milestones have no unchecked tasks or pending verification entries, M2/M3/M6 remain in progress, M4/M5/M7 remain planned, and M7 keeps the production package-family activation gate pending until real release evidence is present.
-      evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused milestone status-consistency audit.
+      evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused milestone status-consistency audit.
       status: completed
     - test_name: just test-rust
       description: Runs the complete Rust test suite in the configured Nix dev shell.

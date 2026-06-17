@@ -1027,6 +1027,7 @@ dependencies = [
  "ci-skip-tracker",
  "clap",
  "clap_complete",
+ "colored",
  "config-core",
  "crossterm 0.28.1",
  "dirs 5.0.1",
@@ -1053,6 +1054,7 @@ dependencies = [
  "rand_core 0.6.4",
  "ratatui 0.29.0",
  "rcgen",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "rustls 0.23.40",
@@ -2697,19 +2699,6 @@ dependencies = [
  "tokio",
  "tracing",
  "wait-timeout",
-]
-
-[[package]]
-name = "ah-status-lint"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "colored",
- "regex",
- "tempfile",
- "thiserror 1.0.69",
- "walkdir",
 ]
 
 [[package]]

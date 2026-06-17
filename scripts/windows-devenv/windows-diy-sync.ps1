@@ -737,14 +737,9 @@ if ($syncMsvcOk) {
       throw "Failed to install nixpkgs-fmt-rnix $nixpkgsFmtRnixVersion"
     }
   }
-  $ahStatusLintDir = Join-Path $repoRoot "crates\ah-status-lint"
-  $ahStatusLintExe = Join-Path $cargoHome "bin\ah-status-lint.exe"
-  if ($Force -or -not (Test-Path $ahStatusLintExe)) {
-    & $cargoExe install --locked --path $ahStatusLintDir --bin ah-status-lint
-    if ($LASTEXITCODE -ne 0) {
-      throw "Failed to install ah-status-lint from $ahStatusLintDir"
-    }
-  }
+  # The milestone-file linter is folded into the `ah` CLI (`ah lint`); the
+  # pre-commit hook runs it via `cargo run -p ah-cli`, so there is no separate
+  # linter binary to install here.
 } # end if ($syncMsvcOk)
 
 $jqExe = Join-Path $jqDir "jq.exe"
@@ -1262,9 +1257,6 @@ if ($syncMsvcOk) {
   }
   if (-not (Test-Path $nixpkgsFmtRnixExe)) {
     throw "nixpkgs-fmt-rnix.exe not found at $nixpkgsFmtRnixExe after nixfmt sync."
-  }
-  if (-not (Test-Path $ahStatusLintExe)) {
-    throw "ah-status-lint.exe not found at $ahStatusLintExe after ah-status-lint sync."
   }
 }
 

@@ -144,23 +144,23 @@
 
 *** Verification
     - test_name: verify_hot_upgrade_component_stance_is_complete
-      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
       description: Compares package manifests to the documented component stance and fails for missing upgrade policies.
       status: passed locally 2026-05-23 via just test-rust-single.
     - test_name: verify_hot_upgrade_test_design_links_architecture
-      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
       description: Verifies the hot-upgrade spec, packaging spec, and integration-test design cross-reference each other.
       status: passed locally 2026-05-23 via just test-rust-single.
     - test_name: unknown_executable_and_hook_payloads_are_not_silently_filtered
-      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
       description: Proves new executable payloads and lifecycle hooks fail closed until documented or explicitly classified.
       status: passed locally 2026-05-23 via just test-rust-single.
     - test_name: unknown_portable_payloads_are_discovered_from_manifests
-      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
       description: Proves portable Nix runCommand and symlinkJoin payloads are discovered from manifests rather than a fixed allowlist.
       status: passed locally 2026-05-23 via just test-rust-single.
     - test_name: unknown_docker_payloads_are_discovered_from_copy_to_root
-      file: crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
       description: Proves Docker copyToRoot runtime payloads are discovered from the image manifest rather than a fixed allowlist.
       status: passed locally 2026-05-23 via just test-rust-single.
     - test_name: test_instance_id_matches_static_id
@@ -209,7 +209,7 @@
     - specs/Public/Packaging.md - Normative packaged component upgrade stance.
     - specs/Public/Daemon-Hot-Upgrades.md - Daemon handoff and runner adoption strategy.
     - specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md - Production-like test design.
-    - crates/ah-status-lint/tests/hot_upgrade_packaging_docs.rs - Manifest-driven package stance and spec-linkage tests.
+    - crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs - Manifest-driven package stance and spec-linkage tests.
     - packaging/nfpm/agent-harbor.yaml - Native Linux full package manifest.
     - packaging/nfpm/agent-harbor-cli.yaml - Native Linux CLI package manifest.
     - packaging/nfpm/agent-harbor-fs.yaml - Native Linux AgentFS package manifest.
