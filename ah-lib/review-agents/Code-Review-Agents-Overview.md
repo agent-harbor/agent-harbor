@@ -95,9 +95,18 @@ launchers. The command supports changed-code and codebase review modes:
 ah review changes HEAD~3..HEAD --reviewers security,test-integrity
 ah review codebase --security-suite --focus "authorization-sensitive APIs"
 ah review codebase --security-suite --parallel --multiplexer tmux --working-copy isolated
+ah review codebase --security-suite --working-copy isolated --merge-policy on-pass --push-policy on-pass
 ```
 
 See [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) for full integration details.
+
+Standalone `ah review` defaults to `--merge-policy manual --push-policy never`.
+That creates a coordinator branch and leaves the final landing decision to the
+caller. `--merge-policy on-pass` tells the coordinator to merge a successful
+coordinator branch into the invoking branch after reviewer verification, and
+`--push-policy on-pass` additionally pushes that invoking branch after the
+automatic merge succeeds. These are coordinator policies; reviewers must not
+push from their own workspaces.
 
 ## Repository-Specific Review Agents
 

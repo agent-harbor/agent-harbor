@@ -1,0 +1,980 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Local path-based inspection and conversion for native agent session files.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ah_agents::session_watchers::{
+    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, OpenCodeSessionWatcher,
+    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
+};
+use ah_agents::{
+    ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, OpenCodeSessionWriter,
+};
+use ah_core::{
+    AgentSessionWriter, AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
+    SessionFileContent, SessionMetadata,
+};
+use ah_recorder::{AhrEvent, AhrReader};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Serialize;
+
+use crate::rest_cli::{print_json, write_stdout, write_stdout_line};
+
+const SESSION_FILE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_DISCOVERY_FILES: usize = 20_000;
+
+#[derive(Debug, Args)]
+pub struct SessionFileArgs {
+    #[command(subcommand)]
+    pub command: SessionFileCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionFileCommands {
+    /// List native agent session files under a path.
+    List(SessionFileListArgs),
+    /// Inspect one native agent session file.
+    Inspect(SessionFileInspectArgs),
+    /// Convert native session files between supported agent formats.
+    Convert(SessionFileConvertArgs),
+    /// Inspect an Agent Harbor AHR recording file.
+    #[command(name = "inspect-ahr")]
+    InspectAhr(SessionFileInspectAhrArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SessionFileListArgs {
+    /// File or directory to inspect. Directories are searched recursively.
+    pub path: PathBuf,
+    /// Restrict discovery to one native agent format.
+    #[arg(long = "agent", value_enum)]
+    pub agent: Option<SessionFileAgent>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SessionFileInspectArgs {
+    /// Native agent session file to inspect.
+    pub path: PathBuf,
+    /// Source native agent format. Defaults to path-based detection.
+    #[arg(long = "agent", value_enum)]
+    pub agent: Option<SessionFileAgent>,
+    /// Print parsed events instead of a summary.
+    #[arg(long)]
+    pub events: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SessionFileConvertArgs {
+    /// Source native agent session file, or a directory containing session files.
+    pub input: PathBuf,
+    /// Source native agent format. Defaults to path-based detection.
+    #[arg(long = "from", value_enum)]
+    pub from: Option<SessionFileAgent>,
+    /// Target native agent format.
+    #[arg(long = "to", value_enum)]
+    pub to: SessionFileAgent,
+    /// Output file path for one input, or output directory for many inputs.
+    #[arg(long)]
+    pub output: PathBuf,
+    /// Include events before this zero-based boundary. Defaults to all events.
+    #[arg(long = "up-to-event-index")]
+    pub up_to_event_index: Option<usize>,
+    /// Append this user message to the converted session file.
+    #[arg(long = "message")]
+    pub message: Option<String>,
+    /// Agent version string to write when the target format carries one.
+    #[arg(long = "target-version")]
+    pub target_version: Option<String>,
+    /// Replace existing output files.
+    #[arg(long)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SessionFileInspectAhrArgs {
+    /// AHR recording file to inspect.
+    pub path: PathBuf,
+    /// Print every decoded AHR event as JSONL.
+    #[arg(long)]
+    pub events: bool,
+    /// Maximum number of events to print with --events.
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionFileAgent {
+    ClaudeCode,
+    Codex,
+    Goose,
+    Opencode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DiscoveredSessionFile {
+    path: PathBuf,
+    agent: SessionFileAgent,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NativeSessionSummary {
+    path: PathBuf,
+    agent: SessionFileAgent,
+    session_id: String,
+    cwd: PathBuf,
+    event_count: usize,
+    parsed_event_count: usize,
+    entry_type_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NativeSessionConvertResult {
+    input: PathBuf,
+    output: PathBuf,
+    from: SessionFileAgent,
+    to: SessionFileAgent,
+    input_events: usize,
+    output_bytes: usize,
+    output_mime_type: &'static str,
+    checksum: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AhrEventJson {
+    Data {
+        index: usize,
+        timestamp_ns: u64,
+        byte_offset: u64,
+        data: String,
+    },
+    Snapshot {
+        index: usize,
+        timestamp_ns: u64,
+        label: Option<String>,
+    },
+    Resize {
+        index: usize,
+        timestamp_ns: u64,
+        cols: u16,
+        rows: u16,
+    },
+    AgentEvent {
+        index: usize,
+        timestamp_ns: u64,
+        event_idx: u32,
+        event_kind_tag: u8,
+        payload: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AhrSummary {
+    path: PathBuf,
+    event_count: usize,
+    data_events: usize,
+    resize_events: usize,
+    snapshot_events: usize,
+    agent_events: usize,
+    total_data_bytes: usize,
+    first_timestamp_ns: Option<u64>,
+    last_timestamp_ns: Option<u64>,
+}
+
+struct NativeSessionRead {
+    path: PathBuf,
+    source_agent: SessionFileAgent,
+    events: Vec<SessionFileEvent>,
+    timeline: ObservedEventTimeline,
+}
+
+struct ConvertNativeSessionOptions<'a> {
+    source_agent: Option<SessionFileAgent>,
+    target_agent: SessionFileAgent,
+    up_to_event_index: Option<usize>,
+    message: Option<&'a str>,
+    target_version: Option<&'a str>,
+    overwrite: bool,
+}
+
+impl SessionFileArgs {
+    pub async fn run(self, json: bool) -> Result<()> {
+        match self.command {
+            SessionFileCommands::List(args) => args.run(json).await,
+            SessionFileCommands::Inspect(args) => args.run(json).await,
+            SessionFileCommands::Convert(args) => args.run(json).await,
+            SessionFileCommands::InspectAhr(args) => args.run(json).await,
+        }
+    }
+}
+
+impl SessionFileListArgs {
+    async fn run(self, json: bool) -> Result<()> {
+        let discovered = discover_session_files(&self.path, self.agent)?;
+        if json {
+            print_json(&discovered)
+        } else {
+            for item in discovered {
+                write_stdout_line(format!("{}\t{}", item.agent.as_str(), item.path.display()))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl SessionFileInspectArgs {
+    async fn run(self, json: bool) -> Result<()> {
+        let session = read_native_session(&self.path, self.agent).await?;
+        if self.events {
+            if json {
+                print_json(&session.events)
+            } else {
+                for event in session.events {
+                    write_stdout_line(serde_json::to_string(&event)?)?;
+                }
+                Ok(())
+            }
+        } else {
+            let summary = native_session_summary(&session);
+            if json {
+                print_json(&summary)
+            } else {
+                write_stdout(format_native_session_summary(&summary))
+            }
+        }
+    }
+}
+
+impl SessionFileConvertArgs {
+    async fn run(self, json: bool) -> Result<()> {
+        let inputs = discover_inputs_for_conversion(&self.input, self.from)?;
+        if inputs.is_empty() {
+            bail!(
+                "no supported native session files found under {}",
+                self.input.display()
+            );
+        }
+        let output_is_dir = self.output.exists() && self.output.is_dir();
+        if inputs.len() > 1 && !output_is_dir {
+            bail!(
+                "converting {} session files requires --output to name an existing directory",
+                inputs.len()
+            );
+        }
+
+        let mut results = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let output = if output_is_dir {
+                self.output.join(default_output_filename(&input, self.to))
+            } else {
+                self.output.clone()
+            };
+            let result = convert_native_session_file(
+                &input,
+                &output,
+                ConvertNativeSessionOptions {
+                    source_agent: self.from,
+                    target_agent: self.to,
+                    up_to_event_index: self.up_to_event_index,
+                    message: self.message.as_deref(),
+                    target_version: self.target_version.as_deref(),
+                    overwrite: self.overwrite,
+                },
+            )
+            .await?;
+            results.push(result);
+        }
+
+        if json {
+            print_json(&results)
+        } else {
+            for result in results {
+                write_stdout_line(format!(
+                    "{} -> {} ({}, {} bytes)",
+                    result.input.display(),
+                    result.output.display(),
+                    result.to.as_str(),
+                    result.output_bytes
+                ))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl SessionFileInspectAhrArgs {
+    async fn run(self, json: bool) -> Result<()> {
+        let events = read_ahr_events(&self.path)?;
+        if self.events {
+            let iter = events.iter().enumerate().take(self.limit.unwrap_or(usize::MAX));
+            if json {
+                let values = iter.map(ahr_event_json).collect::<Vec<_>>();
+                print_json(&values)
+            } else {
+                for value in iter.map(ahr_event_json) {
+                    write_stdout_line(serde_json::to_string(&value)?)?;
+                }
+                Ok(())
+            }
+        } else {
+            let summary = summarize_ahr_events(&self.path, &events);
+            if json {
+                print_json(&summary)
+            } else {
+                write_stdout(format_ahr_summary(&summary))
+            }
+        }
+    }
+}
+
+async fn convert_native_session_file(
+    input: &Path,
+    output: &Path,
+    options: ConvertNativeSessionOptions<'_>,
+) -> Result<NativeSessionConvertResult> {
+    let session = read_native_session(input, options.source_agent).await?;
+    let mut timeline = session.timeline.clone();
+    timeline.agent_type = options.target_agent.to_agent_type();
+    let writer = writer_for_agent(options.target_agent, options.target_version);
+    let boundary = options.up_to_event_index.unwrap_or(timeline.len());
+    let mut content = writer.generate_session_file(&timeline, boundary, &timeline.session)?;
+    if let Some(message) = options.message {
+        writer.inject_message(&mut content, message)?;
+    }
+    write_session_content(output, &content, options.overwrite)?;
+    Ok(NativeSessionConvertResult {
+        input: session.path,
+        output: output.to_path_buf(),
+        from: session.source_agent,
+        to: options.target_agent,
+        input_events: session.events.len(),
+        output_bytes: content.bytes.len(),
+        output_mime_type: content.mime_type,
+        checksum: content.checksum,
+    })
+}
+
+async fn read_native_session(
+    path: &Path,
+    source_agent: Option<SessionFileAgent>,
+) -> Result<NativeSessionRead> {
+    if !path.exists() {
+        bail!("session file does not exist: {}", path.display());
+    }
+    if path.is_dir() {
+        bail!(
+            "expected one native session file, got directory {}; use `ah session-file list` first",
+            path.display()
+        );
+    }
+
+    let (mut watcher, source_agent) = create_watcher(path, source_agent).await?;
+    let mut rx = watcher
+        .start(false)
+        .await
+        .with_context(|| format!("failed to start session-file parser for {}", path.display()))?;
+    let mut events = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(SESSION_FILE_DRAIN_TIMEOUT, rx.recv()).await {
+        events.push(event);
+    }
+    watcher.stop().await.ok();
+
+    let timeline = events_to_timeline(path, source_agent, &events)?;
+    Ok(NativeSessionRead {
+        path: path.to_path_buf(),
+        source_agent,
+        events,
+        timeline,
+    })
+}
+
+async fn create_watcher(
+    path: &Path,
+    source_agent: Option<SessionFileAgent>,
+) -> Result<(Box<dyn SessionFileWatcher>, SessionFileAgent)> {
+    if let Some(agent) = source_agent {
+        let watcher: Box<dyn SessionFileWatcher> = match agent {
+            SessionFileAgent::ClaudeCode => {
+                Box::new(ClaudeCodeSessionWatcher::new(path.to_path_buf()))
+            }
+            SessionFileAgent::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Opencode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
+        };
+        return Ok((watcher, agent));
+    }
+
+    let (watcher, agent_type) = create_watcher_for_path(path).await.with_context(|| {
+        format!(
+            "could not infer native session format for {}",
+            path.display()
+        )
+    })?;
+    let agent = SessionFileAgent::from_agent_type(&agent_type).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported native session format for {}: {}",
+            path.display(),
+            agent_type.display_name()
+        )
+    })?;
+    Ok((watcher, agent))
+}
+
+fn events_to_timeline(
+    path: &Path,
+    source_agent: SessionFileAgent,
+    events: &[SessionFileEvent],
+) -> Result<ObservedEventTimeline> {
+    let mut metadata = SessionMetadata::new(default_session_id(path), std::env::current_dir()?);
+    for event in events {
+        if let Some(ObservedEventKind::SessionInfo {
+            session_id,
+            cwd,
+            metadata: agent_metadata,
+        }) = event.entry_type.to_observed_event_kind()
+        {
+            if !session_id.is_empty() {
+                metadata.session_id = session_id;
+            }
+            if !cwd.is_empty() {
+                metadata.cwd = PathBuf::from(cwd);
+            }
+            if let Some(model) = agent_metadata.get("model").and_then(|value| value.as_str()) {
+                metadata.model = Some(model.to_string());
+            }
+            if let Some(provider) = agent_metadata.get("provider").and_then(|value| value.as_str())
+            {
+                metadata.provider = Some(provider.to_string());
+            }
+        }
+    }
+
+    let mut timeline = ObservedEventTimeline::new(source_agent.to_agent_type(), metadata);
+    for event in events {
+        let Some(kind) = event.entry_type.to_observed_event_kind() else {
+            continue;
+        };
+        timeline.push_event(ObservedEvent::with_timestamps(
+            event.event_id.clone(),
+            kind,
+            event.detected_at,
+            None,
+            event.file_offset,
+        ));
+    }
+    Ok(timeline)
+}
+
+fn discover_inputs_for_conversion(
+    input: &Path,
+    source_agent: Option<SessionFileAgent>,
+) -> Result<Vec<PathBuf>> {
+    if input.is_file() {
+        return Ok(vec![input.to_path_buf()]);
+    }
+    Ok(discover_session_files(input, source_agent)?
+        .into_iter()
+        .map(|item| item.path)
+        .collect())
+}
+
+fn discover_session_files(
+    path: &Path,
+    source_agent: Option<SessionFileAgent>,
+) -> Result<Vec<DiscoveredSessionFile>> {
+    let mut discovered = Vec::new();
+    if path.is_file() {
+        if let Some(agent) = source_agent
+            .or_else(|| SessionFileAgent::from_agent_type(&infer_agent_type_from_path(path)))
+        {
+            discovered.push(DiscoveredSessionFile {
+                path: path.to_path_buf(),
+                agent,
+            });
+        }
+        return Ok(discovered);
+    }
+    if !path.is_dir() {
+        bail!("path is neither file nor directory: {}", path.display());
+    }
+
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited_files = 0usize;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("failed to read directory {}", dir.display()))?
+        {
+            let entry = entry?;
+            let entry_path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if should_skip_discovery_dir(&entry_path) {
+                    continue;
+                }
+                stack.push(entry_path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            visited_files += 1;
+            if visited_files > MAX_DISCOVERY_FILES {
+                bail!(
+                    "session-file discovery under {} examined more than {} files; narrow the path",
+                    path.display(),
+                    MAX_DISCOVERY_FILES
+                );
+            }
+            let agent = source_agent
+                .filter(|agent| looks_like_session_file_for_agent(&entry_path, *agent))
+                .or_else(|| {
+                    SessionFileAgent::from_agent_type(&infer_agent_type_from_path(&entry_path))
+                });
+            if let Some(agent) = agent {
+                discovered.push(DiscoveredSessionFile {
+                    path: entry_path,
+                    agent,
+                });
+            }
+        }
+    }
+    discovered.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(discovered)
+}
+
+fn should_skip_discovery_dir(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".git" | "target" | "node_modules" | ".direnv" | ".venv")
+    )
+}
+
+fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bool {
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+    match agent {
+        SessionFileAgent::ClaudeCode | SessionFileAgent::Goose => extension == "jsonl",
+        SessionFileAgent::Codex => file_name.ends_with(".rollout.jsonl"),
+        SessionFileAgent::Opencode => {
+            file_name == "opencode-stable.db" || extension == "json" || extension == "db"
+        }
+    }
+}
+
+fn writer_for_agent(
+    agent: SessionFileAgent,
+    target_version: Option<&str>,
+) -> Box<dyn AgentSessionWriter> {
+    match agent {
+        SessionFileAgent::ClaudeCode => Box::new(ClaudeCodeSessionWriter::new(
+            target_version.unwrap_or("1.0.0").to_string(),
+        )),
+        SessionFileAgent::Codex => Box::new(CodexSessionWriter::new(
+            target_version.unwrap_or("0.1.0").to_string(),
+        )),
+        SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
+        SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
+    }
+}
+
+fn write_session_content(
+    output: &Path,
+    content: &SessionFileContent,
+    overwrite: bool,
+) -> Result<()> {
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create output directory {}", parent.display()))?;
+    }
+    if output.exists() && !overwrite {
+        bail!(
+            "output already exists: {} (pass --overwrite to replace)",
+            output.display()
+        );
+    }
+    std::fs::write(output, &content.bytes).with_context(|| {
+        format!(
+            "failed to write converted session file {}",
+            output.display()
+        )
+    })
+}
+
+fn native_session_summary(session: &NativeSessionRead) -> NativeSessionSummary {
+    let mut entry_type_counts = BTreeMap::new();
+    for event in &session.events {
+        *entry_type_counts
+            .entry(entry_type_name(&event.entry_type).to_string())
+            .or_insert(0) += 1;
+    }
+    NativeSessionSummary {
+        path: session.path.clone(),
+        agent: session.source_agent,
+        session_id: session.timeline.session.session_id.clone(),
+        cwd: session.timeline.session.cwd.clone(),
+        event_count: session.events.len(),
+        parsed_event_count: session.timeline.events.len(),
+        entry_type_counts,
+    }
+}
+
+fn entry_type_name(entry: &ah_agents::session_watchers::SessionEntryType) -> &'static str {
+    use ah_agents::session_watchers::SessionEntryType;
+    match entry {
+        SessionEntryType::AgentMessage {
+            is_thinking: true, ..
+        } => "thinking",
+        SessionEntryType::AgentMessage { .. } => "agent_message",
+        SessionEntryType::UserMessage { .. } => "user_message",
+        SessionEntryType::ToolUse { .. } => "tool_use",
+        SessionEntryType::ToolResult { .. } => "tool_result",
+        SessionEntryType::SessionHeader { .. } => "session_header",
+        SessionEntryType::Unknown { .. } => "unknown",
+    }
+}
+
+fn format_native_session_summary(summary: &NativeSessionSummary) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Path:          {}\n", summary.path.display()));
+    out.push_str(&format!("Agent:         {}\n", summary.agent.as_str()));
+    out.push_str(&format!("Session ID:    {}\n", summary.session_id));
+    out.push_str(&format!("CWD:           {}\n", summary.cwd.display()));
+    out.push_str(&format!("Events:        {}\n", summary.event_count));
+    out.push_str(&format!("Parsed events: {}\n", summary.parsed_event_count));
+    if !summary.entry_type_counts.is_empty() {
+        out.push_str("Entry types:\n");
+        for (name, count) in &summary.entry_type_counts {
+            out.push_str(&format!("  {name}: {count}\n"));
+        }
+    }
+    out
+}
+
+fn default_session_id(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("session")
+        .to_string()
+}
+
+fn default_output_filename(input: &Path, target_agent: SessionFileAgent) -> String {
+    let stem = input.file_stem().and_then(|stem| stem.to_str()).unwrap_or("session");
+    format!("{stem}.{}", target_agent.default_extension())
+}
+
+fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
+    let mut reader = AhrReader::new(path)
+        .with_context(|| format!("failed to open AHR recording {}", path.display()))?;
+    reader
+        .read_all_events()
+        .with_context(|| format!("failed to read AHR recording {}", path.display()))
+}
+
+fn ahr_event_json((index, event): (usize, &AhrEvent)) -> AhrEventJson {
+    match event {
+        AhrEvent::Data {
+            ts_ns,
+            start_byte_off,
+            data,
+        } => AhrEventJson::Data {
+            index,
+            timestamp_ns: *ts_ns,
+            byte_offset: *start_byte_off,
+            data: String::from_utf8_lossy(data).to_string(),
+        },
+        AhrEvent::Snapshot(snapshot) => AhrEventJson::Snapshot {
+            index,
+            timestamp_ns: snapshot.ts_ns,
+            label: snapshot.label.clone(),
+        },
+        AhrEvent::Resize { ts_ns, cols, rows } => AhrEventJson::Resize {
+            index,
+            timestamp_ns: *ts_ns,
+            cols: *cols,
+            rows: *rows,
+        },
+        AhrEvent::AgentEvent {
+            ts_ns,
+            event_idx,
+            event_kind_tag,
+            payload,
+        } => AhrEventJson::AgentEvent {
+            index,
+            timestamp_ns: *ts_ns,
+            event_idx: *event_idx,
+            event_kind_tag: *event_kind_tag,
+            payload: String::from_utf8_lossy(payload).to_string(),
+        },
+    }
+}
+
+fn summarize_ahr_events(path: &Path, events: &[AhrEvent]) -> AhrSummary {
+    let mut summary = AhrSummary {
+        path: path.to_path_buf(),
+        event_count: events.len(),
+        data_events: 0,
+        resize_events: 0,
+        snapshot_events: 0,
+        agent_events: 0,
+        total_data_bytes: 0,
+        first_timestamp_ns: None,
+        last_timestamp_ns: None,
+    };
+    for event in events {
+        let ts = match event {
+            AhrEvent::Data { ts_ns, data, .. } => {
+                summary.data_events += 1;
+                summary.total_data_bytes += data.len();
+                *ts_ns
+            }
+            AhrEvent::Snapshot(snapshot) => {
+                summary.snapshot_events += 1;
+                snapshot.ts_ns
+            }
+            AhrEvent::Resize { ts_ns, .. } => {
+                summary.resize_events += 1;
+                *ts_ns
+            }
+            AhrEvent::AgentEvent { ts_ns, .. } => {
+                summary.agent_events += 1;
+                *ts_ns
+            }
+        };
+        summary.first_timestamp_ns =
+            Some(summary.first_timestamp_ns.map_or(ts, |first| first.min(ts)));
+        summary.last_timestamp_ns = Some(summary.last_timestamp_ns.map_or(ts, |last| last.max(ts)));
+    }
+    summary
+}
+
+fn format_ahr_summary(summary: &AhrSummary) -> String {
+    format!(
+        "Path:         {}\nEvents:       {}\nData:         {} ({} bytes)\nResize:       {}\nSnapshots:    {}\nAgent events: {}\nFirst ts ns:  {}\nLast ts ns:   {}\n",
+        summary.path.display(),
+        summary.event_count,
+        summary.data_events,
+        summary.total_data_bytes,
+        summary.resize_events,
+        summary.snapshot_events,
+        summary.agent_events,
+        summary
+            .first_timestamp_ns
+            .map(|ts| ts.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        summary
+            .last_timestamp_ns
+            .map(|ts| ts.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    )
+}
+
+impl SessionFileAgent {
+    fn as_str(self) -> &'static str {
+        match self {
+            SessionFileAgent::ClaudeCode => "claude-code",
+            SessionFileAgent::Codex => "codex",
+            SessionFileAgent::Goose => "goose",
+            SessionFileAgent::Opencode => "opencode",
+        }
+    }
+
+    fn default_extension(self) -> &'static str {
+        match self {
+            SessionFileAgent::ClaudeCode => "jsonl",
+            SessionFileAgent::Codex => "rollout.jsonl",
+            SessionFileAgent::Goose => "jsonl",
+            SessionFileAgent::Opencode => "json",
+        }
+    }
+
+    fn to_agent_type(self) -> AgentType {
+        match self {
+            SessionFileAgent::ClaudeCode => AgentType::ClaudeCode,
+            SessionFileAgent::Codex => AgentType::Codex,
+            SessionFileAgent::Goose => AgentType::Goose,
+            SessionFileAgent::Opencode => AgentType::OpenCode,
+        }
+    }
+
+    fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
+        match agent_type {
+            AgentType::ClaudeCode => Some(SessionFileAgent::ClaudeCode),
+            AgentType::Codex => Some(SessionFileAgent::Codex),
+            AgentType::Goose => Some(SessionFileAgent::Goose),
+            AgentType::OpenCode => Some(SessionFileAgent::Opencode),
+            AgentType::MockAgent | AgentType::Unknown(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::{ObservedEventKind, ToolResult};
+    use tempfile::TempDir;
+
+    fn sample_timeline(agent_type: AgentType) -> ObservedEventTimeline {
+        let metadata = SessionMetadata::new(
+            "session-file-cli-test".to_string(),
+            PathBuf::from("/tmp/session-file-cli-test"),
+        )
+        .with_model("test-model")
+        .with_provider("test-provider");
+        let mut timeline = ObservedEventTimeline::new(agent_type, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "user-1".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "Please inspect this repository".to_string(),
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "assistant-1".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "I will inspect the repository.".to_string(),
+                is_thinking: false,
+            },
+            1,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "tool-1".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Bash".to_string(),
+                args: serde_json::json!({"command": "git status --short"}),
+                result: ToolResult::success(""),
+                duration_ms: 10,
+            },
+            2,
+        ));
+        timeline
+    }
+
+    #[tokio::test]
+    async fn converts_claude_session_file_to_codex_with_existing_infrastructure() {
+        let temp = TempDir::new().expect("temp dir");
+        let input = temp.path().join(".claude/projects/-tmp-session-file-cli-test/session.jsonl");
+        std::fs::create_dir_all(input.parent().unwrap()).expect("input parent");
+
+        let writer = ClaudeCodeSessionWriter::new("2.0.0".to_string());
+        let timeline = sample_timeline(AgentType::ClaudeCode);
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate claude fixture");
+        std::fs::write(&input, content.bytes).expect("write claude fixture");
+
+        let output = temp.path().join("converted.rollout.jsonl");
+        let result = convert_native_session_file(
+            &input,
+            &output,
+            ConvertNativeSessionOptions {
+                source_agent: None,
+                target_agent: SessionFileAgent::Codex,
+                up_to_event_index: None,
+                message: Some("Continue from this converted session."),
+                target_version: Some("0.128.0"),
+                overwrite: false,
+            },
+        )
+        .await
+        .expect("convert session");
+
+        assert_eq!(result.from, SessionFileAgent::ClaudeCode);
+        assert_eq!(result.to, SessionFileAgent::Codex);
+        assert!(
+            result.input_events >= 2,
+            "expected watcher to parse fixture events"
+        );
+        let output_text = std::fs::read_to_string(&output).expect("read output");
+        assert!(output_text.contains("session_meta"));
+        assert!(output_text.contains("Continue from this converted session."));
+    }
+
+    #[test]
+    fn discovers_known_native_session_files_under_directory() {
+        let temp = TempDir::new().expect("temp dir");
+        let claude = temp.path().join(".claude/projects/proj/session.jsonl");
+        let codex = temp.path().join(".codex/sessions/2026/06/17/session.rollout.jsonl");
+        std::fs::create_dir_all(claude.parent().unwrap()).expect("claude parent");
+        std::fs::create_dir_all(codex.parent().unwrap()).expect("codex parent");
+        std::fs::write(&claude, "{}\n").expect("claude file");
+        std::fs::write(&codex, "{}\n").expect("codex file");
+
+        let files = discover_session_files(temp.path(), None).expect("discover");
+        let agents = files.iter().map(|file| file.agent).collect::<Vec<_>>();
+
+        assert!(agents.contains(&SessionFileAgent::ClaudeCode));
+        assert!(agents.contains(&SessionFileAgent::Codex));
+    }
+
+    #[test]
+    fn explicit_agent_directory_discovery_ignores_unrelated_files() {
+        let temp = TempDir::new().expect("temp dir");
+        let session = temp.path().join("session.jsonl");
+        let unrelated = temp.path().join("README.md");
+        std::fs::write(&session, "{}\n").expect("session file");
+        std::fs::write(&unrelated, "not a native session file").expect("unrelated file");
+
+        let files = discover_session_files(temp.path(), Some(SessionFileAgent::ClaudeCode))
+            .expect("discover");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, session);
+        assert_eq!(files[0].agent, SessionFileAgent::ClaudeCode);
+    }
+
+    #[tokio::test]
+    async fn convert_command_accepts_explicit_source_format_for_one_file() {
+        let temp = TempDir::new().expect("temp dir");
+        let input = temp.path().join("source.jsonl");
+        let output = temp.path().join("target.rollout.jsonl");
+
+        let writer = ClaudeCodeSessionWriter::new("2.0.0".to_string());
+        let timeline = sample_timeline(AgentType::ClaudeCode);
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate claude fixture");
+        std::fs::write(&input, content.bytes).expect("write claude fixture");
+
+        SessionFileConvertArgs {
+            input: input.clone(),
+            from: Some(SessionFileAgent::ClaudeCode),
+            to: SessionFileAgent::Codex,
+            output: output.clone(),
+            up_to_event_index: None,
+            message: None,
+            target_version: Some("0.128.0".to_string()),
+            overwrite: false,
+        }
+        .run(false)
+        .await
+        .expect("convert via CLI args");
+
+        let output_text = std::fs::read_to_string(output).expect("read output");
+        assert!(output_text.contains("session_meta"));
+        assert!(output_text.contains("I will inspect the repository."));
+    }
+
+    #[test]
+    fn summarizes_empty_ahr_file() {
+        let temp = TempDir::new().expect("temp dir");
+        let ahr = temp.path().join("empty.ahr");
+        std::fs::write(&ahr, []).expect("empty ahr");
+
+        let events = read_ahr_events(&ahr).expect("read empty ahr");
+        let summary = summarize_ahr_events(&ahr, &events);
+
+        assert_eq!(summary.event_count, 0);
+        assert_eq!(summary.total_data_bytes, 0);
+        assert_eq!(summary.first_timestamp_ns, None);
+    }
+}

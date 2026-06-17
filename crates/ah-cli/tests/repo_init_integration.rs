@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
+use tracing::warn;
 
 fn write_ah_lib(template: &str) -> TempDir {
     let dir = TempDir::new().expect("temp ah-lib");
@@ -39,9 +40,11 @@ fn run_ah(home: &TempDir, test_name: &str, args: &[String]) -> Output {
 
     if !output.status.success() {
         let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
-        eprintln!(
-            "{test_name} failed; log={} ({size} bytes)",
-            log_path.display()
+        warn!(
+            test_name,
+            log = %log_path.display(),
+            size_bytes = size,
+            "ah repo init integration command failed; log available"
         );
     }
 

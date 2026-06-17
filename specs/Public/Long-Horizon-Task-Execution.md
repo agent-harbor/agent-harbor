@@ -1918,6 +1918,30 @@ The loop driver supports two execution modes for review agents:
 - Not the default because reviewers can race on files, generated artifacts, and
   test state
 
+### Standalone Review Completion Policies
+
+The full long-horizon loop owns review landing through the supervisor: reviewer
+fixes are merged, verified, and either accepted or sent into another review
+round. Standalone `ah review` exposes the same handoff point as an explicit
+operator policy:
+
+- `--merge-policy manual` leaves the successful coordinator branch
+  `ah-review/<run-id>` for the caller to merge. This is the default for
+  standalone review because it preserves the historical inspect-before-landing
+  behavior.
+- `--merge-policy on-pass` automatically merges the successful coordinator
+  branch into the invoking branch after reviewer verification passes. It is
+  valid only for isolated reviewer working copies that produce task branches.
+- `--push-policy never` never pushes review-produced changes. This is the
+  default.
+- `--push-policy on-pass` pushes the invoking branch only after
+  `--merge-policy on-pass` has landed the coordinator branch and the branch has
+  a configured upstream.
+
+These policies are coordinator-owned. Review agents receive the selected policy
+in their prompt context so they understand the landing path, but they must not
+push themselves and must not weaken the shared review harness obligations.
+
 ### Execution & Verification Loop
 
 The system drives code review agents through the configured launch transport,

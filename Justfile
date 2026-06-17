@@ -3897,10 +3897,7 @@ run-raw-acp-client-opencode-cwd:
     RAW_ACP_UPSTREAM_CMD="opencode-local acp" RAW_ACP_CWD="../acp" yarn tsx scripts/raw-acp-client.ts
 
 inspect-ahr *args:
-    @cargo build --quiet --bin inspect_ahr --package ah-recorder --message-format=json \
-      | jq -c 'select(.reason=="compiler-message" and .message.level=="error")' \
-      # The above shows only build errors from cargo
-    @./target/debug/inspect_ahr {{args}}
+    @cargo run --quiet --bin ah -- session-file inspect-ahr {{args}}
 
 # Run Proof-of-Concept usage limits verification scripts
 # Shows current usage limits for AI coding assistants (Claude, Codex, Cursor, Replit)

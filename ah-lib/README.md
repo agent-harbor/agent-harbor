@@ -47,6 +47,13 @@ reviewer prompts when present. It is the right place for repository-specific
 verification commands, platform notes, environment requirements, and local
 process conventions.
 
+The generated review invocation context includes `ah review` completion
+policies such as `--merge-policy` and `--push-policy`. Prompt templates and
+project fragments may explain how those policies interact with local process,
+but they must not override the operator-selected policy or instruct reviewers
+to push from reviewer workspaces. Landing and pushing are coordinator-owned
+post-completion steps.
+
 For example, a repository can add:
 
 ```toml

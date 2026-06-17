@@ -679,7 +679,11 @@ The recorder emits events matching the REST API SSE taxonomy (see REST-Service/A
 - **Mock agent** that emits deterministic progress lines with heavy `\r` usage and synthetic moments; drives instruction injections programmatically.
 - Unit tests for: block header parse/scan, truncated tail recovery, replay idempotence, anchor mapping, export merge.
 - Snapshot tests on exporter outputs (md/json/csv) for stable diffs.
-- **inspect_ahr** tool (`tests/tools/inspect_ahr.rs`) for manually inspecting .ahr file contents and debugging recording issues. Build with: `cargo build --bin inspect_ahr`, run with: `just inspect-ahr <ahr_file>`.
+- `ah session-file inspect-ahr <ahr_file>` for manually inspecting `.ahr`
+  file contents and debugging recording issues. The lower-level
+  `tests/tools/inspect_ahr.rs` helper remains available for recorder tests, and
+  `just inspect-ahr <ahr_file>` is a compatibility wrapper around the `ah`
+  command.
 - **Synchronous snapshot write verification test:** Integration test that verifies the `ah agent fs snapshot` command blocks until the `REC_SNAPSHOT` record is written to the AHR file. The test spawns `ah agent record` with a mock agent, triggers snapshot creation via IPC, and immediately after `ah agent fs snapshot` returns, parses the AHR file to verify the snapshot record exists with correct metadata. Test must handle race conditions by ensuring the AHR file is fully flushed before verification.
 - **SSE event streaming test:** Integration test that verifies the unnamed pipe IPC mechanism works correctly. Test creates a pipe, launches `ah agent record` with `--events-pipe-fd`, and verifies that SSE-like events are received in real-time as the mock agent produces activity.
 

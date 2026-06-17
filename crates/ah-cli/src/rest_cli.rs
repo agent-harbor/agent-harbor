@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use reqwest::{Method, StatusCode, header::CONTENT_TYPE};
 use serde::{Serialize, de::DeserializeOwned};
+use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use url::Url;
 
 use crate::config::Config;
@@ -55,24 +57,40 @@ impl RestTargetArgs {
     pub fn client_or_local_daemon(&self, config: &Config) -> Result<RestTarget> {
         RestTarget::from_args_or_local_daemon(self, config)
     }
+
+    /// Resolve an explicit REST target, or ensure the local daemon is running
+    /// and use its advertised REST endpoint.
+    pub async fn client_or_start_local_daemon(&self, config: &Config) -> Result<RestTarget> {
+        RestTarget::from_args_or_start_local_daemon(self, config).await
+    }
 }
 
 impl RestTarget {
     pub fn from_args(args: &RestTargetArgs, config: &Config) -> Result<Self> {
-        if args.api_key.is_some() && args.bearer_token.is_some() {
-            bail!("cannot specify both --api-key and --bearer-token");
-        }
+        validate_auth_args(args)?;
 
         let base_url = resolve_base_url(args, config, false)?;
         Self::from_base_url(&base_url, resolve_auth(args))
     }
 
     pub fn from_args_or_local_daemon(args: &RestTargetArgs, config: &Config) -> Result<Self> {
-        if args.api_key.is_some() && args.bearer_token.is_some() {
-            bail!("cannot specify both --api-key and --bearer-token");
-        }
+        validate_auth_args(args)?;
 
         let base_url = resolve_base_url(args, config, true)?;
+        Self::from_base_url(&base_url, resolve_auth(args))
+    }
+
+    pub async fn from_args_or_start_local_daemon(
+        args: &RestTargetArgs,
+        config: &Config,
+    ) -> Result<Self> {
+        validate_auth_args(args)?;
+
+        let base_url = if let Some(base) = configured_base_url(args, config) {
+            validate_http_base_url(base)?
+        } else {
+            ensure_local_daemon_rest_base_url().await?
+        };
         Self::from_base_url(&base_url, resolve_auth(args))
     }
 
@@ -256,15 +274,7 @@ fn resolve_base_url(
     config: &Config,
     allow_local_daemon: bool,
 ) -> Result<String> {
-    let configured = args
-        .remote_server
-        .clone()
-        .or_else(|| config.startup().remote_server.clone())
-        .or_else(|| config.network().service_base_url.clone())
-        .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
-
-    if let Some(base) = configured {
+    if let Some(base) = configured_base_url(args, config) {
         return validate_http_base_url(base);
     }
 
@@ -275,6 +285,15 @@ fn resolve_base_url(
     bail!(
         "REST command requires --remote-server, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
     );
+}
+
+fn configured_base_url(args: &RestTargetArgs, config: &Config) -> Option<String> {
+    args.remote_server
+        .clone()
+        .or_else(|| config.startup().remote_server.clone())
+        .or_else(|| config.network().service_base_url.clone())
+        .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()))
 }
 
 fn validate_http_base_url(base: String) -> Result<String> {
@@ -288,8 +307,67 @@ fn validate_http_base_url(base: String) -> Result<String> {
 }
 
 fn discover_local_daemon_rest_base_url() -> Result<String> {
-    let pid_file_path = crate::daemon::resolve_pid_file_path(None);
-    let Some(pid_file) = crate::daemon::read_pid_file_opt(&pid_file_path)? else {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    local_daemon_rest_base_url_from_pid_file(&pid_file_path)
+}
+
+async fn ensure_local_daemon_rest_base_url() -> Result<String> {
+    let opts = local_daemon_ensure_options()?;
+    let stream = ah_daemon::ensure_daemon_running(opts)
+        .await
+        .context("ensuring local daemon REST endpoint is available")?;
+    drop(stream);
+
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    local_daemon_rest_base_url_from_pid_file(&pid_file_path)
+}
+
+fn local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOptions> {
+    let executable =
+        std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
+            std::env::current_exe().context("locating current executable for daemon spawn")
+        })?;
+    let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    Ok(local_daemon_ensure_options_with(
+        executable,
+        log_file,
+        crate::daemon::resolve_active_pid_file_path(),
+        crate::daemon::resolve_control_socket_path(None),
+        std::env::vars_os().collect(),
+    ))
+}
+
+fn local_daemon_ensure_options_with(
+    executable: PathBuf,
+    log_file: PathBuf,
+    pid_file_path: PathBuf,
+    control_sock_path: PathBuf,
+    spawn_env: Vec<(OsString, OsString)>,
+) -> ah_daemon::client::EnsureDaemonOptions {
+    let spawn_args: Vec<OsString> = vec![
+        executable.into_os_string(),
+        "--log-file".into(),
+        log_file.into_os_string(),
+        "server".into(),
+        "start".into(),
+        "--no-access-point-loop".into(),
+    ];
+
+    ah_daemon::client::EnsureDaemonOptions {
+        pid_file_path,
+        control_sock_path,
+        spawn_args,
+        spawn_env,
+        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    }
+}
+
+fn local_daemon_rest_base_url_from_pid_file(pid_file_path: &Path) -> Result<String> {
+    let Some(pid_file) = crate::daemon::read_pid_file_opt(pid_file_path)? else {
         bail!(
             "no REST target configured and no running local daemon found; \
              expected PID file at {}. Start a daemon-producing command such as \
@@ -301,7 +379,7 @@ fn discover_local_daemon_rest_base_url() -> Result<String> {
     if !crate::daemon::is_pid_alive(pid_file.pid) {
         bail!(
             "no REST target configured and local daemon PID file {} points to non-running pid {}; \
-             `ah session` observes running daemons but does not start one",
+             this command observes running daemons but does not start one",
             pid_file_path.display(),
             pid_file.pid
         );
@@ -331,6 +409,13 @@ fn discover_local_daemon_rest_base_url() -> Result<String> {
         host.to_string()
     };
     Ok(format!("http://{host}:{}", rest.port))
+}
+
+fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
+    if args.api_key.is_some() && args.bearer_token.is_some() {
+        bail!("cannot specify both --api-key and --bearer-token");
+    }
+    Ok(())
 }
 
 fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
@@ -366,4 +451,66 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
 
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_config() -> Config {
+        serde_json::from_value(serde_json::json!({})).expect("empty CLI config should deserialize")
+    }
+
+    #[test]
+    fn session_local_daemon_auto_start_uses_unified_server_recipe() {
+        let opts = local_daemon_ensure_options_with(
+            PathBuf::from("/opt/agent-harbor/bin/ah"),
+            PathBuf::from("/tmp/ah-daemon.log"),
+            PathBuf::from("/tmp/server.pid"),
+            PathBuf::from("/tmp/control.sock"),
+            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))],
+        );
+
+        let expected_args: Vec<OsString> = [
+            "/opt/agent-harbor/bin/ah",
+            "--log-file",
+            "/tmp/ah-daemon.log",
+            "server",
+            "start",
+            "--no-access-point-loop",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+
+        assert_eq!(opts.pid_file_path, PathBuf::from("/tmp/server.pid"));
+        assert_eq!(opts.control_sock_path, PathBuf::from("/tmp/control.sock"));
+        assert_eq!(opts.spawn_args, expected_args);
+        assert_eq!(
+            opts.overall_timeout,
+            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        );
+        assert_eq!(
+            opts.spawn_env,
+            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_auto_start_respects_explicit_remote_target() {
+        let args = RestTargetArgs {
+            remote_server: Some("http://127.0.0.1:9".to_string()),
+            ..RestTargetArgs::default()
+        };
+
+        let target = args
+            .client_or_start_local_daemon(&empty_config())
+            .await
+            .expect("explicit remote should build a REST target without local daemon discovery");
+
+        assert_eq!(
+            target.rest_client().base_url().as_str(),
+            "http://127.0.0.1:9/"
+        );
+    }
 }

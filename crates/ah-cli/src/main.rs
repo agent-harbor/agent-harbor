@@ -385,6 +385,7 @@ async fn main() -> Result<()> {
             ah_cli::session_cmd::handle_session_command(subcommand, &config_result.config, cli.json)
                 .await
         }
+        Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {

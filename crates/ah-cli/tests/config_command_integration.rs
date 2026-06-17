@@ -3,6 +3,7 @@
 
 use std::process::{Command, Output};
 use tempfile::TempDir;
+use tracing::warn;
 
 fn ah_cmd(home: &TempDir, test_name: &str) -> Command {
     let log_dir = home.path().join("logs");
@@ -27,9 +28,11 @@ fn run_ah(home: &TempDir, test_name: &str, args: &[&str]) -> Output {
 
     if !output.status.success() {
         let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
-        eprintln!(
-            "{test_name} failed; log={} ({size} bytes)",
-            log_path.display()
+        warn!(
+            test_name,
+            log = %log_path.display(),
+            size_bytes = size,
+            "ah config integration command failed; log available"
         );
     }
 

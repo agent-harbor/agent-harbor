@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use ah_domain_types::WorkspacePrepareOutput;
 use anyhow::Context as _;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
@@ -54,8 +54,6 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 ];
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
-const DEFAULT_REVIEWER_TIMEOUT_SECONDS: u64 = 30 * 60;
-const REVIEWER_STATUS_GRACE_SECONDS: u64 = 5;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -68,6 +66,40 @@ const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "GOOGLE_API_KEY",
     "OPENAI_API_KEY",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ReviewMergePolicy {
+    /// Leave successful coordinator branches for the caller to merge.
+    Manual,
+    /// Merge the successful coordinator branch back into the invoking branch.
+    OnPass,
+}
+
+impl ReviewMergePolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::OnPass => "on-pass",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ReviewPushPolicy {
+    /// Never push review-produced changes.
+    Never,
+    /// Push the invoking branch after a successful automatic merge.
+    OnPass,
+}
+
+impl ReviewPushPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnPass => "on-pass",
+        }
+    }
+}
 
 /// Review code changes or a full codebase using automated review agents.
 #[derive(Args, Clone, Debug)]
@@ -306,13 +338,24 @@ pub struct ReviewCommonArgs {
     #[arg(long, short = 'j', value_name = "N")]
     pub jobs: Option<usize>,
 
-    /// Maximum wall-clock time allowed for each reviewer session.
-    #[arg(
-        long = "reviewer-timeout-seconds",
-        value_name = "SECONDS",
-        default_value_t = DEFAULT_REVIEWER_TIMEOUT_SECONDS
-    )]
-    pub reviewer_timeout_seconds: u64,
+    /// What to do with the coordinator branch after all reviewers pass.
+    ///
+    /// `manual` keeps the current behavior: `ah review` creates
+    /// `ah-review/<run-id>` and prints the merge command for the caller.
+    /// `on-pass` automatically merges that coordinator branch into the
+    /// invoking branch after reviewer verification succeeds. Automatic merging
+    /// requires an isolated reviewer working copy so there is a coordinator
+    /// branch to land.
+    #[arg(long = "merge-policy", value_enum, default_value_t = ReviewMergePolicy::Manual)]
+    pub merge_policy: ReviewMergePolicy,
+
+    /// What to do after a successful automatic review merge.
+    ///
+    /// `on-pass` pushes the invoking branch after `--merge-policy on-pass`
+    /// lands the coordinator branch. It requires the invoking branch to have
+    /// an upstream configured.
+    #[arg(long = "push-policy", value_enum, default_value_t = ReviewPushPolicy::Never)]
+    pub push_policy: ReviewPushPolicy,
 
     /// Multiplexer to use for concurrent review panes.
     #[arg(long, value_enum)]
@@ -401,7 +444,7 @@ impl ReviewInvocation {
         let reviewers = resolve_reviewers(&self.common);
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
-        validate_review_timeout(self.common.reviewer_timeout_seconds)?;
+        validate_review_completion_policy(&self.common, execution)?;
         if !self.common.dry_run {
             validate_live_review_launch(&self.common, execution).await?;
         }
@@ -419,6 +462,11 @@ impl ReviewInvocation {
             reviewers.join(", ")
         );
         println!("Review artifacts: {}", run_dir.display());
+        println!(
+            "Completion policy: merge={}, push={}",
+            self.common.merge_policy.as_str(),
+            self.common.push_policy.as_str()
+        );
 
         if execution.uses_prepared_workspaces() && !self.common.dry_run {
             return self
@@ -554,12 +602,7 @@ impl ReviewInvocation {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = run_reviewer_process_with_timeout(
-            &mut command,
-            self.common.reviewer_timeout_seconds,
-            &run.reviewer,
-        )
-        .await?;
+        let status = run_reviewer_process(&mut command, &run.reviewer).await?;
 
         if !status.success() {
             anyhow::bail!(
@@ -585,7 +628,6 @@ impl ReviewInvocation {
             run.prompt_file.clone(),
             args.clone(),
             repo_root.to_path_buf(),
-            self.common.reviewer_timeout_seconds,
             None,
         );
         let outcome = run_reviewer_schema_gate(&run.output_file, &mut driver).await?;
@@ -684,11 +726,7 @@ impl ReviewInvocation {
                 return Err(error);
             }
             if execution.concurrent_sessions <= 1 {
-                return run_prepared_reviewers_directly(
-                    &plans,
-                    self.common.reviewer_timeout_seconds,
-                )
-                .await;
+                return run_prepared_reviewers_directly(&plans).await;
             }
             let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
             let mut failures = Vec::new();
@@ -699,9 +737,7 @@ impl ReviewInvocation {
                     failures.push(format!("{error:#}"));
                     continue;
                 }
-                if let Err(error) =
-                    wait_for_parallel_reviewers(chunk, self.common.reviewer_timeout_seconds).await
-                {
+                if let Err(error) = wait_for_parallel_reviewers(chunk).await {
                     failures.push(format!("{error:#}"));
                 }
             }
@@ -726,7 +762,23 @@ impl ReviewInvocation {
         // to merge after diagnosing the failure. The merge result is
         // surfaced as a *warning* on a failed run and as a *hard error*
         // only when nothing else has failed.
-        let merge_result = merge_review_branches_from_plans(repo_root, run_dir, &plans).await;
+        let review_original_head = capture_original_head(repo_root);
+        let merge_result =
+            merge_review_branches_from_plans(repo_root, run_dir, &plans, self.common.merge_policy)
+                .await;
+
+        let post_completion_result = if run_result.is_ok() {
+            apply_review_completion_policy(
+                repo_root,
+                &merge_result,
+                review_original_head.as_ref(),
+                self.common.merge_policy,
+                self.common.push_policy,
+            )
+            .await
+        } else {
+            Ok(())
+        };
 
         // When the merge hit a conflict (or any merge failure), do NOT
         // delete reviewer branches: the user needs them to resolve the
@@ -736,7 +788,9 @@ impl ReviewInvocation {
         // otherwise be unrecoverable.
         let merge_failed = merge_result.is_err()
             || matches!(&merge_result, Ok(ReviewMergeOutcome::Conflict { .. }));
-        let cleanup_keep_workspaces = self.common.keep_workspaces || merge_failed;
+        let post_completion_failed = post_completion_result.is_err();
+        let cleanup_keep_workspaces =
+            self.common.keep_workspaces || merge_failed || post_completion_failed;
 
         let archive_result = archive_review_reports(&plans);
         let cleanup_result = cleanup_review_run_resources(
@@ -780,6 +834,13 @@ impl ReviewInvocation {
                 final_error = Some(error);
             } else {
                 tracing::warn!("failed to archive review reports after review failure: {error:#}");
+            }
+        }
+        if let Err(error) = post_completion_result {
+            if final_error.is_none() {
+                final_error = Some(error);
+            } else {
+                tracing::warn!("failed to apply review completion policy: {error:#}");
             }
         }
         if let Err(error) = cleanup_result {
@@ -908,7 +969,6 @@ impl ReviewInvocation {
                 &output_file,
                 &status_file,
                 repo_root,
-                self.common.reviewer_timeout_seconds,
             )?;
             plans.push(ParallelReviewerRun {
                 reviewer: reviewer.clone(),
@@ -1110,6 +1170,33 @@ fn dynamic_prompt_context(
     }
 
     context.push('\n');
+    context.push_str("## Completion Policy\n");
+    context.push_str("- Merge policy: ");
+    context.push_str(common.merge_policy.as_str());
+    context.push('\n');
+    context.push_str("- Push policy: ");
+    context.push_str(common.push_policy.as_str());
+    context.push('\n');
+    match common.merge_policy {
+        ReviewMergePolicy::Manual => context.push_str(
+            "The coordinator will leave any successful review coordinator branch for the caller \
+             to merge after the run. Do not push changes yourself.\n",
+        ),
+        ReviewMergePolicy::OnPass => context.push_str(
+            "After every reviewer passes, the coordinator will automatically merge the \
+             successful review coordinator branch into the invoking branch. Keep fixes \
+             focused, committed, and ready for mechanical merge. Do not push changes yourself.\n",
+        ),
+    }
+    if common.push_policy == ReviewPushPolicy::OnPass {
+        context.push_str(
+            "After the automatic merge succeeds, the coordinator will push the invoking branch. \
+             Reviewer commits therefore must not contain secrets, machine-local paths, or \
+             unrelated work.\n",
+        );
+    }
+
+    context.push('\n');
     context.push_str("## Files\n");
     context.push_str(&format_file_list(
         &subject.file_list,
@@ -1287,10 +1374,25 @@ fn resolve_review_execution(
     })
 }
 
-fn validate_review_timeout(timeout_seconds: u64) -> anyhow::Result<()> {
-    if timeout_seconds == 0 {
-        anyhow::bail!("--reviewer-timeout-seconds must be at least 1");
+fn validate_review_completion_policy(
+    common: &ReviewCommonArgs,
+    execution: ReviewExecution,
+) -> anyhow::Result<()> {
+    if common.push_policy == ReviewPushPolicy::OnPass
+        && common.merge_policy != ReviewMergePolicy::OnPass
+    {
+        anyhow::bail!("--push-policy on-pass requires --merge-policy on-pass");
     }
+
+    if common.merge_policy == ReviewMergePolicy::OnPass
+        && matches!(execution.working_copy, WorkingCopyMode::InPlace)
+    {
+        anyhow::bail!(
+            "--merge-policy on-pass requires an isolated reviewer working copy; \
+             pass --working-copy isolated, --working-copy worktree, or --working-copy cow-overlay"
+        );
+    }
+
     Ok(())
 }
 
@@ -1961,14 +2063,7 @@ fn launch_parallel_review_panes(
     Ok(())
 }
 
-async fn wait_for_parallel_reviewers(
-    plans: &[ParallelReviewerRun],
-    reviewer_timeout_seconds: u64,
-) -> anyhow::Result<()> {
-    let wait_deadline = Instant::now()
-        + Duration::from_secs(
-            reviewer_timeout_seconds.saturating_add(REVIEWER_STATUS_GRACE_SECONDS),
-        );
+async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
     let mut completed = BTreeSet::new();
     let mut failures = Vec::new();
     while completed.len() < plans.len() {
@@ -2016,7 +2111,6 @@ async fn wait_for_parallel_reviewers(
                 plan.prompt_file.clone(),
                 plan.args.clone(),
                 plan.workspace.exec_path.clone(),
-                reviewer_timeout_seconds,
                 plan.workspace.base_commit.clone(),
             );
             let outcome = match run_reviewer_schema_gate(&plan.output_file, &mut driver).await {
@@ -2096,20 +2190,6 @@ async fn wait_for_parallel_reviewers(
             }
         }
         if completed.len() < plans.len() {
-            if Instant::now() >= wait_deadline {
-                for plan in plans {
-                    if !completed.contains(&plan.reviewer) {
-                        failures.push(format!(
-                            "{} reviewer timed out after {}s without producing status {}",
-                            plan.reviewer,
-                            reviewer_timeout_seconds,
-                            plan.status_file.display()
-                        ));
-                        completed.insert(plan.reviewer.clone());
-                    }
-                }
-                break;
-            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
@@ -2121,10 +2201,7 @@ async fn wait_for_parallel_reviewers(
     }
 }
 
-async fn run_prepared_reviewers_directly(
-    plans: &[ParallelReviewerRun],
-    reviewer_timeout_seconds: u64,
-) -> anyhow::Result<()> {
+async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     for plan in plans {
         println!("\n--- {} reviewer ---", plan.reviewer);
@@ -2137,12 +2214,7 @@ async fn run_prepared_reviewers_directly(
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = run_reviewer_process_with_timeout(
-            &mut command,
-            reviewer_timeout_seconds,
-            &plan.reviewer,
-        )
-        .await?;
+        let status = run_reviewer_process(&mut command, &plan.reviewer).await?;
         let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
             format!("failed to write status file {}", plan.status_file.display())
@@ -2169,7 +2241,6 @@ async fn run_prepared_reviewers_directly(
             plan.prompt_file.clone(),
             plan.args.clone(),
             plan.workspace.exec_path.clone(),
-            reviewer_timeout_seconds,
             plan.workspace.base_commit.clone(),
         );
         let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
@@ -2223,7 +2294,6 @@ async fn run_prepared_reviewers_directly(
 #[derive(Debug)]
 enum ReviewerProcessStatus {
     Exited(ExitStatus),
-    TimedOut,
 }
 
 impl ReviewerProcessStatus {
@@ -2234,7 +2304,6 @@ impl ReviewerProcessStatus {
     fn status_code(&self) -> i32 {
         match self {
             Self::Exited(status) => status.code().unwrap_or(1),
-            Self::TimedOut => 124,
         }
     }
 
@@ -2243,14 +2312,12 @@ impl ReviewerProcessStatus {
             Self::Exited(status) => {
                 status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
             }
-            Self::TimedOut => "timeout".to_string(),
         }
     }
 }
 
-async fn run_reviewer_process_with_timeout(
+async fn run_reviewer_process(
     command: &mut Command,
-    timeout_seconds: u64,
     reviewer: &str,
 ) -> anyhow::Result<ReviewerProcessStatus> {
     configure_reviewer_process_group(command);
@@ -2260,24 +2327,13 @@ async fn run_reviewer_process_with_timeout(
     #[cfg(unix)]
     let process_group_id = child.id().map(|pid| pid as libc::pid_t);
 
-    match tokio::time::timeout(Duration::from_secs(timeout_seconds), child.wait()).await {
-        Ok(status) => {
-            let status =
-                status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?;
-            #[cfg(unix)]
-            cleanup_reviewer_process_group_after_exit(process_group_id).await;
-            Ok(ReviewerProcessStatus::Exited(status))
-        }
-        Err(_) => {
-            tracing::warn!(
-                reviewer,
-                timeout_seconds,
-                "reviewer exceeded timeout; terminating"
-            );
-            terminate_reviewer_process_tree(&mut child).await;
-            Ok(ReviewerProcessStatus::TimedOut)
-        }
-    }
+    let status = child
+        .wait()
+        .await
+        .with_context(|| format!("failed to wait for {reviewer} reviewer"))?;
+    #[cfg(unix)]
+    cleanup_reviewer_process_group_after_exit(process_group_id).await;
+    Ok(ReviewerProcessStatus::Exited(status))
 }
 
 #[cfg(unix)]
@@ -2294,48 +2350,6 @@ async fn cleanup_reviewer_process_group_after_exit(process_group_id: Option<libc
         return;
     };
     terminate_reviewer_process_group_members(pgid).await;
-}
-
-#[cfg(unix)]
-async fn terminate_reviewer_process_tree(child: &mut tokio::process::Child) {
-    let Some(pgid) = child.id().map(|pid| pid as libc::pid_t) else {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
-            child.wait(),
-        )
-        .await;
-        return;
-    };
-
-    signal_reviewer_process_group(pgid, libc::SIGTERM);
-    let root_wait = tokio::time::timeout(
-        Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
-        child.wait(),
-    )
-    .await;
-
-    if reviewer_process_group_exists(pgid) {
-        signal_reviewer_process_group(pgid, libc::SIGKILL);
-    }
-
-    if root_wait.is_err() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
-            child.wait(),
-        )
-        .await;
-    }
-}
-
-#[cfg(not(unix))]
-async fn terminate_reviewer_process_tree(child: &mut tokio::process::Child) {
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(REVIEWER_PROCESS_TERM_GRACE_SECONDS),
-        child.wait(),
-    )
-    .await;
 }
 
 #[cfg(unix)]
@@ -3185,6 +3199,7 @@ async fn merge_review_branches_from_plans(
     repo_root: &Path,
     run_dir: &Path,
     plans: &[ParallelReviewerRun],
+    merge_policy: ReviewMergePolicy,
 ) -> anyhow::Result<ReviewMergeOutcome> {
     let targets = merge_targets_from_plans(plans);
     if targets.is_empty() {
@@ -3195,7 +3210,29 @@ async fn merge_review_branches_from_plans(
         "coordinator merge requires at least one reviewer plan to record a base commit; \
          none was found in the manifest",
     )?;
-    merge_review_branches(repo_root, &branch, &base, &targets).await
+    merge_review_branches(
+        repo_root,
+        &branch,
+        &base,
+        &targets,
+        CoordinatorBranchMode::from_merge_policy(merge_policy),
+    )
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoordinatorBranchMode {
+    ManualHandoff,
+    AutoLanding,
+}
+
+impl CoordinatorBranchMode {
+    fn from_merge_policy(policy: ReviewMergePolicy) -> Self {
+        match policy {
+            ReviewMergePolicy::Manual => Self::ManualHandoff,
+            ReviewMergePolicy::OnPass => Self::AutoLanding,
+        }
+    }
 }
 
 /// Drive the per-branch merge. `branch` is the coordinator merge branch
@@ -3213,6 +3250,7 @@ async fn merge_review_branches(
     branch: &str,
     base: &str,
     targets: &[ReviewMergeBranch],
+    mode: CoordinatorBranchMode,
 ) -> anyhow::Result<ReviewMergeOutcome> {
     // Capture where the user was BEFORE we move HEAD. We need this to
     // restore them on success (Bug G in the 2026-05-30 platform security
@@ -3375,30 +3413,62 @@ async fn merge_review_branches(
     }
     let display = repo_root.display();
     match (head_commit.as_deref(), &restored) {
-        (Some(commit), RestoreOutcome::Restored(target)) => {
-            println!(
-                "Coordinator branch {branch} now at {commit}; restored your checkout to {target}. \
-                 Next step: `git -C {display} merge {branch}`."
-            );
-        }
-        (None, RestoreOutcome::Restored(target)) => {
-            println!(
-                "Coordinator branch {branch} created; restored your checkout to {target}. \
-                 Next step: `git -C {display} merge {branch}`."
-            );
-        }
-        (Some(commit), _) => {
-            println!(
-                "Coordinator branch {branch} now at {commit}. \
-                 Next step: `git -C {display} switch <your-branch> && git -C {display} merge {branch}`."
-            );
-        }
-        (None, _) => {
-            println!(
-                "Coordinator branch {branch} created. \
-                 Next step: `git -C {display} switch <your-branch> && git -C {display} merge {branch}`."
-            );
-        }
+        (Some(commit), RestoreOutcome::Restored(target)) => match mode {
+            CoordinatorBranchMode::ManualHandoff => {
+                println!(
+                    "Coordinator branch {branch} now at {commit}; restored your checkout to {target}. \
+                         Next step: `git -C {display} merge {branch}`."
+                );
+            }
+            CoordinatorBranchMode::AutoLanding => {
+                println!(
+                    "Coordinator branch {branch} now at {commit}; restored your checkout to {target}. \
+                         Auto-merge policy will land it after reviewer verification."
+                );
+            }
+        },
+        (None, RestoreOutcome::Restored(target)) => match mode {
+            CoordinatorBranchMode::ManualHandoff => {
+                println!(
+                    "Coordinator branch {branch} created; restored your checkout to {target}. \
+                         Next step: `git -C {display} merge {branch}`."
+                );
+            }
+            CoordinatorBranchMode::AutoLanding => {
+                println!(
+                    "Coordinator branch {branch} created; restored your checkout to {target}. \
+                         Auto-merge policy will land it after reviewer verification."
+                );
+            }
+        },
+        (Some(commit), _) => match mode {
+            CoordinatorBranchMode::ManualHandoff => {
+                println!(
+                    "Coordinator branch {branch} now at {commit}. \
+                         Next step: `git -C {display} switch <your-branch> && git -C {display} merge {branch}`."
+                );
+            }
+            CoordinatorBranchMode::AutoLanding => {
+                println!(
+                    "Coordinator branch {branch} now at {commit}, but ah could not restore the original checkout. \
+                         Auto-merge policy will retry the restore before landing."
+                );
+            }
+        },
+        (None, _) => match mode {
+            CoordinatorBranchMode::ManualHandoff => {
+                println!(
+                    "Coordinator branch {branch} created. \
+                         Next step: `git -C {display} switch <your-branch> && git -C {display} merge {branch}`."
+                );
+            }
+            CoordinatorBranchMode::AutoLanding => {
+                println!(
+                    "Coordinator branch {branch} created, but ah could not restore the original checkout. \
+                         Auto-merge policy will retry the restore before landing."
+                );
+            }
+        },
     }
 
     Ok(ReviewMergeOutcome::Success {
@@ -3506,7 +3576,197 @@ async fn merge_review_branches_from_manifest(
         "coordinator merge requires at least one manifest entry to record a base commit",
     )?;
     let branch = coordinator_branch_for_run(run_dir);
-    merge_review_branches(repo_root, &branch, &base, &merge_targets).await
+    merge_review_branches(
+        repo_root,
+        &branch,
+        &base,
+        &merge_targets,
+        CoordinatorBranchMode::ManualHandoff,
+    )
+    .await
+}
+
+async fn apply_review_completion_policy(
+    repo_root: &Path,
+    merge_result: &anyhow::Result<ReviewMergeOutcome>,
+    original_head: Option<&OriginalHead>,
+    merge_policy: ReviewMergePolicy,
+    push_policy: ReviewPushPolicy,
+) -> anyhow::Result<()> {
+    if merge_policy == ReviewMergePolicy::Manual {
+        return Ok(());
+    }
+
+    let outcome = merge_result.as_ref().map_err(|error| {
+        anyhow::anyhow!("cannot auto-merge because coordinator merge failed: {error:#}")
+    })?;
+    let ReviewMergeOutcome::Success { branch, .. } = outcome else {
+        if matches!(outcome, ReviewMergeOutcome::NothingToMerge) {
+            anyhow::bail!(
+                "cannot auto-merge review result because no coordinator branch was produced"
+            );
+        }
+        return Ok(());
+    };
+
+    land_coordinator_branch(repo_root, branch, original_head)?;
+    if push_policy == ReviewPushPolicy::OnPass {
+        push_current_branch(repo_root).await?;
+    }
+    Ok(())
+}
+
+fn land_coordinator_branch(
+    repo_root: &Path,
+    coordinator_branch: &str,
+    original_head: Option<&OriginalHead>,
+) -> anyhow::Result<()> {
+    match restore_original_head(repo_root, original_head) {
+        RestoreOutcome::Restored(target) => {
+            println!(
+                "Auto-merge policy: landing coordinator branch {coordinator_branch} into {target}."
+            );
+        }
+        RestoreOutcome::NoOriginalCaptured => {
+            anyhow::bail!(
+                "cannot auto-merge coordinator branch {coordinator_branch}: original checkout was not captured"
+            );
+        }
+        RestoreOutcome::Failed(error) => {
+            anyhow::bail!(
+                "cannot auto-merge coordinator branch {coordinator_branch}: failed to restore original checkout: {error}"
+            );
+        }
+    }
+
+    let current_branch = current_branch_name(repo_root).unwrap_or_else(|| "detached HEAD".into());
+    if current_branch == coordinator_branch {
+        anyhow::bail!(
+            "refusing to auto-merge {coordinator_branch} while the coordinator branch is checked out"
+        );
+    }
+
+    let merge = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "merge",
+            "--no-ff",
+            "-m",
+            &format!("review: land {coordinator_branch}"),
+            coordinator_branch,
+        ])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run git merge --no-ff {coordinator_branch} in {}",
+                repo_root.display()
+            )
+        })?;
+    if merge.status.success() {
+        println!("Auto-merge policy: landed {coordinator_branch}.");
+        return Ok(());
+    }
+
+    let conflicts = unmerged_paths(repo_root)?;
+    if !conflicts.is_empty() {
+        println!(
+            "\n--- Auto-merge conflict ---\n\
+             Coordinator branch: {coordinator_branch}\n\
+             Conflicting paths ({}):",
+            conflicts.len()
+        );
+        for path in &conflicts {
+            println!("  {path}");
+        }
+        anyhow::bail!(
+            "auto-merge of {coordinator_branch} stopped on conflict. \
+             Resolve manually with `git -C {} status` and finish the merge.",
+            repo_root.display()
+        );
+    }
+
+    anyhow::bail!(
+        "git merge --no-ff {coordinator_branch} failed: {}",
+        String::from_utf8_lossy(&merge.stderr).trim()
+    );
+}
+
+async fn push_current_branch(repo_root: &Path) -> anyhow::Result<()> {
+    let branch = current_branch_name(repo_root).with_context(|| {
+        format!(
+            "cannot push review result from {} because HEAD is detached",
+            repo_root.display()
+        )
+    })?;
+    let upstream = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .output()
+        .with_context(|| format!("failed to inspect upstream for branch {branch}"))?;
+    if !upstream.status.success() {
+        anyhow::bail!(
+            "cannot push review result for branch {branch}: no upstream is configured. \
+             Configure one with `git -C {} push --set-upstream <remote> {branch}`.",
+            repo_root.display()
+        );
+    }
+
+    let push = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("push")
+        .output()
+        .await
+        .with_context(|| format!("failed to push branch {branch}"))?;
+    if !push.status.success() {
+        anyhow::bail!(
+            "git push failed for branch {branch}: {}",
+            String::from_utf8_lossy(&push.stderr).trim()
+        );
+    }
+    println!("Push policy: pushed branch {branch}.");
+    Ok(())
+}
+
+fn current_branch_name(repo_root: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .with_context(|| format!("failed to detect conflicts in {}", repo_root.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git diff --diff-filter=U failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 fn build_review_shell_command(
@@ -3515,7 +3775,6 @@ fn build_review_shell_command(
     output_file: &Path,
     status_file: &Path,
     return_cwd: &Path,
-    reviewer_timeout_seconds: u64,
 ) -> anyhow::Result<String> {
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let command = format_executable_command(&executable, args);
@@ -3525,7 +3784,6 @@ fn build_review_shell_command(
         output_file,
         status_file,
         return_cwd,
-        reviewer_timeout_seconds,
         &review_shell_env_unset_prelude(),
     );
     Ok(format!("sh -lc {}", shell_escape(&script)))
@@ -3537,7 +3795,6 @@ fn build_review_shell_script(
     output_file: &Path,
     status_file: &Path,
     return_cwd: &Path,
-    reviewer_timeout_seconds: u64,
     env_prelude: &str,
 ) -> String {
     let status_tmp = status_file.with_extension("status.tmp");
@@ -3602,16 +3859,7 @@ terminate_review_process_tree() {{
 {env_prelude}{command} &
 review_pid=$!
 status=
-start_time=$(date +%s)
-timeout_seconds={timeout_seconds}
 while kill -0 "$review_pid" 2>/dev/null; do
-  now=$(date +%s)
-  if [ $((now - start_time)) -ge "$timeout_seconds" ]; then
-    echo 'ah review reviewer timed out after' "$timeout_seconds" 'seconds' >&2
-    terminate_review_process_tree "$review_pid"
-    status=124
-    break
-  fi
   if [ -s {output_file} ]; then
     report_size_before=$(wc -c < {output_file} 2>/dev/null || printf '0')
     sleep 5
@@ -3638,7 +3886,6 @@ exec ${{SHELL:-sh}}"#,
         env_prelude = env_prelude,
         command = command,
         output_file = shell_escape(&output_file.display().to_string()),
-        timeout_seconds = reviewer_timeout_seconds,
         cleanup_timeout_seconds = REVIEWER_PROCESS_TERM_GRACE_SECONDS,
         status_tmp = shell_escape(&status_tmp.display().to_string()),
         status_file = shell_escape(&status_file.display().to_string()),
@@ -4611,7 +4858,6 @@ pub(crate) struct LocalReviewerGateDriver {
     original_prompt_file: PathBuf,
     launcher_args: Vec<String>,
     cwd: PathBuf,
-    reviewer_timeout_seconds: u64,
     base_commit: Option<String>,
     /// Nudges sent so far; the count is used to disambiguate the temporary
     /// nudge prompt files written for each retry so we don't trample the
@@ -4626,7 +4872,6 @@ impl LocalReviewerGateDriver {
         original_prompt_file: PathBuf,
         launcher_args: Vec<String>,
         cwd: PathBuf,
-        reviewer_timeout_seconds: u64,
         base_commit: Option<String>,
     ) -> Self {
         Self {
@@ -4635,7 +4880,6 @@ impl LocalReviewerGateDriver {
             original_prompt_file,
             launcher_args,
             cwd,
-            reviewer_timeout_seconds,
             base_commit,
             nudge_count: 0,
         }
@@ -4741,12 +4985,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = run_reviewer_process_with_timeout(
-            &mut command,
-            self.reviewer_timeout_seconds,
-            &self.reviewer,
-        )
-        .await?;
+        let status = run_reviewer_process(&mut command, &self.reviewer).await?;
         if !status.success() {
             anyhow::bail!(
                 "{} reviewer follow-up exited with status {}",
@@ -4794,7 +5033,8 @@ mod tests {
             allow_network: None,
             web: false,
             jobs: None,
-            reviewer_timeout_seconds: DEFAULT_REVIEWER_TIMEOUT_SECONDS,
+            merge_policy: ReviewMergePolicy::Manual,
+            push_policy: ReviewPushPolicy::Never,
             multiplexer: None,
             working_copy: None,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
@@ -4912,6 +5152,56 @@ mod tests {
     }
 
     #[test]
+    fn push_on_pass_requires_auto_merge_policy() {
+        let mut args = common_args();
+        args.push_policy = ReviewPushPolicy::OnPass;
+        let execution = ReviewExecution {
+            working_copy: WorkingCopyMode::Worktree,
+            concurrent_sessions: 1,
+        };
+
+        let err = validate_review_completion_policy(&args, execution)
+            .expect_err("push-on-pass without auto merge must be rejected");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("--push-policy on-pass requires --merge-policy on-pass"),
+            "error should explain the policy dependency: {message}"
+        );
+    }
+
+    #[test]
+    fn auto_merge_policy_requires_isolated_working_copy() {
+        let mut args = common_args();
+        args.merge_policy = ReviewMergePolicy::OnPass;
+        let execution = ReviewExecution {
+            working_copy: WorkingCopyMode::InPlace,
+            concurrent_sessions: 1,
+        };
+
+        let err = validate_review_completion_policy(&args, execution)
+            .expect_err("auto merge without coordinator branch must be rejected");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("--merge-policy on-pass requires an isolated reviewer working copy"),
+            "error should name the unsafe in-place combination: {message}"
+        );
+    }
+
+    #[test]
+    fn auto_merge_and_push_policy_accepts_isolated_working_copy() {
+        let mut args = common_args();
+        args.merge_policy = ReviewMergePolicy::OnPass;
+        args.push_policy = ReviewPushPolicy::OnPass;
+        let execution = ReviewExecution {
+            working_copy: WorkingCopyMode::Worktree,
+            concurrent_sessions: 1,
+        };
+
+        validate_review_completion_policy(&args, execution)
+            .expect("auto merge plus push is valid with isolated workspaces");
+    }
+
+    #[test]
     fn default_reviewers_match_non_conditional_set() {
         let args = common_args();
         assert_eq!(
@@ -4968,8 +5258,44 @@ mod tests {
         let prompt = &prompts[0].body;
         assert!(prompt.contains("Codebase Review Instructions"));
         assert!(prompt.contains("Review authorization-sensitive API boundaries"));
+        assert!(prompt.contains("## Completion Policy"));
+        assert!(prompt.contains("- Merge policy: manual"));
+        assert!(prompt.contains("- Push policy: never"));
         assert!(prompt.contains("Detector"));
         assert!(!prompt.contains("```diff"));
+    }
+
+    #[test]
+    fn prompt_describes_auto_merge_and_push_policy() {
+        let mut args = common_args();
+        args.security = true;
+        args.merge_policy = ReviewMergePolicy::OnPass;
+        args.push_policy = ReviewPushPolicy::OnPass;
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
+            file_list: vec!["src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp dir");
+
+        let prompts = build_prompt_package(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &[],
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        let prompt = &prompts[0].body;
+        assert!(prompt.contains("- Merge policy: on-pass"));
+        assert!(prompt.contains("- Push policy: on-pass"));
+        assert!(prompt.contains("automatically merge the"));
+        assert!(prompt.contains("coordinator will push the invoking branch"));
+        assert!(prompt.contains("Do not push changes yourself"));
     }
 
     #[test]
@@ -5436,12 +5762,13 @@ mod tests {
             Path::new("/workspace/repo/target/ah-review/run/ah-review-security.json"),
             Path::new("/tmp/ah-review/run/ah-review-security.status"),
             Path::new("/workspace/original"),
-            DEFAULT_REVIEWER_TIMEOUT_SECONDS,
         )
         .expect("shell command");
 
         assert!(command.contains("review_pid=$!"));
-        assert!(command.contains("timeout_seconds=1800"));
+        assert!(!command.contains("start_time=$(date +%s)"));
+        assert!(!command.contains("timeout_seconds=1800"));
+        assert!(!command.contains("timed out after"));
         assert!(command.contains("report_size_before=$(wc -c <"));
         assert!(command.contains("terminate_review_process_tree \"$review_pid\""));
         assert!(command.contains("collect_review_process_tree()"));
@@ -5459,26 +5786,22 @@ mod tests {
         );
     }
 
-    // The script under test is a POSIX shell snippet (sleep + tee +
-    // timeout wrappers) executed via `sh -c`.  On Windows `sh` may be
-    // present via Git Bash but the script body relies on coreutils
-    // tools/timeout behaviour that only round-trip cleanly on Unix.
-    // Gate to unix; the production code path that builds the script
-    // is itself Linux/macOS-oriented (reviewer process runs inside a
-    // Unix sandbox).
+    // The script under test is a POSIX shell snippet executed via `sh -c`.
+    // Gate to Unix; the production code path that builds the script is
+    // itself Linux/macOS-oriented (reviewer process runs inside a Unix
+    // sandbox).
     #[cfg(unix)]
     #[tokio::test]
-    async fn review_shell_script_times_out_when_report_never_appears() {
+    async fn review_shell_script_records_process_exit_when_report_never_appears() {
         let dir = tempfile::tempdir().expect("temp dir");
         let output_file = dir.path().join("missing-report.json");
         let status_file = dir.path().join("review.status");
         let script = build_review_shell_script(
-            "sleep 30",
+            "exit 7",
             dir.path(),
             &output_file,
             &status_file,
             dir.path(),
-            1,
             "",
         );
 
@@ -5494,86 +5817,25 @@ mod tests {
             .expect("run shell script");
 
         assert!(status.success());
-        assert_eq!(
-            fs::read_to_string(status_file).expect("status").trim(),
-            "124"
-        );
+        assert_eq!(fs::read_to_string(status_file).expect("status").trim(), "7");
     }
 
     #[tokio::test]
-    async fn reviewer_process_timeout_terminates_hung_direct_reviewer() {
+    async fn reviewer_process_reports_exit_status() {
         let mut command = Command::new("sh");
         command
-            .args(["-c", "sleep 30"])
+            .args(["-c", "exit 7"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let started = Instant::now();
-        let status = run_reviewer_process_with_timeout(&mut command, 1, "hung")
+        let status = run_reviewer_process(&mut command, "nonzero")
             .await
             .expect("reviewer process status");
 
         assert!(!status.success());
-        assert_eq!(status.status_code(), 124);
-        assert!(started.elapsed() < Duration::from_secs(10));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reviewer_process_timeout_terminates_child_process_tree() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let child_pid_file = dir.path().join("reviewer-child.pid");
-        let log_file = dir.path().join(format!(
-            "reviewer-process-timeout-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        fs::write(
-            &log_file,
-            "starting timed reviewer subprocess cleanup regression\n",
-        )
-        .expect("write log");
-
-        let script = format!(
-            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; wait \"$child\"",
-            shell_escape(&child_pid_file.display().to_string())
-        );
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let status = run_reviewer_process_with_timeout(&mut command, 1, "process-tree")
-            .await
-            .expect("reviewer process status");
-        assert_eq!(status.status_code(), 124);
-
-        let child_pid_text = fs::read_to_string(&child_pid_file).unwrap_or_else(|err| {
-            let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
-            panic!(
-                "child pid file was not written: {err}. full log: {} ({} bytes)",
-                log_file.display(),
-                size
-            );
-        });
-        let child_pid: libc::pid_t = child_pid_text.trim().parse().expect("child pid should parse");
-
-        for _ in 0..50 {
-            if !process_is_live(child_pid) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
-        let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
-        panic!(
-            "timed-out reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
-            log_file.display(),
-            size
-        );
+        assert_eq!(status.status_code(), 7);
+        assert_eq!(status.display_code(), "7");
     }
 
     #[cfg(unix)]
@@ -5602,7 +5864,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let status = run_reviewer_process_with_timeout(&mut command, 10, "process-tree-success")
+        let status = run_reviewer_process(&mut command, "process-tree-success")
             .await
             .expect("reviewer process status");
         assert!(status.success());
@@ -5982,7 +6244,7 @@ mod tests {
             ),
         ];
 
-        let error = wait_for_parallel_reviewers(&plans, DEFAULT_REVIEWER_TIMEOUT_SECONDS)
+        let error = wait_for_parallel_reviewers(&plans)
             .await
             .expect_err("reviewer failures should be aggregated");
         let message = error.to_string();
@@ -6000,10 +6262,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_reviewer_wait_times_out_missing_status_files() {
+    async fn parallel_reviewer_waits_for_delayed_status_file() {
         let dir = tempfile::tempdir().expect("temp dir");
+        let status_file = dir.path().join("delayed.status");
         let plan = ParallelReviewerRun {
-            reviewer: "security-hung".to_string(),
+            reviewer: "security-delayed".to_string(),
             workspace: PreparedReviewWorkspace {
                 exec_path: dir.path().to_path_buf(),
                 cleanup_token: None,
@@ -6012,23 +6275,27 @@ mod tests {
                 task_branch: None,
                 base_commit: None,
             },
-            prompt_file: dir.path().join("security-hung.prompt.md"),
-            archived_prompt_file: dir.path().join("security-hung.archived.prompt.md"),
-            output_file: dir.path().join("security-hung.json"),
-            archived_output_file: dir.path().join("security-hung.archived.json"),
-            status_file: dir.path().join("missing.status"),
+            prompt_file: dir.path().join("security-delayed.prompt.md"),
+            archived_prompt_file: dir.path().join("security-delayed.archived.prompt.md"),
+            output_file: dir.path().join("security-delayed.json"),
+            archived_output_file: dir.path().join("security-delayed.archived.json"),
+            status_file: status_file.clone(),
             args: Vec::new(),
             command: String::new(),
         };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fs::write(status_file, "42\n").expect("write delayed status");
+        });
 
         let started = Instant::now();
-        let error = wait_for_parallel_reviewers(&[plan], 1)
+        let error = wait_for_parallel_reviewers(&[plan])
             .await
-            .expect_err("missing status should time out");
+            .expect_err("nonzero delayed status should fail");
         let message = error.to_string();
 
-        assert!(message.contains("security-hung reviewer timed out after 1s"));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(message.contains("security-delayed reviewer exited with status 42"));
+        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 
     #[tokio::test]
@@ -7187,9 +7454,15 @@ mod tests {
             },
         ];
 
-        let outcome = merge_review_branches(&repo, "ah-review/run-XYZ", &base, &targets)
-            .await
-            .expect("merge must succeed for non-overlapping edits");
+        let outcome = merge_review_branches(
+            &repo,
+            "ah-review/run-XYZ",
+            &base,
+            &targets,
+            CoordinatorBranchMode::ManualHandoff,
+        )
+        .await
+        .expect("merge must succeed for non-overlapping edits");
 
         match outcome {
             ReviewMergeOutcome::Success {
@@ -7243,9 +7516,15 @@ mod tests {
             },
         ];
 
-        let outcome = merge_review_branches(&repo, "ah-review/run-CONFLICT", &base, &targets)
-            .await
-            .expect("the function returns Ok(Conflict) on a real conflict");
+        let outcome = merge_review_branches(
+            &repo,
+            "ah-review/run-CONFLICT",
+            &base,
+            &targets,
+            CoordinatorBranchMode::ManualHandoff,
+        )
+        .await
+        .expect("the function returns Ok(Conflict) on a real conflict");
 
         match outcome {
             ReviewMergeOutcome::Conflict {
@@ -7335,9 +7614,15 @@ mod tests {
         let repo = temp.path().join("repo");
         let _base = init_one_commit_repo(&repo);
 
-        let outcome = merge_review_branches(&repo, "ah-review/empty", &_base, &[])
-            .await
-            .expect("empty target list must not error");
+        let outcome = merge_review_branches(
+            &repo,
+            "ah-review/empty",
+            &_base,
+            &[],
+            CoordinatorBranchMode::ManualHandoff,
+        )
+        .await
+        .expect("empty target list must not error");
         // The function with no targets just creates the branch — but we
         // expose the no-target signal at the manifest layer. Here we
         // verify it succeeds with merged=empty.
@@ -7377,9 +7662,15 @@ mod tests {
             },
         ];
 
-        let _outcome = merge_review_branches(&repo, "ah-review/run-RESTORE", &base, &targets)
-            .await
-            .expect("merge must succeed");
+        let _outcome = merge_review_branches(
+            &repo,
+            "ah-review/run-RESTORE",
+            &base,
+            &targets,
+            CoordinatorBranchMode::ManualHandoff,
+        )
+        .await
+        .expect("merge must succeed");
 
         // After the merge, the user must be back on their original branch.
         let head_branch = std::process::Command::new("git")
@@ -7418,9 +7709,15 @@ mod tests {
         let base = init_one_commit_repo(&repo);
         run_git_sync(&repo, &["switch", "-C", "security-review", &base]);
 
-        let _outcome = merge_review_branches(&repo, "ah-review/empty-restore", &base, &[])
-            .await
-            .expect("empty target list must not error");
+        let _outcome = merge_review_branches(
+            &repo,
+            "ah-review/empty-restore",
+            &base,
+            &[],
+            CoordinatorBranchMode::ManualHandoff,
+        )
+        .await
+        .expect("empty target list must not error");
 
         let head_branch = std::process::Command::new("git")
             .arg("-C")
@@ -7432,6 +7729,175 @@ mod tests {
         assert_eq!(
             current, "security-review",
             "user's branch must be restored even when no reviewer commits exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_merge_policy_lands_coordinator_branch_on_original_branch() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+        run_git_sync(&repo, &["switch", "-C", "feature/auto-land", &base]);
+        let original_head = capture_original_head(&repo);
+
+        create_reviewer_branch(
+            &repo,
+            &base,
+            "ah-review-auto-r1",
+            "auto-fix.txt",
+            "landed\n",
+        );
+        run_git_sync(&repo, &["switch", "feature/auto-land"]);
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "r1".to_string(),
+            task_branch: "ah-review-auto-r1".to_string(),
+        }];
+        let outcome = merge_review_branches(
+            &repo,
+            "ah-review/run-AUTO-LAND",
+            &base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect("coordinator merge must succeed");
+        let merge_result = Ok(outcome);
+
+        apply_review_completion_policy(
+            &repo,
+            &merge_result,
+            original_head.as_ref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::Never,
+        )
+        .await
+        .expect("auto merge policy must land coordinator branch");
+
+        let current = current_branch_name(&repo).expect("current branch");
+        assert_eq!(current, "feature/auto-land");
+        assert_eq!(
+            fs::read_to_string(repo.join("auto-fix.txt")).expect("auto fix file"),
+            "landed\n"
+        );
+        let is_ancestor = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                "ah-review/run-AUTO-LAND",
+                "feature/auto-land",
+            ])
+            .status()
+            .expect("merge-base --is-ancestor");
+        assert!(
+            is_ancestor.success(),
+            "landed branch must contain the coordinator branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_merge_policy_rejects_missing_coordinator_branch() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let _base = init_one_commit_repo(&repo);
+        let original_head = capture_original_head(&repo);
+        let merge_result = Ok(ReviewMergeOutcome::NothingToMerge);
+
+        let err = apply_review_completion_policy(
+            &repo,
+            &merge_result,
+            original_head.as_ref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::Never,
+        )
+        .await
+        .expect_err("auto-merge should not silently pass without a coordinator branch");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("no coordinator branch was produced"),
+            "error should explain missing coordinator branch: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_policy_pushes_after_auto_merge_to_configured_upstream() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let remote = temp.path().join("remote.git");
+        let base = init_one_commit_repo(&repo);
+        let init_remote = std::process::Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .output()
+            .expect("init bare remote");
+        assert!(
+            init_remote.status.success(),
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&init_remote.stderr)
+        );
+
+        run_git_sync(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git_sync(&repo, &["switch", "-C", "feature/auto-push", &base]);
+        run_git_sync(&repo, &["push", "-u", "origin", "feature/auto-push"]);
+        let original_head = capture_original_head(&repo);
+
+        create_reviewer_branch(
+            &repo,
+            &base,
+            "ah-review-auto-push-r1",
+            "push-fix.txt",
+            "pushed\n",
+        );
+        run_git_sync(&repo, &["switch", "feature/auto-push"]);
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "r1".to_string(),
+            task_branch: "ah-review-auto-push-r1".to_string(),
+        }];
+        let outcome = merge_review_branches(
+            &repo,
+            "ah-review/run-AUTO-PUSH",
+            &base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect("coordinator merge must succeed");
+        let merge_result = Ok(outcome);
+
+        apply_review_completion_policy(
+            &repo,
+            &merge_result,
+            original_head.as_ref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::OnPass,
+        )
+        .await
+        .expect("push policy must push to the configured upstream");
+
+        let local_head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "feature/auto-push"])
+            .output()
+            .expect("local rev-parse");
+        assert!(local_head.status.success());
+        let remote_head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&remote)
+            .args(["rev-parse", "refs/heads/feature/auto-push"])
+            .output()
+            .expect("remote rev-parse");
+        assert!(remote_head.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&local_head.stdout).trim(),
+            String::from_utf8_lossy(&remote_head.stdout).trim(),
+            "remote branch should match local auto-merged branch"
         );
     }
 

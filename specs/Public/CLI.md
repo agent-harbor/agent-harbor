@@ -1251,10 +1251,10 @@ OPTIONS
 ```
 
 When `--remote-server` and REST target configuration are omitted, REST-backed
-`ah session` commands discover an already-running local daemon from
-`daemon.pid` and use its advertised REST endpoint. They do not auto-start the
-daemon; foreground agent launchers and `ah webui` are responsible for bringing
-the daemon up.
+`ah session` commands discover the local daemon from the active daemon PID file
+and use its advertised REST endpoint. If the PID file/socket is missing or
+stale, they start the per-user daemon with the same auto-daemonization path used
+by task-starting commands and then retry discovery.
 
 SESSION IDENTIFIERS:
 
@@ -1398,6 +1398,34 @@ BEHAVIOR:
 - Lists all available filesystem snapshots for the session
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
+
+#### ah session-file
+
+```text
+ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode>] [--json]
+ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode>] [--events] [--json]
+ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
+ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
+```
+
+DESCRIPTION
+Inspect and convert local third-party agent session files by file or
+directory path. `list` recursively discovers supported native session files
+while skipping common build/cache directories. `inspect` parses one native
+session file through the same watcher infrastructure used by live sessions.
+`convert` parses native input into `ObservedEventTimeline` and emits the
+target format through the existing per-agent `AgentSessionWriter`
+implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
+path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
+use.
+
+SUPPORTED NATIVE FORMATS
+`claude-code`, `codex`, `goose`, and `opencode`. When `--agent`/`--from` is
+omitted, the CLI infers the format from known session-file path patterns such
+as `.claude/projects/.../*.jsonl`,
+`.codex/sessions/.../*.rollout.jsonl`,
+`.local/share/goose/sessions/*.jsonl`, and supported OpenCode storage paths.
+For copied files outside those directories, pass `--agent` or `--from`.
 
 Defaults: REST-backed `logs`, `pause`, `resume`, `cancel`, `files`, `diff`,
 and `snapshots` require an explicit `<SESSION_ID>`. Discover recent sessions
@@ -3188,10 +3216,11 @@ BEHAVIOR:
   `ah server start` boots BOTH the REST listener and the fleet QUIC
   service. Production deployments that want a stable fleet address must
   pass `--fleet-listen <addr>` explicitly.
-- The auto-daemonization spawner (used by `ah webui`, `ah tui`, and the
-  ACP fallback path) invokes `ah server start --no-access-point-loop`
-  to opt into the legacy daemon shape — REST + control socket +
-  recording aggregator + ACP-bridge socket, no fleet QUIC.
+- The auto-daemonization spawner (used by `ah webui`, `ah tui`,
+  REST-backed `ah session` commands, and the ACP fallback path) invokes
+  `ah server start --no-access-point-loop` to opt into the legacy daemon
+  shape — REST + control socket + recording aggregator + ACP-bridge socket,
+  no fleet QUIC.
 - The PID file's canonical name is `server.pid` (SC2 (B)). A
   backward-compatible `daemon.pid` shim is written next to it with
   identical contents and removed atomically on graceful shutdown so
@@ -5972,10 +6001,18 @@ OPTIONS
                            Values above the reviewer count are capped. Values
                            above 1 with --working-copy in-place intentionally
                            launch multiple reviewers in the same checkout.
-  --reviewer-timeout-seconds <SECONDS>
-                          Maximum wall-clock time for each reviewer session
-                          before ah terminates it and records status 124
-                          (default: 1800).
+  --merge-policy <POLICY> What to do with the coordinator branch after all
+                           reviewers pass. `manual` keeps the current checkout
+                           unchanged and prints the merge command for
+                           `ah-review/<run-id>` (default). `on-pass`
+                           automatically merges the successful coordinator
+                           branch back into the invoking branch. `on-pass`
+                           requires an isolated reviewer working copy.
+  --push-policy <POLICY>  What to do after a successful automatic review merge.
+                           `never` does not push (default). `on-pass` pushes
+                           the invoking branch after `--merge-policy on-pass`
+                           lands the coordinator branch, and requires the
+                           invoking branch to have an upstream configured.
   --multiplexer <TYPE>    Multiplexer for concurrent panes: auto, tmux, zellij,
                            screen, or ah. When omitted for concurrent review,
                            ah auto-detects the active multiplexer environment
@@ -6012,6 +6049,13 @@ PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES
   preferably in `review-agents/fragments/Project-Instructions.md`. When that
   fragment exists, `ah review` appends it to each generated reviewer prompt
   after the invocation context and before the reviewer role prompt.
+
+  The generated invocation context includes completion policy fields. Shared
+  templates must treat those as coordinator-owned instructions: reviewers still
+  confirm findings, apply focused fixes, commit reviewer-workspace changes, and
+  write the JSON report. Reviewers must not push. Project fragments may explain
+  local branch protection, merge queues, or verification commands, but must not
+  override the operator-selected `--merge-policy` or `--push-policy`.
 
   A project fragment may define local verification commands, environment
   requirements, paths that must be present, and repository process conventions.

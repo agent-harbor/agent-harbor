@@ -55,6 +55,7 @@ pub mod scheduled_task;
 pub mod search;
 pub mod server;
 pub mod session_cmd;
+pub mod session_file_cmd;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
@@ -288,6 +289,9 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,
     },
+    /// Inspect and convert native third-party agent session files
+    #[command(name = "session-file")]
+    SessionFile(session_file_cmd::SessionFileArgs),
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -478,6 +482,7 @@ impl Cli {
             Some(Commands::Milestone(_)) => {}
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
+            Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}

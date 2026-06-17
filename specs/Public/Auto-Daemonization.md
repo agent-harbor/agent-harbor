@@ -74,11 +74,12 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 - **On-demand spawn**: any `ah` invocation that needs the daemon spawns
   it transparently if the existing PID file/socket is missing or stale.
   No service supervisor (systemd / launchd) is required.
-- **Read-only discovery**: observer commands such as `ah session` discover
-  an already-running local daemon and use its REST endpoint, but do not
-  spawn the daemon themselves. This keeps status inspection side-effect-free
-  while still letting the tray, WebUI, and foreground launchers provide the
-  live source of truth.
+- **REST-backed session inspection**: observer commands such as `ah session`
+  use an explicitly configured remote REST target when one is present. Without
+  a remote target, they follow the same local daemon discovery sequence as
+  task-starting commands and spawn the per-user daemon when the PID file/socket
+  is missing or stale. This keeps session inspection usable after daemon idle
+  shutdown while preserving remote-first behavior for enrolled environments.
 - **Idle shutdown**: daemon exits after a configurable inactivity window
   (default 24 h, matching today's `--idle-timeout` for ACP).
 - **Foreground agents**: agent processes (`ah claude`, `ah codex`,
