@@ -14,6 +14,7 @@
 
 use crate::mock_control::{MockControlState, TenantKey};
 use crate::models::{InternalSession, SessionStore};
+use ah_local_db::DEFAULT_TENANT_ID;
 use ah_rest_api_contract::LogEntry;
 use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent, SessionStatus};
 use async_trait::async_trait;
@@ -51,7 +52,7 @@ impl MockControlSessionStore {
     /// Uses tenant_id and project_id from query params, with defaults.
     fn extract_tenant_key(&self, filters: &FilterQuery) -> TenantKey {
         TenantKey::new(
-            filters.tenant_id.clone().unwrap_or_else(|| "default".to_string()),
+            filters.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
             filters.project_id.clone(),
         )
     }
@@ -65,7 +66,7 @@ impl SessionStore for MockControlSessionStore {
     ) -> anyhow::Result<Vec<String>> {
         // Extract tenant key from request
         let tenant_key = TenantKey::new(
-            request.tenant_id.clone().unwrap_or_else(|| "default".to_string()),
+            request.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
             request.project_id.clone(),
         );
 
@@ -182,7 +183,11 @@ impl SessionStore for MockControlSessionStore {
             .and_then(|parent_id| self.mock_state.get_tenant_key_for_session(parent_id))
             .unwrap_or_else(|| {
                 TenantKey::new(
-                    session.session.tenant_id.clone().unwrap_or_else(|| "default".to_string()),
+                    session
+                        .session
+                        .tenant_id
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
                     session.session.project_id.clone(),
                 )
             });
@@ -310,8 +315,9 @@ impl SessionStore for MockControlSessionStore {
         // isolation — parallel Playwright tests each seed a distinct
         // mock tenant via __mock__/state and expect THAT tenant's
         // data back. The middleware-resolved `tenant_id` argument is
-        // always "default" in SingleUser mode (the deployment mode the
-        // mock_server binary runs in), so honouring it instead would
+        // always the default tenant (DEFAULT_TENANT_ID, the zero UUID) in
+        // SingleUser mode (the deployment mode the mock_server binary runs
+        // in), so honouring it instead would
         // collapse all tests into one tenant and break isolation.
         // We therefore prefer filters.tenant_id when present, falling
         // back to the middleware-resolved value only when the URL has
@@ -325,9 +331,18 @@ impl SessionStore for MockControlSessionStore {
         tenant_filters.tenant_id = Some(effective_tenant_id.to_string());
         let mut sessions = self.list_sessions(&tenant_filters).await?;
 
-        if allow_unscoped && effective_tenant_id != "default" {
+        // In SingleUser deployment mode the tenant middleware always resolves
+        // requests to the default tenant (DEFAULT_TENANT_ID, the zero UUID),
+        // and the hardened `create_task` handler overwrites any client-supplied
+        // tenant_id with that authoritative value before persisting sessions.
+        // So when the URL query carries a non-default tenant_id (used purely for
+        // Playwright test isolation), unscoped reads must ALSO surface sessions
+        // stored under the real default tenant — otherwise round-tripping a task
+        // created in SingleUser mode would never list. The previous literal
+        // "default" never matched any persisted key, leaving this fallback dead.
+        if allow_unscoped && effective_tenant_id != DEFAULT_TENANT_ID {
             let mut default_filters = filters.clone();
-            default_filters.tenant_id = Some("default".to_string());
+            default_filters.tenant_id = Some(DEFAULT_TENANT_ID.to_string());
             sessions.extend(self.list_sessions(&default_filters).await?);
         }
 
@@ -387,7 +402,7 @@ mod tests {
         InternalSession {
             session: Session {
                 id: session_id.to_string(),
-                tenant_id: Some("default".to_string()),
+                tenant_id: Some(DEFAULT_TENANT_ID.to_string()),
                 project_id: None,
                 task: ah_rest_api_contract::TaskInfo {
                     prompt: format!("prompt for {session_id}"),
@@ -565,7 +580,7 @@ mod tests {
         let sessions = store
             .list_sessions_for_tenant(
                 &tenant_filter("tenant-e2e", Some("project-e2e")),
-                "default",
+                DEFAULT_TENANT_ID,
                 false,
             )
             .await
@@ -589,7 +604,7 @@ mod tests {
             .expect("insert tenant session");
 
         let session = store
-            .get_session_for_tenant("tenant-session", "default", false)
+            .get_session_for_tenant("tenant-session", DEFAULT_TENANT_ID, false)
             .await
             .expect("get tenant session")
             .expect("session should be readable from mock control state");
