@@ -141,6 +141,11 @@ ensure_bridge() {
     incus network create "$bridge" --project default \
       ipv4.address="${AH_SC15_BRIDGE_CIDR:-10.99.0.1/24}" ipv4.nat=true ipv6.address=none
   fi
+  # The role configs/profiles refer to peers as `<host>.lxd` (e.g.
+  # nomad clients join `nomad-server.lxd:4647`). Incus's managed bridge
+  # serves DNS under the `.incus` domain by default, so pin `.lxd` here
+  # or those names never resolve and cross-node join fails.
+  incus network set "$bridge" --project default dns.domain lxd 2>/dev/null || true
 }
 
 apply_profiles() {

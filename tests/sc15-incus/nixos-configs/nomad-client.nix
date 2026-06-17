@@ -59,6 +59,14 @@
     };
   };
 
+  # SC29 (§2): the NixOS nomad unit hardens /var/lib (ProtectSystem +
+  # StateDirectory=nomad), but the nomad client creates its alloc-mounts
+  # dir at /var/lib/alloc_mounts (outside the StateDirectory), which then
+  # fails with "read-only file system". Pre-create it and grant the unit
+  # write access.
+  systemd.tmpfiles.rules = [ "d /var/lib/alloc_mounts 0755 root root -" ];
+  systemd.services.nomad.serviceConfig.ReadWritePaths = [ "/var/lib/alloc_mounts" ];
+
   environment.systemPackages = with pkgs; [
     qemu_kvm
     docker-client
