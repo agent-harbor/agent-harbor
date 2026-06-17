@@ -133,16 +133,16 @@
 *** Verification
     - test_name: launcher_produces_recording
       description: ah codex creates an .ahr file with expected events
-      status: deferred_to_m6
+      status: pending
     - test_name: launcher_recording_replayable
       description: ah agent replay can play back the recording from ah codex
-      status: deferred_to_m6
+      status: pending
     - test_name: launcher_session_in_db
       description: Session record appears in local SQLite after ah codex completes
-      status: deferred_to_m6
+      status: pending
     - test_name: launcher_recording_parity
       description: Recording from ah codex matches recording from ah agent record "ah agent start --agent codex" for same scenario
-      status: deferred_to_m6
+      status: pending
     - test_name: launcher_wrappable_by_record
       description: ah codex --help shows flags needed for record wrapping
       status: passed
@@ -249,13 +249,13 @@
 *** Verification
     - test_name: tui_launches_via_launcher_commands
       description: TUI task launch uses ah codex/claude commands instead of ah agent start
-      status: deferred
+      status: pending
     - test_name: existing_agent_start_still_works
       description: ah agent start --agent codex still functions (backward compat)
       status: passed
     - test_name: unified_e2e_passes_with_new_flow
       description: Unified E2E test passes with launcher commands in the record/start flow
-      status: deferred
+      status: pending
 
 ** M7: Add --cloud flag for cloud agent variants
    :PROPERTIES:
@@ -320,8 +320,11 @@
 
 ** M9: Remove AgentSoftware::Mock and agent-type mock
    :PROPERTIES:
-   :status: not_applicable
+   :status: completed
    :END:
+
+   *Note:* Marked completed as no removal work is required — investigation
+   confirmed there is nothing to remove (see finding below).
 
    *Finding:* There is no ~AgentSoftware::Mock~ variant in the enum. The ~mock~
    string appears only as the default value for ~--agent~ in ~ah agent start~

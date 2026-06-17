@@ -660,7 +660,7 @@ attempting to infer undocumented mappings.
 
 ** M19: TaskOrchestrationSDK manager-facing REST subset
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M1 M2 M17
    :END:
 

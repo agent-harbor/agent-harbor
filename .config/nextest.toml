@@ -105,6 +105,13 @@ manual-remote-smoke = { max-threads = 1 }
 # rendered-soak run is live at any moment; the suite still parallelizes
 # everything *else* in ah-tui.
 ah-tui-fuzz-soak = { max-threads = 1 }
+# Daemon / enrollment / ACP integration tests each spawn a real `ah` daemon
+# (or run the daemon in-process) and wait a few seconds for it to write its
+# PID file / bind its sockets. Under unrestricted workspace parallelism the
+# many concurrent daemon spawns starve each other's CPU and the PID-file write
+# misses its deadline (they pass cleanly solo / at -j1). Cap concurrency so the
+# whole family stays deterministic under the full-workspace run.
+daemon-spawn-heavy = { max-threads = 2 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -452,10 +459,23 @@ package(launcher-commands-e2e)
   | test(/e2e_proxy_chain_expected_events_/)
 )
 | package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
-| package(ah-cli) & binary(/^(acp_models_merge|daemon_metrics|daemon_rest|daemon_footprint|m13c_tray_feed)$/)
 '''
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+# SC29 (§8 / AF 3.1): the ah-cli daemon/enrollment/ACP integration tests spawn
+# (or in-process run) a real daemon and wait for its PID file. They pass solo
+# and under `-j1` but flake under full-workspace parallelism because the
+# concurrent daemon spawns starve the PID-file write. Pin them to the
+# concurrency-capped `daemon-spawn-heavy` group (a later override than the
+# acp-spawn-heavy one above, so the shared binaries — daemon_rest etc. — move
+# to the tighter cap).
+[[profile.default.overrides]]
+filter = '''
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches)$/)
+'''
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "90s", terminate-after = 3, grace-period = "10s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
 # Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.

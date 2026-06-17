@@ -56,7 +56,7 @@
       User = "ahserver";
       Group = "ahserver";
       WorkingDirectory = "/var/lib/ah";
-      ExecStart = "${pkgs.ah}/bin/ah server start --bind 0.0.0.0:3000 --fleet-bind 0.0.0.0:4433";
+      ExecStart = "${pkgs.ah}/bin/ah server start --rest-host 0.0.0.0 --rest-port 3000 --fleet-listen 0.0.0.0:4433 --acp-standard-agents true";
       Restart = "on-failure";
       RestartSec = 2;
     };

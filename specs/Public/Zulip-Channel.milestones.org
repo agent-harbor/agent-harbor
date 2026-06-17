@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate their Zulip workspace (Cloud zulipchat.com OR self-hosted) with the Manager Agent.  The agent responds to mentions in streams + DMs and replies threaded within the same topic.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]], [[file:Notification-Routing.milestones.org][Notification-Routing.milestones.org]]
   :END:
 
   Zulip is the **ninth conversational-channel adapter** and introduces

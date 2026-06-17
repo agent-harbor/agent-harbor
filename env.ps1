@@ -612,7 +612,6 @@ $nextestExe = Join-Path $cargoBin "cargo-nextest.exe"
 $cargoSortExe = Join-Path $cargoBin "cargo-sort.exe"
 $taploExe = Join-Path $cargoBin "taplo.exe"
 $nixpkgsFmtRnixExe = Join-Path $cargoBin "nixpkgs-fmt-rnix.exe"
-$ahStatusLintExe = Join-Path $cargoBin "ah-status-lint.exe"
 $shfmtExe = Join-Path $customToolsDir "shfmt.exe"
 $addlicenseExe = Join-Path $customToolsDir "addlicense.exe"
 $pythonRuntimeTarget = if ($hostArch -eq "arm64") { $pythonRuntimeArm64 } else { $pythonRuntimeX64 }
@@ -657,7 +656,7 @@ $vsRequires = Get-VsRequiredComponents -HostArch $hostArch
 Ensure-VisualStudioComponents -RequiresComponents $vsRequires
 
 $piperNeedsSync = ($piperBinDir -ne $null) -and ((-not (Test-Path $piperExe)) -or (-not (Test-Path $piperMarker)))
-if ($Sync -or $piperNeedsSync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not (Test-Path $neovimExe) -or -not $wtExe -or -not (Test-Path $wtExe) -or -not (Test-Path $tmuxExe) -or -not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled -or -not (Test-Path $opencodeShim) -or -not (Test-Path $codexShim) -or -not (Test-Path $codexAcpShim) -or -not (Test-Path $claudeShim) -or -not (Test-Path $claudeCodeAcpShim) -or -not (Test-Path $gooseShim)) {
+if ($Sync -or $piperNeedsSync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not (Test-Path $neovimExe) -or -not $wtExe -or -not (Test-Path $wtExe) -or -not (Test-Path $tmuxExe) -or -not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled -or -not (Test-Path $opencodeShim) -or -not (Test-Path $codexShim) -or -not (Test-Path $codexAcpShim) -or -not (Test-Path $claudeShim) -or -not (Test-Path $claudeCodeAcpShim) -or -not (Test-Path $gooseShim)) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Join-Path $nodeRoot "node-v$nodeVersion-$nodeTarget"
   $yarnCmd = Join-Path $nodeDir "yarn.cmd"
@@ -728,7 +727,7 @@ if (-not (Test-Path $justExe)) {
 if (-not (Test-Path $nextestExe)) {
   throw "cargo-nextest not found under $cargoBin. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
-if (-not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe)) {
+if (-not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe)) {
   throw "Cargo hook tools not found under $cargoBin. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
 if (-not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe)) {

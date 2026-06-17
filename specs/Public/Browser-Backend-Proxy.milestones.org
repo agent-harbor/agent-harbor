@@ -399,12 +399,12 @@
     - [x] All 266 existing tests pass unchanged (mock processes don't return sessionId, so continuation is never triggered)
 
 *** Verification
-    - test_name: test_browser_backend_dispatch_mock_rpc
+    - test_name: test_browser_backend_dispatch_mock_rpc_no_continuation_regression
       description: Existing test still passes — mock process exits after one response, no continuation triggered
       file: crates/llm-api-proxy/tests/basic_test.rs
       status: passing
 
-    - test_name: e2e_browser_backend_non_streaming
+    - test_name: e2e_browser_backend_non_streaming_single_shot_regression
       description: Existing E2E test still passes — single-shot dispatch through pool
       file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
       status: passing

@@ -1,10 +1,12 @@
-#+TITLE: ah Workflow Commands — Phase-Oriented CLI
-#+PROPERTY: next_steps Implement M1 first, then M2-M5 sequentially
-#+PROPERTY: last_updated 2026-04-26
-#+PROPERTY: current_milestone M7
-#+PROPERTY: executive_summary All milestones (M1-M7) complete. Phase-oriented workflow commands (research, spec, plan, implement) implemented and documented. Specs updated with command-to-phase mapping and workflow pipeline.
+#+TITLE: ah Workflow Commands — Phase-Oriented CLI Milestones
 
 * Document
+:PROPERTIES:
+:next_steps: Implement M1 first, then M2-M5 sequentially
+:last_updated: 2026-04-26
+:current_milestone: M7
+:executive_summary: All milestones (M1-M7) complete. Phase-oriented workflow commands (research, spec, plan, implement) implemented and documented. Specs updated with command-to-phase mapping and workflow pipeline.
+:END:
 
 This milestone plan covers adding phase-oriented workflow commands to the
 =ah= CLI: =ah research=, =ah spec=, =ah plan=, =ah implement=. These
@@ -15,6 +17,17 @@ The existing =ah research= command is folded into =ah ask --deep-research=.
 The new =ah research= produces feature discovery output (feature catalog files).
 =ah spec= produces a complete specification suite. =ah plan= produces milestone
 files. =ah implement= runs the implementation loop.
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Add phase-oriented workflow commands (=ah research=, =ah spec=, =ah plan=, =ah implement=) to the =ah= CLI that map to the long-horizon task execution phases, each producing a well-defined set of output files.
+:related_specs: [[file:Long-Horizon-Task-Execution.md]] [[file:CLI.md]]
+:END:
+
+The phase-oriented commands provide a structured pipeline from feature
+discovery through specification, planning, and implementation. Each command
+corresponds to an execution phase and produces durable output files that feed
+the next phase, enabling reproducible long-horizon task execution.
 
 * Milestones
 

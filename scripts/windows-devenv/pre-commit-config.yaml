@@ -131,7 +131,7 @@ repos:
 
       - id: status-lint
         name: Lint status.org files
-        entry: cargo run -q -p ah-status-lint -- --skip-test-check --skip-path-check
+        entry: cargo run -q -p ah-cli --bin ah -- lint
         language: system
         pass_filenames: true
         files: '\.status\.org$'

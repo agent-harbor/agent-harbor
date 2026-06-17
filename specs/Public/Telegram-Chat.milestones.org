@@ -183,7 +183,7 @@
       file: crates/ah-rest-server/src/handlers/manager_channels.rs
       description: POST/GET/PATCH/DELETE /api/v1/manager/channels round-trip the data through DbChannelStore (no filesystem)
       status: passed
-    - test_name: telegram_inbound_reaches_agent_and_reply_is_sent
+    - test_name: telegram_inbound_reaches_agent_and_reply_is_sent_db_seeded
       file: crates/ah-rest-server/tests/chat_telegram_roundtrip.rs
       description: End-to-end test, now seeded from the DB instead of .ah/channels.toml
       status: passed

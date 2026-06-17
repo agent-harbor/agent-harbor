@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Land the AMPA v1.1 protocol additions documented in Agent-Messaging-and-Presence-Adapters.md sections 7.1 + 8.5 in a backward-compatible way.  The v1.1 additions are the integration surface that lets adapters drive UI-automation sessions (ah browser / ah desktop) via a manifest-declared adapter_class = ui_automation, request placement against executor features advertised under the canonical catalog from Executor-Enrollment section 6.8, and route inbound/human_attention notifications through the Notification Routing subsystem.
+  :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]], [[file:Notification-Routing.md][Notification Routing]], [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
   :END:
 
   Phase E builds on the foundational work landed in Phases A-D:
@@ -412,7 +413,7 @@
       from Phase A delivers the operator's reply back to the adapter
       keyed on correlation_id.
 
-*** Verification (E.3)
+*** Verification
     - test_name: ampa_fire_and_forget_publish_lands_in_inbox_with_correct_shape
       file: crates/ah-notification-routing/tests/ampa_request_attention_integration.rs
       description: An adapter call to ampa_request_human_attention with expect_response=false publishes a Notification via the BasicNotificationRouter against a sqlite-backed store; the catch-all route delivers it to the WebUI inbox sink; the row carries NotificationKind::AmpaAttention, NotificationSource::AmpaAdapter with the install_id preserved, payload.extras.attention_kind preserved verbatim (two_factor), and the optional visual_handoff_url surfaced in extras; the parent state walks to Completed.
@@ -545,7 +546,7 @@
       the manifest type (which would force a circular dep with
       ah-ampa-manifest).
 
-*** Verification (passing — E.4)
+*** Verification
     - test_name: sdk_request_human_attention_enforces_manifest_flag
       file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
       description: Manifest with may_request_human_attention=false; call UiAdapter::request_human_attention; assert Err(SdkError::ManifestForbidsHumanAttention).  Mock router is not consulted (verified via recorded() check).

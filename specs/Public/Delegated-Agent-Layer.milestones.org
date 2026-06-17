@@ -2,6 +2,7 @@
 
 * Document
   :PROPERTIES:
+  :next_steps: Land F.4 session lifecycle and F.5 AGENTS.md/LLM bootstrap; wire F.10 ampa_adapter_installs; complete F.6 tool allowlist enforcement.
   :current_milestone: F.3
   :last_updated: 2026-06-09
   :executive_summary: Phase F implements the Delegated Agent Layer per Delegated-Agent-Layer.md.  A Delegated Agent is a constrained external-facing agent the Manager Agent has delegated a narrow mission to (marketing on Mastodon, support in Slack, scouting a Discord), running in a per-session sandbox with a curated workspace + tool allowlist + draft-approval workflow.  Phase F composes existing primitives -- AMPA installs (E.4 SDK) as network endpoints; Notification Routing (Phase A) for draft approvals via the per-delegated-agent owner_scope; Executor capability features (Phase B M8.f) for session placement; AGENTS.md + workspace model (existing AH primitive) for behavior authoring -- rather than inventing parallel mechanisms.  Phase S (Scheduled Tasks; see [[file:Scheduled-Tasks.milestones.org][Scheduled-Tasks.milestones.org]] / [[file:Scheduled-Tasks.md][Scheduled-Tasks.md]]) is a sibling track that ships in parallel with Phase F: a Scheduled Task is a time-driven trigger that can target a delegated agent's session machinery (subsuming the "wake up every hour to scan hashtags" use case) or launch a regular workspace task.  Phase F owns the event-driven inbound path (AMPA → engagement filter → session); Phase S owns the time-driven trigger path (cron / interval / RRULE → POST /api/v1/tasks).  Layered safety architecture: knowledge boundary (workspace materialization), tool boundary (allowlist), AMPA adapter boundary (per-install allowlist), output filters (PII/keys/regex), approval gate (DraftForApproval), identity boundary (cannot_impersonate), audit trail (host-owned append-only), quota + cost gates (fail closed), prompt-isolation conventions (<untrusted_input> delimiters).  Each layer composes; no single defense is sufficient alone.  The plan groups the 44 verification points in Delegated-Agent-Layer.md across 14 milestones: F.1 DB schema, F.2 REST CRUD, F.3 workspace materialization, F.4 session lifecycle, F.5 AGENTS.md + LLM bootstrap, F.6 tool allowlist enforcement, F.7 engagement filter, F.8 outbound autonomous, F.9 outbound DraftForApproval, F.10 ampa_adapter_installs wiring, F.11 output filters, F.12 self-reflection tool, F.13 rate quotas + cost budget, F.14 session expiry + re-engagement.
@@ -11,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make internet-facing agents safe by default.  Each delegated agent runs in a separate per-session sandbox with a pre-populated workspace, an explicit tool allowlist, and a configurable draft-approval workflow.  Drive behavior from AGENTS.md and curated workspace files (the same authoring skill the Manager Agent uses) rather than DB-stored system prompts.  Reuse existing AH primitives (workspace, sandbox profiles, AMPA, Notification Routing, executor capability advertisement) instead of inventing parallel mechanisms.  Provide an ergonomic REST surface the Manager Agent can drive from chat with a handful of high-level tools.  Per-thread session lifetime: every external conversation gets a fresh sandbox-bound runtime that expires; state lives in the host-owned audit log, recoverable via a self-reflection tool.
+  :related_specs: [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Notification-Routing.md][Notification Routing]], [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:Executor-Enrollment.md][Executor Enrollment]], [[file:Sandbox-Profiles.md][Sandbox Profiles]], [[file:Workspaces.md][Workspaces]]
   :END:
 
   Phase F is the constrained external-facing agent runtime that
@@ -318,6 +320,13 @@
    ~SessionReaper~ helper (parallel to Notification Routing's
    ~TtlReaper~) that hosts can spawn from their dependency-init code.
 
+*** Deliverables
+    - [x] New =crates/ah-delegated-agent-session= crate with the session resolver computing scope_key per session_scope.
+    - [x] Session creation, TTL + expiry, and sandbox-profile reference wired into the =delegated_agent_sessions= table CRUD + state machine.
+    - [x] ~SandboxProvisioner~ trait with a ~StubSandboxProvisioner~ for tests.
+    - [x] ~SessionReaper~ helper for TTL-driven teardown.
+    - [ ] REST session endpoints (read-only list/get + terminate) and per-session audit-log paging.
+
 *** Verification
     - test_name: scope_key_thread_uses_thread_id
       description: For ~session_scope = Thread~, the scope key uses the inbound thread_id and incorporates the channel_type + install_id so cross-network thread ids cannot collide.  (Spec §"Session lifecycle" step 3.)
@@ -381,11 +390,11 @@
 
     - test_name: rest_sessions_endpoints_read_only_plus_terminate
       description: GET /api/v1/delegated-agents/{id}/sessions returns active sessions; GET .../{sid} returns one; POST .../{sid}/terminate forces immediate teardown.  (Supports manager-agent operator surface.)
-      status: planned
+      status: pending
 
     - test_name: rest_sessions_audit_log_pages
       description: GET /api/v1/delegated-agents/{id}/sessions/{sid}/audit-log returns the per-session audit-log entries.  (Read path for F.12 self-reflection.)
-      status: planned
+      status: pending
 
 ** F.5: AGENTS.md materialization + LLM session bootstrap
    :PROPERTIES:
@@ -408,6 +417,12 @@
    `agent_runtime_bootstrap` audit-log row carrying the
    system_hash, returns a SessionBootstrap handle with the
    identity-scaffold env).
+
+*** Deliverables
+    - [x] ~SystemPromptAssembler~ that wraps materialized AGENTS.md content in a locked host-controlled ~SYSTEM_PROMPT_TEMPLATE~.
+    - [x] ~wrap_untrusted_input~ wrapping inbound text in <untrusted_input> delimiters.
+    - [x] ~SessionManager::bootstrap_runtime~ assembling the prompt, writing an ~agent_runtime_bootstrap~ audit-log row with the system_hash, and returning a ~SessionBootstrap~ handle with identity-scaffold env.
+    - [ ] Preset/template cloning (from-template endpoint + shipped presets) — deferred to the presets workstream.
 
 *** Verification
     - test_name: agents_md_loaded_into_system_prompt_envelope
@@ -455,6 +470,11 @@
    and records the outcome to ~delegated_agent_audit_log~ with
    ~kind="tool_call"~ (accepted) or ~kind="policy_violation"~
    (rejected).
+
+*** Deliverables
+    - [x] ~ah-delegated-agent-session::tool_gateway~ module with ~ToolGateway~, ~ToolDescription~, ~ToolNamespace~, ~ToolInvocation~, ~ToolGatewayDecision~, ~AcceptedInvocation~, and the ~AuditWriter~ / ~StoreBackedAuditWriter~ / ~TestAuditWriter~ types.
+    - [x] ~visible_tools()~ filtering the registry to the intersection of the four allowlists (network_agnostic_tools, custom_tools_per_adapter scoped to ampa_adapter_installs, external_mcp_tools, self_reflection_tool_enabled).
+    - [x] ~evaluate()~ producing a ~ToolGatewayDecision~ per invocation and recording accepted (~kind="tool_call"~) / rejected (~kind="policy_violation"~) rows to ~delegated_agent_audit_log~.
 
 *** Verification
     - test_name: tool_gateway_llm_sees_only_allowlisted_tools
@@ -611,6 +631,12 @@
    Hybrid kinds reject with =KindNotAllowedInAutonomousMode= +
    =f9_pending=true= so the F.9 milestone can flip them to the draft
    path without re-shaping the rejection contract.
+
+*** Deliverables
+    - [x] [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][crates/ah-delegated-agent-session/src/outbound.rs]] with ~OutboundDispatcher~ enforcing identity-boundary checks (~cannot_impersonate~ regex first cut) and per-install allowlist.
+    - [x] =OutboundPolicy::Autonomous= and the =Hybrid.autonomous_kinds= subset routed through =OutboundTransport= after output filters apply.
+    - [x] =StoreBackedOutboundAuditWriter= writing =outbound= and =policy_violation= rows; =StubProductionOutboundTransport= holding the F.10 wiring slot.
+    - [x] =DraftForApproval= / non-autonomous Hybrid kinds rejected with =KindNotAllowedInAutonomousMode= + =f9_pending=true= as a stable contract for F.9.
 
 *** Verification
     - test_name: autonomous_outbound_proceeds_to_send
@@ -818,6 +844,11 @@
    =no_matching_executor_surfaces_to_operator=,
    =outbound_via_ampa_install_real_send=) stay =pending= until
    those wirings land per the milestone discipline.
+
+*** Deliverables
+    - [x] =ProductionOutboundTransport= surface in =ah-delegated-agent-session::outbound= with =InstallResolver=, =InstallEndpoint::{ApiNative, UiAutomation}=, and the =ApiNativeSender= / =UiAutomationSender= traits (plus test + production-stub impls).
+    - [x] Send-on-approve completion: =OutboundDispatcher::send_for_draft= invoked from the F.9 REST approve / edit-then-send handlers, marking =delegated_agent_pending_drafts= with =sent_at= + =platform_message_id= + =adapter_extras= via migration =20260610000005_delegated_agent_drafts_sent= and recording the =outbound= audit row.
+    - [ ] Per-channel-type =ApiNativeSender= wiring and the UI-automation branch (Electron host) — deferred follow-on (Phase G/H/J); stubs surface the documented deferred error and REST returns =202 Accepted= with =send_status: deferred=.
 
 *** Verification
     - test_name: ampa_install_placement_selects_right_executor
@@ -1083,7 +1114,7 @@
 
 ** F.13: Rate quotas + cost budget
    :PROPERTIES:
-   :status: partial
+   :status: partially_completed
    :completed: 2026-06-11
    :depends_on: F.8, F.9
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" item 8]]
@@ -1155,7 +1186,7 @@
       description: =InMemoryQuotaStore::with_storage_error= returns =QuotaError::Storage= on every read; =QuotaGate::check_inbound= surfaces the error rather than =QuotaDecision::Allow= -- FAIL CLOSED.  Proven by =cost_budget_check_fails_closed_on_storage_error= (integration: =quota_gate_integration=) and the unit-test pair =fails_closed_on_storage_error_{inbound,outbound}= in =quota_gate::tests=.
       status: passing
 
-    - test_name: engagement_filter_rate_limit_fails_closed
+    - test_name: quota_gate_inbound_rate_limit_fails_closed
       description: =EngagementGateway::accept= with an attached QuotaGate consults =check_inbound= after the F.7 filter chain returns =Accept=; an agent with =rate_inbound_per_hour=1= rejects the second inbound with =EngagementRejectReason::QuotaExceeded { reason: InboundHourlyExceeded }= and writes an =engagement_reject= audit row.  Closes the F.7 pending entry; cross-ref the F.7 verification list.  (Spec verification point 16.)  Proven by =engagement_filter_rate_limit_fails_closed= (integration: =quota_gate_integration=).
       status: passing
 

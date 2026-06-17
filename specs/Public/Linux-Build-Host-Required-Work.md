@@ -411,6 +411,32 @@ AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli   # exits 0
 
 on a Linux CI runner with the standard nestedvirt budget.
 
+> **SC29 live-run status (2026-06-17, Linux host).** Full-suite run:
+> 1610 tests, 1563 passed, 7 skipped, **47 failed**. Categorized:
+> - **Migration class (fixed):** the in-process / spawned daemon opened
+>   the user-wide `~/.local/state/agent-harbor/<worktree>/state.db`,
+>   which on a dev box carries a migration modified after it was applied
+>   → daemon aborts at startup. A fresh DB (clean CI box, or backing up
+>   the dev DB) eliminates this. The durable per-test fix is `AH_HOME`
+>   isolation (shipped for `daemon_lifecycle`).
+> - **Parallelism class (fixed):** ~21 daemon/enrollment/ACP tests pass
+>   solo / under `-j1` but flaked under full-workspace parallelism (many
+>   concurrent daemon spawns starve the PID-file write). Fixed by the
+>   `daemon-spawn-heavy` nextest test-group (max-threads=2) +
+>   `daemon_lifecycle` 10s waits → that suite cluster went 27→0 in the
+>   affected-suite run.
+> - **Host-config requirement (not a test bug):** the 14
+>   `sandbox_workspace_agentfs_linux` tests request `--fs-provider
+>   agentfs-fuse`, which needs `user_allow_other` in `/etc/fuse.conf`
+>   (NixOS: `programs.fuse.userAllowOther = true;`). They fail closed
+>   with that remediation message until the host enables it.
+> - **Intentional (out of scope):** the 12 `sandbox_path_classes` cells
+>   are SC22's pinned-to-fail implementation tasks (AF 5.1).
+> - **Pre-existing genuine (fail even solo, untouched):** `acp_models_merge`
+>   (the external `opencode-local` ACP agent exits before readiness) and
+>   3 QUIC-enrollment timing tests (`enrollment_daemon_reconnect`,
+>   `enrollment_pool_multiplexer`).
+
 ## 9. SC31 — In-VM AgentFS live verification
 
 **Status on macOS dev host (2026-06-16).** All SC31 work landed and

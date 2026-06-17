@@ -259,7 +259,7 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .expect("crate must live under <repo>/crates/ah-status-lint")
+        .expect("crate must live under <repo>/crates/ah-cli")
         .to_path_buf()
 }
 

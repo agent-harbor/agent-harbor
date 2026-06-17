@@ -33,7 +33,7 @@ status_json="$(INCUS_PROJECT="$PROJECT" incus exec ah-host -- \
   "$AH_BIN" codex \
   --sandbox-type devcontainer \
   --vm-orchestrator devcontainer \
-  --prompt "say hello and exit" \
+  "say hello and exit" \
   --output-format json 2>&1)" || true
 
 scenario_assert_status_agent_exited "$status_json"

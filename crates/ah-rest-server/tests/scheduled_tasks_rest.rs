@@ -29,6 +29,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ah_delegated_agent_session::AUDIT_LOG_REAP_TASK_ID;
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, ScheduleSpec, ScheduleTrigger,
     ScheduledTask, ScheduledTaskSpec, ScheduledTaskStatus,
@@ -41,6 +42,24 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Return the list `items` excluding the built-in system-managed task.
+///
+/// The REST server seeds a `system.audit_log_reap.daily` scheduled task
+/// under the default tenant at startup (Scheduled-Tasks spec F.13;
+/// `ensure_audit_log_reap_seeded`, idempotent via the fixed id
+/// `system-audit-log-reap-daily`). These tests assert on the user-created
+/// rows under the default tenant, so the system row must be filtered out
+/// before counting or indexing — otherwise every default-tenant list is
+/// off by one.
+fn user_items(body: &Value) -> Vec<&Value> {
+    body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["id"].as_str() != Some(AUDIT_LOG_REAP_TASK_ID))
+        .collect()
+}
 
 fn fresh_db_path() -> String {
     let pid = std::process::id();
@@ -166,7 +185,7 @@ async fn scheduled_task_crud_round_trip() {
     let resp = http.get(&base).send().await.unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
-    let items = body["items"].as_array().expect("items");
+    let items = user_items(&body);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"].as_str(), Some(id.as_str()));
 
@@ -183,12 +202,12 @@ async fn scheduled_task_crud_round_trip() {
     // Default LIST hides Disabled rows.
     let resp = http.get(&base).send().await.unwrap();
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["items"].as_array().unwrap().len(), 0);
+    assert_eq!(user_items(&body).len(), 0);
 
     // ?include_disabled=true surfaces it.
     let resp = http.get(format!("{base}?include_disabled=true")).send().await.unwrap();
     let body: Value = resp.json().await.unwrap();
-    let items = body["items"].as_array().expect("items");
+    let items = user_items(&body);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"].as_str(), Some(id.as_str()));
     assert_eq!(items[0]["status"].as_str(), Some("Disabled"));
@@ -281,7 +300,7 @@ async fn tenant_isolation_on_rest() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
-    let items = body["items"].as_array().expect("items");
+    let items = user_items(&body);
     assert_eq!(
         items.len(),
         1,
@@ -500,21 +519,22 @@ async fn list_paused_filter_works() {
     // ?paused=true → only the paused row.
     let resp = http.get(format!("{base}?paused=true")).send().await.unwrap();
     let body: Value = resp.json().await.unwrap();
-    let items = body["items"].as_array().unwrap();
+    let items = user_items(&body);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["name"].as_str(), Some("paused-row"));
 
-    // ?paused=false → only the non-paused row.
+    // ?paused=false → only the non-paused row (the system audit-log-reap
+    // task is also non-paused, so filter it out before counting).
     let resp = http.get(format!("{base}?paused=false")).send().await.unwrap();
     let body: Value = resp.json().await.unwrap();
-    let items = body["items"].as_array().unwrap();
+    let items = user_items(&body);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["name"].as_str(), Some("enabled-row"));
 
-    // No filter → both rows.
+    // No filter → both user rows.
     let resp = http.get(&base).send().await.unwrap();
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(user_items(&body).len(), 2);
 }
 
 // ---------------------------------------------------------------------------

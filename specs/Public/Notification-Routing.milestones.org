@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Stand up the Notification Routing subsystem — a DB+REST-managed configuration layer over the existing CommunicationChannel/ChannelRouter, adding a persistent inbox, typed response state machine, pluggable Sink trait, and presence-aware routing. The implementation lands in seven small milestones (A.1 to A.7) each independently testable.
+  :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
 
   All milestones use the in-process AH binary (no external services required for A.1-A.4); A.5 reuses the Email-Channel's Mailpit fixture; A.7 webhook tests use wiremock and SMS tests stub the provider. Tests run under cargo nextest. The crate uses sqlx with sqlite for storage.

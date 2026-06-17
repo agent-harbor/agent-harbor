@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate their Linear workspace with the Manager Agent. The agent responds to Linear issue mentions and assignments via Linear's native AgentSessionEvent / AppUserNotification system — no string-scanning required — and replies as a first-class agent user in the issue's comment thread.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
 
   Linear is the **third issue-tracker adapter** and the cleanest fit

@@ -121,7 +121,6 @@ CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
 CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 CARGO_BUILD_AH_CLI := "-p ah-cli"
-CARGO_BUILD_AH_STATUS_LINT := "-p ah-status-lint"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
@@ -149,7 +148,6 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
-  CARGO_BUILD_AH_STATUS_LINT + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
@@ -175,7 +173,6 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
   CARGO_BUILD_AH_CLI + " " + \
-  CARGO_BUILD_AH_STATUS_LINT + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
@@ -1590,9 +1587,9 @@ test-fs-snapshots-unit:
 lint-specs:
     scripts/lint-specs.sh
 
-# Lint all milestone files (with full test and path verification)
+# Lint all milestone files (with test-name verification enabled)
 lint-milestone-files:
-    cargo run -p ah-milestone-lint -- --all specs/
+    cargo run -q -p ah-cli --bin ah -- lint --check-tests specs/Public
 
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:

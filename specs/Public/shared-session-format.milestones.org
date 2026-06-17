@@ -1,10 +1,12 @@
-#+TITLE: Shared Session Format — AHR as Universal Session Store
-#+PROPERTY: next_steps Wire AHR reader to session CLI commands, full resume verification with real agents
-#+PROPERTY: last_updated 2026-04-28
-#+PROPERTY: current_milestone M6
-#+PROPERTY: executive_summary All milestones implemented: M0 scenarios+tests, M1 event model extended, M2 session writers verified, M3 resume infrastructure, M3b LLM capture, M4 sub-agent tracking, M5 mitmproxy parser, M6 CLI stubs. Remaining: AHR reader wiring, full real-agent resume verification.
+#+TITLE: Shared Session Format — AHR as Universal Session Store Milestones
 
 * Document
+:PROPERTIES:
+:next_steps: Wire AHR reader to session CLI commands, full resume verification with real agents
+:last_updated: 2026-04-28
+:current_milestone: M6
+:executive_summary: All milestones implemented: M0 scenarios+tests, M1 event model extended, M2 session writers verified, M3 resume infrastructure, M3b LLM capture, M4 sub-agent tracking, M5 mitmproxy parser, M6 CLI stubs. Remaining: AHR reader wiring, full real-agent resume verification.
+:END:
 
 AHR files currently record PTY output, terminal resize events, and filesystem
 snapshots. This initiative extends AHR to become the universal session store

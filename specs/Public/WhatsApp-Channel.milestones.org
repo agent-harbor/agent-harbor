@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let any Agent Harbor tenant integrate a WhatsApp Business mailbox with the Manager Agent.  End users send a WhatsApp message to the tenant's WhatsApp Business phone number; the agent replies via the WhatsApp Cloud API.  Per-user bindings established via signed-token onboarding flow (the user texts the token to the bot's number).
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
   WhatsApp is the **seventh conversational-channel adapter** and

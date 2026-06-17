@@ -1,0 +1,23 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPathPattern": "(/v1)?/servers"
+  },
+  "response": {
+    "status": 201,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": {
+      "server": {
+        "id": 4711,
+        "name": "ah-mock",
+        "status": "initializing",
+        "public_net": {
+          "ipv4": { "ip": "203.0.113.10", "blocked": false }
+        }
+      },
+      "action": { "id": 1, "command": "create_server", "status": "running" },
+      "root_password": null
+    }
+  }
+}

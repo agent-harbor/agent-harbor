@@ -1,11 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Lint rules for status files.
+//! Lint rules for milestone files.
 //!
-//! This module implements the validation rules specified in `specs/Public/Status-Files.md`.
+//! This module implements the validation rules specified in
+//! `specs/Public/Milestones-Files.md` (also applied to legacy `.status.org`
+//! and `.plan.org` files).
 
-use crate::parser::{StatusFile, VerificationEntry};
+use super::parser::{StatusFile, VerificationEntry};
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
@@ -106,9 +108,15 @@ fn check_title(file: &StatusFile, result: &mut LintResult) {
     if file.title.is_none() {
         result.error("Missing #+TITLE", Some(1));
     } else if let Some(ref title) = file.title {
-        if !title.ends_with("Status") {
+        // `.milestones.org` titles end with "Milestones", `.plan.org` with
+        // "Plan", legacy `.status.org` with "Status". Accept any of them.
+        let ok = ["Milestones", "Plan", "Status"].iter().any(|s| title.ends_with(s));
+        if !ok {
             result.warning(
-                format!("Title '{}' should end with 'Status'", title),
+                format!(
+                    "Title '{}' should end with 'Milestones', 'Plan', or 'Status'",
+                    title
+                ),
                 file.title_line,
             );
         }
@@ -164,13 +172,18 @@ fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
             }
         }
 
-        // Validate current_milestone format
+        // Validate current_milestone format. Accepts phase-letter milestone
+        // IDs (M0, F.13, S.2, A.1, E.4, M0b) with an optional workflow prefix
+        // such as `IP-M1`.
         if let Some(prop) = doc.properties.get("current_milestone") {
-            let milestone_re = Regex::new(r"^M\d+$").unwrap();
-            if !milestone_re.is_match(&prop.value) {
+            // Only the leading token is significant; a trailing annotation
+            // such as "M7 (completed)" is allowed.
+            let token = prop.value.split_whitespace().next().unwrap_or("");
+            let milestone_re = Regex::new(r"^([A-Z]+-)?[A-Z]+\.?\d+[a-z]?$").unwrap();
+            if !milestone_re.is_match(token) {
                 result.error(
                     format!(
-                        "Invalid milestone format '{}', expected M0, M1, M2, etc.",
+                        "Invalid milestone format '{}', expected an ID like M0, F.13, S.2, or IP-M1",
                         prop.value
                     ),
                     Some(prop.line),
@@ -204,14 +217,16 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
         None => return,
     };
 
-    let milestone_re = Regex::new(r"^M\d+:\s*.+$").unwrap();
+    // Accepts phase-letter milestone IDs with an optional workflow prefix:
+    // `M0:`, `F.13:`, `S.2:`, `A.1:`, `E.4:`, `M0b:`, `IP-M1:`, etc.
+    let milestone_re = Regex::new(r"^([A-Z]+-)?[A-Z]+\.?\d+[a-z]?:\s*.+$").unwrap();
 
     for milestone in &milestones.subsections {
         // Check milestone title format
         if !milestone_re.is_match(&milestone.title) {
             result.warning(
                 format!(
-                    "Milestone title '{}' should match 'M<N>: <Name>' format",
+                    "Milestone title '{}' should match an ID like 'M0: <Name>' or 'F.13: <Name>'",
                     milestone.title
                 ),
                 Some(milestone.line),
@@ -225,12 +240,16 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
                 Some(milestone.line),
             );
         } else if let Some(prop) = milestone.properties.get("status") {
+            // Canonical milestone statuses plus the accepted `done` alias
+            // (≡ completed). Truly ad-hoc values are rejected so files get
+            // normalized to the canonical vocabulary.
             let valid_statuses = [
                 "planned",
                 "in_progress",
                 "partially_completed",
                 "completed",
                 "blocked",
+                "done",
             ];
             if !valid_statuses.contains(&prop.value.as_str()) {
                 result.error(
@@ -261,17 +280,34 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             }
         }
 
-        // Check for disallowed subsections
-        let allowed_subsections = [
+        // Check for disallowed subsections. The spec's core set plus the
+        // additional sections in established use across milestone files
+        // (Goal/Current Reality framing, scope notes, references, etc.).
+        // Matched by prefix so parenthetical qualifiers are accepted
+        // (e.g. "Verification (E.3)", "Out of scope (later milestones)",
+        // "Deferred work (closed by S.4 follow-on)").
+        let allowed_subsection_prefixes = [
             "Deliverables",
             "Verification",
             "Implementation Details",
             "Implementation Notes",
             "Key Source Files",
             "Outstanding Tasks",
+            "Goal",
+            "Current Reality",
+            "Out of scope",
+            "References",
+            "Notes",
+            "Follow-up Tasks",
+            "Deferred work",
+            "Deferred",
+            "Deviations",
+            "Manual steps required",
+            "Supplementary verification",
         ];
         for subsection in &milestone.subsections {
-            if !allowed_subsections.contains(&subsection.title.as_str()) {
+            let title = subsection.title.as_str();
+            if !allowed_subsection_prefixes.iter().any(|p| title.starts_with(p)) {
                 result.warning(
                     format!(
                         "Unexpected subsection '{}' in milestone '{}'",
@@ -336,6 +372,24 @@ fn is_command_style_test(test_name: &str) -> bool {
     }
 
     false
+}
+
+/// Extract the significant leading token from a verification `status:`
+/// value, stripping a trailing annotation (e.g. `passed 2026-05-23; 13397
+/// passed, 0 failed` → `passed`).
+fn verification_status_token(raw: &str) -> &str {
+    raw.split_whitespace().next().unwrap_or("").trim_end_matches([',', ';', ':'])
+}
+
+/// Accepted verification status verbs (hybrid vocabulary): the spec's
+/// canonical `pending`/`passing`/`failing` plus the past-tense aliases
+/// `passed`≡passing and `failed`≡failing, and `completed`/`done`≡passing
+/// which appear throughout the existing milestone files.
+fn is_valid_verification_status(token: &str) -> bool {
+    matches!(
+        token,
+        "pending" | "passing" | "passed" | "failing" | "failed" | "completed" | "done"
+    )
 }
 
 fn check_verification_entries(
@@ -434,27 +488,38 @@ fn check_verification_entry(
         }
     };
 
-    // Validate status value
-    let valid_statuses = ["pending", "passing", "failing"];
-    if !valid_statuses.contains(&status.as_str()) {
+    // Validate status value. Only the leading whitespace-delimited token is
+    // significant; trailing text (a date, "; N passed, M failed" counts) is
+    // an allowed human annotation captured alongside the verb.
+    let status_token = verification_status_token(status);
+    if !is_valid_verification_status(status_token) {
         result.error(
             format!(
-                "Invalid status '{}' for test '{}', must be one of: {}",
-                status,
-                test_name,
-                valid_statuses.join(", ")
+                "Invalid status '{}' for test '{}', leading verb must be one of: \
+                 pending, passing/passed, failing/failed, completed, done",
+                status, test_name,
             ),
             Some(entry.start_line),
         );
     }
 
-    // For passing/failing tests with unit test names, file is required.
-    // Command-style tests don't need a file property since they're invoked directly.
-    if (status == "passing" || status == "failing") && entry.file.is_none() && !is_command {
+    // For non-pending tests with unit test names, a `file` is required so the
+    // test can be located. This is only enforced when test existence is being
+    // checked (`ah lint` without --skip-test-check); the fast pre-commit hook
+    // runs with --skip-test-check and validates structure/vocabulary only.
+    // Command-style tests don't need a file property since they're invoked
+    // directly.
+    let is_pending = status_token == "pending";
+    if check_tests
+        && !is_pending
+        && is_valid_verification_status(status_token)
+        && entry.file.is_none()
+        && !is_command
+    {
         result.error(
             format!(
-                "Test '{}' has status '{}' but no 'file' property - file is required for unit tests",
-                test_name, status
+                "Test '{}' has status '{}' but no 'file' property - file is required for non-pending unit tests",
+                test_name, status_token
             ),
             Some(entry.start_line),
         );
@@ -469,7 +534,7 @@ fn check_verification_entry(
                     format!("File '{}' does not exist", file_path),
                     Some(entry.start_line),
                 );
-            } else if status != "pending" {
+            } else if !is_pending {
                 // Only check test existence for non-pending tests
                 // For pending tests, the test may not exist yet
                 if let Err(e) = verify_test_exists(&full_path, test_name) {
@@ -552,13 +617,18 @@ fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Optio
 
 #[cfg(test)]
 mod tests {
+    use super::super::parser::StatusFile;
     use super::*;
-    use crate::parser::StatusFile;
     use std::path::PathBuf;
 
     fn lint_content(content: &str) -> LintResult {
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
         lint(&file, &PathBuf::from("test.status.org"), false, false)
+    }
+
+    fn lint_content_with_tests(content: &str) -> LintResult {
+        let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
+        lint(&file, &PathBuf::from("test.status.org"), true, false)
     }
 
     /// Verifies that linter reports missing #+TITLE error.
@@ -684,7 +754,7 @@ mod tests {
 
 ** M0: Test
    :PROPERTIES:
-   :status: done
+   :status: bogus
    :END:
 
 *** Deliverables
@@ -725,12 +795,12 @@ mod tests {
       description: Tests something
       status: passing
 "#;
-        let result = lint_content(content);
+        let result = lint_content_with_tests(content);
         assert!(
             result
                 .errors
                 .iter()
-                .any(|e| e.message.contains("file is required for unit tests"))
+                .any(|e| e.message.contains("file is required for non-pending unit tests"))
         );
     }
 

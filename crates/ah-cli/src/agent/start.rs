@@ -4871,7 +4871,17 @@ impl AgentStartArgs {
             // is in the per-adapter `CloudCredentials` impl.
             "aws-ec2" => {
                 use ah_cloud_vm::aws::AwsEc2Orchestrator;
-                let orch = AwsEc2Orchestrator::from_default_chain().map_err(|e| {
+                // `AWS_EC2_ENDPOINT` points the adapter at a mock EC2
+                // server (Moto in the SC15 mock-cloud lane); unset in
+                // production, where the regional endpoint is computed
+                // from the resolved credentials' region.
+                let orch = match std::env::var("AWS_EC2_ENDPOINT") {
+                    Ok(ep) if !ep.is_empty() => {
+                        AwsEc2Orchestrator::from_default_chain_with_endpoint(ep)
+                    }
+                    _ => AwsEc2Orchestrator::from_default_chain(),
+                }
+                .map_err(|e| {
                     anyhow::anyhow!(
                         "AWS EC2 orchestrator failed to initialize: {}. \
                          Set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION \
@@ -4882,7 +4892,7 @@ impl AgentStartArgs {
                 Ok(Box::new(orch))
             }
             "gcp-compute" => {
-                use ah_cloud_vm::gcp::GcpComputeOrchestrator;
+                use ah_cloud_vm::gcp::{GcpComputeConfig, GcpComputeOrchestrator};
                 let project = std::env::var("GOOGLE_CLOUD_PROJECT")
                     .or_else(|_| std::env::var("GCP_PROJECT"))
                     .map_err(|_| {
@@ -4892,9 +4902,14 @@ impl AgentStartArgs {
                     })?;
                 let zone =
                     std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
-                Ok(Box::new(GcpComputeOrchestrator::from_project_zone(
-                    project, zone,
-                )))
+                let mut cfg = GcpComputeConfig::new(project, zone);
+                // `GCP_COMPUTE_ENDPOINT` points the adapter at a mock
+                // Compute endpoint (wiremock in the SC15 mock-cloud lane).
+                cfg.endpoint_override =
+                    std::env::var("GCP_COMPUTE_ENDPOINT").ok().filter(|s| !s.is_empty());
+                let orch = GcpComputeOrchestrator::new(cfg)
+                    .map_err(|e| anyhow::anyhow!("GCP Compute orchestrator: {e}"))?;
+                Ok(Box::new(orch))
             }
             "azure-vm" => {
                 use ah_cloud_vm::azure::{AzureVmConfig, AzureVmOrchestrator};
@@ -4906,6 +4921,10 @@ impl AgentStartArgs {
                 let loc = std::env::var("AZURE_LOCATION").unwrap_or_else(|_| "eastus".to_string());
                 let mut cfg = AzureVmConfig::new(sub, rg, loc);
                 cfg.bearer_token = std::env::var("AZURE_ACCESS_TOKEN").ok();
+                // `AZURE_ENDPOINT` points the adapter at a mock ARM
+                // endpoint (mock-service-host in the SC15 mock-cloud lane).
+                cfg.endpoint_override =
+                    std::env::var("AZURE_ENDPOINT").ok().filter(|s| !s.is_empty());
                 let orch = AzureVmOrchestrator::new(cfg).map_err(|e| anyhow::anyhow!(e))?;
                 Ok(Box::new(orch))
             }
@@ -4915,7 +4934,15 @@ impl AgentStartArgs {
                     anyhow::anyhow!("Hetzner Cloud orchestrator requires HCLOUD_TOKEN")
                 })?;
                 let loc = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
-                Ok(Box::new(HetznerCloudOrchestrator::new(tok, loc)))
+                // `HCLOUD_ENDPOINT` points the adapter at a mock Hetzner
+                // API (wiremock in the SC15 mock-cloud lane).
+                let orch = match std::env::var("HCLOUD_ENDPOINT") {
+                    Ok(ep) if !ep.is_empty() => {
+                        HetznerCloudOrchestrator::with_endpoint(tok, loc, ep)
+                    }
+                    _ => HetznerCloudOrchestrator::new(tok, loc),
+                };
+                Ok(Box::new(orch))
             }
             "digitalocean" => {
                 use ah_cloud_vm::digitalocean::DigitalOceanOrchestrator;
@@ -4927,7 +4954,15 @@ impl AgentStartArgs {
                         )
                     })?;
                 let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
-                Ok(Box::new(DigitalOceanOrchestrator::new(tok, region)))
+                // `DO_ENDPOINT` points the adapter at a mock DigitalOcean
+                // API (wiremock in the SC15 mock-cloud lane).
+                let orch = match std::env::var("DO_ENDPOINT") {
+                    Ok(ep) if !ep.is_empty() => {
+                        DigitalOceanOrchestrator::with_endpoint(tok, region, ep)
+                    }
+                    _ => DigitalOceanOrchestrator::new(tok, region),
+                };
+                Ok(Box::new(orch))
             }
             "oci-compute" => {
                 use ah_cloud_vm::oci::OciComputeOrchestrator;
@@ -4938,11 +4973,15 @@ impl AgentStartArgs {
                 })?;
                 let region =
                     std::env::var("OCI_REGION").unwrap_or_else(|_| "us-ashburn-1".to_string());
-                Ok(Box::new(OciComputeOrchestrator::new(
-                    tenancy,
-                    compartment,
-                    region,
-                )))
+                // `OCI_ENDPOINT` points the adapter at a mock OCI IaaS
+                // API (wiremock in the SC15 mock-cloud lane).
+                let orch = match std::env::var("OCI_ENDPOINT") {
+                    Ok(ep) if !ep.is_empty() => {
+                        OciComputeOrchestrator::with_endpoint(tenancy, compartment, region, ep)
+                    }
+                    _ => OciComputeOrchestrator::new(tenancy, compartment, region),
+                };
+                Ok(Box::new(orch))
             }
             "ovh-cloud" => {
                 use ah_cloud_vm::ovh::OvhCloudOrchestrator;
@@ -4957,12 +4996,18 @@ impl AgentStartArgs {
                 let project = std::env::var("OVH_PROJECT_ID")
                     .map_err(|_| anyhow::anyhow!("OVH orchestrator requires OVH_PROJECT_ID"))?;
                 let region = std::env::var("OVH_REGION").unwrap_or_else(|_| "GRA".to_string());
-                Ok(Box::new(OvhCloudOrchestrator::new(
-                    appkey, appsecret, consumer, project, region,
-                )))
+                // `OVH_ENDPOINT` points the adapter at a mock OVH API
+                // (wiremock in the SC15 mock-cloud lane).
+                let orch = match std::env::var("OVH_ENDPOINT") {
+                    Ok(ep) if !ep.is_empty() => OvhCloudOrchestrator::with_endpoint(
+                        appkey, appsecret, consumer, project, region, ep,
+                    ),
+                    _ => OvhCloudOrchestrator::new(appkey, appsecret, consumer, project, region),
+                };
+                Ok(Box::new(orch))
             }
             "openstack" => {
-                use ah_cloud_vm::openstack::OpenStackOrchestrator;
+                use ah_cloud_vm::openstack::{OpenStackConfig, OpenStackOrchestrator};
                 let auth_url = std::env::var("OS_AUTH_URL")
                     .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_AUTH_URL"))?;
                 let project = std::env::var("OS_PROJECT_NAME").map_err(|_| {
@@ -4974,9 +5019,13 @@ impl AgentStartArgs {
                     .map_err(|_| anyhow::anyhow!("OpenStack orchestrator requires OS_PASSWORD"))?;
                 let region =
                     std::env::var("OS_REGION_NAME").unwrap_or_else(|_| "RegionOne".to_string());
-                Ok(Box::new(OpenStackOrchestrator::from_keystone(
-                    auth_url, project, username, password, region,
-                )))
+                let mut cfg = OpenStackConfig::new(auth_url, project, username, password, region);
+                // `OS_AUTH_URL` already points Keystone at the mock
+                // (Mimic in the SC15 mock-cloud lane); `OS_NOVA_ENDPOINT`
+                // optionally bypasses the catalog and pins Nova directly.
+                cfg.nova_endpoint_override =
+                    std::env::var("OS_NOVA_ENDPOINT").ok().filter(|s| !s.is_empty());
+                Ok(Box::new(OpenStackOrchestrator::new(cfg)))
             }
             // SC14 — Kubernetes + Nomad adapters.
             "kube-pod" => {

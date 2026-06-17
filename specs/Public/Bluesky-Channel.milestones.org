@@ -12,6 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Ship Bluesky as the second UI-automation pilot. Pattern reuse from Mastodon is high; the deliverables list is roughly half the length because the SDK is proven. Validates the SDK against a second web-platform and confirms the marketing-agent recipe generalizes.
+  :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA v1.1]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]], [[file:Mastodon-Channel.milestones.org][Mastodon-Channel.milestones.org]] (sibling pattern)
   :END:
 
   Bluesky differs from Mastodon in:

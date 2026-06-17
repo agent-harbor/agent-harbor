@@ -126,29 +126,37 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 ### Milestone Properties
 
-| Property             | Required | Description                                                                                    |
-| -------------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`                |
-| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies) |
-| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green         |
+| Property             | Required | Description                                                                                                                       |
+| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted) |
+| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                    |
+| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                            |
 
 #### Dependency Validation Rules
 
 1. Every ID in `:depends_on:` MUST refer to an earlier milestone in the same file.
 2. A milestone MUST NOT be marked `in_progress` until all `:depends_on:` milestones are `completed`.
 3. `:external_prereqs:` entries MUST be mentioned in the `Introduction/:related_specs:` property.
-4. The linter verifies these constraints and reports violations as errors.
+4. These constraints are authoring requirements; cross-milestone dependency validation is not yet enforced by the linter (planned follow-up).
+
+### Milestone ID Format
+
+Milestone headings and the `:current_milestone:` property use a phase-letter ID:
+one or more uppercase letters, an optional `.`, digits, and an optional lowercase
+suffix — e.g. `M0`, `M0b`, `F.13`, `S.2`, `A.1`, `E.4`. An optional workflow prefix
+such as `IP-` is also accepted (e.g. `IP-M1`). The `:current_milestone:` value may
+carry a trailing annotation after the ID (e.g. `M7 (completed)`).
 
 ### Verification Entry Properties
 
 Each verification entry MUST have:
 
-| Property      | Required    | Description                                                                                                                                           |
-| ------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test_name`   | Yes         | Test function name (must exist in `file` when status is not `pending`)                                                                                |
-| `file`        | Conditional | Path to file containing the test. **Required** when `status` is `passing` or `failing`. Optional when `status` is `pending` (test may not exist yet). |
-| `description` | Yes         | Human-readable description of what is verified                                                                                                        |
-| `status`      | Yes         | One of: `pending`, `passing`, `failing`                                                                                                               |
+| Property      | Required    | Description                                                                                                                                                                                                                                                                                                                   |
+| ------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_name`   | Yes         | Test function name (must exist in `file` when status is not `pending`)                                                                                                                                                                                                                                                        |
+| `file`        | Conditional | Path to file containing the test. **Required** when `status` is non-`pending` _and_ test-existence checking is enabled (`ah lint` without `--skip-test-check`); the fast pre-commit hook runs with `--skip-test-check` and validates structure/vocabulary only. Optional when `status` is `pending` (test may not exist yet). |
+| `description` | Yes         | Human-readable description of what is verified                                                                                                                                                                                                                                                                                |
+| `status`      | Yes         | Leading token must be one of `pending`, `passing`, `failing`. The past-tense aliases `passed` ≡ `passing` and `failed` ≡ `failing`, and `completed`/`done` ≡ `passing`, are also accepted. A trailing annotation after the verb (e.g. `passed 2026-05-23; 13397 passed, 0 failed`) is allowed and ignored by the linter.      |
 
 ## Test Name Requirements
 
@@ -320,6 +328,12 @@ The linter enforces that **only these sections** are present:
 - `*** Key Source Files` (optional, required when milestone has implementation)
 - `*** Outstanding Tasks` (optional)
 
+The following additional subsections are also permitted (matched by title
+prefix, so parenthetical qualifiers like `Verification (E.3)` or
+`Out of scope (later milestones)` are accepted): `Goal`, `Current Reality`,
+`Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`,
+`Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`.
+
 **Prohibited sections** (will cause linter failure):
 
 - `Overview` (use Introduction instead)
@@ -327,7 +341,6 @@ The linter enforces that **only these sections** are present:
 - `Timeline` (we don't estimate timelines)
 - `Dependencies` (document in Introduction's related_specs)
 - `Future Work` (use Outstanding Tasks or new milestones)
-- Any custom/ad-hoc sections
 
 ## Milestone File Linter
 
