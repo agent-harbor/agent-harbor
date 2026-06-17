@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Host-process cloud-adapter mock harness.
+#
+# Verifies that every SC13 cloud adapter emits the correct create-VM
+# request and carries the BI1 bootstrap blob, by driving `ah <agent>
+# --sandbox vm --vm-orchestrator <cloud>` against mock cloud APIs that
+# run as plain host processes (Moto for AWS EC2; wiremock for the rest).
+# No Incus / NixOS images are involved — that apparatus is reserved for
+# the SC15 harness, which exercises real substrates (k3s, Nomad,
+# OpenStack-real) that run actual agent sessions.
+#
+# Usage:
+#   tests/mock-cloud/run.sh             # all clouds
+#   tests/mock-cloud/run.sh aws gcp     # selected clouds
+#   tests/mock-cloud/run.sh --list
+#
+# Env:
+#   AH_BIN   path to the `ah` binary (default: nix build .#agent-harbor-cli,
+#            falling back to a pre-built ./target/{debug,release}/ah).
+#   MOCK_HOST  interface the mocks bind/are dialed on (default 127.0.0.1).
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+MOCK_HOST="${MOCK_HOST:-127.0.0.1}"
+
+log() { printf '[mock-cloud] %s\n' "$*" >&2; }
+fail() { printf '[mock-cloud:FAIL] %s\n' "$*" >&2; exit 1; }
+
+# cloud -> port (aws is Moto; the rest are wiremock).
+PORT_aws=4566 PORT_gcp=4567 PORT_azure=4568 PORT_oci=4569
+PORT_hetzner=4570 PORT_digitalocean=4571 PORT_ovh=4572 PORT_openstack=4573
+WIREMOCK_CLOUDS="gcp azure oci hetzner digitalocean ovh openstack"
+ALL_CLOUDS="aws $WIREMOCK_CLOUDS"
+
+list_scenarios() { for c in $ALL_CLOUDS; do echo "$c"; done; }
+
+resolve_ah_bin() {
+  if [ -n "${AH_BIN:-}" ]; then echo "$AH_BIN"; return; fi
+  for cand in "$REPO/target/debug/ah" "$REPO/target/release/ah"; do
+    if [ -x "$cand" ]; then
+      log "AH_BIN unset; using pre-built $cand" >&2
+      echo "$cand"; return
+    fi
+  done
+  log "building ah via nix (.#agent-harbor-cli)..." >&2
+  echo "$(nix build "$REPO#agent-harbor-cli" --no-link --print-out-paths)/bin/ah"
+}
+
+PIDS=()
+WORKDIR=""
+cleanup() {
+  for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  [ -n "$WORKDIR" ] && rm -rf "$WORKDIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+wait_port() { # host port timeout_s
+  local h="$1" p="$2" t="${3:-30}"
+  for _ in $(seq 1 "$t"); do
+    if curl -s -o /dev/null "http://$h:$p/__admin/mappings" 2>/dev/null \
+      || curl -s -o /dev/null "http://$h:$p/" 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+start_mocks() {
+  log "building mock tools (nix-build mocks.nix)..."
+  local tools
+  tools="$(nix-build --no-out-link "$HERE/mocks.nix")" || fail "could not build mock tools"
+  # Reuse the mock env's python (stdlib only) for the PTY launcher.
+  export PTY_PYTHON="$tools/bin/moto-python"
+  WORKDIR="$(mktemp -d)"
+
+  # Moto (AWS EC2) on :$PORT_aws.
+  log "starting Moto on :$PORT_aws"
+  "$tools/bin/moto-python" -m moto.server -p "$PORT_aws" -H "$MOCK_HOST" \
+    >"$WORKDIR/moto.log" 2>&1 &
+  PIDS+=("$!")
+
+  # wiremock per cloud, each seeded with its mapping corpus.
+  local c port
+  for c in $WIREMOCK_CLOUDS; do
+    eval "port=\$PORT_$c"
+    mkdir -p "$WORKDIR/$c/mappings"
+    if [ -d "$HERE/mappings/$c" ]; then
+      cp "$HERE/mappings/$c"/*.json "$WORKDIR/$c/mappings/" 2>/dev/null || true
+    fi
+    log "starting wiremock for $c on :$port"
+    "$tools/bin/wiremock-java" -jar "$tools/share/wiremock-standalone.jar" \
+      --port "$port" --root-dir "$WORKDIR/$c" >"$WORKDIR/$c.log" 2>&1 &
+    PIDS+=("$!")
+  done
+
+  # Readiness.
+  wait_port "$MOCK_HOST" "$PORT_aws" 30 || fail "Moto did not come up"
+  for c in $WIREMOCK_CLOUDS; do
+    eval "port=\$PORT_$c"
+    wait_port "$MOCK_HOST" "$port" 30 || fail "wiremock for $c (:$port) did not come up"
+  done
+
+  # Seed Moto with a tagged AH base AMI so the adapter's DescribeImages
+  # base-image resolution returns a concrete ami-….
+  local auth='Authorization: AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/ec2/aws4_request'
+  local ami
+  ami="$(curl -s -X POST "http://$MOCK_HOST:$PORT_aws/" -H "$auth" \
+    --data 'Action=RegisterImage&Version=2016-11-15&Name=agent-harbor-base-x86_64&RootDeviceName=/dev/sda1' \
+    | grep -oE 'ami-[0-9a-f]+' | head -n1)"
+  [ -n "$ami" ] || fail "could not register seed AMI in Moto"
+  curl -sf -o /dev/null -X POST "http://$MOCK_HOST:$PORT_aws/" -H "$auth" \
+    --data "Action=CreateTags&Version=2016-11-15&ResourceId.1=$ami&Tag.1.Key=ah-name&Tag.1.Value=agent-harbor-base-x86_64&Tag.2.Key=ah-channel&Tag.2.Value=stable"
+  log "Moto seeded with AH base AMI $ami"
+}
+
+run_scenario() {
+  local name="$1"
+  local script="$HERE/scenarios/$name.sh"
+  [ -f "$script" ] || fail "scenario '$name' not found"
+  log "running scenario: $name"
+  set +e
+  AH_MOCK_BIN="$AH_MOCK_BIN" MOCK_HOST="$MOCK_HOST" PTY_PYTHON="$PTY_PYTHON" bash "$script"
+  local rc=$?
+  set -e
+  case "$rc" in
+    0) printf 'PASS mock-cloud:%s\n' "$name"; return 0 ;;
+    *) printf 'FAIL mock-cloud:%s (exit %d)\n' "$name" "$rc"; return 1 ;;
+  esac
+}
+
+main() {
+  case "${1:-}" in
+    --list) list_scenarios; exit 0 ;;
+    --help | -h) sed -n '2,30p' "$0"; exit 0 ;;
+  esac
+
+  command -v nix >/dev/null 2>&1 || fail "nix not on PATH"
+  command -v jq >/dev/null 2>&1 || fail "jq not on PATH"
+
+  AH_MOCK_BIN="$(resolve_ah_bin)"
+  [ -x "$AH_MOCK_BIN" ] || fail "ah binary '$AH_MOCK_BIN' is not executable"
+  log "ah binary: $AH_MOCK_BIN"
+  # `ah` reads the `AH_BIN` env var and re-execs through it; keep it out
+  # of the scenario/ah environment (we pass the path as AH_MOCK_BIN).
+  unset AH_BIN
+
+  # Isolate ah state from the developer's real config/daemon.
+  export AH_HOME="$(mktemp -d)"
+  trap 'cleanup; rm -rf "$AH_HOME" 2>/dev/null || true' EXIT
+
+  start_mocks
+
+  local targets="$ALL_CLOUDS"
+  [ "$#" -gt 0 ] && targets="$*"
+
+  local rc=0
+  for c in $targets; do
+    run_scenario "$c" || rc=1
+  done
+  log "done (rc=$rc)"
+  return "$rc"
+}
+
+main "$@"

@@ -12,7 +12,7 @@
 #
 # Usage:
 #   ./build-role-images.sh                 # build + import every role
-#   ./build-role-images.sh ah-host mock-cloud   # a subset
+#   ./build-role-images.sh ah-host k3s-control   # a subset
 #
 # `nixos-generate` must be reachable (we use `nix run nixpkgs#...`).
 # Incus must be reachable (run inside `sg incus-admin -c ...` or as a
@@ -22,7 +22,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
 
-ALL_ROLES=(ah-host ah-executor k3s-control k3s-worker nomad-server nomad-client mock-cloud)
+ALL_ROLES=(ah-host ah-executor k3s-control k3s-worker nomad-server nomad-client)
 if [ "$#" -gt 0 ]; then
   ROLES=("$@")
 else

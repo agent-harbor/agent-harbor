@@ -44,5 +44,4 @@ in
   k3s-worker = mkRole ./nixos-configs/k3s-worker.nix;
   nomad-server = mkRole ./nixos-configs/nomad-server.nix;
   nomad-client = mkRole ./nixos-configs/nomad-client.nix;
-  mock-cloud = mkRole ./nixos-configs/mock-cloud.nix;
 }

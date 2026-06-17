@@ -17,7 +17,6 @@ Each role here mirrors the corresponding `.nix` module:
 | `k3s-worker`   | `nixos-configs/k3s-worker.nix`   | `k3s-worker.Dockerfile`   |
 | `nomad-server` | `nixos-configs/nomad-server.nix` | `nomad-server.Dockerfile` |
 | `nomad-client` | `nixos-configs/nomad-client.nix` | `nomad-client.Dockerfile` |
-| `mock-cloud`   | `nixos-configs/mock-cloud.nix`   | `mock-cloud.Dockerfile`   |
 
 The SC15 harness's `run.sh --base-family=ubuntu` launches Incus
 instances from the Layer-2 `ah-linux-ubuntu-base` image directly

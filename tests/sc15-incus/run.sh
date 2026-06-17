@@ -245,7 +245,6 @@ bring_up_cluster() {
   launch_instance ah-host ah-host sc15-ah-host
   launch_instance ah-executor-1 ah-executor sc15-ah-executor
   launch_instance ah-executor-2 ah-executor sc15-ah-executor
-  launch_instance mock-cloud mock-cloud sc15-mock-cloud
 
   log "launching k3s cluster..."
   launch_instance k3s-control-plane k3s sc15-k3s-control

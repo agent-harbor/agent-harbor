@@ -52,23 +52,25 @@ tests/sc15-incus/
 │   ├── k3s-control.nix
 │   ├── k3s-worker.nix
 │   ├── nomad-server.nix
-│   ├── nomad-client.nix
-│   └── mock-cloud.nix
+│   └── nomad-client.nix
 ├── incus-profiles/         # Incus profile YAML per role
 │   ├── ah-host.yaml
 │   ├── ah-executor.yaml
 │   ├── k3s.yaml            # shared by k3s-control + k3s-worker
-│   ├── nomad.yaml          # shared by nomad-server + nomad-client
-│   └── mock-cloud.yaml
-└── scenarios/              # one .sh per E2E scenario
-    ├── aws-mock.sh
-    ├── gcp-mock.sh
-    ├── hetzner-mock.sh
+│   └── nomad.yaml          # shared by nomad-server + nomad-client
+└── scenarios/              # one .sh per E2E scenario (real substrates)
     ├── k8s-real-k3s.sh
     ├── kubevirt-real.sh
     ├── nomad-real.sh
     └── devcontainer-direct.sh
 ```
+
+> The cloud-adapter **mock** lanes (aws/gcp/azure/oci/hetzner/do/ovh/
+> openstack) do not need a NixOS-in-Incus cluster — they only verify the
+> adapter's create-VM wire-shape + BI1 carrier against mock cloud APIs.
+> Those run as plain host processes under `tests/mock-cloud/` (Moto +
+> wiremock). This harness is reserved for **real substrates** that run
+> actual agent sessions (k3s, Nomad, KubeVirt, devcontainer).
 
 ## Prerequisites
 
@@ -101,8 +103,12 @@ tests/sc15-incus/
 ./tests/sc15-incus/run.sh --base-family=ubuntu
 
 # Run a single scenario against a specific family.
-./tests/sc15-incus/run.sh --base-family=nixos aws-mock
+./tests/sc15-incus/run.sh --base-family=nixos k8s-real-k3s
 ./tests/sc15-incus/run.sh --base-family=ubuntu devcontainer-direct
+
+# Cloud-adapter mock lanes (no Incus needed) live separately:
+./tests/mock-cloud/run.sh            # all clouds
+./tests/mock-cloud/run.sh aws gcp    # a subset
 
 # Stop and remove all instances created by the harness.
 ./tests/sc15-incus/cleanup.sh

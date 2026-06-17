@@ -26,7 +26,6 @@ instances=(
   nomad-server
   nomad-client-1
   nomad-client-2
-  mock-cloud
 )
 
 for inst in "${instances[@]}"; do

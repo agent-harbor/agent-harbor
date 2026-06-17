@@ -36,7 +36,6 @@
         "sc15-k3s-worker" = ../tests/sc15-incus/nixos-configs/k3s-worker.nix;
         "sc15-nomad-server" = ../tests/sc15-incus/nixos-configs/nomad-server.nix;
         "sc15-nomad-client" = ../tests/sc15-incus/nixos-configs/nomad-client.nix;
-        "sc15-mock-cloud" = ../tests/sc15-incus/nixos-configs/mock-cloud.nix;
       };
       mkRole =
         roleModule:
