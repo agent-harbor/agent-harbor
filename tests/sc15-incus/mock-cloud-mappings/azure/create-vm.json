@@ -1,0 +1,15 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "PUT",
+    "urlPathPattern": "/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.Compute/virtualMachines/[^/]+"
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": {
+      "name": "ah-mock",
+      "properties": { "provisioningState": "Creating", "vmId": "ah-mock-0000-0000-0000-000000000001" }
+    }
+  }
+}
