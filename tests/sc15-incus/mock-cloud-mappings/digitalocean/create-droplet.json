@@ -1,0 +1,24 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPathPattern": "(/v2)?/droplets"
+  },
+  "response": {
+    "status": 202,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": {
+      "droplet": {
+        "id": 3164444,
+        "name": "ah-mock",
+        "status": "new",
+        "networks": { "v4": [] }
+      },
+      "links": {
+        "actions": [
+          { "id": 7515, "rel": "create", "href": "http://mock/v2/actions/7515" }
+        ]
+      }
+    }
+  }
+}

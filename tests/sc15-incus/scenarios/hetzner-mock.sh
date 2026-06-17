@@ -30,6 +30,6 @@ INCUS_PROJECT="$PROJECT" timeout 60 incus exec ah-host -- \
   >/dev/null 2>&1 || true
 
 scenario_assert_wiremock_captured "$MOCK_IP" 4570 POST "/servers"
-scenario_assert_wiremock_carrier "$MOCK_IP" 4570 "/var/lib/ah/bootstrap.json"
+scenario_assert_wiremock_carrier "$MOCK_IP" 4570
 
 scenario_log "PASS"

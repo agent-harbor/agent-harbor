@@ -1,0 +1,16 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPathPattern": "(/[0-9]+)?/instances"
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": {
+      "id": "ocid1.instance.oc1.iad.ahmock00000000000000000000000000000000000000000000000000",
+      "displayName": "ah-mock",
+      "lifecycleState": "PROVISIONING"
+    }
+  }
+}

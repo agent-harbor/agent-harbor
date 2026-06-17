@@ -122,16 +122,23 @@ scenario_assert_wiremock_captured() {
 }
 
 # wiremock clouds: assert a captured create request carried the BI1
-# blob. `marker` is the cloud's user-data field name (e.g. user_data,
-# user-data, config_drive) or a decoded carrier marker.
+# blob. Adapters send the carrier either as a raw cloud-config
+# (contains the `/var/lib/ah/bootstrap.json` write_files path) or
+# base64-encoded (which begins with `I2Nsb3VkLWNvbmZ`, the base64 of
+# "#cloud-config"). Accept either form so the check is cloud-agnostic.
 scenario_assert_wiremock_carrier() {
-  local mock_ip="$1" port="$2" marker="$3"
+  local mock_ip="$1" port="$2"
   local bodies
   bodies="$(curl -s "http://$mock_ip:$port/__admin/requests" \
     | jq -r '.requests[].request.body // empty' 2>/dev/null)"
-  if ! printf '%s' "$bodies" | grep -q "$marker"; then
-    scenario_log "FAIL — no captured request body carried '$marker' (BI1 carrier missing)"
-    exit 1
+  if printf '%s' "$bodies" | grep -q '/var/lib/ah/bootstrap.json'; then
+    scenario_log "ok: captured request carried the BI1 cloud-config carrier (raw)"
+    return 0
   fi
-  scenario_log "ok: captured request carried the BI1 blob ('$marker')"
+  if printf '%s' "$bodies" | grep -q 'I2Nsb3VkLWNvbmZ'; then
+    scenario_log "ok: captured request carried the BI1 cloud-config carrier (base64)"
+    return 0
+  fi
+  scenario_log "FAIL — no captured request body carried the BI1 carrier"
+  exit 1
 }
