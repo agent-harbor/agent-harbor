@@ -71,6 +71,12 @@ RUN mkdir -p /home/${WORKDIR_USER}/.local/bin \
 USER ${WORKDIR_USER}
 COPY --chmod=755 \
     scripts/devshell-warmup.sh /home/${WORKDIR_USER}/.local/bin/ah-devshell-warmup
+COPY --chmod=755 \
+    scripts/setup-nix-substituters.sh /home/${WORKDIR_USER}/.local/bin/setup-nix-substituters
+COPY --chmod=755 \
+    scripts/sync-cargo-caches.sh /home/${WORKDIR_USER}/.local/bin/sync-cargo-caches
+COPY --chmod=755 \
+    scripts/efficient-copy.sh /home/${WORKDIR_USER}/.local/bin/efficient-copy
 
 # ─── 3. ah-fs-snapshots-daemon registration ─────────────────────────────────
 # The agent-harbor project uses `ah-fs-snapshots-daemon` for capturing

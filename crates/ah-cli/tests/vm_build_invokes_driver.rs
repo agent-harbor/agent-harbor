@@ -70,7 +70,7 @@ fn ah_vm_build_invokes_driver_in_spec_order() {
         auto: true,
     };
 
-    let out = run_vm_build(mock.clone(), &args, Some(root)).expect("build runs");
+    let out = run_vm_build(mock.clone(), &args, Some(root), false).expect("build runs");
     assert!(out.contains("built image:"), "got:\n{out}");
     assert!(out.contains("stage alpha"), "got:\n{out}");
     assert!(out.contains("stage beta"), "got:\n{out}");

@@ -5,19 +5,17 @@
 #
 # Builds on top of the SC28 Family A Layer-2 base
 # (`agent-harbor-nixos-devcontainer-base`) and adds the agentic CLIs
-# from the flake's `pkgs.ai-coding-agents` bundle. Because the base
-# image is a real NixOS-style rootfs, the agentic CLIs are added by
-# layering an additional flake-built profile on top — NOT by
-# re-fetching them at image-build time via `nix profile install`.
+# from the flake's `aiCodingAgents` package list. Because the base
+# image is a real NixOS-style rootfs, the agentic CLIs are baked into
+# the Family A Layer-2 image by `nix/sc28-devcontainer-images.nix` —
+# NOT re-fetched at image-build time via `nix profile install`.
 #
 # How the agentic CLIs land in the image (operator perspective):
 #
 #   1. Run the SC28 base image build:
 #        nix build .#packages.<system>.ah-devcontainer-nixos-base
-#   2. Run the layered flake output that adds `pkgs.ai-coding-agents`
-#      and the per-agent hook scripts on top. This Dockerfile is the
-#      Docker-driver view: the actual extra layer is provided by the
-#      caller via `--build-arg AGENTS_BASE_IMAGE=...`.
+#   2. Run this Layer-2.5 recipe to add per-agent hook scripts and
+#      credential bridge directories on top of the Family A base.
 #
 # Layer chain (NixOS flavor):
 #   Layer-1 = scratch (or upstream minimal image)
@@ -28,6 +26,13 @@
 
 ARG NIXOS_BASE_IMAGE=agent-harbor-nixos-devcontainer-base:latest
 FROM ${NIXOS_BASE_IMAGE}
+
+# Repo scripts and third-party agent CLIs commonly use
+# `#!/usr/bin/env bash`. The NixOS rootfs exposes the tools under
+# `/bin`, so provide the conventional FHS entry point before copying
+# probes and hooks into the image.
+USER root
+RUN mkdir -p /usr/bin && ln -sf /bin/env /usr/bin/env
 
 # The NixOS-style base image runs as the `agent` user (UID 605).
 USER agent
@@ -69,17 +74,10 @@ COPY --chmod=755 --chown=agent:agent hooks/codex/on-message.sh \
 COPY --chmod=755 --chown=agent:agent hooks/codex/on-thinking.sh \
     /home/agent/.codex/hooks/on-thinking
 
-# ─── 2. Agent CLI bundle from the flake's `pkgs.ai-coding-agents` ──────────
-# For the NixOS flavor, the agentic CLIs are layered in via a sibling
-# flake output (`packages.<system>.ai-coding-agents`) rather than fetched
-# at image-build time. The Dockerfile is a thin shell — the actual
-# /nix/store paths come from `dockerTools.buildLayeredImage` chaining or
-# from a build-arg-injected tarball.
-#
-# For docker-only consumers without a Nix builder, the SC11 hybrid path
-# (`Dockerfile.legacy-hybrid`) is the fallback: it `nix profile install`s
-# each agent at image-build time inside an Ubuntu+Nix base.
-ARG AGENT_CLI_LAYER_PATH=""
+# ─── 2. Agent CLI probe ────────────────────────────────────────────────────
+# The NixOS Family A base already carries the agent CLIs from the flake's
+# `aiCodingAgents` list; this layer adds the probe script used by the
+# recipe's verification stage.
 COPY --chmod=755 scripts/probe.sh /usr/local/sbin/probe-agents-base.sh
 
 # ─── 3. Credential bridges ──────────────────────────────────────────────────

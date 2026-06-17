@@ -101,6 +101,13 @@ RUN set -eux; \
     install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah; \
     install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah/enrollment-daemon
 
+# Devcontainers normally grant the non-root remote user passwordless
+# sudo. Agent Harbor's filesystem snapshot helpers also need a sudo
+# path in development containers, so keep the SC28 `agent` user aligned
+# with that convention.
+RUN echo 'agent ALL=(root) NOPASSWD: ALL' >/etc/sudoers.d/agent \
+    && chmod 0440 /etc/sudoers.d/agent
+
 # ─── 5. SC17 MITM dev CA + command-trace shim ──────────────────────────────
 # Same shape as the SC11 nix-on-ubuntu-base hybrid: bake the MITM dev CA
 # placeholder into the system trust store + install the trace shim at the

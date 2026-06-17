@@ -5,7 +5,8 @@
 //!
 //! This module implements the `ah vm` subcommand group, providing commands to
 //! list, start, stop, and delete virtual machines across all available
-//! orchestrator backends (Lima, QEMU/KVM, Hyper-V).
+//! orchestrator backends (Lima, QEMU/KVM, Hyper-V, Docker-compatible
+//! containers).
 //!
 //! ## Design for testability
 //!
@@ -74,8 +75,8 @@ pub struct VmArgs {
     ///
     /// When set to "auto" (the default), all orchestrators available on the
     /// current platform are queried. Specify a concrete backend name
-    /// (e.g. "lima", "qemu", "hyperv") to restrict operations to that single
-    /// orchestrator.
+    /// (e.g. "lima", "qemu", "hyperv", "docker") to restrict operations to
+    /// that single orchestrator.
     #[arg(long, default_value = "auto", global = true)]
     pub orchestrator: String,
 
@@ -225,6 +226,66 @@ pub struct VmSnapshotListArgs {
 // Orchestrator resolution
 // ---------------------------------------------------------------------------
 
+type OrchestratorCtor = fn() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError>;
+
+struct LocalOrchestratorSpec {
+    id: &'static str,
+    ctor: OrchestratorCtor,
+}
+
+fn new_tart_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
+    Ok(Box::new(
+        ah_vm::backends::tart::TartOrchestrator::new_macos()?,
+    ))
+}
+
+fn new_lima_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
+    Ok(Box::new(ah_vm::backends::lima::LimaOrchestrator::new()?))
+}
+
+fn new_qemu_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
+    Ok(Box::new(
+        ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()?,
+    ))
+}
+
+fn new_hyperv_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
+    Ok(Box::new(ah_vm::backends::hyperv::HyperVOrchestrator::new()?))
+}
+
+fn new_docker_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
+    ah_vm::backends::docker::DockerOrchestrator::detect()
+        .map(|orch| Box::new(orch) as Box<dyn VmOrchestrator>)
+        .ok_or(ah_vm::VmError::NotAvailable(
+            "docker/podman/nerdctl not found in PATH",
+        ))
+}
+
+fn local_orchestrator_specs() -> &'static [LocalOrchestratorSpec] {
+    &[
+        LocalOrchestratorSpec {
+            id: "tart",
+            ctor: new_tart_orchestrator,
+        },
+        LocalOrchestratorSpec {
+            id: "lima",
+            ctor: new_lima_orchestrator,
+        },
+        LocalOrchestratorSpec {
+            id: "qemu",
+            ctor: new_qemu_orchestrator,
+        },
+        LocalOrchestratorSpec {
+            id: "hyperv",
+            ctor: new_hyperv_orchestrator,
+        },
+        LocalOrchestratorSpec {
+            id: "docker",
+            ctor: new_docker_orchestrator,
+        },
+    ]
+}
+
 /// Build a list of available orchestrators based on the `--orchestrator` flag.
 ///
 /// When `orchestrator_flag` is `"auto"`, all backends that report
@@ -240,28 +301,11 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
     if orchestrator_flag == "auto" {
         let mut orchestrators: Vec<Box<dyn VmOrchestrator>> = Vec::new();
 
-        // Try all known backends. Construction itself may fail (e.g. the
-        // backend binary is not in PATH), which we treat the same as
-        // "not available" in auto mode.
-        type OrchestratorCtor = fn() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError>;
-
-        let constructors: Vec<OrchestratorCtor> = vec![
-            || {
-                Ok(Box::new(
-                    ah_vm::backends::tart::TartOrchestrator::new_macos()?,
-                ))
-            },
-            || Ok(Box::new(ah_vm::backends::lima::LimaOrchestrator::new()?)),
-            || {
-                Ok(Box::new(
-                    ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()?,
-                ))
-            },
-            || Ok(Box::new(ah_vm::backends::hyperv::HyperVOrchestrator::new()?)),
-        ];
-
-        for ctor in constructors {
-            match ctor() {
+        // Try all known local backends. Construction itself may fail
+        // (e.g. the backend binary is not in PATH), which we treat the
+        // same as "not available" in auto mode.
+        for spec in local_orchestrator_specs() {
+            match (spec.ctor)() {
                 Ok(candidate) if candidate.is_available() => {
                     debug!(
                         orchestrator_id = candidate.id(),
@@ -284,71 +328,63 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
         if orchestrators.is_empty() {
             bail!(
                 "No VM orchestrators are available on this system. \
-                 Install one of: Lima (macOS), QEMU/KVM (Linux), or Hyper-V (Windows)."
+                 Install one of: Docker/Podman/nerdctl, Lima (macOS), QEMU/KVM (Linux), or Hyper-V (Windows)."
             );
         }
 
         Ok(orchestrators)
     } else {
         // User specified a concrete orchestrator name.
-        let orchestrator: Box<dyn VmOrchestrator> = match orchestrator_flag {
-            "tart" => Box::new(
-                ah_vm::backends::tart::TartOrchestrator::new_macos()
-                    .context("Failed to initialize Tart orchestrator")?,
-            ),
-            "lima" => Box::new(
-                ah_vm::backends::lima::LimaOrchestrator::new()
-                    .context("Failed to initialize Lima orchestrator")?,
-            ),
-            "qemu" => Box::new(
-                ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()
-                    .context("Failed to initialize QEMU/KVM orchestrator")?,
-            ),
-            "hyperv" => Box::new(
-                ah_vm::backends::hyperv::HyperVOrchestrator::new()
-                    .context("Failed to initialize Hyper-V orchestrator")?,
-            ),
-            // SC13 — cloud orchestrators.
-            "aws-ec2" => Box::new(
-                ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain()
-                    .context("Failed to initialize AWS EC2 orchestrator")?,
-            ),
-            "gcp-compute" => {
-                let project = std::env::var("GOOGLE_CLOUD_PROJECT")
-                    .or_else(|_| std::env::var("GCP_PROJECT"))
-                    .context("GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set")?;
-                let zone =
-                    std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
-                Box::new(ah_cloud_vm::gcp::GcpComputeOrchestrator::from_project_zone(
-                    project, zone,
-                ))
+        let orchestrator: Box<dyn VmOrchestrator> = if let Some(spec) =
+            local_orchestrator_specs().iter().find(|spec| spec.id == orchestrator_flag)
+        {
+            (spec.ctor)()
+                .with_context(|| format!("Failed to initialize {} orchestrator", spec.id))?
+        } else {
+            match orchestrator_flag {
+                // SC13 — cloud orchestrators.
+                "aws-ec2" => Box::new(
+                    ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain()
+                        .context("Failed to initialize AWS EC2 orchestrator")?,
+                ),
+                "gcp-compute" => {
+                    let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                        .or_else(|_| std::env::var("GCP_PROJECT"))
+                        .context("GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set")?;
+                    let zone =
+                        std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+                    Box::new(ah_cloud_vm::gcp::GcpComputeOrchestrator::from_project_zone(
+                        project, zone,
+                    ))
+                }
+                "hetzner-cloud" => {
+                    let tok = std::env::var("HCLOUD_TOKEN").context("HCLOUD_TOKEN not set")?;
+                    let loc =
+                        std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+                    Box::new(ah_cloud_vm::hetzner::HetznerCloudOrchestrator::new(
+                        tok, loc,
+                    ))
+                }
+                "digitalocean" => {
+                    let tok = std::env::var("DIGITALOCEAN_TOKEN")
+                        .or_else(|_| std::env::var("DO_TOKEN"))
+                        .context("DIGITALOCEAN_TOKEN or DO_TOKEN not set")?;
+                    let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+                    Box::new(ah_cloud_vm::digitalocean::DigitalOceanOrchestrator::new(
+                        tok, region,
+                    ))
+                }
+                // Azure / OCI / OVH / OpenStack: registered in
+                // `create_vm_orchestrator` (the `ah agent start` path) but
+                // require richer config than `ah vm` exposes today.
+                other => bail!(
+                    "Unknown orchestrator '{}'. Valid options: auto, tart, lima, qemu, hyperv, docker, \
+                         aws-ec2, gcp-compute, hetzner-cloud, digitalocean. \
+                         azure-vm / oci-compute / ovh-cloud / openstack are registered for the \
+                         `ah agent start --sandbox vm --vm-orchestrator <id>` path.",
+                    other
+                ),
             }
-            "hetzner-cloud" => {
-                let tok = std::env::var("HCLOUD_TOKEN").context("HCLOUD_TOKEN not set")?;
-                let loc = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
-                Box::new(ah_cloud_vm::hetzner::HetznerCloudOrchestrator::new(
-                    tok, loc,
-                ))
-            }
-            "digitalocean" => {
-                let tok = std::env::var("DIGITALOCEAN_TOKEN")
-                    .or_else(|_| std::env::var("DO_TOKEN"))
-                    .context("DIGITALOCEAN_TOKEN or DO_TOKEN not set")?;
-                let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
-                Box::new(ah_cloud_vm::digitalocean::DigitalOceanOrchestrator::new(
-                    tok, region,
-                ))
-            }
-            // Azure / OCI / OVH / OpenStack: registered in
-            // `create_vm_orchestrator` (the `ah agent start` path) but
-            // require richer config than `ah vm` exposes today.
-            other => bail!(
-                "Unknown orchestrator '{}'. Valid options: auto, tart, lima, qemu, hyperv, \
-                 aws-ec2, gcp-compute, hetzner-cloud, digitalocean. \
-                 azure-vm / oci-compute / ovh-cloud / openstack are registered for the \
-                 `ah agent start --sandbox vm --vm-orchestrator <id>` path.",
-                other
-            ),
         };
 
         if !orchestrator.is_available() {
@@ -401,12 +437,12 @@ impl VmArgs {
             }
             VmCommands::Build(args) => {
                 let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
-                let output = recipe::run_vm_build(primary, &args, None)?;
+                let output = recipe::run_vm_build(primary, &args, None, self.json)?;
                 print!("{output}");
             }
             VmCommands::Rebuild(args) => {
                 let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
-                let output = recipe::run_vm_rebuild(primary, &args, None)?;
+                let output = recipe::run_vm_rebuild(primary, &args, None, self.json)?;
                 print!("{output}");
             }
             VmCommands::Shell(args) => {
@@ -433,7 +469,7 @@ impl VmArgs {
             }
             VmCommands::StartingPoint(args) => {
                 let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
-                let output = recipe::run_vm_starting_point(primary, &args, None)?;
+                let output = recipe::run_vm_starting_point(primary, &args, None, self.json)?;
                 print!("{output}");
             }
         }
@@ -449,21 +485,14 @@ fn pick_primary_for_recipe(
     orchestrators: &[Box<dyn VmOrchestrator>],
     requested_backend: Option<&str>,
 ) -> Result<Arc<dyn VmOrchestrator>> {
-    let target = match requested_backend {
-        Some(name) => orchestrators
-            .iter()
-            .find(|o| o.id() == name)
-            .ok_or_else(|| anyhow::anyhow!("requested backend '{name}' not available"))?,
-        None => orchestrators
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("no orchestrators available"))?,
-    };
+    let id = select_primary_for_recipe(orchestrators, requested_backend)?;
+
     // Re-construct the same backend so we can wrap it in `Arc<dyn>`. The
     // resolve_orchestrators path returns `Box<dyn>` which doesn't support
     // safe `Arc` conversion without reallocating. For SC4 the recipe path
     // only exercises Tart in production; everywhere else we surface a
     // clear `NotAvailable` error from the driver.
-    let id = target.id();
+    //
     // The Tart backend's `id()` is `"tart-macos"` (or `"tart-linux-arm"`),
     // not the spec-level family name `"tart"`. Match on the prefix so the
     // recipe driver works whichever guest variant the auto-detect picked.
@@ -482,6 +511,10 @@ fn pick_primary_for_recipe(
         "hyperv" => Arc::new(
             ah_vm::backends::hyperv::HyperVOrchestrator::new()
                 .context("re-init hyperv orchestrator")?,
+        ),
+        "docker" => Arc::new(
+            ah_vm::backends::docker::DockerOrchestrator::detect()
+                .context("re-init docker orchestrator")?,
         ),
         // SC13: cloud orchestrators. Construct from env per the
         // CredentialSource::Auto chain in `agent::start::create_vm_orchestrator`.
@@ -528,6 +561,22 @@ fn pick_primary_for_recipe(
         other => bail!("backend '{other}' not yet supported for SC4 recipe-driven commands"),
     };
     Ok(arc)
+}
+
+fn select_primary_for_recipe(
+    orchestrators: &[Box<dyn VmOrchestrator>],
+    requested_backend: Option<&str>,
+) -> Result<&'static str> {
+    let target = match requested_backend {
+        Some(name) => orchestrators
+            .iter()
+            .find(|o| o.id() == name)
+            .ok_or_else(|| anyhow::anyhow!("requested backend '{name}' not available"))?,
+        None => orchestrators
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no orchestrators available"))?,
+    };
+    Ok(target.id())
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +961,32 @@ fn state_style(state: &str) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Devcontainer recipes use the Docker-compatible backend. Keep it in the
+    /// auto-detection registry so `ah vm build --backend docker` reaches the
+    /// recipe driver instead of failing in CLI backend selection.
+    #[test]
+    fn test_local_orchestrator_registry_includes_docker() {
+        let ids: Vec<&str> = local_orchestrator_specs().iter().map(|spec| spec.id).collect();
+        assert!(
+            ids.contains(&"docker"),
+            "local orchestrator registry omitted docker: {ids:?}"
+        );
+    }
+
+    /// Regression coverage for the recipe backend selector: Docker-backed
+    /// devcontainer recipes must be selectable without a real Docker daemon.
+    #[test]
+    fn test_recipe_backend_selector_accepts_docker() {
+        let orchestrators: Vec<Box<dyn VmOrchestrator>> = vec![Box::new(
+            ah_vm::backends::docker::DockerOrchestrator::with_runtime("docker"),
+        )];
+
+        let selected =
+            select_primary_for_recipe(&orchestrators, Some("docker")).expect("select docker");
+
+        assert_eq!(selected, "docker");
+    }
 
     /// Verify that [`state_style`] returns distinct styles for each known state.
     #[test]

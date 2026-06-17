@@ -66,11 +66,11 @@ RUN apt-get update \
 #   goose-cli          → curl install (uses block.github.io install script)
 #   windsurf           → x86_64 only; direct download (not implemented offline)
 #
-# Each install is independent — failure of one does not abort the layer.
+# Each supported install is independent for readable logs, but failures
+# abort the layer so the recipe never publishes a half-provisioned review
+# environment.
 COPY --chmod=755 scripts/install-agents-ubuntu.sh /usr/local/sbin/install-agents-ubuntu.sh
-RUN /usr/local/sbin/install-agents-ubuntu.sh || \
-    (echo "WARN: some agent installs failed; the image is still usable for the agents that did install"; \
-     true)
+RUN /usr/local/sbin/install-agents-ubuntu.sh
 
 # ─── 4. Per-agent hook bridges ──────────────────────────────────────────────
 RUN mkdir -p \

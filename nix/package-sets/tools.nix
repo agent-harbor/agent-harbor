@@ -75,6 +75,18 @@
         '';
       };
 
+      claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
+        mkdir -p "$out/bin"
+        if [ -x "${claude-code-acp-package}/bin/claude-code-acp" ]; then
+          ln -s "${claude-code-acp-package}/bin/claude-code-acp" "$out/bin/claude-code-acp"
+        elif [ -x "${claude-code-acp-package}/bin/claude-agent-acp" ]; then
+          ln -s "${claude-code-acp-package}/bin/claude-agent-acp" "$out/bin/claude-code-acp"
+        else
+          echo "missing claude-code-acp or claude-agent-acp in ${claude-code-acp-package}/bin" >&2
+          exit 1
+        fi
+      '';
+
       emacsWithEditorSupportPackages = pkgs.emacs;
 
       # Claude Code with Playwright MCP pre-configured for browser automation
@@ -264,6 +276,7 @@
             pkgs.github-copilot-cli
             pkgs.amp
             claude-code-acp-package
+            claude-code-acp-alias
             pkgs.codex-acp
           ]
           ++ pkgs.lib.optional (!isDarwin) pkgs.crush

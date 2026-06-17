@@ -36,16 +36,12 @@ WORKDIR /home/vscode
 # /home/vscode/.nix-profile/bin (already on PATH from Layer-2).
 #
 # Why a per-agent install rather than a single `nix profile install`
-# of `aiCodingAgents` itself? Because that attribute is gated on
-# platform / arch in tools.nix (e.g. `windsurf` excluded on
-# aarch64-linux, `crush` excluded on darwin). Installing one at a
-# time means a missing package on a particular arch fails its own
-# install line and the layer keeps building — same disposition as
-# `nix shell` semantics.
+# of `aiCodingAgents` itself? Because this keeps the build log tied to
+# a specific missing upstream package. The script still fails the layer
+# after collecting failures so consumers never inherit a half-provisioned
+# review environment.
 COPY --chmod=755 --chown=vscode:vscode scripts/install-agents.sh /home/vscode/.local/bin/install-agents
-RUN /home/vscode/.local/bin/install-agents || \
-    (echo "WARN: some agent installs failed; the image is still usable for the agents that did install"; \
-     true)
+RUN /home/vscode/.local/bin/install-agents
 
 # ─── 3. Per-agent hook bridges ──────────────────────────────────────────────
 # Per spec §"Time-Travel Event Emission in Devcontainer" + SC25 C4a:

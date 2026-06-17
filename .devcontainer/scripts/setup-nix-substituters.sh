@@ -15,6 +15,7 @@ fi
 
 if [ -d "/nix/host-store" ] && [ "$(ls -A /nix/host-store 2>/dev/null)" ]; then
   echo "Host Nix store detected, enabling substituter..."
+  mkdir -p ~/.config/nix
   echo "extra-substituters = file:///nix/host-store" >>~/.config/nix/nix.conf
   echo "trusted-substituters = file:///nix/host-store" >>~/.config/nix/nix.conf
 else

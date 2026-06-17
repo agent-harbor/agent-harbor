@@ -39,7 +39,7 @@ pub struct VmBuildArgs {
     #[arg(long)]
     pub recipe: Option<PathBuf>,
 
-    /// Override the auto-selected backend (`tart`, `lima`, `qemu`, `kubevirt`).
+    /// Override the auto-selected backend (`tart`, `lima`, `qemu`, `docker`, `kubevirt`).
     #[arg(long)]
     pub backend: Option<String>,
 
@@ -325,6 +325,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmBuildArgs,
     start_dir: Option<&Path>,
+    json: bool,
 ) -> Result<String> {
     let recipe_path = match &args.recipe {
         Some(p) => p.clone(),
@@ -380,6 +381,28 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
 
     let outcome = driver.build(&recipe, &recipe_bytes, recipe_root, opts, &ah_digest)?;
 
+    if json {
+        let stages: Vec<_> = outcome
+            .stages
+            .iter()
+            .map(|stage| {
+                serde_json::json!({
+                    "name": stage.name,
+                    "skipped": stage.skipped,
+                    "duration_ms": stage.duration_ms,
+                    "exit_code": stage.exit_code,
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "image": outcome.image_name,
+            "cache_key": outcome.cache_key,
+            "cache_hit": outcome.cache_hit,
+            "status": if outcome.cache_hit { "cache-hit" } else { "built" },
+            "stages": stages,
+        }))? + "\n");
+    }
+
     let mut out = String::new();
     if outcome.cache_hit {
         out.push_str(&format!(
@@ -413,6 +436,7 @@ pub fn run_vm_rebuild<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmRebuildArgs,
     start_dir: Option<&Path>,
+    json: bool,
 ) -> Result<String> {
     let build_args = VmBuildArgs {
         recipe: args.recipe.clone(),
@@ -425,7 +449,7 @@ pub fn run_vm_rebuild<O: VmOrchestrator + ?Sized>(
         keep_on_failure: false,
         auto: false,
     };
-    run_vm_build(orch, &build_args, start_dir)
+    run_vm_build(orch, &build_args, start_dir, json)
 }
 
 /// Implementation of `ah vm list --family`.
@@ -868,6 +892,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmStartingPointArgs,
     start_dir: Option<&Path>,
+    json: bool,
 ) -> Result<String> {
     // 1. Resolve recipe.
     let recipe_path = match &args.from_recipe {
@@ -912,15 +937,37 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         let recipe =
             Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
                 .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
+        let kind = match recipe.base.kind {
+            ah_vm_recipe::BaseKind::Devcontainer => "devcontainer",
+            ah_vm_recipe::BaseKind::Vm => "vm",
+        };
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "command": "ah vm starting-point",
+                "dry_run": true,
+                "recipe": recipe_path,
+                "base": {
+                    "image": recipe.base.image,
+                    "kind": kind,
+                },
+                "mode": mode,
+                "ref": target_ref,
+                "sha": sha_output,
+                "tag": tag_suffix,
+                "stage": "scripts/dev-vm/stages/agent-harbor-starting-point.sh",
+                "env": {
+                    "AH_STARTING_POINT_MODE": "<mode>",
+                    "AH_STARTING_POINT_REF": "<ref>",
+                },
+            }))? + "\n");
+        }
+
         let mut out = String::new();
         out.push_str(&format!(
             "ah vm starting-point (DRY RUN)\n  recipe: {}\n  base:   {} ({})\n  mode:   {}\n  ref:    {}\n  sha:    {}\n  tag:    {}\n",
             recipe_path.display(),
             recipe.base.image,
-            match recipe.base.kind {
-                ah_vm_recipe::BaseKind::Devcontainer => "devcontainer",
-                ah_vm_recipe::BaseKind::Vm => "vm",
-            },
+            kind,
             mode,
             target_ref,
             sha_output,
@@ -961,10 +1008,24 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         std::env::set_var("AH_STARTING_POINT_REF", &target_ref);
     }
 
-    let out = run_vm_build(orch, &build_args, start_dir)?;
-    Ok(format!(
-        "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n{out}"
-    ))
+    let out = run_vm_build(orch, &build_args, start_dir, json)?;
+    if json {
+        let build: serde_json::Value =
+            serde_json::from_str(out.trim()).context("parse build JSON output")?;
+        Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "command": "ah vm starting-point",
+            "dry_run": false,
+            "mode": mode,
+            "ref": target_ref,
+            "sha": sha_output,
+            "tag": tag_suffix,
+            "build": build,
+        }))? + "\n")
+    } else {
+        Ok(format!(
+            "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n{out}"
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,9 +1108,98 @@ tags = ["latest"]
             keep_on_failure: false,
             auto: true,
         };
-        let out = run_vm_build(mock, &args, Some(root)).expect("build");
+        let out = run_vm_build(mock, &args, Some(root), false).expect("build");
         assert!(out.contains("built image:"), "got: {out}");
         assert!(out.contains("stage first: exit 0"));
+    }
+
+    #[test]
+    fn run_vm_build_json_reports_image_cache_key_and_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
+        write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let args = VmBuildArgs {
+            recipe: Some(root.join(".ah").join("vm-recipe.toml")),
+            backend: None,
+            tag: None,
+            cache_from: None,
+            from_stage: None,
+            no_cache: true,
+            rebuild: false,
+            keep_on_failure: false,
+            auto: true,
+        };
+
+        let out = run_vm_build(mock, &args, Some(root), true).expect("build");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["status"], "built");
+        assert_eq!(parsed["cache_hit"], false);
+        assert!(parsed["image"].as_str().unwrap().contains("demo"));
+        assert!(parsed["cache_key"].as_str().unwrap().len() >= 32);
+        assert_eq!(parsed["stages"][0]["name"], "first");
+        assert_eq!(parsed["stages"][0]["exit_code"], 0);
+    }
+
+    #[test]
+    fn run_vm_starting_point_dry_run_json_is_structured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(
+            &root.join(".ah").join("devcontainer-recipe.toml"),
+            SIMPLE_RECIPE,
+        );
+
+        let git_init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(root)
+            .status()
+            .expect("git init");
+        assert!(git_init.success());
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "ah-test@example.invalid"])
+            .current_dir(root)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "ah-test"])
+            .current_dir(root)
+            .status();
+        write_file(&root.join("README.md"), "init\n");
+        let _ = std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(root)
+            .status();
+        let commit = std::process::Command::new("git")
+            .args(["commit", "--quiet", "-m", "init"])
+            .current_dir(root)
+            .status()
+            .expect("git commit");
+        assert!(commit.success());
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("devcontainer-recipe.toml")),
+            clean: false,
+            dirty: true,
+            r#ref: None,
+            backend: Some("docker".to_string()),
+            dry_run: true,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let out = run_vm_starting_point(mock, &args, Some(root), true).expect("dry run");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["command"], "ah vm starting-point");
+        assert_eq!(parsed["dry_run"], true);
+        assert_eq!(parsed["mode"], "dirty");
+        assert_eq!(parsed["base"]["kind"], "vm");
+        assert_eq!(
+            parsed["stage"],
+            "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+        );
     }
 
     #[test]

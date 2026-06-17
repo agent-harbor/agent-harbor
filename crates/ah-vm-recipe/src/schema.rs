@@ -127,7 +127,6 @@ impl std::fmt::Display for BaseFlavor {
         })
     }
 }
-
 /// `[base]` parent-image reference.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +157,6 @@ pub struct BaseRef {
     /// [`BaseRef::effective_flavor`] for the default-resolution rule.
     #[serde(default)]
     pub flavor: Option<BaseFlavor>,
-
     /// Optional minimum `ah` binary version required to execute the recipe.
     #[serde(default)]
     pub min_ah_version: Option<String>,
@@ -431,35 +429,7 @@ impl Recipe {
             }
         }
 
-        // `[base].flavor` compatibility (SC27/SC28). The flavor only
-        // applies to Linux families; macOS bases ignore it. When set
-        // explicitly it must match the family per the spec's
-        // §"[base] block" table.
-        if let Some(flavor) = self.base.flavor {
-            let family = self.base.family.as_str();
-            let is_macos = family.starts_with("macos-");
-            if !is_macos {
-                let compatible = match flavor {
-                    BaseFlavor::Nixos => family.starts_with("linux-nixos-"),
-                    BaseFlavor::Ubuntu => {
-                        family.starts_with("linux-ubuntu-") || family.starts_with("linux-debian-")
-                    }
-                    BaseFlavor::Hybrid => family.starts_with("linux-ubuntu-"),
-                };
-                if !compatible {
-                    let requires = match flavor {
-                        BaseFlavor::Nixos => "linux-nixos-*",
-                        BaseFlavor::Ubuntu => "linux-ubuntu-* or linux-debian-*",
-                        BaseFlavor::Hybrid => "linux-ubuntu-*",
-                    };
-                    return Err(RecipeError::Validation(format!(
-                        "base.flavor = '{flavor}' is incompatible with base.family = '{family}' \
-                         (flavor '{flavor}' requires a {requires} family)"
-                    )));
-                }
-            }
-        }
-
+        validate_base_flavor(&self.base)?;
         // Stage names unique.
         let mut seen = std::collections::HashSet::new();
         for stage in &self.stages {
@@ -468,6 +438,18 @@ impl Recipe {
                     "stage name '{}' is not unique within the recipe",
                     stage.name
                 )));
+            }
+
+            // Stage env keys render into shell variable assignments
+            // in the Docker dispatch path; keep them to portable
+            // POSIX-style identifiers.
+            for key in stage.env.0.keys() {
+                if !is_valid_env_name(key) {
+                    return Err(RecipeError::Validation(format!(
+                        "stage '{}': [stage.env] key '{}' must match ^[A-Za-z_][A-Za-z0-9_]*$",
+                        stage.name, key
+                    )));
+                }
             }
 
             // Secret source exclusivity.
@@ -507,6 +489,48 @@ impl Recipe {
 
         Ok(())
     }
+}
+
+fn validate_base_flavor(base: &BaseRef) -> Result<(), RecipeError> {
+    let Some(flavor) = base.flavor else {
+        return Ok(());
+    };
+    if !base.family.starts_with("linux-") {
+        return Ok(());
+    }
+
+    let compatible = match flavor {
+        BaseFlavor::Nixos => base.family.starts_with("linux-nixos-"),
+        BaseFlavor::Ubuntu => {
+            base.family.starts_with("linux-ubuntu-") || base.family.starts_with("linux-debian-")
+        }
+        BaseFlavor::Hybrid => base.family.starts_with("linux-ubuntu-"),
+    };
+
+    if compatible {
+        return Ok(());
+    }
+
+    let expected = match flavor {
+        BaseFlavor::Nixos => "linux-nixos-*",
+        BaseFlavor::Ubuntu => "linux-ubuntu-* or linux-debian-*",
+        BaseFlavor::Hybrid => "linux-ubuntu-*",
+    };
+    Err(RecipeError::Validation(format!(
+        "base.flavor '{flavor:?}' is incompatible with base.family '{}'; expected {expected}",
+        base.family
+    )))
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 /// Per-spec §"Secret + host-file hygiene": dest paths must be under
@@ -710,6 +734,33 @@ tags = ["latest"]
     }
 
     #[test]
+    fn rejects_invalid_stage_env_key() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "x.sh"
+
+[stage.env]
+"AH PROJECT ROOT" = "/tmp/project"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject invalid env key");
+        let msg = format!("{err}");
+        assert!(msg.contains("AH PROJECT ROOT"), "got: {msg}");
+    }
+
+    #[test]
     fn rejects_duplicate_stage_names() {
         let bad = r#"
 [recipe]
@@ -810,6 +861,7 @@ output_image_pattern = "ah-{family}-{project}"
 kind = "devcontainer"
 image = "debian:12-slim"
 family = "linux-debian-12"
+flavor = "ubuntu"
 
 [[stage]]
 name = "install-curl"
@@ -822,6 +874,7 @@ tags = ["latest"]
         assert_eq!(recipe.base.kind, BaseKind::Devcontainer);
         assert_eq!(recipe.base.image, "debian:12-slim");
         assert_eq!(recipe.base.family, "linux-debian-12");
+        assert_eq!(recipe.base.flavor, Some(BaseFlavor::Ubuntu));
 
         // The default kind for a recipe omitting `kind` is Vm.
         let vm = r#"
@@ -839,6 +892,81 @@ tags = ["latest"]
 "#;
         let recipe = Recipe::from_str(vm).expect("parse vm recipe");
         assert_eq!(recipe.base.kind, BaseKind::Vm);
+        assert_eq!(recipe.base.flavor, None);
+    }
+
+    #[test]
+    fn devcontainer_recipe_accepts_nixos_flavor() {
+        let dc = r#"
+[recipe]
+name = "agent-harbor"
+description = "project devcontainer"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-nixos:latest"
+family = "linux-nixos-24.11"
+flavor = "nixos"
+
+[[stage]]
+name = "agent-harbor-devcontainer-bootstrap"
+script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(dc).expect("parse nixos devcontainer recipe");
+        assert_eq!(recipe.base.kind, BaseKind::Devcontainer);
+        assert_eq!(recipe.base.flavor, Some(BaseFlavor::Nixos));
+    }
+
+    #[test]
+    fn rejects_incompatible_linux_base_flavor() {
+        let bad = r#"
+[recipe]
+name = "bad"
+description = "bad flavor"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-ubuntu:latest"
+family = "linux-nixos-24.11"
+flavor = "ubuntu"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject incompatible flavor");
+        let msg = format!("{err}");
+        assert!(msg.contains("incompatible"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_unknown_base_flavor_value() {
+        let bad = r#"
+[recipe]
+name = "bad"
+description = "unknown flavor"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-nixos:latest"
+family = "linux-nixos-24.11"
+flavor = "nixox"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject unknown flavor");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("unknown variant") || msg.contains("nixox"),
+            "got: {msg}"
+        );
     }
 
     #[test]

@@ -25,7 +25,7 @@
 [recipe]
 name = "agent-harbor-agents-base"
 description = "Layer-2.5 SC28: flavor-aware agentic CLI bundle on top of nixos-base / ubuntu-base / nix-on-ubuntu-base"
-output_image_pattern = "agent-harbor-agents-base"
+output_image_pattern = "agent-harbor-agents-base-{flavor}"
 maintainers = ["agent-harbor-devs"]
 
 [base]

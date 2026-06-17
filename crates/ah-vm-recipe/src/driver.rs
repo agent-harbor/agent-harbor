@@ -25,7 +25,7 @@ use crate::cache::{
 };
 use crate::docker::{DockerBuildOptions, build_devcontainer_image};
 use crate::expr::{Context as ExprContext, Expr};
-use crate::schema::{BaseKind, Recipe};
+use crate::schema::{BaseFlavor, BaseKind, Recipe};
 
 /// Build-time options.
 #[derive(Clone, Debug, Default)]
@@ -228,6 +228,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             &recipe.base.family,
             &tag,
             &self.arch,
+            recipe.base.flavor,
         );
         let working_vm_name = format!("{}-build-{}", final_image_name, chrono_like_timestamp(),);
 
@@ -618,6 +619,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             &recipe.base.family,
             &tag,
             &self.arch,
+            recipe.base.flavor,
         );
         let full_tag = format!("{image_name_base}:{tag}");
 
@@ -698,12 +700,22 @@ fn render_output_pattern(
     family: &str,
     tag: &str,
     arch: &str,
+    flavor: Option<BaseFlavor>,
 ) -> String {
     pattern
         .replace("{project}", project)
         .replace("{family}", family)
         .replace("{tag}", tag)
         .replace("{arch}", arch)
+        .replace("{flavor}", flavor.map(base_flavor_tag).unwrap_or("unknown"))
+}
+
+fn base_flavor_tag(flavor: BaseFlavor) -> &'static str {
+    match flavor {
+        BaseFlavor::Nixos => "nixos",
+        BaseFlavor::Ubuntu => "ubuntu",
+        BaseFlavor::Hybrid => "hybrid",
+    }
 }
 
 fn chrono_like_timestamp() -> String {
@@ -973,6 +985,19 @@ user = "admin"
 [output]
 tags = ["latest"]
 "#;
+
+    #[test]
+    fn output_pattern_supports_base_flavor_placeholder() {
+        let rendered = render_output_pattern(
+            "agent-harbor-agents-base-{flavor}-{arch}",
+            "agents",
+            "linux-nixos-24.11",
+            "latest",
+            "x86_64",
+            Some(BaseFlavor::Nixos),
+        );
+        assert_eq!(rendered, "agent-harbor-agents-base-nixos-x86_64");
+    }
 
     #[test]
     fn driver_calls_orchestrator_in_spec_order() {

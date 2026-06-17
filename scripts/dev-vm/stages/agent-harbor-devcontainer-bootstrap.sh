@@ -2,9 +2,10 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# SC11 in-container bootstrap for the Layer-3
+# SC11/SC28 in-container bootstrap for the Layer-3
 # `ah-linux-agent-harbor` (a.k.a. `ah-devcontainer-agent-harbor`)
-# image. Runs as the `vscode` user, invoked by the `ah vm build`
+# image. Runs as the recipe-selected user (`agent` for SC28 Family
+# A/B, `vscode` for the legacy hybrid), invoked by the `ah vm build`
 # RecipeDriver's Docker dispatch path (see
 # `crates/ah-vm-recipe/src/docker.rs`).
 #
@@ -37,10 +38,48 @@
 
 set -euo pipefail
 
-export PATH="/home/vscode/.nix-profile/bin:/home/vscode/.local/bin:$PATH"
+USER_NAME="$(id -un)"
+USER_HOME="${HOME:-}"
+if [[ -z "$USER_HOME" ]]; then
+  USER_HOME="$(cd ~ && pwd)"
+fi
+BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
+NIX_REQUIRED=1
+if [[ "$BASE_FLAVOR" == "ubuntu" ]]; then
+  NIX_REQUIRED=0
+fi
+
+export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
+export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 PROJECT_ROOT="${AH_PROJECT_ROOT:-/workspaces/agent-harbor}"
 
-echo "==> [SC11 bootstrap] starting on $(hostname) as $(id -un)" >&2
+can_sudo() {
+  command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1
+}
+
+run_nix() {
+  if [[ "$(id -u)" == "0" ]]; then
+    env "NIX_CONFIG=$NIX_CONFIG" nix "$@"
+  elif can_sudo; then
+    sudo -n env "PATH=$PATH" "HOME=/root" "NIX_CONFIG=$NIX_CONFIG" nix "$@"
+  else
+    env "NIX_CONFIG=$NIX_CONFIG" nix "$@"
+  fi
+}
+
+chown_if_needed() {
+  if [[ "$(id -u)" == "0" ]] || ! can_sudo; then
+    return
+  fi
+  for path in "$@"; do
+    if [[ -e "$path" ]]; then
+      sudo -n chown -R "$(id -u):$(id -g)" "$path"
+    fi
+  done
+}
+
+echo "==> [SC28 bootstrap] starting on $(hostname) as $USER_NAME" >&2
+echo "    base flavor:  $BASE_FLAVOR" >&2
 echo "    project root: $PROJECT_ROOT" >&2
 
 if [[ ! -d "$PROJECT_ROOT" ]]; then
@@ -52,62 +91,82 @@ cd "$PROJECT_ROOT"
 # 1. Sanity-check that the agentic toolchain inherited from
 # Layer-2.5 is available.
 if ! command -v ah >/dev/null 2>&1; then
-  echo "WARN: 'ah' not on PATH; Layer-2 should ship it" >&2
-fi
-if ! command -v nix >/dev/null 2>&1; then
-  echo "FAIL: 'nix' not on PATH; Layer-2 must have installed it" >&2
+  echo "FAIL: 'ah' not on PATH; Layer-2.5 must ship it" >&2
   exit 3
 fi
-echo "    nix:    $(command -v nix) ($(nix --version 2>&1 | head -1))" >&2
 echo "    ah:     $(command -v ah || echo '(missing)')" >&2
 
-# 2. Source the Nix profile so subsequent commands see the same env
-# as a login shell.
-# shellcheck disable=SC1091
-source /home/vscode/.nix-profile/etc/profile.d/nix.sh
+if [[ "$NIX_REQUIRED" == "1" ]]; then
+  if ! command -v nix >/dev/null 2>&1; then
+    echo "FAIL: '$BASE_FLAVOR' flavor requires nix on PATH" >&2
+    exit 4
+  fi
+
+  # Source whichever Nix profile exists so subsequent commands see
+  # the same PATH and SSL settings as a login shell.
+  for nix_profile in \
+    "$USER_HOME/.nix-profile/etc/profile.d/nix.sh" \
+    /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh \
+    /etc/profile.d/nix.sh; do
+    if [[ -r "$nix_profile" ]]; then
+      # shellcheck disable=SC1090
+      source "$nix_profile"
+      break
+    fi
+  done
+
+  echo "    nix:    $(command -v nix) ($(nix --version 2>&1 | head -1))" >&2
+else
+  echo "    nix:    intentionally absent for ubuntu flavor" >&2
+fi
 
 # 3. Substituter wiring — same as the host-side stage2-project.sh
 # step that hooks the host's /nix/store as a read-only substituter.
-if [[ -x /home/vscode/.local/bin/setup-nix-substituters ]]; then
-  /home/vscode/.local/bin/setup-nix-substituters || true
+if [[ -x "$USER_HOME/.local/bin/setup-nix-substituters" ]]; then
+  "$USER_HOME/.local/bin/setup-nix-substituters"
 fi
 
 # 4. Devshell warmup — primes nix develop's closure into the
 # container's nix store. Heaviest step on a cold cache.
-if [[ "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
+if [[ "$NIX_REQUIRED" == "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
   echo ">>> warming nix develop (heavy on cold cache)..." >&2
   if [[ -f flake.nix ]]; then
-    nix develop --command true || {
-      echo "WARN: nix develop warmup failed; continuing anyway" >&2
-    }
+    run_nix develop --accept-flake-config --command true
   else
-    echo "    no flake.nix at $PROJECT_ROOT; skipping warmup" >&2
+    echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
+    exit 5
   fi
 fi
 
 # 5. yarn install — same rationale as stage2-project.sh § 2.7:
 # without this every ide-e2e-harness::* test fails for "Couldn't
-# find the node_modules state file". Best-effort because not every
-# project has a yarn workspace.
+# find the node_modules state file".
 if [[ -f package.json && -f yarn.lock ]]; then
   echo ">>> running yarn install..." >&2
-  nix develop --command yarn install --immutable 2>&1 | tail -5 || {
-    echo "WARN: yarn install failed; continuing anyway" >&2
-  }
+  if [[ "$NIX_REQUIRED" == "1" ]]; then
+    run_nix develop --command yarn install --immutable
+  elif command -v yarn >/dev/null 2>&1; then
+    yarn install --immutable
+  else
+    echo "FAIL: package.json/yarn.lock present but yarn is not available" >&2
+    exit 6
+  fi
+  chown_if_needed node_modules .yarn/install-state.gz
 fi
 
 # 6. Verification probe.
-echo ">>> [SC11 bootstrap] verification" >&2
-if [[ -f flake.nix ]]; then
+echo ">>> [SC28 bootstrap] verification" >&2
+if [[ "$NIX_REQUIRED" == "1" ]]; then
   # nix-develop must produce a usable bash that can run `true`.
-  if ! nix develop --command true >/dev/null 2>&1; then
-    echo "FAIL: nix develop is not usable after bootstrap" >&2
-    exit 4
-  fi
+  run_nix develop --command true >/dev/null
   echo "    nix develop: usable" >&2
 fi
-if [[ -f package.json && -f yarn.lock && -f node_modules/.yarn-state.yml ]]; then
+if [[ -f package.json && -f yarn.lock ]]; then
+  if [[ ! -f node_modules/.yarn-state.yml ]]; then
+    echo "FAIL: node_modules/.yarn-state.yml missing after yarn install" >&2
+    exit 7
+  fi
   echo "    node_modules: populated" >&2
 fi
 
-echo "==> [SC11 bootstrap] done." >&2
+echo "==> [SC28 bootstrap] done." >&2

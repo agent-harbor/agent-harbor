@@ -3,7 +3,9 @@
   "build": {
     "dockerfile": "Dockerfile",
     "args": {
-      "AGENTS_BASE_IMAGE": "agent-harbor-agents-base:latest"
+      "BASE_FLAVOR": "nixos",
+      "AGENTS_BASE_IMAGE": "agent-harbor-agents-base-nixos:latest",
+      "WORKDIR_USER": "agent"
     }
   },
   "features": {},
@@ -46,31 +48,33 @@
       }
     }
   },
-  "remoteUser": "vscode",
-  "postCreateCommand": "WORKSPACE_DIR=/workspaces/agent-harbor /home/vscode/.local/bin/ah-devshell-warmup",
-  "postStartCommand": "sync-cargo-caches",
+  "remoteUser": "agent",
+  "runArgs": [
+    "--cap-add=SYS_ADMIN",
+    "--device=/dev/fuse",
+    "--security-opt=apparmor:unconfined"
+  ],
+  "postCreateCommand": "WORKSPACE_DIR=/workspaces/agent-harbor /home/agent/.local/bin/ah-devshell-warmup",
+  "postStartCommand": "/home/agent/.local/bin/sync-cargo-caches",
   "forwardPorts": [],
   "mounts": [
     // Mount host Nix store as read-only to share existing packages
     // (Layer-2 enables this via setup-nix-substituters when /nix/host-store is populated)
     "source=/nix/store,target=/nix/host-store,type=bind,readonly",
 
-    // Persistent Nix store using named volume — preserves Layer-2 + Layer-2.5 build content
-    "source=agent-harbor-nix-store,target=/nix/store,type=volume",
-
     // Mount host Cargo cache as read-only for sharing downloaded crates
     "source=${localEnv:HOME}/.cargo,target=/host-cargo,type=bind,readonly",
 
     // Persistent Cargo cache using named volume — preserves Layer-2 directory structure
-    "source=agent-harbor-cargo-cache,target=/home/vscode/.cargo,type=volume",
+    "source=agent-harbor-cargo-cache,target=/home/agent/.cargo,type=volume",
 
     // Per-language cache volumes (per Devcontainer-Cache-Guidelines.md)
-    "source=agent-harbor-npm-cache,target=/home/vscode/.npm,type=volume",
-    "source=agent-harbor-yarn-cache,target=/home/vscode/.yarn,type=volume",
-    "source=agent-harbor-pnpm-cache,target=/home/vscode/.cache/pnpm,type=volume",
-    "source=agent-harbor-pip-cache,target=/home/vscode/.cache/pip,type=volume",
-    "source=agent-harbor-go-build-cache,target=/home/vscode/.cache/go-build,type=volume",
-    "source=agent-harbor-go-mod-cache,target=/home/vscode/go/pkg/mod,type=volume"
+    "source=agent-harbor-npm-cache,target=/home/agent/.npm,type=volume",
+    "source=agent-harbor-yarn-cache,target=/home/agent/.yarn,type=volume",
+    "source=agent-harbor-pnpm-cache,target=/home/agent/.cache/pnpm,type=volume",
+    "source=agent-harbor-pip-cache,target=/home/agent/.cache/pip,type=volume",
+    "source=agent-harbor-go-build-cache,target=/home/agent/.cache/go-build,type=volume",
+    "source=agent-harbor-go-mod-cache,target=/home/agent/go/pkg/mod,type=volume"
   ],
 
   // Propagate environment variables from host for API keys and credentials

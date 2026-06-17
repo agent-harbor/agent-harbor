@@ -38,6 +38,7 @@
       # in nix/packages.nix to avoid the perSystem.packages self-merge
       # cycle that `config.packages.ah` triggers.
       ahPackage = config.legacyPackages.ah-binary or null;
+      agentPackages = config.legacyPackages.aiCodingAgents or [ ];
       # SC31: the in-VM AgentFS control-plane daemon — baked alongside
       # `ah` so the in-VM `InVmLocalServices::execute_agent` can wire an
       # `AgentFsProvider` to it (closes the SC30 in-VM AgentFS gap).
@@ -52,6 +53,16 @@
         root:x:0:0:root:/root:/bin/sh
         ah-enroll:x:602:602:Agent Harbor enrollment daemon:/var/lib/ah/enrollment-daemon:/sbin/nologin
         agent:x:605:605:Agent Harbor agent user:/home/agent:/bin/sh
+        nixbld1:x:30001:30000:Nix build user 1:/var/empty:/sbin/nologin
+        nixbld2:x:30002:30000:Nix build user 2:/var/empty:/sbin/nologin
+        nixbld3:x:30003:30000:Nix build user 3:/var/empty:/sbin/nologin
+        nixbld4:x:30004:30000:Nix build user 4:/var/empty:/sbin/nologin
+        nixbld5:x:30005:30000:Nix build user 5:/var/empty:/sbin/nologin
+        nixbld6:x:30006:30000:Nix build user 6:/var/empty:/sbin/nologin
+        nixbld7:x:30007:30000:Nix build user 7:/var/empty:/sbin/nologin
+        nixbld8:x:30008:30000:Nix build user 8:/var/empty:/sbin/nologin
+        nixbld9:x:30009:30000:Nix build user 9:/var/empty:/sbin/nologin
+        nixbld10:x:30010:30000:Nix build user 10:/var/empty:/sbin/nologin
         PASSWD
         cat >$out/etc/group <<'GROUP'
         root:x:0:
@@ -59,8 +70,35 @@
         ah-enroll-admin:x:603:
         ah-enroll-client:x:604:agent
         agent:x:605:
+        nixbld:x:30000:nixbld1,nixbld2,nixbld3,nixbld4,nixbld5,nixbld6,nixbld7,nixbld8,nixbld9,nixbld10
         GROUP
-        mkdir -p $out/home/agent $out/var/lib/ah/enrollment-daemon
+        mkdir -p $out/home/agent $out/var/empty $out/var/lib/ah/enrollment-daemon
+      '';
+
+      runtimeFiles = pkgs.runCommand "ah-devcontainer-runtime-files" { } ''
+        mkdir -p $out/etc/pam.d $out/etc/sudoers.d $out/usr/bin
+        ln -s /bin/env $out/usr/bin/env
+        cat >$out/etc/sudoers <<'SUDOERS'
+        Defaults env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH"
+        root ALL=(ALL:ALL) ALL
+        agent ALL=(root) NOPASSWD: ALL
+        #includedir /etc/sudoers.d
+        SUDOERS
+        chmod 0440 $out/etc/sudoers
+        cat >$out/etc/sudoers.d/agent <<'SUDOERS_AGENT'
+        Defaults:agent env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH"
+        agent ALL=(root) NOPASSWD: ALL
+        SUDOERS_AGENT
+        chmod 0440 $out/etc/sudoers.d/agent
+        cat >$out/etc/pam.d/sudo <<'PAM'
+        auth required ${pkgs.pam}/lib/security/pam_permit.so
+        account required ${pkgs.pam}/lib/security/pam_permit.so
+        password required ${pkgs.pam}/lib/security/pam_permit.so
+        session required ${pkgs.pam}/lib/security/pam_permit.so
+        PAM
+        chmod 0444 $out/etc/pam.d/sudo
+        mkdir -p $out/tmp
+        chmod 1777 $out/tmp
       '';
 
       # Entrypoint shim. The SC11 hybrid Dockerfile ships the same
@@ -75,17 +113,18 @@
         # SC31: when the image bake included `agentfs-daemon`, fork it
         # into the background so the in-VM `InVmLocalServices::
         # execute_agent` has a control socket to talk to. We use a
-        # deterministic path under /var/lib so the dispatcher can find
-        # it without out-of-band configuration; `AGENTFS_INTERPOSE_SOCKET`
+        # deterministic path under /tmp so the non-root container user can
+        # create it without special privileges; `AGENTFS_INTERPOSE_SOCKET`
         # mirrors what the SC27 NixOS module sets.
         if command -v agentfs-daemon >/dev/null 2>&1; then
-          mkdir -p /var/lib/agentfs-daemon/backstore 2>/dev/null || true
-          export AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock
-          rm -f "$AGENTFS_INTERPOSE_SOCKET" 2>/dev/null || true
+          state_dir="''${AGENTFS_STATE_DIR:-/tmp/agentfs-daemon}"
+          mkdir -p "$state_dir/backstore"
+          export AGENTFS_INTERPOSE_SOCKET="$state_dir/agentfs.sock"
+          rm -f "$AGENTFS_INTERPOSE_SOCKET"
           agentfs-daemon "$AGENTFS_INTERPOSE_SOCKET" \
               --backstore-mode HostFs \
-              --backstore-root /var/lib/agentfs-daemon/backstore \
-              >/var/log/agentfs-daemon.log 2>&1 &
+              --backstore-root "$state_dir/backstore" \
+              >"$state_dir/agentfs-daemon.log" 2>&1 &
         fi
 
         # Phase 2: dispatch.
@@ -131,14 +170,20 @@
             pkgs.gitMinimal
             pkgs.gnused
             pkgs.gnugrep
+            pkgs.hostname
             pkgs.iana-etc
             pkgs.jq
+            pkgs.nix
+            pkgs.pam
+            pkgs.sudo
             pkgs.tini
             pkgs.shadow
             entrypointShim
             usersFiles
+            runtimeFiles
             mitmCaMarker
           ]
+          ++ agentPackages
           # SC31: bake the in-VM AgentFS daemon into the Family A
           # devcontainer base when the legacyPackages alias is wired.
           # The entrypoint shim below forks `agentfs-daemon` (best
@@ -162,6 +207,7 @@
               "PATH=/bin:/usr/bin:/usr/local/bin"
               "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               "NIX_SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+              "NIX_CONFIG=experimental-features = nix-command flakes"
               "HOME=/home/agent"
               "AH_FLAVOR=nixos"
             ];
@@ -174,6 +220,24 @@
               "org.opencontainers.image.source" = "https://github.com/blocksense-network/agent-harbor";
             };
           };
+
+          fakeRootCommands = ''
+            if [ -L ./bin/sudo ]; then
+              sudo_target="$(readlink ./bin/sudo)"
+              rm ./bin/sudo
+              cp "$sudo_target" ./bin/sudo
+            fi
+            chown 0:0 ./bin/sudo
+            chmod 4755 ./bin/sudo
+            chown 605:605 ./home/agent
+            chmod 0755 ./home/agent
+            chown 0:0 ./var/empty
+            chmod 0555 ./var/empty
+            chown 602:602 ./var/lib/ah/enrollment-daemon
+            chmod 0750 ./var/lib/ah/enrollment-daemon
+            chown 0:0 ./tmp
+            chmod 1777 ./tmp
+          '';
         };
     in
     {

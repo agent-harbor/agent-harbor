@@ -10,10 +10,11 @@
 # download instead of `nix profile install` — matching the Family B
 # charter (no Nix in the image).
 #
-# Per-package gating mirrors the SC11 Nix path's `lib.optional` blocks:
-# each install is independent; failures are recorded but don't abort.
+# Per-package gating mirrors the SC11 Nix path's `lib.optional` blocks.
+# Supported installs are attempted independently for readable diagnostics,
+# then the script exits non-zero if any required agent failed.
 
-set -uo pipefail
+set -euo pipefail
 
 OK_COUNT=0
 FAIL_COUNT=0
@@ -29,7 +30,7 @@ npm_install() {
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILED+=("${display}")
-    echo "    WARN: ${display} install failed (continuing)" >&2
+    echo "    FAIL: ${display} install failed" >&2
   fi
 }
 
@@ -58,7 +59,7 @@ x86_64 | amd64 | aarch64 | arm64)
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILED+=("crush")
-    echo "    WARN: crush install failed (continuing)" >&2
+    echo "    FAIL: crush install failed" >&2
   fi
   ;;
 esac
@@ -72,13 +73,13 @@ if curl -fsSL https://github.com/block/goose/releases/latest/download/download_c
 else
   FAIL_COUNT=$((FAIL_COUNT + 1))
   FAILED+=("goose-cli")
-  echo "    WARN: goose-cli install failed (continuing)" >&2
+  echo "    FAIL: goose-cli install failed" >&2
 fi
 
 # windsurf — x86_64-only direct download. Skipped on arm.
 case "${arch}" in
 x86_64 | amd64)
-  echo "==> windsurf (x86_64 direct download): SKIPPED (no stable URL yet)" >&2
+  echo "==> windsurf (x86_64 direct download): not installed by Ubuntu flavor; no stable upstream URL is pinned" >&2
   ;;
 *)
   echo "==> windsurf: SKIPPED on ${arch}" >&2
@@ -88,9 +89,7 @@ esac
 echo "==> install-agents-ubuntu: ${OK_COUNT} installed, ${FAIL_COUNT} failed" >&2
 if ((FAIL_COUNT > 0)); then
   echo "    failed: ${FAILED[*]}" >&2
+  exit 1
 fi
 
-# Exit success even when some failed — the layer is usable for the
-# agents that did install; the consumer verifies via the layer-2.5
-# probe.
 exit 0

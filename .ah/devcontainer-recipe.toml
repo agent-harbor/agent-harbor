@@ -69,7 +69,7 @@ cache_key_inputs = [
 ]
 
 [stage.env]
-AH_PROJECT_ROOT = "/workspaces/agent-harbor"
+AH_PROJECT_ROOT = "/mnt/workspaces"
 
 # Mount the host's repo root inside the container so the bootstrap
 # script can find flake.nix / yarn.lock / package.json.

@@ -41,7 +41,7 @@ cache_key_inputs = [
 ]
 
 [stage.env]
-AH_PROJECT_ROOT = "/workspaces/agent-harbor"
+AH_PROJECT_ROOT = "/mnt/workspaces"
 # Ubuntu flavor has no Nix; the bootstrap script honours this and
 # skips the `nix develop` warmup step.
 AH_BASE_FLAVOR = "ubuntu"

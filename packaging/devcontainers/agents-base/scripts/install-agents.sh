@@ -7,16 +7,16 @@
 #
 # Source of truth: `nix/package-sets/tools.nix`'s `aiCodingAgents`
 # attribute. This script lists the same packages and installs each
-# one individually so a missing package on a particular arch (e.g.
-# `windsurf` on aarch64-linux, `crush` on darwin) doesn't take down
-# the whole install — same disposition as the Nix attribute's
-# `lib.optional` gating.
+# one individually so the log identifies the exact missing package.
+# Platform-gated packages are added only when applicable; any required
+# install failure aborts the layer after all package diagnostics are
+# collected.
 #
 # We use `nix profile install` (single-user store) which lands
 # binaries on /home/vscode/.nix-profile/bin (already on PATH from
 # the Layer-2 nix.sh wiring).
 
-set -uo pipefail
+set -euo pipefail
 
 # Source the Nix profile so `nix` is on PATH for this script (Docker
 # layers don't run /etc/profile.d).
@@ -72,16 +72,14 @@ for agent in "${AGENTS[@]}"; do
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILED+=("$agent")
-    echo "    WARN: $agent install failed (continuing)" >&2
+    echo "    FAIL: $agent install failed" >&2
   fi
 done
 
 echo "==> install-agents: $OK_COUNT installed, $FAIL_COUNT failed" >&2
 if ((FAIL_COUNT > 0)); then
   echo "    failed: ${FAILED[*]}" >&2
+  exit 1
 fi
 
-# Exit success even when some failed — the layer is usable for the
-# agents that did install; the consumer is supposed to verify via
-# `.devcontainer/ah-healthcheck`.
 exit 0
