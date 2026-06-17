@@ -198,7 +198,8 @@ async fn poll_once(client: &RestClient, device_code: &str) -> Result<PollOutcome
 
     // Non-2xx: RFC 8628 polling states arrive as HTTP 400 with `{ "error": .. }`.
     let parsed: Option<DeviceTokenErrorBody> = serde_json::from_slice(&body).ok();
-    match parsed.as_ref().map(|b| b.error.as_str()) {
+    let error_code = parsed.as_ref().and_then(|b| super::safe_oauth_error_code(&b.error));
+    match error_code {
         Some("authorization_pending") => Ok(PollOutcome::Pending),
         Some("slow_down") => Ok(PollOutcome::SlowDown),
         Some("access_denied") => {
@@ -211,7 +212,7 @@ async fn poll_once(client: &RestClient, device_code: &str) -> Result<PollOutcome
         Some(other) => bail!("device/token error: {other}"),
         None => bail!(
             "device/token failed with HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
+            super::oauth_error_summary(&body)
         ),
     }
 }
@@ -262,4 +263,47 @@ pub async fn refresh_tokens(base_url: &str, refresh_token: &str) -> Result<Refre
         )
         .await?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    async fn start_bad_device_token_server() -> (String, JoinHandle<()>) {
+        async fn bad_device_token() -> impl IntoResponse {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "device poll failed: device_code=dev-secret access_token=sk-device-leaked refresh_token=rt-device-leaked",
+            )
+        }
+
+        let app = Router::new().route(DEVICE_TOKEN_PATH, post(bad_device_token));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    async fn device_token_error_redacts_unparseable_response_body() {
+        let (base_url, handle) = start_bad_device_token_server().await;
+        let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();
+
+        let err = poll_once(&client, "dev-secret")
+            .await
+            .expect_err("device-token poll should fail");
+        let rendered = err.to_string();
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(rendered.contains("device/token failed with HTTP 500 Internal Server Error"));
+        assert!(!rendered.contains("dev-secret"));
+        assert!(!rendered.contains("sk-device-leaked"));
+        assert!(!rendered.contains("rt-device-leaked"));
+    }
 }

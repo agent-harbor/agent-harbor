@@ -347,6 +347,52 @@ pub async fn cleanup_temp_dirs(config: &CredentialsConfig, max_age_seconds: u64)
     Ok(())
 }
 
+#[cfg(unix)]
+fn validate_private_dir(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::PermissionDenied(path.to_path_buf()));
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(Error::PermissionDenied(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_file(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::PermissionDenied(path.to_path_buf()));
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o177 != 0 {
+        return Err(Error::PermissionDenied(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_tree(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::PermissionDenied(path.to_path_buf()));
+    }
+    if metadata.is_dir() {
+        validate_private_dir(path)?;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            validate_private_tree(&entry.path())?;
+        }
+        return Ok(());
+    }
+    if metadata.is_file() {
+        return validate_private_file(path);
+    }
+    Err(Error::PermissionDenied(path.to_path_buf()))
+}
+
 /// Validate that all required directories and files have correct permissions
 pub async fn validate_permissions(config: &CredentialsConfig) -> Result<()> {
     let dirs = vec![
@@ -362,15 +408,7 @@ pub async fn validate_permissions(config: &CredentialsConfig) -> Result<()> {
 
         #[cfg(unix)]
         {
-            let metadata = fs::metadata(&dir)?;
-            let permissions = metadata.permissions();
-            let mode = permissions.mode();
-
-            // Check that directory has owner-only access (0700)
-            // Reject any group or other permissions
-            if mode & 0o077 != 0 {
-                return Err(Error::PermissionDenied(dir));
-            }
+            validate_private_dir(&dir)?;
         }
 
         #[cfg(not(unix))]
@@ -388,28 +426,17 @@ pub async fn validate_permissions(config: &CredentialsConfig) -> Result<()> {
     // Validate credential files under keys/ (if any)
     let keys_dir = config.keys_dir()?;
     if keys_dir.exists() {
-        let entries = fs::read_dir(&keys_dir)?;
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                #[cfg(unix)]
-                {
-                    let metadata = entry.metadata()?;
-                    let permissions = metadata.permissions();
-                    let mode = permissions.mode();
-                    if mode & 0o177 != 0 {
-                        return Err(Error::PermissionDenied(entry.path()));
-                    }
-                }
+        #[cfg(unix)]
+        {
+            validate_private_tree(&keys_dir)?;
+        }
 
-                #[cfg(not(unix))]
-                {
-                    tracing::warn!(
-                        "Permission validation not fully supported on non-Unix platforms for credential file: {}",
-                        entry.path().display()
-                    );
-                }
-            }
+        #[cfg(not(unix))]
+        {
+            tracing::warn!(
+                "Permission validation not fully supported on non-Unix platforms for credential tree: {}",
+                keys_dir.display()
+            );
         }
     }
 
@@ -418,14 +445,7 @@ pub async fn validate_permissions(config: &CredentialsConfig) -> Result<()> {
     if accounts_file.exists() {
         #[cfg(unix)]
         {
-            let metadata = fs::metadata(&accounts_file)?;
-            let permissions = metadata.permissions();
-            let mode = permissions.mode();
-
-            // Check that file has owner-only access (0600)
-            if mode & 0o177 != 0 {
-                return Err(Error::PermissionDenied(accounts_file));
-            }
+            validate_private_file(&accounts_file)?;
         }
 
         #[cfg(not(unix))]

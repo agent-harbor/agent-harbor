@@ -18,6 +18,8 @@ use url::Url;
 use crate::error::{Result, SyncError};
 use crate::wire::{GetObjectResponse, ListObjectsResponse, PutObjectRequest, PutObjectResponse};
 
+const REDACTED_RESPONSE_BODY: &str = "response body redacted";
+
 /// The result of a `PUT` attempt that distinguishes a stale-version conflict
 /// (HTTP 409) from success, so the push loop can pull + re-resolve.
 #[derive(Debug)]
@@ -93,8 +95,7 @@ impl VaultSyncTransport {
         let resp = self.authed(self.http.put(url)).json(&body).send().await?;
         let status = resp.status();
         if status == StatusCode::CONFLICT {
-            let detail = resp.text().await.unwrap_or_default();
-            return Ok(PutOutcome::Conflict(detail));
+            return Ok(PutOutcome::Conflict(REDACTED_RESPONSE_BODY.to_string()));
         }
         if !status.is_success() {
             return Err(server_error(status, resp).await);
@@ -145,12 +146,53 @@ impl VaultSyncTransport {
     }
 }
 
-/// Turn a non-success response into a [`SyncError::Server`] with a best-effort
-/// body for diagnostics.
-async fn server_error(status: StatusCode, resp: reqwest::Response) -> SyncError {
-    let body = resp.text().await.unwrap_or_default();
+/// Turn a non-success response into a [`SyncError::Server`] without rendering
+/// the server body, which can include echoed bearer tokens or credential fields.
+async fn server_error(status: StatusCode, _resp: reqwest::Response) -> SyncError {
     SyncError::Server {
         status: status.as_u16(),
-        body,
+        body: REDACTED_RESPONSE_BODY.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    async fn start_bad_object_server() -> (String, JoinHandle<()>) {
+        async fn bad_list() -> impl IntoResponse {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vault error: authorization=Bearer bearer-leaked access_token=sk-sync-leaked refresh_token=rt-sync-leaked",
+            )
+        }
+
+        let app = Router::new().route("/api/v1/vault/objects", get(bad_list));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    async fn server_errors_redact_response_bodies() {
+        let (base_url, handle) = start_bad_object_server().await;
+        let transport = VaultSyncTransport::from_url(&base_url, "bearer-leaked").unwrap();
+
+        let err = transport.list_objects().await.expect_err("mock returns a server error");
+        let rendered = err.to_string();
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(rendered.contains("vault-sync server error (status 500)"));
+        assert!(rendered.contains(REDACTED_RESPONSE_BODY));
+        assert!(!rendered.contains("bearer-leaked"));
+        assert!(!rendered.contains("sk-sync-leaked"));
+        assert!(!rendered.contains("rt-sync-leaked"));
     }
 }

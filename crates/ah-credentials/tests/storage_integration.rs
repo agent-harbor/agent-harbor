@@ -354,6 +354,52 @@ async fn test_credential_file_permissions_and_validation() {
     }
 }
 
+/// Validates nested credential files under keys/{account}/ are permission-checked.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_validate_permissions_rejects_world_readable_nested_credential_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let log_path = test_utils::setup_test_logging(
+        "test_validate_permissions_rejects_world_readable_nested_credential_file",
+    );
+    if let Err(e) = std::fs::write(&log_path, "Testing nested credential file permissions\n") {
+        panic!("Failed to write to test log {}: {}", log_path.display(), e);
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = test_config(&temp_dir);
+
+    let path = write_credential_file(
+        &config,
+        "leaky-account",
+        &ah_credentials::AgentSoftware::Codex,
+        false,
+        br#"{ "auth": { "access_token": "sk-world-readable" } }"#,
+    )
+    .await
+    .unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let err = validate_permissions(&config)
+        .await
+        .expect_err("nested world-readable credential file must be rejected");
+    assert!(
+        matches!(err, ah_credentials::Error::PermissionDenied(ref p) if p == &path),
+        "unexpected error: {err:?}"
+    );
+
+    if let Err(e) = std::fs::write(&log_path, "Nested credential file rejection completed\n") {
+        panic!(
+            "Failed to write completion to test log {}: {}",
+            log_path.display(),
+            e
+        );
+    }
+}
+
 /// Tests that stale error accounts older than 90 days are pruned on load.
 #[tokio::test]
 async fn test_stale_metadata_cleanup_on_load() {

@@ -356,11 +356,9 @@ async fn exchange_code(
     if status.is_success() {
         return serde_json::from_slice(&bytes).context("decode token-exchange success body");
     }
-    // Surface the OAuth error code for diagnosability.
-    let err = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str().map(String::from)))
-        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
+    // Surface only the OAuth error code; server bodies commonly contain echoed
+    // request fields or provider diagnostics and must not enter terminal logs.
+    let err = super::oauth_error_summary(&bytes);
     bail!("token exchange failed (HTTP {status}): {err}");
 }
 
@@ -444,6 +442,25 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    async fn start_bad_token_server() -> (String, JoinHandle<()>) {
+        async fn bad_token() -> impl IntoResponse {
+            (
+                StatusCode::BAD_REQUEST,
+                "token exchange failed: access_token=sk-browser-leaked refresh_token=rt-browser-leaked code_verifier=verifier-leaked",
+            )
+        }
+
+        let app = Router::new().route(TOKEN_PATH, post(bad_token));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, handle)
+    }
 
     #[test]
     fn authorize_url_has_pkce_params() {
@@ -490,5 +507,28 @@ mod tests {
     fn split_target_separates_path_and_query() {
         assert_eq!(split_target("/callback?a=1"), ("/callback", "a=1"));
         assert_eq!(split_target("/callback"), ("/callback", ""));
+    }
+
+    #[tokio::test]
+    async fn token_exchange_error_redacts_sensitive_response_body() {
+        let (base_url, handle) = start_bad_token_server().await;
+
+        let err = exchange_code(
+            &base_url,
+            "auth-code",
+            "pkce-verifier",
+            "http://127.0.0.1:12345/callback",
+        )
+        .await
+        .expect_err("token exchange should fail");
+        let rendered = err.to_string();
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(rendered.contains("token exchange failed (HTTP 400 Bad Request)"));
+        assert!(!rendered.contains("sk-browser-leaked"));
+        assert!(!rendered.contains("rt-browser-leaked"));
+        assert!(!rendered.contains("verifier-leaked"));
     }
 }

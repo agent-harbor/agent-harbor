@@ -336,3 +336,26 @@ fn print_line(line: &str) {
         println!("{line}");
     }
 }
+
+pub(crate) const REDACTED_RESPONSE_BODY: &str = "response body redacted";
+
+pub(crate) fn oauth_error_summary(bytes: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .and_then(safe_oauth_error_code)
+                .map(|code| format!("oauth error {code}"))
+        })
+        .unwrap_or_else(|| REDACTED_RESPONSE_BODY.to_string())
+}
+
+pub(crate) fn safe_oauth_error_code(value: &str) -> Option<&str> {
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    valid.then_some(value)
+}
