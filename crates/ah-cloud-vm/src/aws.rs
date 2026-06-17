@@ -280,6 +280,34 @@ impl AwsEc2Orchestrator {
         Self::new(creds, config)
     }
 
+    /// Resolve the AH base image to a concrete AMI id by querying
+    /// DescribeImages for self-owned images carrying the `ah-name` tag.
+    /// The CLI passes the `default` sentinel (or an AH-canonical name);
+    /// real EC2 and strict mocks validate ImageId, so the name must be
+    /// resolved before RunInstances.
+    fn resolve_base_image(&self) -> Result<String, VmError> {
+        let body = self.call(
+            "DescribeImages",
+            &[
+                ("Owner.1", "self".to_string()),
+                ("Filter.1.Name", "tag-key".to_string()),
+                ("Filter.1.Value.1", "ah-name".to_string()),
+            ],
+        )?;
+        if let Some(start) = body.find("<imageId>") {
+            let after = &body[start + "<imageId>".len()..];
+            if let Some(end) = after.find("</imageId>") {
+                return Ok(after[..end].to_string());
+            }
+        }
+        Err(VmError::OperationFailed(
+            "no AH base image found: DescribeImages (tag-key=ah-name, owner=self) \
+             returned no AMI. Register and tag the agent-harbor base image in this \
+             account/region first."
+                .into(),
+        ))
+    }
+
     /// Compute the regional EC2 endpoint.
     pub fn endpoint(&self) -> String {
         if let Some(o) = &self.config.endpoint_override {
@@ -538,14 +566,16 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             }
         };
 
-        // 2. Resolve image_ref.
+        // 2. Resolve image_ref. An explicit `ami-…` is used verbatim;
+        // anything else (the CLI's `default` sentinel or an AH-canonical
+        // name) is resolved to a concrete AMI via DescribeImages. This
+        // makes the adapter correct against the real EC2 API and strict
+        // mocks (Moto) that reject a non-`ami-` ImageId, instead of
+        // round-tripping the name.
         let image_id = if opts.image.starts_with("ami-") {
             opts.image.to_string()
         } else {
-            // The CLI passes the AH-canonical name; in a real adapter we
-            // would call DescribeImages and pick the matching AMI. For
-            // the MVP we just round-trip the name.
-            opts.image.to_string()
+            self.resolve_base_image()?
         };
 
         // 3. RunInstances.
@@ -875,6 +905,62 @@ mod tests {
                 .map(|s| s.starts_with("AWS4-Test"))
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn resolves_base_image_via_describe_images_when_not_ami() {
+        // When the image is not an explicit `ami-…` (the CLI passes the
+        // `default` sentinel), the adapter must resolve it to a concrete
+        // AMI via DescribeImages before RunInstances — otherwise a strict
+        // EC2 API / mock (Moto) rejects `ImageId=default`.
+        let server = MockServer::start();
+        server.route(Method::Post, "/", |req| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("Action=DescribeImages") {
+                CannedResponse::ok_xml(
+                    r#"<?xml version="1.0"?>
+                    <DescribeImagesResponse>
+                      <imagesSet>
+                        <item><imageId>ami-resolved</imageId></item>
+                      </imagesSet>
+                    </DescribeImagesResponse>"#,
+                )
+            } else {
+                CannedResponse::ok_xml(
+                    r#"<?xml version="1.0"?>
+                    <RunInstancesResponse>
+                      <instancesSet>
+                        <item><instanceId>i-resolved01</instanceId></item>
+                      </instancesSet>
+                    </RunInstancesResponse>"#,
+                )
+            }
+        });
+
+        let orch = orchestrator_for(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("resolve-vm"),
+            image: "default",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let id = orch.create_vm(&opts).expect("create_vm");
+        assert_eq!(id, "i-resolved01");
+
+        let captured = server.captured();
+        // Two calls: DescribeImages (resolution) then RunInstances.
+        assert_eq!(captured.len(), 2);
+        let describe = String::from_utf8_lossy(&captured[0].body);
+        assert!(describe.contains("Action=DescribeImages"));
+        assert!(describe.contains("ah-name"));
+        let run = String::from_utf8_lossy(&captured[1].body);
+        assert!(run.contains("Action=RunInstances"));
+        // The resolved AMI, not the literal `default`, reaches RunInstances.
+        assert!(run.contains("ImageId=ami-resolved"));
+        assert!(!run.contains("ImageId=default"));
     }
 
     #[test]
