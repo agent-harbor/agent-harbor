@@ -268,9 +268,7 @@ impl AwsEc2Orchestrator {
     /// API at an explicit endpoint. Used to drive the adapter against a
     /// mock EC2 server (e.g. Moto in the SC15 mock-cloud lane) without
     /// changing the credential-resolution path.
-    pub fn from_default_chain_with_endpoint(
-        endpoint: impl Into<String>,
-    ) -> Result<Self, VmError> {
+    pub fn from_default_chain_with_endpoint(endpoint: impl Into<String>) -> Result<Self, VmError> {
         let creds = AwsCredentials::resolve(CredentialSource::Auto)
             .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
         let config = AwsEc2Config {
