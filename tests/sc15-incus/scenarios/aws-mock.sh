@@ -31,17 +31,19 @@ scenario_log "mock-cloud Moto reachable at $MOCK_IP:4566"
 # temporary-VM cleanup; bound the launch so it is interrupted during the
 # (doomed) enrollment wait, leaving the created instance in Moto.
 scenario_log "launching create via aws-ec2 adapter against Moto (wire-shape only)"
+# `ah <agent>` drives a TUI that needs a PTY; `incus exec` provides none,
+# so wrap in `script` with a fixed size (a 0x0 winsize panics the vt100
+# grid). The carrier-bearing create_vm fires during session start, before
+# the doomed enrollment wait.
 INCUS_PROJECT="$PROJECT" timeout 60 incus exec ah-host -- \
   env \
   AWS_ACCESS_KEY_ID=test \
   AWS_SECRET_ACCESS_KEY=test \
   AWS_REGION=us-east-1 \
   AWS_EC2_ENDPOINT="http://$MOCK_IP:4566" \
-  "$AH_BIN" codex \
-  --sandbox-type vm \
-  --vm-orchestrator aws-ec2 \
-  "say hello and exit" \
-  --output-format json >/dev/null 2>&1 || true
+  TERM=xterm \
+  script -qec "stty rows 40 cols 120 2>/dev/null; $AH_BIN codex --sandbox-type vm --vm-orchestrator aws-ec2 'say hello and exit' --output-format json" /dev/null \
+  >/dev/null 2>&1 || true
 
 scenario_assert_moto_instance_created "$MOCK_IP" 4566
 scenario_assert_moto_carrier_roundtrip "$MOCK_IP" 4566
