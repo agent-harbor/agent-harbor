@@ -66,6 +66,26 @@ Per-milestone reports referenced below:
 
 ## 2. SC15 live scenarios — 6 scenarios × 2 base families = 12 PASS matrix
 
+> **SC29 live-run status (2026-06-17, Linux host).** The deferred
+> per-role image wiring is now done: `nix/sc15-role-images.nix` exposes
+> `nixosConfigurations.sc15-<role>` for all seven roles (with the `ah`
+> overlay), `tests/sc15-incus/scripts/build-role-images.sh` builds +
+> imports them as `sc15-<role>` Incus aliases, and `run.sh` launches each
+> instance from its role image. **Substrate-readiness now passes on this
+> host inside disposable Incus containers**: k3s control-plane reaches
+> `Ready` and runs a busybox pod to `Succeeded`; the Nomad server becomes
+> leader and a `raw_exec` batch job runs to `Complete`; `ah-host` runs
+> `ah`; mock-cloud's wiremock binds its 8 ports. Harness fixes that got
+> there: host sysctls for kubelet, `lxdbr0` firewall-trust for DHCP,
+> `vxlan` module, bridge `dns.domain=lxd`, nomad `alloc_mounts`
+> ReadWritePaths, and the wiremock `jre` (was `jre_minimal`). **Still
+> remaining for the green scenario matrix**: the wiremock *mock corpus*
+> (`tests/sc15-incus/mock-cloud-mappings/`, never authored) for the
+> `*-mock` scenarios, and the in-cluster agent lifecycle (`ah <agent>
+> --sandbox-type vm --vm-orchestrator …` → enrollment → bootstrap →
+> agent run → AHR) that every scenario asserts. `kubevirt-real` needs
+> nested virt and is outside the 6×2 matrix.
+
 Per [SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md) §"Scenarios" and
 the SC27 live-verification log, the SC15 harness wiring is complete and
 every scenario currently SKIPs (POSIX exit 77) until the two AH base-
