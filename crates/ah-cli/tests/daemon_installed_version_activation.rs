@@ -42,7 +42,7 @@ fn daemon_activate_installed_version_cli_parses_contract_flags() {
     ])
     .unwrap_or_else(|error| panic!("parse failed: {error}; {}", log.failure_hint()));
 
-    let Commands::Daemon(args) = cli.command else {
+    let Some(Commands::Daemon(args)) = cli.command else {
         panic!("expected daemon command; {}", log.failure_hint());
     };
     let DaemonSubcommands::ActivateInstalledVersion(args) = args.command else {
@@ -102,7 +102,7 @@ fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
     ])
     .unwrap_or_else(|error| panic!("parse failed: {error}; {}", log.failure_hint()));
 
-    let Commands::Daemon(args) = cli.command else {
+    let Some(Commands::Daemon(args)) = cli.command else {
         panic!("expected daemon command; {}", log.failure_hint());
     };
     let DaemonSubcommands::CleanupInstalledVersion(args) = args.command else {

@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: repo_init_e2e
+initialPrompt: Initialize a repository for Agent Harbor development.
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - sessionStart:
+      sessionId: repo-init-e2e
+  - llmResponse:
+      - assistant:
+          - content: I will inspect the repository and write an initialization marker.
+            relativeTime: 0
+  - agentToolUse:
+      toolName: writeFile
+      args:
+        path: repo-init-marker.txt
+        content: repo init e2e completed
+      result: File written
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Repository initialization completed.
+            relativeTime: 0
+expect:
+  stopReason: end_turn

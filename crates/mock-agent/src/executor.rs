@@ -532,6 +532,13 @@ impl Agent for ScenarioAgent {
         args: PromptRequest,
     ) -> Result<PromptResponse, agent_client_protocol_schema::Error> {
         let session_id = args.session_id.0.to_string();
+        if let Err(message) = record_and_validate_prompt(&args) {
+            return Err(agent_client_protocol_schema::Error {
+                code: -32000,
+                message,
+                data: None,
+            });
+        }
         let mut cancelled = self.get_cancel_flag(&session_id).await;
 
         if !cancelled {
@@ -642,6 +649,46 @@ impl Agent for ScenarioAgent {
         agent_client_protocol_schema::Error,
     > {
         Ok(agent_client_protocol_schema::SetSessionModeResponse { meta: None })
+    }
+}
+
+fn record_and_validate_prompt(args: &PromptRequest) -> Result<(), String> {
+    let prompt_text = prompt_request_text(args);
+
+    if let Ok(path) = std::env::var("MOCK_AGENT_PROMPT_LOG") {
+        if !path.trim().is_empty() {
+            std::fs::write(&path, &prompt_text)
+                .map_err(|err| format!("failed to write MOCK_AGENT_PROMPT_LOG {path}: {err}"))?;
+        }
+    }
+
+    if let Ok(expected) = std::env::var("MOCK_AGENT_EXPECT_PROMPT_CONTAINS") {
+        if !expected.is_empty() && !prompt_text.contains(&expected) {
+            return Err(format!(
+                "prompt did not contain expected fragment {expected:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn prompt_request_text(args: &PromptRequest) -> String {
+    args.prompt.iter().map(content_block_text).collect::<Vec<_>>().join("\n")
+}
+
+fn content_block_text(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text(text) => text.text.clone(),
+        ContentBlock::Resource(resource) => match &resource.resource {
+            agent_client_protocol_schema::EmbeddedResourceResource::TextResourceContents(text) => {
+                text.text.clone()
+            }
+            agent_client_protocol_schema::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                blob.blob.clone()
+            }
+        },
+        other => format!("{other:?}"),
     }
 }
 

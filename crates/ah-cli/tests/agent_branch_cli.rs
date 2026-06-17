@@ -18,7 +18,7 @@ fn test_cli_parsing_branch_list() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -36,7 +36,7 @@ fn test_cli_parsing_branch_list_json() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -63,7 +63,7 @@ fn test_cli_parsing_branch_create() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -83,7 +83,7 @@ fn test_cli_parsing_branch_create_dry_run() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -102,7 +102,7 @@ fn test_cli_parsing_branch_create_no_enter() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -121,7 +121,7 @@ fn test_cli_parsing_branch_enter() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -149,7 +149,7 @@ fn test_cli_parsing_branch_enter_with_command() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -176,7 +176,7 @@ fn test_cli_parsing_branch_delete() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -196,7 +196,7 @@ fn test_cli_parsing_branch_default_subcommand() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)
@@ -211,7 +211,7 @@ fn test_cli_parsing_branch_with_global_mount() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Branch(ref b)

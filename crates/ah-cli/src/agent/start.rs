@@ -4465,9 +4465,9 @@ impl AgentStartArgs {
                     let id = orchestrator
                         .create_vm(&opts)
                         .map_err(|e| anyhow::anyhow!("failed to create temporary VM: {}", e))?;
-                    orchestrator
-                        .start_vm(&id)
-                        .map_err(|e| anyhow::anyhow!("failed to start temporary VM '{}': {}", id, e))?;
+                    orchestrator.start_vm(&id).map_err(|e| {
+                        anyhow::anyhow!("failed to start temporary VM '{}': {}", id, e)
+                    })?;
                     tracing::info!(vm_id = %id, "temporary VM created and started");
                     Ok((id, true))
                 }

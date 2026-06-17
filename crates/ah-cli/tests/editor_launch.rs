@@ -80,7 +80,7 @@ fn editor_launch_cli_parses_trailing_editor_args() {
         "README.md",
     ]);
 
-    let ah_cli::Commands::Editor(editor_args) = cli.command else {
+    let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
     };
     let ah_cli::editor::EditorCommand::Launch(launch) = editor_args.command else {

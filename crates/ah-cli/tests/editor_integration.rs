@@ -56,7 +56,7 @@ fn editor_install_vscode_cli_parses_fixture_url() {
         "--dry-run",
     ]);
 
-    let ah_cli::Commands::Editor(editor_args) = cli.command else {
+    let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
     };
     let ah_cli::editor::EditorCommand::Install(install) = editor_args.command else {
@@ -179,7 +179,7 @@ fn editor_install_emacs_cli_parses_modes() {
         "--dry-run",
     ]);
 
-    let ah_cli::Commands::Editor(editor_args) = cli.command else {
+    let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
     };
     let ah_cli::editor::EditorCommand::Install(install) = editor_args.command else {
@@ -443,7 +443,7 @@ fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
         "--dry-run",
     ]);
 
-    let ah_cli::Commands::Editor(editor_args) = cli.command else {
+    let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
     };
     let ah_cli::editor::EditorCommand::Install(install) = editor_args.command else {

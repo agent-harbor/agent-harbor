@@ -39,7 +39,7 @@ fn test_cli_parsing_enroll_spiffe() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { ref subcommand }
+        Some(Commands::Agent { ref subcommand })
             if matches!(subcommand.as_ref(), AgentCommands::Enroll(args)
                 if args.remote_server == "https://ap.example.com:4433"
                     && args.expected_server_id == Some("spiffe://example.org/ah/serve".to_string())
@@ -66,7 +66,7 @@ fn test_cli_parsing_enroll_files() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert_eq!(
                     enroll_args.identity,
@@ -100,7 +100,7 @@ fn test_cli_parsing_enroll_vault() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert_eq!(
                     enroll_args.identity,
@@ -135,7 +135,7 @@ fn test_cli_parsing_enroll_exec() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert_eq!(
                     enroll_args.identity,
@@ -175,7 +175,7 @@ fn test_cli_parsing_enroll_follower_settings() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert_eq!(enroll_args.name, Some("my-follower".to_string()));
                 assert_eq!(
@@ -206,7 +206,7 @@ fn test_cli_parsing_enroll_execution_settings() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert!(enroll_args.real_exec);
                 assert!(enroll_args.non_interactive);
@@ -255,7 +255,7 @@ fn test_enroll_files_requires_cert_file() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 let result = enroll_args.validate_identity_config();
                 assert!(result.is_err());
@@ -284,7 +284,7 @@ fn test_enroll_files_requires_key_file() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 let result = enroll_args.validate_identity_config();
                 assert!(result.is_err());
@@ -313,7 +313,7 @@ fn test_enroll_vault_requires_vault_addr() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 let result = enroll_args.validate_identity_config();
                 assert!(result.is_err());
@@ -342,7 +342,7 @@ fn test_enroll_vault_requires_pki_role() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 let result = enroll_args.validate_identity_config();
                 assert!(result.is_err());
@@ -369,7 +369,7 @@ fn test_enroll_exec_requires_command() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 let result = enroll_args.validate_identity_config();
                 assert!(result.is_err());
@@ -458,7 +458,7 @@ fn test_parity_default_values() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 // Verify defaults match ah-followerd
                 assert_eq!(enroll_args.connect_timeout, 30);
@@ -500,7 +500,7 @@ fn test_parity_execution_mode_determination() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 // --real-exec should take precedence, meaning mock_exec = false
                 assert!(enroll_args.real_exec);
@@ -526,7 +526,7 @@ fn test_parity_execution_mode_determination() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert!(!enroll_args.real_exec);
                 assert_eq!(enroll_args.mock_exec, Some(false));
@@ -547,7 +547,7 @@ fn test_parity_execution_mode_determination() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(enroll_args) => {
                 assert!(!enroll_args.real_exec);
                 assert!(enroll_args.mock_exec.is_none());

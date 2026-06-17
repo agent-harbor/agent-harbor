@@ -39,8 +39,8 @@ async fn main() -> Result<()> {
 
     // Shell completions are self-contained: generate output and exit immediately
     // without loading configuration, setting up logging, or any other subsystem.
-    if let Commands::Completions(ref args) = cli.command {
-        ah_cli::completions::run(args);
+    if let Some(Commands::ShellCompletion(ref args)) = cli.command {
+        ah_cli::completions::run_shell_completion(args)?;
         return Ok(());
     }
 
@@ -55,18 +55,19 @@ async fn main() -> Result<()> {
 
     // Determine if this is a command that should log to file
     let should_log_to_file = match &cli.command {
-        Commands::Tui(_) => true,
-        Commands::Health(_) => true,
-        Commands::Onboard(_) => true,
+        None => true,
+        Some(Commands::Tui(_)) => true,
+        Some(Commands::Health(_)) => true,
+        Some(Commands::Onboard(_)) => true,
         // ask/research use Electron+Playwright under the hood and produce
         // noisy debug output that should go to a log file, not the terminal.
-        Commands::Ask(_) => true,
-        Commands::Research(_) => true,
-        Commands::Spec(_) => true,
-        Commands::Plan(_) => true,
+        Some(Commands::Ask(_)) => true,
+        Some(Commands::Research(_)) => true,
+        Some(Commands::Spec(_)) => true,
+        Some(Commands::Plan(_)) => true,
         // browser-profiles reads cookie databases which produces debug output
-        Commands::BrowserProfiles(_) => true,
-        Commands::Agent { subcommand } => matches!(
+        Some(Commands::BrowserProfiles(_)) => true,
+        Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
                 | AgentCommands::Start(_)
@@ -76,39 +77,39 @@ async fn main() -> Result<()> {
                 | AgentCommands::AskExpert(_)
         ),
         // ACP client (bridges to external agent) logs to file
-        Commands::Acp(ref args)
+        Some(Commands::Acp(ref args))
             if matches!(args.command, ah_cli::acp::AcpSubcommands::Client(_)) =>
         {
             true
         }
         // Direct agent launchers log to file (same as Agent Start)
-        Commands::Claude(_)
-        | Commands::Codex(_)
-        | Commands::Copilot(_)
-        | Commands::GeminiAgent(_)
-        | Commands::GooseAgent(_)
-        | Commands::AmpAgent(_)
-        | Commands::Cursor(_)
-        | Commands::OpencodeAgent(_)
-        | Commands::QwenAgent(_)
-        | Commands::Code(_)
-        | Commands::Implement(_) => true,
+        Some(Commands::Claude(_))
+        | Some(Commands::Codex(_))
+        | Some(Commands::Copilot(_))
+        | Some(Commands::GeminiAgent(_))
+        | Some(Commands::GooseAgent(_))
+        | Some(Commands::AmpAgent(_))
+        | Some(Commands::Cursor(_))
+        | Some(Commands::OpencodeAgent(_))
+        | Some(Commands::QwenAgent(_))
+        | Some(Commands::Code(_))
+        | Some(Commands::Implement(_)) => true,
         _ => false,
     };
 
     // Determine if we should force log-to-file (ACP access point needs clean stdout)
     let mut is_access_point = matches!(
         cli.command,
-        Commands::Acp(ref args)
+        Some(Commands::Acp(ref args))
             if matches!(&args.command, ah_cli::acp::AcpSubcommands::Server(ref s)
                 if s.daemon_child
                     || matches!(s.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
     );
     is_access_point = is_access_point
-        || matches!(cli.command, Commands::Server(_))
+        || matches!(cli.command, Some(Commands::Server(_)))
         || matches!(
             cli.command,
-            Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+            Some(Commands::Agent { ref subcommand }) if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
         );
 
     // Set up centralized logging using the merged configuration, with ACP override for log file.
@@ -162,7 +163,28 @@ async fn main() -> Result<()> {
     let ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
 
     match cli.command {
-        Commands::Acp(args) => match args.command {
+        None => match config_result.config.startup().ui.as_deref().unwrap_or("tui") {
+            "webui" => {
+                let args = ah_cli::webui::WebuiArgs {
+                    host: "127.0.0.1".parse().expect("valid loopback address"),
+                    port: None,
+                    open: true,
+                };
+                args.run().await
+            }
+            "tui" | "" => {
+                let args = ah_cli::tui::TuiArgs::default_entrypoint();
+                args.run(
+                    cli.repo.clone(),
+                    cli.fs_snapshots,
+                    cli.experimental_features.clone(),
+                    &config_result.config,
+                )
+                .await
+            }
+            other => anyhow::bail!("unsupported ui value {other:?}; expected `tui` or `webui`"),
+        },
+        Some(Commands::Acp(args)) => match args.command {
             ah_cli::acp::AcpSubcommands::Server(server_args) => {
                 let defaults = AcpConfigDefaults::from_config(
                     &config_result.config,
@@ -172,8 +194,26 @@ async fn main() -> Result<()> {
             }
             ah_cli::acp::AcpSubcommands::Client(client_args) => client_args.run().await,
         },
-        Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
-        Commands::Task { subcommand } => {
+        Some(Commands::Config {
+            subcommand,
+            key,
+            value,
+            delete,
+            show_origin,
+            user,
+        }) => {
+            ah_cli::config_commands::run_positional(
+                subcommand,
+                key,
+                value,
+                delete,
+                show_origin,
+                user,
+                cli.config.as_deref(),
+            )
+            .await
+        }
+        Some(Commands::Task { subcommand }) => {
             let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
             subcommand
                 .run(
@@ -185,8 +225,8 @@ async fn main() -> Result<()> {
                 )
                 .await
         }
-        Commands::ScheduledTask(args) => args.subcommand.run(&config_result.config).await,
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::ScheduledTask(args)) => args.subcommand.run(&config_result.config).await,
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
             AgentCommands::Fs {
                 subcommand: ref cmd,
@@ -262,12 +302,12 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
         },
-        Commands::Ask(args) => args.run(&config_result.config).await,
-        Commands::Research(args) => args.run(&config_result.config, &ah_lib).await,
-        Commands::Spec(args) => args.run(&config_result.config, &ah_lib).await,
-        Commands::Plan(args) => args.run(&config_result.config, &ah_lib).await,
-        Commands::ShowSandboxExecution(args) => args.run().await,
-        Commands::Tui(args) => {
+        Some(Commands::Ask(args)) => args.run(&config_result.config).await,
+        Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::ShowSandboxExecution(args)) => args.run().await,
+        Some(Commands::Tui(args)) => {
             args.run(
                 cli.repo.clone(),
                 cli.fs_snapshots,
@@ -276,43 +316,47 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Health(args) => args.run(cli.fs_snapshots).await,
-        Commands::Onboard(args) => args.run().await,
-        Commands::Open(args) => args.run().await,
-        Commands::Login(args) => args.run(&config_result).await,
-        Commands::Logout(args) => args.run(&config_result).await,
-        Commands::Credentials(args) => args.run(&config_result).await,
-        Commands::BrowserProfiles(args) => args.run().await,
-        Commands::Daemon(args) => args.run().await,
-        Commands::Webui(args) => args.run().await,
+        Some(Commands::Health(args)) => args.run(cli.fs_snapshots).await,
+        Some(Commands::Onboard(args)) => args.run().await,
+        Some(Commands::Open(args)) => args.run().await,
+        Some(Commands::Login(args)) => args.run(&config_result).await,
+        Some(Commands::Logout(args)) => args.run(&config_result).await,
+        Some(Commands::Credentials(args)) => args.run(&config_result).await,
+        Some(Commands::BrowserProfiles(args)) => args.run().await,
+        Some(Commands::Daemon(args)) => args.run().await,
+        Some(Commands::Webui(args)) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
-        Commands::Completions(_) => unreachable!("completions handled before config loading"),
-        Commands::Repo(args) => args.run(cli.config.as_deref()).await,
-        Commands::Snapshot(args) => args.run(&config_result.config, cli.json).await,
-        Commands::Branch(args) => args.run(&config_result.config, cli.json).await,
-        Commands::Feedback(args) => args.run(&config_result.config, cli.json).await,
-        Commands::Search(ref args) => {
+        Some(Commands::ShellCompletion(_)) => {
+            unreachable!("completions handled before config loading")
+        }
+        Some(Commands::Repo(args)) => {
+            args.run(cli.config.as_deref(), &ah_lib, cli.fs_snapshots).await
+        }
+        Some(Commands::Snapshot(args)) => args.run(&config_result.config, cli.json).await,
+        Some(Commands::Branch(args)) => args.run(&config_result.config, cli.json).await,
+        Some(Commands::Feedback(args)) => args.run(&config_result.config, cli.json).await,
+        Some(Commands::Search(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
             ah_cli::search::run(args, &repo_root).await
         }
-        Commands::Server(args) => args.run().await,
-        Commands::Executor(args) => args.run().await,
-        Commands::Enroll(args) => args.run().await,
-        Commands::Editor(args) => args.run().await,
-        Commands::EditorMux(args) => args.run().await,
-        Commands::Gc(args) => args.run().await,
-        Commands::Lint(ref args) => {
+        Some(Commands::Server(args)) => args.run().await,
+        Some(Commands::Executor(args)) => args.run().await,
+        Some(Commands::Enroll(args)) => args.run().await,
+        Some(Commands::Editor(args)) => args.run().await,
+        Some(Commands::EditorMux(args)) => args.run().await,
+        Some(Commands::Gc(args)) => args.run().await,
+        Some(Commands::Lint(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
             ah_cli::lint::run(args, &repo_root).await
         }
-        Commands::Manager(ref args) => {
+        Some(Commands::Manager(ref args)) => {
             let workspace_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
@@ -326,35 +370,35 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Messages(ref args) => {
+        Some(Commands::Messages(ref args)) => {
             ah_cli::messages::run(args, &config_result.config, cli.json).await
         }
-        Commands::Milestone(ref args) => {
+        Some(Commands::Milestone(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
             ah_cli::milestone::run(args, &repo_root).await
         }
-        Commands::StartingPoints(args) => args.run().await,
-        Commands::Session { subcommand } => {
+        Some(Commands::StartingPoints(args)) => args.run().await,
+        Some(Commands::Session { subcommand }) => {
             ah_cli::session_cmd::handle_session_command(subcommand, &config_result.config, cli.json)
                 .await
         }
-        Commands::System { subcommand } => subcommand.run().await,
-        Commands::Vm(args) => args.run(),
-        Commands::Voice(ref args) => {
+        Some(Commands::System { subcommand }) => subcommand.run().await,
+        Some(Commands::Vm(args)) => args.run(),
+        Some(Commands::Voice(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
             ah_cli::voice::run(args, &repo_root).await
         }
-        Commands::Workspace(ref args) => {
+        Some(Commands::Workspace(ref args)) => {
             let cwd = std::env::current_dir()?;
             ah_cli::workspace_cmd::run(args, &cwd).await
         }
-        Commands::Desktop(ref desktop_args) => match desktop_args.subcommand {
+        Some(Commands::Desktop(ref desktop_args)) => match desktop_args.subcommand {
             ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
                 doctor_args.clone().run().await
             }
@@ -435,20 +479,20 @@ async fn main() -> Result<()> {
         },
 
         // Direct agent launchers
-        Commands::Claude(args) => args.run().await,
-        Commands::Codex(args) => args.run().await,
-        Commands::Copilot(args) => args.run().await,
-        Commands::GeminiAgent(args) => args.run().await,
-        Commands::GooseAgent(args) => args.run().await,
-        Commands::AmpAgent(args) => args.run().await,
-        Commands::Cursor(args) => args.run().await,
-        Commands::OpencodeAgent(args) => args.run().await,
-        Commands::QwenAgent(args) => args.run().await,
+        Some(Commands::Claude(args)) => args.run().await,
+        Some(Commands::Codex(args)) => args.run().await,
+        Some(Commands::Copilot(args)) => args.run().await,
+        Some(Commands::GeminiAgent(args)) => args.run().await,
+        Some(Commands::GooseAgent(args)) => args.run().await,
+        Some(Commands::AmpAgent(args)) => args.run().await,
+        Some(Commands::Cursor(args)) => args.run().await,
+        Some(Commands::OpencodeAgent(args)) => args.run().await,
+        Some(Commands::QwenAgent(args)) => args.run().await,
 
         // Workflow commands
-        Commands::Code(args) => args.run().await,
-        Commands::Review(args) => args.run(&ah_lib).await,
-        Commands::Implement(ref args) => {
+        Some(Commands::Code(args)) => args.run().await,
+        Some(Commands::Review(args)) => args.run(&ah_lib).await,
+        Some(Commands::Implement(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")

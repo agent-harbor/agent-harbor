@@ -4091,7 +4091,7 @@ mod tests {
         ]);
 
         let parsed = ah_cli::Cli::try_parse_from(cli_args)?;
-        let ah_cli::Commands::Acp(acp_args) = parsed.command else {
+        let Some(ah_cli::Commands::Acp(acp_args)) = parsed.command else {
             panic!("expected ACP command");
         };
         let ah_cli::acp::AcpSubcommands::Client(client_args) = acp_args.command else {

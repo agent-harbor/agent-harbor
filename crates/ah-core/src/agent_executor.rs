@@ -596,9 +596,11 @@ impl AgentExecutor {
             headless,
         )?;
 
-        if let Some(acp_cmd) = acp_stdio_command {
-            agent_args.push("--acp-agent-cmd".to_string());
-            agent_args.push(acp_cmd.to_command_string());
+        if agent_cli_arg == ah_domain_types::AgentSoftware::Acp.cli_arg() {
+            if let Some(acp_cmd) = acp_stdio_command {
+                agent_args.push("--acp-agent-cmd".to_string());
+                agent_args.push(acp_cmd.to_command_string());
+            }
         }
 
         // Add advanced launch options that are actually supported by the CLI

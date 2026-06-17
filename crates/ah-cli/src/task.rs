@@ -15,7 +15,10 @@ use ah_core::{
 };
 use ah_domain_types::starting_point::StartingPointMode;
 #[allow(unused_imports)]
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_domain_types::{
+    AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
+    AgentUiStyle, OutputFormat,
+};
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
@@ -362,6 +365,18 @@ pub struct TaskCreateArgs {
     #[arg(long = "non-interactive")]
     pub non_interactive: bool,
 
+    /// Output serialization format for the launched agent.
+    #[arg(long = "output-format", value_enum, default_value = "text")]
+    pub output_format: OutputFormat,
+
+    /// Agent UI style: native (default) or Agent Harbor unified UI.
+    #[arg(
+        long = "agent-ui-style",
+        value_name = "native|ah",
+        default_value = "native"
+    )]
+    pub agent_ui_style: AgentUiStyle,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -578,6 +593,65 @@ pub struct TaskCreateArgs {
     pub schedule_rest: crate::rest_cli::RestTargetArgs,
 }
 
+impl Default for TaskCreateArgs {
+    fn default() -> Self {
+        Self {
+            branch: None,
+            prompt: None,
+            prompt_file: None,
+            voice_input: false,
+            voice_prompt_file: None,
+            voice_required_leader: None,
+            devshell: None,
+            push_to_remote: None,
+            non_interactive: false,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            sandbox: "none".to_string(),
+            allow_network: "no".to_string(),
+            allow_containers: "no".to_string(),
+            allow_kvm: "no".to_string(),
+            seccomp: "no".to_string(),
+            seccomp_debug: "no".to_string(),
+            mount_rw: Vec::new(),
+            overlay: Vec::new(),
+            agents: Vec::new(),
+            models: Vec::new(),
+            instances: Vec::new(),
+            devcontainer: None,
+            labels: Vec::new(),
+            delivery: None,
+            target_branch: None,
+            browser_automation: None,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+            workspace: None,
+            fleet: None,
+            assume_yes: false,
+            create_task_files: "yes".to_string(),
+            create_metadata_commits: "yes".to_string(),
+            notifications: "yes".to_string(),
+            follow: false,
+            mcp_config: None,
+            starting_point: None,
+            from_snapshot: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            dry_run: false,
+            schedule: None,
+            schedule_timezone: "UTC".to_string(),
+            schedule_jitter: 0,
+            schedule_concurrency: crate::scheduled_task::ConcurrencyOpt::Allow,
+            schedule_misfire: "runonce".to_string(),
+            schedule_timeout_secs: None,
+            schedule_notify_on_failure: false,
+            schedule_name: None,
+            schedule_rest: crate::rest_cli::RestTargetArgs::default(),
+        }
+    }
+}
+
 fn scheduled_task_concurrency_default() -> crate::scheduled_task::ConcurrencyOpt {
     crate::scheduled_task::ConcurrencyOpt::Allow
 }
@@ -591,12 +665,13 @@ pub enum DeliveryMethod {
 }
 
 /// Parsed agent selection with optional model/version and instance count
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct AgentSelection {
     software: String,
     version: Option<String>,
     model: Option<String>,
     instances: u32,
+    acp_stdio_launch_command: Option<AcpLaunchCommand>,
 }
 
 /// Resolve the [`StartingPoint`] for task launch from CLI flags.
@@ -942,6 +1017,11 @@ impl TaskCreateArgs {
                 .description(processed_prompt.clone())
                 .agents(agent_choices.clone())
                 .agent_type(primary_agent.agent.software)
+                .output_config(AgentOutputConfig {
+                    output_format: self.output_format,
+                    agent_ui_style: self.agent_ui_style,
+                    non_interactive: self.non_interactive,
+                })
                 .record(true)
                 .task_id(session_id.clone())
                 .delivery_method(delivery.clone())
@@ -1331,6 +1411,7 @@ impl TaskCreateArgs {
                 version: Some(choice.agent.version),
                 model: Some(choice.model),
                 instances: choice.count as u32,
+                acp_stdio_launch_command: choice.acp_stdio_launch_command,
             })
             .collect::<Vec<_>>();
         Ok(Some(mapped))
@@ -1500,7 +1581,7 @@ impl TaskCreateArgs {
                     count: sel.instances as usize,
                     settings: HashMap::new(),
                     display_name: None,
-                    acp_stdio_launch_command: None,
+                    acp_stdio_launch_command: sel.acp_stdio_launch_command.clone(),
                 })
             })
             .collect()
@@ -2087,6 +2168,7 @@ impl TaskCreateArgs {
                 version,
                 model: None,
                 instances: 1,
+                acp_stdio_launch_command: None,
             };
 
             if let Some(model) = pending_model.take() {
@@ -2115,6 +2197,7 @@ impl TaskCreateArgs {
                 version: None,
                 model: None,
                 instances: 1,
+                acp_stdio_launch_command: None,
             };
             if let Some(model) = pending_model.take() {
                 default_sel.model = Some(model);
@@ -2504,6 +2587,8 @@ mod tests {
             devshell: None,
             push_to_remote: None,
             non_interactive: false,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -2883,9 +2968,9 @@ kind = "fixture"
         .expect("Failed to parse CLI");
 
         match cli.command {
-            crate::Commands::Task {
+            Some(crate::Commands::Task {
                 subcommand: TaskCommands::Create(args),
-            } => {
+            }) => {
                 let selections = args.parse_agents().expect("agents parse");
                 assert_eq!(args.branch.as_deref(), Some("feature-x"));
                 assert_eq!(args.agents, vec!["claude@1".to_string()]);
@@ -2902,7 +2987,8 @@ kind = "fixture"
                         software: "claude".to_string(),
                         version: Some("1".to_string()),
                         model: Some("sonnet".to_string()),
-                        instances: 2
+                        instances: 2,
+                        acp_stdio_launch_command: None,
                     }]
                 );
             }
@@ -2920,12 +3006,14 @@ kind = "fixture"
                 version: Some("latest".to_string()),
                 model: Some("gpt-5".to_string()),
                 instances: 2,
+                acp_stdio_launch_command: None,
             },
             AgentSelection {
                 software: "claude".to_string(),
                 version: None,
                 model: None,
                 instances: 1,
+                acp_stdio_launch_command: None,
             },
         ];
 
@@ -2940,6 +3028,7 @@ kind = "fixture"
             version: None,
             model: None,
             instances: 1,
+            acp_stdio_launch_command: None,
         }];
         let err = args
             .guard_cloud_and_browser_paths(&cloud_sel, &serde_json::json!({}))
@@ -3340,7 +3429,8 @@ kind = "fixture"
                 software: "codex".to_string(),
                 version: None,
                 model: Some("mistral".to_string()),
-                instances: 3
+                instances: 3,
+                acp_stdio_launch_command: None,
             }]
         );
     }
@@ -3363,13 +3453,15 @@ kind = "fixture"
                     software: "claude".to_string(),
                     version: Some("2".to_string()),
                     model: None,
-                    instances: 1
+                    instances: 1,
+                    acp_stdio_launch_command: None,
                 },
                 AgentSelection {
                     software: "codex".to_string(),
                     version: None,
                     model: Some("sonnet".to_string()),
-                    instances: 2
+                    instances: 2,
+                    acp_stdio_launch_command: None,
                 }
             ]
         );
@@ -3385,6 +3477,16 @@ kind = "fixture"
                     "model": "sonnet",
                     "count": 2,
                     "settings": {}
+                },
+                {
+                    "agent": { "software": "Acp", "version": "latest" },
+                    "model": "default",
+                    "count": 1,
+                    "settings": {},
+                    "acp_stdio_launch_command": {
+                        "binary": "mock-agent",
+                        "args": ["--scenario", "repo-init.yaml"]
+                    }
                 }
             ]
         });
@@ -3394,12 +3496,25 @@ kind = "fixture"
             .unwrap();
         assert_eq!(
             mapped,
-            vec![AgentSelection {
-                software: "claude".to_string(),
-                version: Some("beta".to_string()),
-                model: Some("sonnet".to_string()),
-                instances: 2
-            }]
+            vec![
+                AgentSelection {
+                    software: "claude".to_string(),
+                    version: Some("beta".to_string()),
+                    model: Some("sonnet".to_string()),
+                    instances: 2,
+                    acp_stdio_launch_command: None,
+                },
+                AgentSelection {
+                    software: "acp".to_string(),
+                    version: Some("latest".to_string()),
+                    model: Some("default".to_string()),
+                    instances: 1,
+                    acp_stdio_launch_command: Some(AcpLaunchCommand {
+                        binary: PathBuf::from("mock-agent"),
+                        args: vec!["--scenario".to_string(), "repo-init.yaml".to_string()],
+                    }),
+                }
+            ]
         );
     }
 
@@ -3601,6 +3716,8 @@ Ensure MFA is enforced
             devshell: None,
             push_to_remote: Some("no".to_string()),
             non_interactive: false,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
@@ -3755,6 +3872,8 @@ Ensure MFA is enforced
             devshell: None,
             push_to_remote: Some("no".to_string()),
             non_interactive: false,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
             sandbox: "none".to_string(),
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),

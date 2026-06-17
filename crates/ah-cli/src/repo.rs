@@ -12,6 +12,8 @@
 use ah_config_types::repositories::{LocalProviderConfig, RepositoriesConfig};
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
+use ah_domain_types::{AgentUiStyle, OutputFormat};
+use ah_lib_loader::AhLib;
 use ah_local_db::connection::Database;
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
@@ -168,8 +170,66 @@ pub struct RemoveArgs {
 /// Arguments for `ah repo init`.
 #[derive(Debug, Clone, Args)]
 pub struct RepoInitArgs {
-    /// Path to the repository (default: current directory)
+    /// Project description used to guide the initialization task.
+    pub project_description: Option<String>,
+
+    /// Path to the repository (default: current directory).
+    #[arg(long)]
     pub path: Option<String>,
+
+    /// VCS to initialize or validate.
+    #[arg(long, default_value = "git")]
+    pub vcs: String,
+
+    /// Development environment strategy (for example: nix, devenv, none).
+    #[arg(long, default_value = "nix")]
+    pub devenv: String,
+
+    /// Dependency management strategy. Defaults to the development environment.
+    #[arg(long)]
+    pub deps: Option<String>,
+
+    /// Task runner to configure (for example: just, make, npm).
+    #[arg(long = "task-runner", default_value = "just")]
+    pub task_runner: String,
+
+    /// Whether to configure a devcontainer (yes, no, or auto).
+    #[arg(long, default_value = "auto")]
+    pub devcontainer: String,
+
+    /// Whether to configure direnv (yes, no, or auto).
+    #[arg(long, default_value = "auto")]
+    pub direnv: String,
+
+    /// Task branch to create for the initialization work.
+    #[arg(long, default_value = "repo-init")]
+    pub branch: String,
+
+    /// Agent to run for the initialization task.
+    #[arg(long)]
+    pub agent: Option<String>,
+
+    /// Output serialization format for the launched agent.
+    #[arg(long = "output-format", value_enum, default_value = "text")]
+    pub output_format: OutputFormat,
+
+    /// Agent UI style: native (default) or Agent Harbor unified UI.
+    #[arg(
+        long = "agent-ui-style",
+        value_name = "native|ah",
+        default_value = "native"
+    )]
+    pub agent_ui_style: AgentUiStyle,
+
+    /// Print the composed task prompt without launching an agent.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+pub(crate) struct RepoInitPlan {
+    pub(crate) repo_path: PathBuf,
+    pub(crate) prompt: String,
+    pub(crate) task_args: crate::task::TaskCreateArgs,
 }
 
 /// Arguments for `ah repo check` (SC11).
@@ -327,8 +387,30 @@ pub fn detect_build_command(repo_path: &std::path::Path) -> Option<String> {
 }
 
 impl RepoInitArgs {
-    /// Execute the init command: detect the build system and output a config snippet.
-    pub async fn run(&self) -> Result<()> {
+    /// Execute repo init by composing an ah-lib prompt and delegating to `ah task create`.
+    pub async fn run(
+        &self,
+        ah_lib: &AhLib,
+        global_config: Option<&str>,
+        fs_snapshots: Option<crate::tui::FsSnapshotsType>,
+    ) -> Result<()> {
+        let plan = self.plan(ah_lib)?;
+
+        if self.dry_run {
+            println!("{}", plan.prompt);
+            return Ok(());
+        }
+
+        plan.task_args
+            .run(
+                global_config,
+                Some(plan.repo_path.to_string_lossy().to_string()),
+                fs_snapshots.unwrap_or(crate::tui::FsSnapshotsType::Disable),
+            )
+            .await
+    }
+
+    pub(crate) fn plan(&self, ah_lib: &AhLib) -> Result<RepoInitPlan> {
         let repo_path = match &self.path {
             Some(p) => std::fs::canonicalize(p)
                 .with_context(|| format!("Failed to resolve repository path: {p}"))?,
@@ -336,27 +418,66 @@ impl RepoInitArgs {
         };
 
         let build_command = detect_build_command(&repo_path);
+        let prompt = self.compose_prompt(ah_lib, &repo_path, build_command.as_deref())?;
 
-        if let Some(ref cmd) = build_command {
-            println!("Detected build system: {cmd}");
-        } else {
-            println!("No common build system detected.");
+        let mut task_args = crate::task::TaskCreateArgs {
+            branch: Some(self.branch.clone()),
+            prompt: Some(prompt.clone()),
+            non_interactive: true,
+            output_format: self.output_format,
+            agent_ui_style: self.agent_ui_style,
+            assume_yes: true,
+            push_to_remote: Some("no".to_string()),
+            ..Default::default()
+        };
+        if let Some(agent) = &self.agent {
+            task_args.agents.push(agent.clone());
         }
+        Ok(RepoInitPlan {
+            repo_path,
+            prompt,
+            task_args,
+        })
+    }
 
-        // Generate config snippet that the user can copy into their config file.
-        println!("\n[starting-point]");
-        if let Some(ref cmd) = build_command {
-            println!("build-command = \"{}\"", cmd);
-        }
-        println!("mode = \"auto\"");
-
-        Ok(())
+    fn compose_prompt(
+        &self,
+        ah_lib: &AhLib,
+        repo_path: &std::path::Path,
+        build_command: Option<&str>,
+    ) -> Result<String> {
+        let template = ah_lib
+            .workflow("repo-init.md")
+            .context("Failed to load repo-init.md from ah-lib")?;
+        let description = self
+            .project_description
+            .as_deref()
+            .unwrap_or("Initialize this repository for Agent Harbor-driven development.");
+        let deps = self.deps.as_deref().unwrap_or(&self.devenv);
+        Ok(template
+            .replace("{{PROJECT_DESCRIPTION}}", description)
+            .replace("{{REPO_PATH}}", &repo_path.display().to_string())
+            .replace("{{VCS}}", &self.vcs)
+            .replace("{{DEVENV}}", &self.devenv)
+            .replace("{{DEPS}}", deps)
+            .replace("{{TASK_RUNNER}}", &self.task_runner)
+            .replace("{{DEVCONTAINER}}", &self.devcontainer)
+            .replace("{{DIRENV}}", &self.direnv)
+            .replace(
+                "{{DETECTED_BUILD_COMMAND}}",
+                build_command.unwrap_or("none"),
+            ))
     }
 }
 
 impl RepoArgs {
     /// Execute the repository command.
-    pub async fn run(self, config_path: Option<&str>) -> Result<()> {
+    pub async fn run(
+        self,
+        config_path: Option<&str>,
+        ah_lib: &AhLib,
+        fs_snapshots: Option<crate::tui::FsSnapshotsType>,
+    ) -> Result<()> {
         // SC11: `check` and `init` are pure host-side ops; skip the
         // database init (which would otherwise require migrations to
         // succeed). These subcommands don't touch the repository
@@ -366,7 +487,7 @@ impl RepoArgs {
                 return run_repo_check(args, self.json).await;
             }
             RepoCommands::Init(args) => {
-                return args.run().await;
+                return args.run(ah_lib, config_path, fs_snapshots).await;
             }
             _ => {}
         }
@@ -416,7 +537,7 @@ impl RepoArgs {
                 args.run(&registry).await?;
             }
             RepoCommands::Init(args) => {
-                args.run().await?;
+                args.run(ah_lib, config_path, fs_snapshots).await?;
             }
             RepoCommands::Check(args) => {
                 run_repo_check(&args, self.json).await?;
@@ -1047,6 +1168,103 @@ pub async fn resolve_repository_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ah_lib(template: &str) -> (tempfile::TempDir, AhLib) {
+        let dir = tempfile::TempDir::new().expect("ah-lib tempdir");
+        let workflows = dir.path().join("workflows");
+        std::fs::create_dir_all(&workflows).expect("create workflows dir");
+        std::fs::write(workflows.join("repo-init.md"), template).expect("write repo-init template");
+        let ah_lib = AhLib::new(Some(dir.path().to_path_buf()), None::<std::path::PathBuf>);
+        (dir, ah_lib)
+    }
+
+    /// Verifies `ah repo init` composes the ah-lib workflow prompt and prepares
+    /// a non-interactive `ah task` delegation with the selected branch/agent.
+    #[test]
+    fn repo_init_plan_uses_ah_lib_prompt_and_task_delegation() {
+        let repo = tempfile::TempDir::new().expect("repo tempdir");
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .expect("write Cargo.toml");
+        let template = "\
+description={{PROJECT_DESCRIPTION}}
+repo={{REPO_PATH}}
+vcs={{VCS}}
+devenv={{DEVENV}}
+deps={{DEPS}}
+runner={{TASK_RUNNER}}
+devcontainer={{DEVCONTAINER}}
+direnv={{DIRENV}}
+build={{DETECTED_BUILD_COMMAND}}
+";
+        let (_lib_dir, ah_lib) = test_ah_lib(template);
+
+        let args = RepoInitArgs {
+            project_description: Some("Rust command line tool".to_string()),
+            path: Some(repo.path().to_string_lossy().to_string()),
+            vcs: "git".to_string(),
+            devenv: "nix".to_string(),
+            deps: Some("cargo".to_string()),
+            task_runner: "just".to_string(),
+            devcontainer: "yes".to_string(),
+            direnv: "auto".to_string(),
+            branch: "bootstrap-agent-harbor".to_string(),
+            agent: Some("codex".to_string()),
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            dry_run: false,
+        };
+
+        let plan = args.plan(&ah_lib).expect("repo init plan");
+
+        assert_eq!(plan.repo_path, repo.path().canonicalize().unwrap());
+        assert!(plan.prompt.contains("description=Rust command line tool"));
+        assert!(plan.prompt.contains(&format!("repo={}", repo.path().display())));
+        assert!(plan.prompt.contains("vcs=git"));
+        assert!(plan.prompt.contains("devenv=nix"));
+        assert!(plan.prompt.contains("deps=cargo"));
+        assert!(plan.prompt.contains("runner=just"));
+        assert!(plan.prompt.contains("devcontainer=yes"));
+        assert!(plan.prompt.contains("direnv=auto"));
+        assert!(plan.prompt.contains("build=cargo build"));
+        assert_eq!(
+            plan.task_args.branch.as_deref(),
+            Some("bootstrap-agent-harbor")
+        );
+        assert_eq!(plan.task_args.prompt.as_deref(), Some(plan.prompt.as_str()));
+        assert!(plan.task_args.non_interactive);
+        assert!(plan.task_args.assume_yes);
+        assert_eq!(plan.task_args.agents, vec!["codex"]);
+    }
+
+    /// Verifies ah-lib override semantics for `repo init`: replacing the active
+    /// ah-lib changes the prompt template consumed by the command.
+    #[test]
+    fn repo_init_plan_honors_ah_lib_override() {
+        let repo = tempfile::TempDir::new().expect("repo tempdir");
+        let (_lib_dir, ah_lib) = test_ah_lib("OVERRIDE {{PROJECT_DESCRIPTION}} {{DEPS}}");
+
+        let args = RepoInitArgs {
+            project_description: Some("Project from override".to_string()),
+            path: Some(repo.path().to_string_lossy().to_string()),
+            vcs: "git".to_string(),
+            devenv: "nix".to_string(),
+            deps: None,
+            task_runner: "just".to_string(),
+            devcontainer: "auto".to_string(),
+            direnv: "auto".to_string(),
+            branch: "repo-init".to_string(),
+            agent: None,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            dry_run: true,
+        };
+
+        let plan = args.plan(&ah_lib).expect("repo init plan");
+        assert_eq!(plan.prompt, "OVERRIDE Project from override nix");
+    }
 
     /// Verifies that `detect_build_command` correctly identifies common build systems
     /// (Makefile, Cargo.toml, package.json, Justfile, CMakeLists.txt, build.gradle)

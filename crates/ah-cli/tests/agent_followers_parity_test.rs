@@ -43,7 +43,7 @@ fn bin(name: &str) -> std::path::PathBuf {
 /// Extract FollowersRunArgs from a parsed Cli or panic.
 fn extract_run_args(cli: Cli) -> FollowersRunArgs {
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Run(args) => args.clone(),
                 _ => panic!("Expected Run subcommand"),

@@ -40,7 +40,7 @@ fn bin(name: &str) -> std::path::PathBuf {
 /// Extract EnrollArgs from a parsed Cli or panic.
 fn extract_enroll_args(cli: Cli) -> ah_cli::agent::enroll::EnrollArgs {
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Enroll(args) => args.clone(),
             _ => panic!("Expected Enroll subcommand"),
         },

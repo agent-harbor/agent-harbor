@@ -1,0 +1,768 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use anyhow::Context;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::TempDir;
+
+fn write_ah_lib(template: &str) -> TempDir {
+    let dir = TempDir::new().expect("temp ah-lib");
+    let workflows = dir.path().join("workflows");
+    std::fs::create_dir_all(&workflows).expect("create workflows");
+    std::fs::write(workflows.join("repo-init.md"), template).expect("write repo-init workflow");
+    dir
+}
+
+fn ah_cmd(home: &TempDir, test_name: &str) -> Command {
+    let log_dir = home.path().join("logs");
+    std::fs::create_dir_all(&log_dir).expect("create log dir");
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
+    cmd.env("AH_HOME", home.path())
+        .env("AH_LOG_FILE", log_dir.join(format!("{test_name}.log")));
+    cmd
+}
+
+fn run_ah(home: &TempDir, test_name: &str, args: &[String]) -> Output {
+    let output = ah_cmd(home, test_name).args(args).output().expect("run ah command");
+    let log_path = home.path().join("logs").join(format!("{test_name}.command.log"));
+    let log_content = format!(
+        "args: {:?}\nstatus: {}\n\nstdout:\n{}\n\nstderr:\n{}\n",
+        args,
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(&log_path, log_content).expect("write command log");
+
+    if !output.status.success() {
+        let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        eprintln!(
+            "{test_name} failed; log={} ({size} bytes)",
+            log_path.display()
+        );
+    }
+
+    output
+}
+
+fn assert_success_stdout_contains_all(output: Output, expected: &[&str]) {
+    assert!(
+        output.status.success(),
+        "command failed; see per-test command log"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for needle in expected {
+        assert!(
+            stdout.contains(needle),
+            "expected stdout to contain {needle:?}\nstdout:\n{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+#[cfg(unix)]
+fn mock_agent_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("AH_MOCK_AGENT_BINARY") {
+        return PathBuf::from(path);
+    }
+
+    let mut path = workspace_root().join("target").join("debug").join("mock-agent");
+    if cfg!(windows) {
+        path.set_extension("exe");
+    }
+    path
+}
+
+#[cfg(unix)]
+fn init_git_repo(path: &Path) {
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"repo-init-e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::create_dir_all(path.join("src")).expect("create src");
+    std::fs::write(
+        path.join("src").join("lib.rs"),
+        "pub fn demo() -> &'static str { \"ok\" }\n",
+    )
+    .expect("write lib");
+
+    run_git(path, &["init"]);
+    run_git(
+        path,
+        &["config", "user.email", "repo-init-e2e@example.test"],
+    );
+    run_git(path, &["config", "user.name", "Repo Init E2E"]);
+    run_git(path, &["add", "."]);
+    run_git(path, &["commit", "-m", "initial"]);
+}
+
+#[cfg(unix)]
+fn run_git(path: &Path, args: &[&str]) {
+    let output = Command::new("git").current_dir(path).args(args).output().expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed\nstdout:\n{}\nstderr:\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum RepoInitAgentConfig {
+    Acp,
+    CodexWithAcpCommand,
+}
+
+#[cfg(unix)]
+impl RepoInitAgentConfig {
+    fn software(self) -> &'static str {
+        match self {
+            Self::Acp => "Acp",
+            Self::CodexWithAcpCommand => "Codex",
+        }
+    }
+
+    fn includes_acp_command(self) -> bool {
+        matches!(self, Self::Acp | Self::CodexWithAcpCommand)
+    }
+}
+
+#[cfg(unix)]
+fn write_config(
+    path: &Path,
+    agent_config: RepoInitAgentConfig,
+    mock_agent: &Path,
+    scenario: &Path,
+    mock_log: &Path,
+) {
+    let content = format!(
+        r#"
+[[default-agents]]
+model = "default"
+count = 1
+settings = {{}}
+
+[default-agents.agent]
+software = "{}"
+version = "latest"
+"#,
+        agent_config.software()
+    );
+
+    let content = if agent_config.includes_acp_command() {
+        format!(
+            r#"{content}
+[default-agents.acp_stdio_launch_command]
+binary = "{}"
+args = ["--scenario", "{}", "--grace-period-ms", "0", "--log-file", "{}"]
+"#,
+            toml_escape(&mock_agent.display().to_string()),
+            toml_escape(&scenario.display().to_string()),
+            toml_escape(&mock_log.display().to_string())
+        )
+    } else {
+        content
+    };
+
+    std::fs::write(path, content).expect("write config");
+}
+
+#[cfg(unix)]
+fn toml_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(unix)]
+fn write_fake_tmux(bin_dir: &Path) -> PathBuf {
+    let tmux = bin_dir.join("tmux");
+    std::fs::create_dir_all(bin_dir).expect("create fake tmux bin dir");
+    std::fs::write(
+        &tmux,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+log="${AH_TEST_TMUX_LOG:?}"
+state="${AH_TEST_TMUX_STATE_DIR:?}"
+agent_log="${AH_TEST_TMUX_AGENT_LOG:?}"
+mkdir -p "$state" "$(dirname "$log")" "$(dirname "$agent_log")"
+printf '%q ' "$@" >> "$log"
+printf '\n' >> "$log"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -L|-S|-f) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+
+cmd="${1:-}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+session_file() {
+  local name="${1:-ah}"
+  name="${name%%:*}"
+  name="${name%%.*}"
+  name="${name//[^A-Za-z0-9_.-]/_}"
+  printf '%s/session-%s' "$state" "${name:-ah}"
+}
+
+target_session_arg() {
+  local target=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -t)
+        target="$2"
+        shift 2
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        shift
+        ;;
+      *)
+        if [[ -z "$target" ]]; then
+          target="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+  printf '%s' "${target:-ah}"
+}
+
+case "$cmd" in
+  -V)
+    echo "tmux 3.4"
+    ;;
+  has-session)
+    target="$(target_session_arg "$@")"
+    test -f "$(session_file "$target")"
+    ;;
+  new-session)
+    session_name="ah"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -s) session_name="$2"; shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) shift ;;
+      esac
+    done
+    touch "$(session_file "$session_name")"
+    ;;
+  list-sessions)
+    shopt -s nullglob
+    for session in "$state"/session-*; do
+      name="${session##*/session-}"
+      echo "$name: 1 windows (created)"
+    done
+    ;;
+  set-option|set-window-option|rename-window|select-window|select-pane|select-layout|display-message)
+    ;;
+  list-panes)
+    echo "ah:1.0"
+    ;;
+  new-window)
+    cwd=""
+    target="ah"
+    envs=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -c) cwd="$2"; shift 2 ;;
+        -e) envs+=("$2"); shift 2 ;;
+        -t) target="$2"; shift 2 ;;
+        -n) shift 2 ;;
+        -a|-d|-P) shift ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+      esac
+    done
+    pane_cmd="$*"
+    touch "$(session_file "$target")"
+    if [[ "${AH_TEST_TMUX_CAPTURE_ONLY:-}" == "1" ]]; then
+      printf 'capture-only: %s\n' "$pane_cmd" >> "$agent_log"
+    else
+      (
+        if [[ -n "$cwd" ]]; then
+          cd "$cwd"
+        fi
+        for assignment in "${envs[@]}"; do
+          export "$assignment"
+        done
+        bash -lc "$pane_cmd"
+      ) >> "$agent_log" 2>&1 &
+      echo "$!" > "$state/last-agent-pid"
+    fi
+    echo "ah:1.0"
+    ;;
+  *)
+    ;;
+esac
+"#,
+    )
+    .expect("write fake tmux");
+
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&tmux).expect("fake tmux metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&tmux, permissions).expect("chmod fake tmux");
+    tmux
+}
+
+#[cfg(unix)]
+fn prepend_path(first: &Path) -> String {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![first.to_path_buf()];
+    paths.extend(std::env::split_paths(&existing));
+    std::env::join_paths(paths).expect("join PATH").to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+async fn wait_for_runner_exit(
+    runner: &mut tui_testing::TuiTestRunner,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let deadline = Instant::now() + timeout;
+    while runner.child_is_alive() && Instant::now() < deadline {
+        let _ = runner.drain_output_bounded(50, Duration::from_millis(250)).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = runner.drain_output_bounded(50, Duration::from_secs(1)).await?;
+    Ok(runner.screen().contents())
+}
+
+#[cfg(unix)]
+async fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    path.exists()
+}
+
+#[cfg(unix)]
+async fn wait_for_background_agent_exit(state_dir: &Path, timeout: Duration) -> anyhow::Result<()> {
+    let pid_path = state_dir.join("last-agent-pid");
+    if !wait_for_file(&pid_path, Duration::from_secs(5)).await {
+        return Ok(());
+    }
+
+    let pid = std::fs::read_to_string(&pid_path)
+        .with_context(|| format!("read background agent pid from {}", pid_path.display()))?
+        .trim()
+        .to_string();
+    if !pid.chars().all(|ch| ch.is_ascii_digit()) {
+        anyhow::bail!("invalid background agent pid {pid:?}");
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let status = Command::new("sh")
+            .args(["-c", &format!("kill -0 {pid} >/dev/null 2>&1")])
+            .status()?;
+        if !status.success() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("background agent process {pid} did not exit before timeout")
+}
+
+#[cfg(unix)]
+fn write_e2e_log(
+    log_path: &Path,
+    args: &[String],
+    terminal: &str,
+    prompt_log: &Path,
+    tmux_log: &Path,
+    tmux_agent_log: &Path,
+    mock_log: &Path,
+) {
+    let mut content = format!("args: {args:?}\n\nterminal:\n{terminal}\n");
+    for path in [prompt_log, tmux_log, tmux_agent_log, mock_log] {
+        content.push_str(&format!("\n===== {} =====\n", path.display()));
+        match std::fs::read_to_string(path) {
+            Ok(text) => content.push_str(&text),
+            Err(err) => content.push_str(&format!("unavailable: {err}\n")),
+        }
+    }
+    std::fs::write(log_path, content).expect("write e2e log");
+}
+
+#[cfg(unix)]
+fn panic_with_log(test_name: &str, log_path: &Path, message: &str) -> ! {
+    let size = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
+    panic!(
+        "{test_name} failed: {message}; log={} ({size} bytes)",
+        log_path.display()
+    );
+}
+
+#[cfg(unix)]
+fn persistent_log_dir(test_name: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before epoch")
+        .as_nanos();
+    let path = workspace_root()
+        .join("target")
+        .join("test-logs")
+        .join(format!("{test_name}-{}-{timestamp}", std::process::id()));
+    std::fs::create_dir_all(&path).expect("create persistent test log dir");
+    path
+}
+
+/// Verifies `ah repo init --dry-run` loads the repo-init workflow from ah-lib
+/// and renders the dynamic prompt fragments selected by CLI options.
+///
+/// @tag cli
+/// @tag repo-init
+#[test]
+fn repo_init_dry_run_uses_ah_lib_prompt_fragments() {
+    let home = TempDir::new().expect("temp AH_HOME");
+    let repo = TempDir::new().expect("temp repo");
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .expect("write Cargo.toml");
+    let ah_lib = write_ah_lib(
+        "\
+desc={{PROJECT_DESCRIPTION}}
+repo={{REPO_PATH}}
+vcs={{VCS}}
+devenv={{DEVENV}}
+deps={{DEPS}}
+runner={{TASK_RUNNER}}
+devcontainer={{DEVCONTAINER}}
+direnv={{DIRENV}}
+build={{DETECTED_BUILD_COMMAND}}
+",
+    );
+
+    let args = vec![
+        "--ah-lib".to_string(),
+        ah_lib.path().to_string_lossy().into_owned(),
+        "repo".to_string(),
+        "init".to_string(),
+        "--path".to_string(),
+        repo.path().to_string_lossy().into_owned(),
+        "--vcs".to_string(),
+        "git".to_string(),
+        "--devenv".to_string(),
+        "nix".to_string(),
+        "--deps".to_string(),
+        "cargo".to_string(),
+        "--task-runner".to_string(),
+        "just".to_string(),
+        "--devcontainer".to_string(),
+        "yes".to_string(),
+        "--direnv".to_string(),
+        "auto".to_string(),
+        "--dry-run".to_string(),
+        "Rust command line tool".to_string(),
+    ];
+
+    assert_success_stdout_contains_all(
+        run_ah(&home, "repo_init_dry_run", &args),
+        &[
+            "desc=Rust command line tool",
+            "vcs=git",
+            "devenv=nix",
+            "deps=cargo",
+            "runner=just",
+            "devcontainer=yes",
+            "direnv=auto",
+            "build=cargo build",
+        ],
+    );
+}
+
+/// Drives `ah repo init` through the real CLI and pseudo-terminal path across
+/// ACP and native third-party launch modes.
+///
+/// @tag cli
+/// @tag repo-init
+/// @tag e2e
+#[cfg(unix)]
+#[tokio::test]
+async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()> {
+    let test_name = "repo_init_runs_agent_session_with_mock_provider";
+    struct MatrixCell {
+        name: &'static str,
+        agent_config: RepoInitAgentConfig,
+        agent_arg: Option<&'static str>,
+        agent_ui_style: &'static str,
+        capture_only: bool,
+        expect_acp_client: bool,
+        expect_prompt_log: bool,
+    }
+
+    let cells = [
+        MatrixCell {
+            name: "codex_ah_ui_uses_acp_client",
+            agent_config: RepoInitAgentConfig::CodexWithAcpCommand,
+            agent_arg: None,
+            agent_ui_style: "ah",
+            capture_only: false,
+            expect_acp_client: true,
+            expect_prompt_log: true,
+        },
+        MatrixCell {
+            name: "codex_native_ui_uses_native_agent",
+            agent_config: RepoInitAgentConfig::CodexWithAcpCommand,
+            agent_arg: None,
+            agent_ui_style: "native",
+            capture_only: true,
+            expect_acp_client: false,
+            expect_prompt_log: false,
+        },
+        MatrixCell {
+            name: "explicit_acp_agent_uses_acp_client",
+            agent_config: RepoInitAgentConfig::Acp,
+            agent_arg: None,
+            agent_ui_style: "native",
+            capture_only: false,
+            expect_acp_client: true,
+            expect_prompt_log: true,
+        },
+    ];
+
+    let mock_agent = mock_agent_binary();
+    for cell in cells {
+        let cell_test_name = format!("{test_name}_{}", cell.name);
+        let home = TempDir::new().expect("temp AH_HOME");
+        let repo = TempDir::new().expect("temp repo");
+        init_git_repo(repo.path());
+
+        let log_dir = persistent_log_dir(&cell_test_name);
+        let command_log = log_dir.join(format!("{cell_test_name}.command.log"));
+        let prompt_log = log_dir.join("mock-agent.prompt.log");
+        let mock_log = log_dir.join("mock-agent.log");
+        let tmux_log = log_dir.join("fake-tmux.log");
+        let tmux_agent_log = log_dir.join("fake-tmux-agent.log");
+        let tmux_state = home.path().join("fake-tmux-state");
+        let fake_bin = home.path().join("bin");
+        write_fake_tmux(&fake_bin);
+
+        if cell.expect_prompt_log && !mock_agent.exists() {
+            write_e2e_log(
+                &command_log,
+                &[],
+                "",
+                &prompt_log,
+                &tmux_log,
+                &tmux_agent_log,
+                &mock_log,
+            );
+            panic_with_log(
+                &cell_test_name,
+                &command_log,
+                &format!(
+                    "mock-agent binary not found at {}; set AH_MOCK_AGENT_BINARY or build `mock-agent`",
+                    mock_agent.display()
+                ),
+            );
+        }
+
+        let config_path = home.path().join("config.toml");
+        let scenario = workspace_root().join("tests/scenarios/repo/repo_init_e2e.yaml");
+        write_config(
+            &config_path,
+            cell.agent_config,
+            &mock_agent,
+            &scenario,
+            &mock_log,
+        );
+
+        let mut args = vec![
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+            "repo".to_string(),
+            "init".to_string(),
+            "--path".to_string(),
+            repo.path().to_string_lossy().into_owned(),
+            "--vcs".to_string(),
+            "git".to_string(),
+            "--devenv".to_string(),
+            "nix".to_string(),
+            "--deps".to_string(),
+            "cargo".to_string(),
+            "--task-runner".to_string(),
+            "just".to_string(),
+            "--agent-ui-style".to_string(),
+            cell.agent_ui_style.to_string(),
+        ];
+        if let Some(agent) = cell.agent_arg {
+            args.extend(["--agent".to_string(), agent.to_string()]);
+        }
+        args.push(format!("Rust library for repo init E2E {}", cell.name));
+
+        let ah_bin = assert_cmd::cargo::cargo_bin!("ah");
+        let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
+            .args(args.clone())
+            .width(120)
+            .height(40)
+            .env("AH_HOME", home.path().to_string_lossy())
+            .env(
+                "AH_LOG_FILE",
+                log_dir.join(format!("{cell_test_name}.log")).to_string_lossy(),
+            )
+            .env("AH_TEST_TMUX_LOG", tmux_log.to_string_lossy())
+            .env("AH_TEST_TMUX_AGENT_LOG", tmux_agent_log.to_string_lossy())
+            .env("AH_TEST_TMUX_STATE_DIR", tmux_state.to_string_lossy())
+            .env("MOCK_AGENT_PROMPT_LOG", prompt_log.to_string_lossy())
+            .env(
+                "MOCK_AGENT_EXPECT_PROMPT_CONTAINS",
+                format!("Rust library for repo init E2E {}", cell.name),
+            )
+            .env("PATH", prepend_path(&fake_bin));
+        if cell.capture_only {
+            program = program.env("AH_TEST_TMUX_CAPTURE_ONLY", "1");
+        } else {
+            program = program.env("AH_TEST_TMUX_CAPTURE_ONLY", "0");
+        }
+
+        let mut runner = program.spawn().await?;
+        let terminal = wait_for_runner_exit(&mut runner, Duration::from_secs(90)).await?;
+        if !runner.child_is_alive() && cell.expect_prompt_log {
+            let _ = wait_for_file(&prompt_log, Duration::from_secs(30)).await;
+            if let Err(err) =
+                wait_for_background_agent_exit(&tmux_state, Duration::from_secs(30)).await
+            {
+                write_e2e_log(
+                    &command_log,
+                    &args,
+                    &terminal,
+                    &prompt_log,
+                    &tmux_log,
+                    &tmux_agent_log,
+                    &mock_log,
+                );
+                panic_with_log(
+                    &cell_test_name,
+                    &command_log,
+                    &format!("background agent did not finish: {err:#}"),
+                );
+            }
+        }
+        write_e2e_log(
+            &command_log,
+            &args,
+            &terminal,
+            &prompt_log,
+            &tmux_log,
+            &tmux_agent_log,
+            &mock_log,
+        );
+
+        if runner.child_is_alive() {
+            panic_with_log(
+                &cell_test_name,
+                &command_log,
+                "command did not exit before timeout",
+            );
+        }
+
+        let tmux_commands = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+        let pane_log = std::fs::read_to_string(&tmux_agent_log).unwrap_or_default();
+        let launch_text = format!("{tmux_commands}\n{pane_log}");
+        if !launch_text.contains("new-window") {
+            panic_with_log(
+                &cell_test_name,
+                &command_log,
+                "repo init did not launch an agent window",
+            );
+        }
+
+        if cell.expect_acp_client {
+            if !launch_text.contains("ah acp client ") {
+                panic_with_log(
+                    &cell_test_name,
+                    &command_log,
+                    "expected launch through ah acp client",
+                );
+            }
+        } else {
+            if !launch_text.contains("ah codex ") {
+                panic_with_log(
+                    &cell_test_name,
+                    &command_log,
+                    "expected launch through native ah codex command",
+                );
+            }
+            if launch_text.contains("ah acp client ") || launch_text.contains("--acp-agent-cmd") {
+                panic_with_log(
+                    &cell_test_name,
+                    &command_log,
+                    "native launch unexpectedly used ACP client plumbing",
+                );
+            }
+        }
+
+        if cell.expect_prompt_log {
+            let prompt = std::fs::read_to_string(&prompt_log).unwrap_or_else(|err| {
+                panic_with_log(
+                    &cell_test_name,
+                    &command_log,
+                    &format!("mock-agent prompt log missing: {err}"),
+                )
+            });
+            for expected in [
+                format!("Rust library for repo init E2E {}", cell.name),
+                repo.path().to_string_lossy().into_owned(),
+                "cargo build".to_string(),
+                "just".to_string(),
+            ] {
+                if !prompt.contains(&expected) {
+                    panic_with_log(
+                        &cell_test_name,
+                        &command_log,
+                        &format!("prompt did not contain {expected:?}"),
+                    );
+                }
+            }
+        } else if prompt_log.exists() {
+            panic_with_log(
+                &cell_test_name,
+                &command_log,
+                "native capture-only cell unexpectedly reached mock-agent",
+            );
+        }
+
+        if !cell.capture_only && (pane_log.contains("Error:") || pane_log.contains("panicked")) {
+            panic_with_log(
+                &cell_test_name,
+                &command_log,
+                "agent command reported an error",
+            );
+        }
+
+        run_git(repo.path(), &["rev-parse", "--verify", "repo-init"]);
+    }
+
+    Ok(())
+}

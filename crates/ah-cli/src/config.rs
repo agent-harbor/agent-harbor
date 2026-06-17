@@ -742,12 +742,17 @@ log-level = "debug"  # overrides system
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Config {
-                subcommand: crate::config_commands::ConfigCommands::Show {
+            command: Some(Commands::Config {
+                subcommand: Some(crate::config_commands::ConfigCommands::Show {
                     key: None,
                     show_origin: false,
-                },
-            },
+                }),
+                key: None,
+                value: None,
+                delete: false,
+                show_origin: false,
+                user: false,
+            }),
         };
 
         let json = cli.to_json_overrides();
@@ -778,12 +783,17 @@ log-level = "debug"  # overrides system
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Config {
-                subcommand: crate::config_commands::ConfigCommands::Show {
+            command: Some(Commands::Config {
+                subcommand: Some(crate::config_commands::ConfigCommands::Show {
                     key: None,
                     show_origin: false,
-                },
-            },
+                }),
+                key: None,
+                value: None,
+                delete: false,
+                show_origin: false,
+                user: false,
+            }),
         };
 
         let json = cli.to_json_overrides();
@@ -810,12 +820,17 @@ log-level = "debug"  # overrides system
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Config {
-                subcommand: crate::config_commands::ConfigCommands::Show {
+            command: Some(Commands::Config {
+                subcommand: Some(crate::config_commands::ConfigCommands::Show {
                     key: None,
                     show_origin: false,
-                },
-            },
+                }),
+                key: None,
+                value: None,
+                delete: false,
+                show_origin: false,
+                user: false,
+            }),
         };
 
         let json = cli.to_json_overrides();
@@ -1173,12 +1188,17 @@ editor = "vim"
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Config {
-                subcommand: crate::config_commands::ConfigCommands::Show {
+            command: Some(Commands::Config {
+                subcommand: Some(crate::config_commands::ConfigCommands::Show {
                     key: None,
                     show_origin: false,
-                },
-            },
+                }),
+                key: None,
+                value: None,
+                delete: false,
+                show_origin: false,
+                user: false,
+            }),
         };
 
         // Test the full pipeline: CLI → JSON → Config loading → Final config
@@ -1238,12 +1258,17 @@ editor = "vim"
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Config {
-                subcommand: crate::config_commands::ConfigCommands::Show {
+            command: Some(Commands::Config {
+                subcommand: Some(crate::config_commands::ConfigCommands::Show {
                     key: None,
                     show_origin: false,
-                },
-            },
+                }),
+                key: None,
+                value: None,
+                delete: false,
+                show_origin: false,
+                user: false,
+            }),
         };
 
         let json = cli.to_json_overrides();
@@ -1296,7 +1321,7 @@ editor = "vim"
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Tui(tui_args),
+            command: Some(Commands::Tui(tui_args)),
         };
 
         let json = cli.to_json_overrides();
@@ -1346,7 +1371,7 @@ editor = "vim"
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Health(health_args),
+            command: Some(Commands::Health(health_args)),
         };
 
         let json = cli.to_json_overrides();
@@ -1390,7 +1415,7 @@ editor = "vim"
             ah_lib: None,
             ah_lib_overlay: None,
             self_digest: false,
-            command: Commands::Tui(tui_args),
+            command: Some(Commands::Tui(tui_args)),
         };
 
         let json = cli.to_json_overrides();

@@ -1253,7 +1253,7 @@ mod tests {
         ])
         .expect("parse ah voice transcribe flags");
 
-        let Commands::Voice(args) = cli.command else {
+        let Some(Commands::Voice(args)) = cli.command else {
             panic!("expected voice command, log={}", log.path.display());
         };
         let VoiceCommands::Transcribe {
@@ -1296,7 +1296,7 @@ mod tests {
         ])
         .expect("parse ah voice synthesize flags");
 
-        let Commands::Voice(args) = cli.command else {
+        let Some(Commands::Voice(args)) = cli.command else {
             panic!("expected voice command, log={}", log.path.display());
         };
         let VoiceCommands::Synthesize {
@@ -1339,7 +1339,7 @@ mod tests {
         ])
         .expect("parse ah voice say flags");
 
-        let Commands::Voice(args) = cli.command else {
+        let Some(Commands::Voice(args)) = cli.command else {
             panic!("expected voice command, log={}", log.path.display());
         };
         let VoiceCommands::Say {
@@ -1382,7 +1382,7 @@ mod tests {
         ])
         .expect("parse ah voice samples flags");
 
-        let Commands::Voice(args) = cli.command else {
+        let Some(Commands::Voice(args)) = cli.command else {
             panic!("expected voice command, log={}", log.path.display());
         };
         let VoiceCommands::Samples {
@@ -1548,7 +1548,7 @@ voice = "missing-piper-model"
         ])
         .expect("parse ah voice bench flags");
 
-        let Commands::Voice(args) = cli.command else {
+        let Some(Commands::Voice(args)) = cli.command else {
             panic!("expected voice command, log={}", log.path.display());
         };
         let VoiceCommands::Bench {
@@ -1589,7 +1589,7 @@ voice = "missing-piper-model"
         ])
         .expect("parse ah voice budget flags");
 
-        let Commands::Voice(args) = cli.command else {
+        let Some(Commands::Voice(args)) = cli.command else {
             panic!("expected voice command, log={}", log.path.display());
         };
         let VoiceCommands::Budget {

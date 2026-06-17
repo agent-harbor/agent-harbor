@@ -22,7 +22,7 @@ fn test_cli_parsing_init_session() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
@@ -40,7 +40,7 @@ fn test_cli_parsing_snapshots() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
@@ -67,7 +67,7 @@ fn test_cli_parsing_branch_create() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
@@ -85,7 +85,7 @@ fn test_cli_parsing_branch_list() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
@@ -113,7 +113,7 @@ fn test_cli_parsing_branch_enter() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Agent { subcommand }
+        Some(Commands::Agent { subcommand })
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
@@ -145,7 +145,7 @@ fn test_cli_parsing_direct_launcher_prompt_file() {
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
         cli.command,
-        Commands::Codex(ref args)
+        Some(Commands::Codex(ref args))
             if args.prompt_file.as_deref() == Some(std::path::Path::new("/tmp/review.prompt.md"))
     ));
 }
@@ -165,7 +165,7 @@ fn test_cli_parsing_review_codebase_security_focus() {
     ];
 
     let cli = Cli::try_parse_from(args).unwrap();
-    let Commands::Review(review_args) = cli.command else {
+    let Some(Commands::Review(review_args)) = cli.command else {
         panic!("expected review command");
     };
     let ah_cli::review::ReviewCommand::Codebase(args) = review_args.command else {
@@ -189,7 +189,7 @@ fn test_cli_parsing_review_changes_range() {
     ];
 
     let cli = Cli::try_parse_from(args).unwrap();
-    let Commands::Review(review_args) = cli.command else {
+    let Some(Commands::Review(review_args)) = cli.command else {
         panic!("expected review command");
     };
     let ah_cli::review::ReviewCommand::Changes(args) = review_args.command else {
@@ -221,7 +221,7 @@ fn test_cli_parsing_review_security_suite_jobs_multiplexer() {
     ];
 
     let cli = Cli::try_parse_from(args).unwrap();
-    let Commands::Review(review_args) = cli.command else {
+    let Some(Commands::Review(review_args)) = cli.command else {
         panic!("expected review command");
     };
     let ah_cli::review::ReviewCommand::Codebase(args) = review_args.command else {
@@ -252,7 +252,7 @@ fn test_cli_parsing_review_cleanup() {
     ];
 
     let cli = Cli::try_parse_from(args).unwrap();
-    let Commands::Review(review_args) = cli.command else {
+    let Some(Commands::Review(review_args)) = cli.command else {
         panic!("expected review command");
     };
     let ah_cli::review::ReviewCommand::Cleanup(args) = review_args.command else {
@@ -279,7 +279,7 @@ fn test_cli_parsing_session_logs_follow() {
     ];
 
     let cli = Cli::try_parse_from(args).unwrap();
-    let Commands::Session { subcommand } = cli.command else {
+    let Some(Commands::Session { subcommand }) = cli.command else {
         panic!("expected session command");
     };
     let ah_cli::session_cmd::SessionCommands::Logs(args) = subcommand else {
@@ -302,7 +302,7 @@ fn test_cli_parsing_review_focused_security_flags() {
     ];
 
     let cli = Cli::try_parse_from(args).unwrap();
-    let Commands::Review(review_args) = cli.command else {
+    let Some(Commands::Review(review_args)) = cli.command else {
         panic!("expected review command");
     };
     let ah_cli::review::ReviewCommand::Codebase(args) = review_args.command else {

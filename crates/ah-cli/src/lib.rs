@@ -139,7 +139,7 @@ pub struct Cli {
     pub ah_lib_overlay: Option<String>,
 
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 impl Cli {
@@ -207,7 +207,20 @@ pub enum Commands {
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
-        subcommand: config_commands::ConfigCommands,
+        subcommand: Option<config_commands::ConfigCommands>,
+        /// Configuration key to get, set, delete, or filter.
+        key: Option<String>,
+        /// Configuration value to set.
+        value: Option<String>,
+        /// Delete the selected configuration key.
+        #[arg(long)]
+        delete: bool,
+        /// Show origin information for each value.
+        #[arg(long = "show-origin")]
+        show_origin: bool,
+        /// Set the value in user scope. This is the default for positional sets.
+        #[arg(long)]
+        user: bool,
     },
     Health(health::HealthArgs),
     /// Launch the interactive onboarding wizard
@@ -227,8 +240,9 @@ pub enum Commands {
     Daemon(daemon::DaemonArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
-    /// Generate shell completions for the ah CLI
-    Completions(completions::CompletionsArgs),
+    /// Install or print shell completions for the ah CLI
+    #[command(name = "shell-completion")]
+    ShellCompletion(completions::ShellCompletionArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
     /// REST AgentFS snapshot commands
@@ -427,61 +441,62 @@ impl Cli {
 
     fn add_subcommand_overrides(&self, map: &mut Map<String, Value>) {
         match &self.command {
-            Commands::Tui(args) => self.merge_subcommand_config(map, args),
-            Commands::Health(args) => self.merge_subcommand_config(map, args),
-            Commands::Acp(_) => {}
-            Commands::Task { .. } => {}
-            Commands::ScheduledTask(_) => {}
-            Commands::Agent { .. } => {}
-            Commands::Ask(_) => {}
-            Commands::Research(_) => {}
-            Commands::Spec(_) => {}
-            Commands::Plan(_) => {}
-            Commands::ShowSandboxExecution(_) => {}
-            Commands::Config { .. } => {}
-            Commands::Onboard(_) => {}
-            Commands::Login(_) => {}
-            Commands::Logout(_) => {}
-            Commands::Credentials(_) => {}
-            Commands::BrowserProfiles(_) => {}
-            Commands::Daemon(_) => {}
-            Commands::Webui(_) => {}
-            Commands::Completions(_) => {}
-            Commands::Repo(_) => {}
-            Commands::Snapshot(_) => {}
-            Commands::Branch(_) => {}
-            Commands::Feedback(_) => {}
-            Commands::Search(_) => {}
-            Commands::Server(_) => {}
-            Commands::Executor(_) => {}
-            Commands::Enroll(_) => {}
-            Commands::Editor(_) => {}
-            Commands::EditorMux(_) => {}
-            Commands::Gc(_) => {}
-            Commands::Lint(_) => {}
-            Commands::Manager(_) => {}
-            Commands::Messages(_) => {}
-            Commands::Milestone(_) => {}
-            Commands::StartingPoints(_) => {}
-            Commands::Session { .. } => {}
-            Commands::System { .. } => {}
-            Commands::Vm(_) => {}
-            Commands::Voice(_) => {}
-            Commands::Workspace(_) => {}
-            Commands::Desktop(_) => {}
-            Commands::Claude(_) => {}
-            Commands::Codex(_) => {}
-            Commands::Copilot(_) => {}
-            Commands::GeminiAgent(_) => {}
-            Commands::GooseAgent(_) => {}
-            Commands::AmpAgent(_) => {}
-            Commands::Cursor(_) => {}
-            Commands::OpencodeAgent(_) => {}
-            Commands::QwenAgent(_) => {}
-            Commands::Code(_) => {}
-            Commands::Review(_) => {}
-            Commands::Implement(_) => {}
-            Commands::Open(_) => {}
+            Some(Commands::Tui(args)) => self.merge_subcommand_config(map, args),
+            Some(Commands::Health(args)) => self.merge_subcommand_config(map, args),
+            Some(Commands::Acp(_)) => {}
+            Some(Commands::Task { .. }) => {}
+            Some(Commands::ScheduledTask(_)) => {}
+            Some(Commands::Agent { .. }) => {}
+            Some(Commands::Ask(_)) => {}
+            Some(Commands::Research(_)) => {}
+            Some(Commands::Spec(_)) => {}
+            Some(Commands::Plan(_)) => {}
+            Some(Commands::ShowSandboxExecution(_)) => {}
+            Some(Commands::Config { .. }) => {}
+            Some(Commands::Onboard(_)) => {}
+            Some(Commands::Login(_)) => {}
+            Some(Commands::Logout(_)) => {}
+            Some(Commands::Credentials(_)) => {}
+            Some(Commands::BrowserProfiles(_)) => {}
+            Some(Commands::Daemon(_)) => {}
+            Some(Commands::Webui(_)) => {}
+            Some(Commands::ShellCompletion(_)) => {}
+            Some(Commands::Repo(_)) => {}
+            Some(Commands::Snapshot(_)) => {}
+            Some(Commands::Branch(_)) => {}
+            Some(Commands::Feedback(_)) => {}
+            Some(Commands::Search(_)) => {}
+            Some(Commands::Server(_)) => {}
+            Some(Commands::Executor(_)) => {}
+            Some(Commands::Enroll(_)) => {}
+            Some(Commands::Editor(_)) => {}
+            Some(Commands::EditorMux(_)) => {}
+            Some(Commands::Gc(_)) => {}
+            Some(Commands::Lint(_)) => {}
+            Some(Commands::Manager(_)) => {}
+            Some(Commands::Messages(_)) => {}
+            Some(Commands::Milestone(_)) => {}
+            Some(Commands::StartingPoints(_)) => {}
+            Some(Commands::Session { .. }) => {}
+            Some(Commands::System { .. }) => {}
+            Some(Commands::Vm(_)) => {}
+            Some(Commands::Voice(_)) => {}
+            Some(Commands::Workspace(_)) => {}
+            Some(Commands::Desktop(_)) => {}
+            Some(Commands::Claude(_)) => {}
+            Some(Commands::Codex(_)) => {}
+            Some(Commands::Copilot(_)) => {}
+            Some(Commands::GeminiAgent(_)) => {}
+            Some(Commands::GooseAgent(_)) => {}
+            Some(Commands::AmpAgent(_)) => {}
+            Some(Commands::Cursor(_)) => {}
+            Some(Commands::OpencodeAgent(_)) => {}
+            Some(Commands::QwenAgent(_)) => {}
+            Some(Commands::Code(_)) => {}
+            Some(Commands::Review(_)) => {}
+            Some(Commands::Implement(_)) => {}
+            Some(Commands::Open(_)) => {}
+            None => {}
         }
     }
 

@@ -543,6 +543,18 @@ fn find_next_available_instance_name() -> String {
 }
 
 impl TuiArgs {
+    /// Build the default TUI entrypoint used by bare `ah` when `ui = "tui"`.
+    pub fn default_entrypoint() -> Self {
+        Self {
+            remote_server: None,
+            api_key: None,
+            bearer_token: None,
+            multiplexer: None,
+            name: None,
+            subcommand: None,
+        }
+    }
+
     /// Run the TUI command
     pub async fn run(
         self,

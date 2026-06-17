@@ -53,7 +53,7 @@ fn bin(name: &str) -> std::path::PathBuf {
 /// Extract AccessPointArgs from a parsed Cli or panic.
 fn extract_access_point_args(cli: Cli) -> AccessPointArgs {
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::AccessPoint(args) => args.clone(),
             _ => panic!("Expected AccessPoint subcommand"),
         },
@@ -64,7 +64,7 @@ fn extract_access_point_args(cli: Cli) -> AccessPointArgs {
 /// Extract FollowersRunArgs from a parsed Cli or panic.
 fn extract_followers_run_args(cli: Cli) -> FollowersRunArgs {
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Run(args) => args.clone(),
                 _ => panic!("Expected Run subcommand"),
@@ -78,7 +78,7 @@ fn extract_followers_run_args(cli: Cli) -> FollowersRunArgs {
 /// Extract FollowersSyncFenceArgs from a parsed Cli or panic.
 fn extract_followers_sync_fence_args(cli: Cli) -> FollowersSyncFenceArgs {
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::SyncFence(args) => args.clone(),
                 _ => panic!("Expected SyncFence subcommand"),
@@ -92,7 +92,7 @@ fn extract_followers_sync_fence_args(cli: Cli) -> FollowersSyncFenceArgs {
 /// Extract FollowersListArgs from a parsed Cli or panic.
 fn extract_followers_list_args(cli: Cli) -> FollowersListArgs {
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::List(args) => args.clone(),
                 _ => panic!("Expected List subcommand"),

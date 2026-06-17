@@ -56,6 +56,38 @@ impl ConfigCommands {
     }
 }
 
+pub async fn run_positional(
+    subcommand: Option<ConfigCommands>,
+    key: Option<String>,
+    value: Option<String>,
+    delete: bool,
+    show_origin: bool,
+    user: bool,
+    global_config: Option<&str>,
+) -> Result<()> {
+    if let Some(subcommand) = subcommand {
+        return subcommand.run(global_config).await;
+    }
+
+    match (key, value, delete) {
+        (None, None, false) => show_config(None, show_origin, global_config).await,
+        (Some(key), None, false) => show_config(Some(&key), show_origin, global_config).await,
+        (Some(key), Some(value), false) => {
+            set_config_value(&key, &value, positional_write_scope(user), global_config).await
+        }
+        (Some(key), None, true) => {
+            delete_config_value(&key, positional_write_scope(user), global_config).await
+        }
+        (None, Some(_), false) => anyhow::bail!("configuration value requires a key"),
+        (None, _, true) => anyhow::bail!("--delete requires a configuration key"),
+        (_, Some(_), true) => anyhow::bail!("--delete cannot be combined with a value"),
+    }
+}
+
+fn positional_write_scope(_user: bool) -> &'static str {
+    "user"
+}
+
 async fn show_config(
     key_filter: Option<&str>,
     show_origin: bool,
@@ -224,6 +256,60 @@ fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<
     Ok(())
 }
 
+async fn delete_config_value(key: &str, scope: &str, config_file: Option<&str>) -> Result<()> {
+    let mut paths = paths::discover_paths(None);
+    if let Some(config_path) = config_file {
+        paths.cli_config = Some(std::path::PathBuf::from(config_path));
+    }
+    let resolved = load_all(&paths, None)?;
+    if resolved.provenance.enforced.contains(key) {
+        anyhow::bail!(
+            "Cannot delete '{}': key is enforced by system configuration",
+            key
+        );
+    }
+
+    let target = config_write_path(scope, &paths)?;
+    remove_config_value(&target, key)?;
+    println!(
+        "Deleted {} from {} scope ({})",
+        key,
+        scope,
+        target.display()
+    );
+    Ok(())
+}
+
+fn remove_config_value(path: &std::path::Path, key: &str) -> Result<()> {
+    if !path.exists() {
+        anyhow::bail!("configuration file '{}' does not exist", path.display());
+    }
+
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| anyhow::anyhow!("failed to read config '{}': {err}", path.display()))?;
+    let mut document = if content.trim().is_empty() {
+        toml::Value::Table(Default::default())
+    } else {
+        content
+            .parse::<toml::Value>()
+            .map_err(|err| anyhow::anyhow!("failed to parse config '{}': {err}", path.display()))?
+    };
+
+    if !remove_toml_dotted(&mut document, key)? {
+        anyhow::bail!(
+            "configuration key '{}' not found in {}",
+            key,
+            path.display()
+        );
+    }
+
+    let rendered = toml::to_string_pretty(&document)
+        .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))?;
+    std::fs::write(path, rendered)
+        .map_err(|err| anyhow::anyhow!("failed to write config '{}': {err}", path.display()))?;
+    Ok(())
+}
+
 fn insert_toml_dotted(root: &mut toml::Value, dotted: &str, value: toml::Value) -> Result<()> {
     let parts: Vec<&str> = dotted.split('.').collect();
     if parts.iter().any(|part| part.is_empty()) {
@@ -248,6 +334,29 @@ fn insert_toml_dotted(root: &mut toml::Value, dotted: &str, value: toml::Value) 
         .ok_or_else(|| anyhow::anyhow!("configuration key '{}' is invalid", dotted))?;
     table.insert(parts[parts.len() - 1].to_string(), value);
     Ok(())
+}
+
+fn remove_toml_dotted(root: &mut toml::Value, dotted: &str) -> Result<bool> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        anyhow::bail!("configuration key '{}' is invalid", dotted);
+    }
+
+    let mut current = root;
+    for part in &parts[..parts.len() - 1] {
+        let Some(table) = current.as_table_mut() else {
+            return Ok(false);
+        };
+        let Some(next) = table.get_mut(*part) else {
+            return Ok(false);
+        };
+        current = next;
+    }
+
+    let Some(table) = current.as_table_mut() else {
+        return Ok(false);
+    };
+    Ok(table.remove(parts[parts.len() - 1]).is_some())
 }
 
 async fn explain_config(key: &str, config_file: Option<&str>) -> Result<()> {

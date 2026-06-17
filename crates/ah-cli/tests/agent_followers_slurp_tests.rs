@@ -32,7 +32,7 @@ fn test_cli_parsing_slurp_basic() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(slurp_args) => {
                     assert!(slurp_args.selectors.all);
@@ -66,7 +66,7 @@ fn test_cli_parsing_slurp_with_dest() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(slurp_args) => {
                     assert_eq!(slurp_args.selectors.hosts, vec!["linux-vm"]);
@@ -98,7 +98,7 @@ fn test_cli_parsing_slurp_with_json() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(slurp_args) => {
                     assert_eq!(slurp_args.selectors.tags.len(), 1);
@@ -134,7 +134,7 @@ fn test_cli_parsing_slurp_multiple_hosts() {
 
     let cli = Cli::try_parse_from(args).unwrap();
     match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(slurp_args) => {
                     assert_eq!(
@@ -174,7 +174,7 @@ fn test_cli_parsing_slurp_requires_path() {
     // Walk to the FollowersSlurpArgs and confirm the runtime guard is the
     // one that errors with the documented message.
     let slurp_args = match cli.command {
-        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+        Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(args) => args.clone(),
                 _ => panic!("expected Slurp subcommand"),

@@ -4,7 +4,7 @@
 
 ### Overview
 
-The AH CLI (`ah`) unifies local and remote workflows for launching and managing agent coding sessions. Running `ah` with no subcommands starts the TUI dashboard. Subcommands provide scriptable operations for task/session lifecycle, configuration, repository management, and developer ergonomics.
+The AH CLI (`ah`) unifies local and remote workflows for launching and managing agent coding sessions. Running `ah` with no subcommands starts the user's preferred UI: the `ui` configuration key selects `tui` or `webui`, and the built-in default is `tui`. Subcommands provide scriptable operations for task/session lifecycle, configuration, repository management, and developer ergonomics.
 
 The CLI honors the layered configuration model in [Configuration](Configuration.md) (system, user, repo, repo-user, env, CLI flags). Flags map from config keys using the `--a-b-c` convention and env var prefix `AH_`.
 
@@ -64,23 +64,21 @@ Shell completions are provided via the `ah shell-completion` command group. They
 
 ### Global Behavior and Flags
 
-- `ah` (no args): Launches the default UI (TUI by default). Config key `ui` controls whether this is TUI or WebUI; built‑in default is `tui`.
-- Common global flags (apply to all subcommands unless noted):
-  - `--remote-server <NAME|URL>`: If provided, use the REST API at this server (by name lookup in config or raw URL). Otherwise run in local mode.
+- `ah` (no args): Launches the preferred UI. Config key `ui` controls whether this is `tui` or `webui`; built-in default is `tui`.
+- Actual top-level global flags:
   - `--repo <PATH|URL>`: Target repository (filesystem path in local runs; git URL may be used by some servers). If omitted, AH auto-detects a VCS root by walking parent directories and checking all supported VCS.
-  - `--workspace <NAME>`: Named workspace (only valid on servers that support workspaces). Errors if unsupported by the selected server.
-  - `--multiplexer <tmux|zellij|screen>`: Which multiplexer to use for when launching a TUI session.
   - `--config <PATH>`: Additional configuration file to load (sits just below CLI flags in precedence order).
   - `--json`: Emit machine-readable JSON.
   - `--non-interactive`: Fail instead of prompting when user input is required.
   - `--quiet`: Reduce output
   - `--log-level <debug|info|warn|error>`: Defaults to `info` in release builds and `debug` in debug builds.
-  - `--no-color`: Automatically enabled when not running inside a TTY. Otherwise, enabled by default.
   - `--fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-winfsp|agentfs-interpose|agentfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentfs` value auto-selects the best AgentFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentfs-interpose` forces library injection (macOS and Linux); `agentfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentfs-fuse` is accepted as a deprecated alias for `agentfs-winfsp` since the two share the AgentFS overlay code path. With `--fs-snapshots auto` on Windows, AgentFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
-  - `--overlay-materialization <lazy|eager>`: Control when files are copied from the base layer to the overlay layer (default: `lazy`). Only applies when `--fs-snapshots agentfs` is active. See [AgentFS Overlay Materialization](AgentFS/AgentFS.md#overlay-materialization-modes) for details on isolation guarantees. Use `lazy` in controlled environments (CI, containers); use `eager` on user machines where user or background activity may modify the base layer. `eager` automatically uses reflink/clonefile/block-clone when the backstore supports it and falls back to byte-copy otherwise.
-  - `--working-copy <auto|cow-overlay|worktree|in-place>`: Select how the agent's workspace is presented (default: `auto`).
   - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
+  - `--ah-lib <PATH>`: Replace the built-in ah-lib runtime asset directory.
+  - `--ah-lib-overlay <PATH>`: Overlay a directory on top of the active ah-lib. Overlay files take precedence.
   - `--self-digest`: Print the SHA-256 of the running `ah` binary to stdout and exit. Used internally by the recipe driver's cache-key composition (SC4, see [Project-VM-Recipes.md §"Cache key composition"](Project-VM-Recipes.md#cache-key-composition) field 4). Prints the literal string `unknown` when the binary path cannot be resolved on this platform.
+- Shared REST client flags are accepted by REST-backed command groups, not by every subcommand: `--remote-server <NAME|URL>`, `--api-key <KEY>`, and `--bearer-token <TOKEN>`.
+- Command-local flags include `--workspace`, `--multiplexer`, `--working-copy`, and `--overlay-materialization`; they are documented on the command groups that accept them.
 
 ### Subcommands
 
@@ -241,8 +239,10 @@ ah daemon cleanup-installed-version \
 
 ### 1) TUI
 
-- `ah` or `ah tui [--multiplexer <tmux|zellij|screen|auto>] [--name <NAME>] [--remote-server <NAME|URL>]` — Auto-attaches to or launches the configured multiplexer session, then starts the TUI dashboard within it. See [TUI-PRD](TUI-PRD.md) for full UI details and flows.
-- `ah tui dashboard [--multiplexer <tmux|zellij|screen>] [--remote-server <NAME|URL>]` — Launches the TUI dashboard directly (for use within multiplexer windows).
+- `ah` — Launches the preferred UI selected by config key `ui` (`tui` by default, `webui` when configured).
+- `ah tui [--multiplexer <auto|tmux|zellij|screen|ah>] [--name <NAME>] [--remote-server <NAME|URL>]` — Auto-attaches to or launches the configured multiplexer session, then starts the TUI dashboard within it. See [TUI-PRD](TUI-PRD.md) for full UI details and flows.
+- `ah tui dashboard [--remote-server <NAME|URL>] [--api-key <KEY>] [--bearer-token <TOKEN>] [--name <NAME>]` — Launches the TUI dashboard directly (for use within multiplexer windows). `dashboard` does not accept `--multiplexer`; multiplexer management belongs to the parent `ah tui` entrypoint.
+- `ah tui acp-client --acp-agent-cmd <CMD> [--model <MODEL>] [--prompt <TEXT>] [--non-interactive] [--output-format <text|json|stream-json|basic-text>] [--session-home <PATH>] [--task-manager-socket <PATH>]` — Accepted ACP client entrypoint for driving external ACP-compatible agents from the TUI stack.
 - The main `ah tui` command handles multiplexer session management; the `dashboard` subcommand provides the actual task management interface.
 - With `--remote-server` (or configured `remote-server`), the same dashboard is presented, but task windows may attach to remote sessions over SSH. See [Multi‑OS Testing](Multi-OS-Testing.md) for details on QUIC control plane, SSH via HTTP CONNECT, and client‑side relay in hybrid fleets.
 
@@ -1691,18 +1691,17 @@ DESCRIPTION
   Initialize a repository with dev environment scaffolding and agent instructions (agent-driven).
 
 OPTIONS
-  --template <url|github-slug>
+  --path <PATH>                           Repository path (default: current directory)
   --vcs <git|hg|bzr|fossil>                Version control system (default: git)
   --devenv <nix|nix-shell|devbox|devenv|spack|mise|flox|guix|conda|bazel|buck2|pants|please|brioche|custom|none>
                                            Specifies how the development environment will be managed (default: nix)
-  --pin-toolchains <yes|no>                Relevant only when devenv is set to 'none'. Enables lighter language-specific toolchain pinning.
-  --direnv <yes|no>                        Enable direnv (default: yes)
-  --devcontainer <yes|no>                  Enable devcontainer (default: yes)
+  --deps <NAME>                            Dependency manager/ecosystem hint
+  --direnv <yes|no|auto>                   Enable direnv (default: auto)
+  --devcontainer <yes|no|auto>             Enable devcontainer (default: auto)
   --task-runner <just|make|...>            Task runner tool (default: just)
-  --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
-                                           Supported agent types (default: all)
-  --dynamic-agent-instructions <yes|no>    Creates agent instructions files from a single file stored
-                                           in `.agents/dynamic-instructions.md` (default: yes)
+  --branch <NAME>                          Branch name for the delegated task (default: repo-init)
+  --agent <TYPE>                           Agent launcher to use for the delegated task
+  --dry-run                                Print the composed task prompt without launching the task
 
 ARGUMENTS
   PROJECT-DESCRIPTION                      Description of the project
@@ -1710,12 +1709,13 @@ ARGUMENTS
 
 Behavior and defaults:
 
-- Defaults: `--vcs git`, `--task-runner just`, `--devenv nix`, `--devcontainer yes`, `--direnv yes`, `--supported-agents all`. `none` is an alias of `no` for `--devenv`.
-- Project description: If omitted, launch the configured editor to collect it (uses the standard editor discovery/order; honors env and config). Aborts on empty description.
-- Agent-driven initialization: Combines the selected options and the description into a task prompt and launches a local agent in conversational mode to initialize the repo. The prompt instructs the agent to:
+- Defaults: `--vcs git`, `--task-runner just`, `--devenv nix`, `--devcontainer auto`, `--direnv auto`, `--branch repo-init`.
+- Agent-driven initialization: `ah repo init` composes a prompt from `ah-lib/workflows/repo-init.md` and delegates execution to `ah task create` in non-interactive assume-yes mode. The selected flags become prompt fragments, and `--dry-run` prints the composed prompt without launching an agent.
+- ah-lib overrides: the repo-init workflow prompt is a normal ah-lib runtime asset. `--ah-lib` replaces the built-in library, and `--ah-lib-overlay` can override just `workflows/repo-init.md` while falling back to the built-in assets.
+- The composed prompt instructs the agent to:
   - Propose testing frameworks and linters appropriate for the project; ask the user for approval.
   - Upon approval, generate an [AGENTS.md](../AGENTS.md) documenting how to run tests and lints using the selected task runner.
-- Post-initialization linking: After [AGENTS.md](../AGENTS.md) exists, create symlinks for all supported agents so their instruction files resolve to [AGENTS.md](../AGENTS.md) (same behavior as `ah repo instructions link --supported-agents=<...>`). Relative symlinks; add to VCS.
+- Post-initialization linking: After [AGENTS.md](../AGENTS.md) exists, the agent should create symlinks for supported agents so their instruction files resolve to [AGENTS.md](../AGENTS.md) (same behavior intended for `ah repo instructions link --supported-agents=<...>`). Relative symlinks; add to VCS.
 - Dev environment scaffolding: Based on flags, scaffold devcontainer, direnv, and the development environment (e.g., Nix flake) using the agent flow. `--devenv no|none` skips dev env scaffolding.
 - VCS: Initializes the selected VCS if the directory is not yet a repository; for existing repos, proceeds without reinitializing.
 - When `nix` and `just` are enabled, uses the `set shell := ["./scripts/nix-env.sh", "-c"]` trick that is used by the agent-harbor repository.
@@ -1723,7 +1723,9 @@ Behavior and defaults:
 
 The whole repo initialization is performed as an agentic task. The `ah repo` tool combines automated steps with prompt engineering to adapt to the specifics of the user project.
 
-#### Repo init templates
+#### Repo init templates — Provisional
+
+Template loading and arbitrary template-declared flag expansion are not implemented in the current CLI. The accepted behavior today is ah-lib workflow prompt composition as described above. The following template model is retained as provisional design material:
 
 1. The provided template may include a slot for the project description. When a slot description is not provided, the project description follows the text in the template.
 2. The provided template declares variables that the user can provide as command-line flags. The flags listed above are merely the variables of the default template.
@@ -1746,9 +1748,10 @@ Examples:
 ```bash
 ah repo init --task-runner just --deps nix --devcontainer yes --direnv yes "CLI tool for repo automation"
 ah repo init --vcs hg --devenv none --devcontainer no --direnv no  # no dev env scaffolding
+ah repo init --dry-run --agent codex "Rust CLI for repository automation"
 ```
 
-#### ah repo instructions create
+#### ah repo instructions create — Provisional
 
 ```text
 ah repo instructions create [OPTIONS]
@@ -1766,12 +1769,13 @@ OPTIONS
 Behavior:
 
 - Similar to `repo init`, but intended for existing repositories. The agent is explicitly instructed to review the repo before collecting additional details from the user and to propose testing frameworks and linters if missing or misconfigured. Upon approval, writes or updates `dynamic-instructions.md` or [AGENTS.md](../AGENTS.md) with task‑runner specific instructions and then creates agent instruction symlinks for the specified supported agents.
+- Status: documented design, not implemented in the current CLI. Today `ah repo init` delegates to `ah task` with the `repo-init.md` ah-lib workflow.
 
 Output and exit codes:
 
 - Mirrors `repo init` keys where applicable; adds `reviewFindings` list in `--json` mode.
 
-#### ah repo instructions link
+#### ah repo instructions link — Provisional
 
 ```text
 ah repo instructions link [OPTIONS] [SOURCE-FILE]
@@ -1807,6 +1811,7 @@ JSON output and exit codes:
 Notes:
 
 - In `repo init` and `repo instructions create`, this symlink step is executed automatically after [AGENTS.md](../AGENTS.md) exists.
+- Status: documented design, not implemented in the current CLI.
 
 #### ah repo check (SC11)
 
@@ -1932,6 +1937,7 @@ GLOBAL OPTIONS
 
 ```text
 ah credentials add <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write registry entry, and mark status active/expired based on extraction metadata.
@@ -1943,6 +1949,7 @@ OPTIONS
 EXAMPLES
   ah credentials add codex "work-codex"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
+  ah credentials import claude work-claude
 ```
 
 ##### ah credentials list
@@ -1966,7 +1973,7 @@ DESCRIPTION
 ##### ah credentials verify
 
 ```text
-ah credentials verify <ACCOUNT> [--passphrase <P>] [--json]
+ah credentials verify <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
 
 DESCRIPTION
   Decrypts if needed and validates the stored credential payload. On success updates `last_used` and sets status to `active`.
@@ -1976,6 +1983,7 @@ DESCRIPTION
 
 ```text
 ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
+ah credentials refresh <ACCOUNT> [--mode <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--passphrase <P>] [--vault-passphrase <P>] [--remote --executor <ID>] [--executor-url <URL>]
 
 DESCRIPTION
   Re-run acquisition for an existing account, replacing stored credentials and refreshing `last_used`/status. `--method native` runs the agent's normal login flow; `--method web` routes browser-based subscription login through an Agent Harbor browser profile.
@@ -1989,6 +1997,7 @@ OPTIONS
 EXAMPLES
   ah credentials reauth codex-work --method web --browser-profile work-chatgpt
   ah credentials reauth gemini-personal --method web --timeout-seconds 2400
+  ah credentials refresh codex-work --mode web --browser-profile work-chatgpt
 ```
 
 ##### ah credentials encrypt
@@ -2016,6 +2025,63 @@ ah credentials encrypt-status [ACCOUNT] [--json] [--compact]
 
 DESCRIPTION
   Report encryption state (`encrypted`/`plaintext`) for all accounts or a specific one.
+```
+
+##### ah credentials device
+
+```text
+ah credentials device list
+ah credentials device rename <DEVICE_ID> <NAME>
+ah credentials device revoke <DEVICE_ID> [--passphrase <P>]
+
+DESCRIPTION
+  Manage enrolled vault devices. `revoke` removes the device's wrapped UMK and rotates the UMK, requiring a passphrase.
+```
+
+##### ah credentials unlock-method
+
+```text
+ah credentials unlock-method show
+ah credentials unlock-method set <auto|password|os-keychain|tpm|passkey> [--passphrase <P>]
+ah credentials unlock-method rotate <os-keychain|tpm|passkey> [--passphrase <P>]
+
+DESCRIPTION
+  Inspect or change the vault unlock methods. Multiple backends may be co-enrolled so any one can unlock the UMK.
+```
+
+##### ah credentials unlock/lock
+
+```text
+ah credentials unlock [--method <auto|password|os-keychain|tpm|passkey>] [--passphrase <P>] [--remember <DURATION>]
+ah credentials lock
+
+DESCRIPTION
+  Unlock or lock the local vault session.
+```
+
+##### ah credentials recovery
+
+```text
+ah credentials recovery export [--passphrase <P>]
+ah credentials recovery rotate [--passphrase <P>]
+ah credentials recovery shard --threshold <K> --of <N> --custodian <LABEL=HEX_PUBLIC_KEY>... [--recovery-key <KEY>]
+ah credentials recovery org-escrow-enable --org-id <ID> --org-public <HEX_PUBLIC_KEY> [--passphrase <P>]
+ah credentials recovery org-escrow-disable
+ah credentials recovery status
+
+DESCRIPTION
+  Manage zero-knowledge recovery paths: Emergency Kit export/rotation, Shamir shards, and opt-in organizational escrow.
+```
+
+##### ah credentials share/sync
+
+```text
+ah credentials share <ACCOUNT> --team <TEAM> [--refresher <MEMBER>] [--server <SERVER>] [--passphrase <P>]
+ah credentials unshare <ACCOUNT> --team <TEAM>
+ah credentials sync [--push | --pull | --status] [--dry-run] [--server <SERVER>] [--passphrase <P>]
+
+DESCRIPTION
+  Share credentials with teams under authorized-refresher provenance and synchronize vault objects with the platform.
 ```
 
 NOTES
@@ -2161,6 +2227,39 @@ DESCRIPTION
   import-cookies.
 ```
 
+#### ah login/logout
+
+```text
+ah login [--server <NAME|URL>] [--device-name <NAME>] [--unlock <auto|password|os-keychain|tpm|passkey>] [--no-sync] [--browser | --device-code] [--passphrase-file <PATH>] [--json]
+ah logout [--server <NAME|URL>] [--forget-device] [--wipe] [--all] [--json]
+```
+
+DESCRIPTION
+
+`ah login` authenticates to the Agent Harbor platform, stores a local platform session, and prepares vault unlock/sync plumbing. It uses local-browser Authorization-Code + PKCE when available unless `--device-code` is specified; otherwise it falls back to device flow.
+
+`ah logout` revokes the local platform session and locks the local vault. `--all` attempts best-effort remote sign-out, `--wipe` deletes local synced ciphertext objects, and `--forget-device` is currently a scaffold for platform device de-enrollment.
+
+#### ah desktop
+
+```text
+ah desktop <SUBCOMMAND> [OPTIONS]
+```
+
+DESCRIPTION
+
+Accepted desktop automation command family for diagnostics, accessibility tree inspection, UI actions, screenshots/recordings, OCR, speech capture, remote-view sessions, agent-owned browser profiles, and MCP server mode.
+
+Implemented subcommands:
+
+- `doctor`, `tree`, `find`, `element`, `text`, `wait`
+- `action`, `focus`, `type`, `key`, `click`, `scroll`, `drag`
+- `run-script`, `launch`, `list-apps`
+- `screenshot`, `record`, `record-start`, `record-stop`
+- `remote-view-start`, `remote-view-stop`, `remote-view-status`
+- `ocr`, `sr-start`, `sr-stop`, `sr-get-speech`, `sr-last-utterance`, `sr-navigate`, `sr-speak-element`, `sr-assert-speech`
+- `profile-create`, `profile-login`, `mcp-server`, `session`
+
 ```text
 `ah onboard`
 
@@ -2236,14 +2335,9 @@ ARGUMENTS
   VALUE                        Value to set for the key (optional)
 
 OPTIONS
-  --system                     Target system-wide configuration
   --user                       Target user-level configuration (default)
-  --repo                       Target repository/project-level configuration
-  --repo-user                  Target repository user-specific configuration
   --show-origin                Show where each setting comes from (when listing)
-  --explain                    Show detailed explanation of the key (when getting)
   --delete                     Delete the specified configuration key
-  --enforced                   Enforce this setting (system scope only, when setting)
 ```
 
 **Usage Patterns:**
@@ -2252,6 +2346,9 @@ OPTIONS
 - `ah config <KEY>` - Get the value of a configuration key
 - `ah config <KEY> <VALUE>` - Set a configuration key to a value
 - `ah config <KEY> --delete` - Delete a configuration key
+- `ah config --show-origin [KEY]` - Show value origin information
+
+The positional set/delete forms currently write user scope. `--user` is accepted for explicitness. Other write scopes are available through the provisional compatibility subcommands below.
 
 **Examples:**
 
@@ -2311,6 +2408,19 @@ DESCRIPTION
 
 Mirrors [Configuration.md](Configuration.md) including provenance, precedence, and Windows behavior.
 
+#### ah config compatibility subcommands — Provisional
+
+```text
+ah config show [KEY] [--show-origin]
+ah config get <KEY>
+ah config set <KEY> <VALUE> [--scope <user|repo|repo-user|cli-config>]
+ah config explain <KEY>
+```
+
+DESCRIPTION
+
+These subcommands are implemented compatibility forms around the same configuration loader. They remain provisional while the accepted Git-like positional surface is reviewed. `set --scope cli-config` writes through the file named by the top-level `--config <PATH>`.
+
 ### 8) Service and WebUI (local developer convenience)
 
 #### ah webui
@@ -2337,13 +2447,13 @@ BEHAVIOR:
 #### ah shell-completion install
 
 ```text
-ah shell-completion install [--shell <bash|zsh|fish|pwsh>] [--dest <DIR>] [--force]
+ah shell-completion install [--shell <bash|zsh|fish|powershell|elvish>] [--dest <DIR>] [--force]
 
 DESCRIPTION
   Install the completion script for your shell.
 
 OPTIONS
-  --shell <SHELL>               Shell type (bash|zsh|fish|pwsh). Defaults to detection from $SHELL
+  --shell <SHELL>               Shell type (bash|zsh|fish|powershell|elvish). Defaults to detection from $SHELL
   --dest <DIR>                  Install directory. Defaults to a standard per-shell user location
   --force                       Overwrite existing file if present
 ```
@@ -2352,12 +2462,13 @@ DEFAULT INSTALL LOCATIONS:
 bash: ~/.local/share/bash-completion/completions/ah
 zsh: ~/.zsh/completions/\_ah (ensures fpath contains ~/.zsh/completions)
 fish: ~/.config/fish/completions/ah.fish
-pwsh: Appends to $PROFILE to dot-source the generated script on startup
+powershell: ah.ps1 in the selected completion directory
+elvish: ah.elv in the selected completion directory
 
 NOTES:
 
-- Detects Homebrew bash completion dirs on macOS when possible; falls back to user dir.
 - Creates parent directories when needed.
+- Refuses to overwrite an existing completion file unless `--force` is supplied.
 
 #### ah shell-completion script
 
@@ -2368,7 +2479,7 @@ DESCRIPTION
   Print the completion script to stdout.
 
 ARGUMENTS
-  SHELL                         Shell type (bash|zsh|fish|pwsh). When omitted, detected from $SHELL
+  SHELL                         Shell type (bash|zsh|fish|powershell|elvish). When omitted, detected from $SHELL
 ```
 
 USAGE:
@@ -2388,42 +2499,35 @@ mkdir -p ~/.config/fish/completions && \
  ah shell-completion script fish > ~/.config/fish/completions/ah.fish
 
 # PowerShell (current session)
-ah shell-completion script pwsh | Out-String | Invoke-Expression
+ah shell-completion script powershell | Out-String | Invoke-Expression
 ```
 
 NOTES:
 
 - Scripts are generated from the CLI definition (`clap_complete`).
 
-#### ah shell-completion complete
+#### ah shell-completion complete — Provisional
 
 ```text
 ah shell-completion complete [--shell <SHELL>] [--line <LINE>] [--cursor <N>]
 
 DESCRIPTION
-  Emit dynamic completion suggestions for the current input line.
+  Validate a dynamic-completion request for the current input line.
 
 OPTIONS
-  --shell <SHELL>               Shell type (bash|zsh|fish|pwsh). Defaults to detection
-  --line <LINE>                 Full command line buffer. Defaults to shell-provided env
-  --cursor <N>                  Cursor position in bytes. Defaults to shell-provided env
+  --shell <SHELL>               Shell type (bash|zsh|fish|powershell|elvish). Defaults to detection
+  --line <LINE>                 Full command line buffer. Required in the current implementation
+  --cursor <N>                  Cursor position in bytes. Defaults to the end of --line
 ```
 
 BEHAVIOR:
 
-- Outputs one suggestion per line. The installed shell script invokes this command
-  to compute context-aware completions (e.g., repo branches, agents, flags, paths).
-- When flags are omitted, arguments are inferred from standard shell env vars:
-  bash: COMP_LINE, COMP_POINT
-  zsh: BUFFER, CURSOR
-  fish: commandline --current-process --tokenize / --cursor
-  pwsh: $args or $PSBoundParameters as wired by the script
+- Current implementation validates `--cursor <= --line.len()` and exits successfully without emitting suggestions. Generated static shell scripts from `script`/`install` provide the working completion behavior today.
+- Future dynamic completion may emit one suggestion per line and use context sources such as repo branches, agents, flags, paths, and workspaces.
 
 NOTES:
 
-- Static scripts call back into this command to support dynamic algorithms when needed.
-- The exact dynamic sources (e.g., listing branches or workspaces) are described in
-  the relevant sections of this spec (see Branch autocompletion under Tasks).
+- The exact dynamic sources (e.g., listing branches or workspaces) are described in the relevant sections of this spec (see Branch autocompletion under Tasks).
 
 #### ah acp
 
@@ -3352,7 +3456,7 @@ ACP TRANSPORT OPTIONS (access-point path):
 - `--acp-ws <yes|no>`: Enable ACP over WebSocket at `/acp/v1/connect` (default: yes).
 - All ACP transports share identical JSON-RPC framing; enabling multiple transports is supported concurrently.
 
-#### ah agent get-task
+#### ah agent get-task — Provisional
 
 ```text
 ah agent get-task [OPTIONS]
@@ -3367,7 +3471,9 @@ OPTIONS
   --repo <PATH>           Repository path
 ```
 
-#### ah agent get-setup-env
+Status: documented for agent-only task context retrieval, but not implemented as `ah agent get-task` in the current CLI. Related user-facing surface: `ah task get`; setup environment extraction is exposed through task-oriented compatibility behavior rather than this agent namespace.
+
+#### ah agent get-setup-env — Provisional
 
 ```text
 ah agent get-setup-env [OPTIONS]
@@ -3378,6 +3484,8 @@ DESCRIPTION
 OPTIONS
   --repo <PATH>           Repository path
 ```
+
+Status: documented for agent-only setup-env extraction, but not implemented as an `ah agent` subcommand in the current CLI.
 
 #### ah agent sandbox
 
@@ -4145,7 +4253,7 @@ ah agent workspace prepare --working-copy in-place --fs-snapshots disable
 See also: [FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md) for
 details on provider directory layouts and cleanup token semantics.
 
-#### ah agent instructions
+#### ah agent instructions — Provisional
 
 ```text
 ah agent instructions [OPTIONS] [SOURCE-FILE]
@@ -4180,8 +4288,9 @@ Notes:
 
 - Useful for manual testing and editor shebang usage. Example shebang: `#!/usr/bin/env ah agent instructions`.
 - Linking per‑agent instruction file paths is handled by `ah repo instructions link`.
+- Status: spec-only in the current CLI. Repo instruction creation/linking is also provisional until the `ah repo instructions` command group is implemented.
 
-#### ah agent starting-cloud-task
+#### ah agent starting-cloud-task — Provisional
 
 ```text
 ah agent starting-cloud-task [OPTIONS]
@@ -4194,7 +4303,9 @@ OPTIONS
   --branch-name <NAME>        Name to use for the task description file
 ```
 
-#### ah agent network get-keys
+Status: documented for cloud-agent bootstrap, but not implemented in the current CLI.
+
+#### ah agent network get-keys — Provisional
 
 ```text
 ah agent network get-keys [OPTIONS]
@@ -4207,7 +4318,9 @@ OPTIONS
   --tag <name>                          Tag for the connection
 ```
 
-#### ah agent relay tail
+Status: documented for session connectivity diagnostics, but not implemented in the current CLI.
+
+#### ah agent relay tail — Provisional
 
 ```text
 ah agent relay tail --session <ID> --host <NAME> [OPTIONS]
@@ -4222,7 +4335,7 @@ OPTIONS
                                  Stream to tail (default: stdout)
 ```
 
-#### ah agent relay send
+#### ah agent relay send — Provisional
 
 ```text
 ah agent relay send --session <ID> --host <NAME> --control <JSON>
@@ -4230,6 +4343,8 @@ ah agent relay send --session <ID> --host <NAME> --control <JSON>
 DESCRIPTION
   Send relay control payloads (fallback).
 ```
+
+Status: relay tail/send are documented fallback diagnostics, but not implemented in the current CLI.
 
 #### ah agent fs status
 
@@ -4461,7 +4576,7 @@ ARGUMENTS
   TASK_ID                     Cloud task ID to monitor
 ```
 
-#### ah agent follow-remote-task
+#### ah agent follow-remote-task — Provisional
 
 ```text
 ah agent follow-remote-task [OPTIONS] <TASK_ID>
@@ -4477,6 +4592,8 @@ OPTIONS
 ARGUMENTS
   TASK_ID                      Remote task ID to monitor
 ```
+
+Status: spec-only in the current CLI. Use REST-backed task/session monitoring commands or `ah agent follow-cloud-task` for the implemented cloud-browser monitor.
 
 #### ah agent ask-expert
 
@@ -4929,6 +5046,28 @@ OPTIONS
   --orchestrator <NAME>   Restrict search to a specific orchestrator.
   --force                 Force-delete: stop a running VM before deleting.
 ```
+
+#### ah vm snapshot
+
+```text
+ah vm snapshot create <VM> <NAME> [OPTIONS]
+ah vm snapshot restore <VM> <NAME> [OPTIONS]
+ah vm snapshot list <VM> [OPTIONS]
+```
+
+DESCRIPTION
+
+Accepted VM snapshot commands. They provide cross-backend create, restore, and list operations using each orchestrator's closest snapshot primitive.
+
+ARGUMENTS
+
+- `VM`: VM name or ID.
+- `NAME`: Snapshot label for `create` and `restore`.
+
+OPTIONS
+
+- `--orchestrator <NAME>`: Restrict operation to a specific orchestrator.
+- `--json`: Emit machine-readable JSON for supported output paths.
 
 #### ah vm build (SC4)
 
@@ -5614,7 +5753,7 @@ OPTIONS
 
 ### 20) Direct Agent Launchers (`ah codex`, `ah claude`, …)
 
-Top-level commands that launch specific agents directly with sandbox, recording, and agent configuration handled automatically. Each agent gets its own subcommand.
+Top-level commands that launch specific third-party agent software directly with sandbox, recording, and agent configuration handled automatically. Each agent gets its own subcommand. `ah amp` and `ah qwen` are the same class of command as `ah codex`, `ah claude`, `ah gemini`, and the other `ah <agent>` launchers.
 
 These commands handle three responsibilities:
 
@@ -5706,6 +5845,19 @@ EXAMPLES
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
 ```
+
+### 20a) Provisional Implemented Command Inventory
+
+The following top-level command groups are implemented but remain provisional in this CLI spec until reviewed and accepted or replaced by a user-facing alternative:
+
+- `ah open`: open Agent Harbor URLs in editor integrations.
+- `ah editor`: editor integration helpers.
+- `ah editor-mux`: editor integration multiplexer helpers.
+- `ah messages`: channel message history for chat tools.
+- `ah milestone`: milestone file management commands.
+- `ah starting-points`: starting-point cache management commands.
+- `ah voice`: voice pipeline debugging commands.
+- `ah acp`: ACP access-point bridge/client plumbing, separate from the accepted `ah tui acp-client` entrypoint.
 
 ### 21) Code (`ah code`)
 
