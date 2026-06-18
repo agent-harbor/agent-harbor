@@ -244,6 +244,8 @@
       description: a command enqueued by team T's owner reaches the gateway holding that executor and is delivered once.
     - test_name: gateway_failover_reconnect_reassign_redeliver
       description: gateway failover is three distinct, separately-asserted steps — the executor RECONNECTS+re-auths to another gateway (no peer "adopts" the live QUIC connection), gateway OWNERSHIP of the executor_id is REASSIGNED via lease claim, and a claimed-but-unfinished command is REDELIVERED without double-execution (executor-side dedupe).
+    - test_name: gateway_reconnect_storm
+      description: kill a gateway holding THOUSANDS of connections; reconnects are jittered + admission-controlled, authorization traffic stays responsive, command queues do not spin while executors are absent, and the new gateway drains safely during a subsequent rollout.
     - test_name: team_mutation_routes_to_owner
       description: a team-scoped mutation sent to a non-owner replica is proxied to the owner over internal RPC (not a client redirect) and a stale-owner response triggers exactly one ownership refresh + retry.
     - test_name: executor_restart_preserves_dedupe_and_epoch
@@ -310,10 +312,24 @@
    true HA authority and gate the whole feature on fault-injection tests
    that exercise exactly the failures this design defends against.
 
+   M8 is the **final integrated proof**, NOT the first appearance of these
+   properties (Finding from review — don't concentrate critical reliability
+   work here). Each property lands and is tested in its owning milestone:
+   durable-lease crash tests with M1; queue bloat/fairness with M4; gateway
+   reconnect + reconnect-storm with M5; bounded event-spool with M5; admission
+   shedding **before** managed executors create cost-bearing resources (M2
+   /platform M10); mixed-schema online migration with the first migration. M8
+   then runs them together under combined fault injection on the full cell.
+
 *** Deliverables
-    - [ ] Multi-AZ Postgres + automated failover; PITR + rehearsed restore;
-      documented RPO/RTO; rolling-upgrade migration compatibility (old + new
-      replicas concurrent) with non-blocking migration locks.
+    - [ ] **Pick ONE concrete Postgres HA implementation** (a specific managed
+      service or operator) — "Multi-AZ + automated failover" is a requirement,
+      not a deployment design. Test promotion behavior, PgBouncer connection
+      invalidation, transaction retries, sequence/identity behavior after
+      failover, and replica lag → accidental stale-authz-read avoidance.
+    - [ ] PITR + rehearsed restore; documented **numeric** RPO/RTO;
+      rolling-upgrade migration compatibility (old + new replicas concurrent)
+      with non-blocking migration locks.
     - [ ] **Admission control before saturation**: per-workload connection
       budgets (ops worker / command poller / reconciler / request handlers),
       load shedding tied to DB-saturation SLOs, bounded queue polling,
@@ -350,7 +366,7 @@
     - test_name: network_partition_split_owner
       description: partition a shard owner from Postgres; its lease expires (DB time), a peer claims, and the partitioned ex-owner's later operations are fenced by epoch + provider idempotency.
     - test_name: db_failover_midflight
-      description: trigger Postgres failover during active provisioning AND during command delivery; in-flight ops resume from the operations ledger and claimed commands from the command queue; no double-act, no leak, no double-execution. (Go-live gate 2.)
+      description: trigger Postgres failover during active provisioning AND during command delivery; in-flight ops resume from the operations ledger and claimed commands from the command queue; no double-act, no leak, no double-execution. Exercises the chosen HA implementation's promotion + PgBouncer invalidation + txn retries + post-failover sequence/identity behavior, and that no stale-replica authz read slips through. (Go-live gate 2.)
     - test_name: db_restore_with_live_cloud_resources
       description: restore the DB to an earlier point while tagged cloud resources still run; the reconciler quarantines unknown resources (does not delete), runs the restore runbook, and alerts.
     - test_name: rolling_upgrade_mixed_schema_replicas
@@ -361,8 +377,8 @@
       description: a high-volume org flooding the operations/commands queues does not starve other orgs; weighted-fair dispatch + age-based anti-starvation keep every org progressing.
     - test_name: degraded_mode_matrix_holds_during_db_outage
       description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix.
-    - test_name: emergency_stop_during_db_outage_is_journaled_not_silent
-      description: a NEW stop/terminate issued while Postgres is down is recorded in the independent emergency action journal (gateway-local WAL replicated to a peer) before the provider call and reconciled into the operations ledger on recovery — no unaudited cloud mutation.
+    - test_name: emergency_stop_during_db_outage_per_chosen_option
+      description: with the default narrow guarantee, a NEW stop/terminate issued while Postgres is down WAITS for recovery (already-persisted stop workflows continue; provider TTLs + reconciler bound exposure); if the independent-managed-authority option is enabled instead, the new request is recorded there (conditional-write/quorum) and reconciled on recovery. Either way no silent unaudited cloud mutation, and no custom peer-replicated gateway WAL.
     - test_name: event_buffering_is_bounded_under_db_outage
       description: during a prolonged outage, per-session/per-tenant spool bytes+age are capped; on disk pressure NEW work stops before recordings are dropped; after recovery events reconcile in order without duplication.
     - test_name: ha_gates_run_on_postgres_not_sqlite
@@ -434,6 +450,8 @@
       description: with the org→cell directory down, existing orgs keep routing on cached last-known data; only org-move operations fail closed.
     - test_name: org_moves_between_cells_via_migration
       description: an org is migrated cell-to-cell with sessions/leases/recordings intact and no leaked instances on either side, recording a versioned org-move.
+    - test_name: cell_move_routing_epoch_fences_stale_writes
+      description: during/after an org move, the source cell rejects writes once its routing generation is stale, the target rejects requests carrying an older generation, edge-cached routing cannot admit a stale-generation write, commands/jobs carry the move generation, and there is no dual-write interval.
 
 ** M10: Multi-tenant executor isolation posture (advisory + defaults)
    :PROPERTIES:

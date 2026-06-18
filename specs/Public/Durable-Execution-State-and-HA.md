@@ -612,7 +612,11 @@ of these is the binding constraint:
 | Database connections                     | Per-workload reserved budgets                 |
 | Per-organization concurrency             | Hard quota + weighted fairness                |
 | Event backlog                            | Max bytes/age + recovery rate                 |
-| Reconciliation delay                     | Max time to discover a leaked resource        |
+| Reconciliation delay                     | Max time to discover a leaked/orphaned resource |
+| Durability                               | **Numeric RPO + RTO**, incl. a rehearsed PITR target |
+
+These are *decisions to be made and load-tested before launch*, not values to
+infer from production incidents.
 
 **Degraded-mode matrix (DB failure).** When Postgres is unavailable or in
 admission-shed, behavior is defined per operation, not left to chance:
@@ -626,25 +630,52 @@ admission-shed, behavior is defined per operation, not left to chance:
 | Read-only / status views    | Served from replica/last-known where safe         |
 | Billing/projection writes   | Deferred to outbox; reconciled on recovery        |
 
-**"Stop/terminate stays available" needs a persistence story (Finding from
-review).** A *newly requested* termination during a DB outage cannot follow
-the normal persist-before-external-effect rule, because the persistence
-authority is down — so the guarantee is made concrete by an **emergency
-action journal on an independent durable store** (e.g. a gateway-local WAL
-replicated to a peer before the provider call), reconciled into the
-operations ledger on DB recovery. The narrower fallback, if that store is
-unavailable, is to allow only *already-persisted* stop/terminate workflows to
-continue. Either way a provider-side action is **never** taken without a
-durable record that reconciliation can later find — no silent,
-unaudited cloud mutations.
+**"Stop/terminate stays available" needs a persistence story — but not a
+second consensus system (Finding from review).** A *newly requested*
+termination during a DB outage cannot follow the normal
+persist-before-external-effect rule, because the persistence authority is
+down. We **do not** answer this by casually building a custom peer-replicated
+gateway WAL — that quietly drags in replica selection, quorum, split-brain,
+log retention/replay, dedup, recovery, and key management, i.e. a *second
+durability authority* to monitor and test. Instead the first release picks
+**one explicit option**:
 
-**"Events buffered" must be bounded (Finding from review).** "Keep running and
-buffer" without a limit turns a DB incident into fleet-wide disk exhaustion.
-Live-event/recording buffering specifies: **where** it spools (executor disk
-by default, bounded), **max bytes + age per session and per tenant**,
-**disk-pressure behavior** (stop *new* work before dropping recordings),
-**ordering + dedupe after recovery**, **encryption + deletion** of spool
-files, and **backpressure from gateway to executor** when the spool fills.
+1. **Narrow guarantee (default).** Only *already-persisted* stop/terminate
+   workflows continue during the outage; a brand-new termination request
+   **waits for DB recovery**. Cost exposure in the gap is bounded by provider
+   instance TTLs + the reconciler, not by a bespoke log.
+2. **Independent managed authority.** If we need new terminations to survive
+   the outage, use a small **managed** durable store with conditional
+   writes / quorum (not hand-rolled gateway replication) as the emergency
+   record, reconciled into the operations ledger on recovery.
+
+Either way a provider-side action is **never** taken without a durable record
+reconciliation can later find — no silent, unaudited cloud mutations — and we
+do not invent a custom replicated WAL under the label "emergency journal".
+
+**"Events buffered" must be bounded AND reuse the existing protocol (Finding
+from review).** "Keep running and buffer" without a limit turns a DB incident
+into fleet-wide disk exhaustion. Rather than invent a new event-recovery
+mechanism, the hosted path **reuses the hot-upgrade session-runner protocol**
+([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)): stable session runners,
+**sequenced frames**, and **explicit durable acknowledgements**. The spec
+fixes these decisions:
+
+- **Authoritative spool location:** the executor (session-runner) disk,
+  bounded — not gateway memory and not implicitly object storage.
+- **Acknowledgement point:** a producer frame is acked only once durably
+  spooled at the runner; **losing a gateway never loses an acked event**
+  (the gateway is a relay, not the durability point).
+- **Cursor + dedupe:** the hot-upgrade sequence number is the cursor;
+  redelivery dedupes on it.
+- **Bounds:** max bytes + age **per session and per tenant**; on disk
+  pressure, **stop new work before dropping recordings**; what is dropped
+  first (if anything) is explicit.
+- **Confidentiality + lifecycle:** spool files encrypted, key rotation,
+  retention after recovery, secure deletion.
+- **Differentiated streams:** PTY data, structured events, and AHR recordings
+  have distinct durability/retention rules (not one blob policy).
+- **Backpressure** propagates gateway→executor when the spool fills.
 
 ### Scaling evolution: a cell-based topology (target)
 
@@ -689,6 +720,22 @@ when unavailable** (serve last-known routing, fail closed only for moves),
 and **versioned org-move records**. It holds **routing + identity-discovery
 metadata only** — never tenant execution state — so a directory incident can
 misroute at worst, never corrupt session/lease/billing data.
+
+**Cell moves need a write-fencing protocol, not just a record (Finding from
+review).** "Versioned org-move records" alone do not prevent a stale write to
+the old cell. A move carries a request-visible **home-cell generation
+(routing epoch)** for the org, and the protocol guarantees there is **never a
+dual-write interval**:
+
+- the **source cell rejects writes after cutover** (its generation is now stale);
+- the **target rejects any request carrying an older routing generation**;
+- **edge/cached routing cannot admit a stale-generation write** to the
+  previous cell;
+- **commands and background jobs carry the same move generation**, so
+  in-flight work fenced at cutover is rejected exactly like a stale-epoch op.
+
+This is the cell-level analogue of the per-shard epoch fencing: the routing
+generation is to cells what `shard_epoch` is to shards.
 
 The cell topology itself is deferred work, not a first-launch requirement —
 but the canonical `(cell_id, shard_id)` identity, the shard key, routing,
