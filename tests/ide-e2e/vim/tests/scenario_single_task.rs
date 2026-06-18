@@ -1210,6 +1210,13 @@ fn prepare_workspace(name: &str) -> Result<String> {
                 .into_owned()
         });
     let workspace = PathBuf::from(runtime_dir).join("ah3").join(suffix);
+    // Start from a pristine directory: a stale `.status.org` left behind by an
+    // earlier run makes the AgentHarbor loop driver skip its single-milestone
+    // synthesis and default the supervisor decision to CONTINUE_DEVELOPMENT,
+    // so the loop never terminates and the task never reaches a terminal status
+    // (see the emacs scenario_single_task::prepare_workspace for the full
+    // rationale). Matches the existing cleanup in the other scenario tests.
+    let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(workspace.join("src"))
         .with_context(|| format!("creating {}", workspace.display()))?;
     std::fs::write(

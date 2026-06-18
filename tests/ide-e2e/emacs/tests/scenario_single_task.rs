@@ -983,6 +983,15 @@ fn prepare_workspace(name: &str) -> Result<String> {
                 .into_owned()
         });
     let workspace = PathBuf::from(runtime_dir).join("ah3").join(suffix);
+    // The workspace path is derived from a per-process counter, so it collides
+    // with the path used by the same test ordinal in previous runs. The
+    // AgentHarbor loop driver synthesizes a single-milestone `.status.org` only
+    // when the workspace does not already have one; a stale `.status.org` left
+    // behind by an earlier run flips its default supervisor decision from
+    // DEVELOPMENT_COMPLETE to CONTINUE_DEVELOPMENT, so the loop never terminates
+    // and the task never reaches a terminal status. Start every run from a
+    // pristine directory so the pipeline is reproducible.
+    let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(workspace.join("src"))
         .with_context(|| format!("creating {}", workspace.display()))?;
     std::fs::write(
