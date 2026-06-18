@@ -53,6 +53,10 @@
       `server_nodes` + `shards` tables added to the server schema (Postgres +
       SQLite dialects); schema-version bump in State-Persistence. (The
       `shards` ownership/epoch/DB-time-lease columns are finalized in M4.)
+    - [ ] `lease_kind` column distinguishes `session_instance` (ephemeral,
+      `running→terminated` only) from `managed_executor_host` (supports
+      `running ⇄ stopped` via `desired=stopped` + observed `stopping`/
+      `stopped`); the store rejects `desired=stopped` for `session_instance`.
     - [ ] `LeaseStore` API: `intend()` (insert `creating`, commit before
       any substrate call — I1), `record_substrate_id()`, `mark_running()`,
       `mark_desired_terminated()`, `mark_terminated()` (only after confirmed
@@ -116,6 +120,8 @@
       description: `creating` lease past TTL with no matching resource → `failed`.
     - test_name: reaper_idempotent_across_restarts
       description: running the startup pass twice yields the same terminal set (no double-delete errors).
+    - test_name: managed_executor_host_stop_start_reconciles
+      description: a managed_executor_host lease with desired=stopped is driven to observed `stopped` (not terminated/reaped); a later start returns it to `running`; the reaper never destroys a deliberately-stopped host. (Go-live gate 9.)
 
 ** M4: DB-claimed session workflows + operations outbox (fenced external effects)
    :PROPERTIES:
@@ -337,17 +343,46 @@
     - test_name: network_partition_split_owner
       description: partition a shard owner from Postgres; its lease expires (DB time), a peer claims, and the partitioned ex-owner's later operations are fenced by epoch + provider idempotency.
     - test_name: db_failover_midflight
-      description: trigger Postgres failover during active provisioning; in-flight ops resume from the operations ledger; no double-act, no leak.
+      description: trigger Postgres failover during active provisioning AND during command delivery; in-flight ops resume from the operations ledger and claimed commands from the command queue; no double-act, no leak, no double-execution. (Go-live gate 2.)
     - test_name: db_restore_with_live_cloud_resources
       description: restore the DB to an earlier point while tagged cloud resources still run; the reconciler quarantines unknown resources (does not delete), runs the restore runbook, and alerts.
     - test_name: rolling_upgrade_mixed_schema_replicas
       description: a rolling upgrade with old + new replicas concurrent serves traffic and migrations without lease/operation corruption.
     - test_name: admission_control_sheds_before_db_exhaustion
       description: under synthetic overload the control plane sheds/queues new work before the primary's connection budget is exhausted; existing sessions and cost-reducing ops keep working.
+    - test_name: weighted_fair_dispatch_no_org_starvation
+      description: a high-volume org flooding the operations/commands queues does not starve other orgs; weighted-fair dispatch + age-based anti-starvation keep every org progressing.
+    - test_name: degraded_mode_matrix_holds_during_db_outage
+      description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix.
     - test_name: ci_rejects_completed_with_failing_tests
       description: a milestone marked completed whose linked test is not passing fails the status-gate CI check.
     - test_name: cross_tenant_attack_matrix
       description: scripted cross-tenant access attempts across Postgres (RLS), object storage + signed URLs, caches, search indices, SSE/event streams, and executor filesystems all fail; no plane leaks another tenant's data.
+
+*** Go-live release gates (review) → backing tests
+    The reviewer's 10 non-negotiable launch gates, each mapped to the named
+    test that must pass in CI before the architecture is called
+    production-ready. (Status is evidence-derived per the Introduction.)
+    1. Owner/gateway death before+after provider create →
+       =owner_dies_before_and_after_provider_create= (M8), =gateway_dies_midcommand= (M8).
+    2. DB failover during provisioning + command delivery → =db_failover_midflight= (M8).
+    3. PITR while live cloud resources exist → =db_restore_with_live_cloud_resources= (M8).
+    4. Gateway failure during idempotent + non-idempotent commands →
+       =command_redelivery_idempotent_after_gateway_failover= (M5),
+       =non_idempotent_exec_crash_in_started_reports_outcome_unknown= (M5).
+    5. Saturation → admission before connection exhaustion →
+       =admission_control_sheds_before_db_exhaustion= (M8).
+    6. Cross-tenant attacks across all planes → =cross_tenant_attack_matrix= (M8).
+    7. Forced-RLS + DB-role boot assertions →
+       =hosted_rls_forced_on_tenant_tables_or_boot_fails=,
+       =hosted_app_role_is_not_owner_superuser_or_bypassrls= (Platform-Commercial M15).
+    8. Single Stripe-consumer invariant + out-of-order projection →
+       =billing_only_ah_billing_consumes_stripe_webhooks=,
+       =billing_out_of_order_event_does_not_regress_snapshot= (Platform-Commercial M15).
+    9. Managed-executor stop/start lifecycle reconciliation →
+       =managed_executor_host_stop_start_reconciles= (M3).
+    10. Rolling upgrade, old + new schema concurrent →
+        =rolling_upgrade_mixed_schema_replicas= (M8).
 
 ** M9: Cell-based topology (deferred)
    :PROPERTIES:

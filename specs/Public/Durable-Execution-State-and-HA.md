@@ -87,9 +87,10 @@ CREATE TABLE instance_leases (
   session_id          TEXT REFERENCES sessions(id) ON DELETE SET NULL,
   session_group_id    TEXT,                      -- batch/fleet grouping (adapter `session_group_id`)
   orchestrator        TEXT NOT NULL,             -- aws-ec2|gcp-compute|…|kube-pod|nomad-job|devcontainer|tart
+  lease_kind          TEXT NOT NULL,             -- session_instance | managed_executor_host (see §2)
   -- lifecycle state machine (see §2)
-  state               TEXT NOT NULL,             -- intended|creating|running|draining|terminating|terminated|failed
-  desired             TEXT NOT NULL,             -- running|terminated   (the goal the reconciler drives toward)
+  state               TEXT NOT NULL,             -- intended|creating|running|stopping|stopped|draining|terminating|terminated|failed
+  desired             TEXT NOT NULL,             -- running|stopped|terminated   (the goal the reconciler drives toward)
   -- substrate identity, learned as it becomes known (may be NULL right after intent)
   cloud_resource_uri  TEXT,                      -- provider-canonical id/ARN/self-link
   vm_id               TEXT,                      -- adapter-level id
@@ -156,6 +157,29 @@ Corollaries: all create/delete operations are **idempotent**, keyed by
 `lease_id`; an adapter that exits abnormally (protocol exit `>4`/signal)
 leaves the lease in its current non-terminal state for the reconciler to
 resolve.
+
+**Two lease kinds — don't conflate them (Finding from review).** A managed
+executor is a customer-visible host that can be **stopped and later
+restarted** (it has a stable `stopped` state and per-second billing while
+provisioned); a session sandbox is a **disposable** boundary created fresh
+per session. A single `running|terminated`-only model cannot represent a
+provisioned-but-stopped host, so the lease carries a `lease_kind`:
+
+- **`managed_executor_host`** — tenant-dedicated capacity with the full
+  lifecycle: `running ⇄ stopped` (via `desired=stopped`, observed `stopped`,
+  start back to `running`) and `→ terminated`. Provider lifecycle, region,
+  machine class, and pricing live here. The platform machine identity,
+  enrollment daemon, cloud credentials, and management sockets run on the
+  **host**, outside any session sandbox.
+- **`session_instance`** — the ephemeral per-session VM/microVM (or
+  cloud-per-session capacity). It only ever goes `running → terminated`;
+  `desired=stopped` is **invalid** for this kind. Untrusted agent code runs
+  here and never shares the host machine-identity credential namespace or a
+  writable filesystem with it.
+
+`desired=stopped` and the `stopping`/`stopped` states apply **only** to
+`managed_executor_host` leases; the reconciler rejects them for
+`session_instance`.
 
 ## 3. The reconciler / reaper
 
@@ -541,6 +565,30 @@ larger (Finding from review):
   events are written to **partitioned append storage**, not the primary's
   hot path.
 
+The queue claiming (`SKIP LOCKED`) is correct for *consumers* but gives an
+inconsistent view and no ordering, so it is paired with explicit queue
+hygiene (Finding from review):
+
+- **Weighted fair dispatch across orgs**, not bare FIFO — a high-volume org
+  cannot starve others out of the operations/commands queues.
+- **Age-based anti-starvation** so an old item is eventually served.
+- **Partial indexes on actionable states** (e.g. `WHERE state IN
+  ('queued','claimed')`), **bounded claim batches**, explicit **retention**
+  of completed rows, and a **vacuum/bloat plan** for the high-churn queue
+  tables.
+
+**Degraded-mode matrix (DB failure).** When Postgres is unavailable or in
+admission-shed, behavior is defined per operation, not left to chance:
+
+| During DB outage / shed     | Behavior                                          |
+| --------------------------- | ------------------------------------------------- |
+| Running sessions            | Continue; executors keep running, events buffered |
+| Executor reconnect          | Accepted by gateways (in-memory) within liveness window; durable catch-up on recovery |
+| New session launch          | **Shed/queued** (hard admission), not half-created |
+| Stop / terminate instance   | **Allowed** (cost-reducing/safety path preserved) |
+| Read-only / status views    | Served from replica/last-known where safe         |
+| Billing/projection writes   | Deferred to outbox; reconciled on recovery        |
+
 ### Scaling evolution: a cell-based topology (target)
 
 The single-cell design above — N replicas on one HA Postgres — is the right
@@ -665,11 +713,17 @@ reap**:
 - The reconciler must **not** kill a `running` instance merely because
   the server bounced and lost its in-memory connection handle.
 - "Salvageable" is defined by the executor being **reachable / re-
-  heartbeating within a grace window** (`salvage_window`, default e.g.
-  90s — tunable, and longer during a coordinated upgrade). Within the
-  window the new owner (which has claimed the team's shard and bumped its
-  `epoch`) **re-adopts** the executor connection and the lease; past it,
-  the executor is presumed dead and the lease is reaped.
+  heartbeating within a grace window**. That window is **not an independent
+  number**: it derives from the **one canonical executor-liveness policy**
+  shared with executor presence (the `reattach_window` in
+  [Executor-Enrollment.md](Executor-Enrollment.md) §, default 120s). The
+  reconciler's `salvage_window` **must be ≥ `reattach_window`** so the
+  resource reaper can never destroy an executor that the presence subsystem
+  still considers reattachable. (Earlier drafts gave a 90s example here while
+  presence used 120s — a real hazard; both now reference the same policy.)
+  Within the window the new owner (which has claimed the shard and bumped its
+  `epoch`) **re-adopts** the executor connection and the lease; past it, the
+  executor is presumed dead and the lease is reaped.
 - A coordinated upgrade publishes the new version in `server_nodes` and
   extends the salvage window for the drain interval so in-flight agent
   sessions ride through the restart untouched.
