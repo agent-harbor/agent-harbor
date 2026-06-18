@@ -105,8 +105,6 @@ REPORTING RULES:
 enabled = true
 blocking = false
 model = "haiku"
-timeout = "5m"
-
 # Indicate whether product is shipped
 product_shipped = false
 

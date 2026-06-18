@@ -115,8 +115,6 @@ REPORTING RULES (Post-Fix):
 enabled = true
 blocking = true
 model = "sonnet"  # Use stronger model for requirements analysis
-timeout = "10m"
-
 # Path to status.md files
 status_file_pattern = "**/*.status.md"
 

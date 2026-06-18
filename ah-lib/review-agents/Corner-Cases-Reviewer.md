@@ -128,8 +128,6 @@ REPORTING RULES:
 enabled = true
 blocking = false
 model = "haiku"
-timeout = "5m"
-
 
 # Platform targets to consider
 target_platforms = ["linux", "macos", "windows"]

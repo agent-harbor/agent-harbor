@@ -133,8 +133,6 @@ REPORTING RULES:
 enabled = true
 blocking = false
 model = "haiku"
-timeout = "5m"
-
 # Whether to attempt runtime validation
 runtime_validation = false  # Set true if agent can interact with running app
 

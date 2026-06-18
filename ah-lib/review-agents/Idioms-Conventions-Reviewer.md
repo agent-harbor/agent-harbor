@@ -118,8 +118,6 @@ Python:
 enabled = true
 blocking = false
 model = "haiku"
-timeout = "5m"
-
 # Path to project conventions document (optional)
 conventions_file = "CONTRIBUTING.md"
 

@@ -119,8 +119,6 @@ REPORTING RULES:
 enabled = true
 blocking = true
 model = "sonnet"  # Use stronger model for this critical review
-timeout = "10m"
-
 
 # Test file patterns
 test_paths = [

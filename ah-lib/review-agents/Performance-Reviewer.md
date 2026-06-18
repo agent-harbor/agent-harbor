@@ -103,8 +103,6 @@ REPORTING RULES:
 enabled = true
 blocking = "conditional"
 model = "haiku"
-timeout = "5m"
-
 # Threshold for "large collection" warnings
 large_collection_threshold = 1000
 ````

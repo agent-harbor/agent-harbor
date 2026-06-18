@@ -142,8 +142,6 @@ VERIFICATION STEPS (for hallucination checks):
 enabled = true
 blocking = false  # Escalates to blocking for hallucinations/supply chain risks
 model = "haiku"
-timeout = "5m"
-
 # Known trusted registries
 trusted_registries = [
   "crates.io",

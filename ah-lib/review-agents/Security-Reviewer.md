@@ -171,6 +171,4 @@ ACTION RULES:
 enabled = true
 blocking = true
 model = "sonnet"
-timeout = "10m"
-
 ````

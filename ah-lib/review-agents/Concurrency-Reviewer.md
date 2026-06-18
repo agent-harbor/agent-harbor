@@ -108,6 +108,4 @@ REPORTING RULES:
 enabled = true
 blocking = false  # Escalates to blocking for deadlocks/races
 model = "sonnet"  # Use stronger model for concurrency analysis
-timeout = "10m"
-
 ````

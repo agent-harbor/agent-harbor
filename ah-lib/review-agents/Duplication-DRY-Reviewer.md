@@ -104,8 +104,6 @@ REPORTING RULES:
 enabled = true
 blocking = false
 model = "haiku"
-timeout = "5m"
-
 # Minimum lines to consider as meaningful duplication
 min_duplicate_lines = 5
 

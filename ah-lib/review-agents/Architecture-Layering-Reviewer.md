@@ -115,8 +115,6 @@ REPORTING RULES:
 enabled = true
 blocking = false  # Escalates to blocking for cycles
 model = "haiku"
-timeout = "5m"
-
 # Path to the architecture description file
 architecture_doc = "specs/architecture.md"
 

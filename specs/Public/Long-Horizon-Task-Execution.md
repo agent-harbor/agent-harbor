@@ -2329,8 +2329,9 @@ working_copy = "isolated"
 # working_copy is isolated, and 1 when working_copy is in-place.
 jobs = "auto"
 
-# Timeout for individual review agent
-review_timeout = "10m"
+# Review agents are not stopped by a fixed wall-clock timeout. The supervisor
+# watches durable progress signals, stable report files, and process liveness
+# instead, so long-running verified fixes can complete.
 
 # Verdicts that block milestone advancement
 blocking_verdicts = ["fail"]
