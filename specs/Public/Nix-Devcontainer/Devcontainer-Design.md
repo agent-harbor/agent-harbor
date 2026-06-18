@@ -148,7 +148,15 @@ Principles:
 
 Mechanisms:
 
-- Env pass‑through: Allowlist known vars (examples: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `HUGGING_FACE_HUB_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_TOKEN`).
+- Env pass-through: Allowlist known in-container credential names
+  (examples: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+  `OPENROUTER_API_KEY`, `HUGGING_FACE_HUB_TOKEN`, `GITHUB_TOKEN`,
+  `GITLAB_TOKEN`, `BITBUCKET_TOKEN`), but project devcontainer
+  configs with elevated capabilities MUST NOT map those names directly
+  from same-named host variables. Use explicit opt-in host variables
+  such as `AH_DEVCONTAINER_OPENAI_API_KEY` and
+  `AH_DEVCONTAINER_GITHUB_TOKEN`, forwarded to the conventional
+  in-container names only at runtime.
 - Git hosting: generate `~/.netrc` from `GITHUB_TOKEN`/`GITLAB_TOKEN`/`BITBUCKET_TOKEN` (as in `codex-setup`).
 - GitHub CLI and Copilot CLI: prefer `gh auth` state by mounting `~/.config/gh/hosts.yml` read‑only or exporting `GH_TOKEN` if org policy allows.
 - SSH agent forwarding: mount `SSH_AUTH_SOCK` and pass through `~/.ssh/known_hosts` read‑only; avoid copying private keys.

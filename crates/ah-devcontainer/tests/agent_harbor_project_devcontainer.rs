@@ -1,0 +1,104 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Regression tests for the agent-harbor project devcontainer.
+//!
+//! These checks are intentionally static: the security property under test is
+//! that the checked-in project config does not implicitly forward common host
+//! credential variables into an elevated container.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use ah_devcontainer::config::DevcontainerConfig;
+
+fn workspace_root() -> PathBuf {
+    let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    root.pop();
+    root.pop();
+    root
+}
+
+fn create_test_log(test_name: &str) -> (PathBuf, std::fs::File) {
+    let path = std::env::temp_dir().join(format!("ah-test-{test_name}.log"));
+    let file = std::fs::File::create(&path).expect("failed to create test log file");
+    (path, file)
+}
+
+fn log_size(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+#[test]
+fn project_devcontainer_uses_explicit_credential_forwarding() {
+    let (log_path, mut log_file) =
+        create_test_log("project_devcontainer_uses_explicit_credential_forwarding");
+    let config_path = workspace_root().join(".devcontainer").join("devcontainer.json");
+    writeln!(log_file, "checking {}", config_path.display()).ok();
+
+    let config = DevcontainerConfig::from_file(&config_path).unwrap_or_else(|error| {
+        panic!(
+            "failed to parse project devcontainer at {}: {error}; log={} ({} bytes)",
+            config_path.display(),
+            log_path.display(),
+            log_size(&log_path)
+        )
+    });
+
+    let sensitive_host_vars = [
+        "OPENAI_API_KEY",
+        "OPENAI_ORG_ID",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "HUGGING_FACE_HUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "BITBUCKET_TOKEN",
+    ];
+    for host_var in sensitive_host_vars {
+        let forbidden = format!("${{localEnv:{host_var}}}");
+        assert!(
+            config.container_env.values().all(|value| value != &forbidden),
+            "project devcontainer must not forward host {host_var} implicitly; \
+             use an AH_DEVCONTAINER_* opt-in variable instead. log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    let expected = [
+        (
+            "OPENAI_API_KEY",
+            "${localEnv:AH_DEVCONTAINER_OPENAI_API_KEY}",
+        ),
+        ("OPENAI_ORG_ID", "${localEnv:AH_DEVCONTAINER_OPENAI_ORG_ID}"),
+        (
+            "ANTHROPIC_API_KEY",
+            "${localEnv:AH_DEVCONTAINER_ANTHROPIC_API_KEY}",
+        ),
+        (
+            "OPENROUTER_API_KEY",
+            "${localEnv:AH_DEVCONTAINER_OPENROUTER_API_KEY}",
+        ),
+        (
+            "HUGGING_FACE_HUB_TOKEN",
+            "${localEnv:AH_DEVCONTAINER_HUGGING_FACE_HUB_TOKEN}",
+        ),
+        ("GITHUB_TOKEN", "${localEnv:AH_DEVCONTAINER_GITHUB_TOKEN}"),
+        ("GITLAB_TOKEN", "${localEnv:AH_DEVCONTAINER_GITLAB_TOKEN}"),
+        (
+            "BITBUCKET_TOKEN",
+            "${localEnv:AH_DEVCONTAINER_BITBUCKET_TOKEN}",
+        ),
+    ];
+    for (container_var, expected_source) in expected {
+        assert_eq!(
+            config.container_env.get(container_var).map(String::as_str),
+            Some(expected_source),
+            "{container_var} should be wired to explicit AH_DEVCONTAINER opt-in source. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+}

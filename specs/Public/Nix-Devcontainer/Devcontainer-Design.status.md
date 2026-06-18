@@ -114,7 +114,11 @@ M2. Agents base image (3–4d)
 
 M3. Credential propagation (2–3d)
 
-- Env allowlist (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `HUGGING_FACE_HUB_TOKEN`, `GITHUB_TOKEN`, etc.).
+- Env allowlist for conventional in-container credential names
+  (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`,
+  `HUGGING_FACE_HUB_TOKEN`, `GITHUB_TOKEN`, etc.) sourced from explicit
+  `AH_DEVCONTAINER_*` host variables in elevated project devcontainers,
+  rather than same-named host token variables.
 - Read‑only mounts for `~/.netrc`, `~/.config/gh/hosts.yml`, SSH agent forwarding (`SSH_AUTH_SOCK`), and known hosts.
 - Tests: `gh auth status` when host authenticated; short API probes when keys are present (non‑destructive).
 

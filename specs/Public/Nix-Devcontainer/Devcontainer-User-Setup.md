@@ -1,25 +1,29 @@
 # DevContainer Environment Setup
 
-## Required Environment Variables
+## Optional Credential Forwarding
 
-Set these environment variables on your host system before starting the devcontainer:
+The Agent Harbor project devcontainer does not forward common host token
+variables automatically. If a container session needs provider credentials,
+copy only the intended credentials into the `AH_DEVCONTAINER_*` variables before
+starting the devcontainer. The container exposes them under the conventional
+tool names at runtime.
 
 ### OpenAI Integration
 
 ```bash
-export OPENAI_API_KEY="your-openai-api-key"
-export OPENAI_ORG_ID="your-org-id"  # Optional
+export AH_DEVCONTAINER_OPENAI_API_KEY="your-openai-api-key"
+export AH_DEVCONTAINER_OPENAI_ORG_ID="your-org-id"  # Optional
 ```
 
 ### Git Hosting Integration
 
-Set tokens for any providers you intend to push to. The setup script will create
-a `~/.netrc` file from these values.
+Set tokens for any providers you intend to push to from inside the container.
+The setup script can create a `~/.netrc` file from the in-container values.
 
 ```bash
-export GITHUB_TOKEN="your-github-token"    # Optional
-export GITLAB_TOKEN="your-gitlab-token"    # Optional
-export BITBUCKET_TOKEN="your-bitbucket-token"  # Optional
+export AH_DEVCONTAINER_GITHUB_TOKEN="your-github-token"  # Optional
+export AH_DEVCONTAINER_GITLAB_TOKEN="your-gitlab-token"  # Optional
+export AH_DEVCONTAINER_BITBUCKET_TOKEN="your-bitbucket-token"  # Optional
 ```
 
 ## Setting Environment Variables
@@ -29,10 +33,10 @@ export BITBUCKET_TOKEN="your-bitbucket-token"  # Optional
 Add to your `~/.bashrc`, `~/.zshrc`, or equivalent:
 
 ```bash
-export OPENAI_API_KEY="sk-..."
-export GITHUB_TOKEN="ghp_..."
-export GITLAB_TOKEN="glpat-..."
-export BITBUCKET_TOKEN="bbt_..."
+export AH_DEVCONTAINER_OPENAI_API_KEY="sk-..."
+export AH_DEVCONTAINER_GITHUB_TOKEN="ghp_..."
+export AH_DEVCONTAINER_GITLAB_TOKEN="glpat-..."
+export AH_DEVCONTAINER_BITBUCKET_TOKEN="bbt_..."
 ```
 
 ### Windows
@@ -40,10 +44,10 @@ export BITBUCKET_TOKEN="bbt_..."
 Using PowerShell:
 
 ```powershell
-$env:OPENAI_API_KEY = "sk-..."
-$env:GITHUB_TOKEN = "ghp_..."
-$env:GITLAB_TOKEN = "glpat-..."
-$env:BITBUCKET_TOKEN = "bbt_..."
+$env:AH_DEVCONTAINER_OPENAI_API_KEY = "sk-..."
+$env:AH_DEVCONTAINER_GITHUB_TOKEN = "ghp_..."
+$env:AH_DEVCONTAINER_GITLAB_TOKEN = "glpat-..."
+$env:AH_DEVCONTAINER_BITBUCKET_TOKEN = "bbt_..."
 ```
 
 Or set permanently via System Properties > Environment Variables.
@@ -61,6 +65,8 @@ The devcontainer uses Docker volumes for caching:
 
 - API keys are never stored in the container image
 - Environment variables are only available during runtime
+- Normal host variables such as `OPENAI_API_KEY` and `GITHUB_TOKEN` are not
+  forwarded unless copied into the matching `AH_DEVCONTAINER_*` opt-in variable
 - Restart the container if you update environment variables
 
 ## Health Check Entrypoint (Contract)

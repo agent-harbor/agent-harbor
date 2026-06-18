@@ -77,20 +77,22 @@
     "source=agent-harbor-go-mod-cache,target=/home/agent/go/pkg/mod,type=volume"
   ],
 
-  // Propagate environment variables from host for API keys and credentials
-  // Per Devcontainer-Design.md §"Credential Propagation Framework"
+  // Explicit credential forwarding. Do not bind common host token variables
+  // directly into this elevated development container; developers who want
+  // runtime pass-through must copy the intended token into the matching
+  // AH_DEVCONTAINER_* host variable.
   "containerEnv": {
     // OpenAI / Anthropic / generic LLM API keys
-    "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}",
-    "OPENAI_ORG_ID": "${localEnv:OPENAI_ORG_ID}",
-    "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}",
-    "OPENROUTER_API_KEY": "${localEnv:OPENROUTER_API_KEY}",
-    "HUGGING_FACE_HUB_TOKEN": "${localEnv:HUGGING_FACE_HUB_TOKEN}",
+    "OPENAI_API_KEY": "${localEnv:AH_DEVCONTAINER_OPENAI_API_KEY}",
+    "OPENAI_ORG_ID": "${localEnv:AH_DEVCONTAINER_OPENAI_ORG_ID}",
+    "ANTHROPIC_API_KEY": "${localEnv:AH_DEVCONTAINER_ANTHROPIC_API_KEY}",
+    "OPENROUTER_API_KEY": "${localEnv:AH_DEVCONTAINER_OPENROUTER_API_KEY}",
+    "HUGGING_FACE_HUB_TOKEN": "${localEnv:AH_DEVCONTAINER_HUGGING_FACE_HUB_TOKEN}",
 
     // Git hosting tokens
-    "GITHUB_TOKEN": "${localEnv:GITHUB_TOKEN}",
-    "GITLAB_TOKEN": "${localEnv:GITLAB_TOKEN}",
-    "BITBUCKET_TOKEN": "${localEnv:BITBUCKET_TOKEN}",
+    "GITHUB_TOKEN": "${localEnv:AH_DEVCONTAINER_GITHUB_TOKEN}",
+    "GITLAB_TOKEN": "${localEnv:AH_DEVCONTAINER_GITLAB_TOKEN}",
+    "BITBUCKET_TOKEN": "${localEnv:AH_DEVCONTAINER_BITBUCKET_TOKEN}",
 
     // Development environment indicators
     "DEVELOPMENT": "true",
