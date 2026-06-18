@@ -350,6 +350,33 @@ autoscalers for node count and (b) an AH **session-placement / warm-pool
 policy** inside the server scheduler. The warm-pool/predictive part is
 later work; durable leases + active-active HA come first.
 
+## 8. What is in this (open-source) repository
+
+This repository is the **AGPL-3.0 standard server / CLI / dashboard**. The
+work in this document that lives here is the part every self-hosted
+deployment needs for **correctness and single-server operation**:
+
+- durable instance leases (M1), the cloud-VM session launcher (M2), the
+  reconciler/reaper (M3), and the hot-upgrade salvage window (M6);
+- the team/workspace data model and **single-server multi-team operation**
+  — one replica serving several internal sub-teams, which is sufficient
+  because a team's load is human-bounded.
+
+Pluggable behavior is isolated behind in-process traits with working
+open-source defaults, following the existing pattern (`VmSessionLauncher`
+in `ah-rest-server`; `IdentityProvider` = files/vault/exec):
+
+- `ShardCoordinator` — default **`SingleNodeCoordinator`** (this node owns
+  all shards; no clustering).
+- `UsageSink` — default no-op (sessions still run; nothing is metered).
+- `TenantDirectory` — default local config.
+
+With these defaults the open server is fully functional standalone. The
+**multi-replica clustering coordinator and the managed-service layer are
+not part of this repository**; their design, milestones, and commercial
+positioning are maintained separately and are out of scope here.
+Contributions to the core are accepted under the project CLA.
+
 ## Cross-links
 
 - [State-Persistence.md](State-Persistence.md) — the schema home for the
