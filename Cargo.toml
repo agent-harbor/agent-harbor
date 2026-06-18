@@ -242,6 +242,7 @@ ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-agents = { path = "./crates/ah-agents" }
+ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }

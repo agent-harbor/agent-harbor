@@ -42,6 +42,8 @@ async fn main() -> Result<()> {
         Commands::Plan(_) => true,
         // browser-profiles reads cookie databases which produces debug output
         Commands::BrowserProfiles(_) => true,
+        // browser automation lifecycle/doctor checks may launch Electron.
+        Commands::Browser(_) => true,
         Commands::Agent { subcommand } => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
@@ -256,6 +258,7 @@ async fn main() -> Result<()> {
         Commands::Open(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::BrowserProfiles(args) => args.run().await,
+        Commands::Browser(args) => args.run().await,
         Commands::Daemon(args) => args.run().await,
         Commands::Webui(args) => args.run().await,
         // Handled via early return above; this arm is unreachable but required

@@ -13,9 +13,10 @@
  * @module automation-rpc
  */
 
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, session as electronSession, type Session } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
+import { join } from 'path';
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
 import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
 import {
@@ -188,6 +189,27 @@ export interface StartSessionRequest {
 }
 
 /**
+ * Request parameters for opening a profile-bound browser automation instance.
+ */
+export interface SessionOpenRequest {
+  /** Path to the Agent Browser Profile root. */
+  profile: string;
+  /** Additional session options. */
+  options?: {
+    /** Whether to run hidden. Default: true */
+    headless?: boolean;
+    /** Initial URL. Default: about:blank */
+    startUrl?: string;
+    /** Navigation timeout in milliseconds. Default: 60000 */
+    timeout?: number;
+    /** Window width. Default: 1280 */
+    width?: number;
+    /** Window height. Default: 900 */
+    height?: number;
+  };
+}
+
+/**
  * State of an automation session.
  */
 export type SessionState = 'starting' | 'ready' | 'busy' | 'error' | 'closed';
@@ -315,6 +337,17 @@ interface AutomationSession {
   standalonePage?: Page;
 }
 
+interface BrowserAutomationInstance {
+  id: string;
+  profile: string;
+  chromiumProfilePath: string;
+  electronSession: Session;
+  window: BrowserWindow;
+  startedAt: Date;
+  timeout: number;
+  timeoutHandle?: ReturnType<typeof setTimeout>;
+}
+
 // ============================================================================
 // RPC Method Handler Types
 // ============================================================================
@@ -343,6 +376,7 @@ type RpcMethodHandler = (params: unknown) => Promise<unknown>;
  */
 export class AutomationRpcServer {
   private sessions: Map<string, AutomationSession> = new Map();
+  private browserInstances: Map<string, BrowserAutomationInstance> = new Map();
   private readline: Interface | null = null;
   private isShuttingDown = false;
   private methods: Map<string, RpcMethodHandler>;
@@ -359,6 +393,7 @@ export class AutomationRpcServer {
       ['hideSession', this.handleHideSession.bind(this)],
       ['listSessions', this.handleListSessions.bind(this)],
       ['shutdown', this.handleShutdown.bind(this)],
+      ['sessionOpen', this.handleSessionOpen.bind(this)],
       ['submitResearchBrief', this.handleSubmitResearchBrief.bind(this)],
       ['continueResearchBrief', this.handleContinueResearchBrief.bind(this)],
     ]);
@@ -641,6 +676,99 @@ export class AutomationRpcServer {
 
       throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
     }
+  }
+
+  /**
+   * Open a profile-bound browser automation instance.
+   *
+   * The BrowserWindow is backed by an Electron session rooted at
+   * `<profile>/browsers/chromium`, matching the Agent Browser Profile storage
+   * layout and Electron's `session.fromPath()` profile model.
+   */
+  private async handleSessionOpen(params: unknown): Promise<string> {
+    const request = this.validateSessionOpenRequest(params);
+    const instanceId = randomUUID();
+    const timeout = request.options?.timeout ?? 60000;
+    const chromiumProfilePath = join(request.profile, 'browsers', 'chromium');
+    const profileSession = electronSession.fromPath(chromiumProfilePath);
+
+    const window = new BrowserWindow({
+      show: request.options?.headless === false,
+      width: request.options?.width ?? 1280,
+      height: request.options?.height ?? 900,
+      webPreferences: {
+        session: profileSession,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    const instance: BrowserAutomationInstance = {
+      id: instanceId,
+      profile: request.profile,
+      chromiumProfilePath,
+      electronSession: profileSession,
+      window,
+      startedAt: new Date(),
+      timeout,
+    };
+
+    this.browserInstances.set(instanceId, instance);
+    instance.timeoutHandle = setTimeout(() => {
+      this.closeBrowserInstanceById(instanceId).catch((error: unknown) => {
+        console.error(`[AutomationRpcServer] Error closing timed-out browser instance:`, error);
+      });
+    }, timeout);
+
+    try {
+      await window.loadURL(request.options?.startUrl ?? 'about:blank');
+      return instanceId;
+    } catch (error) {
+      await this.closeBrowserInstanceById(instanceId);
+      const message = error instanceof Error ? error.message : 'Unknown sessionOpen error';
+      throw new RpcError(JsonRpcErrorCode.SessionError, message);
+    }
+  }
+
+  /**
+   * Validate SessionOpenRequest parameters.
+   */
+  private validateSessionOpenRequest(params: unknown): SessionOpenRequest {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.profile !== 'string' || obj.profile.trim() === '') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profile must be a non-empty string');
+    }
+
+    if (obj.options !== undefined) {
+      if (typeof obj.options !== 'object' || obj.options === null) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options must be an object');
+      }
+
+      const options = obj.options as Record<string, unknown>;
+      if (options.headless !== undefined && typeof options.headless !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.headless must be a boolean');
+      }
+      if (options.startUrl !== undefined && typeof options.startUrl !== 'string') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.startUrl must be a string');
+      }
+      if (options.timeout !== undefined && typeof options.timeout !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeout must be a number');
+      }
+      if (options.width !== undefined && typeof options.width !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
+      }
+      if (options.height !== undefined && typeof options.height !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
+      }
+    }
+
+    return params as SessionOpenRequest;
   }
 
   /**
@@ -1621,6 +1749,24 @@ export class AutomationRpcServer {
     this.sendNotification('sessionClosed', { sessionId });
   }
 
+  private async closeBrowserInstanceById(instanceId: string): Promise<void> {
+    const instance = this.browserInstances.get(instanceId);
+    if (!instance) {
+      return;
+    }
+
+    if (instance.timeoutHandle) {
+      clearTimeout(instance.timeoutHandle);
+    }
+
+    if (!instance.window.isDestroyed()) {
+      instance.window.close();
+    }
+
+    this.browserInstances.delete(instanceId);
+    this.sendNotification('browserInstanceClosed', { instanceId });
+  }
+
   /**
    * Handle session timeout.
    */
@@ -1670,6 +1816,15 @@ export class AutomationRpcServer {
       }
     }
 
+    const browserInstanceIds = Array.from(this.browserInstances.keys());
+    for (const instanceId of browserInstanceIds) {
+      try {
+        await this.closeBrowserInstanceById(instanceId);
+      } catch (error) {
+        console.error(`[AutomationRpcServer] Error closing browser instance ${instanceId}:`, error);
+      }
+    }
+
     // Notify about shutdown
     this.sendNotification('shutdown', {});
 
@@ -1701,6 +1856,10 @@ export class AutomationRpcServer {
    */
   getSessionCount(): number {
     return this.sessions.size;
+  }
+
+  getBrowserInstanceCount(): number {
+    return this.browserInstances.size;
   }
 
   /**

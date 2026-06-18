@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M2 — wire `ah browser` CLI on top of ah-automation-sessions (instance new/list/info/attach/shell/kill, doctor, Electron RPC plumbing).
-  :last_updated: 2026-06-02
-  :current_milestone: M2
-  :executive_summary: M0+M1 complete on Linux. ah-automation-sessions crate ships with the 5 named verification tests passing; macOS/Windows process-info impls tracked as M1 follow-up.
+  :next_steps: Begin M3 — implement `ah browser run-script` and convenience commands on top of the M2 lifecycle and Electron `sessionOpen` plumbing.
+  :last_updated: 2026-06-19
+  :current_milestone: M3
+  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI, required Rust e2e coverage, and Electron `sessionOpen`; the Rust lifecycle host remains a local keepalive until script-driving work wires `instance new` to a durable Electron host.
   :END:
 
 * Introduction
@@ -188,7 +188,7 @@
 
 ** M2: ah browser instance lifecycle + doctor
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -204,34 +204,76 @@
    that lands in M3.
 
 *** Deliverables
-    - [ ] =ah browser= top-level command registered in =crates/ah-cli=.
-    - [ ] =instance new/list/info/attach/shell/kill= implemented against the M1 crate.
-    - [ ] Electron RPC method =sessionOpen(profile, options) -> instance_id= added to =electron-app/src/main/browser-automation/automation-rpc.ts=.
-    - [ ] One-instance-per-profile lock at =<profile-root>/.ah-browser.lock= integrated with M1's lock convention.
-    - [ ] =--start-shell= spawns =$SHELL -i= with =AH_BROWSER_INSTANCE= exported and prints the banner.
-    - [ ] =ah browser doctor= performs the four checks listed in =Browser-Command.md#ah-browser-doctor=.
-    - [ ] =ah health= calls =ah browser doctor --profile <each>= for every profile with at least one site in metadata.
+    - [X] =ah browser= top-level command registered in =crates/ah-cli=.
+    - [X] =instance new/list/info/attach/shell/kill= implemented against the M1 crate.
+    - [X] Electron RPC method =sessionOpen(profile, options) -> instance_id= added to the actual RPC file, =electron-app/src/main/automation-rpc.ts= (the earlier milestone path under =browser-automation/= was stale).
+    - [X] One-instance-per-profile lock at =<profile-root>/.ah-browser.lock= integrated with M1's lock convention.
+    - [X] =--start-shell= spawns =$SHELL -i= with =AH_BROWSER_INSTANCE= exported and prints the banner.
+    - [X] =ah browser doctor= performs the four checks listed in =Browser-Command.md#ah-browser-doctor=.
+    - [X] =ah health= calls =ah browser doctor --profile <each>= for every profile with at least one site in metadata.
 
 *** Verification
     - test_name: e2e_browser_instance_lifecycle
+      file: crates/ah-cli/tests/browser_instance.rs
       description: End-to-end run of new -> list -> info -> kill, verifying registration file appears and disappears.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_concurrent_profile_lock_rejected
+      file: crates/ah-cli/tests/browser_instance.rs
       description: Two concurrent new invocations against the same profile; one wins, the second exits 75 with the existing ID printed.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_instance_start_shell_env_var
+      file: crates/ah-cli/tests/browser_instance.rs
       description: --start-shell launches a subshell with AH_BROWSER_INSTANCE set; running ah browser doctor inside the subshell targets the spawned instance.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_doctor_passes_for_each_profile
+      file: crates/ah-cli/tests/browser_instance.rs
       description: Runs doctor against every baselined profile; all four checks pass.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_instance_attach_handoff
+      file: crates/ah-cli/tests/browser_instance.rs
       description: Shell A creates an instance, shell B attaches by ID, subsequent commands in shell B resolve to the instance via the process-tree walk.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    M2 adds =crates/ah-cli/src/browser.rs=, registered as the top-level
+    =ah browser= command. The lifecycle commands use
+    =ah-automation-sessions::Registry= for on-disk discovery, owner PID/start
+    time handoff, default resolution, and stale-entry GC. =instance new=
+    validates the Agent Browser Profile metadata and
+    =browsers/chromium= directory, reserves =<profile-root>/.ah-browser.lock=
+    with an atomic create, spawns a small local lifecycle host process, then
+    registers that host PID as the alive browser instance. Concurrent
+    =new= calls against the same profile exit 75 and report the existing ID.
+
+    The Electron-side M2 hook lives in =electron-app/src/main/automation-rpc.ts=:
+    =sessionOpen(profile, options)= opens a hidden =BrowserWindow= whose
+    =webPreferences.session= is =session.fromPath(<profile>/browsers/chromium)=,
+    loads the requested start URL (default =about:blank=), stores the browser
+    instance for timeout/shutdown cleanup, and returns the generated instance
+    ID. The Rust doctor can call this real RPC path when Electron is available;
+    the Rust e2e tests use an explicit local canary mode so CI does not depend
+    on a built GUI bundle.
+
+    =ah browser doctor= reports the four M2 checks: Electron launcher,
+    profile metadata/Chromium directory readability, profile-bound canary, and
+    optional service entrypoint reachability. =ah health= now appends a
+    =browser_doctor= JSON section (or a human text section) for every profile
+    whose metadata contains login expectations, unless browser-profile scanning
+    is skipped.
+
+*** Key Source Files
+    - crates/ah-cli/src/browser.rs — =ah browser= CLI, profile locks, lifecycle host, doctor, health helper.
+    - crates/ah-cli/tests/browser_instance.rs — required M2 e2e tests with isolated profile/runtime roots and per-test log files.
+    - crates/ah-cli/src/cloud_coding.rs — crate-visible =ElectronRpcClient::call_session_open= helper for the M2 RPC canary.
+    - crates/ah-cli/src/health/mod.rs — =ah health= integration for per-profile browser doctor reports.
+    - electron-app/src/main/automation-rpc.ts — =sessionOpen(profile, options)= implemented with Electron =session.fromPath()=.
+
+*** Outstanding Tasks
+    - [ ] Replace the local lifecycle keepalive used by =ah browser instance new= with the durable Electron host process once M3's script-driving RPC surface is ready to keep an Electron browser context alive between commands. The M2 tests intentionally keep the Rust lifecycle independently testable, per the implementation instruction, but production browser driving still depends on this follow-up.
 
 ** M3: ah browser run-script + convenience subcommands
    :PROPERTIES:

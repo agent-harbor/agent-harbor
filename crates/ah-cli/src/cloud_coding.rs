@@ -1146,6 +1146,75 @@ impl ElectronRpcClient {
         anyhow::bail!("Electron process exited unexpectedly")
     }
 
+    /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
+    pub(crate) fn call_session_open(
+        &mut self,
+        profile_path: &std::path::Path,
+        options: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(
+            "sessionOpen",
+            serde_json::json!({
+                "profile": profile_path.to_string_lossy(),
+                "options": options,
+            }),
+            id,
+        );
+
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        let request_json = serde_json::to_string(&request)?;
+        trace!(request = %request_json, "Sending sessionOpen RPC request");
+        writeln!(stdin, "{}", request_json)?;
+        stdin.flush()?;
+
+        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
+        let reader = BufReader::new(stdout);
+
+        let start = std::time::Instant::now();
+        for line in reader.lines() {
+            if start.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for sessionOpen response");
+            }
+
+            let line = line.context("Failed to read from Electron stdout")?;
+            trace!(line = %line, "Received from Electron");
+
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    if let Some(error) = response.error {
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}{}",
+                            error.code,
+                            error.message,
+                            error
+                                .data
+                                .as_ref()
+                                .map(|data| format!(" data={data}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+
+                    let result = response
+                        .result
+                        .ok_or_else(|| anyhow!("sessionOpen response missing result"))?;
+                    if let Some(instance_id) = result.as_str() {
+                        return Ok(instance_id.to_string());
+                    }
+                    if let Some(instance_id) =
+                        result.get("instance_id").and_then(serde_json::Value::as_str)
+                    {
+                        return Ok(instance_id.to_string());
+                    }
+                    anyhow::bail!("sessionOpen response did not contain an instance id: {result}");
+                }
+            }
+        }
+
+        anyhow::bail!("Electron process exited before sessionOpen response")
+    }
+
     /// Handle a single streaming event with appropriate formatting.
     ///
     /// This method processes each `ChatStreamEventJson` variant and outputs

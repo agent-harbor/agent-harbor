@@ -14,6 +14,7 @@ pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
 pub mod branch;
+pub mod browser;
 pub mod browser_profiles;
 pub mod cloud_coding;
 pub mod code;
@@ -196,6 +197,9 @@ pub enum Commands {
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
+    /// Browser automation commands
+    #[command(name = "browser")]
+    Browser(browser::BrowserArgs),
     /// Unified daemon lifecycle commands (`serve`, `status`).
     Daemon(daemon::DaemonArgs),
     /// Start the Agent Harbor WebUI server
@@ -411,6 +415,7 @@ impl Cli {
             Commands::Onboard(_) => {}
             Commands::Credentials(_) => {}
             Commands::BrowserProfiles(_) => {}
+            Commands::Browser(_) => {}
             Commands::Daemon(_) => {}
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}

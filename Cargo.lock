@@ -810,6 +810,7 @@ dependencies = [
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",
+ "ah-automation-sessions",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",

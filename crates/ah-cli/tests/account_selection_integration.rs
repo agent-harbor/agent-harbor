@@ -82,6 +82,15 @@ fn ah_bin() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("ah"))
 }
 
+fn ah_health_bin(home: &TempDir) -> Command {
+    let mut cmd = ah_bin();
+    let browser_profiles_dir = home.path().join("browser-profiles");
+    std::fs::create_dir_all(&browser_profiles_dir).expect("create isolated browser profile dir");
+    cmd.env("AH_HOME", home.path())
+        .env("AGENT_BROWSER_PROFILES_DIR", browser_profiles_dir);
+    cmd
+}
+
 // =============================================================================
 // M5 Verification: --account flag tests for `ah agent start`
 // =============================================================================
@@ -210,8 +219,8 @@ fn agent_start_selects_correct_account_by_name() -> Result<(), Box<dyn std::erro
 fn health_includes_credentials_section() {
     let home = TempDir::new().unwrap();
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -247,8 +256,8 @@ fn health_shows_account_counts_per_agent() -> Result<(), Box<dyn std::error::Err
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -291,8 +300,8 @@ fn health_shows_per_account_status() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -332,8 +341,8 @@ fn health_generates_recommendations_for_expired() -> Result<(), Box<dyn std::err
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -373,8 +382,8 @@ fn health_json_includes_credentials() -> Result<(), Box<dyn std::error::Error>> 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--json",
         "--skip-fs",
@@ -433,8 +442,8 @@ fn health_recommends_setting_default_for_multiple_accounts()
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
