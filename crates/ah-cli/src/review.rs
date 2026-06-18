@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -934,12 +935,12 @@ impl ReviewInvocation {
             )?;
             let prompt_file =
                 workspace_run_dir.join("prompts").join(format!("{reviewer}.prompt.md"));
-            fs::write(&prompt_file, &prompt.body)
+            write_owner_only_file(&prompt_file, &prompt.body)
                 .with_context(|| format!("failed to write prompt {}", prompt_file.display()))?;
 
             let archived_prompt_file = archive_prompt_dir.join(format!("{reviewer}.prompt.md"));
             if archived_prompt_file != prompt_file {
-                fs::write(&archived_prompt_file, &prompt.body).with_context(|| {
+                write_owner_only_file(&archived_prompt_file, &prompt.body).with_context(|| {
                     format!(
                         "failed to archive prompt {}",
                         archived_prompt_file.display()
@@ -1256,7 +1257,7 @@ fn write_prompt_files(
         .iter()
         .map(|prompt| {
             let prompt_file = prompt_dir.join(format!("{}.prompt.md", prompt.reviewer));
-            fs::write(&prompt_file, &prompt.body)
+            write_owner_only_file(&prompt_file, &prompt.body)
                 .with_context(|| format!("failed to write prompt {}", prompt_file.display()))?;
             Ok(ReviewerRun {
                 reviewer: prompt.reviewer.clone(),
@@ -1525,6 +1526,45 @@ fn validate_review_recording_daemon_pid_file(
             pid_file_path.display()
         );
     }
+    Ok(())
+}
+
+fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to restrict {}", path.display()));
+            }
+        }
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    file.write_all(contents.as_ref())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.flush().with_context(|| format!("failed to flush {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to restrict {}", path.display()))?;
+    }
+
     Ok(())
 }
 
@@ -2510,7 +2550,13 @@ fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
                 format!("failed to create report archive dir {}", parent.display())
             })?;
         }
-        fs::copy(&plan.output_file, &plan.archived_output_file).with_context(|| {
+        let report = fs::read(&plan.output_file).with_context(|| {
+            format!(
+                "failed to read review report {}",
+                plan.output_file.display()
+            )
+        })?;
+        write_owner_only_file(&plan.archived_output_file, &report).with_context(|| {
             format!(
                 "failed to archive review report {} to {}",
                 plan.output_file.display(),
@@ -4029,7 +4075,7 @@ fn write_parallel_manifest(run_dir: &Path, plans: &[ParallelReviewerRun]) -> any
         })
         .collect::<Vec<_>>();
     let path = run_dir.join("parallel-reviewers.json");
-    fs::write(&path, serde_json::to_string_pretty(&manifest)?)
+    write_owner_only_file(&path, serde_json::to_string_pretty(&manifest)?)
         .with_context(|| format!("failed to write parallel manifest {}", path.display()))
 }
 
@@ -5048,7 +5094,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             original = original_body,
             n = self.nudge_count,
         );
-        fs::write(&nudge_path, body)
+        write_owner_only_file(&nudge_path, body)
             .with_context(|| format!("failed to write nudge prompt {}", nudge_path.display()))?;
 
         let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
@@ -5082,6 +5128,13 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[cfg(unix)]
+    fn mode_bits(path: &Path) -> u32 {
+        fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
 
     fn common_args() -> ReviewCommonArgs {
         ReviewCommonArgs {
@@ -5503,6 +5556,38 @@ mod tests {
         assert!(prompt.body.contains("REQUIRED OUTPUT SCHEMA (STRICT JSON)"));
         assert!(prompt.body.contains("Do not include comments, trailing commas"));
         assert!(!prompt.body.contains("// Critical verification failures"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prompt_files_are_owner_only_even_when_rewritten() {
+        let mut args = common_args();
+        args.security = true;
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let prompt_dir = run_dir.path().join("prompts");
+        fs::create_dir_all(&prompt_dir).expect("create prompt dir");
+        let prompt_file = prompt_dir.join("security.prompt.md");
+        fs::write(&prompt_file, "old broad prompt").expect("seed prompt");
+        fs::set_permissions(&prompt_file, fs::Permissions::from_mode(0o644))
+            .expect("make prompt broad");
+
+        let prompt = ReviewerPrompt {
+            reviewer: "security".to_string(),
+            body: "review prompt contains sk-proj-review-secret".to_string(),
+            output_file: run_dir.path().join("ah-review-security.json"),
+        };
+        let runs = write_prompt_files(&args, run_dir.path(), &[prompt]).expect("write prompts");
+
+        assert_eq!(runs[0].prompt_file, prompt_file);
+        assert_eq!(
+            fs::read_to_string(&runs[0].prompt_file).expect("read prompt"),
+            "review prompt contains sk-proj-review-secret"
+        );
+        assert_eq!(
+            mode_bits(&runs[0].prompt_file),
+            0o600,
+            "review prompts can contain diff secrets and must be owner-only"
+        );
     }
 
     #[test]
@@ -6110,6 +6195,53 @@ mod tests {
                 assert_eq!(fs::read_to_string(&archived).expect("read archived"), *body);
             }
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn archive_review_reports_writes_owner_only_report_archives() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let output_file = workspace.join("ah-review-security-secrets.json");
+        fs::write(
+            &output_file,
+            "{\"summary\":\"contains sk-ant-api03-secret\"}",
+        )
+        .expect("write source report");
+        fs::set_permissions(&output_file, fs::Permissions::from_mode(0o644))
+            .expect("make source broad");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-secrets.json");
+        let plan = ParallelReviewerRun {
+            reviewer: "security-secrets".to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: workspace.clone(),
+                cleanup_token: None,
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                task_branch: None,
+                base_commit: None,
+            },
+            prompt_file: workspace.join("security-secrets.prompt.md"),
+            archived_prompt_file: run_dir.path().join("prompts/security-secrets.prompt.md"),
+            output_file,
+            archived_output_file: archived_output_file.clone(),
+            status_file: run_dir.path().join("ah-review-security-secrets.status"),
+            args: Vec::new(),
+            command: String::new(),
+        };
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        assert_eq!(
+            fs::read_to_string(&archived_output_file).expect("read archive"),
+            "{\"summary\":\"contains sk-ant-api03-secret\"}"
+        );
+        assert_eq!(
+            mode_bits(&archived_output_file),
+            0o600,
+            "review report archives can include secret evidence and must be owner-only"
+        );
     }
 
     #[test]
