@@ -367,6 +367,8 @@
       description: during a prolonged outage, per-session/per-tenant spool bytes+age are capped; on disk pressure NEW work stops before recordings are dropped; after recovery events reconcile in order without duplication.
     - test_name: ha_gates_run_on_postgres_not_sqlite
       description: the HA/security gate suite executes against PostgreSQL (RLS, roles, partitions, SKIP LOCKED, failover); SQLite is exercised only for local single-node mode.
+    - test_name: capacity_envelope_slos_measured_under_load
+      description: a load run measures each capacity-envelope dimension (executor conns/gateway + drain rate, API sustained/burst, claim-latency p95/p99, queue churn/bloat, per-workload conn budgets, per-org concurrency+fairness, event-backlog bytes/age + recovery, reconciliation delay) and asserts each against its SLO; staying on Postgres queues is justified only while the envelope holds.
     - test_name: ci_rejects_completed_with_failing_tests
       description: a milestone marked completed whose linked test is not passing fails the status-gate CI check.
     - test_name: cross_tenant_attack_matrix

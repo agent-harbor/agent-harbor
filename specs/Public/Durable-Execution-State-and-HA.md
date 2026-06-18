@@ -597,6 +597,23 @@ hygiene (Finding from review):
   of completed rows, and a **vacuum/bloat plan** for the high-churn queue
   tables.
 
+**Capacity envelope (measured SLOs, not vibes).** Before a queue is moved to a
+broker, PostgreSQL-backed `SKIP LOCKED` is kept — but only behind an explicit,
+load-tested envelope. Each dimension has a required limit/SLO that the
+saturation gate measures; a broker is adopted only once measurements show one
+of these is the binding constraint:
+
+| Dimension                                | Required limit / SLO                          |
+| ---------------------------------------- | --------------------------------------------- |
+| Active executor connections per gateway  | Tested hard ceiling + drain rate              |
+| API transactions                         | Sustained + burst throughput                  |
+| Operation/command claim latency          | p95/p99 by priority                           |
+| Queue table size & churn                 | Retention + bloat + autovacuum budget         |
+| Database connections                     | Per-workload reserved budgets                 |
+| Per-organization concurrency             | Hard quota + weighted fairness                |
+| Event backlog                            | Max bytes/age + recovery rate                 |
+| Reconciliation delay                     | Max time to discover a leaked resource        |
+
 **Degraded-mode matrix (DB failure).** When Postgres is unavailable or in
 admission-shed, behavior is defined per operation, not left to chance:
 

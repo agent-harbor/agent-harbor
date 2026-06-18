@@ -17,8 +17,9 @@
 
   *** SUPERSEDED MODELS — read before implementing ***
 
-  Two assumptions in this (historical) plan are **superseded** by later
-  architecture review and MUST NOT be implemented as written:
+  See the authoritative [[file:Superseded-Models.md][Superseded-Models index]]
+  (rows 1 and 2). Two assumptions in this (historical) plan are **superseded**
+  by later architecture review and MUST NOT be implemented as written:
 
   1. **Authoritative tenant from a JWT claim.** This plan extracts an
      authoritative ~tenant_id~ from JWT claims and injects it into query
