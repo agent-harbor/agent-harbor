@@ -2040,7 +2040,11 @@
     - [X] Create ~nixos-modules/ah-load-balancer.nix~ module
     - [X] Configure nginx for HTTP/HTTPS load balancing
     - [X] Implement health check-based backend selection
-    - [X] Add sticky sessions for WebSocket connections (SSE streams) via ip_hash
+    - [X] Add sticky sessions for WebSocket/SSE connections via ip_hash as an
+      *optimization only* (fewer proxy hops). Correctness must NOT depend on
+      stickiness: per Durable-Execution-State-and-HA §4 the app layer uses
+      internal owner routing, and SSE/WebSocket consumers resume from a
+      durable event cursor after reconnecting to any backend.
     - [X] Configure rate limiting at proxy level
     - [X] Set up ACME/Let's Encrypt TLS automation
     - [X] Add Prometheus metrics endpoint (nginx-prometheus-exporter)
@@ -2064,9 +2068,14 @@
          Verify subsequent requests go only to healthy backends.
 
      - test_name: nixos_test_sse_sticky_sessions
-       description: SSE connections stick to same backend
+       description: SSE connections prefer the same backend (ip_hash optimization)
        status: pending
-       notes: Open SSE stream, verify all events from same backend
+       notes: Open SSE stream, verify events prefer the same backend — as an optimization, not a correctness guarantee
+
+     - test_name: nixos_test_sse_resumes_from_durable_cursor_on_rebalance
+       description: When an SSE consumer is moved to a different backend (sticky broken / backend killed), it resumes from its durable event cursor with no gap or duplication
+       status: pending
+       notes: Open SSE stream, kill/oust the serving backend, reconnect, assert continuity via the cursor — proves correctness does not depend on stickiness
 
      - test_name: nixos_test_tls_termination
        description: TLS is properly terminated with valid certificates

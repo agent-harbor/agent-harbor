@@ -15,9 +15,11 @@
   Implementation plan for [[file:Durable-Execution-State-and-HA.md][Durable
   Execution State, Reaping, and Active-Active HA]]. Delivers a durable
   instance-lease layer with crash-safe write-ahead invariants, a tag-based
-  reconciler/reaper, and team-sharded ownership (an active-active fleet,
-  single-writer per team), then plugs the cloud-VM launcher and hot-upgrade
-  salvage window into it.
+  reconciler/reaper, and partition-sharded ownership (an active-active
+  fleet, single-writer per shard, where a shard is a splittable
+  `org_id:shard_kind:partition_id` — a small org is one partition, a hot org
+  subdivides), then plugs the cloud-VM launcher and hot-upgrade salvage
+  window into it.
 
   Sequencing principle: each milestone is independently shippable and
   leaves the tree green. Durability (M1–M3) precedes HA (M4–M5); the
@@ -46,9 +48,11 @@
    the data layer, and a transactional API that enforces the invariants.
 
 *** Deliverables
-    - [ ] `instance_leases` (with `team_id` shard key) + `server_nodes` +
-      `shards` tables added to the server schema (Postgres + SQLite
-      dialects); schema-version bump in State-Persistence.
+    - [ ] `instance_leases` (sharded on the splittable `shard_id` =
+      `org_id:shard_kind:partition_id`; carries `team_id` for scoping) +
+      `server_nodes` + `shards` tables added to the server schema (Postgres +
+      SQLite dialects); schema-version bump in State-Persistence. (The
+      `shards` ownership/epoch/DB-time-lease columns are finalized in M4.)
     - [ ] `LeaseStore` API: `intend()` (insert `creating`, commit before
       any substrate call — I1), `record_substrate_id()`, `mark_running()`,
       `mark_desired_terminated()`, `mark_terminated()` (only after confirmed
