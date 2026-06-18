@@ -804,6 +804,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.2",
  "tracing",
+ "tracing-subscriber",
  "ureq 2.12.1",
  "uuid",
  "which 6.0.3",

@@ -1311,13 +1311,10 @@ impl AgentExecutor for ClaudeAgent {
         &self,
         config: AgentLaunchConfig,
     ) -> AgentResult<tokio::process::Command> {
+        let prompt_bytes = config.prompt.as_ref().map(|prompt| prompt.len()).unwrap_or(0);
         info!(
-            "Preparing Claude Code launch with prompt: {:?}",
-            config
-                .prompt
-                .as_ref()
-                .map(|p| p.chars().take(50).collect::<String>())
-                .unwrap_or_else(|| "None".to_string())
+            prompt_present = prompt_bytes > 0,
+            prompt_bytes, "Preparing Claude Code launch"
         );
 
         // Check if we're using a custom HOME directory
@@ -2344,6 +2341,92 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "prompt file should be owner-only");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_prepare_launch_does_not_log_prompt_content() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tempfile::TempDir;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedLog(Arc<Mutex<Vec<u8>>>);
+
+        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl<'a> MakeWriter<'a> for SharedLog {
+            type Writer = SharedLogWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedLogWriter(Arc::clone(&self.0))
+            }
+        }
+
+        impl io::Write for SharedLogWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = SharedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(logs.clone())
+            .without_time()
+            .finish();
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let sensitive_prompt =
+            "sk-ant-api03-SUPERSECRET customer-private-context should never enter logs";
+
+        agent
+            .prepare_launch(AgentLaunchConfig {
+                home_dir: temp_home.path().to_path_buf(),
+                working_dir: temp_work.path().to_path_buf(),
+                prompt: Some(sensitive_prompt.to_string()),
+                api_key: Some("test-key".to_string()),
+                api_server: None,
+                model: None,
+                interactive: false,
+                unrestricted: false,
+                web_search: false,
+                copy_credentials: false,
+                env_vars: vec![],
+                snapshot_cmd: None,
+                mcp_servers: vec![],
+                acp_binary: None,
+                acp_stdio_command: None,
+                output_config: ah_domain_types::AgentOutputConfig::default(),
+                task_manager_socket: None,
+                skill_files: vec![],
+            })
+            .await
+            .unwrap();
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !output.contains("sk-ant-api03-SUPERSECRET"),
+            "Claude launch logs must not expose secret-looking prompt content: {output}"
+        );
+        assert!(
+            !output.contains("customer-private-context"),
+            "Claude launch logs must not expose private prompt content: {output}"
+        );
+        assert!(
+            output.contains("prompt_present=true"),
+            "Claude launch logs should retain non-sensitive prompt metadata: {output}"
+        );
     }
 
     /// Regression: the stdin wrapper should delete the temporary prompt file

@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use ah_devcontainer::config::DevcontainerConfig;
+use ah_devcontainer::config::MountEntry;
 
 fn workspace_root() -> PathBuf {
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -101,4 +102,53 @@ fn project_devcontainer_uses_explicit_credential_forwarding() {
             log_size(&log_path)
         );
     }
+}
+
+#[test]
+fn project_devcontainer_does_not_mount_host_cargo_credentials() {
+    let (log_path, mut log_file) =
+        create_test_log("project_devcontainer_does_not_mount_host_cargo_credentials");
+    let config_path = workspace_root().join(".devcontainer").join("devcontainer.json");
+    writeln!(log_file, "checking {}", config_path.display()).ok();
+
+    let config = DevcontainerConfig::from_file(&config_path).unwrap_or_else(|error| {
+        panic!(
+            "failed to parse project devcontainer at {}: {error}; log={} ({} bytes)",
+            config_path.display(),
+            log_path.display(),
+            log_size(&log_path)
+        )
+    });
+
+    let mount_strings: Vec<&str> = config
+        .mounts
+        .iter()
+        .filter_map(|mount| match mount {
+            MountEntry::String(value) => Some(value.as_str()),
+            MountEntry::Object { .. } => None,
+        })
+        .collect();
+
+    assert!(
+        mount_strings.iter().any(|mount| {
+            mount.contains("source=${localEnv:HOME}/.cargo/registry")
+                && mount.contains("target=/host-cargo/registry")
+                && mount.contains("readonly")
+        }),
+        "project devcontainer should share only the host Cargo registry cache. \
+         log={} ({} bytes)",
+        log_path.display(),
+        log_size(&log_path)
+    );
+
+    assert!(
+        mount_strings.iter().all(|mount| {
+            !mount.contains("source=${localEnv:HOME}/.cargo,target=/host-cargo")
+                && !mount.contains("target=/host-cargo,type=bind")
+        }),
+        "project devcontainer must not mount the host Cargo home because \
+         ~/.cargo/credentials.toml may contain registry tokens. log={} ({} bytes)",
+        log_path.display(),
+        log_size(&log_path)
+    );
 }
