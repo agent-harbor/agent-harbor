@@ -265,8 +265,35 @@ connection cannot belong to any single team owner:
 
 > This reverses the earlier "team owner also holds the connection"
 > simplification: that only held when executors were team-bound. With
-> multi-team executors a **durable command queue** between team actors and
-> executor gateways is required (and reintroduced below).
+> multi-team executors a **durable command queue** between session workflows
+> and executor gateways is required (and reintroduced below).
+
+**First release defers team-actor ownership (Finding from review).** The two
+axes are not equally necessary. Axis 2 (executor-connection ownership) is
+**unavoidable** — a QUIC connection physically terminates at exactly one
+replica. Axis 1 (a long-lived in-memory *actor* that single-writes a team's
+sessions) is only needed for actor locality or serialization *beyond* what
+durable DB state transitions already give. So the **first production
+release** runs the simpler model:
+
+- any API replica may transactionally mutate a session workflow;
+- conflicting transitions are prevented by **optimistic concurrency** —
+  compare-and-swap on a row `version` (or the `shard_epoch`), not a
+  long-lived owner lease;
+- the replica appends a durable `operations`/`commands` row; workers claim
+  those from Postgres (`FOR UPDATE SKIP LOCKED`);
+- **only executor connections have gateway ownership** (axis 2).
+
+This removes shard-lease churn, owner lookups, internal request proxying for
+ownership, and an entire split-brain axis from the launch surface. The
+`shard_id` column and the splittable key stay in the schema so a
+demonstrably hot org can later be given actor ownership (a
+`PostgresShardCoordinator`) **without an API change** — but that coordinator
+is added only when load measurements justify per-org serialization, not at
+launch. The fencing machinery below (epochs, the operations ledger,
+executor-side epoch checks) applies to *both* models; under the first-release
+model the "epoch" is simply the CAS `version` rather than an owner-lease
+epoch.
 
 **Shard leases + fencing (both axes).** A durable `shards` row (team) and
 `executor_gateways` row (executor) each carry `owner_node`, a monotonic
@@ -322,10 +349,13 @@ at the provider via a provider-native idempotency token plus reconciliation:
   durable operation tag + inventory lookup + operator quarantine instead of
   a blind retry. An editable cloud tag alone is never treated as proof a
   resource is safe to delete.
-- **Executor-side validation:** every executor RPC carries
-  `{team_id, shard_epoch, operation_id}`, and the executor **rejects any
-  epoch lower than the highest it has accepted** — so a buffered command
-  from an old owner cannot execute even if it reaches the executor.
+- **Executor-side validation:** every executor RPC carries the canonical
+  tuple `{cell_id, shard_id, shard_epoch, operation_id}`, and the executor
+  **rejects any `shard_epoch` lower than the highest it has accepted *for
+  that `(cell_id, shard_id)`***. The accepted-epoch state is persisted
+  keyed by `(cell_id, shard_id)` — never by team and never as one global
+  value — so a buffered command from an old owner of shard A cannot execute,
+  while shard B's independent epoch is unaffected.
 
 **Command delivery — durable queue between team actors and gateways.** A
 team actor enqueues a `commands` row (idempotent on `command_id`); the
@@ -355,27 +385,38 @@ connections route to a gateway **by `executor_id`** (not by team — the team
 may not even be visible during the QUIC handshake). Cross-team reads ("list
 my teams") are served by any replica off the shared DB.
 
+The internal forward is itself authenticated: the proxied call carries a
+**signed service principal + the original authorization context**, not a
+user-controlled forwarded header. For **destructive or privileged**
+actions the receiving owner **re-checks current membership and permissions
+against the DB** rather than trusting a cached role or the forwarded claim —
+a forwarded request is an authenticated *hint*, never the authorization.
+
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness
   node_id TEXT PRIMARY KEY, version TEXT NOT NULL, endpoint TEXT NOT NULL,
   started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL
 );
 CREATE TABLE shards (                   -- team/session ownership (axis 1)
+  cell_id TEXT NOT NULL,
   shard_id TEXT PRIMARY KEY,            -- org_id : shard_kind : partition_id (splittable)
   org_id TEXT NOT NULL, partition_id TEXT NOT NULL,
   owner_node TEXT REFERENCES server_nodes(node_id),  -- NULL = claimable
-  epoch INTEGER NOT NULL DEFAULT 0,
+  epoch INTEGER NOT NULL DEFAULT 0,     -- the shard_epoch: meaningful ONLY for this shard_id
   -- lease_deadline is set/compared in DB time, never host clocks (see below)
   lease_deadline TIMESTAMPTZ NOT NULL,
   split_state TEXT, split_cutover_epoch INTEGER  -- non-NULL during a split/merge
 );
 CREATE TABLE executor_gateways (        -- connection ownership (axis 2)
+  cell_id TEXT NOT NULL,
   executor_id TEXT PRIMARY KEY,
   owner_node TEXT REFERENCES server_nodes(node_id),
   epoch INTEGER NOT NULL DEFAULT 0, lease_deadline TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE operations (               -- outbox: at-least-once delivery, effectively-once via idempotency token + reconcile
-  operation_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, lease_id TEXT,
+  operation_id TEXT PRIMARY KEY,
+  cell_id TEXT NOT NULL, shard_id TEXT NOT NULL,           -- the shard whose epoch fences this op
+  org_id TEXT NOT NULL, lease_id TEXT,                     -- org_id for scoping only, not fencing
   shard_epoch INTEGER NOT NULL, op_type TEXT NOT NULL,      -- create|delete|stop|snapshot|exec
   provider_idempotency_key TEXT NOT NULL,                  -- derived from operation_id
   state TEXT NOT NULL,                                     -- queued|running|succeeded|uncertain|failed
@@ -383,11 +424,13 @@ CREATE TABLE operations (               -- outbox: at-least-once delivery, effec
   provider_handle TEXT, result TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
-CREATE TABLE commands (                 -- team actor → executor gateway delivery (work queue)
-  command_id TEXT PRIMARY KEY, executor_id TEXT NOT NULL, org_id TEXT NOT NULL,
+CREATE TABLE commands (                 -- session workflow → executor gateway delivery (work queue)
+  command_id TEXT PRIMARY KEY, executor_id TEXT NOT NULL,
+  cell_id TEXT NOT NULL, shard_id TEXT NOT NULL,           -- the shard whose epoch fences this command
+  org_id TEXT NOT NULL,                                    -- scoping only
   shard_epoch INTEGER NOT NULL, verb TEXT NOT NULL, payload TEXT,
   idempotent BOOLEAN NOT NULL,            -- false ⇒ result is retrieved, not re-executed
-  state TEXT NOT NULL,                    -- queued|claimed|sent|succeeded|failed|cancelled|dead_letter
+  state TEXT NOT NULL,                    -- queued|claimed|sent|succeeded|failed|outcome_unknown|cancelled|dead_letter
   claim_owner TEXT, claim_deadline TIMESTAMPTZ,
   attempt_count INTEGER NOT NULL DEFAULT 0, next_attempt_at TIMESTAMPTZ,
   priority INTEGER NOT NULL DEFAULT 0, expires_at TIMESTAMPTZ,
@@ -396,9 +439,22 @@ CREATE TABLE commands (                 -- team actor → executor gateway deliv
 );
 ```
 
-`instance_leases` shards on `shard_id` (the splittable key above); per-lease
-`owner_node`/`fence` are dropped — ownership/fencing live on `shards`, and
-external-effect fencing lives on `operations`.
+**Canonical identity tuple (Finding from review).** An epoch is meaningful
+*only* relative to the exact shard whose ownership generated it: "epoch 12
+of shard A" says nothing about "epoch 7 of shard B", so once an org splits
+into partitions a single highest-epoch compared by team or globally is
+**wrong**. Every lease, operation, command, executor RPC, dedupe entry, and
+audit record therefore carries the same tuple:
+
+```text
+cell_id · org_id · shard_id (= org_id:shard_kind:partition_id) · shard_epoch · operation_id|command_id
+```
+
+`org_id` is for scoping/authorization; **`(cell_id, shard_id)` is the
+fencing key** and `shard_epoch` is only ever compared *within the same
+`(cell_id, shard_id)`*. `instance_leases` shards on `shard_id` (carrying
+`team_id`/`org_id` for scoping); per-lease `owner_node`/`fence` are dropped —
+ownership/fencing live on `shards`, external-effect fencing on `operations`.
 
 **Command-delivery contract (Finding from review).** The `commands` table is
 a real work queue, with explicit rules rather than a bare insert/consume:
@@ -421,11 +477,26 @@ a real work queue, with explicit rules rather than a bare insert/consume:
 - **Retention.** Command rows and their dedupe records are retained for a
   defined window after `completed_at` so a late redelivery still de-dupes.
 - **Executor-side durability.** The executor persists its **dedupe state and
-  highest-accepted `shard_epoch` across process restarts** — an in-memory
-  "highest epoch seen" does not survive an executor restart followed by an
-  old buffered command. For a **non-idempotent** `exec`-style command,
-  `command_id` identifies a **durable execution result**: redelivery returns
-  the stored result, it does not run the shell command again.
+  highest-accepted `shard_epoch` (per `(cell_id, shard_id)`) across process
+  restarts** — an in-memory "highest epoch seen" does not survive an executor
+  restart followed by an old buffered command.
+- **Non-idempotent commands need a journal, not just a result cache (Finding
+  from review).** A result cache only helps when the executor lives long
+  enough to persist the result; a crash can occur *after* an irreversible
+  side effect but *before* the result is written, and redelivery then cannot
+  tell whether the effect happened. So a non-idempotent `exec` is tracked in
+  a durable **executor-local journal** with states
+  `received → started → succeeded | failed | outcome_unknown`. After a crash
+  observed in `started`, the command is reported **`outcome_unknown`** and is
+  **never auto-re-executed**; resolution requires a command-specific status
+  probe, reconciliation, compensation, or operator action. Idempotent
+  commands retry normally. (`commands.state` carries `outcome_unknown` to
+  surface this upstream.)
+- **No long-lived secrets in durable payloads.** Command `payload` carries
+  **references to short-lived, session-bound secrets** (fetched at execution
+  time), not raw long-lived credentials; where a value must be inlined it is
+  encrypted and short-TTL. A durable queue row must never become a standing
+  credential store.
 
 ### Database is the consistency authority — make it actually HA (Finding)
 
@@ -498,15 +569,26 @@ simultaneous cross-region writes for the same org. The progression is:
 1. one cell, one partition per org;
 2. split hot orgs into workspace/hash partitions (the shard model already
    supports this);
-3. add cells when DB load, regional latency, compliance, or blast-radius
-   justify it;
+3. add a cell on an **explicit operational trigger**, not an arbitrary
+   tenant/terabyte threshold — DB saturation, regional latency, regulatory
+   placement, restore time exceeding RTO, or an unacceptable blast radius.
+   The trigger is a measured signal, so the cell boundary is a planned
+   capacity step, not "distant future";
 4. move an org between cells through the **already-planned durable migration
    machinery** (the hosted→on-prem export/import path generalizes to
-   cell-to-cell).
+   cell-to-cell), recording a **versioned org-move** in the directory.
 
-This is captured as deferred work, not a first-launch requirement — but the
-shard key, routing, and migration design above are chosen so the move into
-cells needs no API-contract change.
+The **org→cell directory** is then real infrastructure with its own
+requirements: its own HA strategy, heavily **cached reads**, **safe behavior
+when unavailable** (serve last-known routing, fail closed only for moves),
+and **versioned org-move records**. It holds **routing + identity-discovery
+metadata only** — never tenant execution state — so a directory incident can
+misroute at worst, never corrupt session/lease/billing data.
+
+The cell topology itself is deferred work, not a first-launch requirement —
+but the canonical `(cell_id, shard_id)` identity, the shard key, routing,
+and migration design above are chosen so the move into cells needs no
+API-contract change (and `cell_id` already rides on every fencing tuple).
 
 ### Multi-tenant executors: isolation is a deployment choice (Finding from review)
 
@@ -560,8 +642,9 @@ of the lease layer:
 3. `wait_for_enrollment` (already in `ah-cloud-vm`); on success set
    `state=running`, link `executor_id`.
 4. Run the agent over the enrolled channel — dispatched to the executor's
-   **gateway** via a `commands` row (§4), carrying `{team_id, shard_epoch,
-   operation_id}`; on completion set `desired=terminated`.
+   **gateway** via a `commands` row (§4), carrying the canonical tuple
+   `{cell_id, shard_id, shard_epoch, operation_id}`; on completion set
+   `desired=terminated`.
 5. `delete_vm` via an `operations` row (same idempotency discipline);
    confirm gone on a later inventory; set `state=terminated` (**I3**).
 
