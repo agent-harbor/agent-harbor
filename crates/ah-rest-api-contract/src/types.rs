@@ -2683,7 +2683,7 @@ pub struct PaginationQuery {
 }
 
 /// Filtering query parameters
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FilterQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2697,6 +2697,12 @@ pub struct FilterQuery {
     /// Filter sessions by task ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// 1-based page number for bounded session listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Number of sessions per page. `0` requests the full unbounded list.
+    #[serde(rename = "perPage", skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<u32>,
 }
 
 /// Query parameters for session logs

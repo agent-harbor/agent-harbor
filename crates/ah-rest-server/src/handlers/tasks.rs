@@ -1365,6 +1365,7 @@ async fn task_lifecycle_fanout(
         project_id: None,
         tenant_id: None,
         task_id: Some(task_id.clone()),
+        ..Default::default()
     };
     let sessions = state
         .session_store
@@ -1535,6 +1536,7 @@ pub async fn get_task_sessions(
         project_id: None,
         tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
         task_id: Some(task_id.clone()),
+        ..FilterQuery::default()
     };
 
     let sessions = state
@@ -1756,6 +1758,7 @@ async fn agentfs_task_branch_diff(
         project_id: None,
         tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
         task_id: Some(task_id.to_string()),
+        ..FilterQuery::default()
     };
 
     let sessions = state

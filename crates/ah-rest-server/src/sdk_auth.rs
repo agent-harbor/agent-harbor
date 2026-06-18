@@ -351,6 +351,7 @@ async fn session_belongs_to_task(
                 project_id: None,
                 tenant_id: None,
                 task_id: Some(task_id.to_string()),
+                ..FilterQuery::default()
             },
             tenant_ctx.tenant_id().as_ref(),
             false,

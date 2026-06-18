@@ -240,7 +240,11 @@ Atomic write, stale-detection, and cleanup-on-shutdown follow
 2. kill(pid, 0) — verify process is alive.
    If not alive → unlink PID file → spawn.
 3. Connect to control_sock.
-   If ECONNREFUSED or ENOENT → unlink PID file → spawn → retry.
+   If the PID is live but the socket returns ECONNREFUSED or ENOENT,
+   send SIGTERM to that daemon PID, wait briefly, unlink the stale PID
+   file/socket, then spawn → retry. A live process with an unreachable
+   advertised control socket is not manageable by clients and must not
+   be left accumulating alongside the replacement daemon.
 4. (Optional) GET /api/health on rest.{host,port} for paranoid clients
    such as the Electron GUI.
 ```
@@ -255,6 +259,12 @@ lock derived from the PID-file path. This is required because multiple
 foreground agent launchers may start simultaneously (for example, concurrent
 review panes); they must converge on one per-user daemon instead of racing to
 create duplicate REST and control endpoints.
+
+Socket cleanup is ownership-aware: a daemon records the device/inode of each
+Unix-domain socket path it binds and unlinks the path on shutdown only if that
+path still points at the same socket entry. This prevents an older daemon's
+drop guard from unlinking a newer daemon's replacement socket after a stale
+PID/socket recovery.
 
 ## Daemon lifecycle
 
@@ -839,7 +849,9 @@ inherits. The new spec inherits and extends those tests:
   `acp.rs` test patterns to a `daemon.rs` unit-test module. Each of
   `Auto`/`Never`/`Disabled` `DaemonizeMode` variants is tested for
   the "missing socket", "stale socket (ECONNREFUSED)", and "valid
-  daemon already running" cases.
+  daemon already running" cases. Regression coverage also verifies that
+  a live PID with a missing control socket is terminated before respawn,
+  and that socket cleanup does not remove a replacement socket file.
 - **Idle-timeout integration test**: spawn the daemon with
   `--idle-timeout=2s`, send one task, verify `ah daemon status`
   reports `running`, idle for 2 s, verify the daemon exits and

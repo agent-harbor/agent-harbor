@@ -1245,6 +1245,9 @@ DESCRIPTION
 
 OPTIONS
   --status <...>              Filter by session status
+  --page <N>                  Select a 1-based result page (default: 1)
+  --per-page <N>              Sessions per page (default: 50)
+  --all                       Request the full unbounded session list
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --remote-server <NAME|URL>  Target remote server
@@ -1260,6 +1263,10 @@ SESSION IDENTIFIERS:
 
 - REST-backed session commands require an explicit `SESSION_ID`; use
   `ah session list --status running` to discover recent running sessions.
+- `ah session list` is bounded to 50 recent sessions by default so large
+  recording stores remain inspectable from the CLI and WebUI automation. Use
+  `--page`/`--per-page` for paging or `--all` for diagnostics that require the
+  complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
 - Primary form: `<branch_name>` (branch name on the target repo).

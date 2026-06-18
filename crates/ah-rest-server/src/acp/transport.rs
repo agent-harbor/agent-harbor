@@ -1583,6 +1583,7 @@ async fn handle_session_list(
             .map(|s| s.to_string())
             .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.tenant_id.clone())),
         task_id: params.get("taskId").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        ..FilterQuery::default()
     };
 
     let sessions = state.app_state.session_store.list_sessions(&filters).await?;

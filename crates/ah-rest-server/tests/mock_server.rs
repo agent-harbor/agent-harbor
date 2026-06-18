@@ -101,6 +101,7 @@ async fn rest_client_lists_mock_sessions() {
         status: None,
         agent: None,
         task_id: None,
+        ..FilterQuery::default()
     };
     let response = client.list_sessions(Some(&filters)).await.expect("list sessions");
 

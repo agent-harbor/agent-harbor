@@ -13,6 +13,7 @@ use tracing::warn;
 
 #[cfg(unix)]
 use {
+    std::os::unix::fs::MetadataExt,
     std::os::unix::fs::PermissionsExt,
     tokio::net::{UnixListener, UnixStream},
 };
@@ -24,12 +25,36 @@ pub struct DaemonConfig {
 }
 
 #[cfg(unix)]
-pub struct SocketCleanup(pub PathBuf);
+pub struct SocketCleanup {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl SocketCleanup {
+    fn for_existing(path: PathBuf) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(&path)?;
+        Ok(Self {
+            path,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+
+    fn still_owns_path(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .map(|metadata| metadata.dev() == self.dev && metadata.ino() == self.ino)
+            .unwrap_or(false)
+    }
+}
 
 #[cfg(unix)]
 impl Drop for SocketCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.still_owns_path() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -152,7 +177,7 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
         }
         let l = UnixListener::bind(&path)?;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        cleanups.push(SocketCleanup(path.clone()));
+        cleanups.push(SocketCleanup::for_existing(path.clone())?);
         listeners.push(PreBoundListener {
             socket_path: path,
             listener: l,
@@ -450,11 +475,29 @@ mod tests {
         std::fs::write(&sock, b"placeholder").unwrap();
         assert!(sock.exists());
         {
-            let _guard = SocketCleanup(sock.clone());
+            let _guard = SocketCleanup::for_existing(sock.clone()).unwrap();
         }
         assert!(
             !sock.exists(),
             "SocketCleanup should remove the file on drop"
+        );
+    }
+
+    #[test]
+    fn socket_cleanup_does_not_remove_replacement_file() {
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("cleanup.sock");
+        std::fs::write(&sock, b"old").unwrap();
+        let guard = SocketCleanup::for_existing(sock.clone()).unwrap();
+
+        std::fs::remove_file(&sock).unwrap();
+        std::fs::write(&sock, b"new").unwrap();
+        drop(guard);
+
+        assert_eq!(
+            std::fs::read(&sock).unwrap(),
+            b"new",
+            "old daemon cleanup must not unlink a newer daemon socket path"
         );
     }
 

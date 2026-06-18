@@ -1035,6 +1035,7 @@ async fn build_context_snapshot(
                         project_id: None,
                         tenant_id: None,
                         task_id: Some(task_id.to_string()),
+                        ..FilterQuery::default()
                     },
                     tenant_ctx.tenant_id().as_ref(),
                     false,

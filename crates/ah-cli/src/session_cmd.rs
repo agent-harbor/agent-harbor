@@ -23,6 +23,9 @@ use crate::rest_cli::{
     write_stdout_line,
 };
 
+const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
+const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
+
 #[derive(Subcommand)]
 pub enum SessionCommands {
     /// List sessions from the REST server.
@@ -95,6 +98,13 @@ pub struct SessionListArgs {
     pub tenant_id: Option<String>,
     #[arg(long = "task")]
     pub task_id: Option<String>,
+    #[arg(long, default_value_t = DEFAULT_SESSION_LIST_PAGE)]
+    pub page: u32,
+    #[arg(long = "per-page", default_value_t = DEFAULT_SESSION_LIST_PER_PAGE)]
+    pub per_page: u32,
+    /// Request the full unbounded session list.
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Args, Clone)]
@@ -349,17 +359,9 @@ pub async fn handle_session_command(
 ) -> Result<()> {
     match cmd {
         SessionCommands::List(args) => {
+            let filters = session_list_filters(&args);
             let target = args.rest.client_or_start_local_daemon(config).await?;
-            let response = target
-                .rest_client()
-                .list_sessions(Some(&FilterQuery {
-                    status: args.status,
-                    agent: args.agent,
-                    project_id: args.project_id,
-                    tenant_id: args.tenant_id,
-                    task_id: args.task_id,
-                }))
-                .await?;
+            let response = target.rest_client().list_sessions(Some(&filters)).await?;
             if json {
                 print_json(&response)
             } else {
@@ -827,6 +829,24 @@ fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Resul
     Ok(prompt)
 }
 
+fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
+    let (page, per_page) = if args.all {
+        (None, Some(0))
+    } else {
+        (Some(args.page), Some(args.per_page))
+    };
+
+    FilterQuery {
+        status: args.status.clone(),
+        agent: args.agent.clone(),
+        project_id: args.project_id.clone(),
+        tenant_id: args.tenant_id.clone(),
+        task_id: args.task_id.clone(),
+        page,
+        per_page,
+    }
+}
+
 fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&str>) -> String {
     let mut url = format!(
         "/api/v1/sessions/{}/files/content/{}",
@@ -1012,6 +1032,49 @@ mod tests {
         TaskInfo, VcsInfo, WorkspaceInfo,
     };
     use chrono::TimeZone;
+
+    fn sample_list_args() -> SessionListArgs {
+        SessionListArgs {
+            rest: RestTargetArgs::default(),
+            status: Some("running".to_string()),
+            agent: Some("codex".to_string()),
+            project_id: Some("project-1".to_string()),
+            tenant_id: Some("tenant-1".to_string()),
+            task_id: Some("task-1".to_string()),
+            page: DEFAULT_SESSION_LIST_PAGE,
+            per_page: DEFAULT_SESSION_LIST_PER_PAGE,
+            all: false,
+        }
+    }
+
+    #[test]
+    fn session_list_filters_default_to_bounded_first_page() {
+        let args = sample_list_args();
+        let filters = session_list_filters(&args);
+
+        assert_eq!(filters.status.as_deref(), Some("running"));
+        assert_eq!(filters.agent.as_deref(), Some("codex"));
+        assert_eq!(filters.project_id.as_deref(), Some("project-1"));
+        assert_eq!(filters.tenant_id.as_deref(), Some("tenant-1"));
+        assert_eq!(filters.task_id.as_deref(), Some("task-1"));
+        assert_eq!(filters.page, Some(1));
+        assert_eq!(filters.per_page, Some(50));
+    }
+
+    #[test]
+    fn session_list_filters_all_requests_unbounded_per_page_zero() {
+        let mut args = sample_list_args();
+        args.all = true;
+        args.page = 7;
+        args.per_page = 13;
+
+        let filters = session_list_filters(&args);
+
+        assert_eq!(filters.status.as_deref(), Some("running"));
+        assert_eq!(filters.agent.as_deref(), Some("codex"));
+        assert_eq!(filters.page, None);
+        assert_eq!(filters.per_page, Some(0));
+    }
 
     fn sample_session() -> Session {
         Session {

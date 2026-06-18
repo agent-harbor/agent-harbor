@@ -60,6 +60,9 @@ use tracing::warn;
 
 /// Maximum prompt size; mirrors ACP limits for parity with session/prompt.
 const MAX_CONTEXT_CHARS: usize = 16_000;
+const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
+const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
+const MAX_SESSION_LIST_PER_PAGE: u32 = 1_000;
 
 fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
     SnapshotReference {
@@ -772,6 +775,7 @@ async fn build_timeline_data(
                 project_id: None,
                 tenant_id: None,
                 task_id: None,
+                ..FilterQuery::default()
             },
             &tenant_id_string(tenant_ctx),
             allow_unscoped_sessions(state),
@@ -1380,13 +1384,73 @@ pub async fn list_sessions(
     append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut filtered_sessions);
     filtered_sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
 
-    let total = filtered_sessions.len() as u32;
+    let total = filtered_sessions.len();
+    let (start, end, next_page) = session_list_page_window(&filters, total)?;
+    filtered_sessions = filtered_sessions[start..end].to_vec();
 
     Ok(Json(SessionListResponse {
         items: filtered_sessions,
-        next_page: None, // TODO: Implement pagination
-        total: Some(total),
+        next_page,
+        total: Some(total as u32),
     }))
+}
+
+fn session_list_page_window(
+    filters: &FilterQuery,
+    total: usize,
+) -> ServerResult<(usize, usize, Option<String>)> {
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
+    let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
+
+    if page == 0 {
+        return Err(ServerError::BadRequest(
+            "page must be at least 1".to_string(),
+        ));
+    }
+    if per_page > MAX_SESSION_LIST_PER_PAGE {
+        return Err(ServerError::BadRequest(format!(
+            "perPage must be between 0 and {MAX_SESSION_LIST_PER_PAGE}"
+        )));
+    }
+    if per_page == 0 {
+        return Ok((0, total, None));
+    }
+
+    let per_page_usize = per_page as usize;
+    let start = (page.saturating_sub(1) as usize).saturating_mul(per_page_usize).min(total);
+    let end = start.saturating_add(per_page_usize).min(total);
+    let next_start = (page as usize).saturating_mul(per_page_usize);
+    if next_start >= total {
+        return Ok((start, end, None));
+    }
+    let next_page = page
+        .checked_add(1)
+        .ok_or_else(|| ServerError::BadRequest("page is too large".to_string()))?;
+
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(status) = &filters.status {
+        serializer.append_pair("status", status);
+    }
+    if let Some(agent) = &filters.agent {
+        serializer.append_pair("agent", agent);
+    }
+    if let Some(project_id) = &filters.project_id {
+        serializer.append_pair("project_id", project_id);
+    }
+    if let Some(tenant_id) = &filters.tenant_id {
+        serializer.append_pair("tenant_id", tenant_id);
+    }
+    if let Some(task_id) = &filters.task_id {
+        serializer.append_pair("task_id", task_id);
+    }
+    serializer.append_pair("page", &next_page.to_string());
+    serializer.append_pair("perPage", &per_page.to_string());
+
+    Ok((
+        start,
+        end,
+        Some(format!("/api/v1/sessions?{}", serializer.finish())),
+    ))
 }
 
 fn append_legacy_recording_sessions(
@@ -1983,6 +2047,7 @@ pub async fn list_session_branches(
                 project_id: None,
                 tenant_id: None,
                 task_id: None,
+                ..FilterQuery::default()
             },
             &tenant_id_string(&tenant_ctx),
             allow_unscoped_sessions(&state),
@@ -4320,5 +4385,67 @@ mod tests {
             !consume_history_replay(&mut filter, &live_log),
             "new live events must continue through the SSE stream"
         );
+    }
+
+    #[test]
+    fn session_list_page_window_defaults_to_recent_bounded_page() {
+        let filters = FilterQuery::default();
+        let (start, end, next_page) = session_list_page_window(&filters, 51).unwrap();
+
+        assert_eq!((start, end), (0, 50));
+        assert_eq!(
+            next_page.as_deref(),
+            Some("/api/v1/sessions?page=2&perPage=50")
+        );
+    }
+
+    #[test]
+    fn session_list_page_window_honors_explicit_page_and_filters() {
+        let filters = FilterQuery {
+            status: Some("running".to_string()),
+            agent: Some("codex".to_string()),
+            project_id: Some("project-1".to_string()),
+            tenant_id: Some("tenant-1".to_string()),
+            task_id: Some("task-1".to_string()),
+            page: Some(2),
+            per_page: Some(2),
+        };
+        let (start, end, next_page) = session_list_page_window(&filters, 5).unwrap();
+
+        assert_eq!((start, end), (2, 4));
+        assert_eq!(
+            next_page.as_deref(),
+            Some(
+                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&tenant_id=tenant-1&task_id=task-1&page=3&perPage=2"
+            )
+        );
+    }
+
+    #[test]
+    fn session_list_page_window_all_mode_and_invalid_bounds() {
+        let all = FilterQuery {
+            per_page: Some(0),
+            ..FilterQuery::default()
+        };
+        let (start, end, next_page) = session_list_page_window(&all, 5).unwrap();
+        assert_eq!((start, end, next_page), (0, 5, None));
+
+        let page_zero = FilterQuery {
+            page: Some(0),
+            ..FilterQuery::default()
+        };
+        assert!(matches!(
+            session_list_page_window(&page_zero, 5),
+            Err(ServerError::BadRequest(message)) if message.contains("page")
+        ));
+
+        let per_page_too_large = FilterQuery {
+            per_page: Some(MAX_SESSION_LIST_PER_PAGE + 1),
+            ..FilterQuery::default()
+        };
+        assert!(matches!(
+            session_list_page_window(&per_page_too_large, 5),
+            Err(ServerError::BadRequest(message)) if message.contains("perPage")
+        ));
     }
 }

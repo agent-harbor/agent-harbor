@@ -171,6 +171,7 @@ async fn tenant_owns_snapshot_workspace(
                 project_id: None,
                 tenant_id: None,
                 task_id: None,
+                ..FilterQuery::default()
             },
             &tenant_id,
             false,

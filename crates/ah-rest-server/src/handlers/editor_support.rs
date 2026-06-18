@@ -286,6 +286,7 @@ async fn resolve_editor_scope(
                     project_id: None,
                     tenant_id: None,
                     task_id: Some(id.to_string()),
+                    ..FilterQuery::default()
                 },
                 tenant_ctx.tenant_id().as_ref(),
                 false,

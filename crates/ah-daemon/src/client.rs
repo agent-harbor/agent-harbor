@@ -9,7 +9,8 @@
 //! 1. Read PID file. On parse error or missing → spawn.
 //! 2. `kill(pid, 0)` to verify liveness. On dead → spawn (with stale flag).
 //! 3. Connect to `control_sock`. On `Ok(stream)` → return.
-//! 4. On `ECONNREFUSED` / `ENOENT` → unlink, spawn, retry.
+//! 4. On `ECONNREFUSED` / `ENOENT` for a live PID → terminate that
+//!    unreachable daemon, unlink stale discovery files, spawn, retry.
 //! 5. After spawn, poll for the PID file and a connectable socket up to
 //!    `overall_timeout`. Return the connected stream on success.
 //!
@@ -232,9 +233,11 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     deadline: Instant,
     no_autospawn: bool,
 ) -> Result<BoxedIpcStream> {
+    let mut live_pid_without_socket = None;
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
         Ok(Some(pf)) => {
             if is_pid_alive(pf.pid) {
+                live_pid_without_socket = Some(pf.pid);
                 false
             } else {
                 debug!(
@@ -269,9 +272,13 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             {
                 warn!(
                     sock = %opts.control_sock_path.display(),
+                    pid = live_pid_without_socket,
                     error = %err,
-                    "stale control socket detected; respawning daemon"
+                    "live daemon PID has no reachable control socket; terminating and respawning daemon"
                 );
+                if let Some(pid) = live_pid_without_socket {
+                    terminate_unreachable_daemon(pid).await;
+                }
                 cleanup_stale(&opts.pid_file_path, &opts.control_sock_path).await;
             }
             Err(err) => {
@@ -389,6 +396,39 @@ async fn cleanup_stale(pid_file: &Path, control_sock: &Path) {
     let _ = tokio::fs::remove_file(pid_file).await;
 }
 
+async fn terminate_unreachable_daemon(pid: u32) {
+    #[cfg(unix)]
+    {
+        // The PID came from Agent Harbor's owner-only PID file. If that
+        // process cannot be reached through its advertised control socket, it
+        // is no longer manageable by clients; terminate it before respawning so
+        // subsequent cleanup guards cannot unlink the replacement socket.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            warn!(
+                pid,
+                error = %std::io::Error::last_os_error(),
+                "failed to signal unreachable daemon"
+            );
+            return;
+        }
+        for _ in 0..20 {
+            if !is_pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        warn!(
+            pid,
+            "unreachable daemon still alive after SIGTERM grace period"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 async fn wait_for_pid_file(path: &Path, deadline: Instant) -> Result<()> {
     loop {
         if path.exists() {
@@ -439,6 +479,8 @@ async fn connect_with_retry(path: &Path, deadline: Instant) -> Result<BoxedIpcSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -579,6 +621,91 @@ mod tests {
             spawn_count.load(Ordering::SeqCst),
             1,
             "concurrent foreground launchers must converge on one daemon spawn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_pid_with_missing_control_socket_is_terminated_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn placeholder live daemon pid");
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: child.id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .unwrap();
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["unused-by-inproc-test".into()],
+            spawn_env: Vec::new(),
+            overall_timeout: Duration::from_secs(5),
+        };
+        let spawn_count_for_spawner = spawn_count.clone();
+        let res = ensure_daemon_running_for_tests(opts, move |opts| {
+            Box::pin(async move {
+                spawn_count_for_spawner.fetch_add(1, Ordering::SeqCst);
+                if let Some(parent) = opts.control_sock_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+                tokio::spawn(async move {
+                    while let Ok(stream) = listener.accept().await {
+                        drop(stream);
+                    }
+                });
+                crate::pidfile::write_pid_file_atomic(
+                    &opts.pid_file_path,
+                    &crate::pidfile::DaemonPidFile {
+                        pid: std::process::id(),
+                        version: "test".to_string(),
+                        started_at: chrono::Utc::now().to_rfc3339(),
+                        control_sock: opts.control_sock_path,
+                        rest: None,
+                        acp_sock: None,
+                        task_manager_sock: None,
+                    },
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+
+        drop(res.expect("client should respawn after replacing unreachable live daemon"));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        let mut terminated = false;
+        for _ in 0..20 {
+            if child.try_wait().expect("poll child").is_some() {
+                terminated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !terminated {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            terminated,
+            "unreachable live daemon pid should be terminated before respawn"
         );
     }
 }

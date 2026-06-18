@@ -490,6 +490,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
             project_id: None,
             tenant_id: None,
             task_id: None,
+            ..FilterQuery::default()
         }))
         .await?;
     assert!(

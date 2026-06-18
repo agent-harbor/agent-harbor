@@ -483,6 +483,7 @@ mod tests {
             project_id: None,
             tenant_id: None,
             task_id: Some(task_id.to_string()),
+            ..FilterQuery::default()
         }
     }
 
@@ -570,6 +571,7 @@ mod tests {
             project_id: project_id.map(ToString::to_string),
             tenant_id: Some(tenant_id.to_string()),
             task_id: None,
+            ..FilterQuery::default()
         }
     }
 

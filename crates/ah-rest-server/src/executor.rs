@@ -830,6 +830,7 @@ impl TaskExecutor {
             project_id: None,
             tenant_id: None,
             task_id: None,
+            ..Default::default()
         };
         let sessions = self.session_store.list_sessions(&filter).await?;
         let queued_sessions: Vec<_> = sessions

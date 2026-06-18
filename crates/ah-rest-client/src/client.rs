@@ -1804,11 +1804,15 @@ mod tests {
             project_id: None,
             tenant_id: None,
             task_id: None,
+            page: Some(2),
+            per_page: Some(25),
         };
 
         let params = client.build_query_params(&filters);
         assert!(params.contains("status=running"));
         assert!(params.contains("agent=claude-code"));
+        assert!(params.contains("page=2"));
+        assert!(params.contains("perPage=25"));
     }
 
     #[derive(Clone, Debug)]

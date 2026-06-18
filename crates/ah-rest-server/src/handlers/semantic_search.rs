@@ -110,6 +110,7 @@ async fn tenant_owns_workspace_path(
                 project_id: None,
                 tenant_id: None,
                 task_id: None,
+                ..FilterQuery::default()
             },
             tenant_id,
             false,
