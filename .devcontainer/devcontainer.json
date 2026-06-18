@@ -62,8 +62,9 @@
     // (Layer-2 enables this via setup-nix-substituters when /nix/host-store is populated)
     "source=/nix/store,target=/nix/host-store,type=bind,readonly",
 
-    // Mount host Cargo cache as read-only for sharing downloaded crates
-    "source=${localEnv:HOME}/.cargo,target=/host-cargo,type=bind,readonly",
+    // Mount only the host Cargo registry cache as read-only. Do not expose
+    // ~/.cargo/credentials.toml or other host credential/config files.
+    "source=${localEnv:HOME}/.cargo/registry,target=/host-cargo/registry,type=bind,readonly",
 
     // Persistent Cargo cache using named volume — preserves Layer-2 directory structure
     "source=agent-harbor-cargo-cache,target=/home/agent/.cargo,type=volume",
