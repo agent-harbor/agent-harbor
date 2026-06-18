@@ -219,7 +219,11 @@ pub trait SessionStore: Send + Sync {
     }
 }
 
-fn session_matches_tenant(session: &Session, tenant_id: &str, allow_unscoped: bool) -> bool {
+pub(crate) fn session_matches_tenant(
+    session: &Session,
+    tenant_id: &str,
+    allow_unscoped: bool,
+) -> bool {
     match session.tenant_id.as_deref() {
         Some(session_tenant_id)
             if allow_unscoped && is_legacy_unscoped_session_tenant(session_tenant_id) =>
