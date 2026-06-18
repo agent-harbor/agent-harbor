@@ -1,0 +1,188 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+* Document
+  :PROPERTIES:
+  :spec: Durable-Execution-State-and-HA.md
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :CUSTOM_ID: introduction
+  :END:
+
+  Implementation plan for [[file:Durable-Execution-State-and-HA.md][Durable
+  Execution State, Reaping, and Active-Active HA]]. Delivers a durable
+  instance-lease layer with crash-safe write-ahead invariants, a tag-based
+  reconciler/reaper, fencing tokens, and an active-active server topology,
+  then plugs the cloud-VM launcher and hot-upgrade salvage window into it.
+
+  Sequencing principle: each milestone is independently shippable and
+  leaves the tree green. Durability (M1–M3) precedes HA (M4–M5); the
+  cloud launcher (M2) and upgrade integration (M6) build on the lease
+  layer; placement/warm-pool (M7) is explicitly deferred.
+
+* Milestones
+  :PROPERTIES:
+  :CUSTOM_ID: milestones
+  :END:
+
+** M1: Instance-lease schema + write-ahead store
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The durable foundation: the lease table, its state machine encoded in
+   the data layer, and a transactional API that enforces the invariants.
+
+*** Deliverables
+    - [ ] `instance_leases`, `server_nodes`, `commands`, and
+      `executor_connections` tables added to the server schema (Postgres
+      + SQLite dialects); schema-version bump in State-Persistence.
+    - [ ] `LeaseStore` API: `intend()` (insert `creating`, commit before
+      any substrate call — I1), `record_substrate_id()`, `mark_running()`,
+      `mark_desired_terminated()`, `mark_terminated()` (only after confirmed
+      gone — I3). All operations idempotent on `lease_id`.
+    - [ ] `lease_id` + `ah-owner=<deployment-id>` tag stamping helper
+      shared by all adapters (I2).
+    - [ ] State-Persistence.md updated: session→instance binding is durable.
+
+*** Verification
+    - test_name: lease_intent_committed_before_create
+      description: intend() commits a `creating` row before the substrate create is invoked (inject a panic between commit and create; the row survives).
+    - test_name: lease_terminal_only_after_confirmed_gone
+      description: mark_terminated() refuses/rolls back unless the substrate confirms the resource is gone.
+    - test_name: lease_ops_idempotent_on_lease_id
+      description: repeating intend()/mark_* with the same lease_id is a no-op, not a duplicate.
+
+** M2: CloudVmSessionLauncher (write-through) + routing/install
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The first writer of the lease layer; closes the gap where Linux
+   non-container VM requests fall through to `UnconfiguredVmSessionLauncher`.
+
+*** Deliverables
+    - [ ] `CloudVmSessionLauncher` implementing `VmSessionLauncher`:
+      intend → `create_vm_with_bootstrap` (with lease/owner tags) →
+      `wait_for_enrollment` → run agent → `delete_vm` → confirm → terminal.
+    - [ ] `RoutingVmSessionLauncher` routes cloud orchestrator ids
+      (aws-ec2/gcp-compute/azure-vm/oci-compute/hetzner-cloud/digitalocean/
+      ovh-cloud/openstack/kube-pod/kubevirt/nomad-job) to it.
+    - [ ] Daemon runtime installs it on Linux (and macOS alongside Tart).
+
+*** Verification
+    - test_name: cloud_launcher_records_lease_then_creates
+      description: launching a cloud session writes a `creating` lease before the adapter create call (mock adapter).
+    - test_name: cloud_launcher_terminal_after_delete_confirmed
+      description: lease reaches `terminated` only after delete_vm + list confirms absence.
+    - test_name: routing_launcher_dispatches_cloud_ids
+      description: RoutingVmSessionLauncher sends each cloud orchestrator id to the cloud launcher, containers to devcontainer.
+
+** M3: Reconciler / reaper (startup + periodic)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Reconcile loop: per-orchestrator tagged `list`, diff vs leases,
+      drive `state`→`desired`; honor adapter exit `47`.
+    - [ ] Startup pass runs before admitting new launches.
+    - [ ] Orphan policy: tagged-but-unleased ⇒ adopt-or-terminate;
+      `creating` past TTL ⇒ failed; abandoned `running` ⇒ reap.
+    - [ ] Metrics: leaked-resource count (should trend to 0), reap latency.
+
+*** Verification
+    - test_name: reaper_terminates_orphan_after_crash
+      description: simulate create-then-crash (lease `creating`, real resource tagged); reconciler finds it by tag and terminates it.
+    - test_name: reaper_skips_live_session
+      description: a running lease with a live executor is renewed, not reaped.
+    - test_name: reaper_marks_failed_create_without_resource
+      description: `creating` lease past TTL with no matching resource → `failed`.
+    - test_name: reaper_idempotent_across_restarts
+      description: running the startup pass twice yields the same terminal set (no double-delete errors).
+
+** M4: Fencing tokens + SKIP-LOCKED work distribution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Make every instance action safe under concurrent replicas.
+
+*** Deliverables
+    - [ ] `owner_node`/`fence`/`lease_deadline` claim+renew (conditional
+      compare-and-swap); every mutating action re-checks the fence.
+    - [ ] Reconciler pulls due leases with `FOR UPDATE SKIP LOCKED`;
+      global sweeps use a `system_jobs` advisory lease.
+    - [ ] `server_nodes` registry + liveness heartbeat.
+
+*** Verification
+    - test_name: stale_fence_action_rejected
+      description: an action carrying an out-of-date fence loses the CAS and does not touch the substrate.
+    - test_name: skip_locked_no_double_processing
+      description: two reconciler workers over the same lease set each process disjoint leases; no lease processed twice concurrently.
+    - test_name: expired_lease_reclaimed_by_peer
+      description: a lease whose owner stopped heartbeating is claimable by another node (fence bumps).
+
+** M5: Active-active executor affinity + DB command dispatch
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] `executor_connections` ownership recording + heartbeat.
+    - [ ] `commands` queue: any replica enqueues; connection-owning
+      replica consumes (`FOR UPDATE SKIP LOCKED`), dispatches over QUIC,
+      records result; idempotent on `command_id`.
+    - [ ] Executor reconnect adoption: on owner death, a peer adopts the
+      reconnecting executor, bumps fences, drains pending commands.
+
+*** Verification
+    - test_name: command_dispatched_by_connection_owner
+      description: a command enqueued on replica A for an executor connected to replica B is dispatched by B.
+    - test_name: command_redelivery_idempotent_after_failover
+      description: re-running a claimed-but-unfinished command after owner failover does not double-execute.
+    - test_name: nixos_test_active_active_two_replicas
+      description: two server replicas + shared Postgres behind a balancer; sessions launch/run/teardown with replica failover mid-session; no leak, no double-action.
+
+** M6: Hot-upgrade salvage window integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] `salvage_window` config; reconciler treats `running` leases as
+      salvageable while the executor re-heartbeats within the window.
+    - [ ] Coordinated upgrade publishes new version in `server_nodes` and
+      extends the window for the drain interval.
+    - [ ] Cross-link + integration with Daemon-Hot-Upgrades flow.
+
+*** Verification
+    - test_name: hot_upgrade_does_not_reap_live_executor
+      description: bounce the server (upgrade); a live cloud session's lease is re-adopted, the executor reconnects, the agent run is uninterrupted.
+    - test_name: dead_executor_reaped_after_salvage_window
+      description: if the executor never re-heartbeats within the window, its lease is reaped.
+
+** M7: AH session placement + predictive warm pool (deferred)
+   :PROPERTIES:
+   :status: deferred
+   :END:
+
+   Replaces the retired custom CPU-threshold autoscaler. Node-count
+   scaling is delegated to Karpenter / Cluster Autoscaler / Nomad
+   Autoscaler / provider capacity; AH owns placement + an optional
+   predictive warm pool.
+
+*** Deliverables
+    - [ ] Placement policy: choose substrate + instance type from session
+      profile, starting-point locality, per-tenant budget, multi-cloud.
+    - [ ] Predictive pre-warm driven by the Scheduled-Tasks queue.
+    - [ ] Remove the stub `ah-autoscaler` NixOS module / references.
+
+*** Verification
+    - test_name: placement_prefers_cached_starting_point
+      description: given two eligible substrates, the one with the repo's starting-point snapshot cached is chosen.
+    - test_name: prewarm_before_scheduled_task_fires
+      description: capacity is warmed ahead of a scheduled task's fire time (mock clock).

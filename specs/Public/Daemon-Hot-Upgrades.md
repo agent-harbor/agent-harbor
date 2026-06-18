@@ -43,6 +43,11 @@ Package payload and activation-store requirements are normative in
 [Packaged Component Upgrade Stance](Packaging.md#packaged-component-upgrade-stance)
 table. Production-like validation requirements are specified in
 [Daemon-Hot-Upgrade-Integration-Test-Design.md](Daemon-Hot-Upgrade-Integration-Test-Design.md).
+Re-adoption of provisioned remote substrate (cloud VMs, pods, Nomad
+allocs) across an upgrade is governed by the durable instance-lease layer
+and its salvage window in
+[Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)
+(see Phase 4b below).
 
 ## Prior Art
 
@@ -745,6 +750,30 @@ The old daemon remains in drain until the new daemon has either adopted every
 active runner or marked a runner as unreachable. Unreachable runners are not
 killed during daemon upgrade. They remain visible as `reconnecting` until they
 return or their normal session timeout policy applies.
+
+### Phase 4b: Instance-lease re-adoption (remote / cloud executors)
+
+Local session runners survive as their own processes (above). Sessions
+backed by **provisioned remote substrate** — ephemeral cloud VMs,
+devcontainers, pods, Nomad allocs — are instead carried by the **durable
+instance-lease** layer
+([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)).
+A hot upgrade is the cooperative case of crash recovery: the new daemon
+runs the same reconcile pass and adopts these leases rather than rebuilding
+from memory.
+
+The critical rule is **salvage vs. reap**: a `running` lease must **not**
+be reaped merely because the daemon bounced and dropped the in-memory
+control connection. "Salvageable" is defined by the executor **re-
+heartbeating / reconnecting within a grace window** (`salvage_window`),
+not by the presence of an in-memory handle. During a coordinated upgrade
+the new daemon publishes its version in `server_nodes` and **extends the
+salvage window** for the drain interval so in-flight agent sessions ride
+through the restart untouched; the enrolled executor reconnects (fleet
+QUIC) to the new generation, the lease is re-adopted, and its fence is
+bumped to the new owner. Only executors that never return within the
+window are presumed dead and reaped. This is exactly the unplanned-crash
+path with a longer, operator-chosen window.
 
 ### Phase 5: Client Drain
 

@@ -14,6 +14,14 @@ Both backends share the same logical data model so behavior is consistent.
 
 - If a `remote-server` is provided via the configuration system (or via an equivalent CLI flag), AH uses the REST API of that server.
 - Otherwise, AH uses the local SQLite database.
+- **Server deployments** select the durable backend by topology: a
+  single-node server may use local SQLite; an **active-active** server
+  fleet uses a **shared Postgres** (the `sqlx-postgres` path) as the one
+  source of truth that all replicas read/write. The instance-lease, work-
+  queue, and fencing primitives in
+  [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)
+  rely on `SELECT … FOR UPDATE SKIP LOCKED` and conditional compare-and-
+  swap, which require the Postgres backend in multi-replica mode.
 
 All behavior follows standard configuration layering (CLI flags > env > project‑user > project > user > system).
 
@@ -238,20 +246,44 @@ CREATE INDEX IF NOT EXISTS idx_executor_history_executor_ts ON executor_history(
 - Labels/tags can be updated by administrators
 - Historical events are retained for audit and debugging
 
+### Durable instance leases (provisioned-resource state)
+
+Anything the server provisions on demand that **costs money or needs
+cleanup** — ephemeral cloud VMs (SC13 adapters), devcontainers, pods,
+Nomad allocs, local VMs — is recorded in a durable **instance-lease**
+table *before* it is created, and only marked terminal *after* the
+substrate confirms it is gone. This binding is **not** ephemeral: it must
+survive a server crash or hot upgrade so a reconciler can re-adopt live
+work and reap orphans (otherwise a crash mid-session leaks a billing
+instance). The lease/`commands`/`server_nodes`/`executor_connections`
+schema, the crash-safe write-ahead invariants, the tag-based reaper, and
+the fencing tokens that make this safe under multiple active-active
+replicas are specified in
+[Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md).
+The session↔instance binding lives there (durable), not in the ephemeral
+layer below.
+
 ### Ephemeral State (In-Memory)
 
-Runtime state for active operations is maintained in memory only:
+Runtime state that can be cheaply *reconstructed* from durable data is
+held in memory only:
 
-- **Connection State**: Active QUIC connection handles, session status, connection quality metrics
+- **Connection State**: Active QUIC connection handles, connection quality metrics (the *fact* of which replica owns a connection is durable — see `executor_connections` in the HA spec)
 - **Heartbeat Data**: Recent timestamps, latency measurements, connection counters
-- **Session Assignments**: Current task allocations, resource reservations, fleet memberships
-- **Fleet Coordination**: Leader/follower roles, sync-fence status, active coordination operations
+- **Caches/indexes**: in-memory projections of the executor and lease tables for fast lookup
 
 **Ephemeral State Management:**
 
-- Automatically rebuilt from persistent data on server startup
-- Volatile by design - lost on server restart or crash
+- Automatically rebuilt from persistent data (executors + instance leases) on server startup
+- Volatile by design - lost on server restart or crash, then **reconciled** against the durable lease table (never silently dropped)
 - High-performance for runtime operations
+
+> **Note (was previously here):** "Session Assignments / resource
+> reservations / fleet coordination" used to be listed as volatile
+> in-memory state. That was unsafe for on-demand instances — it is now
+> durable via instance leases (above). Fleet leader/follower roles are
+> replaced by the leaderless active-active model (fencing tokens +
+> `SELECT … FOR UPDATE SKIP LOCKED`) in the HA spec.
 
 ### State Synchronization
 

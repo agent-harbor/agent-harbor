@@ -2178,10 +2178,40 @@
 
 ** M21: Auto-Scaling Infrastructure
    :PROPERTIES:
-   :status: completed
+   :status: superseded
    :completed: 2026-02-09
    :commit: 80402389b
+   :superseded_by: Durable-Execution-State-and-HA.md §7
    :END:
+
+   *SUPERSEDED (2026-06).* The original intent here was a custom
+   CPU-threshold node autoscaler (~nixos-modules/ah-autoscaler.nix~ →
+   ~ah-autoscaler~ binary). That approach is retired: see
+   [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]]
+   §7 "Autoscaling decision". In short:
+
+   - *Node/VM count* is delegated to standard tooling — the cloud
+     provider's own capacity for VM-per-session (the on-demand launcher
+     *is* the scaler), *Karpenter*/Cluster Autoscaler for Kubernetes, and
+     the official *Nomad Autoscaler* for Nomad clients. AH does not
+     re-implement node autoscaling.
+   - What is AH-specific is *session placement + admission + an optional
+     predictive warm pool*, which exploit signals a generic reactive
+     autoscaler lacks: the Scheduled-Tasks queue (pre-warm before tasks
+     fire), Session-Starting-Points snapshot locality, per-session
+     resource/duration profiles, per-tenant cost budgets, multi-cloud
+     placement, and heterogeneous (macOS/Windows) fleets. This is tracked
+     as the deferred placement/warm-pool milestone (M7) in
+     [[file:Durable-Execution-State-and-HA.milestones.org][Durable-Execution-State-and-HA.milestones.org]].
+   - The ~ah-autoscaler~ NixOS module / references are to be removed as
+     part of that milestone.
+
+   *Server HA* is likewise revised to *active-active* (shared Postgres +
+   fencing tokens + ~SELECT … FOR UPDATE SKIP LOCKED~, no elected leader)
+   per the new spec, replacing any CPU-metric / instance-count scaling
+   semantics implied below.
+
+   The original (now-historical) milestone text follows.
 
    Implement auto-scaling for access point instances based on load metrics.
 

@@ -546,6 +546,28 @@ WebUI clients call this on startup to gate platform-only UI (executor provisioni
 
 - `POST /api/v1/tasks`
 
+> **Durability, idempotency, and active-active semantics.** When a task/
+> session causes the server to provision execution substrate (a cloud VM,
+> devcontainer, pod, or Nomad alloc), the server records a durable
+> **instance lease** (`state=creating`) and **commits it before** invoking
+> the substrate — so a crash or hot upgrade mid-launch never orphans a
+> billing resource. See
+> [Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md).
+> Two contract implications:
+>
+> - **Idempotency key.** Clients SHOULD send an `Idempotency-Key` header
+>   on `POST /api/v1/tasks` (and other instance-creating mutations). The
+>   server maps it to the lease so a retried request after a network blip
+>   or a replica failover returns the original task/lease rather than
+>   provisioning a second instance.
+> - **Any replica serves any request.** In an active-active deployment all
+>   replicas share one backend, so requests may be load-balanced freely.
+>   A request that must reach a specific enrolled executor is dispatched
+>   to the replica owning that executor's control connection via a durable
+>   command queue (transparent to the client); no client affinity is
+>   required. A session's terminal state is only reported after its
+>   instance lease is confirmed terminal (resource actually gone).
+
 Request (current `CreateTaskRequest` contract):
 
 ```json
