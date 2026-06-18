@@ -1,0 +1,786 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable instance-lease store — Durable-Execution-State-and-HA M1.
+//!
+//! An **instance lease** is the durable record of "AH asked a substrate to
+//! create something that must eventually be destroyed" (one row per
+//! provisioned unit: cloud VM, devcontainer, pod, Nomad alloc, local VM).
+//! It is the single source of truth for cleanup and the join key for the
+//! reconciler/reaper. The schema is migrated by
+//! `20260618000002_add_instance_leases.up.sql`; see that file and
+//! `specs/Public/Durable-Execution-State-and-HA.md` §1/§2/§4 for the design.
+//!
+//! The [`LeaseStore`] enforces the three crash-safe write-ahead invariants:
+//!
+//! - **I1 — Intent before action.** [`LeaseStore::intend`] inserts a
+//!   `creating, desired=running` row and **commits** it. Callers MUST call
+//!   `intend()` and let it return *before* invoking the substrate create, so
+//!   a crash during create always leaves a durable trace.
+//! - **I2 — Tag idempotency.** [`owner_tags`] / [`lease_tags`] build the
+//!   `lease_id` + `ah-owner=<deployment-id>` tag map every adapter stamps
+//!   into its create request, so the reconciler can match a discovered
+//!   resource back to its lease by tag even if `vm_id` was never persisted.
+//! - **I3 — Confirm before terminal.** [`LeaseStore::mark_terminated`]
+//!   refuses (returns [`LeaseError::NotConfirmedGone`] and mutates nothing)
+//!   unless the caller passes proof the substrate confirmed the resource is
+//!   gone.
+//!
+//! All operations are **idempotent on `lease_id`**: a repeated `intend()` is
+//! a no-op (not a duplicate row), and the `mark_*` transitions are
+//! conditional updates that converge on the target state.
+
+use std::collections::BTreeMap;
+
+use sqlx::{AnyPool, Row};
+
+/// Lease lifecycle state machine (observed `state`), §2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeaseState {
+    /// Intent recorded, substrate create not yet committed.
+    Intended,
+    /// `intend()` committed; the substrate create is in flight (I1).
+    Creating,
+    /// Enrollment/health observed.
+    Running,
+    /// managed_executor_host only: stop requested, observed stopping.
+    Stopping,
+    /// managed_executor_host only: provisioned-but-stopped.
+    Stopped,
+    /// Teardown started.
+    Draining,
+    /// Delete issued, awaiting confirmation.
+    Terminating,
+    /// Substrate confirmed gone (I3) — terminal.
+    Terminated,
+    /// Create failed / lease released for retry — terminal.
+    Failed,
+}
+
+impl LeaseState {
+    /// The canonical lowercase string stored in the DB.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LeaseState::Intended => "intended",
+            LeaseState::Creating => "creating",
+            LeaseState::Running => "running",
+            LeaseState::Stopping => "stopping",
+            LeaseState::Stopped => "stopped",
+            LeaseState::Draining => "draining",
+            LeaseState::Terminating => "terminating",
+            LeaseState::Terminated => "terminated",
+            LeaseState::Failed => "failed",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "intended" => LeaseState::Intended,
+            "creating" => LeaseState::Creating,
+            "running" => LeaseState::Running,
+            "stopping" => LeaseState::Stopping,
+            "stopped" => LeaseState::Stopped,
+            "draining" => LeaseState::Draining,
+            "terminating" => LeaseState::Terminating,
+            "terminated" => LeaseState::Terminated,
+            "failed" => LeaseState::Failed,
+            _ => return None,
+        })
+    }
+}
+
+/// The goal the reconciler drives a lease toward (`desired`), §2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DesiredState {
+    Running,
+    /// Valid ONLY for `managed_executor_host` leases (§2).
+    Stopped,
+    Terminated,
+}
+
+impl DesiredState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DesiredState::Running => "running",
+            DesiredState::Stopped => "stopped",
+            DesiredState::Terminated => "terminated",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "running" => DesiredState::Running,
+            "stopped" => DesiredState::Stopped,
+            "terminated" => DesiredState::Terminated,
+            _ => return None,
+        })
+    }
+}
+
+/// Which kind of resource a lease tracks (§2). A single
+/// `running|terminated`-only model cannot represent a provisioned-but-stopped
+/// host, so the lease carries its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeaseKind {
+    /// Ephemeral per-session VM/microVM: `running → terminated` only.
+    /// `desired=stopped` is INVALID for this kind.
+    SessionInstance,
+    /// Tenant-dedicated capacity with the full `running ⇄ stopped` +
+    /// `→ terminated` lifecycle.
+    ManagedExecutorHost,
+}
+
+impl LeaseKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LeaseKind::SessionInstance => "session_instance",
+            LeaseKind::ManagedExecutorHost => "managed_executor_host",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "session_instance" => LeaseKind::SessionInstance,
+            "managed_executor_host" => LeaseKind::ManagedExecutorHost,
+            _ => return None,
+        })
+    }
+
+    /// Whether this lease kind supports the stop/stopped lifecycle.
+    pub fn supports_stop(&self) -> bool {
+        matches!(self, LeaseKind::ManagedExecutorHost)
+    }
+}
+
+/// Errors specific to lease-store invariant enforcement.
+#[derive(Debug, thiserror::Error)]
+pub enum LeaseError {
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+
+    #[error("no lease with lease_id {0:?}")]
+    NotFound(String),
+
+    /// I3 violation guard: `mark_terminated` was called without proof the
+    /// substrate confirmed the resource is gone. Nothing was mutated.
+    #[error(
+        "refusing to mark lease {lease_id:?} terminated: substrate has not confirmed the resource is gone (I3)"
+    )]
+    NotConfirmedGone { lease_id: String },
+
+    /// §2 guard: `desired=stopped` is only valid for `managed_executor_host`.
+    #[error(
+        "desired=stopped is invalid for a session_instance lease ({lease_id:?}); only managed_executor_host supports stop/stopped"
+    )]
+    StopNotSupported { lease_id: String },
+}
+
+/// Result alias for lease-store operations.
+pub type LeaseResult<T> = std::result::Result<T, LeaseError>;
+
+/// Parameters for [`LeaseStore::intend`] (I1). Minimal identity required to
+/// record intent before the substrate create call.
+#[derive(Debug, Clone)]
+pub struct IntendParams {
+    /// ULID/UUID; also the `lease_id` tag stamped into the substrate (I2).
+    pub lease_id: String,
+    pub tenant_id: String,
+    pub team_id: String,
+    pub orchestrator: String,
+    pub lease_kind: LeaseKind,
+    pub session_id: Option<String>,
+    pub session_group_id: Option<String>,
+    pub shard_id: Option<String>,
+    pub region: Option<String>,
+    /// JSON blob: instance type, image ref, starting-point id, etc.
+    pub attributes: Option<String>,
+}
+
+/// A full instance-lease row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceLease {
+    pub lease_id: String,
+    pub tenant_id: String,
+    pub session_id: Option<String>,
+    pub session_group_id: Option<String>,
+    pub orchestrator: String,
+    pub lease_kind: LeaseKind,
+    pub state: LeaseState,
+    pub desired: DesiredState,
+    pub cloud_resource_uri: Option<String>,
+    pub vm_id: Option<String>,
+    pub executor_id: Option<String>,
+    pub region: Option<String>,
+    pub team_id: String,
+    pub shard_id: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub attributes: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// The reserved tag key carrying the deployment id every AH-created resource
+/// is stamped with (I2), so the reconciler can enumerate "everything this AH
+/// deployment owns".
+pub const AH_OWNER_TAG: &str = "ah-owner";
+/// The reserved tag key carrying the lease id (I2): the join key that lets
+/// reconciliation match a discovered substrate resource back to its lease.
+pub const AH_LEASE_TAG: &str = "ah-lease-id";
+
+/// Build the owner-only tag map (`ah-owner=<deployment-id>`). Shared by all
+/// adapters; used when enumerating everything a deployment owns.
+pub fn owner_tags(deployment_id: &str) -> BTreeMap<String, String> {
+    let mut tags = BTreeMap::new();
+    tags.insert(AH_OWNER_TAG.to_string(), deployment_id.to_string());
+    tags
+}
+
+/// Build the full create-request tag map (`ah-owner` + `ah-lease-id`) that
+/// every adapter MUST stamp into the substrate create request (invariant I2).
+/// Any caller-supplied `extra` tags are merged in (reserved keys win).
+pub fn lease_tags(
+    deployment_id: &str,
+    lease_id: &str,
+    extra: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    let mut tags: BTreeMap<String, String> = extra.into_iter().collect();
+    tags.insert(AH_OWNER_TAG.to_string(), deployment_id.to_string());
+    tags.insert(AH_LEASE_TAG.to_string(), lease_id.to_string());
+    tags
+}
+
+/// Durable instance-lease store. Holds an `AnyPool` so the same code path
+/// runs over SQLite (local single-node) and PostgreSQL (HA).
+pub struct LeaseStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> LeaseStore<'a> {
+    /// Construct a store over the given connection pool.
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// **I1 — Intent before action.** Insert a `creating, desired=running`
+    /// row and commit it. The caller MUST let this return *before* invoking
+    /// the substrate create, so a crash during create always leaves a durable
+    /// trace the reconciler can resolve by tag.
+    ///
+    /// Idempotent on `lease_id`: a repeat call with the same id is a no-op
+    /// (the existing row is left untouched), never a duplicate.
+    pub async fn intend(&self, params: &IntendParams) -> LeaseResult<()> {
+        let now = now_iso8601();
+        // `INSERT ... ON CONFLICT DO NOTHING` makes the write idempotent on
+        // the `lease_id` primary key, on both SQLite and PostgreSQL. A single
+        // statement is its own (committed) transaction, satisfying I1 — there
+        // is no later step in this function that could leave the row
+        // un-committed.
+        sqlx::query(
+            r#"
+            INSERT INTO instance_leases
+                (lease_id, tenant_id, session_id, session_group_id,
+                 orchestrator, lease_kind, state, desired,
+                 region, team_id, shard_id, attributes,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'creating', 'running', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lease_id) DO NOTHING
+            "#,
+        )
+        .bind(&params.lease_id)
+        .bind(&params.tenant_id)
+        .bind(&params.session_id)
+        .bind(&params.session_group_id)
+        .bind(&params.orchestrator)
+        .bind(params.lease_kind.as_str())
+        .bind(&params.region)
+        .bind(&params.team_id)
+        .bind(&params.shard_id)
+        .bind(&params.attributes)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record the substrate identity once the create returns it. Idempotent:
+    /// safe to call repeatedly with the same values. Only fills the identity
+    /// columns; it does not advance `state` (that is `mark_running`'s job).
+    pub async fn record_substrate_id(
+        &self,
+        lease_id: &str,
+        vm_id: Option<&str>,
+        cloud_resource_uri: Option<&str>,
+    ) -> LeaseResult<()> {
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET vm_id = ?,
+                   cloud_resource_uri = ?,
+                   updated_at = ?
+             WHERE lease_id = ?
+            "#,
+        )
+        .bind(vm_id)
+        .bind(cloud_resource_uri)
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(LeaseError::NotFound(lease_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Move the lease to `running` once enrollment/health is observed (I3's
+    /// twin: `running` is only entered after health is confirmed). Optionally
+    /// links the enrolled `executor_id`. Idempotent: a lease already in a
+    /// terminal state is not regressed.
+    pub async fn mark_running(
+        &self,
+        lease_id: &str,
+        executor_id: Option<&str>,
+    ) -> LeaseResult<()> {
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET state = 'running',
+                   executor_id = COALESCE(?, executor_id),
+                   last_seen_at = ?,
+                   updated_at = ?
+             WHERE lease_id = ?
+               AND state NOT IN ('terminated', 'failed')
+            "#,
+        )
+        .bind(executor_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            // Either the lease does not exist, or it is already terminal
+            // (idempotent no-op). Distinguish so callers get a clear error
+            // for a genuinely-missing lease.
+            self.ensure_exists(lease_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Set `desired=terminated` (the reconciler will drive teardown). This is
+    /// the goal change; the substrate delete + confirmation happen separately
+    /// and only then does [`mark_terminated`] move `state` terminal (I3).
+    /// Idempotent.
+    pub async fn mark_desired_terminated(&self, lease_id: &str) -> LeaseResult<()> {
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET desired = 'terminated',
+                   updated_at = ?
+             WHERE lease_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(LeaseError::NotFound(lease_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Set `desired=stopped` for a `managed_executor_host` lease. Rejects the
+    /// transition for a `session_instance` lease (§2) without mutating
+    /// anything. Idempotent for hosts.
+    pub async fn mark_desired_stopped(&self, lease_id: &str) -> LeaseResult<()> {
+        let lease = self
+            .get(lease_id)
+            .await?
+            .ok_or_else(|| LeaseError::NotFound(lease_id.to_string()))?;
+        if !lease.lease_kind.supports_stop() {
+            return Err(LeaseError::StopNotSupported {
+                lease_id: lease_id.to_string(),
+            });
+        }
+        let now = now_iso8601();
+        sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET desired = 'stopped',
+                   updated_at = ?
+             WHERE lease_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// **I3 — Confirm before terminal.** Move the lease to `terminated`
+    /// **only** when `confirmed_gone` is true (the substrate's delete returned
+    /// success, or a later `list` no longer shows the resource). If the
+    /// substrate has NOT confirmed the resource is gone, this returns
+    /// [`LeaseError::NotConfirmedGone`] and mutates **nothing** — never an
+    /// optimistic terminal.
+    ///
+    /// Idempotent on `lease_id`: re-confirming an already-`terminated` lease
+    /// is a no-op, not a duplicate or an error.
+    pub async fn mark_terminated(&self, lease_id: &str, confirmed_gone: bool) -> LeaseResult<()> {
+        if !confirmed_gone {
+            // Guard FIRST, before any write, so a non-confirmed call can never
+            // leave a half-applied terminal state.
+            self.ensure_exists(lease_id).await?;
+            return Err(LeaseError::NotConfirmedGone {
+                lease_id: lease_id.to_string(),
+            });
+        }
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET state = 'terminated',
+                   updated_at = ?
+             WHERE lease_id = ?
+               AND state <> 'terminated'
+            "#,
+        )
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            // Already terminated (idempotent no-op) or missing — disambiguate.
+            self.ensure_exists(lease_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Move the lease to `failed` (e.g. a `creating` lease past TTL with no
+    /// matching resource; the operations ledger reported the create `failed`).
+    /// Idempotent; does not regress an already-`terminated` lease.
+    pub async fn mark_failed(&self, lease_id: &str) -> LeaseResult<()> {
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET state = 'failed',
+                   updated_at = ?
+             WHERE lease_id = ?
+               AND state NOT IN ('terminated', 'failed')
+            "#,
+        )
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            self.ensure_exists(lease_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Read a single lease by id.
+    pub async fn get(&self, lease_id: &str) -> LeaseResult<Option<InstanceLease>> {
+        let row = sqlx::query(SELECT_COLUMNS)
+            .bind(lease_id)
+            .fetch_optional(self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row_to_lease(&row)?)),
+        }
+    }
+
+    /// Count rows for a lease id (used by tests to prove idempotency — a
+    /// repeated `intend()` must not create a second row).
+    pub async fn count(&self, lease_id: &str) -> LeaseResult<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?")
+            .bind(lease_id)
+            .fetch_one(self.pool)
+            .await?;
+        Ok(row.try_get::<i64, _>("n")?)
+    }
+
+    /// Error with [`LeaseError::NotFound`] if no lease row exists.
+    async fn ensure_exists(&self, lease_id: &str) -> LeaseResult<()> {
+        if self.count(lease_id).await? == 0 {
+            return Err(LeaseError::NotFound(lease_id.to_string()));
+        }
+        Ok(())
+    }
+}
+
+const SELECT_COLUMNS: &str = r#"
+    SELECT lease_id, tenant_id, session_id, session_group_id, orchestrator,
+           lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
+           region, team_id, shard_id, last_seen_at, attributes,
+           created_at, updated_at
+      FROM instance_leases
+     WHERE lease_id = ?
+"#;
+
+fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
+    let lease_kind_str: String = row.try_get("lease_kind")?;
+    let state_str: String = row.try_get("state")?;
+    let desired_str: String = row.try_get("desired")?;
+    let lease_kind = LeaseKind::from_str(&lease_kind_str).ok_or_else(|| {
+        LeaseError::Db(sqlx::Error::Decode(
+            format!("unknown lease_kind {lease_kind_str:?}").into(),
+        ))
+    })?;
+    let state = LeaseState::from_str(&state_str).ok_or_else(|| {
+        LeaseError::Db(sqlx::Error::Decode(
+            format!("unknown lease state {state_str:?}").into(),
+        ))
+    })?;
+    let desired = DesiredState::from_str(&desired_str).ok_or_else(|| {
+        LeaseError::Db(sqlx::Error::Decode(
+            format!("unknown desired state {desired_str:?}").into(),
+        ))
+    })?;
+    Ok(InstanceLease {
+        lease_id: row.try_get("lease_id")?,
+        tenant_id: row.try_get("tenant_id")?,
+        session_id: row.try_get("session_id")?,
+        session_group_id: row.try_get("session_group_id")?,
+        orchestrator: row.try_get("orchestrator")?,
+        lease_kind,
+        state,
+        desired,
+        cloud_resource_uri: row.try_get("cloud_resource_uri")?,
+        vm_id: row.try_get("vm_id")?,
+        executor_id: row.try_get("executor_id")?,
+        region: row.try_get("region")?,
+        team_id: row.try_get("team_id")?,
+        shard_id: row.try_get("shard_id")?,
+        last_seen_at: row.try_get("last_seen_at")?,
+        attributes: row.try_get("attributes")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+/// ISO-8601 millisecond UTC timestamp matching the column convention used
+/// across the schema (`strftime('%Y-%m-%dT%H:%M:%fZ','now')`).
+fn now_iso8601() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+
+    fn intend_params(lease_id: &str, kind: LeaseKind) -> IntendParams {
+        IntendParams {
+            lease_id: lease_id.to_string(),
+            tenant_id: "tenant-1".to_string(),
+            team_id: "org-1".to_string(),
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: kind,
+            session_id: Some("sess-1".to_string()),
+            session_group_id: None,
+            shard_id: Some("org-1:default:0".to_string()),
+            region: Some("us-east-1".to_string()),
+            attributes: Some(r#"{"instance_type":"m5.large"}"#.to_string()),
+        }
+    }
+
+    async fn fresh_db() -> Database {
+        Database::open_in_memory().await.expect("in-memory db opens")
+    }
+
+    /// I1: `intend()` commits a `creating` row before the substrate create is
+    /// invoked. We run the launcher sequence on a spawned task and inject a
+    /// panic between the committed `intend()` and the (mock) substrate create.
+    /// The task unwinds (the simulated crash), and we then prove the
+    /// `creating` row survived in the shared database — exactly the
+    /// crash-during-create trace the reconciler relies on. The substrate
+    /// create's only side effect (recording a `vm_id`) never happened, which
+    /// proves the commit landed strictly *before* the create call.
+    #[tokio::test]
+    async fn lease_intent_committed_before_create() {
+        // A file-backed temp DB so the spawned (panicking) task and the
+        // post-crash reader open independent pools against the same durable
+        // database — modelling "process crashes, reconciler reopens the DB".
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("leases-i1.db");
+        let url = format!("sqlite:{}", db_path.display());
+        let lease_id = "lease-i1";
+        let params = intend_params(lease_id, LeaseKind::SessionInstance);
+
+        // The "doomed process": intend() commits, THEN a panic strikes before
+        // the substrate create call. Spawning isolates the unwind so the test
+        // process survives to inspect the durable trace.
+        let crash_url = url.clone();
+        let crash_lease_id = lease_id.to_string();
+        let crash = tokio::spawn(async move {
+            let db = Database::open(&crash_url, &crate::PoolConfig::default()).await.unwrap();
+            let store = LeaseStore::new(db.pool());
+            store.intend(&params).await.expect("intend commits");
+
+            // The substrate create — modelled as a step that builds the
+            // tagged create request (a reachable use of the lease id, exactly
+            // what an adapter does via `lease_tags`) and then crashes the
+            // process BEFORE it can run its only durable effect (recording the
+            // vm_id). So intend()'s commit is strictly before any create side
+            // effect, and the crash leaves the `creating` row as the trace.
+            let _create_tags = lease_tags("deploy-test", &crash_lease_id, []);
+            // ---- crash point: strictly AFTER intend() committed ----
+            panic!("simulated crash at substrate create, after intent commit");
+            // The durable effect of create (recording the vm_id) is never
+            // reached:
+            #[allow(unreachable_code)]
+            store
+                .record_substrate_id(&crash_lease_id, Some("vm-should-never-exist"), None)
+                .await
+                .unwrap();
+        });
+        let joined = crash.await;
+        assert!(joined.is_err(), "the simulated crash must have unwound the task");
+
+        // A fresh process/pool reopens the same DB: the committed `creating`
+        // row survives the crash.
+        let db = Database::open(&url, &crate::PoolConfig::default()).await.unwrap();
+        let store = LeaseStore::new(db.pool());
+        let lease = store.get(lease_id).await.unwrap().expect("creating row survives the crash");
+        assert_eq!(lease.state, LeaseState::Creating, "row is durably `creating`");
+        assert_eq!(lease.desired, DesiredState::Running);
+        // The substrate id was never recorded because create never ran.
+        assert!(lease.vm_id.is_none(), "create never ran, so no vm_id was recorded");
+    }
+
+    /// I3: `mark_terminated()` refuses (and rolls back / mutates nothing)
+    /// unless the substrate confirms the resource is gone.
+    #[tokio::test]
+    async fn lease_terminal_only_after_confirmed_gone() {
+        let db = fresh_db().await;
+        let store = LeaseStore::new(db.pool());
+        let lease_id = "lease-i3";
+
+        store.intend(&intend_params(lease_id, LeaseKind::SessionInstance)).await.unwrap();
+        store.mark_running(lease_id, Some("exec-1")).await.unwrap();
+        store.mark_desired_terminated(lease_id).await.unwrap();
+
+        // Substrate has NOT yet confirmed gone -> must be refused, no mutation.
+        let err = store
+            .mark_terminated(lease_id, false)
+            .await
+            .expect_err("must refuse to go terminal without confirmation");
+        assert!(matches!(err, LeaseError::NotConfirmedGone { .. }));
+
+        let lease = store.get(lease_id).await.unwrap().unwrap();
+        assert_ne!(
+            lease.state,
+            LeaseState::Terminated,
+            "state must NOT be terminal while the resource is unconfirmed"
+        );
+        assert_eq!(lease.state, LeaseState::Running, "state is untouched by the refused call");
+
+        // Now the substrate confirms gone -> the transition is allowed.
+        store.mark_terminated(lease_id, true).await.unwrap();
+        let lease = store.get(lease_id).await.unwrap().unwrap();
+        assert_eq!(lease.state, LeaseState::Terminated, "terminal only after confirmed gone");
+    }
+
+    /// Idempotency: repeating intend()/mark_* with the same lease_id is a
+    /// no-op, not a duplicate.
+    #[tokio::test]
+    async fn lease_ops_idempotent_on_lease_id() {
+        let db = fresh_db().await;
+        let store = LeaseStore::new(db.pool());
+        let lease_id = "lease-idem";
+        let params = intend_params(lease_id, LeaseKind::SessionInstance);
+
+        // intend() twice -> exactly one row.
+        store.intend(&params).await.unwrap();
+        store.intend(&params).await.unwrap();
+        assert_eq!(store.count(lease_id).await.unwrap(), 1, "intend is idempotent (one row)");
+        let after_first = store.get(lease_id).await.unwrap().unwrap();
+        assert_eq!(after_first.state, LeaseState::Creating);
+
+        // record_substrate_id twice -> same identity, still one row.
+        store.record_substrate_id(lease_id, Some("vm-1"), Some("arn:vm-1")).await.unwrap();
+        store.record_substrate_id(lease_id, Some("vm-1"), Some("arn:vm-1")).await.unwrap();
+        assert_eq!(store.count(lease_id).await.unwrap(), 1);
+        assert_eq!(store.get(lease_id).await.unwrap().unwrap().vm_id.as_deref(), Some("vm-1"));
+
+        // mark_running twice -> still running, one row.
+        store.mark_running(lease_id, Some("exec-1")).await.unwrap();
+        store.mark_running(lease_id, Some("exec-1")).await.unwrap();
+        assert_eq!(store.get(lease_id).await.unwrap().unwrap().state, LeaseState::Running);
+
+        // mark_desired_terminated twice -> idempotent.
+        store.mark_desired_terminated(lease_id).await.unwrap();
+        store.mark_desired_terminated(lease_id).await.unwrap();
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().desired,
+            DesiredState::Terminated
+        );
+
+        // mark_terminated (confirmed) twice -> idempotent terminal, one row.
+        store.mark_terminated(lease_id, true).await.unwrap();
+        store.mark_terminated(lease_id, true).await.unwrap();
+        assert_eq!(store.count(lease_id).await.unwrap(), 1, "no duplicate after repeated terminal");
+        assert_eq!(store.get(lease_id).await.unwrap().unwrap().state, LeaseState::Terminated);
+    }
+
+    /// §2: the store rejects `desired=stopped` for a `session_instance` lease;
+    /// a `managed_executor_host` lease accepts it.
+    #[tokio::test]
+    async fn lease_store_rejects_stop_for_session_instance() {
+        let db = fresh_db().await;
+        let store = LeaseStore::new(db.pool());
+
+        // session_instance: stop is invalid.
+        let sess = "lease-sess";
+        store.intend(&intend_params(sess, LeaseKind::SessionInstance)).await.unwrap();
+        let err = store
+            .mark_desired_stopped(sess)
+            .await
+            .expect_err("session_instance must reject desired=stopped");
+        assert!(matches!(err, LeaseError::StopNotSupported { .. }));
+        // Untouched.
+        assert_eq!(store.get(sess).await.unwrap().unwrap().desired, DesiredState::Running);
+
+        // managed_executor_host: stop is allowed.
+        let host = "lease-host";
+        store.intend(&intend_params(host, LeaseKind::ManagedExecutorHost)).await.unwrap();
+        store.mark_desired_stopped(host).await.expect("host accepts desired=stopped");
+        assert_eq!(store.get(host).await.unwrap().unwrap().desired, DesiredState::Stopped);
+    }
+
+    /// I2: the shared tag-stamping helper produces the lease_id +
+    /// ah-owner=<deployment-id> tags every adapter stamps into the create
+    /// request.
+    #[test]
+    fn lease_tags_carry_owner_and_lease_id() {
+        let tags = lease_tags(
+            "deploy-xyz",
+            "lease-abc",
+            [("custom".to_string(), "v".to_string())],
+        );
+        assert_eq!(tags.get(AH_OWNER_TAG).map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(tags.get(AH_LEASE_TAG).map(String::as_str), Some("lease-abc"));
+        assert_eq!(tags.get("custom").map(String::as_str), Some("v"));
+
+        let owner = owner_tags("deploy-xyz");
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner.get(AH_OWNER_TAG).map(String::as_str), Some("deploy-xyz"));
+    }
+}

@@ -10,6 +10,7 @@ pub mod connection;
 pub mod delegated_agents;
 pub mod enrollment;
 pub mod executor_features;
+pub mod instance_leases;
 pub mod migrations;
 pub mod models;
 pub mod pending_drafts;
@@ -94,6 +95,14 @@ pub use scheduled_tasks::{
 
 /// Executor capability advertisement persistence (M8.d).
 pub use executor_features::ExecutorFeaturesStore;
+
+/// Durable instance-lease store (Durable-Execution-State-and-HA M1): the
+/// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
+/// `ah-owner=<deployment-id>` tag-stamping helpers.
+pub use instance_leases::{
+    AH_LEASE_TAG, AH_OWNER_TAG, DesiredState, InstanceLease, IntendParams, LeaseError, LeaseKind,
+    LeaseResult, LeaseState, LeaseStore, lease_tags, owner_tags,
+};
 
 /// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{

@@ -41,37 +41,48 @@
 
 ** M1: Instance-lease schema + write-ahead store
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    The durable foundation: the lease table, its state machine encoded in
    the data layer, and a transactional API that enforces the invariants.
 
 *** Deliverables
-    - [ ] `instance_leases` (sharded on the splittable `shard_id` =
+    - [X] `instance_leases` (sharded on the splittable `shard_id` =
       `org_id:shard_kind:partition_id`; carries `team_id` for scoping) +
       `server_nodes` + `shards` tables added to the server schema (Postgres +
       SQLite dialects); schema-version bump in State-Persistence. (The
       `shards` ownership/epoch/DB-time-lease columns are finalized in M4.)
-    - [ ] `lease_kind` column distinguishes `session_instance` (ephemeral,
+      Migrations: `crates/ah-local-db/migrations/20260618000002_add_instance_leases.{up,down}.sql`
+      (SQLite dialect, also run against Postgres via the `Any` driver) +
+      `crates/ah-local-db/migrations/postgres/20260618000002_add_instance_leases.{up,down}.sql`.
+    - [X] `lease_kind` column distinguishes `session_instance` (ephemeral,
       `running→terminated` only) from `managed_executor_host` (supports
       `running ⇄ stopped` via `desired=stopped` + observed `stopping`/
       `stopped`); the store rejects `desired=stopped` for `session_instance`.
-    - [ ] `LeaseStore` API: `intend()` (insert `creating`, commit before
+    - [X] `LeaseStore` API: `intend()` (insert `creating`, commit before
       any substrate call — I1), `record_substrate_id()`, `mark_running()`,
       `mark_desired_terminated()`, `mark_terminated()` (only after confirmed
       gone — I3). All operations idempotent on `lease_id`.
-    - [ ] `lease_id` + `ah-owner=<deployment-id>` tag stamping helper
-      shared by all adapters (I2).
-    - [ ] State-Persistence.md updated: session→instance binding is durable.
+      (`crates/ah-local-db/src/instance_leases.rs`.)
+    - [X] `lease_id` + `ah-owner=<deployment-id>` tag stamping helper
+      shared by all adapters (I2). (`lease_tags()` / `owner_tags()` in
+      `crates/ah-local-db/src/instance_leases.rs`.)
+    - [X] State-Persistence.md updated: session→instance binding is durable.
 
 *** Verification
     - test_name: lease_intent_committed_before_create
       description: intend() commits a `creating` row before the substrate create is invoked (inject a panic between commit and create; the row survives).
+      status: passing
+      impl: lease_intent_committed_before_create in crates/ah-local-db/src/instance_leases.rs
     - test_name: lease_terminal_only_after_confirmed_gone
       description: mark_terminated() refuses/rolls back unless the substrate confirms the resource is gone.
+      status: passing
+      impl: lease_terminal_only_after_confirmed_gone in crates/ah-local-db/src/instance_leases.rs
     - test_name: lease_ops_idempotent_on_lease_id
       description: repeating intend()/mark_* with the same lease_id is a no-op, not a duplicate.
+      status: passing
+      impl: lease_ops_idempotent_on_lease_id in crates/ah-local-db/src/instance_leases.rs
 
 ** M2: CloudVmSessionLauncher (write-through) + routing/install
    :PROPERTIES:

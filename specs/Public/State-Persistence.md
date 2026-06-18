@@ -46,8 +46,10 @@ Earlier drafts described PID‑like JSON session records and a local daemon. The
 This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and server executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience.
 
 ````sql
--- Schema versioning (incremented to 2 for server executor tables)
-PRAGMA user_version = 2;
+-- Schema versioning (incremented to 3 for the durable instance-lease
+-- layer: instance_leases + server_nodes + shards, see "Durable instance
+-- leases" below and Durable-Execution-State-and-HA.md M1)
+PRAGMA user_version = 3;
 
 -- Repositories known to the system (local path and/or remote URL)
 CREATE TABLE IF NOT EXISTS repos (
@@ -262,6 +264,18 @@ replicas are specified in
 [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md).
 The session↔instance binding lives there (durable), not in the ephemeral
 layer below.
+
+As of Durable-Execution-State-and-HA.md **M1**, this is implemented: the
+`instance_leases`, `server_nodes`, and `shards` tables exist in both the
+SQLite and PostgreSQL dialects (migration `20260618000002_add_instance_leases`,
+schema `user_version` 3), and a write-ahead `LeaseStore`
+(`crates/ah-local-db/src/instance_leases.rs`) records a `creating` lease and
+commits it **before** any substrate create (I1), stamps every created
+resource with `lease_id` + `ah-owner=<deployment-id>` tags (I2), and only
+marks a lease `terminated` after the substrate confirms the resource is gone
+(I3). The session→instance binding is therefore **durable**, no longer
+"volatile by design": it survives a server crash or hot upgrade so the
+reconciler can re-adopt live work and reap orphans.
 
 ### Ephemeral State (In-Memory)
 
