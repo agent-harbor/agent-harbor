@@ -2334,10 +2334,20 @@ async fn run_reviewer_process(
     let process_group_id = child.id().map(|pid| pid as libc::pid_t);
     let output_tasks = pipe_reviewer_output(&mut child, reviewer);
 
-    let status = child
-        .wait()
-        .await
-        .with_context(|| format!("failed to wait for {reviewer} reviewer"))?;
+    let status = tokio::select! {
+        status = child.wait() => {
+            status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?
+        }
+        interrupt = tokio::signal::ctrl_c() => {
+            if let Err(err) = interrupt {
+                tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
+            }
+            #[cfg(unix)]
+            cleanup_reviewer_process_group_after_exit(process_group_id).await;
+            await_reviewer_output(output_tasks).await;
+            anyhow::bail!("{reviewer} reviewer interrupted");
+        }
+    };
     await_reviewer_output(output_tasks).await;
     #[cfg(unix)]
     cleanup_reviewer_process_group_after_exit(process_group_id).await;

@@ -14,8 +14,12 @@ use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 use tokio::fs;
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
@@ -727,6 +731,79 @@ pub async fn refresh_oauth_token_if_expired(credential_path: &Path) -> Result<bo
     refresh_oauth_token_if_expired_at(credential_path, CLAUDE_OAUTH_TOKEN_URL).await
 }
 
+async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
+    let prompt_dir = home_dir.join(".claude").join("agent-harbor-prompts");
+    tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Claude prompt directory {:?}: {}",
+            prompt_dir, e
+        ))
+    })?;
+
+    let prompt_file = prompt_dir.join(format!("{}.prompt", uuid::Uuid::new_v4()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(&prompt_file).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Claude prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+    file.write_all(prompt.as_bytes()).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to write Claude prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+    file.flush().await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to flush Claude prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+
+    Ok(prompt_file)
+}
+
+fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
+    let program = original.as_std().get_program().to_os_string();
+    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+    let envs: Vec<(OsString, Option<OsString>)> = original
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+        .collect();
+
+    let mut wrapped = Command::new("sh");
+    if let Some(current_dir) = current_dir {
+        wrapped.current_dir(current_dir);
+    }
+    for (key, value) in envs {
+        if let Some(value) = value {
+            wrapped.env(key, value);
+        } else {
+            wrapped.env_remove(key);
+        }
+    }
+
+    wrapped
+        .arg("-c")
+        .arg(
+            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+        )
+        .arg("ah-claude-stdin-prompt")
+        .arg(prompt_file)
+        .arg(program)
+        .args(args);
+    wrapped
+}
+
 /// Inner implementation accepting a custom token URL so tests can substitute a
 /// local mock server.
 async fn refresh_oauth_token_if_expired_at(
@@ -1421,24 +1498,12 @@ impl AgentExecutor for ClaudeAgent {
             )));
         }
 
-        // Configure stdio - inherit from parent for interactive mode, pipe for non-interactive
-        use std::process::Stdio;
-        if config.interactive {
-            cmd.stdin(Stdio::inherit());
-            cmd.stdout(Stdio::inherit());
-            cmd.stderr(Stdio::inherit());
-        } else {
-            cmd.stdin(Stdio::piped());
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-        }
-
         // Add --print for basic-text format (non-animated line-by-line output)
         // or non-interactive mode. Note: --print is used for non-interactive scripting
-        if config.output_config.output_format == OutputFormat::BasicText
+        let uses_print_mode = config.output_config.output_format == OutputFormat::BasicText
             || config.output_config.non_interactive
-            || !config.interactive
-        {
+            || !config.interactive;
+        if uses_print_mode {
             cmd.arg("--print");
         }
 
@@ -1478,17 +1543,13 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        // Add the prompt as argument if provided.
-        //
-        // The `--` separator is mandatory: review-agent prompts begin with YAML
-        // frontmatter (`---\ntitle: ...\n---`), and Claude Code's CLI parser
-        // treats any argument starting with `--` (or `---`) as a flag and exits
-        // with "unknown option" before the prompt is ever sent to the model.
-        // The separator forces the next argv element to be parsed as a
-        // positional argument, which is what every `ah review` reviewer
-        // depends on.
+        // Interactive Claude accepts an initial prompt as a positional argument.
+        // The `--` separator is mandatory for YAML-frontmatter prompts that
+        // begin with `---`; otherwise Claude's CLI parser treats the prompt as
+        // an option. Print-mode prompts are redirected through stdin below so
+        // prompt bodies do not leak through process argv.
         if let Some(prompt) = &config.prompt {
-            if !prompt.is_empty() {
+            if !prompt.is_empty() && !uses_print_mode {
                 cmd.arg("--");
                 cmd.arg(prompt);
             }
@@ -1538,6 +1599,27 @@ impl AgentExecutor for ClaudeAgent {
                 "Claude Code: Installed skill '{}' at {:?}",
                 skill.name, skill_path
             );
+        }
+
+        if uses_print_mode {
+            if let Some(prompt) = &config.prompt {
+                if !prompt.is_empty() {
+                    let prompt_file = write_prompt_stdin_file(&config.home_dir, prompt).await?;
+                    cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
+                }
+            }
+        }
+
+        // Configure stdio - inherit from parent for interactive mode, pipe for non-interactive.
+        use std::process::Stdio;
+        if config.interactive {
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        } else {
+            cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
         }
 
         debug!("Claude Code command prepared successfully");
@@ -2180,15 +2262,13 @@ mod tests {
         }
     }
 
-    /// Regression: ensure prompts that start with `---` (YAML frontmatter,
-    /// e.g. every generated `ah review` reviewer prompt) are passed after a
-    /// `--` end-of-options separator. Without the separator Claude Code's CLI
-    /// parser interprets the prompt's leading `---` as an unknown option and
-    /// exits with status 1 before the model is ever invoked — see the failure
-    /// reproduced during the platform security campaign on 2026-05-29.
+    /// Regression: generated `ah review` prompts start with YAML frontmatter
+    /// and can include sensitive review context. Print-mode Claude launches must
+    /// pass those prompts through stdin, not argv, so local process observers
+    /// cannot read the full prompt via `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn test_prepare_launch_separates_prompt_from_flags_with_double_dash() {
+    async fn test_prepare_launch_uses_stdin_file_for_print_mode_prompt() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent {
@@ -2228,33 +2308,78 @@ mod tests {
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
+        assert_eq!(
+            cmd.as_std().get_program().to_string_lossy(),
+            "sh",
+            "print-mode prompt launches should use the stdin wrapper"
+        );
         let args: Vec<String> =
             cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
 
-        let prompt_idx = args
-            .iter()
-            .position(|a| a == yaml_prompt)
-            .unwrap_or_else(|| panic!("prompt argument not found in argv: {args:?}"));
         assert!(
-            prompt_idx > 0,
-            "prompt is the very first argument: {args:?}"
+            !args.iter().any(|arg| arg == yaml_prompt),
+            "prompt body must not appear in argv: {args:?}"
         );
-        assert_eq!(
-            args[prompt_idx - 1],
-            "--",
-            "expected `--` to immediately precede the prompt argument; argv={args:?}"
+        assert!(
+            args.iter().any(|arg| arg == "--print"),
+            "wrapped Claude argv should preserve --print: {args:?}"
         );
 
-        // Sanity: every preceding token must be either a recognised flag or
-        // its associated value, never another positional argument, otherwise
-        // Claude Code would still treat them as flags before reaching the
-        // separator.
-        for arg in &args[..prompt_idx - 1] {
-            assert!(
-                arg.starts_with('-') || arg == "json" || arg == "stream-json" || !arg.is_empty(),
-                "unexpected positional argument before separator: {arg:?} in {args:?}"
-            );
+        let prompt_file = args
+            .get(3)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("prompt file argument missing from wrapper argv: {args:?}"));
+        assert_eq!(
+            std::fs::read_to_string(&prompt_file).expect("prompt file should be readable"),
+            yaml_prompt
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&prompt_file)
+                .expect("prompt file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "prompt file should be owner-only");
         }
+    }
+
+    /// Regression: the stdin wrapper should delete the temporary prompt file
+    /// after Claude consumes it, avoiding durable prompt residue in the
+    /// isolated home directory.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
+        use tempfile::TempDir;
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let prompt = "sensitive review context\n";
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let captured_prompt = temp_work.path().join("captured-prompt.txt");
+
+        let mut original = Command::new("sh");
+        original
+            .current_dir(temp_work.path())
+            .arg("-c")
+            .arg(r#"cat > "$1""#)
+            .arg("capture-stdin")
+            .arg(&captured_prompt);
+
+        let mut wrapped = wrap_command_with_prompt_stdin(original, &prompt_file);
+        let status = wrapped.status().await.unwrap();
+
+        assert!(status.success(), "wrapper command failed: {status:?}");
+        assert_eq!(
+            tokio::fs::read_to_string(&captured_prompt).await.unwrap(),
+            prompt
+        );
+        assert!(
+            !prompt_file.exists(),
+            "prompt file should be removed after the wrapped command exits"
+        );
     }
 
     /// Verifies prepare_launch does not inject CLAUDE_CODE_OAUTH_TOKEN from OAuth credentials.
