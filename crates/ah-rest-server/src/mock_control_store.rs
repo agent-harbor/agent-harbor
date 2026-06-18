@@ -160,13 +160,18 @@ impl SessionStore for MockControlSessionStore {
     async fn get_session_for_tenant(
         &self,
         session_id: &str,
-        _tenant_id: &str,
-        _allow_unscoped: bool,
+        tenant_id: &str,
+        allow_unscoped: bool,
     ) -> anyhow::Result<Option<InternalSession>> {
-        // Mock-control sessions are explicitly selected by test data and often
-        // read through routes that cannot carry tenant/project query params.
-        // The production stores keep tenant filtering in their implementations.
-        self.get_session(session_id).await
+        // Enforce tenant ownership exactly like the production stores: a session
+        // is only visible to its owning tenant (the authenticated tenant in
+        // MultiTenant mode). `allow_unscoped` (SingleUser mode) still admits
+        // legacy/unscoped sessions via `session_matches_tenant`. Without this
+        // filter the global-by-id lookup would let any authenticated tenant read
+        // another tenant's session by id — a cross-tenant data leak.
+        Ok(self.get_session(session_id).await?.filter(|session| {
+            crate::models::session_matches_tenant(&session.session, tenant_id, allow_unscoped)
+        }))
     }
 
     async fn insert_session(
@@ -310,24 +315,33 @@ impl SessionStore for MockControlSessionStore {
         tenant_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Vec<Session>> {
-        // In mock mode the tenant supplied by the request's URL query
-        // (FilterQuery.tenant_id) is the source of truth for test
-        // isolation — parallel Playwright tests each seed a distinct
-        // mock tenant via __mock__/state and expect THAT tenant's
-        // data back. The middleware-resolved `tenant_id` argument is
-        // always the default tenant (DEFAULT_TENANT_ID, the zero UUID) in
-        // SingleUser mode (the deployment mode the mock_server binary runs
-        // in), so honouring it instead would
-        // collapse all tests into one tenant and break isolation.
-        // We therefore prefer filters.tenant_id when present, falling
-        // back to the middleware-resolved value only when the URL has
-        // no tenant_id at all.
+        // Scope selection depends on the deployment mode:
+        //
+        // * SingleUser (`allow_unscoped == true`, the mode the mock_server
+        //   binary runs in): the tenant supplied by the request's URL query
+        //   (FilterQuery.tenant_id) is the source of truth for test isolation —
+        //   parallel Playwright tests each seed a distinct mock tenant via
+        //   __mock__/state and expect THAT tenant's data back. The
+        //   middleware-resolved `tenant_id` argument is always the default
+        //   tenant (DEFAULT_TENANT_ID, the zero UUID) in this mode, so honouring
+        //   it instead would collapse all tests into one tenant. We therefore
+        //   prefer filters.tenant_id when present, falling back to the
+        //   middleware-resolved value only when the URL has no tenant_id at all.
+        //
+        // * MultiTenant (`allow_unscoped == false`): the authenticated (JWT)
+        //   tenant is authoritative. A client-supplied `?tenant_id=` must NEVER
+        //   widen scope to another tenant, or a tenant could list another
+        //   tenant's sessions simply by passing its id in the query string.
         let mut tenant_filters = filters.clone();
-        let effective_tenant_id = filters
-            .tenant_id
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .unwrap_or(tenant_id);
+        let effective_tenant_id = if allow_unscoped {
+            filters
+                .tenant_id
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(tenant_id)
+        } else {
+            tenant_id
+        };
         tenant_filters.tenant_id = Some(effective_tenant_id.to_string());
         let mut sessions = self.list_sessions(&tenant_filters).await?;
 
@@ -561,6 +575,9 @@ mod tests {
 
     #[tokio::test]
     async fn list_sessions_for_tenant_honors_explicit_mock_scope() {
+        // SingleUser/Playwright scenario (`allow_unscoped = true`): the URL query
+        // tenant_id is the source of truth for per-test isolation, while the
+        // middleware-resolved tenant is the default tenant.
         let store = MockControlSessionStore::new(MockControlState::new());
 
         let default_session = make_internal_session("default-session");
@@ -581,7 +598,7 @@ mod tests {
             .list_sessions_for_tenant(
                 &tenant_filter("tenant-e2e", Some("project-e2e")),
                 DEFAULT_TENANT_ID,
-                false,
+                true,
             )
             .await
             .expect("list tenant-scoped sessions");
@@ -593,7 +610,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_sessions_for_tenant_scoped_mode_ignores_url_tenant() {
+        // MultiTenant scenario (`allow_unscoped = false`): the authenticated
+        // tenant is authoritative. A client passing another tenant's id in the
+        // `?tenant_id=` query must NOT be able to list that tenant's sessions.
+        let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+        let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let store = MockControlSessionStore::new(MockControlState::new());
+
+        let mut session_a = make_internal_session("session-a");
+        session_a.session.tenant_id = Some(tenant_a.to_string());
+        store
+            .insert_session(session_a, None, None)
+            .await
+            .expect("insert tenant A session");
+
+        let mut session_b = make_internal_session("session-b");
+        session_b.session.tenant_id = Some(tenant_b.to_string());
+        store
+            .insert_session(session_b, None, None)
+            .await
+            .expect("insert tenant B session");
+
+        // Tenant B authenticates but spoofs tenant A's id in the query string.
+        let sessions = store
+            .list_sessions_for_tenant(&tenant_filter(tenant_a, None), tenant_b, false)
+            .await
+            .expect("list scoped sessions");
+
+        assert_eq!(
+            sessions.into_iter().map(|session| session.id).collect::<Vec<_>>(),
+            vec!["session-b"],
+            "scoped list must return only the authenticated tenant's sessions"
+        );
+    }
+
+    #[tokio::test]
     async fn get_session_for_tenant_reads_mock_control_session_by_id() {
+        // SingleUser scenario (`allow_unscoped = true`): a legacy/unscoped
+        // session (non-UUID tenant) is readable by the default tenant.
         let store = MockControlSessionStore::new(MockControlState::new());
         let mut tenant_session = make_internal_session("tenant-session");
         tenant_session.session.tenant_id = Some("tenant-e2e".to_string());
@@ -604,11 +659,48 @@ mod tests {
             .expect("insert tenant session");
 
         let session = store
-            .get_session_for_tenant("tenant-session", DEFAULT_TENANT_ID, false)
+            .get_session_for_tenant("tenant-session", DEFAULT_TENANT_ID, true)
             .await
             .expect("get tenant session")
             .expect("session should be readable from mock control state");
 
         assert_eq!(session.session.id, "tenant-session");
+    }
+
+    #[tokio::test]
+    async fn get_session_for_tenant_scoped_mode_rejects_cross_tenant() {
+        // MultiTenant scenario (`allow_unscoped = false`): a session is only
+        // visible to its owning tenant; another authenticated tenant must get
+        // `None` (which the handlers translate to 404), never the session.
+        let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+        let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let store = MockControlSessionStore::new(MockControlState::new());
+
+        let mut session_a = make_internal_session("session-a");
+        session_a.session.tenant_id = Some(tenant_a.to_string());
+        store
+            .insert_session(session_a, None, None)
+            .await
+            .expect("insert tenant A session");
+
+        // Owning tenant can read it.
+        assert!(
+            store
+                .get_session_for_tenant("session-a", tenant_a, false)
+                .await
+                .expect("owner get")
+                .is_some(),
+            "owning tenant must be able to read its own session"
+        );
+
+        // A different authenticated tenant must not.
+        assert!(
+            store
+                .get_session_for_tenant("session-a", tenant_b, false)
+                .await
+                .expect("cross-tenant get")
+                .is_none(),
+            "cross-tenant get must not expose another tenant's session"
+        );
     }
 }
