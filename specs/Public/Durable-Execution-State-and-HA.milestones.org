@@ -15,8 +15,9 @@
   Implementation plan for [[file:Durable-Execution-State-and-HA.md][Durable
   Execution State, Reaping, and Active-Active HA]]. Delivers a durable
   instance-lease layer with crash-safe write-ahead invariants, a tag-based
-  reconciler/reaper, fencing tokens, and an active-active server topology,
-  then plugs the cloud-VM launcher and hot-upgrade salvage window into it.
+  reconciler/reaper, and team-sharded ownership (an active-active fleet,
+  single-writer per team), then plugs the cloud-VM launcher and hot-upgrade
+  salvage window into it.
 
   Sequencing principle: each milestone is independently shippable and
   leaves the tree green. Durability (M1–M3) precedes HA (M4–M5); the
@@ -37,9 +38,9 @@
    the data layer, and a transactional API that enforces the invariants.
 
 *** Deliverables
-    - [ ] `instance_leases`, `server_nodes`, `commands`, and
-      `executor_connections` tables added to the server schema (Postgres
-      + SQLite dialects); schema-version bump in State-Persistence.
+    - [ ] `instance_leases` (with `team_id` shard key) + `server_nodes` +
+      `shards` tables added to the server schema (Postgres + SQLite
+      dialects); schema-version bump in State-Persistence.
     - [ ] `LeaseStore` API: `intend()` (insert `creating`, commit before
       any substrate call — I1), `record_substrate_id()`, `mark_running()`,
       `mark_desired_terminated()`, `mark_terminated()` (only after confirmed
@@ -104,48 +105,58 @@
     - test_name: reaper_idempotent_across_restarts
       description: running the startup pass twice yields the same terminal set (no double-delete errors).
 
-** M4: Fencing tokens + SKIP-LOCKED work distribution
+** M4: Team-shard ownership (claim / heartbeat / failover + shard fence)
    :PROPERTIES:
    :status: planned
    :END:
 
-   Make every instance action safe under concurrent replicas.
+   Single-writer-per-team ownership: the foundation that makes every
+   instance action safe without per-row consensus.
 
 *** Deliverables
-    - [ ] `owner_node`/`fence`/`lease_deadline` claim+renew (conditional
-      compare-and-swap); every mutating action re-checks the fence.
-    - [ ] Reconciler pulls due leases with `FOR UPDATE SKIP LOCKED`;
-      global sweeps use a `system_jobs` advisory lease.
-    - [ ] `server_nodes` registry + liveness heartbeat.
+    - [ ] `server_nodes` registry (id, version, endpoint, heartbeat).
+    - [ ] `shards` table (one row per team) + leaderless claim of
+      unowned/expired shards via `SELECT … FOR UPDATE SKIP LOCKED`,
+      bumping `epoch`, setting `owner_node`, renewing `lease_deadline`.
+    - [ ] Per-shard fencing: mutating actions on a team's leases carry the
+      shard `epoch`; stale-epoch actions lose the CAS and do not touch the
+      substrate. Reconciler runs per owned shard.
+    - [ ] Failover: a dead owner's shards (expired lease) are reclaimed by
+      a peer, which runs reconcile + salvage for that team.
 
 *** Verification
-    - test_name: stale_fence_action_rejected
-      description: an action carrying an out-of-date fence loses the CAS and does not touch the substrate.
-    - test_name: skip_locked_no_double_processing
-      description: two reconciler workers over the same lease set each process disjoint leases; no lease processed twice concurrently.
-    - test_name: expired_lease_reclaimed_by_peer
-      description: a lease whose owner stopped heartbeating is claimable by another node (fence bumps).
+    - test_name: shard_claimed_leaderlessly
+      description: two replicas race to claim the same unowned shard; exactly one wins, epoch bumps once.
+    - test_name: stale_shard_epoch_action_rejected
+      description: an action from an ex-owner whose shard was reclaimed loses the epoch check and does not act on the substrate.
+    - test_name: dead_owner_shards_reclaimed
+      description: when a replica stops heartbeating, its shards become claimable and a peer reconciles that team's leases.
 
-** M5: Active-active executor affinity + DB command dispatch
+** M5: Team-sharded routing + executor connection landing
    :PROPERTIES:
    :status: planned
    :END:
 
+   With single-writer-per-team the owner holds the executor connection
+   AND acts on it — so there is no cross-node command queue. This
+   milestone delivers routing + connection landing/adoption.
+
 *** Deliverables
-    - [ ] `executor_connections` ownership recording + heartbeat.
-    - [ ] `commands` queue: any replica enqueues; connection-owning
-      replica consumes (`FOR UPDATE SKIP LOCKED`), dispatches over QUIC,
-      records result; idempotent on `command_id`.
-    - [ ] Executor reconnect adoption: on owner death, a peer adopts the
-      reconnecting executor, bumps fences, drains pending commands.
+    - [ ] Shard map published in the DB (`team → owner endpoint`); request
+      routing to the owner (LB hash on team/workspace, or a transparent
+      proxy/`307`-redirect from any replica).
+    - [ ] Executor QUIC connections land on / are routed to the team
+      owner; on owner failure the executor redials and the new owner
+      (already holding the shard) adopts the connection.
+    - [ ] Cross-team reads served from any replica off the shared DB.
 
 *** Verification
-    - test_name: command_dispatched_by_connection_owner
-      description: a command enqueued on replica A for an executor connected to replica B is dispatched by B.
-    - test_name: command_redelivery_idempotent_after_failover
-      description: re-running a claimed-but-unfinished command after owner failover does not double-execute.
-    - test_name: nixos_test_active_active_two_replicas
-      description: two server replicas + shared Postgres behind a balancer; sessions launch/run/teardown with replica failover mid-session; no leak, no double-action.
+    - test_name: team_mutation_routes_to_owner
+      description: a team-scoped mutation sent to a non-owner replica is proxied/redirected to the owner.
+    - test_name: cross_team_read_served_by_any_replica
+      description: "list my teams" returns correctly from a replica owning none of them.
+    - test_name: nixos_test_sharded_two_replicas_failover
+      description: two replicas + shared Postgres behind a balancer; a team's sessions launch/run/teardown; kill the owner mid-session; a peer reclaims the shard, the executor reconnects, no leak, no double-action.
 
 ** M6: Hot-upgrade salvage window integration
    :PROPERTIES:

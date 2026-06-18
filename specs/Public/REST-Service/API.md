@@ -560,13 +560,15 @@ WebUI clients call this on startup to gate platform-only UI (executor provisioni
 >   server maps it to the lease so a retried request after a network blip
 >   or a replica failover returns the original task/lease rather than
 >   provisioning a second instance.
-> - **Any replica serves any request.** In an active-active deployment all
->   replicas share one backend, so requests may be load-balanced freely.
->   A request that must reach a specific enrolled executor is dispatched
->   to the replica owning that executor's control connection via a durable
->   command queue (transparent to the client); no client affinity is
->   required. A session's terminal state is only reported after its
->   instance lease is confirmed terminal (resource actually gone).
+> - **Team-sharded routing.** The server fleet is active-active but
+>   ownership is **sharded by team**: each team is owned by one replica at
+>   a time (see the HA spec §4). Cross-team reads (e.g. "list my teams")
+>   are served by any replica off the shared backend; **team-scoped
+>   mutations and live session control route to that team's owning
+>   replica** (load-balancer hash on the team/workspace, or a transparent
+>   proxy/redirect). This is invisible to clients beyond the usual
+>   redirect-following. A session's terminal state is only reported after
+>   its instance lease is confirmed terminal (resource actually gone).
 
 Request (current `CreateTaskRequest` contract):
 

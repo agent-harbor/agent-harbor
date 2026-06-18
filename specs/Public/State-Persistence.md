@@ -282,8 +282,10 @@ held in memory only:
 > reservations / fleet coordination" used to be listed as volatile
 > in-memory state. That was unsafe for on-demand instances — it is now
 > durable via instance leases (above). Fleet leader/follower roles are
-> replaced by the leaderless active-active model (fencing tokens +
-> `SELECT … FOR UPDATE SKIP LOCKED`) in the HA spec.
+> replaced by **team-sharded ownership** (each team owned by one replica
+> at a time; a durable `shards` row with a lease + `epoch` fencing token,
+> claimed leaderlessly via `SELECT … FOR UPDATE SKIP LOCKED`) in the HA
+> spec.
 
 ### State Synchronization
 

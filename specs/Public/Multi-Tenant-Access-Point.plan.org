@@ -2206,10 +2206,12 @@
    - The ~ah-autoscaler~ NixOS module / references are to be removed as
      part of that milestone.
 
-   *Server HA* is likewise revised to *active-active* (shared Postgres +
-   fencing tokens + ~SELECT … FOR UPDATE SKIP LOCKED~, no elected leader)
-   per the new spec, replacing any CPU-metric / instance-count scaling
-   semantics implied below.
+   *Server HA* is likewise revised to *team-sharded ownership* — an
+   active-active fleet where each team is owned by one replica at a time
+   (durable ~shards~ row with a lease + ~epoch~ fence, claimed leaderlessly
+   via ~SELECT … FOR UPDATE SKIP LOCKED~; failover reclaims a dead
+   replica's shards) — per the new spec, replacing any CPU-metric /
+   instance-count scaling semantics implied below.
 
    The original (now-historical) milestone text follows.
 

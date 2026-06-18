@@ -32,8 +32,10 @@ on server restart or crash."* That creates three coupled problems:
 
 This document specifies the shared fix: a **durable instance-lease
 layer** with crash-safe write-ahead invariants, a **tag-based
-reconciler/reaper**, **fencing tokens** so multiple servers can act
-safely, and an **active-active HA** topology built on those primitives.
+reconciler/reaper**, and a **team-sharded active-active HA** topology —
+an active-active fleet in which each team is owned by a single replica at
+a time, which keeps the durable state safe without per-row distributed
+consensus.
 It also records the decision to **not build a custom node autoscaler**
 and to delegate node scaling to standard substrate tooling while AH owns
 session *placement* and an optional predictive *warm pool*.
@@ -54,8 +56,10 @@ table, the reconcile loop that consumes it, and the fencing discipline.
   every instance that might cost money or need cleanup has a durable
   record *before* it is created, and is provably reaped if abandoned.
 - Multiple AH server replicas run **active-active** against one shared
-  state store, any replica can serve any request, and no two replicas
-  ever double-act on the same instance.
+  state store; ownership is **sharded by team** (each team owned by one
+  replica at a time), so no two replicas ever double-act on the same
+  session/instance, and a replica failure is handled by reclaiming its
+  shards.
 - Crash recovery and hot-upgrade recovery are the **same** reconcile
   path, with a tunable salvage window that re-adopts still-reachable
   executors instead of killing them.
@@ -91,10 +95,10 @@ CREATE TABLE instance_leases (
   vm_id               TEXT,                      -- adapter-level id
   executor_id         TEXT,                      -- SPIFFE id once enrolled (joins `executors`)
   region              TEXT,
-  -- ownership + fencing (see §4)
-  owner_node          TEXT,                      -- server replica currently responsible (NULL = unowned)
-  fence               INTEGER NOT NULL DEFAULT 0,-- monotonically increasing; bumped on each ownership change
-  lease_deadline      TEXT NOT NULL,             -- owner must renew before this or the lease is reclaimable
+  -- shard key (see §4): the lease is owned by whichever replica currently
+  -- owns this team's shard. Ownership + fencing live on the `shards` row,
+  -- not per-lease.
+  team_id             TEXT NOT NULL,             -- shard key (joins shards.team_id)
   -- bookkeeping
   cost_estimate_usd_per_hr REAL,
   last_seen_at        TEXT,                      -- last time the reconciler confirmed it alive via `list`/heartbeat
@@ -103,7 +107,7 @@ CREATE TABLE instance_leases (
   updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX idx_leases_desired_state ON instance_leases(desired, state);
-CREATE INDEX idx_leases_owner_deadline ON instance_leases(owner_node, lease_deadline);
+CREATE INDEX idx_leases_team ON instance_leases(team_id);
 CREATE INDEX idx_leases_session ON instance_leases(session_id);
 ```
 
@@ -155,8 +159,8 @@ resolve.
 
 ## 3. The reconciler / reaper
 
-A control loop — running on every replica, coordinating via the DB (see
-§4) — closes the gap between `desired` and `state`:
+A control loop — running on each replica **for the team shards it owns**
+(see §4) — closes the gap between `desired` and `state`:
 
 - **Startup pass.** On boot (cold start, crash restart, or post-upgrade),
   before serving new launches, each replica runs reconciliation so the
@@ -184,76 +188,85 @@ Each pass, per orchestrator:
 This makes leaks **eventually impossible**: every billable resource is
 owner-tagged, and anything not backed by a live lease+session is GC'd.
 
-## 4. Active-active HA
+## 4. HA via team-sharded ownership (single-writer per shard)
 
-Target topology: **N stateless-ish AH server replicas** behind a load
-balancer, all reading/writing **one shared Postgres** (the existing
+Target topology: **N AH server replicas** behind a load balancer, all
+reading/writing **one shared Postgres** (the existing
 `sqlx`/`sqlx-postgres` path; SQLite remains the single-node/local
-default). Working state is reconstructed from the DB; nothing
-session-critical lives only in memory.
+default). The fleet is **active-active** — every replica serves traffic —
+but ownership is **sharded by team**: each team (the unit that groups
+workspaces; a user may belong to several) is owned by **exactly one
+replica at a time**, which is the *single writer* for that team's
+sessions, instance leases, and executor connections.
 
-Active-active needs three things beyond the lease table:
+This is deliberately simpler than per-row distributed consensus. A team's
+activity is bounded by human factors, so one replica can always handle a
+whole team; partitioning by team therefore avoids the hardest part of
+true active-active — two replicas contending for the same session — while
+still giving fleet-level HA and horizontal scale across teams. (If a team
+ever outgrew a single replica, the *same* machinery sub-shards by
+`(team, workspace)`; not needed initially.)
 
-- **Fencing tokens.** Every lease carries `owner_node` + a monotonic
-  `fence`. A replica "claims" a lease with a conditional update
-  (`… WHERE lease_id=? AND fence=?`, bumping `fence` and setting
-  `owner_node`, `lease_deadline=now+ttl`). Every mutating substrate action
-  re-checks the fence; a partitioned ex-owner whose `fence` is stale loses
-  the compare-and-swap and **cannot double-act**. Owners renew
-  `lease_deadline` on a heartbeat; an expired lease is reclaimable by any
-  replica.
-- **Distributed work without a leader.** The reconciler is a work queue,
-  not a singleton: replicas pull due leases with
-  `SELECT … FOR UPDATE SKIP LOCKED`, so each lease is processed by exactly
-  one replica at a time and the work spreads across the fleet with no
-  elected leader. (A small number of truly global jobs — e.g. the
-  deployment-wide orphan sweep — use an advisory lock or a `system_jobs`
-  lease so only one replica runs them per interval.)
-- **Executor-connection affinity + DB command dispatch.** An executor's
-  control channel (fleet QUIC) is inherently stateful: it terminates on
-  *one* replica. But *any* replica may need to act on that session. We
-  resolve this without cross-node RPC by routing through the DB:
-  - The replica that holds an executor's live connection records it
-    (`executor_connections{executor_id, owner_node, since}` + heartbeat).
-  - A replica handling a request that must reach that executor writes a
-    row to a durable **`commands`** queue (`{command_id, lease_id,
-    executor_id, verb, payload, state}`); the connection-owning replica
-    consumes commands for its executors (`FOR UPDATE SKIP LOCKED`),
-    dispatches them over QUIC, and records the result. Commands are
-    idempotent (keyed by `command_id`) so re-delivery after a failover is
-    safe.
-  - If the connection-owning replica dies, the executor reconnects
-    (load-balanced) to another replica, which adopts the connection,
-    bumps the relevant fences, and drains the pending `commands`.
+Because the owning replica holds a team's executor connections **and** is
+the only actor on them, there is **no cross-node command queue and no
+per-lease fencing** — both collapse into shard ownership:
 
-This yields active-active with no single point of failure: any replica
-can admit sessions, the reconciler is fleet-distributed, fences prevent
-double-action, and executor commands survive replica failover.
+- **Shard map + shard lease.** A durable `shards` row per team records its
+  `owner_node`, a monotonic `epoch`, and a `lease_deadline`. The owner
+  renews the deadline on a heartbeat. Fencing is **per shard, not per
+  lease**: every mutating action re-checks the shard `epoch`, so a
+  partitioned ex-owner whose shard lease expired and was reclaimed loses
+  the compare-and-swap and cannot double-act.
+- **Leaderless claim + failover.** Replicas claim unowned/expired shards
+  with `SELECT … FOR UPDATE SKIP LOCKED` on the `shards` table (bumping
+  `epoch`, setting `owner_node`). No elected cluster leader. When an
+  owner's heartbeat expires (crash/upgrade), a peer claims its shards and
+  runs the reconcile + salvage path (§3, §6) for those teams' leases.
+  Rebalancing on scale-up/down moves shards by releasing + re-claiming.
+- **Routing.** Requests and executor QUIC connections for a team must
+  reach its owner. The shard map (`team → owner endpoint`, published in
+  the DB) drives this two ways, pick per deployment: (a) the load balancer
+  hashes/looks up on the team/workspace in the request, or (b) any replica
+  accepts the request, looks up the owner, and proxies or `307`-redirects
+  — cheap because team traffic is low-volume. On owner failure the
+  executor redials (load-balanced); the new owner has already claimed the
+  shard, so it adopts the connection and reconciles. The reconciler runs
+  **per owned shard** on the owning replica (not a global work queue).
+
+Net: any replica admits traffic (active-active), each team is single-
+writer (no contention), failover is "reclaim the dead owner's shards,"
+and the executor↔server channel needs no DB command relay — the owner is
+always both the connection holder and the actor.
+
+> Cross-team reads (e.g. "list the teams I belong to") are served from any
+> replica directly off the shared DB; only team-scoped *mutations* and
+> live session control route to the owner.
 
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness
-  node_id     TEXT PRIMARY KEY,
-  version     TEXT NOT NULL,            -- build/version (for upgrade coordination)
-  started_at  TEXT NOT NULL,
+  node_id      TEXT PRIMARY KEY,
+  version      TEXT NOT NULL,           -- build/version (for upgrade coordination)
+  endpoint     TEXT NOT NULL,           -- routable address for proxy/redirect
+  started_at   TEXT NOT NULL,
   heartbeat_at TEXT NOT NULL
 );
-CREATE TABLE commands (                 -- DB-backed dispatch to connection-owning replica
-  command_id  TEXT PRIMARY KEY,
-  lease_id    TEXT REFERENCES instance_leases(lease_id) ON DELETE CASCADE,
-  executor_id TEXT,
-  verb        TEXT NOT NULL,            -- launch|cancel|exec|drain|…
-  payload     TEXT,                     -- JSON
-  state       TEXT NOT NULL,            -- pending|claimed|done|failed
-  claimed_by  TEXT,                     -- node_id
-  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+CREATE TABLE shards (                   -- one row per team (or (team,workspace) if sub-sharded)
+  shard_id       TEXT PRIMARY KEY,      -- team_id (or team_id:workspace_id)
+  team_id        TEXT NOT NULL,
+  owner_node     TEXT REFERENCES server_nodes(node_id),  -- NULL = unowned/claimable
+  epoch          INTEGER NOT NULL DEFAULT 0,             -- fencing token, bumped on each claim
+  lease_deadline TEXT NOT NULL,                          -- owner must renew before this
+  updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
-CREATE TABLE executor_connections (
-  executor_id TEXT PRIMARY KEY,
-  owner_node  TEXT NOT NULL,
-  since       TEXT NOT NULL,
-  heartbeat_at TEXT NOT NULL
-);
+CREATE INDEX idx_shards_owner_deadline ON shards(owner_node, lease_deadline);
 ```
+
+`instance_leases` carries `team_id` (its shard key); a replica only acts
+on leases whose shard it currently owns, and stamps the owning shard
+`epoch` into each mutating action for the fence check. The per-lease
+`owner_node`/`fence` columns from §1 are therefore redundant under
+sharding — ownership and fencing live on the `shards` row — and may be
+dropped in favor of `team_id` + the shard epoch.
 
 ## 5. CloudVmSessionLauncher writes through the lease layer
 
@@ -290,8 +303,9 @@ reap**:
 - "Salvageable" is defined by the executor being **reachable / re-
   heartbeating within a grace window** (`salvage_window`, default e.g.
   90s — tunable, and longer during a coordinated upgrade). Within the
-  window the new process **re-adopts** the executor connection and the
-  lease; past it, the executor is presumed dead and the lease is reaped.
+  window the new owner (which has claimed the team's shard and bumped its
+  `epoch`) **re-adopts** the executor connection and the lease; past it,
+  the executor is presumed dead and the lease is reaped.
 - A coordinated upgrade publishes the new version in `server_nodes` and
   extends the salvage window for the drain interval so in-flight agent
   sessions ride through the restart untouched.
@@ -339,7 +353,7 @@ later work; durable leases + active-active HA come first.
 ## Cross-links
 
 - [State-Persistence.md](State-Persistence.md) — the schema home for the
-  lease/commands/server-node tables; session→instance binding is now
+  lease/shards/server-node tables; session→instance binding is now
   durable, not "volatile by design."
 - [Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) — the
   tagged `list` + `session_group_id` + exit-`47` reconcile contract this
