@@ -112,7 +112,22 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
+      # The `platform` workspace (required by `yarn install --immutable`, which the
+      # Electron build below runs) lives in an internal org submodule the default
+      # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token (repository
+      # access: all) so checkout can fetch the submodules.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -147,6 +162,14 @@ jobs:
 
       - name: Build lightweight agent-harbor-ai-tools .rpm package
         run: just bundle-ai-tools-rpm
+
+      # The unified agent-harbor package bundles the Electron GUI (browser-use /
+      # computer-use / desktop capabilities), so the Electron app must be built
+      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
+      # build-lightweight-packages.sh only *references* electron-app/release; it
+      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      - name: Build Electron Linux app (x64) for the unified agent-harbor package
+        run: just build-electron-linux-x64
 
       - name: Build lightweight agent-harbor .deb package
         run: just bundle-deb
@@ -530,9 +553,20 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
+      # `yarn install` needs the internal `platform` submodule workspace; mint a
+      # CI Token Provider app token so checkout can clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
         with:
-          submodules: false
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -596,9 +630,20 @@ jobs:
     runs-on: [self-hosted, nixos, aarch64]
 
     steps:
+      # `yarn install` needs the internal `platform` submodule workspace; mint a
+      # CI Token Provider app token so checkout can clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
         with:
-          submodules: false
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -700,7 +745,21 @@ jobs:
       packages: write
 
     steps:
+      # The WebUI build runs `yarn install`, which needs the internal `platform`
+      # submodule workspace; mint a CI Token Provider app token so checkout can
+      # clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -787,7 +846,21 @@ jobs:
       packages: write
 
     steps:
+      # The WebUI build runs `yarn install`, which needs the internal `platform`
+      # submodule workspace; mint a CI Token Provider app token so checkout can
+      # clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -896,7 +969,20 @@ jobs:
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
     steps:
+      # `yarn install` needs the internal `platform` submodule workspace; mint a
+      # CI Token Provider app token so checkout can clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -1410,7 +1496,20 @@ jobs:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
 
     steps:
+      # `yarn install` needs the internal `platform` submodule workspace; mint a
+      # CI Token Provider app token so checkout can clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Cache Windows DIY toolchain
         uses: actions/cache@v4

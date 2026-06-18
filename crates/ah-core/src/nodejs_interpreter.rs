@@ -286,12 +286,19 @@ fn electron_binary_candidates() -> Vec<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn electron_binary_candidates() -> Vec<PathBuf> {
+    // Package install: the Electron app ships inside the activated runtime
+    // payload, reached via the activation store's stable `current` pointer (see
+    // packaging/nfpm/agent-harbor.yaml + agent-harbor-launcher). This is the path
+    // the .desktop entry launches and the one real installs expose. Honor
+    // AH_ACTIVATION_STORE the same way the launcher does (default /var/lib/agent-harbor).
+    let activation_store = std::env::var("AH_ACTIVATION_STORE")
+        .unwrap_or_else(|_| "/var/lib/agent-harbor".to_string());
     let mut candidates = vec![
-        // System-wide installation (package manager)
+        PathBuf::from(&activation_store)
+            .join("current/opt/agent-harbor/electron/agent-harbor-gui"),
+        // Legacy/alternative system locations (kept as fallbacks)
         PathBuf::from("/usr/lib/agent-harbor/agent-harbor"),
-        // Alternative system location
         PathBuf::from("/usr/share/agent-harbor/agent-harbor"),
-        // Opt installation
         PathBuf::from("/opt/agent-harbor/agent-harbor"),
     ];
 

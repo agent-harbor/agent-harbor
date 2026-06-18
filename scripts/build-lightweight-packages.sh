@@ -214,8 +214,24 @@ build_package() {
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
   # M3: ah-lib standard library directory
   local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
-  # M2: Electron app and desktop entry directories
-  local ELECTRON_DIR="${PROJECT_ROOT}/electron-app/release"
+  # M2: Electron app and desktop entry directories.
+  # Bundle ONLY the unpacked app for THIS architecture — never the whole
+  # electron-app/release/ tree, which also contains the *other* arch's unpacked
+  # app plus the nested AppImage/.deb/.rpm installers (~4x the size, and shipping
+  # installers inside a package is nonsensical). electron-builder writes to
+  # electron-app/release/<app-version>/{linux-unpacked,linux-arm64-unpacked}.
+  local ELECTRON_DIR _electron_unpacked
+  case "${arch}" in
+  arm64 | aarch64) _electron_unpacked="linux-arm64-unpacked" ;;
+  *) _electron_unpacked="linux-unpacked" ;;
+  esac
+  ELECTRON_DIR=$(find "${PROJECT_ROOT}/electron-app/release" -mindepth 2 -maxdepth 2 \
+    -type d -name "${_electron_unpacked}" 2>/dev/null | sort | tail -1)
+  if [[ -z "${ELECTRON_DIR}" ]]; then
+    # Fallback (e.g. electron not built): point at the release root so nfpm emits
+    # a clear missing-source error rather than silently expanding to an empty var.
+    ELECTRON_DIR="${PROJECT_ROOT}/electron-app/release"
+  fi
   local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
 
   # nfpm only expands env vars at top level, not in contents[].src paths.
