@@ -331,6 +331,13 @@
       all accounts → compare resource creation times vs restored DB horizon
       → reconstruct provable leases → operator approval for the unknown set →
       resume reaping only after reconciliation completes.
+    - [ ] **Local multi-node cell harness** (NixOS-in-Incus, extending SC15):
+      HA Postgres pair + PgBouncer, N API/auth + gateway replicas, ops/command/
+      reconciler workers, executors running real sessions, and `tests/mock-cloud/`
+      substrate mocks — the deployment the fault-injection gates run against.
+      Deterministic fault injectors: `kill -9`, nftables partition, Postgres
+      failover/PITR, clock-step, connection-budget saturation, mixed-schema
+      rolling upgrade. (See Durable-Execution-State-and-HA.md §9.)
     - [ ] **CI status gate**: a check that fails the build when a milestone's
       `status: completed` has any linked verification test that is not
       passing (status is evidence-derived, not a hand-set label).

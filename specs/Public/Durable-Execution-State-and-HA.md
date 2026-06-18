@@ -795,6 +795,44 @@ not part of this repository**; their design, milestones, and commercial
 positioning are maintained separately and are out of scope here.
 Contributions to the core are accepted under the project CLA.
 
+## 9. How the gates run — local multi-node cell harness
+
+The fault-injection and cross-tenant gates are not thought experiments; they
+run against a **real local deployment of a cell on a network of Incus
+containers** on one Linux host (the same NixOS-in-Incus approach as
+[SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md), scaled to the HA topology).
+The harness brings up, as separate Incus nodes on a private bridge:
+
+- an **HA Postgres** pair (primary + standby) behind PgBouncer;
+- **N stateless API/auth replicas** + **executor-gateway** replicas;
+- **operations / command / reconciler** workers;
+- **executors** running real agent sessions (VM/microVM or devcontainer);
+- **cloud-substrate mocks** (`tests/mock-cloud/`: Moto + wiremock) so
+  provider create/delete/list/idempotency-token behavior is exercised without
+  a real cloud bill.
+
+Faults are injected deterministically against this topology, which is what
+makes each gate a *demonstrated* property rather than a claim:
+
+- **process death** — `kill -9` a shard worker / gateway before and after a
+  provider create;
+- **network partition** — `nftables`/`iptables` rules isolate a node from
+  Postgres or from a peer;
+- **DB failover + PITR** — promote the standby mid-flight; restore to an
+  earlier point while mocked cloud resources still "run";
+- **clock skew** — step a node's clock to prove DB-time leasing;
+- **saturation** — drive the connection budget to prove admission sheds
+  before exhaustion;
+- **rolling upgrade** — run old + new schema replicas concurrently.
+
+The same Incus topology, brought up in **hosted mode**, is the substrate for
+the **adversarial-agent penetration tests**: agents are tasked from the
+security-review specs to find and *confirm* cross-tenant, RLS, admin-plane,
+billing, and executor-isolation vulnerabilities with reproductions (the
+commercial side of this is planned in the platform repo). The cross-tenant
+attack matrix (`cross_tenant_attack_matrix`) and the per-gate `nixos_test_*`
+cases in the milestones all execute here.
+
 ## Cross-links
 
 - [State-Persistence.md](State-Persistence.md) — the schema home for the
