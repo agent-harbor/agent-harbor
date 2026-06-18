@@ -13,8 +13,12 @@ use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 use tokio::fs;
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tracing::{debug, error, info, warn};
 
@@ -39,6 +43,79 @@ fn normalize_model_id_for_launch(model_id: &str) -> &str {
     }
 
     normalized
+}
+
+async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
+    let prompt_dir = home_dir.join(".codex").join("agent-harbor-prompts");
+    tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Codex prompt directory {:?}: {}",
+            prompt_dir, e
+        ))
+    })?;
+
+    let prompt_file = prompt_dir.join(format!("{}.prompt", uuid::Uuid::new_v4()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(&prompt_file).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create Codex prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+    file.write_all(prompt.as_bytes()).await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to write Codex prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+    file.flush().await.map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to flush Codex prompt file {:?}: {}",
+            prompt_file, e
+        ))
+    })?;
+
+    Ok(prompt_file)
+}
+
+fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
+    let program = original.as_std().get_program().to_os_string();
+    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+    let envs: Vec<(OsString, Option<OsString>)> = original
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+        .collect();
+
+    let mut wrapped = Command::new("sh");
+    if let Some(current_dir) = current_dir {
+        wrapped.current_dir(current_dir);
+    }
+    for (key, value) in envs {
+        if let Some(value) = value {
+            wrapped.env(key, value);
+        } else {
+            wrapped.env_remove(key);
+        }
+    }
+
+    wrapped
+        .arg("-c")
+        .arg(
+            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+        )
+        .arg("ah-codex-stdin-prompt")
+        .arg(prompt_file)
+        .arg(program)
+        .args(args);
+    wrapped
 }
 
 /// Credential paths for Codex CLI and codex-acp.
@@ -757,13 +834,10 @@ impl AgentExecutor for CodexAgent {
         &self,
         config: AgentLaunchConfig,
     ) -> AgentResult<tokio::process::Command> {
+        let prompt_bytes = config.prompt.as_ref().map(|prompt| prompt.len()).unwrap_or(0);
         info!(
-            "Preparing Codex CLI launch with prompt: {:?}",
-            config
-                .prompt
-                .as_ref()
-                .map(|p| p.chars().take(50).collect::<String>())
-                .unwrap_or_else(|| "None".to_string())
+            prompt_present = prompt_bytes > 0,
+            prompt_bytes, "Preparing Codex CLI launch"
         );
 
         let using_custom_home = std::env::var("HOME")
@@ -958,19 +1032,18 @@ impl AgentExecutor for CodexAgent {
             }
         }
 
-        // Configure stdio for piped I/O
-        use std::process::Stdio;
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        // Add the prompt as argument if provided
+        let mut prompt_file = None;
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
-                if prompt.starts_with('-') {
-                    cmd.arg("--");
+                if needs_exec {
+                    prompt_file = Some(write_prompt_stdin_file(&config.home_dir, prompt).await?);
+                    cmd.arg("-");
+                } else {
+                    if prompt.starts_with('-') {
+                        cmd.arg("--");
+                    }
+                    cmd.arg(prompt);
                 }
-                cmd.arg(prompt);
             }
         }
 
@@ -995,6 +1068,16 @@ impl AgentExecutor for CodexAgent {
                 skill.name, skill_path
             );
         }
+
+        if let Some(prompt_file) = prompt_file {
+            cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
+        }
+
+        // Configure stdio for piped I/O
+        use std::process::Stdio;
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
 
         debug!("Codex CLI command prepared successfully");
         Ok(cmd)
@@ -1617,7 +1700,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_launch_separates_dash_prefixed_prompt_from_options() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_uses_stdin_file_for_exec_prompt() {
         use tempfile::TempDir;
 
         let agent = CodexAgent {
@@ -1636,17 +1720,155 @@ mod tests {
             .prompt(prompt);
 
         let cmd = agent.prepare_launch(config).await.unwrap();
+        assert_eq!(
+            cmd.as_std().get_program().to_string_lossy(),
+            "sh",
+            "non-interactive prompt launches should use the stdin wrapper"
+        );
         let args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let prompt_idx = args
-            .iter()
-            .position(|arg| arg == prompt)
-            .expect("prompt should be passed as a single argument");
+        assert!(
+            !args.iter().any(|arg| arg == prompt),
+            "prompt body must not appear in argv: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "exec"),
+            "wrapped Codex argv should preserve exec mode: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "-"),
+            "wrapped Codex argv should ask codex exec to read stdin: {args:?}"
+        );
+
+        let prompt_file = args
+            .get(3)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("prompt file argument missing from wrapper argv: {args:?}"));
         assert_eq!(
-            args.get(prompt_idx.wrapping_sub(1)).map(String::as_str),
-            Some("--"),
-            "dash-prefixed prompts must be separated from Codex options: {args:?}"
+            std::fs::read_to_string(&prompt_file).expect("prompt file should be readable"),
+            prompt
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&prompt_file)
+                .expect("prompt file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "prompt file should be owner-only");
+        }
+    }
+
+    /// Regression: the stdin wrapper should delete the temporary prompt file
+    /// after Codex consumes it, avoiding durable prompt residue in the isolated
+    /// home directory.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
+        use tempfile::TempDir;
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let prompt = "sensitive codex review context\n";
+        let prompt_file = write_prompt_stdin_file(temp_home.path(), prompt).await.unwrap();
+        let captured_prompt = temp_work.path().join("captured-prompt.txt");
+
+        let mut original = Command::new("sh");
+        original
+            .current_dir(temp_work.path())
+            .arg("-c")
+            .arg(r#"cat > "$1""#)
+            .arg("capture-stdin")
+            .arg(&captured_prompt);
+
+        let mut wrapped = wrap_command_with_prompt_stdin(original, &prompt_file);
+        let status = wrapped.status().await.unwrap();
+
+        assert!(status.success(), "wrapper command failed: {status:?}");
+        assert_eq!(
+            tokio::fs::read_to_string(&captured_prompt).await.unwrap(),
+            prompt
+        );
+        assert!(
+            !prompt_file.exists(),
+            "prompt file should be removed after the wrapped command exits"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_prepare_launch_does_not_log_prompt_content() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tempfile::TempDir;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedLog(Arc<Mutex<Vec<u8>>>);
+
+        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl<'a> MakeWriter<'a> for SharedLog {
+            type Writer = SharedLogWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedLogWriter(Arc::clone(&self.0))
+            }
+        }
+
+        impl io::Write for SharedLogWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = SharedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(logs.clone())
+            .without_time()
+            .finish();
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let sensitive_prompt =
+            "sk-proj-CODEXSECRET customer-private-context should never enter logs";
+
+        agent
+            .prepare_launch(
+                AgentLaunchConfig::new(temp_home.path())
+                    .working_dir(temp_work.path())
+                    .api_key("test-key")
+                    .copy_credentials(false)
+                    .interactive(false)
+                    .prompt(sensitive_prompt),
+            )
+            .await
+            .unwrap();
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !output.contains("sk-proj-CODEXSECRET"),
+            "Codex launch logs must not expose secret-looking prompt content: {output}"
+        );
+        assert!(
+            !output.contains("customer-private-context"),
+            "Codex launch logs must not expose private prompt content: {output}"
+        );
+        assert!(
+            output.contains("prompt_present=true"),
+            "Codex launch logs should retain non-sensitive prompt metadata: {output}"
         );
     }
 
