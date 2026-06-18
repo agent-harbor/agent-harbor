@@ -22,7 +22,15 @@
   Sequencing principle: each milestone is independently shippable and
   leaves the tree green. Durability (M1–M3) precedes HA (M4–M5); the
   cloud launcher (M2) and upgrade integration (M6) build on the lease
-  layer; placement/warm-pool (M7) is explicitly deferred.
+  layer; placement/warm-pool (M7) and the cell-based topology (M9) are
+  explicitly deferred.
+
+  Status-reporting principle (release gate, from review): a milestone's
+  =status= is *evidence-derived*, not a hand-set label. "completed" requires
+  its verification tests to be passing in CI; a deliverable whose tests are
+  =not_started= is at most =in_progress=, never =completed=. CI cross-checks
+  the =status= field against the linked test results and fails the build on a
+  "completed-but-tests-not-started" mismatch (see M8).
 
 * Milestones
   :PROPERTIES:
@@ -115,9 +123,14 @@
    from calling the cloud after reassignment.
 
 *** Deliverables
-    - [ ] `server_nodes` registry; `shards` table (per team) + leaderless
-      claim via `SELECT … FOR UPDATE SKIP LOCKED` (bump `epoch`, set owner,
-      renew deadline); failover reclaims a dead owner's shards.
+    - [ ] `server_nodes` registry; `shards` table keyed by the **splittable**
+      `org_id:shard_kind:partition_id` (not raw team id) + leaderless claim
+      via `SELECT … FOR UPDATE SKIP LOCKED` (bump `epoch`, set owner, renew
+      deadline); failover reclaims a dead owner's shards. Every org starts at
+      one partition; routing/schema never assume one-partition-per-org.
+    - [ ] **Lease deadlines in database time** (`transaction_timestamp()`),
+      compared on the DB; renewal is a conditional update fenced on
+      `owner_node` + `epoch`. No host-clock comparisons.
     - [ ] `operations` outbox: every substrate mutation is written in the
       same txn as its lease/state change with the shard epoch + a
       provider-native idempotency token derived from `operation_id`.
@@ -125,6 +138,11 @@
       current; uses the stable provider token (AWS ClientToken / GCP
       requestId / …); ambiguous timeout → `uncertain`, resolved by
       reconcile, never a blind re-create.
+    - [ ] **Adapter idempotency-capability descriptor**: each adapter
+      advertises native-token support + retention, deterministic naming,
+      lookup-by-tag, and safe-retry-after-timeout; weak/absent native
+      idempotency forces deterministic-name + durable-tag + inventory +
+      quarantine instead of blind retry.
     - [ ] Executor-side epoch rejection: RPCs carry `{team_id, shard_epoch,
       operation_id}`; the executor rejects an epoch below the highest seen.
 
@@ -139,6 +157,12 @@
       description: a buffered RPC from an old owner is rejected at the executor on epoch check.
     - test_name: dead_owner_shards_reclaimed
       description: a stopped owner's shards become claimable; a peer reconciles that team's leases.
+    - test_name: shard_split_cutover_fences_old_epoch
+      description: splitting a hot org's shard quiesces the old owner at epoch e and starts partition owners at e+1; an operation carrying epoch ≤ e is fenced as a stale-owner op.
+    - test_name: lease_expiry_uses_db_time_not_host_clock
+      description: skewing a replica's host clock does not cause premature failover or split ownership; expiry is decided by transaction_timestamp().
+    - test_name: weak_idempotency_adapter_uses_deterministic_name
+      description: an adapter advertising no native idempotency token provisions via deterministic name + tag + inventory lookup, and a retry adopts the existing resource rather than creating a second.
 
 ** M5: Executor gateways + durable command queue (multi-team executors)
    :PROPERTIES:
@@ -154,12 +178,21 @@
     - [ ] `executor_gateways` table (own connection by `executor_id`,
       epoch + lease + failover); QUIC routes to a gateway by executor id
       (not team — team may be invisible at handshake).
-    - [ ] `commands` queue: team actor enqueues (idempotent on
-      `command_id`, carrying shard epoch); the connection-owning gateway
-      consumes (`FOR UPDATE SKIP LOCKED`), dispatches over QUIC, records
-      result; redelivery after failover is safe.
-    - [ ] Team request routing to the team owner (LB hash or proxy/`307`);
-      cross-team reads from any replica.
+    - [ ] `commands` work queue with the full delivery contract:
+      `claim_owner`/`claim_deadline` (DB-time), `attempt_count`,
+      `next_attempt_at`, `priority`, `expires_at`, `result`, `error_class`,
+      `completed_at`; per-executor ordering; cancellation-vs-delivery rules;
+      gateway-death reclaim; poison/dead-letter with alert; backpressure
+      while an executor is disconnected; defined retention of dedupe records.
+    - [ ] **Executor persists dedupe state + highest-accepted `shard_epoch`
+      across process restarts**; for non-idempotent `exec` commands,
+      `command_id` identifies a durable result (redelivery returns the stored
+      result, never re-runs the command).
+    - [ ] **Internal owner routing** (no correctness dependency on sticky
+      sessions or client `307`s): any replica authenticates/authorizes,
+      looks up owner+epoch, proxies over authenticated internal RPC, and
+      retries once on a stale-owner response. Sticky hashing is an
+      optimization only; SSE/WebSocket resume from durable event cursors.
 
 *** Verification
     - test_name: one_executor_serves_multiple_teams
@@ -169,7 +202,15 @@
     - test_name: command_redelivery_idempotent_after_gateway_failover
       description: a claimed-but-unfinished command re-run after gateway failover does not double-execute.
     - test_name: team_mutation_routes_to_owner
-      description: a team-scoped mutation sent to a non-owner replica is proxied/redirected to the owner.
+      description: a team-scoped mutation sent to a non-owner replica is proxied to the owner over internal RPC (not a client redirect) and a stale-owner response triggers exactly one ownership refresh + retry.
+    - test_name: executor_restart_preserves_dedupe_and_epoch
+      description: an executor restarts and is then handed a stale buffered command; the persisted highest-epoch + dedupe state reject/return-cached it rather than re-executing.
+    - test_name: non_idempotent_exec_redelivery_returns_stored_result
+      description: redelivering a completed non-idempotent exec command returns its stored result and does not run the shell command twice.
+    - test_name: command_dead_letters_after_exhausted_attempts
+      description: a poison command exhausts attempts and lands in dead_letter with an alert instead of looping forever.
+    - test_name: sse_resumes_from_durable_cursor_on_any_replica
+      description: an SSE/WebSocket consumer reconnecting to a different replica resumes from its durable event cursor with no gap or duplication; stickiness is not required.
     - test_name: nixos_test_sharded_two_replicas_failover
       description: two replicas + shared Postgres behind a balancer; a team's sessions launch/run/teardown; kill the owner mid-session; a peer reclaims the shard, the executor reconnects, no leak, no double-action.
 
@@ -224,19 +265,102 @@
 
 *** Deliverables
     - [ ] Multi-AZ Postgres + automated failover; PITR + rehearsed restore;
-      documented RPO/RTO; connection-admission limits; rolling-upgrade
-      migration compatibility (old + new replicas concurrent).
+      documented RPO/RTO; rolling-upgrade migration compatibility (old + new
+      replicas concurrent) with non-blocking migration locks.
+    - [ ] **Admission control before saturation**: per-workload connection
+      budgets (ops worker / command poller / reconciler / request handlers),
+      load shedding tied to DB-saturation SLOs, bounded queue polling,
+      heartbeat jitter + batching, query-timeout classes, per-tenant
+      concurrency + queue quotas.
+    - [ ] **Keep transient health off the OLTP hot path**: executor
+      heartbeats/live events held in gateway memory, minimum durable state
+      checkpointed periodically, bulk session events to partitioned append
+      storage — not synchronous writes to the primary.
     - [ ] Read routing policy: strong/primary reads for authz, membership,
       shard ownership, lease/operation state, read-after-write; replicas
       only for stale-tolerant history/analytics; time-partition session/
       usage/audit append tables.
+    - [ ] **Operational restore runbook**: quarantine-only mode → inventory
+      all accounts → compare resource creation times vs restored DB horizon
+      → reconstruct provable leases → operator approval for the unknown set →
+      resume reaping only after reconciliation completes.
+    - [ ] **CI status gate**: a check that fails the build when a milestone's
+      `status: completed` has any linked verification test that is not
+      passing (status is evidence-derived, not a hand-set label).
 
 *** Verification
     - test_name: owner_dies_before_and_after_provider_create
       description: kill the owner immediately before and immediately after a successful provider create; reconcile leaves exactly one tracked instance, no leak, no orphan.
+    - test_name: gateway_dies_midcommand
+      description: kill the executor gateway mid-command; a peer adopts the connection, claims expire, the command is redelivered without double-execution.
+    - test_name: network_partition_split_owner
+      description: partition a shard owner from Postgres; its lease expires (DB time), a peer claims, and the partitioned ex-owner's later operations are fenced by epoch + provider idempotency.
     - test_name: db_failover_midflight
       description: trigger Postgres failover during active provisioning; in-flight ops resume from the operations ledger; no double-act, no leak.
     - test_name: db_restore_with_live_cloud_resources
-      description: restore the DB to an earlier point while tagged cloud resources still run; the reconciler quarantines unknown resources (does not delete) and alerts.
+      description: restore the DB to an earlier point while tagged cloud resources still run; the reconciler quarantines unknown resources (does not delete), runs the restore runbook, and alerts.
     - test_name: rolling_upgrade_mixed_schema_replicas
       description: a rolling upgrade with old + new replicas concurrent serves traffic and migrations without lease/operation corruption.
+    - test_name: admission_control_sheds_before_db_exhaustion
+      description: under synthetic overload the control plane sheds/queues new work before the primary's connection budget is exhausted; existing sessions and cost-reducing ops keep working.
+    - test_name: ci_rejects_completed_with_failing_tests
+      description: a milestone marked completed whose linked test is not passing fails the status-gate CI check.
+
+** M9: Cell-based topology (deferred)
+   :PROPERTIES:
+   :status: deferred
+   :END:
+
+   The single-cell HA design (M1–M8) is the first production trade-off, not
+   the terminal architecture. The deferred evolution wraps the whole control
+   plane in a regional **cell** and assigns each org a home cell, rather than
+   scaling one global Postgres indefinitely. Chosen now only so the shard
+   key, routing, and migration design do not need an API-contract change
+   later.
+
+*** Deliverables
+    - [ ] Global edge: org→cell directory + identity discovery; route an org
+      to its home cell.
+    - [ ] Per-cell control plane reuses M1–M8 unchanged (splittable shards,
+      gateways, operations/commands, leases, reconciliation, forced RLS,
+      partitioned append data).
+    - [ ] Asynchronous cross-cell aggregation for billing/analytics/fleet
+      capacity; warm-region DR preferred over cross-region writes per org.
+    - [ ] Cell-to-cell org move via the durable migration machinery
+      (generalizes the hosted→on-prem export/import path).
+
+*** Verification
+    - test_name: org_routed_to_home_cell
+      description: requests for an org are routed to its home cell; a different org in another cell is unaffected.
+    - test_name: org_moves_between_cells_via_migration
+      description: an org is migrated cell-to-cell with sessions/leases/recordings intact and no leaked instances on either side.
+
+** M10: Multi-tenant executor isolation posture (advisory + defaults)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Per product direction, the open software preserves the operator's freedom
+   to configure executor sharing; it does **not** force a hard boundary.
+   This milestone makes the *risks explicit* and ships *conservative
+   defaults*, leaving stronger non-negotiable policies to managed/hosted
+   deployments.
+
+*** Deliverables
+    - [ ] Conservative default for mutually-untrusted tenants sharing
+      capacity: fresh VM/microVM per session; no writable caches, home dirs,
+      agent config, process/IPC namespaces, or credential files persisting
+      across tenants; per-session credentials delivered post-placement and
+      destroyed at teardown.
+    - [ ] Operator opt-in to relax (e.g. shared bare executor for trusted
+      same-org work) gated behind an explicit, clearly-warned setting.
+    - [ ] Always-on labeling: tenant-labelled, encrypted local disks/
+      snapshots; per-session egress policy; documented risk of co-tenancy.
+
+*** Verification
+    - test_name: default_untrusted_tenants_get_per_session_microvm
+      description: with default settings, two mutually-untrusted tenants never share a bare executor OS; each session gets a fresh isolated boundary.
+    - test_name: relaxed_sharing_requires_explicit_optin_and_warns
+      description: enabling cross-tenant bare-executor sharing requires the explicit setting and emits the documented co-tenancy warning; it is never the silent default.
+    - test_name: no_tenant_state_persists_across_sessions
+      description: caches, home dirs, credentials, and namespaces from one tenant's session are absent in the next tenant's session on the same host.
