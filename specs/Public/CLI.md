@@ -6005,14 +6005,18 @@ OPTIONS
                            reviewers pass. `manual` keeps the current checkout
                            unchanged and prints the merge command for
                            `ah-review/<run-id>` (default). `on-pass`
-                           automatically merges the successful coordinator
-                           branch back into the invoking branch. `on-pass`
-                           requires an isolated reviewer working copy.
+                           automatically merges a produced coordinator branch
+                           back into the invoking branch. Clean reviews with
+                           no reviewer branches are a successful no-op.
+                           `on-pass` requires an isolated reviewer working
+                           copy.
   --push-policy <POLICY>  What to do after a successful automatic review merge.
                            `never` does not push (default). `on-pass` pushes
                            the invoking branch after `--merge-policy on-pass`
-                           lands the coordinator branch, and requires the
+                           lands a coordinator branch, and requires the
                            invoking branch to have an upstream configured.
+                           Clean reviews with no reviewer branches do not
+                           push.
   --multiplexer <TYPE>    Multiplexer for concurrent panes: auto, tmux, zellij,
                            screen, or ah. When omitted for concurrent review,
                            ah auto-detects the active multiplexer environment

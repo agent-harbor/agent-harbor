@@ -342,18 +342,19 @@ pub struct ReviewCommonArgs {
     ///
     /// `manual` keeps the current behavior: `ah review` creates
     /// `ah-review/<run-id>` and prints the merge command for the caller.
-    /// `on-pass` automatically merges that coordinator branch into the
-    /// invoking branch after reviewer verification succeeds. Automatic merging
-    /// requires an isolated reviewer working copy so there is a coordinator
-    /// branch to land.
+    /// `on-pass` automatically merges a produced coordinator branch into the
+    /// invoking branch after reviewer verification succeeds. If reviewers
+    /// produce no branches, automatic merging is a successful no-op. Automatic
+    /// merging requires an isolated reviewer working copy.
     #[arg(long = "merge-policy", value_enum, default_value_t = ReviewMergePolicy::Manual)]
     pub merge_policy: ReviewMergePolicy,
 
     /// What to do after a successful automatic review merge.
     ///
     /// `on-pass` pushes the invoking branch after `--merge-policy on-pass`
-    /// lands the coordinator branch. It requires the invoking branch to have
-    /// an upstream configured.
+    /// lands a coordinator branch. Clean reviews with no reviewer branches do
+    /// not push. Pushes require the invoking branch to have an upstream
+    /// configured.
     #[arg(long = "push-policy", value_enum, default_value_t = ReviewPushPolicy::Never)]
     pub push_policy: ReviewPushPolicy,
 
@@ -1184,15 +1185,17 @@ fn dynamic_prompt_context(
         ),
         ReviewMergePolicy::OnPass => context.push_str(
             "After every reviewer passes, the coordinator will automatically merge the \
-             successful review coordinator branch into the invoking branch. Keep fixes \
-             focused, committed, and ready for mechanical merge. Do not push changes yourself.\n",
+             successful review coordinator branch into the invoking branch when reviewers \
+             produce fixes. Clean reviews with no reviewer branches are a successful no-op. \
+             Keep fixes focused, committed, and ready for mechanical merge. Do not push \
+             changes yourself.\n",
         ),
     }
     if common.push_policy == ReviewPushPolicy::OnPass {
         context.push_str(
-            "After the automatic merge succeeds, the coordinator will push the invoking branch. \
-             Reviewer commits therefore must not contain secrets, machine-local paths, or \
-             unrelated work.\n",
+            "After the automatic merge lands a coordinator branch, the coordinator will push \
+             the invoking branch. Clean reviews with no reviewer branches do not push. Reviewer \
+             commits therefore must not contain secrets, machine-local paths, or unrelated work.\n",
         );
     }
 
@@ -3602,9 +3605,7 @@ async fn apply_review_completion_policy(
     })?;
     let ReviewMergeOutcome::Success { branch, .. } = outcome else {
         if matches!(outcome, ReviewMergeOutcome::NothingToMerge) {
-            anyhow::bail!(
-                "cannot auto-merge review result because no coordinator branch was produced"
-            );
+            println!("Auto-merge policy: no reviewer branches were produced; nothing to land.");
         }
         return Ok(());
     };
@@ -5179,7 +5180,7 @@ mod tests {
         };
 
         let err = validate_review_completion_policy(&args, execution)
-            .expect_err("auto merge without coordinator branch must be rejected");
+            .expect_err("auto merge in an in-place review must be rejected");
         let message = format!("{err:#}");
         assert!(
             message.contains("--merge-policy on-pass requires an isolated reviewer working copy"),
@@ -7798,27 +7799,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_merge_policy_rejects_missing_coordinator_branch() {
+    async fn auto_merge_policy_treats_no_reviewer_branches_as_noop() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
         let _base = init_one_commit_repo(&repo);
+        run_git_sync(&repo, &["switch", "-C", "feature/clean-review"]);
         let original_head = capture_original_head(&repo);
         let merge_result = Ok(ReviewMergeOutcome::NothingToMerge);
 
-        let err = apply_review_completion_policy(
+        apply_review_completion_policy(
             &repo,
             &merge_result,
             original_head.as_ref(),
             ReviewMergePolicy::OnPass,
-            ReviewPushPolicy::Never,
+            ReviewPushPolicy::OnPass,
         )
         .await
-        .expect_err("auto-merge should not silently pass without a coordinator branch");
-        let message = format!("{err:#}");
-        assert!(
-            message.contains("no coordinator branch was produced"),
-            "error should explain missing coordinator branch: {message}"
-        );
+        .expect("clean review with no reviewer branches should be a successful no-op");
+
+        let current = current_branch_name(&repo).expect("current branch");
+        assert_eq!(current, "feature/clean-review");
     }
 
     #[tokio::test]

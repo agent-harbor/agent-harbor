@@ -103,10 +103,11 @@ See [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) for full
 Standalone `ah review` defaults to `--merge-policy manual --push-policy never`.
 That creates a coordinator branch and leaves the final landing decision to the
 caller. `--merge-policy on-pass` tells the coordinator to merge a successful
-coordinator branch into the invoking branch after reviewer verification, and
-`--push-policy on-pass` additionally pushes that invoking branch after the
-automatic merge succeeds. These are coordinator policies; reviewers must not
-push from their own workspaces.
+coordinator branch into the invoking branch after reviewer verification when
+reviewers produce fixes. Clean reviews with no reviewer branches are successful
+no-ops and do not push. `--push-policy on-pass` additionally pushes that
+invoking branch after the automatic merge succeeds. These are coordinator
+policies; reviewers must not push from their own workspaces.
 
 ## Repository-Specific Review Agents
 

@@ -1929,14 +1929,15 @@ operator policy:
   `ah-review/<run-id>` for the caller to merge. This is the default for
   standalone review because it preserves the historical inspect-before-landing
   behavior.
-- `--merge-policy on-pass` automatically merges the successful coordinator
-  branch into the invoking branch after reviewer verification passes. It is
-  valid only for isolated reviewer working copies that produce task branches.
+- `--merge-policy on-pass` automatically merges a produced coordinator branch
+  into the invoking branch after reviewer verification passes. Clean reviews
+  with no reviewer branches are a successful no-op. The policy is valid only
+  for isolated reviewer working copies.
 - `--push-policy never` never pushes review-produced changes. This is the
   default.
 - `--push-policy on-pass` pushes the invoking branch only after
-  `--merge-policy on-pass` has landed the coordinator branch and the branch has
-  a configured upstream.
+  `--merge-policy on-pass` has landed a coordinator branch and the branch has a
+  configured upstream. Clean reviews with no reviewer branches do not push.
 
 These policies are coordinator-owned. Review agents receive the selected policy
 in their prompt context so they understand the landing path, but they must not
