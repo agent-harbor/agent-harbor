@@ -175,25 +175,12 @@ async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentRes
         }
     }
 
-    fs::write(&credentials_path, json_str).await.map_err(|e| {
+    write_owner_only_file(&credentials_path, json_str).await.map_err(|e| {
         AgentError::CredentialCopyFailed(format!(
             "Failed to materialize Claude Keychain credentials at {:?}: {}",
             credentials_path, e
         ))
     })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) =
-            std::fs::set_permissions(&credentials_path, std::fs::Permissions::from_mode(0o600))
-        {
-            warn!(
-                "Failed to restrict Claude credential permissions at {:?}: {}",
-                credentials_path, e
-            );
-        }
-    }
 
     Ok(true)
 }
@@ -219,6 +206,38 @@ fn launch_env_truthy_or_default(config: &AgentLaunchConfig, key: &str, default: 
         value.to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
     )
+}
+
+async fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        match tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path).await?;
+    file.write_all(contents.as_ref()).await?;
+    file.flush().await?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+
+    Ok(())
 }
 
 async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<Option<String>> {
@@ -276,7 +295,7 @@ async fn install_dynamic_claude_auth_helper(
     let helper_path = claude_dir.join(AGENT_HARBOR_CLAUDE_AUTH_HELPER);
     let settings_path = claude_dir.join("settings.json");
 
-    tokio::fs::write(&token_file, format!("{}\n", token.trim()))
+    write_owner_only_file(&token_file, format!("{}\n", token.trim()))
         .await
         .map_err(|e| {
             AgentError::CredentialCopyFailed(format!(
@@ -300,14 +319,6 @@ async fn install_dynamic_claude_auth_helper(
     {
         use std::os::unix::fs::PermissionsExt;
 
-        tokio::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|e| {
-                AgentError::CredentialCopyFailed(format!(
-                    "Failed to restrict Claude dynamic credential token file {:?}: {}",
-                    token_file, e
-                ))
-            })?;
         tokio::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o700))
             .await
             .map_err(|e| {
@@ -454,7 +465,7 @@ async fn promote_session_credentials_to_real_home(session_home: &Path, real_home
             }
         }
 
-        match tokio::fs::write(&real_path, &content).await {
+        match write_owner_only_file(&real_path, &content).await {
             Ok(()) => {
                 info!(
                     "Promoted Claude credentials from session HOME to real HOME ({:?})",
@@ -862,7 +873,7 @@ async fn refresh_oauth_token_if_expired_at(
     // 5. Write back.
     let json = serde_json::to_string(&updated)
         .map_err(|e| format!("Failed to serialize refreshed credentials: {}", e))?;
-    tokio::fs::write(credential_path, &json).await.map_err(|e| {
+    write_owner_only_file(credential_path, &json).await.map_err(|e| {
         format!(
             "Failed to write refreshed credentials to {:?}: {}",
             credential_path, e
@@ -1133,7 +1144,7 @@ impl ClaudeAgent {
             AgentError::ConfigCreationFailed(format!("Failed to serialize config: {}", e))
         })?;
 
-        tokio::fs::write(&config_path, config_json).await.map_err(|e| {
+        write_owner_only_file(&config_path, config_json).await.map_err(|e| {
             AgentError::ConfigCreationFailed(format!("Failed to write .claude.json: {}", e))
         })?;
 
@@ -1941,6 +1952,13 @@ mod tests {
     use ah_domain_types::AgentOutputConfig;
 
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[cfg(unix)]
+    fn mode_bits(path: &Path) -> u32 {
+        std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
 
     /// Verifies version parsing from "claude version X.Y.Z" format.
     #[test]
@@ -2426,6 +2444,49 @@ mod tests {
         assert!(
             output.contains("prompt_present=true"),
             "Claude launch logs should retain non-sensitive prompt metadata: {output}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    #[serial_test::serial(env)]
+    async fn test_onboarding_config_with_api_key_is_owner_only() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _api_key_guard =
+            EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-api03-review-secret-from-env");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let config_path = temp_home.path().join(".claude.json");
+        tokio::fs::write(&config_path, "{}").await.unwrap();
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644))
+            .expect("make existing config broad");
+
+        agent
+            .prepare_launch(
+                AgentLaunchConfig::new(temp_home.path())
+                    .working_dir(temp_work.path())
+                    .api_key("test-key")
+                    .copy_credentials(false)
+                    .interactive(false)
+                    .prompt("test"),
+            )
+            .await
+            .unwrap();
+
+        let config = tokio::fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            config.contains("sk-ant-api03-review-secret-from-env"),
+            "test must exercise the API key persistence path"
+        );
+        assert_eq!(
+            mode_bits(&config_path),
+            0o600,
+            ".claude.json can contain ANTHROPIC_API_KEY and must be owner-only"
         );
     }
 
@@ -4016,19 +4077,23 @@ mod tests {
 
         let real_claude_dir = real_home.join(".claude");
         tokio::fs::create_dir_all(&real_claude_dir).await.unwrap();
-        tokio::fs::write(real_claude_dir.join(".credentials.json"), real_creds)
-            .await
-            .unwrap();
+        let real_creds_path = real_claude_dir.join(".credentials.json");
+        tokio::fs::write(&real_creds_path, real_creds).await.unwrap();
+        std::fs::set_permissions(&real_creds_path, std::fs::Permissions::from_mode(0o644))
+            .expect("make stale real credentials broad");
 
         promote_session_credentials_to_real_home(session_home, real_home).await;
 
         // Real HOME must now have the fresher session credentials.
-        let real_content = tokio::fs::read_to_string(real_claude_dir.join(".credentials.json"))
-            .await
-            .unwrap();
+        let real_content = tokio::fs::read_to_string(&real_creds_path).await.unwrap();
         assert_eq!(
             real_content, session_creds,
             "real HOME credentials must be overwritten when session has newer expiresAt"
+        );
+        assert_eq!(
+            mode_bits(&real_creds_path),
+            0o600,
+            "promoted OAuth credentials must be owner-only even when replacing a broad file"
         );
     }
 
