@@ -23,7 +23,9 @@ use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 
 use ah_domain_types::AgentSoftware;
 use ah_fs_snapshots::WorkingCopyMode;
@@ -2324,19 +2326,87 @@ async fn run_reviewer_process(
     reviewer: &str,
 ) -> anyhow::Result<ReviewerProcessStatus> {
     configure_reviewer_process_group(command);
+    configure_reviewer_stdio(command);
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to launch {reviewer} reviewer"))?;
     #[cfg(unix)]
     let process_group_id = child.id().map(|pid| pid as libc::pid_t);
+    let output_tasks = pipe_reviewer_output(&mut child, reviewer);
 
     let status = child
         .wait()
         .await
         .with_context(|| format!("failed to wait for {reviewer} reviewer"))?;
+    await_reviewer_output(output_tasks).await;
     #[cfg(unix)]
     cleanup_reviewer_process_group_after_exit(process_group_id).await;
     Ok(ReviewerProcessStatus::Exited(status))
+}
+
+fn configure_reviewer_stdio(command: &mut Command) {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+}
+
+fn pipe_reviewer_output(child: &mut tokio::process::Child, reviewer: &str) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        tasks.push(spawn_reviewer_output_copy(
+            stdout,
+            reviewer.to_string(),
+            ReviewerOutputStream::Stdout,
+        ));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tasks.push(spawn_reviewer_output_copy(
+            stderr,
+            reviewer.to_string(),
+            ReviewerOutputStream::Stderr,
+        ));
+    }
+    tasks
+}
+
+enum ReviewerOutputStream {
+    Stdout,
+    Stderr,
+}
+
+fn spawn_reviewer_output_copy<R>(
+    mut reader: R,
+    reviewer: String,
+    stream: ReviewerOutputStream,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = match stream {
+            ReviewerOutputStream::Stdout => {
+                let mut stdout = tokio::io::stdout();
+                let copy = tokio::io::copy(&mut reader, &mut stdout).await;
+                let flush = stdout.flush().await;
+                copy.and(flush)
+            }
+            ReviewerOutputStream::Stderr => {
+                let mut stderr = tokio::io::stderr();
+                let copy = tokio::io::copy(&mut reader, &mut stderr).await;
+                let flush = stderr.flush().await;
+                copy.and(flush)
+            }
+        };
+        if let Err(err) = result {
+            tracing::debug!(reviewer, error = %err, "failed to forward reviewer output");
+        }
+    })
+}
+
+async fn await_reviewer_output(tasks: Vec<JoinHandle<()>>) {
+    for task in tasks {
+        if let Err(err) = task.await {
+            tracing::debug!(error = %err, "reviewer output forwarding task failed");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5837,6 +5907,22 @@ mod tests {
         assert!(!status.success());
         assert_eq!(status.status_code(), 7);
         assert_eq!(status.display_code(), "7");
+    }
+
+    #[tokio::test]
+    async fn reviewer_process_drains_stdout_and_stderr_before_reporting_status() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'reviewer stdout\\n'; printf 'reviewer stderr\\n' >&2; exit 7",
+        ]);
+
+        let status = run_reviewer_process(&mut command, "output-drain")
+            .await
+            .expect("reviewer process status");
+
+        assert!(!status.success());
+        assert_eq!(status.status_code(), 7);
     }
 
     #[cfg(unix)]
