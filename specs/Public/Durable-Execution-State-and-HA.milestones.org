@@ -242,8 +242,8 @@
       description: a single executor connection (one gateway) services sessions from two different teams owned by two different replicas, via the command queue.
     - test_name: command_dispatched_by_connection_owner
       description: a command enqueued by team T's owner reaches the gateway holding that executor and is delivered once.
-    - test_name: command_redelivery_idempotent_after_gateway_failover
-      description: a claimed-but-unfinished command re-run after gateway failover does not double-execute.
+    - test_name: gateway_failover_reconnect_reassign_redeliver
+      description: gateway failover is three distinct, separately-asserted steps — the executor RECONNECTS+re-auths to another gateway (no peer "adopts" the live QUIC connection), gateway OWNERSHIP of the executor_id is REASSIGNED via lease claim, and a claimed-but-unfinished command is REDELIVERED without double-execution (executor-side dedupe).
     - test_name: team_mutation_routes_to_owner
       description: a team-scoped mutation sent to a non-owner replica is proxied to the owner over internal RPC (not a client redirect) and a stale-owner response triggers exactly one ownership refresh + retry.
     - test_name: executor_restart_preserves_dedupe_and_epoch
@@ -361,6 +361,12 @@
       description: a high-volume org flooding the operations/commands queues does not starve other orgs; weighted-fair dispatch + age-based anti-starvation keep every org progressing.
     - test_name: degraded_mode_matrix_holds_during_db_outage
       description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix.
+    - test_name: emergency_stop_during_db_outage_is_journaled_not_silent
+      description: a NEW stop/terminate issued while Postgres is down is recorded in the independent emergency action journal (gateway-local WAL replicated to a peer) before the provider call and reconciled into the operations ledger on recovery — no unaudited cloud mutation.
+    - test_name: event_buffering_is_bounded_under_db_outage
+      description: during a prolonged outage, per-session/per-tenant spool bytes+age are capped; on disk pressure NEW work stops before recordings are dropped; after recovery events reconcile in order without duplication.
+    - test_name: ha_gates_run_on_postgres_not_sqlite
+      description: the HA/security gate suite executes against PostgreSQL (RLS, roles, partitions, SKIP LOCKED, failover); SQLite is exercised only for local single-node mode.
     - test_name: ci_rejects_completed_with_failing_tests
       description: a milestone marked completed whose linked test is not passing fails the status-gate CI check.
     - test_name: cross_tenant_attack_matrix

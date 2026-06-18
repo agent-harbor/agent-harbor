@@ -356,26 +356,26 @@
    │                         MILESTONE STATUS SUMMARY (Updated 2026-02-09)       │
    └─────────────────────────────────────────────────────────────────────────────┘
 
-   | Milestone | Status         | Effort   | Blocking | Notes                     |
-   |-----------+----------------+----------+----------+---------------------------|
-   | M0        | 85% complete   | -        | -        | Domain models done        |
-   | M6        | COMPLETED      | 2-3 days | -        | TypeScript types synced   |
-   | M2        | COMPLETED      | 3-5 days | -        | SSE-to-component wiring   |
-   | M3        | COMPLETED      | 2-3 weeks| -        | 12+ View components       |
-   | M7        | PLANNED        | 1-2 days | M8       | TUI production wiring     |
-   | M8        | BLOCKED        | 1 week   | -        | RAN card (needs M7)       |
-   | M9        | COMPLETED      | varies   | -        | WebUI card types done     |
-   | M10       | COMPLETED      | 3-5 days | -        | PlanCard integrated       |
-   | M11       | COMPLETED      | varies   | -        | WebUI diff visualization  |
-   | M12       | COMPLETED      | varies   | -        | WebUI token usage         |
-   | M13       | COMPLETED      | varies   | -        | WebUI instructions card   |
-   | M14       | COMPLETED      | varies   | -        | WebUI hero card           |
-   | M15       | COMPLETED      | varies   | -        | WebUI forking             |
-   | M16       | COMPLETED      | varies   | -        | WebUI user input cards    |
-   | M18       | COMPLETED      | varies   | -        | Timeline search           |
-   | M19       | COMPLETED      | varies   | -        | Output inspection modal   |
-   | M23       | COMPLETED      | varies   | -        | Auto-scroll/auto-follow   |
-   | M26       | COMPLETED      | 1 week   | -        | Interaction modes, export |
+   | Milestone | Status         | Blocking | Notes                     |
+   |-----------+----------------+----------+---------------------------|
+   | M0        | 85% complete   | -        | Domain models done        |
+   | M6        | COMPLETED      | -        | TypeScript types synced   |
+   | M2        | COMPLETED      | -        | SSE-to-component wiring   |
+   | M3        | COMPLETED      | -        | 12+ View components       |
+   | M7        | PLANNED        | M8       | TUI production wiring     |
+   | M8        | BLOCKED        | -        | RAN card (needs M7)       |
+   | M9        | COMPLETED      | -        | WebUI card types done     |
+   | M10       | COMPLETED      | -        | PlanCard integrated       |
+   | M11       | COMPLETED      | -        | WebUI diff visualization  |
+   | M12       | COMPLETED      | -        | WebUI token usage         |
+   | M13       | COMPLETED      | -        | WebUI instructions card   |
+   | M14       | COMPLETED      | -        | WebUI hero card           |
+   | M15       | COMPLETED      | -        | WebUI forking             |
+   | M16       | COMPLETED      | -        | WebUI user input cards    |
+   | M18       | COMPLETED      | -        | Timeline search           |
+   | M19       | COMPLETED      | -        | Output inspection modal   |
+   | M23       | COMPLETED      | -        | Auto-scroll/auto-follow   |
+   | M26       | COMPLETED      | -        | Interaction modes, export |
 
    ┌─────────────────────────────────────────────────────────────────────────────┐
    │                         RECOMMENDED EXECUTION ORDER (Updated 2026-02-09)    │
@@ -388,7 +388,7 @@
      - M9/M10/M11/M12/M13/M14/M15/M16/M18/M19/M23 - COMPLETED (WebUI portion)
 
    Remaining TUI Work:
-     - M7: TUI Pipeline Production Wiring (1-2 days)
+     - M7: TUI Pipeline Production Wiring
      - M8: RAN Card with Pipeline Visualization (after M7)
      - TUI portions of M9-M16: Card rendering
 
@@ -703,7 +703,6 @@
    :status: completed
    :blocked_by: M6 (TypeScript types must be synced before SSE events can be parsed correctly)
    :priority: critical
-   :effort: 3-5 days
    :note: COMPLETED (commit 39f1af9d) - SSE events wired to ModifiedFiles and task details
    :design_ref: SSE updates trigger smooth 0.2s transitions; see apps/agent-harbor.com/src/app/globals.css for patterns
    :END:
@@ -778,7 +777,6 @@
    :status: completed
    :blocked_by: M2 (components need SSE wiring to be useful)
    :priority: high
-   :effort: 2-3 weeks (12+ components, Storybook stories, integration tests)
    :note: COMPLETED - All card components exist with Storybook stories and tests (EditedCard, ReadCard, DeletedCard, UserCard, TaskCompletedCard, PlanCard, ThoughtCard, RanCard, HeroCard, InstructionsCard, TimelineSearchOverlay)
    :design_ref: MUST match agent-harbor.com aesthetic: Manrope/JetBrains Mono, cyan accents, dark bg; study apps/agent-harbor.com/
    :END:
@@ -984,7 +982,6 @@
    :status: completed
    :priority: critical
    :blocking: M2, M3, M8 (WebUI components cannot consume SSE events without aligned types)
-   :effort: 2-3 days
    :note: COMPLETED (commit f0cac420) - TypeScript types synced with Rust SSE contract
    :design_ref: Include color tokens from apps/agent-harbor.com/tailwind.config.ts for UI status mapping
    :END:
@@ -1188,7 +1185,6 @@
    :status: completed
    :priority: high
    :blocking: M8 (pipeline visualization requires production wiring first)
-   :effort: 1-2 days
    :note: COMPLETED (commit 7db112b7) - format_command_line() moved out of cfg(test), wired to production rendering
    :design_ref: Pipeline colors: cyan=success, red=error, gray=skipped; match apps/agent-harbor.com palette
    :END:
@@ -1461,7 +1457,6 @@
    :PROPERTIES:
    :status: completed
    :blocked_by: M6 (TypeScript SessionPlanEvent type), M3 (WebUI component framework)
-   :effort: 3-5 days
    :note: COMPLETED (commit d45bf020) - PlanCard integrated into ActivityTimeline with full VM support
    :design_ref: Status icons: cyan completed, brand-light in-progress, gray pending; match apps/agent-harbor.com palette
    :END:
@@ -2288,7 +2283,6 @@
    :PROPERTIES:
    :status: completed
    :note: All activity card and major component stories created and verified
-   :effort: 1 week (can be done incrementally)
    :design_ref: ALL stories MUST match agent-harbor.com aesthetic; reference apps/agent-harbor.com/ for every component
    :END:
 

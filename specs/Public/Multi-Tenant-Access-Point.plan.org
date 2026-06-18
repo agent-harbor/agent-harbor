@@ -15,10 +15,36 @@
   :schema_design: [[file:Proposed-Database-Schema.md][Proposed-Database-Schema.md]]
   :END:
 
+  *** SUPERSEDED MODELS — read before implementing ***
+
+  Two assumptions in this (historical) plan are **superseded** by later
+  architecture review and MUST NOT be implemented as written:
+
+  1. **Authoritative tenant from a JWT claim.** This plan extracts an
+     authoritative ~tenant_id~ from JWT claims and injects it into query
+     scope. The authoritative model is the opposite: the session identifies
+     the **user**; the acting ~org_id~ is taken from the request and
+     **checked against ~org_members~ on every request** — never trusted from
+     a client-presented JWT tenant claim. See
+     [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]]
+     (identity model) and the platform front-door/identity spec.
+  2. **Executors bound to a single tenant.** This plan says "workers
+     (executors) remain single-tenant". The authoritative model is that **one
+     executor may serve multiple teams**; executor *connections* are owned by
+     executor gateways (sharded by ~executor_id~) and bridged to per-session
+     workflows by a durable command queue. See Durable-Execution-State-and-HA.md §4.
+
+  The tenant-isolation *goal* below (no cross-tenant data access) still
+  holds; only the JWT-tenant mechanism and single-tenant-executor binding are
+  retired. Treat the relevant milestones/middleware here as historical, not
+  authoritative.
+
+  ----
+
   The Agent Harbor production deployment requires multi-tenant support in the access
   point control plane. Multiple tenants will share a single access point instance,
-  each with isolated data and session history. Workers (executors) remain single-tenant
-  and connect to the access point with credentials bound to a specific tenant.
+  each with isolated data and session history. (Executor tenancy: see the superseded
+  note above — executors may serve multiple teams.)
 
   Key security requirement: One tenant MUST NOT be able to see any data belonging to
   another tenant. This includes tasks, sessions, feedback requests, audit events, and

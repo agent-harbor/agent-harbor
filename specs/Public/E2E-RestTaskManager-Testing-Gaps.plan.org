@@ -197,7 +197,6 @@
    :PROPERTIES:
    :status: planned
    :depends_on: none
-   :estimated_effort: Investigation
    :END:
 
    Before implementing fixes, we need to understand the current state of the
@@ -264,7 +263,6 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M0
-   :estimated_effort: Medium-Large
    :END:
 
    Ensure the REST Server can act as a proper ACP Client that executes tools.
@@ -365,7 +363,6 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M1
-   :estimated_effort: Medium
    :END:
 
    Modify REST Server to spawn mock-agent when =acp_stdio_launch_command= is provided,
@@ -472,7 +469,6 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M2
-   :estimated_effort: Small
    :END:
 
    Modify RestTaskHarness to use the real agent spawning path instead of
@@ -544,7 +540,6 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M3
-   :estimated_effort: Medium
    :END:
 
    Create tests that verify actual tool execution through the REST→ACP pipeline.
@@ -672,7 +667,6 @@
    :PROPERTIES:
    :status: planned
    :depends_on: M4
-   :estimated_effort: Small
    :END:
 
    Update the harness parity tests to verify that all three harnesses produce

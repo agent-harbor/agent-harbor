@@ -281,11 +281,16 @@ connection cannot belong to any single team owner:
    partition per org.
 2. **Executor-connection ownership — sharded by `executor_id`.** An
    **executor gateway** owns the QUIC connection for each executor it
-   holds, independent of which teams that executor serves. Gateways are a
-   role, not a separate process: in an org-dedicated-pool deployment the
-   gateway and the team owner can be co-located; the separation exists so
-   shared multi-team pools, connection migration, and independent scaling
-   all work without forcing a connection to belong to a team owner.
+   holds, independent of which teams that executor serves. Gateway is a
+   *role* (it may share the binary), but in **hosted production it runs as a
+   separate deployment pool** from the HTTP/API replicas (Finding from
+   review): long-lived QUIC gateways and stateless HTTP have different
+   scaling, network, rollout, and graceful-drain needs, and co-locating them
+   couples an ordinary web rollout to thousands of executor reconnections.
+   Operations/command/reconciler workers likewise run as their own pools with
+   **separate DB connection budgets** so a busy queue cannot starve
+   authorization or safety operations. A small self-hosted deployment may
+   still co-locate everything in one process.
 
 > This reverses the earlier "team owner also holds the connection"
 > simplification: that only held when executors were team-bound. With
@@ -381,12 +386,27 @@ at the provider via a provider-native idempotency token plus reconciliation:
   value — so a buffered command from an old owner of shard A cannot execute,
   while shard B's independent epoch is unaffected.
 
-**Command delivery — durable queue between team actors and gateways.** A
-team actor enqueues a `commands` row (idempotent on `command_id`); the
+**Command delivery — durable queue between session workflows and gateways.** A
+session workflow enqueues a `commands` row (idempotent on `command_id`); the
 gateway that owns the target executor's connection consumes it (`FOR
-UPDATE SKIP LOCKED`), dispatches over QUIC, and records the result. On
-gateway failover the executor reconnects (load-balanced), the new gateway
-adopts it and drains pending commands; redelivery is safe (idempotent).
+UPDATE SKIP LOCKED`), dispatches over QUIC, and records the result.
+
+**Gateway failover is reconnect + reassignment + redelivery, not connection
+"adoption" (Finding from review).** A live QUIC connection terminates at one
+server instance and cannot be handed to a peer — packets keep reaching the
+instance holding connection state (QUIC LB deployments route by connection
+id; client migration ≠ moving server-side state). So the failover sequence is
+explicit and distinct steps, not "a peer adopts the connection":
+
+1. the owning gateway dies;
+2. the **executor detects connection loss**;
+3. it **reconnects and re-authenticates** to another gateway (load-balanced);
+4. **gateway ownership** of that `executor_id` is reassigned (lease claim);
+5. **expired command claims** are reclaimed by the new owner;
+6. **executor-side durable dedupe** prevents double execution on redelivery.
+
+The acceptance tests name these as separate properties (reconnect, ownership
+reassignment, command redelivery) rather than asserting a single "adopt".
 
 **Routing — any-replica ingress + internal owner routing (Finding from
 review).** Correctness must **not** depend on sticky load-balancer sessions
@@ -588,6 +608,26 @@ admission-shed, behavior is defined per operation, not left to chance:
 | Stop / terminate instance   | **Allowed** (cost-reducing/safety path preserved) |
 | Read-only / status views    | Served from replica/last-known where safe         |
 | Billing/projection writes   | Deferred to outbox; reconciled on recovery        |
+
+**"Stop/terminate stays available" needs a persistence story (Finding from
+review).** A *newly requested* termination during a DB outage cannot follow
+the normal persist-before-external-effect rule, because the persistence
+authority is down — so the guarantee is made concrete by an **emergency
+action journal on an independent durable store** (e.g. a gateway-local WAL
+replicated to a peer before the provider call), reconciled into the
+operations ledger on DB recovery. The narrower fallback, if that store is
+unavailable, is to allow only *already-persisted* stop/terminate workflows to
+continue. Either way a provider-side action is **never** taken without a
+durable record that reconciliation can later find — no silent,
+unaudited cloud mutations.
+
+**"Events buffered" must be bounded (Finding from review).** "Keep running and
+buffer" without a limit turns a DB incident into fleet-wide disk exhaustion.
+Live-event/recording buffering specifies: **where** it spools (executor disk
+by default, bounded), **max bytes + age per session and per tenant**,
+**disk-pressure behavior** (stop *new* work before dropping recordings),
+**ordering + dedupe after recovery**, **encryption + deletion** of spool
+files, and **backpressure from gateway to executor** when the spool fills.
 
 ### Scaling evolution: a cell-based topology (target)
 
@@ -810,6 +850,11 @@ The harness brings up, as separate Incus nodes on a private bridge:
 - **cloud-substrate mocks** (`tests/mock-cloud/`: Moto + wiremock) so
   provider create/delete/list/idempotency-token behavior is exercised without
   a real cloud bill.
+
+**PostgreSQL is the normative hosted test backend.** The SQLite dialect is
+for local single-node mode only — it cannot validate forced RLS, DB roles,
+partitions, PostgreSQL transaction/`SKIP LOCKED` semantics, or failover, so
+every HA/security gate above runs against PostgreSQL, not SQLite.
 
 Faults are injected deterministically against this topology, which is what
 makes each gate a *demonstrated* property rather than a claim:

@@ -132,6 +132,17 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                    |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                            |
 
+#### No time/effort estimates (policy)
+
+Milestone files **MUST NOT** contain time or effort estimates — no
+`:estimated_effort:` / `:estimate:` / `:duration:` property, and no
+"~N days/weeks" prose in deliverables or descriptions. Agent-driven
+development invalidates human-calendar estimates: the work completes on a
+different curve, so an estimate is noise that ages into a misleading promise.
+Sequencing is expressed through `:depends_on:` (ordering) and milestone
+`:status:` (evidence-derived progress) — **not** durations. Readiness is
+derived from passing verification tests, never from an estimate.
+
 #### Dependency Validation Rules
 
 1. Every ID in `:depends_on:` MUST refer to an earlier milestone in the same file.
