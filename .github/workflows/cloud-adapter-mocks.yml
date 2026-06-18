@@ -1,0 +1,76 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Cloud-adapter mock lanes — host processes (no Incus).
+#
+# Verifies that every SC13 cloud VM adapter emits the correct create-VM
+# request + BI1 carrier against mock cloud APIs (Moto for AWS, wiremock
+# for the rest) that run as ordinary host processes. Because nothing
+# boots a VM, this needs no Incus and no self-hosted nested-virt runner
+# — it runs on the standard Nix runner on every relevant PR, unlike the
+# heavier SC15 Incus harness (sc15-e2e-incus.yml), which is reserved for
+# real substrates that run actual agent sessions.
+
+name: Cloud adapter mocks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/ah-cloud-vm/**'
+      - 'crates/ah-cli/**'
+      - 'tests/mock-cloud/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'Cargo.lock'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/ah-cloud-vm/**'
+      - 'crates/ah-cli/**'
+      - 'tests/mock-cloud/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'Cargo.lock'
+  workflow_dispatch:
+    inputs:
+      clouds:
+        description: 'Clouds to run (space-separated; empty = all)'
+        required: false
+        default: ''
+
+concurrency:
+  group: cloud-adapter-mocks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mocks:
+    name: cloud-adapter mock lanes
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build ah
+        run: |
+          nix build .#agent-harbor-cli --print-build-logs
+          echo "AH_BIN=$(realpath result/bin/ah)" >> "$GITHUB_ENV"
+
+      # The harness needs nix + jq + curl + coreutils + gawk on PATH; the
+      # dev shell provides them. `ah` is prebuilt and passed via AH_BIN
+      # (run.sh keeps it out of ah's own environment internally).
+      - name: Run cloud-adapter mock lanes
+        env:
+          CLOUDS: ${{ github.event.inputs.clouds }}
+        run: |
+          nix develop --command bash -c 'tests/mock-cloud/run.sh $CLOUDS'

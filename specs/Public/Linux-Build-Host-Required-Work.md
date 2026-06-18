@@ -64,45 +64,56 @@ Per-milestone reports referenced below:
 - `tests/sc15-incus/SC27-LIVE-VERIFICATION.md`
 - `packaging/devcontainers/SC28-LIVE-VERIFICATION.md`
 
-## 2. SC15 live scenarios — 6 scenarios × 2 base families = 12 PASS matrix
+## 2. SC15 live scenarios — real-substrate matrix + host-process mock lanes
 
-> **SC29 live-run status (2026-06-17, Linux host).** The deferred
-> per-role image wiring is now done: `nix/sc15-role-images.nix` exposes
-> `nixosConfigurations.sc15-<role>` for all seven roles (with the `ah`
-> overlay), `tests/sc15-incus/scripts/build-role-images.sh` builds +
-> imports them as `sc15-<role>` Incus aliases, and `run.sh` launches each
-> instance from its role image. **Substrate-readiness now passes on this
-> host inside disposable Incus containers**: k3s control-plane reaches
-> `Ready` and runs a busybox pod to `Succeeded`; the Nomad server becomes
-> leader and a `raw_exec` batch job runs to `Complete`; `ah-host` runs
-> `ah`; mock-cloud's wiremock binds its 8 ports. Harness fixes that got
-> there: host sysctls for kubelet, `lxdbr0` firewall-trust for DHCP,
-> `vxlan` module, bridge `dns.domain=lxd`, nomad `alloc_mounts`
-> ReadWritePaths, and the wiremock `jre` (was `jre_minimal`). **Still
-> remaining for the green scenario matrix**: the wiremock *mock corpus*
-> (`tests/sc15-incus/mock-cloud-mappings/`, never authored) for the
-> `*-mock` scenarios, and the in-cluster agent lifecycle (`ah <agent>
-> --sandbox-type vm --vm-orchestrator …` → enrollment → bootstrap →
-> agent run → AHR) that every scenario asserts. `kubevirt-real` needs
-> nested virt and is outside the 6×2 matrix.
+> **SC29 live-run status (2026-06-18, Linux host).** The deferred
+> per-role image wiring is done: `nix/sc15-role-images.nix` exposes
+> `nixosConfigurations.sc15-<role>` (with the `ah` overlay),
+> `tests/sc15-incus/scripts/build-role-images.sh` builds + imports them
+> as `sc15-<role>` Incus aliases, and `run.sh` launches each instance
+> from its role image. **Substrate-readiness passes on this host inside
+> disposable Incus containers**: k3s control-plane reaches `Ready` and
+> runs a busybox pod to `Succeeded`; the Nomad server becomes leader and
+> a `raw_exec` batch job runs to `Complete`; `ah-host` runs `ah`. Harness
+> fixes that got there: host sysctls for kubelet, `lxdbr0` firewall-trust
+> for DHCP, `vxlan` module, bridge `dns.domain=lxd`, nomad `alloc_mounts`
+> ReadWritePaths.
+>
+> **The cloud-adapter wire-shape lanes split out of Incus.** They only
+> verify that each SC13 adapter emits the correct create-VM request + BI1
+> carrier against a fake cloud API — nothing boots — so they moved to a
+> host-process harness, **`tests/mock-cloud/`** (Moto for AWS, wiremock
+> for the rest). **All 8 lanes (aws/gcp/azure/oci/hetzner/digitalocean/
+> ovh/openstack) pass.** Getting there fixed four real product bugs the
+> harness surfaced: `create_vm_orchestrator` ignored the `*_ENDPOINT`
+> overrides; the AWS adapter round-tripped a non-`ami-` ImageId (now
+> resolves via DescribeImages); `validate_args` rejected the cloud
+> orchestrator ids; and the cloud adapters' `reqwest::blocking` client
+> panicked inside the async agent path (now driven via `spawn_blocking`).
+>
+> **Still remaining for the Incus matrix**: the in-cluster agent
+> lifecycle (`ah <agent> --sandbox-type vm --vm-orchestrator …` →
+> enrollment → bootstrap → agent run → AHR) that the real-substrate
+> scenarios assert. `kubevirt-real` needs nested virt and is gated.
 
-Per [SC15-NixOS-Incus-E2E.md](SC15-NixOS-Incus-E2E.md) §"Scenarios" and
-the SC27 live-verification log, the SC15 harness wiring is complete and
-every scenario currently SKIPs (POSIX exit 77) until the two AH base-
-image artifacts (§3) land in the Incus image store. The acceptance
-matrix is six scenarios × two base families:
+The cloud-adapter wire-shape matrix (host processes, every PR via
+`.github/workflows/cloud-adapter-mocks.yml`):
+
+```bash
+tests/mock-cloud/run.sh        # → 8/8 PASS (aws gcp azure oci hetzner digitalocean ovh openstack)
+```
+
+The remaining Incus acceptance matrix is the real substrates × two base
+families (the mock lanes are no longer Incus scenarios):
 
 | Scenario              | Substrate driven            | Family A blocker                               | Family B blocker                              |
 | --------------------- | --------------------------- | ---------------------------------------------- | --------------------------------------------- |
-| `aws-mock`            | wiremock + ah-host          | `ah-linux-nixos-base` (§3)                     | `ah-linux-ubuntu-base` (§3)                   |
-| `gcp-mock`            | wiremock + ah-host          | `ah-linux-nixos-base` (§3)                     | `ah-linux-ubuntu-base` (§3)                   |
-| `hetzner-mock`        | wiremock + ah-host          | `ah-linux-nixos-base` (§3)                     | `ah-linux-ubuntu-base` (§3)                   |
 | `k8s-real-k3s`        | real k3s control + workers  | NixOS k3s role overlay + `ah-linux-nixos-base` | Ubuntu k3s overlay + `ah-linux-ubuntu-base`   |
 | `nomad-real`          | real Nomad server + clients | NixOS nomad overlay + `ah-linux-nixos-base`    | Ubuntu nomad overlay + `ah-linux-ubuntu-base` |
 | `devcontainer-direct` | docker dispatch on ah-host  | `ah-linux-nixos-base` + docker in image        | `ah-linux-ubuntu-base` + docker in image      |
 
-`kubevirt-real` is intentionally out of the 12-cell matrix; it ships in
-the harness and stays gated behind `/dev/kvm` per its own SKIP gate.
+`kubevirt-real` is intentionally out of the matrix; it ships in the
+harness and stays gated behind `/dev/kvm` per its own SKIP gate.
 
 What "done" looks like for the full matrix (single command):
 
@@ -329,10 +340,10 @@ and (b) the corresponding base image published per §5.3:
 notes counted the GCP+Azure IID enrollment server-side handler as a
 separate row.)
 
-The SC15 mock-cloud lane closes the wire-shape validation loop without
-paid accounts — the live lane is for protocol-conformance-against-the-
-real-API verification, which only matters once the §5.3 publishing
-pipeline is producing artifacts.
+The host-process mock lanes (`tests/mock-cloud/`, §2) close the
+wire-shape validation loop without paid accounts — the live lane is for
+protocol-conformance-against-the-real-API verification, which only
+matters once the §5.3 publishing pipeline is producing artifacts.
 
 ## 7. K8s + Nomad live verification (SC14)
 

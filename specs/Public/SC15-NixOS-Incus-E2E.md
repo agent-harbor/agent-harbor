@@ -18,16 +18,23 @@ VMs/containers on others, and drives `ah codex --sandbox-type {vm,
 devcontainer}` end-to-end against each substrate the SC13/SC14
 adapters added.
 
-The goal is to close the loop on three claims:
+The goal is to close the loop on two claims:
 
 1. The BI1 bootstrap-carrier wire (SC8/SC9/SC10) works against more
    than just the host's local Tart orchestrator.
-2. The SC13 cloud adapters dispatch correctly when their target HTTP
-   endpoints are stood up locally (via wiremock or DevStack-in-Incus
-   per `specs/Research/Cloud-VM-Incus-Test-Harness.md`).
-3. The SC14 cluster adapters (`kube-pod`, `kubevirt`, `nomad-job`)
+2. The SC14 cluster adapters (`kube-pod`, `kubevirt`, `nomad-job`)
    actually drive a real k3s+KubeVirt cluster and a real Nomad
    agent — not just MockServers.
+
+> **Scope split (2026-06):** the SC13 cloud-adapter *wire-shape* checks
+> — does each adapter emit the correct create-VM request + BI1 carrier
+> against a fake cloud API? — do **not** need a NixOS-in-Incus cluster
+> (nothing boots a VM or runs an agent). They moved to a fast
+> host-process harness, **`tests/mock-cloud/`** (Moto for AWS, wiremock
+> for the rest), which runs on the standard Nix CI runner. This SC15
+> harness is now reserved for **real substrates that run actual agent
+> sessions** (k3s, Nomad, KubeVirt, devcontainer). See
+> `tests/mock-cloud/README.md`.
 
 This document is the **harness design**; the actual harness lives in
 the `tests/sc15-incus/` tree and is driven by `tests/sc15-incus/run.sh`.
@@ -71,7 +78,10 @@ DNS via Incus' built-in DNS server.
 | k3s-worker        | 2         | NixOS containers | k3s agents (nested KVM enabled via `security.privileged + raw.qemu`). Where KubeVirt VMIs actually land.                                   |
 | nomad-server      | 1         | NixOS container  | `nomad agent -server`. Targets `nomad-job` scenarios.                                                                                      |
 | nomad-client      | 2         | NixOS containers | `nomad agent -client`. Run docker / qemu / raw_exec workloads.                                                                             |
-| mock-cloud        | 1         | NixOS container  | wiremock + minio + httpmock. Serves fake EC2 / GCP / Azure / OCI / Hetzner / DO / OVH / OpenStack endpoints for the SC13 mock-cloud lane.  |
+
+> The cloud-adapter mock endpoints (fake EC2 / GCP / Azure / OCI /
+> Hetzner / DO / OVH / OpenStack) are no longer an Incus role — they run
+> as host processes under `tests/mock-cloud/` (Moto + wiremock).
 
 Total cold-start cost (typical, x86_64 Linux host with 16 GB
 memory): ~8 GB disk, ~12 GB RAM with everything online; ~2 minutes
@@ -103,15 +113,18 @@ devcontainer`) with the relevant `--vm-orchestrator <id>`.
 
 ### Initial scenarios
 
-| Scenario              | Substrate driven                 | Cluster nodes needed                   | Notes                                                                                   |
-| --------------------- | -------------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------- |
-| `aws-mock`            | `aws-ec2` against wiremock       | ah-host, mock-cloud                    | Reuses the SC13 mock pattern; verifies real cross-instance HTTP.                        |
-| `gcp-mock`            | `gcp-compute` against wiremock   | ah-host, mock-cloud                    | Same pattern; exercises GCP IID enrollment server-side.                                 |
-| `hetzner-mock`        | `hetzner-cloud` against wiremock | ah-host, mock-cloud                    | Shortest CV1–CV5 cloud; quick smoke.                                                    |
-| `k8s-real-k3s`        | `kube-pod`                       | ah-host, k3s-control-plane, k3s-worker | Real Pod creation; verifies AH_BOOTSTRAP_PAYLOAD_BASE64 env carrier round-trips.        |
-| `kubevirt-real`       | `kubevirt`                       | ah-host, k3s-control-plane, k3s-worker | Real VMI creation; verifies cloudInitNoCloud volume binds the secret correctly.         |
-| `nomad-real`          | `nomad-job` (docker driver)      | ah-host, nomad-server, nomad-client    | Real job dispatch; Template stanza ships the bootstrap env.                             |
-| `devcontainer-direct` | `--sandbox-type devcontainer`    | ah-host, mock-cloud (none required)    | The SC10 path stays alive; ensures the unified `vm-sessions/launch` continues to route. |
+| Scenario              | Substrate driven              | Cluster nodes needed                   | Notes                                                                                   |
+| --------------------- | ----------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------- |
+| `k8s-real-k3s`        | `kube-pod`                    | ah-host, k3s-control-plane, k3s-worker | Real Pod creation; verifies AH_BOOTSTRAP_PAYLOAD_BASE64 env carrier round-trips.        |
+| `kubevirt-real`       | `kubevirt`                    | ah-host, k3s-control-plane, k3s-worker | Real VMI creation; verifies cloudInitNoCloud volume binds the secret correctly.         |
+| `nomad-real`          | `nomad-job` (docker driver)   | ah-host, nomad-server, nomad-client    | Real job dispatch; Template stanza ships the bootstrap env.                             |
+| `devcontainer-direct` | `--sandbox-type devcontainer` | ah-host                                | The SC10 path stays alive; ensures the unified `vm-sessions/launch` continues to route. |
+
+The SC13 cloud-adapter wire-shape lanes (`aws`, `gcp`, `azure`, `oci`,
+`hetzner`, `digitalocean`, `ovh`, `openstack`) live in the host-process
+harness `tests/mock-cloud/` — see its README. They assert the captured
+create-VM request + BI1 carrier against Moto/wiremock; they do not boot
+a VM, so they need neither Incus nor the `agent_exited`/AHR assertions.
 
 A meta-scenario `all` runs every scenario in sequence and prints a
 summary.
@@ -153,26 +166,20 @@ POSIX exit 77 on this dev host until those artifacts land.
   hypervisor running the CI runner) — the KubeVirt and Nomad-qemu
   lanes auto-skip with a clear log message; the Pod and Nomad-docker
   lanes still run.
-- **Mock-cloud restart** — wiremock state is ephemeral; scenarios
-  must not rely on cross-scenario state.
 
 ## CI integration
 
-`.github/workflows/sc15-e2e-incus.yml` (or whatever the repo's
-convention dictates — there are already 22 workflows under
-`.github/workflows/`, so the naming should follow precedent).
+Two workflows, split by cost:
 
-- **Trigger**: `pull_request_target` with a `run-sc15-e2e` label,
-  PLUS a nightly scheduled `cron: '0 5 * * *'` (UTC). NOT on every
-  PR — the cold start is ~2 min per full run, which would exceed the
-  per-PR job-time budget.
-- **Runner**: `ubuntu-latest-nestedvirt` (per CV12's recommendation
-  once GA; bridge with a self-hosted runner serving the lane until
-  then).
-- **Caching**: the Incus image cache lives at `/var/lib/incus/images`
-  and is restored from GitHub Actions cache keyed on the NixOS
-  base-image hash. The `target/` directory is restored from a
-  rolling cargo cache to keep build times under 5 min.
+- **`.github/workflows/sc15-e2e-incus.yml`** — this Incus harness (real
+  substrates). Gated behind a `run-sc15-e2e` PR label PLUS a nightly
+  `cron: '0 5 * * *'` (UTC); NOT on every PR (cold start + a self-hosted
+  Incus runner). Caches `/var/lib/incus/images` (keyed on the NixOS
+  base-image hash) and `target/`.
+- **`.github/workflows/cloud-adapter-mocks.yml`** — the host-process
+  cloud-adapter mock lanes (`tests/mock-cloud/`). No Incus, so it runs
+  on the standard Nix runner on every PR that touches `ah-cloud-vm`,
+  `ah-cli`, or the harness.
 
 ## Cross-links
 
@@ -182,8 +189,9 @@ convention dictates — there are already 22 workflows under
   assertion in every scenario.
 - SC10 — `Project-VM-Recipes.md` devcontainer kind — verified via
   the `devcontainer-direct` scenario.
-- SC13 — `Cloud-VM-Adapters.md` — the eight cloud adapters; SC15
-  exercises them against mock-cloud + (optionally) DevStack.
+- SC13 — `Cloud-VM-Adapters.md` — the eight cloud adapters; their
+  wire-shape lanes run under `tests/mock-cloud/` (host processes), with
+  an optional live/DevStack path for protocol conformance.
 - SC14 — Kubernetes (`kube-pod`, `kubevirt`) + Nomad (`nomad-job`)
   — the three cluster adapters whose live path SC15 closes the loop
   on.

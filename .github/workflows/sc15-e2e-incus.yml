@@ -110,8 +110,7 @@ jobs:
           mkdir -p sc15-logs
           for inst in ah-host ah-executor-1 ah-executor-2 \
                       k3s-control-plane k3s-worker-1 k3s-worker-2 \
-                      nomad-server nomad-client-1 nomad-client-2 \
-                      mock-cloud; do
+                      nomad-server nomad-client-1 nomad-client-2; do
             INCUS_PROJECT="ah-sc15-ci-${{ github.run_id }}" \
               incus exec "$inst" -- journalctl --no-pager -n 500 \
               > "sc15-logs/$inst.journal" 2>/dev/null || true

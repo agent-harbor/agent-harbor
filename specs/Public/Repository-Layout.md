@@ -426,7 +426,8 @@ Production artifacts produced from this workspace:
   - `tests/fleet-connectivity-harness-local/` — Local-process harness (M3) for connectivity drivers.
   - `tests/fleet-container-harness/` — M4 container harness (incus + docker) built atop `ah-container-runtime`.
   - `tests/fleet-e2e/`, `tests/fleet-vm-e2e/` — Fleet orchestration E2E (mock + real VMs).
-  - `tests/sc15-incus/` — SC15 incus-based multi-OS testing (incus-profiles, nixos-configs, scenarios, scripts, ubuntu-images).
+  - `tests/sc15-incus/` — SC15 incus-based testing of real substrates that run agent sessions (k3s, Nomad, KubeVirt, devcontainer): incus-profiles, nixos-configs, scenarios, scripts, ubuntu-images.
+  - `tests/mock-cloud/` — host-process cloud-adapter wire-shape lanes (Moto + wiremock; no Incus): verify each SC13 adapter's create-VM request + BI1 carrier.
 - **AgentFS harnesses**:
   - `tests/agentfs-daemon-backstore-integration/` — Daemon backstore mode tests.
   - `tests/fs-snapshots-test-harness/` — Smoke tests for snapshot providers (AgentFS, FSKit, git).
