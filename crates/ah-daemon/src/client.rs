@@ -105,17 +105,11 @@ impl EnsureDaemonOptions {
 /// when no usable daemon is found. Tests that want to keep the daemon
 /// in-process should use [`ensure_daemon_running_for_tests`] instead.
 ///
-/// When [`INPROC_ENV_VAR`] is set, the production entry deliberately
-/// refuses to spawn — preventing tests from accidentally fork-spawning a
-/// real daemon.
+/// When [`INPROC_ENV_VAR`] is set, the production spawner deliberately
+/// refuses to fork/exec a daemon — preventing tests from accidentally
+/// starting a real daemon while still allowing warm-path discovery of an
+/// already-running daemon.
 pub async fn ensure_daemon_running(opts: EnsureDaemonOptions) -> Result<BoxedIpcStream> {
-    if std::env::var(INPROC_ENV_VAR).is_ok() {
-        bail!(
-            "{} is set but no in-process daemon entry was provided; \
-             use ensure_daemon_running_for_tests in test code",
-            INPROC_ENV_VAR
-        );
-    }
     ensure_daemon_running_inner(opts, ProductionSpawner).await
 }
 
@@ -145,6 +139,13 @@ struct ProductionSpawner;
 
 impl Spawner for ProductionSpawner {
     fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+        if std::env::var(INPROC_ENV_VAR).is_ok() {
+            bail!(
+                "{} is set but no in-process daemon entry was provided; \
+                 use ensure_daemon_running_for_tests in test code",
+                INPROC_ENV_VAR
+            );
+        }
         if opts.spawn_args.is_empty() {
             bail!("ensure_daemon_running: spawn_args must not be empty");
         }
@@ -469,6 +470,50 @@ mod tests {
             msg.contains(INPROC_ENV_VAR),
             "expected INPROC env mention in error, got: {msg}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn production_entry_connects_to_existing_daemon_when_inproc_env_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).unwrap();
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .unwrap();
+
+        let prev = std::env::var(INPROC_ENV_VAR).ok();
+        // SAFETY: tests in this module are gated by `#[serial_test::serial]`.
+        std::env::set_var(INPROC_ENV_VAR, "1");
+
+        let opts = EnsureDaemonOptions::new(pid_file, control_sock);
+        let res = ensure_daemon_running(opts).await;
+
+        match prev {
+            Some(v) => std::env::set_var(INPROC_ENV_VAR, v),
+            None => std::env::remove_var(INPROC_ENV_VAR),
+        }
+        accept_task.abort();
+        let _ = accept_task.await;
+
+        drop(res.expect("INPROC guard must not block warm daemon discovery"));
     }
 
     #[cfg(unix)]

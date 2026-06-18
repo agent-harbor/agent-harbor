@@ -332,13 +332,26 @@ fn local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOption
         let _ = std::fs::create_dir_all(parent);
     }
 
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let control_sock_path = local_daemon_control_socket_path(
+        &pid_file_path,
+        crate::daemon::resolve_control_socket_path(None),
+    );
+
     Ok(local_daemon_ensure_options_with(
         executable,
         log_file,
-        crate::daemon::resolve_active_pid_file_path(),
-        crate::daemon::resolve_control_socket_path(None),
+        pid_file_path,
+        control_sock_path,
         std::env::vars_os().collect(),
     ))
+}
+
+fn local_daemon_control_socket_path(pid_file_path: &Path, fallback: PathBuf) -> PathBuf {
+    match crate::daemon::read_pid_file_opt(pid_file_path) {
+        Ok(Some(pid_file)) if crate::daemon::is_pid_alive(pid_file.pid) => pid_file.control_sock,
+        _ => fallback,
+    }
 }
 
 fn local_daemon_ensure_options_with(
@@ -493,6 +506,32 @@ mod tests {
         assert_eq!(
             opts.spawn_env,
             vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))]
+        );
+    }
+
+    #[test]
+    fn session_local_daemon_uses_live_pid_file_control_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("daemon.pid");
+        let recorded_control_sock = dir.path().join("recorded.sock");
+        let fallback_control_sock = dir.path().join("fallback.sock");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: recorded_control_sock.clone(),
+                rest: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write pid file");
+
+        assert_eq!(
+            local_daemon_control_socket_path(&pid_file, fallback_control_sock),
+            recorded_control_sock
         );
     }
 

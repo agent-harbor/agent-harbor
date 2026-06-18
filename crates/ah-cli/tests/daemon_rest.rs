@@ -1104,34 +1104,65 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     Ok(())
 }
 
-/// `ah session` must not start the daemon just because no REST target was
-/// configured. This preserves inspection as a side-effect-free operation.
+/// `ah session` auto-starts the local daemon when no REST target is configured,
+/// matching the shared auto-daemonization path used by task-starting commands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
-async fn session_list_without_daemon_does_not_autostart() -> Result<()> {
+async fn session_list_without_daemon_autostarts_local_daemon() -> Result<()> {
     let env = TestEnv::new();
     let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = env._tmp.path().join("runtime");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = env._tmp.path().join("sockets");
     std::fs::create_dir_all(&ah_home)?;
-    let pid_file = ah_home.join("daemon.pid");
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(&data_home)?;
+    std::fs::create_dir_all(&socket_dir)?;
 
-    let output = session_list_command(&ah_home, &pid_file)
+    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(["--json", "session", "list"])
+        .env("AH_HOME", &ah_home)
+        .env("HOME", &ah_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_DAEMON_PID_FILE", &env.pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
+        .env("AH_WEBUI_PID_FILE", &env.webui_pid_file)
+        .env_remove("AH_DAEMON_INPROC")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_KEY")
+        .env_remove("AH_JWT")
+        .env_remove("AH_BEARER")
+        .env_remove("AH_REST_TOKEN")
+        .env_remove("AH_REST_BEARER")
         .output()
-        .context("run ah session list without daemon")?;
+        .context("run ah session list with daemon autostart")?;
 
     assert!(
-        !output.status.success(),
-        "session list without a daemon should fail, stdout={}, stderr={}",
+        output.status.success(),
+        "session list should auto-start a local daemon, stdout={}, stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse session list JSON\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
     assert!(
-        stderr.contains("no running local daemon found") || stderr.contains("does not start one"),
-        "error should explain that ah session observes but does not start the local daemon: {stderr}"
+        json["items"].as_array().is_some(),
+        "session list should return REST JSON from the auto-started daemon: {json}"
     );
-    assert!(
-        !pid_file.exists(),
-        "ah session list must not create daemon.pid when no daemon is running"
-    );
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("auto-started daemon should advertise REST endpoint")?;
+    assert!(pid.rest.is_some());
+    terminate_daemon_from_pid_file(&env.pid_file).await;
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
     Ok(())
 }
