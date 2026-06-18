@@ -152,3 +152,38 @@ fn project_devcontainer_does_not_mount_host_cargo_credentials() {
         log_size(&log_path)
     );
 }
+
+#[test]
+fn project_devcontainer_cargo_sync_uses_registry_mount_only() {
+    let (log_path, mut log_file) =
+        create_test_log("project_devcontainer_cargo_sync_uses_registry_mount_only");
+    let script_path = workspace_root()
+        .join(".devcontainer")
+        .join("scripts")
+        .join("sync-cargo-caches.sh");
+    writeln!(log_file, "checking {}", script_path.display()).ok();
+
+    let script = std::fs::read_to_string(&script_path).unwrap_or_else(|error| {
+        panic!(
+            "failed to read {}: {error}; log={} ({} bytes)",
+            script_path.display(),
+            log_path.display(),
+            log_size(&log_path)
+        )
+    });
+
+    assert!(
+        script.contains("HOST_CARGO_REGISTRY=\"/host-cargo/registry\""),
+        "Cargo cache sync should consume the registry-only mount. \
+         log={} ({} bytes)",
+        log_path.display(),
+        log_size(&log_path)
+    );
+    assert!(
+        !script.contains("HOST_CARGO_HOME=\"/host-cargo\""),
+        "Cargo cache sync must not require a full host Cargo home mount. \
+         log={} ({} bytes)",
+        log_path.display(),
+        log_size(&log_path)
+    );
+}

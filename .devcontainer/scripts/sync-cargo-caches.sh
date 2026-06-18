@@ -10,32 +10,32 @@
 # Get the directory where this script is located for finding other utilities
 SCRIPT_DIR="$(dirname "$0")"
 
-HOST_CARGO_HOME="/host-cargo"
+HOST_CARGO_REGISTRY="/host-cargo/registry"
 CONTAINER_CARGO_HOME="$HOME/.cargo"
 
 # Always ensure container cargo directories exist
 mkdir -p "$CONTAINER_CARGO_HOME"/{bin,registry,git}
 
-# Sync host cache to container cache if available
-if [ -d "$HOST_CARGO_HOME" ] && [ "$(ls -A $HOST_CARGO_HOME 2>/dev/null)" ]; then
+# Sync host registry cache to container cache if available. The devcontainer
+# intentionally mounts only the registry directory so host Cargo credentials
+# and config files are not visible in the container.
+if [ -d "$HOST_CARGO_REGISTRY" ] && [ "$(ls -A "$HOST_CARGO_REGISTRY" 2>/dev/null)" ]; then
   echo "Host Cargo cache detected, syncing with container cache..."
 
   # Sync registry data using efficient copying utility
-  if [ -d "$HOST_CARGO_HOME/registry" ]; then
-    echo "Syncing registry cache (this may take a moment on first run)..."
+  echo "Syncing registry cache (this may take a moment on first run)..."
 
-    # Execute the efficient copy utility as a standalone script
-    if "$SCRIPT_DIR/efficient-copy" "$HOST_CARGO_HOME/registry" "$CONTAINER_CARGO_HOME/registry" --verbose; then
-      echo "✓ Registry cache synced from host"
+  # Execute the efficient copy utility as a standalone script
+  if "$SCRIPT_DIR/efficient-copy" "$HOST_CARGO_REGISTRY" "$CONTAINER_CARGO_HOME/registry" --verbose; then
+    echo "✓ Registry cache synced from host"
 
-      # Show some stats about what we have
-      if [ -d "$CONTAINER_CARGO_HOME/registry/cache" ]; then
-        cache_count=$(find "$CONTAINER_CARGO_HOME/registry/cache" -name "*.crate" 2>/dev/null | wc -l)
-        echo "  → $cache_count cached crate files available"
-      fi
-    else
-      echo "⚠ Warning: Failed to sync cache from host, using existing container cache"
+    # Show some stats about what we have
+    if [ -d "$CONTAINER_CARGO_HOME/registry/cache" ]; then
+      cache_count=$(find "$CONTAINER_CARGO_HOME/registry/cache" -name "*.crate" 2>/dev/null | wc -l)
+      echo "  → $cache_count cached crate files available"
     fi
+  else
+    echo "⚠ Warning: Failed to sync cache from host, using existing container cache"
   fi
 
   echo "Container cache is now up-to-date with host. New downloads will be stored in container."

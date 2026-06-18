@@ -294,8 +294,7 @@ fn electron_binary_candidates() -> Vec<PathBuf> {
     let activation_store = std::env::var("AH_ACTIVATION_STORE")
         .unwrap_or_else(|_| "/var/lib/agent-harbor".to_string());
     let mut candidates = vec![
-        PathBuf::from(&activation_store)
-            .join("current/opt/agent-harbor/electron/agent-harbor-gui"),
+        PathBuf::from(&activation_store).join("current/opt/agent-harbor/electron/agent-harbor-gui"),
         // Legacy/alternative system locations (kept as fallbacks)
         PathBuf::from("/usr/lib/agent-harbor/agent-harbor"),
         PathBuf::from("/usr/share/agent-harbor/agent-harbor"),
