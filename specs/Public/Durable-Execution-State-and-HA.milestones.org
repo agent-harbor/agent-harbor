@@ -105,56 +105,71 @@
     - test_name: reaper_idempotent_across_restarts
       description: running the startup pass twice yields the same terminal set (no double-delete errors).
 
-** M4: Team-shard ownership (claim / heartbeat / failover + shard fence)
+** M4: Team-shard ownership + operations outbox (fenced external effects)
    :PROPERTIES:
    :status: planned
    :END:
 
-   Single-writer-per-team ownership: the foundation that makes every
-   instance action safe without per-row consensus.
+   Single-writer-per-team ownership AND fencing of *external* side effects
+   — a shard epoch checked inside a DB txn does not stop a paused ex-owner
+   from calling the cloud after reassignment.
 
 *** Deliverables
-    - [ ] `server_nodes` registry (id, version, endpoint, heartbeat).
-    - [ ] `shards` table (one row per team) + leaderless claim of
-      unowned/expired shards via `SELECT … FOR UPDATE SKIP LOCKED`,
-      bumping `epoch`, setting `owner_node`, renewing `lease_deadline`.
-    - [ ] Per-shard fencing: mutating actions on a team's leases carry the
-      shard `epoch`; stale-epoch actions lose the CAS and do not touch the
-      substrate. Reconciler runs per owned shard.
-    - [ ] Failover: a dead owner's shards (expired lease) are reclaimed by
-      a peer, which runs reconcile + salvage for that team.
+    - [ ] `server_nodes` registry; `shards` table (per team) + leaderless
+      claim via `SELECT … FOR UPDATE SKIP LOCKED` (bump `epoch`, set owner,
+      renew deadline); failover reclaims a dead owner's shards.
+    - [ ] `operations` outbox: every substrate mutation is written in the
+      same txn as its lease/state change with the shard epoch + a
+      provider-native idempotency token derived from `operation_id`.
+    - [ ] Operations worker runs an op only while its shard epoch is
+      current; uses the stable provider token (AWS ClientToken / GCP
+      requestId / …); ambiguous timeout → `uncertain`, resolved by
+      reconcile, never a blind re-create.
+    - [ ] Executor-side epoch rejection: RPCs carry `{team_id, shard_epoch,
+      operation_id}`; the executor rejects an epoch below the highest seen.
 
 *** Verification
     - test_name: shard_claimed_leaderlessly
-      description: two replicas race to claim the same unowned shard; exactly one wins, epoch bumps once.
-    - test_name: stale_shard_epoch_action_rejected
-      description: an action from an ex-owner whose shard was reclaimed loses the epoch check and does not act on the substrate.
+      description: two replicas race to claim a shard; exactly one wins, epoch bumps once.
+    - test_name: stale_owner_create_is_provider_noop
+      description: owner validates epoch, pauses, loses the shard to a peer, then resumes and issues create — the provider idempotency token makes it a no-op; exactly one VM exists.
+    - test_name: lost_provider_response_no_double_create
+      description: provider create succeeds but the HTTP response is lost; the op goes `uncertain` and reconcile adopts the existing resource by tag (no second create).
+    - test_name: executor_rejects_stale_epoch_rpc
+      description: a buffered RPC from an old owner is rejected at the executor on epoch check.
     - test_name: dead_owner_shards_reclaimed
-      description: when a replica stops heartbeating, its shards become claimable and a peer reconciles that team's leases.
+      description: a stopped owner's shards become claimable; a peer reconciles that team's leases.
 
-** M5: Team-sharded routing + executor connection landing
+** M5: Executor gateways + durable command queue (multi-team executors)
    :PROPERTIES:
    :status: planned
    :END:
 
-   With single-writer-per-team the owner holds the executor connection
-   AND acts on it — so there is no cross-node command queue. This
-   milestone delivers routing + connection landing/adoption.
+   An executor serves multiple teams, so its single QUIC connection cannot
+   belong to a team owner. Connections are owned by executor gateways
+   (sharded by `executor_id`), bridged to team actors by a durable command
+   queue.
 
 *** Deliverables
-    - [ ] Shard map published in the DB (`team → owner endpoint`); request
-      routing to the owner (LB hash on team/workspace, or a transparent
-      proxy/`307`-redirect from any replica).
-    - [ ] Executor QUIC connections land on / are routed to the team
-      owner; on owner failure the executor redials and the new owner
-      (already holding the shard) adopts the connection.
-    - [ ] Cross-team reads served from any replica off the shared DB.
+    - [ ] `executor_gateways` table (own connection by `executor_id`,
+      epoch + lease + failover); QUIC routes to a gateway by executor id
+      (not team — team may be invisible at handshake).
+    - [ ] `commands` queue: team actor enqueues (idempotent on
+      `command_id`, carrying shard epoch); the connection-owning gateway
+      consumes (`FOR UPDATE SKIP LOCKED`), dispatches over QUIC, records
+      result; redelivery after failover is safe.
+    - [ ] Team request routing to the team owner (LB hash or proxy/`307`);
+      cross-team reads from any replica.
 
 *** Verification
+    - test_name: one_executor_serves_multiple_teams
+      description: a single executor connection (one gateway) services sessions from two different teams owned by two different replicas, via the command queue.
+    - test_name: command_dispatched_by_connection_owner
+      description: a command enqueued by team T's owner reaches the gateway holding that executor and is delivered once.
+    - test_name: command_redelivery_idempotent_after_gateway_failover
+      description: a claimed-but-unfinished command re-run after gateway failover does not double-execute.
     - test_name: team_mutation_routes_to_owner
       description: a team-scoped mutation sent to a non-owner replica is proxied/redirected to the owner.
-    - test_name: cross_team_read_served_by_any_replica
-      description: "list my teams" returns correctly from a replica owning none of them.
     - test_name: nixos_test_sharded_two_replicas_failover
       description: two replicas + shared Postgres behind a balancer; a team's sessions launch/run/teardown; kill the owner mid-session; a peer reclaims the shard, the executor reconnects, no leak, no double-action.
 
@@ -197,3 +212,31 @@
       description: given two eligible substrates, the one with the repo's starting-point snapshot cached is chosen.
     - test_name: prewarm_before_scheduled_task_fires
       description: capacity is warmed ahead of a scheduled task's fire time (mock clock).
+
+** M8: Production database HA + fault-injection release gates
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   "Postgres behind replicas" is not HA unless Postgres is. Make the DB a
+   true HA authority and gate the whole feature on fault-injection tests
+   that exercise exactly the failures this design defends against.
+
+*** Deliverables
+    - [ ] Multi-AZ Postgres + automated failover; PITR + rehearsed restore;
+      documented RPO/RTO; connection-admission limits; rolling-upgrade
+      migration compatibility (old + new replicas concurrent).
+    - [ ] Read routing policy: strong/primary reads for authz, membership,
+      shard ownership, lease/operation state, read-after-write; replicas
+      only for stale-tolerant history/analytics; time-partition session/
+      usage/audit append tables.
+
+*** Verification
+    - test_name: owner_dies_before_and_after_provider_create
+      description: kill the owner immediately before and immediately after a successful provider create; reconcile leaves exactly one tracked instance, no leak, no orphan.
+    - test_name: db_failover_midflight
+      description: trigger Postgres failover during active provisioning; in-flight ops resume from the operations ledger; no double-act, no leak.
+    - test_name: db_restore_with_live_cloud_resources
+      description: restore the DB to an earlier point while tagged cloud resources still run; the reconciler quarantines unknown resources (does not delete) and alerts.
+    - test_name: rolling_upgrade_mixed_schema_replicas
+      description: a rolling upgrade with old + new replicas concurrent serves traffic and migrations without lease/operation corruption.
