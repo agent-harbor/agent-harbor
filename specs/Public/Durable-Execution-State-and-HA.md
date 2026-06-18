@@ -408,6 +408,17 @@ explicit and distinct steps, not "a peer adopts the connection":
 The acceptance tests name these as separate properties (reconnect, ownership
 reassignment, command redelivery) rather than asserting a single "adopt".
 
+**Transport + drain requirements** (so a gateway loss isn't a thundering
+herd): executor reconnect uses backoff `1,2,5,10,30,60`s with **full jitter
+(0.5×–1.5×)**; gateways may return a signed `RetryAfter`; each gateway
+**rate-limits new handshakes independently** of its active-connection count;
+**ownership is committed only after successful executor auth + `Hello`**;
+during a Postgres outage a gateway may hold *provisional in-memory presence*
+but **does not dispatch newly-created normal commands**. Rollout **drain**:
+mark draining → remove from new-connection LB → notify ~5% of executors every
+10s (they reconnect with jitter) → wait for streams to quiesce → force-close
+only after the drain deadline.
+
 **Routing — any-replica ingress + internal owner routing (Finding from
 review).** Correctness must **not** depend on sticky load-balancer sessions
 or client-facing `307` redirects: redirects break SDK requests with bodies,
@@ -630,28 +641,54 @@ admission-shed, behavior is defined per operation, not left to chance:
 | Read-only / status views    | Served from replica/last-known where safe         |
 | Billing/projection writes   | Deferred to outbox; reconciled on recovery        |
 
-**"Stop/terminate stays available" needs a persistence story — but not a
-second consensus system (Finding from review).** A *newly requested*
-termination during a DB outage cannot follow the normal
-persist-before-external-effect rule, because the persistence authority is
-down. We **do not** answer this by casually building a custom peer-replicated
-gateway WAL — that quietly drags in replica selection, quorum, split-brain,
-log retention/replay, dedup, recovery, and key management, i.e. a *second
-durability authority* to monitor and test. Instead the first release picks
-**one explicit option**:
+**"Stop/terminate stays available" → an independent safety-action store, not a
+custom WAL (Finding from review).** A *newly requested* termination during a
+DB outage cannot follow the normal persist-before-external-effect rule. We do
+**not** answer this with a peer-replicated gateway WAL (that is a second
+consensus + recovery subsystem). Instead a brand-new stop/terminate during a
+Postgres outage goes through a narrow `SafetyActionStore` backed by a
+**strongly-consistent object/KV store with conditional creation** (the same
+object tier; MinIO with replicated quorum for the local/on-prem harness) — an
+*emergency ledger*, not a broker:
 
-1. **Narrow guarantee (default).** Only *already-persisted* stop/terminate
-   workflows continue during the outage; a brand-new termination request
-   **waits for DB recovery**. Cost exposure in the gap is bounded by provider
-   instance TTLs + the reconciler, not by a bespoke log.
-2. **Independent managed authority.** If we need new terminations to survive
-   the outage, use a small **managed** durable store with conditional
-   writes / quorum (not hand-rolled gateway replication) as the emergency
-   record, reconciled into the operations ledger on recovery.
+```rust
+trait SafetyActionStore {
+    async fn create_if_absent(&self, action_id: ActionId, req: SafetyActionRequest)
+        -> Result<CreateResult, SafetyStoreError>;
+    async fn append_result(&self, action_id: ActionId, res: SafetyActionResult)
+        -> Result<(), SafetyStoreError>;
+    async fn list_unreconciled(&self, cursor: Option<String>)
+        -> Result<Page<SafetyActionRecord>, SafetyStoreError>;
+}
+```
 
-Either way a provider-side action is **never** taken without a durable record
-reconciliation can later find — no silent, unaudited cloud mutations — and we
-do not invent a custom replicated WAL under the label "emergency journal".
+A new emergency stop/terminate proceeds **only when all four hold**, else only
+already-persisted stop/terminate workflows continue (no provider mutation
+without a durable record):
+
+1. a valid server-signed **`CostControlCapability`** (minted only *after* the
+   normal live-membership + named-permission check; ≤5-min TTL; carries
+   `user_id`/`org_id`/perms/`session_id`/JTI; grants **only**
+   `executor.stop`/`executor.terminate` — never start/resize/restore/provision/
+   billing; rotated on acting-org change);
+2. a current **safety resource descriptor** in the store (encrypted+signed
+   projection carrying `resource_generation` + encrypted provider URI);
+3. a successful **conditional write** to the `SafetyActionStore`;
+4. a provider operation that is **idempotent or reconcilable** (the
+   `action_id` is the provider idempotency key).
+
+The safety controller rejects an action whose expected `resource_generation`
+doesn't match the descriptor (so a delayed stop can't hit a replacement
+resource that reused the executor id), and **only the safety controller holds
+provider credentials** (not gateways or browser-facing replicas). Flow:
+verify capability → load descriptor → conditional `request/{action_id}.json`
+→ `202` → provider call keyed by `action_id` → append `result/...` → import
+into the operations ledger on Postgres recovery. The accepted trade-off is a
+deliberate **≤5-min revocation lag** during an outage, for cost-reducing
+actions only — stated explicitly. This emergency path covers *Postgres*
+unavailability while the safety store + provider APIs are reachable; it is
+not an availability promise during a full cell/regional outage. (Hosted SLOs
+for this path live in the platform spec.)
 
 **"Events buffered" must be bounded AND reuse the existing protocol (Finding
 from review).** "Keep running and buffer" without a limit turns a DB incident
@@ -676,6 +713,22 @@ fixes these decisions:
 - **Differentiated streams:** PTY data, structured events, and AHR recordings
   have distinct durability/retention rules (not one blob policy).
 - **Backpressure** propagates gateway→executor when the spool fills.
+
+Concretely: every frame carries `(session_id, stream_id, producer_epoch,
+sequence_number)` — `producer_epoch` bumps when a session runner is recreated,
+`sequence_number` is strictly increasing within an epoch, and the append store
+is unique on the full tuple. Gateways return **cumulative ack through N**; the
+executor deletes local segments only past that ack and **resumes from the last
+acked tuple** on reconnect (duplicate retransmission is expected and
+deduped). A gateway may buffer for batching but **acknowledges only after the
+append store / object-segment manifest is durable** — gateway memory is never
+the sole durable copy of an acked event. On a full spool the drop policy is by
+**data class**: audit / command-outcome / lifecycle events are *never*
+dropped; required AHR/PTY recording *pauses or safely stops the session*
+rather than dropping; best-effort metrics aggregate-or-drop with counters;
+reconstructable UI projections are dropped and rebuilt. (Concrete per-session/
+per-org spool limits + high/critical/hard marks are a hosted profile in the
+platform spec.)
 
 ### Scaling evolution: a cell-based topology (target)
 
@@ -735,7 +788,31 @@ dual-write interval**:
   in-flight work fenced at cutover is rejected exactly like a stale-epoch op.
 
 This is the cell-level analogue of the per-shard epoch fencing: the routing
-generation is to cells what `shard_epoch` is to shards.
+generation is to cells what `shard_epoch` is to shards. The directory row:
+
+```sql
+CREATE TABLE org_cell_routes (
+  org_id UUID PRIMARY KEY,
+  home_cell_id TEXT NOT NULL,
+  routing_epoch BIGINT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN
+    ('active','preparing','source_fenced','cutover','retiring')),
+  move_id UUID, source_cell_id TEXT, target_cell_id TEXT,
+  updated_at TIMESTAMPTZ NOT NULL
+);
+```
+
+Every internally-routed request/operation/command carries `{org_id,
+home_cell_id, routing_epoch, route_issued_at, request_id}` in a **short-lived
+edge-signed routing envelope** — never accepted from browser headers. **v1
+does cold moves only**: directory `preparing@e` → target imports a snapshot
+read-only → source drains + installs a write fence for `e` → transfer final
+deltas/leases/recordings/commands → directory CAS `(source,e)→(target,e+1)` →
+target enables writes for `e+1` → source permanently rejects writes with epoch
+≤ `e` → reconcile/retire source resources. A request hitting the source with a
+stale epoch gets an internal `route_stale` (the edge refreshes the directory
+and retries internally only if idempotent — no client-visible `307`). Live
+session re-home stays deferred until the cold path + fences are proven.
 
 The cell topology itself is deferred work, not a first-launch requirement —
 but the canonical `(cell_id, shard_id)` identity, the shard key, routing,

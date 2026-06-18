@@ -245,7 +245,7 @@
     - test_name: gateway_failover_reconnect_reassign_redeliver
       description: gateway failover is three distinct, separately-asserted steps — the executor RECONNECTS+re-auths to another gateway (no peer "adopts" the live QUIC connection), gateway OWNERSHIP of the executor_id is REASSIGNED via lease claim, and a claimed-but-unfinished command is REDELIVERED without double-execution (executor-side dedupe).
     - test_name: gateway_reconnect_storm
-      description: kill a gateway holding THOUSANDS of connections; reconnects are jittered + admission-controlled, authorization traffic stays responsive, command queues do not spin while executors are absent, and the new gateway drains safely during a subsequent rollout.
+      description: kill a gateway holding ~5,000 live connections; ≥95% of affected executors reconnect within 60s (backoff 1,2,5,10,30,60s full-jitter), no command executes twice, API/auth DB pools stay below their admission threshold, command queues do not spin while executors are absent, and a SECOND gateway can be drained immediately afterward without oscillation.
     - test_name: team_mutation_routes_to_owner
       description: a team-scoped mutation sent to a non-owner replica is proxied to the owner over internal RPC (not a client redirect) and a stale-owner response triggers exactly one ownership refresh + retry.
     - test_name: executor_restart_preserves_dedupe_and_epoch
@@ -377,10 +377,20 @@
       description: a high-volume org flooding the operations/commands queues does not starve other orgs; weighted-fair dispatch + age-based anti-starvation keep every org progressing.
     - test_name: degraded_mode_matrix_holds_during_db_outage
       description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix.
-    - test_name: emergency_stop_during_db_outage_per_chosen_option
-      description: with the default narrow guarantee, a NEW stop/terminate issued while Postgres is down WAITS for recovery (already-persisted stop workflows continue; provider TTLs + reconciler bound exposure); if the independent-managed-authority option is enabled instead, the new request is recorded there (conditional-write/quorum) and reconciled on recovery. Either way no silent unaudited cloud mutation, and no custom peer-replicated gateway WAL.
-    - test_name: event_buffering_is_bounded_under_db_outage
-      description: during a prolonged outage, per-session/per-tenant spool bytes+age are capped; on disk pressure NEW work stops before recordings are dropped; after recovery events reconcile in order without duplication.
+    - test_name: emergency_stop_via_safety_action_store
+      description: a NEW stop/terminate while Postgres is down proceeds only with a valid CostControlCapability + current safety descriptor + a conditional create_if_absent in the SafetyActionStore + an idempotent provider op; the action_id is the provider idempotency key; a stale resource_generation is rejected; the record imports into the operations ledger on recovery; absent any precondition, only already-persisted stop workflows continue. No silent mutation, no custom peer-replicated WAL.
+    - test_name: cost_control_capability_is_scoped_and_short_lived
+      description: a CostControlCapability is minted only after the live-membership + permission check, expires within 5 minutes, grants only executor.stop/terminate (never start/resize/provision/billing), and is rotated on acting-org change.
+    - test_name: gateway_loss_after_receive_before_append_does_not_lose_event
+      description: a gateway dies after receiving a frame but before the append store durably acked it; the executor still holds it (not acked) and replays it — no acked-event loss, gateway memory is never the sole durable copy.
+    - test_name: gateway_loss_after_append_before_ack_causes_deduped_replay
+      description: a gateway dies after the append store persisted a frame but before acking the executor; replay is deduped on (session_id, stream_id, producer_epoch, sequence_number).
+    - test_name: executor_restarts_and_replays_from_last_ack
+      description: an executor restart resumes from the last cumulative ack; no gap, no duplication after dedupe.
+    - test_name: required_recording_pauses_instead_of_silent_drop
+      description: at the hard spool mark, a session whose AHR/PTY recording is mandatory pauses (or safely stops) rather than silently dropping required data; audit/lifecycle events are never dropped.
+    - test_name: spool_recovery_drains_at_twice_live_ingest
+      description: after an outage the spool drains at ≥2× live ingestion until caught up.
     - test_name: ha_gates_run_on_postgres_not_sqlite
       description: the HA/security gate suite executes against PostgreSQL (RLS, roles, partitions, SKIP LOCKED, failover); SQLite is exercised only for local single-node mode.
     - test_name: capacity_envelope_slos_measured_under_load
