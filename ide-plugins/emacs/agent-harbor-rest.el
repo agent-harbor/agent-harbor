@@ -18,6 +18,7 @@
 (require 'agent-harbor-models)
 
 (declare-function plz "ext:plz")
+(declare-function plz-error-p "ext:plz")
 
 (defgroup agent-harbor-rest nil
   "Agent Harbor REST client."
@@ -208,6 +209,104 @@ for the broader policy on workspace-load-sensitive deadlines."
 (defun agent-harbor-rest-get-json (url &optional retry-delays)
   "Fetch URL as JSON, retrying with RETRY-DELAYS at the boundary."
   (agent-harbor-rest-json-request "GET" url nil retry-delays))
+
+(defun agent-harbor-rest--plz-get-json-async (url callback error-callback)
+  "Asynchronously GET URL as JSON through plz, dispatching to CALLBACK or ERROR-CALLBACK.
+Returns the plz process object so callers can track it as in-flight."
+  (plz 'get url
+    :as (lambda ()
+          (json-parse-buffer :object-type 'alist :array-type 'list
+                             :null-object nil :false-object :false))
+    :headers '(("Accept" . "application/json"))
+    :timeout agent-harbor-rest-timeout
+    :then (lambda (result) (funcall callback result))
+    :else (lambda (err)
+            (when error-callback
+              (funcall error-callback
+                       (if (plz-error-p err)
+                           (format "%S" err)
+                         (error-message-string err)))))))
+
+(defun agent-harbor-rest--curl-get-json-async (url callback error-callback)
+  "Asynchronously GET URL as JSON through curl, dispatching to CALLBACK or ERROR-CALLBACK.
+Returns the curl process object so callers can track it as in-flight."
+  (let* ((buffer (generate-new-buffer " *agent-harbor-curl-async*"))
+         (args `("--noproxy" "*" "--fail-with-body" "--silent" "--show-error" "--location"
+                 "--max-time" ,(number-to-string agent-harbor-rest-timeout)
+                 "--request" "GET"
+                 "--header" "Accept: application/json"
+                 ,url))
+         (process (make-process
+                   :name "agent-harbor-curl-async"
+                   :buffer buffer
+                   :command (cons "curl" args)
+                   :noquery t
+                   :connection-type 'pipe
+                   :sentinel
+                   (lambda (proc _event)
+                     (unless (process-live-p proc)
+                       (unwind-protect
+                           (let ((status (process-exit-status proc))
+                                 (body (and (buffer-live-p buffer)
+                                            (with-current-buffer buffer
+                                              (decode-coding-string (buffer-string) 'utf-8)))))
+                             (if (and (integerp status) (zerop status))
+                                 (condition-case err
+                                     (funcall callback
+                                              (agent-harbor-rest--decode-json-string body))
+                                   (error (when error-callback
+                                            (funcall error-callback (error-message-string err)))))
+                               (when error-callback
+                                 (funcall error-callback
+                                          (format "curl request failed for %s: %s" url body)))))
+                         (when (buffer-live-p buffer)
+                           (kill-buffer buffer))))))))
+    process))
+
+(defun agent-harbor-rest--url-get-json-async (url callback error-callback)
+  "Asynchronously GET URL as JSON through url.el, dispatching to CALLBACK or ERROR-CALLBACK.
+Returns nil; url.el manages its own retrieval buffer/process internally."
+  (let ((url-request-method "GET")
+        (url-request-extra-headers '(("Accept" . "application/json")))
+        (url-proxy-services nil))
+    (url-retrieve
+     url
+     (lambda (status)
+       (let ((retrieval-buffer (current-buffer)))
+         (unwind-protect
+             (if (plist-get status :error)
+                 (when error-callback
+                   (funcall error-callback (format "%S" (plist-get status :error))))
+               (condition-case err
+                   (let ((http-status (bound-and-true-p url-http-response-status)))
+                     (if (and (integerp http-status) (<= 200 http-status 299))
+                         (funcall callback (agent-harbor-rest--json-from-current-buffer))
+                       (when error-callback
+                         (funcall error-callback
+                                  (format "request failed for %s with HTTP %s" url http-status)))))
+                 (error (when error-callback
+                          (funcall error-callback (error-message-string err))))))
+           (when (buffer-live-p retrieval-buffer)
+             (kill-buffer retrieval-buffer)))))
+     nil t)
+    nil))
+
+(defun agent-harbor-rest-get-json-async (url callback &optional error-callback)
+  "Asynchronously GET URL as JSON, dispatching to CALLBACK on success.
+On failure, ERROR-CALLBACK is invoked with a string message when provided.
+
+Uses plz (with `:then'/`:else'), falling back to an async curl
+`make-process' and finally to an async `url-retrieve'.  Returns the
+backing process object when one exists (plz/curl), or nil for the
+url.el path; callers use the return value only to detect whether a
+request was actually launched, not to block on it."
+  (cond
+   ((require 'plz nil t)
+    (agent-harbor-rest--plz-get-json-async url callback error-callback))
+   ((executable-find "curl")
+    (agent-harbor-rest--curl-get-json-async url callback error-callback))
+   (t
+    (agent-harbor-rest--url-get-json-async url callback error-callback))))
 
 (defun agent-harbor-rest--response-body-string ()
   "Return the current url.el response body as a unibyte string."

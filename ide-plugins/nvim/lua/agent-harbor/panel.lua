@@ -31,6 +31,14 @@ local state = {
   sse_event_count = 0,
   refresh_scheduled = false,
   refreshing = false,
+  -- Async refresh bookkeeping.
+  inflight = 0,
+  last_refresh_time = nil,
+  tasks_loaded = false,
+  diff_loaded = {},
+  history_loaded = {},
+  live_session_ids = nil,
+  spinner_index = 0,
   selected_task_id = nil,
   selected_stream_session_id = nil,
   accordion_collapsed = false,
@@ -552,15 +560,6 @@ local function branch_from_cache(branch_ref)
   return nil
 end
 
-local function refresh_branches()
-  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 5000 })
-  if ok and type(branches) == "table" then
-    state.branches = branches
-  else
-    state.branches = {}
-  end
-end
-
 local function branch_for_id_or_name(branch_ref)
   local cached = branch_from_cache(branch_ref)
   if cached then
@@ -606,13 +605,51 @@ local function stop_stale_sse(live_ids)
   end
 end
 
-local function refresh_diff_files(id)
-  local ok, diff = pcall(rest.task_diff, daemon.endpoint, id, { timeout_ms = 5000 })
-  if not ok or type(diff) ~= "table" then
-    state.task_diff_status[id] = {
-      ok = false,
-      error = ok and "daemon diff response was not an object" or tostring(diff),
-    }
+local function api_url(...)
+  return rest.api_base_url(daemon.endpoint) .. table.concat({ ... })
+end
+
+-- Register one outstanding async daemon request.
+local function inflight_inc()
+  state.inflight = state.inflight + 1
+end
+
+-- Mark one async request resolved and finalize the sweep once idle. The render
+-- runs on every resolution so the panel converges as responses land; the
+-- e2e harness's `vim.wait` pumps the event loop, firing these callbacks.
+local function inflight_dec()
+  state.inflight = math.max(0, state.inflight - 1)
+  if state.refreshing and state.inflight == 0 then
+    state.refreshing = false
+    state.last_refresh_time = (vim.uv or vim.loop).now()
+    stop_stale_sse(state.live_session_ids or {})
+  end
+  local ok, err = pcall(M.render)
+  if not ok then
+    state.last_error = tostring(err)
+  end
+end
+
+-- Issue an async GET, dispatching the decoded JSON to `on_success`. Failures
+-- are swallowed at the leaf (mirroring the former per-call pcall guards) so a
+-- single slow/missing endpoint cannot strand the whole sweep.
+local function async_get(url, on_success)
+  inflight_inc()
+  rest.get_json_async(url, function(ok, value)
+    if ok then
+      local handler_ok, handler_err = pcall(on_success, value)
+      if not handler_ok then
+        state.last_error = tostring(handler_err)
+      end
+    end
+    inflight_dec()
+  end, { timeout_ms = 5000 })
+end
+
+local function store_diff_files(id, diff)
+  if type(diff) ~= "table" then
+    state.task_diff_status[id] = { ok = false, error = "daemon diff response was not an object" }
+    state.diff_loaded[id] = true
     return
   end
   local files = {}
@@ -632,98 +669,147 @@ local function refresh_diff_files(id)
   table.sort(out)
   state.task_diff_files[id] = out
   state.task_diff_status[id] = { ok = true, error = nil }
+  state.diff_loaded[id] = true
+end
+
+local function refresh_diff_files(id)
+  async_get(api_url("/tasks/", rest.path_escape(id), "/diff"), function(diff)
+    store_diff_files(id, diff)
+  end)
 end
 
 local function refresh_feedback(id)
-  local ok, feedback = pcall(rest.list_feedback, daemon.endpoint, id, { timeout_ms = 5000 })
-  if ok and type(feedback) == "table" then
-    state.task_feedback[id] = feedback
-  else
-    state.task_feedback[id] = {}
-  end
+  async_get(api_url("/tasks/", rest.path_escape(id), "/feedback"), function(json)
+    state.task_feedback[id] = (type(json) == "table" and get(json, "items")) or {}
+  end)
 end
 
--- Deep-refresh a single task: pull its sessions, diff, feedback, and stream
--- each session's history into the local store. Expensive (5-7 REST round-trips
--- per call), so M.refresh only runs it for the focused task to keep the panel
--- responsive on daemons that host many task records (the loop driver alone
--- creates one sub-task per role per iteration, and a PLANNING strategy run
--- can easily expand the per-tenant task count by an order of magnitude).
-local function deep_refresh_task(id, live_ids)
-  if not id then
-    return
-  end
-  local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 5000 })
+-- Async deep-refresh of a single focused task: pulls its sessions, diff,
+-- feedback, and each session's history / branches into the local store via
+-- non-blocking GETs. Expensive (5-7 REST round-trips per call), so the sweep
+-- only runs it for the focused task to keep the panel responsive on daemons
+-- that host many task records (the loop driver alone creates one sub-task per
+-- role per iteration, and a PLANNING strategy run can easily expand the
+-- per-tenant task count by an order of magnitude).
+local function deep_refresh_sessions(id, sessions)
   state.task_sessions[id] = sessions
   refresh_diff_files(id)
   refresh_feedback(id)
   for _, session in ipairs(sessions) do
     local sid = session_id(session)
     if sid then
-      if live_ids then
-        live_ids[sid] = true
+      if state.live_session_ids then
+        state.live_session_ids[sid] = true
       end
-      local history = rest.session_history(daemon.endpoint, sid, {
-        timeout_ms = 5000,
-        limit = config.get().panel.history_limit,
-      })
-      state.session_history_counts[sid] = get(history, "total_count") or 0
-      merge_events(sid, history_events(history))
+      async_get(
+        api_url("/sessions/", rest.path_escape(sid), "/events/history?limit=", tostring(config.get().panel.history_limit)),
+        function(history)
+          state.session_history_counts[sid] = get(history, "total_count") or 0
+          state.history_loaded[sid] = true
+          merge_events(sid, history_events(history))
+        end
+      )
       start_sse(sid)
     end
   end
 end
 
-function M.refresh()
-  if state.refreshing then
+local function deep_refresh_task(id)
+  if not id then
     return
   end
-  state.refreshing = true
-  local ok, err = pcall(function()
-    daemon.refresh()
-    state.last_error = nil
-    if daemon.state ~= "connected" or not daemon.endpoint then
-      return
-    end
+  async_get(api_url("/tasks/", rest.path_escape(id), "/sessions"), function(json)
+    local sessions = (type(json) == "table" and get(json, "sessions")) or {}
+    deep_refresh_sessions(id, sessions)
+  end)
+end
 
-    state.tasks = rest.list_tasks(daemon.endpoint, { timeout_ms = 5000 })
-    state.full_sessions = {}
-    for _, session in ipairs(rest.list_sessions(daemon.endpoint, { timeout_ms = 5000 })) do
+function M.refresh()
+  -- Daemon discovery is a fast local PID-file handshake; keep it synchronous so
+  -- the connected/disconnected gate is decided before any REST work is issued.
+  local ok, err = pcall(daemon.refresh)
+  if not ok then
+    state.last_error = tostring(err)
+  end
+
+  if daemon.state ~= "connected" or not daemon.endpoint then
+    local rendered, render_err = pcall(M.render)
+    if not rendered then
+      state.last_error = tostring(render_err)
+    end
+    return
+  end
+
+  -- Re-entrancy guard: while a sweep is settling, just re-render with whatever
+  -- has landed instead of launching a duplicate, double-counted request set.
+  if state.refreshing then
+    local rendered, render_err = pcall(M.render)
+    if not rendered then
+      state.last_error = tostring(render_err)
+    end
+    return
+  end
+
+  state.last_error = nil
+  state.refreshing = true
+  state.live_session_ids = {}
+  -- Hold the inflight count above zero across the whole sweep setup so an
+  -- early-resolving leaf cannot finalize the sweep before later requests are
+  -- even issued. The stores are NOT cleared up-front: each focused-task entry
+  -- and full-session row is overwritten in place as fresh responses land, so a
+  -- mid-sweep state read (the e2e poll loops read between refreshes) never sees
+  -- the focused task momentarily stripped of its sessions / branches.
+  inflight_inc()
+
+  -- The focused task id usually carries over from the previous sweep, so kick
+  -- off its deep-refresh immediately and in parallel with the `/tasks` list
+  -- fetch rather than chaining behind it. This halves the sweep's critical
+  -- path (tasks -> sessions -> history becomes sessions||tasks -> history),
+  -- which matters under heavy load where each round-trip nears the 5 s ceiling:
+  -- a faster sweep lets the focused session's event count keep advancing
+  -- between the e2e poll loop's stability ticks instead of plateauing while a
+  -- single long sweep is still in flight.
+  local primed_focus = state.selected_task_id
+  if primed_focus then
+    deep_refresh_task(primed_focus)
+  end
+
+  async_get(api_url("/branches"), function(json)
+    state.branches = (type(json) == "table" and get(json, "branches")) or {}
+  end)
+
+  async_get(api_url("/tasks"), function(json)
+    state.tasks = (type(json) == "table" and get(json, "tasks")) or {}
+    state.tasks_loaded = true
+    -- Only auto-focus the first task when nothing is selected yet (initial
+    -- open). Do NOT steal focus from an explicit selection just because it is
+    -- momentarily absent from an in-flight `/tasks` response — a just-created
+    -- task may not appear in a list fetched a beat earlier, and drifting focus
+    -- to the first row (a loop-driver sub-agent task) was the new-task-flow
+    -- regression.
+    if state.selected_task_id == nil then
+      state.selected_task_id = state.tasks[1] and task_id(state.tasks[1]) or nil
+    end
+    -- Deep-refresh the focused task unless we already primed the very same one
+    -- above (avoid a duplicate fan-out). A selection change here still triggers
+    -- the deep-refresh for the new focus.
+    if state.selected_task_id and state.selected_task_id ~= primed_focus then
+      deep_refresh_task(state.selected_task_id)
+    end
+  end)
+
+  async_get(api_url("/sessions?perPage=100"), function(json)
+    local items = (type(json) == "table" and get(json, "items")) or {}
+    for _, session in ipairs(items) do
       if session_id(session) then
         state.full_sessions[session_id(session)] = session
       end
     end
-    refresh_branches()
-
-    local selected_exists = false
-    for _, task in ipairs(state.tasks) do
-      selected_exists = selected_exists or task_id(task) == state.selected_task_id
-    end
-    if not selected_exists then
-      state.selected_task_id = state.tasks[1] and task_id(state.tasks[1]) or nil
-    end
-
-    -- Only deep-refresh the currently focused task. Non-focused tasks render
-    -- from the cheap `list_tasks` summary (status, title, session ids) so the
-    -- accordion stays fresh without paying for an O(N) blast of per-task
-    -- session / diff / feedback / history fan-out every poll cycle. This
-    -- matches the spec contract that the focused task is the source of
-    -- timeline cards and modified files; other accordion rows only show
-    -- their summary line and are populated on demand when the user focuses
-    -- them via `M.select_task`.
-    local live_ids = {}
-    local focused_id = state.selected_task_id
-    deep_refresh_task(focused_id, live_ids)
-    stop_stale_sse(live_ids)
   end)
-  if not ok then
-    state.last_error = tostring(err)
-  end
-  local rendered, render_err = pcall(M.render)
-  if not rendered then
-    state.last_error = tostring(render_err)
-  end
-  state.refreshing = false
+
+  -- Release the setup hold; if everything above already resolved, this
+  -- finalizes the sweep.
+  inflight_dec()
 end
 
 local function timeline_session_events()
@@ -928,17 +1014,79 @@ local function render_feedback_banner(lines, task_id_for_feedback, feedback)
   end
 end
 
+local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+
+local function spinner_frame()
+  return SPINNER_FRAMES[(state.spinner_index % #SPINNER_FRAMES) + 1]
+end
+
+local function last_refresh_seconds_ago()
+  if not state.last_refresh_time then
+    return nil
+  end
+  local now = (vim.uv or vim.loop).now()
+  return math.max(0, math.floor((now - state.last_refresh_time) / 1000))
+end
+
+local function retry_seconds()
+  return math.max(1, math.floor((config.get().daemon.poll_interval_ms or 1000) / 1000))
+end
+
+-- Balanced daemon status line: an animated spinner while requests are in
+-- flight, a "updated Ns ago" idle line when connected, and a retry/backoff
+-- line when disconnected.
+local function daemon_progress_line()
+  if daemon.state == "connected" then
+    if state.inflight > 0 then
+      return ("Daemon: connected   %s refreshing…"):format(spinner_frame())
+    end
+    local ago = last_refresh_seconds_ago()
+    if ago then
+      return ("Daemon: connected · updated %ds ago"):format(ago)
+    end
+    return "Daemon: connected"
+  elseif daemon.state == "starting" then
+    return ("Daemon: connecting   %s"):format(spinner_frame())
+  end
+  return ("Daemon: unreachable — retrying in %ds"):format(retry_seconds())
+end
+
+local function submitting_now()
+  local entry_ok, entry = pcall(function()
+    return require("agent-harbor.task-entry").test_state()
+  end)
+  if entry_ok and entry and entry.submitting == true then
+    return true
+  end
+  local reply_ok, reply_state = pcall(function()
+    return require("agent-harbor.reply").test_state()
+  end)
+  if reply_ok and reply_state and reply_state.submitting == true then
+    return true
+  end
+  return false
+end
+
 function M.render()
   if not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
     return
+  end
+  -- Advance the animated spinner on every render while requests are in flight
+  -- so the in-flight indicator visibly cycles even during a long sweep.
+  if state.inflight > 0 then
+    state.spinner_index = state.spinner_index + 1
   end
   state.line_map = {}
   local lines = {}
   add_line(lines, "Agent Harbor")
   add_line(lines, "")
   add_line(lines, ("Daemon: AH %s %s"):format((config.get().statusline.icons[daemon.state] or ""), daemon.state))
+  add_line(lines, daemon_progress_line())
   if state.last_error then
     add_line(lines, "Error: " .. state.last_error)
+  end
+  if submitting_now() then
+    add_line(lines, "Submitting…")
   end
   add_line(lines, "Help: [Docs]", { docs_action = true })
   add_line(lines, "")
@@ -949,7 +1097,7 @@ function M.render()
       add_line(lines, "  " .. (task_title(task) or ""))
     end
   elseif #state.tasks == 0 then
-    add_line(lines, "  No active tasks.")
+    add_line(lines, state.tasks_loaded and "  No active tasks." or "  Loading tasks…")
   else
     for _, task in ipairs(state.tasks) do
       render_task_row(lines, task, task_id(task) == selected_task_id())
@@ -986,16 +1134,26 @@ function M.render()
     add_line(lines, "  Daemon diff error: " .. diff_status.error)
   end
   state.render.modified_files = modified_files()
-  if #state.render.modified_files == 0 then
-    add_line(lines, "  None")
-  else
+  local selected_id_for_diff = selected_task_id()
+  local diff_known = selected_id_for_diff and state.diff_loaded[selected_id_for_diff] or false
+  if #state.render.modified_files > 0 then
     for _, file in ipairs(state.render.modified_files) do
       add_line(lines, "  " .. file)
     end
+  elseif diff_known then
+    add_line(lines, "  None")
+  else
+    add_line(lines, "  Loading…")
   end
   add_line(lines, "")
 
   state.render.timeline_cards = timeline_cards()
+  local selected_sid_for_history = selected_session_id()
+  local history_known = (not selected_sid_for_history)
+    or state.history_loaded[selected_sid_for_history]
+  if #state.render.timeline_cards == 0 and not history_known then
+    add_line(lines, "Loading activity…")
+  end
   local timeline_lines, extmarks = timeline.render(state.bufnr, state.render.timeline_cards)
   local timeline_start = #lines
   for _, line in ipairs(timeline_lines) do
@@ -1384,6 +1542,16 @@ function M.side_panel_state()
     },
     header = {
       newTaskButtonVisible = false,
+    },
+    progress = {
+      inFlight = state.inflight,
+      refreshing = state.inflight > 0,
+      lastRefreshSecondsAgo = last_refresh_seconds_ago(),
+      daemonLine = daemon_progress_line(),
+      tasksLoaded = state.tasks_loaded == true,
+      diffLoaded = (selected_id and state.diff_loaded[selected_id]) == true,
+      historyLoaded = (selected_session and state.history_loaded[selected_session]) == true,
+      submitting = submitting_now(),
     },
     tasks = tasks,
     activeTasks = {

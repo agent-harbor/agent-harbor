@@ -254,6 +254,89 @@ function M.json_request(method, url, body, opts)
   return system_request(method, url, body, rescue_timeout, opts.expected_head)
 end
 
+-- Asynchronous GET that returns control to the caller immediately. The
+-- response is delivered to `callback(ok, result_or_error)` on the main loop
+-- via `vim.schedule`, so callers can mutate editor state / redraw safely. When
+-- plenary.curl is unavailable we fall back to `vim.system` (its callback form
+-- already runs off the main loop) and marshal the decoded result back with
+-- `vim.schedule`. This is the non-blocking counterpart to `M.json_request`
+-- used by the panel's refresh sweep; the synchronous path is retained for the
+-- action/command code paths that still need an immediate value.
+function M.get_json_async(url, callback, opts)
+  opts = opts or {}
+  local timeout_ms = opts.timeout_ms or M.default_timeout_ms
+
+  local function finish(ok, value)
+    vim.schedule(function()
+      callback(ok, value)
+    end)
+  end
+
+  local ok_curl, curl = pcall(require, "plenary.curl")
+  if ok_curl and type(curl.request) == "function" then
+    local request_ok, request_err = pcall(curl.request, {
+      url = url,
+      method = "GET",
+      timeout = timeout_ms,
+      headers = { ["Accept"] = "application/json" },
+      callback = function(response)
+        local status = tonumber(response and (response.status or response.status_code) or 0)
+        if status < 200 or status >= 300 then
+          finish(false, ("daemon request failed for %s with HTTP %s"):format(url, status))
+          return
+        end
+        local decode_ok, decoded = pcall(decode_json, response.body or "")
+        if not decode_ok then
+          finish(false, tostring(decoded))
+        else
+          finish(true, decoded)
+        end
+      end,
+    })
+    if not request_ok then
+      finish(false, tostring(request_err))
+    end
+    return
+  end
+
+  if type(vim.system) ~= "function" then
+    finish(false, "no async HTTP backend available (need plenary.curl or vim.system)")
+    return
+  end
+
+  local args = {
+    "curl",
+    "--noproxy",
+    "*",
+    "--fail-with-body",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--max-time",
+    string.format("%.3f", timeout_ms / 1000),
+    "--request",
+    "GET",
+    "--header",
+    "Accept: application/json",
+    url,
+  }
+  local spawn_ok, spawn_err = pcall(vim.system, args, { text = true }, function(result)
+    if not result or result.code ~= 0 then
+      finish(false, ("curl request failed for %s: %s"):format(url, result and (result.stderr or result.code) or "no result"))
+      return
+    end
+    local decode_ok, decoded = pcall(decode_json, result.stdout or "")
+    if not decode_ok then
+      finish(false, tostring(decoded))
+    else
+      finish(true, decoded)
+    end
+  end)
+  if not spawn_ok then
+    finish(false, tostring(spawn_err))
+  end
+end
+
 function M.bytes_request(method, url, body, opts)
   opts = opts or {}
   return system_bytes_request(method, url, body, opts.timeout_ms or M.default_timeout_ms, opts.content_type, opts.expected_head)

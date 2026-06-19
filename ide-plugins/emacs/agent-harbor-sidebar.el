@@ -71,6 +71,29 @@
 (defvar agent-harbor-sidebar--last-error nil)
 (defvar agent-harbor-sidebar--refresh-timer nil)
 (defvar agent-harbor-sidebar-last-share nil)
+
+(defvar agent-harbor-sidebar--inflight-count 0
+  "Number of asynchronous daemon requests currently outstanding.")
+(defvar agent-harbor-sidebar--refresh-active nil
+  "Non-nil while an async refresh sweep is in progress.
+Acts as the re-entrancy guard so overlapping timer-driven refreshes do
+not duplicate in-flight work or double-count requests.")
+(defvar agent-harbor-sidebar--last-refresh-time nil
+  "`float-time' at which the last refresh sweep fully completed.")
+(defvar agent-harbor-sidebar--tasks-loaded nil
+  "Non-nil once a task list has been confirmed from the daemon at least once.")
+(defvar agent-harbor-sidebar--diff-loaded (make-hash-table :test #'equal)
+  "Per-task-id flag: non-nil once the modified-file set has been confirmed.")
+(defvar agent-harbor-sidebar--history-loaded (make-hash-table :test #'equal)
+  "Per-session-id flag: non-nil once focused-task history has arrived.")
+(defvar agent-harbor-sidebar--spinner-frames
+  ["⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"]
+  "Braille spinner frames cycled while requests are in flight.")
+(defvar agent-harbor-sidebar--spinner-index 0
+  "Current index into `agent-harbor-sidebar--spinner-frames'.")
+(defvar agent-harbor-sidebar--live-session-ids nil
+  "Session ids seen during the current async refresh sweep.
+Used to stop stale SSE clients once the sweep settles.")
 (defvar-local agent-harbor-preview nil)
 (defvar-local agent-harbor-preview-branch-id nil)
 (defvar-local agent-harbor-preview-path nil)
@@ -527,8 +550,53 @@ the same inner activity would deduplicate by the wrapper's identical
        (remhash session-id agent-harbor-sidebar--sse-clients)))
    agent-harbor-sidebar--sse-clients))
 
-(defun agent-harbor-sidebar--refresh-diff-files (task-id)
-  "Refresh modified files for TASK-ID from the diff endpoint when available.
+(defun agent-harbor-sidebar--api-url (&rest segments)
+  "Join SEGMENTS onto the discovered daemon API base URL."
+  (apply #'concat
+         (agent-harbor-rest-api-base-url agent-harbor-daemon-endpoint)
+         segments))
+
+(defun agent-harbor-sidebar--inflight-inc ()
+  "Register one outstanding async daemon request."
+  (setq agent-harbor-sidebar--inflight-count
+        (1+ agent-harbor-sidebar--inflight-count)))
+
+(defun agent-harbor-sidebar--inflight-dec ()
+  "Mark one async daemon request as resolved and finalize the sweep when idle."
+  (setq agent-harbor-sidebar--inflight-count
+        (max 0 (1- agent-harbor-sidebar--inflight-count)))
+  (when (and agent-harbor-sidebar--refresh-active
+             (zerop agent-harbor-sidebar--inflight-count))
+    (setq agent-harbor-sidebar--refresh-active nil
+          agent-harbor-sidebar--last-refresh-time (float-time))
+    (agent-harbor-sidebar--stop-stale-sse
+     agent-harbor-sidebar--live-session-ids))
+  (agent-harbor-sidebar-render))
+
+(defvar agent-harbor-sidebar--live-session-ids nil
+  "Session ids seen during the current async refresh sweep.
+Used to stop stale SSE clients once the sweep settles.")
+
+(defun agent-harbor-sidebar--async-get (url on-success)
+  "Issue an async GET to URL, invoking ON-SUCCESS with the parsed JSON.
+Increments the in-flight counter immediately and decrements it (with a
+re-render) when the request resolves, whether or not it succeeded.
+Failures are swallowed at the leaf so a single slow/missing endpoint
+does not strand the whole sweep, matching the sync code's per-call
+`condition-case' guards."
+  (agent-harbor-sidebar--inflight-inc)
+  (agent-harbor-rest-get-json-async
+   url
+   (lambda (json)
+     (condition-case nil
+         (funcall on-success json)
+       (error nil))
+     (agent-harbor-sidebar--inflight-dec))
+   (lambda (_message)
+     (agent-harbor-sidebar--inflight-dec))))
+
+(defun agent-harbor-sidebar--store-diff-files (task-id diff)
+  "Store modified files for TASK-ID parsed from daemon DIFF response.
 
 The daemon serializes `TaskDiffResponse' via Serde with
 `rename_all = \"camelCase\"', so the JSON field for untracked entries is
@@ -538,35 +606,40 @@ is real: query both spellings to stay compatible across the daemon's
 serialization tweaks. We also coerce the untracked payload to a list
 because `json-parse-string' returns either a list (plz backend) or a
 vector (url.el backend) depending on the available HTTP client."
-  (condition-case nil
-      (let* ((diff (agent-harbor-rest-task-diff task-id))
-             (untracked (or (agent-harbor-sidebar--get "untrackedFiles" diff)
-                            (agent-harbor-sidebar--get "untracked_files" diff)
-                            nil))
-             (stat (or (agent-harbor-sidebar--get "stat" diff) ""))
-             (stat-files
-              (delq nil
-                    (mapcar
-                     (lambda (line)
-                       (when (string-match "\\`[[:space:]]*\\([^|]+?\\)[[:space:]]*|" line)
-                         (string-trim (match-string 1 line))))
-                     (split-string stat "\n" t))))
-             (untracked-list (cond
-                              ((listp untracked) untracked)
-                              ((vectorp untracked) (append untracked nil))
-                              (t nil)))
-             (files (append untracked-list stat-files)))
-        (puthash task-id (delete-dups files) agent-harbor-sidebar--task-diff-files))
-    (error nil)))
+  (let* ((untracked (or (agent-harbor-sidebar--get "untrackedFiles" diff)
+                        (agent-harbor-sidebar--get "untracked_files" diff)
+                        nil))
+         (stat (or (agent-harbor-sidebar--get "stat" diff) ""))
+         (stat-files
+          (delq nil
+                (mapcar
+                 (lambda (line)
+                   (when (string-match "\\`[[:space:]]*\\([^|]+?\\)[[:space:]]*|" line)
+                     (string-trim (match-string 1 line))))
+                 (split-string stat "\n" t))))
+         (untracked-list (cond
+                          ((listp untracked) untracked)
+                          ((vectorp untracked) (append untracked nil))
+                          (t nil)))
+         (files (append untracked-list stat-files)))
+    (puthash task-id (delete-dups files) agent-harbor-sidebar--task-diff-files)
+    (puthash task-id t agent-harbor-sidebar--diff-loaded)))
+
+(defun agent-harbor-sidebar--refresh-diff-files (task-id)
+  "Asynchronously refresh modified files for TASK-ID from the diff endpoint."
+  (agent-harbor-sidebar--async-get
+   (agent-harbor-sidebar--api-url "/tasks/" (url-hexify-string task-id) "/diff")
+   (lambda (diff)
+     (agent-harbor-sidebar--store-diff-files task-id diff))))
 
 (defun agent-harbor-sidebar--refresh-feedback (task-id)
-  "Refresh feedback requests for TASK-ID."
-  (condition-case nil
-      (puthash task-id
-               (agent-harbor-rest-list-feedback-raw task-id)
-               agent-harbor-sidebar--task-feedback)
-    (error
-     (puthash task-id nil agent-harbor-sidebar--task-feedback))))
+  "Asynchronously refresh feedback requests for TASK-ID."
+  (agent-harbor-sidebar--async-get
+   (agent-harbor-sidebar--api-url "/tasks/" (url-hexify-string task-id) "/feedback")
+   (lambda (json)
+     (puthash task-id
+              (or (agent-harbor-sidebar--get "items" json) nil)
+              agent-harbor-sidebar--task-feedback))))
 
 (defun agent-harbor-sidebar--shallow-refresh-task (task-id)
   "Populate session-id metadata for TASK-ID with one REST round-trip.
@@ -593,88 +666,160 @@ task only."
       (puthash task-id sessions agent-harbor-sidebar--task-sessions)
       sessions)))
 
-(defun agent-harbor-sidebar--deep-refresh-task (task-id live-session-ids-cell)
-  "Deep-refresh a single TASK-ID; LIVE-SESSION-IDS-CELL is a list-ref accumulator.
+(defun agent-harbor-sidebar--deep-refresh-sessions (task-id sessions)
+  "Asynchronously deep-refresh SESSIONS belonging to TASK-ID.
 
 Pulls the task's branches, diff, feedback, and each session's history
-into the local store on top of the shallow session-summary fetch.
-Expensive (5-7 REST round-trips per call), so
-`agent-harbor-sidebar-refresh' only runs it for the focused task to keep
-the panel responsive on daemons that host many task records."
+into the local store via non-blocking GETs.  Each leaf updates the local
+store from its callback exactly as the former synchronous path did and
+triggers a re-render, so the e2e poll loops observe the same converged
+state once the requests resolve during `accept-process-output'."
+  (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+  (let ((session-ids (delq nil (mapcar #'agent-harbor-sidebar--session-id sessions))))
+    (agent-harbor-sidebar--refresh-diff-files task-id)
+    (agent-harbor-sidebar--refresh-feedback task-id)
+    ;; AgentFS branches: one `/branches' GET returns every branch; filter to
+    ;; this task's sessions and set the task entry in a single shot so a
+    ;; mid-sweep state read never observes the focused task with no branches.
+    (when session-ids
+      (agent-harbor-sidebar--async-get
+       (agent-harbor-sidebar--api-url "/branches")
+       (lambda (json)
+         (let ((branches (or (agent-harbor-sidebar--get "branches" json) nil)))
+           (puthash task-id
+                    (cl-remove-if-not
+                     (lambda (branch)
+                       (member (or (agent-harbor-models--alist-get "sessionId" branch)
+                                   (agent-harbor-models--alist-get "session_id" branch))
+                               session-ids))
+                     branches)
+                    agent-harbor-sidebar--task-branches)))))
+    (dolist (session sessions)
+      (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+        (push session-id agent-harbor-sidebar--live-session-ids)
+        ;; Session history.
+        (agent-harbor-sidebar--async-get
+         (agent-harbor-sidebar--api-url "/sessions/" (url-hexify-string session-id)
+                                        "/events/history?limit=200")
+         (lambda (history)
+           (puthash session-id
+                    (or (agent-harbor-sidebar--get "total_count" history) 0)
+                    agent-harbor-sidebar--session-history-counts)
+           (puthash session-id t agent-harbor-sidebar--history-loaded)
+           (agent-harbor-sidebar--merge-events
+            session-id (agent-harbor-sidebar--history-events history))))
+        (agent-harbor-sidebar--start-sse session-id)))))
+
+(defun agent-harbor-sidebar--deep-refresh-task (task-id)
+  "Asynchronously deep-refresh the focused TASK-ID.
+
+Fetches the task's session summary list, then chains the per-session
+branch / history fan-out plus the task-level diff / feedback fetches.
+Expensive (5-7 REST round-trips per call), so the sweep only runs it for
+the focused task to keep the panel responsive on daemons that host many
+task records."
   (when task-id
-    (let ((sessions (or (gethash task-id agent-harbor-sidebar--task-sessions)
-                        (agent-harbor-sidebar--shallow-refresh-task task-id))))
-      (puthash task-id
-               (cl-loop for session in sessions
-                        for session-id = (agent-harbor-sidebar--session-id session)
-                        when session-id
-                        append (condition-case nil
-                                   (agent-harbor-rest-list-branches-raw session-id)
-                                 (error nil)))
-               agent-harbor-sidebar--task-branches)
-      (agent-harbor-sidebar--refresh-diff-files task-id)
-      (agent-harbor-sidebar--refresh-feedback task-id)
-      (dolist (session sessions)
-        (when-let ((session-id (agent-harbor-sidebar--session-id session)))
-          (when live-session-ids-cell
-            (setcar live-session-ids-cell
-                    (cons session-id (car live-session-ids-cell))))
-          (let* ((history (agent-harbor-rest-session-history session-id))
-                 (events (agent-harbor-sidebar--history-events history)))
-            (puthash session-id
-                     (or (agent-harbor-sidebar--get "total_count" history) 0)
-                     agent-harbor-sidebar--session-history-counts)
-            (agent-harbor-sidebar--merge-events session-id events))
-          (agent-harbor-sidebar--start-sse session-id))))))
+    (agent-harbor-sidebar--async-get
+     (agent-harbor-sidebar--api-url "/tasks/" (url-hexify-string task-id) "/sessions")
+     (lambda (json)
+       (let ((sessions (or (agent-harbor-sidebar--get "sessions" json) nil)))
+         (agent-harbor-sidebar--deep-refresh-sessions task-id sessions))))))
 
 (defun agent-harbor-sidebar-refresh ()
-  "Refresh Agent Harbor sidebar model from the daemon.
+  "Refresh Agent Harbor sidebar model from the daemon asynchronously.
 
-Only the currently focused task is refreshed against the daemon: its
-shallow session-summary fetch plus the deep pull (branches / diff /
-feedback / per-session history + SSE).  Non-focused accordion rows render
-from the `list_tasks' header (status, title, session count) alone.
+The HTTP work is non-blocking: this function performs the synchronous
+daemon discovery handshake (a fast local PID-file probe), then kicks off
+the task / session / focused-task requests through
+`agent-harbor-rest-get-json-async' and returns immediately.  Panel state
+is updated and the buffer re-rendered from each request's callback as the
+responses arrive, so the editor main loop stays responsive even when the
+daemon is slow.
 
-Shallow-refreshing *every* task here was an N+1: one REST round-trip per
-row, which on daemons that host many task records (the AgentHarbor loop
-driver registers a task per phase/iteration, so a single user task can
-accumulate hundreds of rows) blocked the panel for the whole refresh and
-exceeded the editor client's request budget.  `agent-harbor-sidebar-select-task'
-now shallow-refreshes its target on demand instead, so switching to any
-row still resolves the session ids that drive `agent-harbor-workspace-reroot'
-(the spec's modified-buffer-policy + sandbox-diff switch contract) without
-paying that cost for rows the user never visits.
+`agent-harbor-sidebar--refresh-active' is the re-entrancy guard: while a
+sweep is outstanding, a fresh timer- or poll-driven call only re-renders
+(picking up whatever has landed) instead of launching a duplicate,
+double-counted set of requests.  The e2e harnesses drive this in a poll
+loop and yield to the event loop via `accept-process-output'/`sleep-for'
+between calls, during which the in-flight callbacks fire and converge the
+state stores to the same shape the former synchronous path produced.
 
-This matches the PRD contract that the focused task is the source of
-timeline cards and modified files while still letting the user switch to
-any visible row at any time."
+Only the currently focused task is deep-refreshed; non-focused accordion
+rows render from the `list_tasks' header (status, title, session count)
+alone.  `agent-harbor-sidebar-select-task' shallow-refreshes its target
+on demand so switching to any row still resolves the session ids that
+drive `agent-harbor-workspace-reroot' (the spec's modified-buffer-policy +
+sandbox-diff switch contract) without paying that cost for rows the user
+never visits."
   (interactive)
+  ;; Daemon discovery is a cheap local handshake; keep it synchronous so the
+  ;; connected/disconnected gate below is decided before issuing REST work.
   (condition-case err
-      (progn
-        (agent-harbor-daemon-refresh)
-        (setq agent-harbor-sidebar--last-error nil)
-        (when (eq agent-harbor-daemon-state 'connected)
-          (setq agent-harbor-sidebar--tasks (agent-harbor-rest-list-tasks-raw))
-          (clrhash agent-harbor-sidebar--full-sessions)
-          (clrhash agent-harbor-sidebar--task-sessions)
-          (clrhash agent-harbor-sidebar--task-branches)
-          (dolist (session (agent-harbor-rest-list-sessions-raw))
-            (when-let ((session-id (agent-harbor-sidebar--session-id session)))
-              (puthash session-id session agent-harbor-sidebar--full-sessions)))
-          (unless (cl-find agent-harbor-sidebar--selected-task-id
-                           agent-harbor-sidebar--tasks
-                           :key #'agent-harbor-sidebar--task-id
-                           :test #'equal)
-            (setq agent-harbor-sidebar--selected-task-id
-                  (agent-harbor-sidebar--task-id (car agent-harbor-sidebar--tasks))))
-          (let ((live-session-ids-cell (list nil)))
-            (agent-harbor-sidebar--deep-refresh-task
-             agent-harbor-sidebar--selected-task-id
-             live-session-ids-cell)
-            (agent-harbor-sidebar--stop-stale-sse (car live-session-ids-cell)))))
+      (agent-harbor-daemon-refresh)
     (error
      (setq agent-harbor-sidebar--last-error (error-message-string err))))
-  (agent-harbor-sidebar-render))
+  (cond
+   ((not (eq agent-harbor-daemon-state 'connected))
+    (agent-harbor-sidebar-render))
+   (agent-harbor-sidebar--refresh-active
+    ;; A sweep is still settling; just re-render with whatever has arrived.
+    (agent-harbor-sidebar-render))
+   (t
+    (setq agent-harbor-sidebar--last-error nil
+          agent-harbor-sidebar--refresh-active t
+          agent-harbor-sidebar--live-session-ids nil)
+    ;; Hold the inflight count above zero across the whole sweep setup so an
+    ;; early-resolving leaf cannot finalize the sweep before later requests
+    ;; are even issued.
+    (agent-harbor-sidebar--inflight-inc)
+    ;; The stores are NOT cleared up-front: each focused-task entry is
+    ;; overwritten atomically when its fresh response lands, and the full
+    ;; session map is re-keyed in place.  Clearing here instead opened an empty
+    ;; window during which a state read (the e2e poll loops read between
+    ;; refreshes) would observe a focused task with no sessions / branch, which
+    ;; the synchronous path — repopulating within a single call — never exposed.
+    ;;
+    ;; The focused task id usually carries over from the previous sweep, so kick
+    ;; off its deep-refresh immediately and in parallel with the `/tasks' list
+    ;; fetch rather than chaining behind it.  This halves the sweep's critical
+    ;; path, which matters under heavy load where each round-trip nears the 5 s
+    ;; ceiling: a faster sweep lets the focused session's event count keep
+    ;; advancing between the e2e poll loop's stability ticks instead of
+    ;; plateauing while a single long sweep is still in flight.
+    (let ((primed-focus agent-harbor-sidebar--selected-task-id))
+      (when primed-focus
+        (agent-harbor-sidebar--deep-refresh-task primed-focus))
+      (agent-harbor-sidebar--async-get
+       (agent-harbor-sidebar--api-url "/tasks")
+       (lambda (json)
+         (setq agent-harbor-sidebar--tasks
+               (or (agent-harbor-sidebar--get "tasks" json) nil)
+               agent-harbor-sidebar--tasks-loaded t)
+         ;; Only auto-focus the first task when nothing is selected yet (initial
+         ;; open). Do NOT steal focus from an explicit selection just because it
+         ;; is momentarily absent from an in-flight `/tasks' response — a
+         ;; just-created task (set as selected by the task-entry submit) may not
+         ;; appear in a list fetched a beat earlier, and drifting focus to the
+         ;; first row (a loop-driver sub-agent task) here was the
+         ;; new-task-flow regression.
+         (when (null agent-harbor-sidebar--selected-task-id)
+           (setq agent-harbor-sidebar--selected-task-id
+                 (agent-harbor-sidebar--task-id (car agent-harbor-sidebar--tasks))))
+         ;; Deep-refresh the focused task unless we already primed the same one
+         ;; above (avoid a duplicate fan-out); a selection change still fans out.
+         (when (and agent-harbor-sidebar--selected-task-id
+                    (not (equal agent-harbor-sidebar--selected-task-id primed-focus)))
+           (agent-harbor-sidebar--deep-refresh-task
+            agent-harbor-sidebar--selected-task-id)))))
+    (agent-harbor-sidebar--async-get
+     (agent-harbor-sidebar--api-url "/sessions?perPage=100")
+     (lambda (json)
+       (dolist (session (or (agent-harbor-sidebar--get "items" json) nil))
+         (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+           (puthash session-id session agent-harbor-sidebar--full-sessions)))))
+    ;; Release the setup hold; if everything above already resolved, this
+    ;; finalizes the sweep.
+    (agent-harbor-sidebar--inflight-dec))))
 
 (defun agent-harbor-sidebar--timeline-session-events ()
   "Return selected timeline session events."
@@ -827,8 +972,59 @@ side-panel render."
                            agent-harbor-task-id ,task-id
                            read-only t))))
 
+(defun agent-harbor-sidebar--spinner-frame ()
+  "Return the current animated spinner frame string."
+  (aref agent-harbor-sidebar--spinner-frames
+        (mod agent-harbor-sidebar--spinner-index
+             (length agent-harbor-sidebar--spinner-frames))))
+
+(defun agent-harbor-sidebar--seconds-ago (time)
+  "Return whole seconds elapsed since TIME, or nil when TIME is nil."
+  (when time
+    (max 0 (floor (- (float-time) time)))))
+
+(defun agent-harbor-sidebar--retry-seconds ()
+  "Return the seconds until the next daemon discovery retry."
+  (floor (max 1 (or (and (boundp 'agent-harbor-daemon-poll-interval)
+                         agent-harbor-daemon-poll-interval)
+                    1))))
+
+(defun agent-harbor-sidebar--daemon-progress-line ()
+  "Return the Balanced daemon status line text.
+
+While requests are in flight the line shows an animated spinner; when
+idle and connected it reports how long ago the last refresh completed;
+when disconnected it surfaces the retry/backoff cadence."
+  (pcase agent-harbor-daemon-state
+    ('connected
+     (if (> agent-harbor-sidebar--inflight-count 0)
+         (format "Daemon: connected   %s refreshing…"
+                 (agent-harbor-sidebar--spinner-frame))
+       (let ((ago (agent-harbor-sidebar--seconds-ago
+                   agent-harbor-sidebar--last-refresh-time)))
+         (if ago
+             (format "Daemon: connected · updated %ds ago" ago)
+           "Daemon: connected"))))
+    ('starting
+     (format "Daemon: connecting   %s" (agent-harbor-sidebar--spinner-frame)))
+    (_
+     (format "Daemon: unreachable — retrying in %ds"
+             (agent-harbor-sidebar--retry-seconds)))))
+
+(defun agent-harbor-sidebar--submitting-p ()
+  "Return non-nil when a task-entry or reply submission is in progress."
+  (or (let ((entry (agent-harbor-task-entry-test-state)))
+        (eq (alist-get 'submitting entry) t))
+      (let ((reply (agent-harbor-reply-test-state)))
+        (eq (alist-get 'submitting reply) t))))
+
 (defun agent-harbor-sidebar-render ()
   "Render the Agent Harbor sidebar from current model state."
+  ;; Advance the animated spinner on every render while requests are in flight
+  ;; so the in-flight indicator visibly cycles even during a long sweep.
+  (when (> agent-harbor-sidebar--inflight-count 0)
+    (setq agent-harbor-sidebar--spinner-index
+          (1+ agent-harbor-sidebar--spinner-index)))
   (when-let ((buffer (get-buffer agent-harbor-buffer-name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t)
@@ -839,8 +1035,11 @@ side-panel render."
         (insert "Agent Harbor\n\n")
         (insert (format "Daemon: %s\n"
                         (substring-no-properties (agent-harbor-header-line))))
+        (insert (format "%s\n" (agent-harbor-sidebar--daemon-progress-line)))
         (when agent-harbor-sidebar--last-error
           (insert (format "Error: %s\n" agent-harbor-sidebar--last-error)))
+        (when (agent-harbor-sidebar--submitting-p)
+          (insert "Submitting…\n"))
         (insert "\n")
         (agent-harbor-sidebar--insert-action-row)
         (insert "\n")
@@ -857,7 +1056,9 @@ side-panel render."
                  task
                  (equal (agent-harbor-sidebar--task-id task)
                         (agent-harbor-sidebar--selected-task-id))))
-            (insert "  No active tasks.\n")))
+            (insert (if agent-harbor-sidebar--tasks-loaded
+                        "  No active tasks.\n"
+                      "  Loading tasks…\n"))))
         (insert "\n")
         (if-let ((task (agent-harbor-sidebar--selected-task)))
             (progn
@@ -876,12 +1077,23 @@ side-panel render."
           (insert "\n")
           (agent-harbor-sidebar--insert-feedback-banner task-id feedback))
         (insert "\nModified Files\n")
-        (let ((files (agent-harbor-sidebar--modified-files)))
-          (if files
-              (dolist (file files) (insert (format "  %s\n" file)))
-            (insert "  None\n")))
+        (let* ((task-id (agent-harbor-sidebar--selected-task-id))
+               (diff-known (and task-id
+                                (gethash task-id agent-harbor-sidebar--diff-loaded)))
+               (files (agent-harbor-sidebar--modified-files)))
+          (cond
+           (files
+            (dolist (file files) (insert (format "  %s\n" file))))
+           (diff-known (insert "  None\n"))
+           (t (insert "  Loading…\n"))))
         (insert "\n")
-        (agent-harbor-timeline-insert (agent-harbor-sidebar--timeline-cards))
+        (let ((cards (agent-harbor-sidebar--timeline-cards))
+              (session-id (agent-harbor-sidebar--selected-session-id)))
+          (if (and (null cards)
+                   session-id
+                   (not (gethash session-id agent-harbor-sidebar--history-loaded)))
+              (insert "Loading activity…\n")
+            (agent-harbor-timeline-insert cards)))
         (agent-harbor-reply-render-overlay
          (agent-harbor-sidebar--selected-task-id)
          (agent-harbor-sidebar--selected-pending-feedback))
@@ -1195,6 +1407,22 @@ side-panel render."
                  (endpoint . ,agent-harbor-daemon-endpoint)
                  (error . ,agent-harbor-daemon-last-error)))
       (header . ((newTaskButtonVisible . t)))
+      (progress . ((inFlight . ,agent-harbor-sidebar--inflight-count)
+                   (refreshing . ,(if (> agent-harbor-sidebar--inflight-count 0)
+                                      t :false))
+                   (lastRefreshSecondsAgo
+                    . ,(or (agent-harbor-sidebar--seconds-ago
+                            agent-harbor-sidebar--last-refresh-time)
+                           :null))
+                   (daemonLine . ,(agent-harbor-sidebar--daemon-progress-line))
+                   (tasksLoaded . ,(if agent-harbor-sidebar--tasks-loaded t :false))
+                   (diffLoaded . ,(if (when-let ((tid (agent-harbor-sidebar--selected-task-id)))
+                                        (gethash tid agent-harbor-sidebar--diff-loaded))
+                                      t :false))
+                   (historyLoaded . ,(if (when-let ((sid (agent-harbor-sidebar--selected-session-id)))
+                                           (gethash sid agent-harbor-sidebar--history-loaded))
+                                         t :false))
+                   (submitting . ,(if (agent-harbor-sidebar--submitting-p) t :false))))
       (tasks . ,(vconcat
                  (mapcar (lambda (task)
                            `((id . ,(agent-harbor-sidebar--task-id task))
