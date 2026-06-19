@@ -326,7 +326,7 @@ async fn command_chunk_and_pty_broadcast_to_acp_and_rest() {
     let client = Client::new();
     let resp = client
         .get(format!("{}/api/v1/sessions/{}/pty", rest_url, session_id))
-        .header("Authorization", "Bearer secret")
+        .header("Authorization", "ApiKey secret")
         .send()
         .await
         .expect("pty sse resp");
