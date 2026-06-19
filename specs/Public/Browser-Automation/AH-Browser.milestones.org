@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M4 — migrate `ah desktop` to the shared Automation-Session-Lifecycle primitives now that browser script-driving is available.
+  :next_steps: Begin M5 — implement provider usage-limit adapters for Claude and Gemini now that browser scripting and desktop lifecycle migration are complete.
   :last_updated: 2026-06-19
-  :current_milestone: M4
-  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge.
+  :current_milestone: M5
+  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge. M4 migrates `ah desktop session` and implicit desktop targeting onto the shared Automation-Session-Lifecycle registry, including attach/shell/info, AH_DESKTOP_SESSION resolution, idle reaping, and agent-owned no-reap sessions.
   :END:
 
 * Introduction
@@ -389,7 +389,7 @@
 
 ** M4: ah desktop migration to shared lifecycle
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -404,29 +404,71 @@
    code paths.
 
 *** Deliverables
-    - [ ] =ah desktop session= uses the M1 crate for registration, resolution, locking, and reaping.
-    - [ ] =info=, =shell=, =attach= subcommands added; existing =new=, =list=, =kill= updated to the shared format.
-    - [ ] =AH_DESKTOP_SESSION= env var honored in the resolution algorithm.
-    - [ ] =--idle-timeout SECS= flag on =session new=, default 1800 seconds.
-    - [ ] =ah agent start --with-desktop= overrides to =--idle-timeout 0= when allocating a session for the agent.
-    - [ ] =ah desktop= per-target commands (=tree=, =click=, =screenshot=, etc.) updated to use the shared resolution algorithm.
+    - [X] =ah desktop session= uses the M1 crate for registration, resolution, locking, and reaping.
+    - [X] =info=, =shell=, =attach= subcommands added; existing =new=, =list=, =kill= updated to the shared format.
+    - [X] =AH_DESKTOP_SESSION= env var honored in the resolution algorithm.
+    - [X] =--idle-timeout SECS= flag on =session new=, default 1800 seconds.
+    - [X] =ah agent start --with-desktop= overrides to =--idle-timeout 0= when allocating a session for the agent.
+    - [X] =ah desktop= per-target commands (=tree=, =click=, =screenshot=, etc.) updated to use the shared resolution algorithm.
 
 *** Verification
     - test_name: e2e_desktop_session_attach_handoff
       description: Shell A creates a desktop session, shell B attaches by ID, subsequent commands in shell B resolve via the process-tree walk.
-      status: pending
+      status: passing
 
     - test_name: e2e_desktop_session_idle_reaped_at_default
       description: Session created with default timeout is reaped after 30 min of inactivity; registration file is removed; subsequent --session ID fails with EX_UNAVAILABLE.
-      status: pending
+      status: passing
 
     - test_name: e2e_desktop_session_agent_owned_not_reaped
       description: ah agent start --with-desktop allocates a session; verifies the session's idle_timeout_seconds is 0 in its registration file.
-      status: pending
+      status: passing
 
     - test_name: e2e_desktop_session_ancestor_walk_resolves
       description: Sequential ah desktop commands from the same shell after a session new all resolve to that session without --session flags.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    M4 adds a dedicated =ah desktop session= subgroup backed by
+    =crates/ah-automation-sessions=. =new= spawns a hidden
+    =desktop internal-session-host= process that registers a desktop entity,
+    records the Appium/mock endpoint, and removes the registration on idle
+    timeout. =list=, =info=, =attach=, =shell=, and =kill= all operate on the
+    shared registry format. Default resolution honors explicit =--session=,
+    =AH_DESKTOP_SESSION=, the parent-process attach walk, unique alive
+    fallback, and auto-create for commands that can create an implicit
+    target.
+
+    Desktop target commands now resolve the shared lifecycle identity before
+    opening any transient WebDriver/Appium session. This includes tree,
+    element lookup/text/wait, semantic actions, pointer actions, launch,
+    list-apps, screenshot, OCR, run-script, and screen-reader Appium actions.
+    Test mode uses =AH_DESKTOP_SESSION_BACKEND=mock= to exercise the same CLI
+    and registry path without starting a Linux compositor or Appium server;
+    production mode keeps the existing Linux substrate/Appium behavior.
+
+    =DesktopSessionLifecycle= now registers the agent-owned desktop session
+    through the shared registry, exports =AH_DESKTOP_SESSION= to child
+    processes/MCP configuration, and uses =idle_timeout_seconds = 0= for
+    =ah agent start --with-desktop= so the reaper cannot remove the session
+    while the agent owns it. The CLI has a narrow test probe
+    (=AH_AGENT_START_WITH_DESKTOP_PROBE=) that parses the real
+    =ah agent start --with-desktop= command path and stops after registration
+    so the no-reap contract is covered without launching a full agent.
+
+*** Key Source Files
+    - crates/ah-cli/src/use_cmd/desktop/session.rs — =ah desktop session= CLI, hidden host, default resolution, idle reaping, and mock backend.
+    - crates/ah-cli/src/use_cmd/desktop/lifecycle.rs — agent-owned desktop lifecycle registration and environment propagation.
+    - crates/ah-cli/src/agent/start.rs and crates/ah-cli/src/main.rs — =ah agent start --with-desktop= uses the shared desktop lifecycle with no idle reaping.
+    - crates/ah-cli/src/use_cmd/desktop/{tree,elements,actions,pointer,convenience,capture,ocr,script_runner,speech}.rs — implicit desktop target resolution for per-target commands.
+    - crates/ah-cli/tests/desktop_session.rs — required M4 CLI/shared-lifecycle e2e tests with isolated registries and per-test logs.
+
+*** Verification Notes
+    - =just test-rust-single e2e_desktop_session= passes all four required M4 tests.
+    - =just test-rust= was run and still reports five non-M4 repository failures: ZFS snapshot daemon privileges, REST coverage matrix missing =GET /api/v1/messages= in two checks, overlay isolation unavailable, and an Emacs/tmux socket-path length failure.
+
+*** Outstanding Tasks
+    - [ ] None for M4. The full repository test failures listed above remain outside the desktop lifecycle migration.
 
 ** M5: Usage-limit adapters (Claude, Gemini)
    :PROPERTIES:

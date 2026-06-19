@@ -29,6 +29,14 @@ pub struct RunScriptArgs {
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output results as JSON
     #[arg(long)]
     pub json: bool,
@@ -492,6 +500,13 @@ impl RunScriptArgs {
 
     #[cfg(target_os = "linux")]
     async fn run_linux(&self) -> Result<()> {
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+
         // 1. Read the script
         let user_code = read_script(self.script_path.as_deref())?;
 
@@ -544,13 +559,13 @@ impl RunScriptArgs {
                 || node_bin.file_name().map(|n| n == "ts-node").unwrap_or(false))
         {
             // For tsx/ts-node, we write the wrapper + user code to a temp .ts file
-            assemble_script(&script_content, &self.endpoint, &self.output_dir)
+            assemble_script(&script_content, target.endpoint(), &self.output_dir)
         } else {
-            assemble_script(&script_content, &self.endpoint, &self.output_dir)
+            assemble_script(&script_content, target.endpoint(), &self.output_dir)
         };
 
         // 6. Write the assembled script to a temp file and execute
-        let session_id = format!("script-{}", uuid::Uuid::new_v4());
+        let session_id = target.entity.id.clone();
 
         let temp_dir = tempfile::tempdir().context("failed to create temp directory")?;
         let script_ext = if lang == ScriptLang::TypeScript

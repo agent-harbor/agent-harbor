@@ -21,6 +21,8 @@ use ah_domain_types::desktop_session::ExecutionMode;
 use anyhow::Result;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 /// Manages the lifecycle of a desktop session for an agent.
 ///
@@ -29,8 +31,9 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 pub struct DesktopSessionLifecycle {
     #[allow(dead_code)]
-    substrate: LinuxSubstrate,
+    substrate: Option<LinuxSubstrate>,
     supervisor: SessionSupervisor,
+    supervisor_session_id: String,
     session_id: String,
     mcp_config_path: Option<PathBuf>,
 }
@@ -39,38 +42,67 @@ pub struct DesktopSessionLifecycle {
 impl DesktopSessionLifecycle {
     /// Create a new desktop session. Starts sway compositor and D-Bus bus.
     pub fn new(session_name: Option<&str>) -> Result<Self> {
-        let substrate = LinuxSubstrate::bootstrap()?;
+        Self::new_with_idle_timeout(
+            session_name,
+            Duration::from_secs(super::session::DEFAULT_IDLE_TIMEOUT_SECS),
+        )
+    }
+
+    /// Create a new desktop session that is owned by a long-running agent.
+    pub fn new_agent_owned(session_name: Option<&str>) -> Result<Self> {
+        Self::new_with_idle_timeout(session_name, Duration::ZERO)
+    }
+
+    fn new_with_idle_timeout(session_name: Option<&str>, idle_timeout: Duration) -> Result<Self> {
+        let backend = super::session::DesktopSessionBackend::from_env();
+        let substrate = if backend == super::session::DesktopSessionBackend::Mock {
+            None
+        } else {
+            Some(LinuxSubstrate::bootstrap()?)
+        };
         let supervisor = SessionSupervisor::new();
 
-        let wayland_display =
-            substrate.wayland_display.clone().unwrap_or_else(|| "unknown".to_string());
+        let wayland_display = substrate
+            .as_ref()
+            .and_then(|substrate| substrate.wayland_display.clone())
+            .unwrap_or_else(|| "mock-wayland".to_string());
         let dbus_addr = substrate
-            .dbus_session_bus_address
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
+            .as_ref()
+            .and_then(|substrate| substrate.dbus_session_bus_address.clone())
+            .unwrap_or_else(|| "mock-dbus".to_string());
 
-        let session_id = supervisor.create_session(CreateSessionParams {
+        let supervisor_session_id = supervisor.create_session(CreateSessionParams {
             host_id: gethostname::gethostname().to_string_lossy().to_string(),
             mode: ExecutionMode::IsolatedExecutorSession,
             owner: std::env::var("USER").unwrap_or_else(|_| "agent".to_string()),
             display: wayland_display,
             a11y: dbus_addr,
-            appium_ep: "http://127.0.0.1:4723".to_string(),
+            appium_ep: super::session::DEFAULT_APPIUM_ENDPOINT.to_string(),
             artifacts: format!(
                 "/tmp/ah-desktop-artifacts/{}",
                 session_name.unwrap_or("default")
             ),
         });
 
+        let entity = super::session::register_current_process_session(
+            session_name.map(ToOwned::to_owned),
+            idle_timeout,
+            super::session::DEFAULT_APPIUM_ENDPOINT.to_string(),
+        )?;
+        let session_id = entity.id.clone();
+
         tracing::info!(
             session_id = %session_id,
-            wayland = ?substrate.wayland_display,
+            supervisor_session_id = %supervisor_session_id,
+            wayland = ?substrate.as_ref().and_then(|s| s.wayland_display.as_ref()),
+            idle_timeout_seconds = entity.idle_timeout_seconds,
             "Desktop session created"
         );
 
         Ok(Self {
             substrate,
             supervisor,
+            supervisor_session_id,
             session_id,
             mcp_config_path: None,
         })
@@ -83,7 +115,13 @@ impl DesktopSessionLifecycle {
 
     /// Apply environment variables to a tokio Command.
     pub fn apply_env_tokio(&self, cmd: &mut tokio::process::Command) {
-        self.substrate.apply_env_tokio(cmd);
+        if let Some(substrate) = self.substrate.as_ref() {
+            substrate.apply_env_tokio(cmd);
+        }
+        cmd.env(
+            ah_automation_sessions::EntityKind::Desktop.env_var(),
+            &self.session_id,
+        );
     }
 
     /// Generate an MCP config JSON file for the desktop automation server.
@@ -102,7 +140,7 @@ impl DesktopSessionLifecycle {
                 "desktop-automation": {
                     "command": ah_path.to_string_lossy(),
                     "args": ["desktop", "mcp-server", "--session", &self.session_id],
-                    "env": self.substrate.env_vars()
+                    "env": self.env_map()
                 }
             }
         });
@@ -118,14 +156,24 @@ impl DesktopSessionLifecycle {
     /// suitable for adding to an AgentLaunchConfig.
     pub fn env_pairs(&self) -> Vec<(String, String)> {
         let mut pairs = Vec::new();
-        if let Some(ref display) = self.substrate.wayland_display {
-            pairs.push(("WAYLAND_DISPLAY".to_string(), display.clone()));
-            pairs.push(("XDG_SESSION_TYPE".to_string(), "wayland".to_string()));
-        }
-        if let Some(ref addr) = self.substrate.dbus_session_bus_address {
-            pairs.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), addr.clone()));
+        pairs.push((
+            ah_automation_sessions::EntityKind::Desktop.env_var().to_string(),
+            self.session_id.clone(),
+        ));
+        if let Some(substrate) = self.substrate.as_ref() {
+            if let Some(ref display) = substrate.wayland_display {
+                pairs.push(("WAYLAND_DISPLAY".to_string(), display.clone()));
+                pairs.push(("XDG_SESSION_TYPE".to_string(), "wayland".to_string()));
+            }
+            if let Some(ref addr) = substrate.dbus_session_bus_address {
+                pairs.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), addr.clone()));
+            }
         }
         pairs
+    }
+
+    fn env_map(&self) -> std::collections::HashMap<String, String> {
+        self.env_pairs().into_iter().collect()
     }
 
     /// Clean up the MCP config file.
@@ -140,7 +188,8 @@ impl DesktopSessionLifecycle {
 impl Drop for DesktopSessionLifecycle {
     fn drop(&mut self) {
         tracing::info!(session_id = %self.session_id, "Shutting down desktop session");
-        self.supervisor.stop_session(&self.session_id);
+        super::session::unregister_session(&self.session_id);
+        self.supervisor.stop_session(&self.supervisor_session_id);
         self.cleanup_mcp_config();
         // LinuxSubstrate::drop() handles killing sway and dbus
     }

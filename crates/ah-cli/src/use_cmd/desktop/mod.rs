@@ -19,6 +19,7 @@ pub mod pointer;
 pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
+pub mod session;
 pub mod session_supervisor;
 pub mod speech;
 pub mod tree;
@@ -33,6 +34,8 @@ pub struct DesktopArgs {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum DesktopCommands {
+    /// Manage long-lived desktop automation sessions
+    Session(session::SessionArgs),
     /// Check desktop automation prerequisites and report capabilities
     Doctor(doctor::DoctorArgs),
     /// Query the accessibility tree via Appium WebDriver
@@ -101,4 +104,7 @@ pub enum DesktopCommands {
     ProfileLogin(browser_profile::ProfileLoginArgs),
     /// Run as an MCP stdio server for desktop automation tools
     McpServer(mcp_server::McpServerArgs),
+    /// Hidden lifecycle host process used by `session new`.
+    #[command(name = "internal-session-host", hide = true)]
+    InternalSessionHost(session::InternalSessionHostArgs),
 }

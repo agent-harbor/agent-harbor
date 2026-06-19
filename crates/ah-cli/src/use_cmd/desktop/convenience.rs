@@ -30,6 +30,14 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Existing desktop session ID or friendly name.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command.
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Appium server endpoint.
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
@@ -41,6 +49,14 @@ pub struct ListAppsArgs {
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
+
+    /// Existing desktop session ID or friendly name.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command.
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Appium server endpoint.
     #[arg(long, default_value = "http://127.0.0.1:4723")]
@@ -70,6 +86,13 @@ impl LaunchArgs {
         use ah_domain_types::desktop_protocol::DesktopResult;
         use std::time::{Duration, Instant};
 
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+
         // 1. Spawn the process (detached).
         let mut cmd = tokio::process::Command::new(&self.command);
         cmd.args(&self.args);
@@ -98,7 +121,7 @@ impl LaunchArgs {
         let search_name = self.command.to_lowercase();
 
         loop {
-            if let Ok(apps) = list_apps_from_tree(&self.endpoint).await {
+            if let Ok(apps) = list_apps_from_target(&target).await {
                 if let Some(found) =
                     apps.iter().find(|a| a.name.to_lowercase().contains(&search_name))
                 {
@@ -182,7 +205,13 @@ impl ListAppsArgs {
 
     #[cfg(target_os = "linux")]
     async fn run_linux(&self) -> Result<()> {
-        let apps = list_apps_from_tree(&self.endpoint).await?;
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let apps = list_apps_from_target(&target).await?;
 
         if self.json {
             println!("{}", serde_json::to_string_pretty(&apps)?);
@@ -224,10 +253,22 @@ pub struct AppInfo {
 
 /// Fetch the accessibility tree and extract top-level application nodes.
 #[cfg(target_os = "linux")]
-async fn list_apps_from_tree(endpoint: &str) -> Result<Vec<AppInfo>> {
+async fn list_apps_from_target(
+    target: &super::session::DesktopTargetSession,
+) -> Result<Vec<AppInfo>> {
     use super::tree::appium_client::AppiumClient;
 
-    let client = AppiumClient::new(endpoint);
+    if target.is_mock() {
+        let tree = super::session::mock_tree(target);
+        return Ok(vec![AppInfo {
+            name: tree.name,
+            role: tree.role,
+            states: tree.states,
+            child_count: tree.children.len(),
+        }]);
+    }
+
+    let client = AppiumClient::new(target.endpoint());
     client.check_status().await?;
     let session_id = client.create_session(None).await?;
     let source_result = client.get_source(&session_id).await;

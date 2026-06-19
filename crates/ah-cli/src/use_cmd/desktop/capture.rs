@@ -30,6 +30,14 @@ pub struct ScreenshotArgs {
     #[arg(long)]
     pub region: Option<String>,
 
+    /// Existing desktop session ID or friendly name.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command.
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output file path (default: screenshot-<timestamp>.png in current dir).
     #[arg(long, short)]
     pub output: Option<String>,
@@ -150,13 +158,22 @@ pub fn build_video_artifact(
 
 /// Create a single-artifact manifest.
 pub fn single_artifact_manifest(entry: ArtifactEntry) -> ArtifactManifest {
+    single_artifact_manifest_for_session(
+        format!("capture-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S")),
+        entry,
+    )
+}
+
+pub fn single_artifact_manifest_for_session(
+    session_id: impl Into<String>,
+    entry: ArtifactEntry,
+) -> ArtifactManifest {
     let hostname = gethostname::gethostname().to_string_lossy().into_owned();
-    let session_id = format!("capture-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"));
     let artifacts_dir = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".into());
     ArtifactManifest {
-        session_id,
+        session_id: session_id.into(),
         host_id: hostname,
         artifacts_dir,
         artifacts: vec![entry],
@@ -224,7 +241,25 @@ impl ScreenshotArgs {
 
     #[cfg(target_os = "linux")]
     async fn run_linux(&self) -> Result<()> {
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            super::session::DEFAULT_APPIUM_ENDPOINT,
+        )
+        .await?;
         let output_path = resolve_output(&self.output, "screenshot", "png");
+
+        if target.is_mock() {
+            write_mock_png(&output_path)?;
+            let entry = build_screenshot_artifact(&output_path, Some([1, 1]))?;
+            let manifest = single_artifact_manifest_for_session(target.entity.id.clone(), entry);
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                println!("Screenshot saved to {}", output_path.display());
+            }
+            return Ok(());
+        }
 
         // Try grim first (Wayland-native), fall back to ffmpeg.
         let result = if which::which("grim").is_ok() {
@@ -242,7 +277,8 @@ impl ScreenshotArgs {
             Ok(()) => {
                 let dims = detect_screen_dimensions();
                 let entry = build_screenshot_artifact(&output_path, dims)?;
-                let manifest = single_artifact_manifest(entry);
+                let manifest =
+                    single_artifact_manifest_for_session(target.entity.id.clone(), entry);
 
                 if self.json {
                     println!("{}", serde_json::to_string_pretty(&manifest)?);
@@ -303,6 +339,22 @@ impl ScreenshotArgs {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_mock_png(path: &std::path::Path) -> Result<()> {
+    const PNG_1X1_RGBA: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4, 0, 9,
+        251, 3, 253, 167, 166, 48, 98, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, PNG_1X1_RGBA)?;
+    Ok(())
 }
 
 impl RecordArgs {

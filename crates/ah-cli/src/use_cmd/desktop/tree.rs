@@ -27,9 +27,13 @@ pub struct TreeArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Reuse an existing Appium session instead of creating a new one
+    /// Existing desktop session ID or friendly name
     #[arg(long)]
     pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Appium server endpoint (default: http://127.0.0.1:4723)
     #[arg(long, default_value = "http://127.0.0.1:4723")]
@@ -64,7 +68,17 @@ impl TreeArgs {
     async fn fetch_linux_tree(&self) -> Result<AccessibilityNode> {
         use appium_client::AppiumClient;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        if target.is_mock() {
+            return Ok(super::session::mock_tree(&target));
+        }
+
+        let client = AppiumClient::new(target.endpoint());
 
         // 1. Check Appium is reachable.
         client.check_status().await.map_err(|e| {
@@ -72,26 +86,19 @@ impl TreeArgs {
                 "Failed to reach Appium at {}: {}. \
                  Make sure Appium is running with the AT-SPI driver. \
                  Run 'ah desktop doctor --json' to check prerequisites.",
-                self.endpoint,
+                target.endpoint(),
                 e,
             )
         })?;
 
-        let (session_id, owns_session) = if let Some(ref sid) = self.session {
-            // Reuse an existing session — caller is responsible for lifecycle.
-            (sid.clone(), false)
-        } else {
-            // 2. Create a WebDriver session with AT-SPI capabilities.
-            (client.create_session(self.app.as_deref()).await?, true)
-        };
+        let session_id = client.create_session(self.app.as_deref()).await?;
 
         // 3. Get the page source (accessibility tree XML).
         let source_result = client.get_source(&session_id).await;
 
-        // 4. Delete the session only if we created it.
-        if owns_session {
-            let _ = client.delete_session(&session_id).await;
-        }
+        // 4. Delete the transient WebDriver session; the desktop lifecycle
+        // session remains alive in the shared registry.
+        let _ = client.delete_session(&session_id).await;
 
         let source = source_result?;
 

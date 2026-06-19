@@ -34,6 +34,14 @@ pub struct ClickArgs {
     #[arg(long)]
     pub app: Option<String>,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
@@ -66,6 +74,14 @@ pub struct ScrollArgs {
     #[arg(long)]
     pub app: Option<String>,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
@@ -89,6 +105,14 @@ pub struct DragArgs {
     /// Target application name
     #[arg(long)]
     pub app: Option<String>,
+
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Output in JSON format
     #[arg(long)]
@@ -332,9 +356,15 @@ impl ClickArgs {
         use super::tree::appium_client::AppiumClient;
         use ah_domain_types::desktop_protocol::DesktopResult;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
         let button_id = self.button.button_id();
         let payload = if let Some(ref mods) = self.modifiers {
@@ -345,15 +375,15 @@ impl ClickArgs {
             build_click_actions_payload(self.x, self.y, button_id)
         };
 
-        let result = client.perform_actions(&session_id, &payload).await;
+        let result = client.perform_actions(&webdriver_session_id, &payload).await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_click".into(),
                         success: true,
                         data: Some(serde_json::json!({
@@ -375,7 +405,7 @@ impl ClickArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_click".into(),
                         success: false,
                         data: None,
@@ -424,20 +454,26 @@ impl ScrollArgs {
             ScrollDirection::Right => (self.amount, 0),
         };
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
         let payload = build_scroll_actions_payload(self.x, self.y, delta_x, delta_y);
-        let result = client.perform_actions(&session_id, &payload).await;
+        let result = client.perform_actions(&webdriver_session_id, &payload).await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_scroll".into(),
                         success: true,
                         data: Some(serde_json::json!({
@@ -460,7 +496,7 @@ impl ScrollArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_scroll".into(),
                         success: false,
                         data: None,
@@ -505,20 +541,26 @@ impl DragArgs {
         let from = parse_coordinate_pair(&self.from)?;
         let to = parse_coordinate_pair(&self.to)?;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
         let payload = build_drag_actions_payload(from, to);
-        let result = client.perform_actions(&session_id, &payload).await;
+        let result = client.perform_actions(&webdriver_session_id, &payload).await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_drag".into(),
                         success: true,
                         data: Some(serde_json::json!({
@@ -539,7 +581,7 @@ impl DragArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_drag".into(),
                         success: false,
                         data: None,
