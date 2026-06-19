@@ -698,8 +698,10 @@ pub async fn handle_session_command(
             if let Some(output) = &args.output {
                 tracing::info!("Output: {}", output.display());
             }
-            tracing::info!("planned: native session export is not implemented");
-            Ok(())
+            bail!(
+                "AHR-to-native session export is not implemented yet. Use `ah session-file inspect-ahr {}` to inspect this AHR recording, or `ah session-file convert` for native-to-native session file conversion.",
+                args.ahr_file.display()
+            );
         }
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
@@ -708,8 +710,10 @@ pub async fn handle_session_command(
             } else {
                 tracing::info!("Agent type: auto-detect");
             }
-            tracing::info!("planned: native session import is not implemented");
-            Ok(())
+            bail!(
+                "native-to-AHR session import is not implemented yet. Use `ah session-file inspect {}` to inspect this native session file, or `ah session-file convert` for native-to-native session file conversion.",
+                args.session_file.display()
+            );
         }
         SessionCommands::ResumeAhr(args) => {
             tracing::info!(
@@ -720,8 +724,10 @@ pub async fn handle_session_command(
             if let Some(prompt) = &args.prompt {
                 tracing::info!("Continuation prompt: {}", prompt);
             }
-            tracing::info!("planned: local AHR resume is not implemented");
-            Ok(())
+            bail!(
+                "local AHR resume is not implemented yet. Use `ah session-file inspect-ahr {}` to inspect the recording before resuming through a native agent workflow.",
+                args.ahr_file.display()
+            );
         }
     }
 }
