@@ -32,8 +32,7 @@ use axum::{
     response::IntoResponse,
 };
 use rust_embed::Embed;
-use std::path::PathBuf;
-use tower_http::services::ServeDir;
+use std::path::{Component, Path, PathBuf};
 use tracing::info;
 
 /// Environment variable that, when set, overrides the embedded assets with
@@ -74,30 +73,7 @@ pub fn webui_router() -> Router {
             path = %dir_path.display(),
             "Serving webui from filesystem (AH_WEBUI_DIR override)"
         );
-        // ServeDir serves files from the filesystem and automatically handles
-        // index.html for directory requests. We use `fallback` to serve
-        // index.html for client-side routing (SPA behaviour).
-        let serve_dir = ServeDir::new(&dir_path).append_index_html_on_directories(true).fallback(
-            tower::service_fn(move |_req: axum::http::Request<Body>| {
-                let dir = dir_path.clone();
-                async move {
-                    // For SPA client-side routing: if the requested file does not
-                    // exist, serve index.html so the client-side router can handle
-                    // the path.
-                    let index_path = dir.join("index.html");
-                    match tokio::fs::read(&index_path).await {
-                        Ok(contents) => Ok(Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, HeaderValue::from_static("text/html"))
-                            .body(Body::from(contents))
-                            .expect("valid response")),
-                        Err(_) => Ok(not_found_response()),
-                    }
-                }
-            }),
-        );
-
-        Router::new().fallback_service(serve_dir)
+        Router::new().fallback(move |uri: Uri| serve_filesystem(dir_path.clone(), uri))
     } else if has_embedded_assets() {
         info!("Serving webui from embedded assets");
         Router::new().fallback(serve_embedded)
@@ -115,12 +91,15 @@ pub fn webui_router() -> Router {
 async fn serve_embedded(uri: Uri) -> impl IntoResponse {
     let path = uri.path().trim_start_matches('/');
 
-    // Determine the effective path: empty or root maps to index.html.
-    let effective_path = if path.is_empty() { "index.html" } else { path };
+    let effective_path = normalize_webui_path(path);
 
     // Try to serve the requested file directly.
     if let Some(file) = WebUiAssets::get(effective_path) {
         return embedded_file_response(effective_path, &file);
+    }
+
+    if is_static_asset_request(path) {
+        return not_found_response();
     }
 
     // SPA fallback: serve index.html for paths that don't match a static file
@@ -132,9 +111,66 @@ async fn serve_embedded(uri: Uri) -> impl IntoResponse {
     not_found_response()
 }
 
+/// Serve a file from an `AH_WEBUI_DIR` override directory.
+///
+/// The Solid/Vinxi client runtime requests dynamic chunks under
+/// `/_build/assets/...`, while the CSR output directory stores those files
+/// under `assets/...`. Normalize that prefix before disk lookup so the runtime
+/// and package layout stay compatible.
+async fn serve_filesystem(root: PathBuf, uri: Uri) -> impl IntoResponse {
+    let raw_path = uri.path().trim_start_matches('/');
+    let normalized = normalize_webui_path(raw_path);
+
+    match safe_join(&root, normalized) {
+        Some(file_path) => match tokio::fs::read(&file_path).await {
+            Ok(contents) => return file_response(normalized, contents),
+            Err(_) if is_static_asset_request(raw_path) => return not_found_response(),
+            Err(_) => {}
+        },
+        None => return not_found_response(),
+    }
+
+    let index_path = root.join("index.html");
+    match tokio::fs::read(&index_path).await {
+        Ok(contents) => file_response("index.html", contents),
+        Err(_) => not_found_response(),
+    }
+}
+
+fn normalize_webui_path(path: &str) -> &str {
+    let path = if path.is_empty() { "index.html" } else { path };
+    path.strip_prefix("_build/").unwrap_or(path)
+}
+
+fn is_static_asset_request(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    path.starts_with("assets/")
+        || path.starts_with("_build/")
+        || matches!(
+            path,
+            "manifest.js" | "manifest.json" | "site.webmanifest" | "favicon.ico"
+        )
+}
+
+fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::from(root);
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(path)
+}
+
 /// Build an HTTP response from an embedded file, setting the appropriate
 /// Content-Type header based on the file extension.
 fn embedded_file_response(path: &str, file: &rust_embed::EmbeddedFile) -> Response<Body> {
+    file_response(path, file.data.clone())
+}
+
+fn file_response(path: &str, data: impl Into<Body>) -> Response<Body> {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     Response::builder()
         .status(StatusCode::OK)
@@ -143,7 +179,7 @@ fn embedded_file_response(path: &str, file: &rust_embed::EmbeddedFile) -> Respon
             HeaderValue::from_str(mime.as_ref())
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
         )
-        .body(Body::from(file.data.clone()))
+        .body(data.into())
         .expect("valid response")
 }
 
@@ -197,8 +233,11 @@ mod tests {
         io::Write as IoWrite,
         path::PathBuf,
     };
+    use tokio::sync::Mutex;
     use tower::ServiceExt;
     use uuid::Uuid;
+
+    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     /// Per-test log file that prints its path on failure so developers can
     /// inspect detailed output without flooding the console.
@@ -240,6 +279,7 @@ mod tests {
     /// fallback handler should return a helpful "not available" page.
     #[tokio::test]
     async fn test_no_assets_returns_helpful_html() {
+        let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("no_assets_returns_helpful_html");
 
         // Ensure the env var is not set for this test.
@@ -275,6 +315,7 @@ mod tests {
     /// filesystem instead of the embedded assets.
     #[tokio::test]
     async fn test_webui_dir_override_serves_from_filesystem() {
+        let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override");
 
         let tmp = tempfile::tempdir().expect("create tempdir");
@@ -335,6 +376,78 @@ mod tests {
 
         // Clean up the env var so it doesn't leak into other tests.
         std::env::remove_var(AH_WEBUI_DIR_ENV);
+    }
+
+    #[tokio::test]
+    async fn test_webui_dir_override_serves_vinxi_build_assets() {
+        let _env_guard = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("webui_dir_override_vinxi_assets");
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(tmp.path().join("index.html"), "<html>spa</html>")
+            .expect("write index.html");
+        std::fs::create_dir_all(tmp.path().join("assets")).expect("create assets dir");
+        std::fs::write(
+            tmp.path().join("assets/app.js"),
+            "export const ok = true;\n",
+        )
+        .expect("write app.js");
+
+        std::env::set_var(AH_WEBUI_DIR_ENV, tmp.path().to_str().unwrap());
+
+        let router = webui_router();
+        let request = Request::builder().uri("/_build/assets/app.js").body(Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        log.record(&format!("content-type: {content_type}"));
+        assert!(
+            content_type.contains("javascript"),
+            "expected JavaScript content type, got {content_type}"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_str = String::from_utf8_lossy(&body);
+        log.record(&format!("body: {body_str}"));
+        assert!(body_str.contains("ok = true"));
+
+        std::env::remove_var(AH_WEBUI_DIR_ENV);
+    }
+
+    #[tokio::test]
+    async fn test_webui_dir_override_missing_build_asset_returns_404() {
+        let _env_guard = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("webui_dir_override_missing_build_asset");
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(tmp.path().join("index.html"), "<html>spa</html>")
+            .expect("write index.html");
+        std::env::set_var(AH_WEBUI_DIR_ENV, tmp.path().to_str().unwrap());
+
+        let router = webui_router();
+        let request =
+            Request::builder().uri("/_build/assets/missing.js").body(Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        log.record(&format!("status: {}", response.status()));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        std::env::remove_var(AH_WEBUI_DIR_ENV);
+    }
+
+    #[test]
+    fn test_normalize_webui_path_maps_vinxi_build_prefix() {
+        assert_eq!(
+            normalize_webui_path("_build/assets/runtime.js"),
+            "assets/runtime.js"
+        );
+        assert_eq!(
+            normalize_webui_path("assets/runtime.js"),
+            "assets/runtime.js"
+        );
+        assert_eq!(normalize_webui_path(""), "index.html");
     }
 
     /// Verify that `has_embedded_assets()` returns a boolean without panicking,

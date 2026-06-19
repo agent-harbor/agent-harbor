@@ -210,10 +210,14 @@ export const SessionCard = (props: SessionCardProps) => {
   const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
 
   const isTerminal = createMemo(() => TERMINAL_STATUSES.has(sessionStatus()));
+  const hasDiffAnchor = createMemo(() => {
+    const current = session();
+    return Boolean(current.agentfsBranchId || current.baseSnapshot || current.headSnapshot);
+  });
 
   // Fetch diff data for terminal sessions to populate changeSummary
   const [diffData] = createResource(
-    () => (isTerminal() ? session().id : null),
+    () => (isTerminal() && hasDiffAnchor() ? session().id : null),
     async (id: string) => {
       try {
         return await apiClient.diffSession(id);

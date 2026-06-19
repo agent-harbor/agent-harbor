@@ -45,6 +45,22 @@ import { createSignal } from 'solid-js';
 import type { Session } from '../../../lib/api';
 import { SessionCard } from './SessionCard';
 
+const mockApiClient = vi.hoisted(() => ({
+  diffSession: vi.fn(),
+  createAgentFsShare: vi.fn(),
+}));
+
+vi.mock('../../../lib/api.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../lib/api.js')>();
+  return {
+    ...actual,
+    apiClient: {
+      ...actual.apiClient,
+      ...mockApiClient,
+    },
+  };
+});
+
 // Mock SSE manager to prevent real network calls
 vi.mock('../../../lib/sse-manager', () => ({
   subscribeToSession: vi.fn(() => () => {}),
@@ -159,6 +175,7 @@ describe('M7: Session Card Component Tests', () => {
   };
 
   afterEach(() => {
+    vi.clearAllMocks();
     cleanup();
   });
 
@@ -204,6 +221,43 @@ describe('M7: Session Card Component Tests', () => {
       expect(card.textContent).toContain('Test task prompt');
       expect(card.textContent).toContain('repo');
       expect(card.textContent).toContain('main');
+    });
+
+    it('test_session_card_skips_diff_summary_without_snapshot_anchor', async () => {
+      const session = createSession({ status: 'completed' });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      await Promise.resolve();
+
+      expect(mockApiClient.diffSession).not.toHaveBeenCalled();
+    });
+
+    it('test_session_card_fetches_diff_summary_with_snapshot_anchor', async () => {
+      mockApiClient.diffSession.mockResolvedValue({
+        subject: { kind: 'session', id: 'session-1' },
+        from: { kind: 'snapshot', id: 'base', contentId: 'ah1s:b3:base:1' },
+        to: { kind: 'snapshot', id: 'head', contentId: 'ah1s:b3:head:1' },
+        diff: '',
+        stat: '',
+        filesChanged: 1,
+        linesAdded: 2,
+        linesRemoved: 0,
+        files: [],
+      });
+      const session = createSession({
+        status: 'completed',
+        baseSnapshot: { kind: 'snapshot', id: 'base', contentId: 'ah1s:b3:base:1' },
+        headSnapshot: { kind: 'snapshot', id: 'head', contentId: 'ah1s:b3:head:1' },
+      });
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      await vi.waitFor(() => {
+        expect(mockApiClient.diffSession).toHaveBeenCalledWith('session-1');
+      });
     });
 
     it('test_session_card_active_full_layout', () => {

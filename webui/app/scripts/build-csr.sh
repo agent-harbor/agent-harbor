@@ -12,21 +12,43 @@ echo "🏗️  Building CSR client bundle..."
 # This prevents SolidStart from including both CSR and SSR versions in the bundle
 # The files are in src/routes/(app)/ directory
 ROUTES_DIR="src/routes/(app)"
+ENTRY_CLIENT="src/entry-client.tsx"
+ENTRY_CLIENT_CSR="src/entry-client-csr.tsx"
+
+restore_sources() {
+  if [ -f "${ROUTES_DIR}/index.tsx.disabled" ]; then
+    rm -f "${ROUTES_DIR}/index.tsx"
+    mv "${ROUTES_DIR}/index.tsx.disabled" "${ROUTES_DIR}/index.tsx"
+  fi
+  if [ -f "${ENTRY_CLIENT}.disabled" ]; then
+    rm -f "${ENTRY_CLIENT}"
+    mv "${ENTRY_CLIENT}.disabled" "${ENTRY_CLIENT}"
+  fi
+}
+
+trap restore_sources EXIT
+
 if [ -f "${ROUTES_DIR}/index.tsx" ]; then
   mv "${ROUTES_DIR}/index.tsx" "${ROUTES_DIR}/index.tsx.disabled"
 fi
 if [ -f "${ROUTES_DIR}/index.csr.tsx" ]; then
   cp "${ROUTES_DIR}/index.csr.tsx" "${ROUTES_DIR}/index.tsx"
 fi
+if [ -f "${ENTRY_CLIENT}" ]; then
+  mv "${ENTRY_CLIENT}" "${ENTRY_CLIENT}.disabled"
+fi
+if [ -f "${ENTRY_CLIENT_CSR}" ]; then
+  cp "${ENTRY_CLIENT_CSR}" "${ENTRY_CLIENT}"
+fi
 
 # Build with SolidStart (client files will be generated even if prerendering fails)
 env WEBUI_BUILD_MODE=client yarn build:client 2>&1 | grep -v "createEvent" || true
 
-# Restore the wrapper index.tsx
-if [ -f "${ROUTES_DIR}/index.tsx.disabled" ]; then
-  mv "${ROUTES_DIR}/index.tsx" "${ROUTES_DIR}/index.csr.tsx"
-  mv "${ROUTES_DIR}/index.tsx.disabled" "${ROUTES_DIR}/index.tsx"
-fi
+# Restore the wrapper route and the hydration-based client entry. The static
+# package must be built with render()-based CSR, but source checkouts should keep
+# the normal SolidStart hydration entry for SSR/dev-server flows.
+restore_sources
+trap - EXIT
 
 # Check if client build succeeded (ignore prerendering errors)
 if [ ! -d ".vinxi/build/client/_build" ]; then

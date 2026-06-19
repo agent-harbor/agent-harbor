@@ -222,6 +222,229 @@ const HEADER_FRAME_COUNT = 'X-AH-Frame-Count';
 const HEADER_AH_SESSION_ID = 'X-Ah-Session-Id';
 const HEADER_AH_EXPORT_FORMAT = 'X-Ah-Export-Format';
 
+type WireRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is WireRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeAgent(value: unknown): Session['agent'] {
+  const rawAgent = isRecord(value) ? value : undefined;
+  const nestedAgent = rawAgent && isRecord(rawAgent['agent']) ? rawAgent['agent'] : undefined;
+
+  if (nestedAgent && typeof nestedAgent['software'] === 'string') {
+    return {
+      type: nestedAgent['software'],
+      version: typeof nestedAgent['version'] === 'string' ? nestedAgent['version'] : 'latest',
+      ...(isRecord(rawAgent?.['settings'])
+        ? { settings: rawAgent['settings'] as Record<string, unknown> }
+        : {}),
+    };
+  }
+
+  if (rawAgent && typeof rawAgent['type'] === 'string') {
+    return {
+      ...(rawAgent as Partial<Session['agent']>),
+      type: rawAgent['type'],
+      version: typeof rawAgent['version'] === 'string' ? rawAgent['version'] : 'latest',
+    };
+  }
+
+  return { type: 'unknown', version: 'latest' };
+}
+
+function normalizeRuntime(value: unknown): Session['runtime'] {
+  if (isRecord(value) && typeof value['type'] === 'string') {
+    return value as unknown as Session['runtime'];
+  }
+
+  return { type: 'local' };
+}
+
+function normalizeLinks(value: unknown): Session['links'] {
+  if (!isRecord(value)) {
+    return { self: '', events: '', logs: '' };
+  }
+
+  return {
+    self: typeof value['self'] === 'string' ? value['self'] : '',
+    events: typeof value['events'] === 'string' ? value['events'] : '',
+    logs: typeof value['logs'] === 'string' ? value['logs'] : '',
+  };
+}
+
+function normalizeLabels(value: unknown): Record<string, string> | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+
+  const labels: Record<string, string> = {};
+  for (const [key, entryValue] of Object.entries(value)) {
+    if (typeof entryValue === 'string') {
+      labels[key] = entryValue;
+    }
+  }
+
+  return Object.keys(labels).length > 0 ? labels : undefined;
+}
+
+function stringArray(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every(item => typeof item === 'string') ? value : undefined;
+}
+
+function normalizeSession(value: unknown): Session {
+  if (!isRecord(value)) {
+    return {
+      id: '',
+      status: 'queued',
+      createdAt: new Date(0).toISOString(),
+      prompt: '',
+      vcs: {},
+      runtime: { type: 'local' },
+      agent: { type: 'unknown', version: 'latest' },
+      links: { self: '', events: '', logs: '' },
+    };
+  }
+
+  const raw = value;
+  const rawTask = isRecord(raw['task']) ? raw['task'] : undefined;
+  const rawLabels = normalizeLabels(raw['labels']) ?? normalizeLabels(rawTask?.['labels']);
+
+  const createdAt =
+    typeof raw['createdAt'] === 'string'
+      ? raw['createdAt']
+      : typeof raw['created_at'] === 'string'
+        ? raw['created_at']
+        : typeof raw['started_at'] === 'string'
+          ? raw['started_at']
+          : new Date(0).toISOString();
+  const tenantId =
+    typeof raw['tenantId'] === 'string'
+      ? raw['tenantId']
+      : typeof raw['tenant_id'] === 'string'
+        ? raw['tenant_id']
+        : undefined;
+  const projectId =
+    typeof raw['projectId'] === 'string'
+      ? raw['projectId']
+      : typeof raw['project_id'] === 'string'
+        ? raw['project_id']
+        : undefined;
+
+  const session: Session = {
+    ...(raw as Partial<Session>),
+    id: typeof raw['id'] === 'string' ? raw['id'] : '',
+    status: (raw['status'] ?? 'queued') as Session['status'],
+    createdAt,
+    prompt:
+      typeof raw['prompt'] === 'string'
+        ? raw['prompt']
+        : typeof rawTask?.['prompt'] === 'string'
+          ? rawTask['prompt']
+          : '',
+    vcs: isRecord(raw['vcs']) ? (raw['vcs'] as Session['vcs']) : {},
+    runtime: normalizeRuntime(raw['runtime']),
+    agent: normalizeAgent(raw['agent']),
+    links: normalizeLinks(raw['links']),
+  };
+
+  if (tenantId !== undefined) session.tenantId = tenantId;
+  if (projectId !== undefined) session.projectId = projectId;
+  if (raw['workspace'] !== undefined) {
+    session.workspace = raw['workspace'] as NonNullable<Session['workspace']>;
+  }
+  if (raw['delivery'] !== undefined) {
+    session.delivery = raw['delivery'] as NonNullable<Session['delivery']>;
+  }
+  if (rawLabels !== undefined) session.labels = rawLabels;
+
+  const parentSessionIds =
+    stringArray(raw['parentSessionIds']) ?? stringArray(raw['parent_session_ids']);
+  if (parentSessionIds !== undefined) session.parentSessionIds = parentSessionIds;
+
+  const continuesFrom =
+    typeof raw['continuesFrom'] === 'string'
+      ? raw['continuesFrom']
+      : typeof raw['continues_from'] === 'string'
+        ? raw['continues_from']
+        : undefined;
+  if (continuesFrom !== undefined) session.continuesFrom = continuesFrom;
+
+  const forkedFrom = raw['forkedFrom'] ?? raw['forked_from'];
+  if (forkedFrom !== undefined) {
+    session.forkedFrom = forkedFrom as NonNullable<Session['forkedFrom']>;
+  }
+
+  const agentfsBranchId =
+    typeof raw['agentfsBranchId'] === 'string'
+      ? raw['agentfsBranchId']
+      : typeof raw['agentfs_branch_id'] === 'string'
+        ? raw['agentfs_branch_id']
+        : undefined;
+  if (agentfsBranchId !== undefined) session.agentfsBranchId = agentfsBranchId;
+
+  const baseSnapshot = raw['baseSnapshot'] ?? raw['base_snapshot'];
+  if (baseSnapshot !== undefined) {
+    session.baseSnapshot = baseSnapshot as NonNullable<Session['baseSnapshot']>;
+  }
+
+  const headSnapshot = raw['headSnapshot'] ?? raw['head_snapshot'];
+  if (headSnapshot !== undefined) {
+    session.headSnapshot = headSnapshot as NonNullable<Session['headSnapshot']>;
+  }
+
+  if (raw['recent_events'] !== undefined) {
+    session.recent_events = raw['recent_events'] as NonNullable<Session['recent_events']>;
+  }
+
+  return session;
+}
+
+function normalizeSessionsListResponse(value: unknown): SessionsListResponse {
+  const raw = isRecord(value) ? value : {};
+  const items = Array.isArray(raw['items']) ? raw['items'].map(normalizeSession) : [];
+  const rawPagination = isRecord(raw['pagination']) ? raw['pagination'] : undefined;
+  const total =
+    typeof raw['total'] === 'number'
+      ? raw['total']
+      : typeof rawPagination?.['total'] === 'number'
+        ? rawPagination['total']
+        : items.length;
+  const perPage =
+    typeof rawPagination?.['perPage'] === 'number'
+      ? rawPagination['perPage']
+      : typeof rawPagination?.['per_page'] === 'number'
+        ? rawPagination['per_page']
+        : items.length;
+  const totalPages =
+    typeof rawPagination?.['totalPages'] === 'number'
+      ? rawPagination['totalPages']
+      : typeof rawPagination?.['total_pages'] === 'number'
+        ? rawPagination['total_pages']
+        : perPage > 0
+          ? Math.ceil(total / perPage)
+          : 0;
+  const nextPage =
+    typeof raw['nextPage'] === 'string'
+      ? raw['nextPage']
+      : typeof raw['next_page'] === 'string'
+        ? raw['next_page']
+        : undefined;
+
+  return {
+    ...(raw as Partial<SessionsListResponse>),
+    items,
+    ...(nextPage !== undefined ? { nextPage } : {}),
+    total,
+    pagination: {
+      page: typeof rawPagination?.['page'] === 'number' ? rawPagination['page'] : 1,
+      perPage,
+      total,
+      totalPages,
+    },
+  };
+}
+
 function defaultContentType(format: ConversationExportDownloadFormat): string {
   switch (format) {
     case 'html':
@@ -614,7 +837,8 @@ export class ApiClient {
     if (params?.perPage) searchParams.set('perPage', params.perPage.toString());
 
     const query = searchParams.toString();
-    return this.request(`/sessions${query ? `?${query}` : ''}`);
+    const response = await this.request<unknown>(`/sessions${query ? `?${query}` : ''}`);
+    return normalizeSessionsListResponse(response);
   }
 
   /**
@@ -625,7 +849,8 @@ export class ApiClient {
    * @throws ApiClientError if session not found or request fails
    */
   async getSession(id: string): Promise<Session> {
-    return this.request(`/sessions/${id}`);
+    const response = await this.request<unknown>(`/sessions/${id}`);
+    return normalizeSession(response);
   }
 
   /**
@@ -921,7 +1146,11 @@ export class ApiClient {
     eventSource.onmessage = handleSessionEvent;
 
     eventSource.onerror = error => {
-      console.error('SSE connection error:', error);
+      if (eventSource.readyState === EventSource.CLOSED) {
+        console.error('SSE connection closed with error:', error);
+      } else {
+        console.warn('SSE connection interrupted; EventSource will retry:', error);
+      }
     };
 
     return eventSource;

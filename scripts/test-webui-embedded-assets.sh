@@ -20,6 +20,7 @@
 #   - manifest.js is served with correct content (window.manifest)
 #   - At least one /_build/assets/*.js file returns 200 with JS content-type
 #   - SPA fallback: unknown paths return index.html (200, not 404)
+#   - The browser-executed CSR app mounts the task feed into the DOM
 #
 # Usage:
 #   just test-webui-embedded-assets          # full build + test
@@ -94,28 +95,38 @@ info "Using ah binary: ${AH_BINARY}"
 # Cleanup trap
 # ---------------------------------------------------------------------------
 
-AH_PID=""
+WEBUI_CMD_PID=""
+DAEMON_PID=""
 STDOUT_FILE=""
+AH_TEST_HOME=""
+AH_PID_FILE=""
+AH_CONTROL_SOCK=""
 
 cleanup() {
-  if [ -n "$AH_PID" ] && kill -0 "$AH_PID" 2>/dev/null; then
-    info "Stopping ah webui (PID $AH_PID)..."
-    kill "$AH_PID" 2>/dev/null || true
+  if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+    info "Stopping ah webui daemon (PID $DAEMON_PID)..."
+    kill "$DAEMON_PID" 2>/dev/null || true
     # Wait briefly for graceful shutdown
     for _ in $(seq 1 20); do
-      if ! kill -0 "$AH_PID" 2>/dev/null; then
+      if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
         break
       fi
       sleep 0.1
     done
     # Force kill if still running
-    if kill -0 "$AH_PID" 2>/dev/null; then
-      warn "Force-killing ah webui (PID $AH_PID)"
-      kill -9 "$AH_PID" 2>/dev/null || true
+    if kill -0 "$DAEMON_PID" 2>/dev/null; then
+      warn "Force-killing ah webui daemon (PID $DAEMON_PID)"
+      kill -9 "$DAEMON_PID" 2>/dev/null || true
     fi
+  fi
+  if [ -n "$WEBUI_CMD_PID" ] && kill -0 "$WEBUI_CMD_PID" 2>/dev/null; then
+    kill "$WEBUI_CMD_PID" 2>/dev/null || true
   fi
   if [ -n "$STDOUT_FILE" ] && [ -f "$STDOUT_FILE" ]; then
     rm -f "$STDOUT_FILE"
+  fi
+  if [ -n "$AH_TEST_HOME" ] && [ -d "$AH_TEST_HOME" ]; then
+    rm -rf "$AH_TEST_HOME"
   fi
 }
 
@@ -128,37 +139,62 @@ trap cleanup EXIT
 info "Launching ah webui with embedded assets..."
 
 STDOUT_FILE="$(mktemp)"
+AH_TEST_HOME="$(mktemp -d)"
+AH_PID_FILE="${AH_TEST_HOME}/server.pid"
+AH_CONTROL_SOCK="${AH_TEST_HOME}/daemon.sock"
+REST_PORT="$(
+  python3 - <<'PY'
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)"
 
 # Explicitly unset AH_WEBUI_DIR so the binary uses embedded assets.
-# Use --port 0 is not supported, so we let it find a port from 3001+.
-# We'll parse the port from stdout.
-env -u AH_WEBUI_DIR "$AH_BINARY" webui >"$STDOUT_FILE" 2>&1 &
-AH_PID=$!
+# Run in an isolated daemon namespace. `ah webui` is a thin
+# discover-or-spawn command that exits after printing the URL, so the smoke
+# test must track the daemon PID file rather than the short-lived CLI process.
+env -u AH_WEBUI_DIR \
+  AH_HOME="$AH_TEST_HOME" \
+  AH_DAEMON_PID_FILE="$AH_PID_FILE" \
+  AH_DAEMON_CONTROL_SOCK="$AH_CONTROL_SOCK" \
+  "$AH_BINARY" webui --port "$REST_PORT" >"$STDOUT_FILE" 2>&1 &
+WEBUI_CMD_PID=$!
 
-info "Started ah webui (PID $AH_PID), waiting for it to bind..."
+info "Started ah webui command (PID $WEBUI_CMD_PID), waiting for isolated daemon to bind..."
 
 # ---------------------------------------------------------------------------
 # Wait for the server to print its URL and become healthy
 # ---------------------------------------------------------------------------
 
 BASE_URL=""
+WEBUI_CMD_EXITED=0
 deadline=$((SECONDS + MAX_WAIT_SECS))
 
 while [ $SECONDS -lt $deadline ]; do
-  # Check if process died
-  if ! kill -0 "$AH_PID" 2>/dev/null; then
-    echo -e "${RED}Error: ah webui exited unexpectedly${NC}"
-    echo "--- stdout/stderr ---"
-    cat "$STDOUT_FILE"
-    echo "--- end ---"
-    exit 1
+  # `ah webui` exits after it has ensured the daemon is running and printed
+  # the URL. Treat a zero exit as expected; surface non-zero exits early.
+  if [ "$WEBUI_CMD_EXITED" -eq 0 ] && ! kill -0 "$WEBUI_CMD_PID" 2>/dev/null; then
+    if wait "$WEBUI_CMD_PID"; then
+      WEBUI_CMD_EXITED=1
+      WEBUI_CMD_PID=""
+    else
+      echo -e "${RED}Error: ah webui command failed${NC}"
+      echo "--- stdout/stderr ---"
+      cat "$STDOUT_FILE"
+      echo "--- end ---"
+      exit 1
+    fi
   fi
 
   # Try to extract the URL from stdout
   if [ -z "$BASE_URL" ]; then
-    url_line=$(grep -m1 "Agent Harbor WebUI:" "$STDOUT_FILE" 2>/dev/null || true)
+    url_line=$(grep -m1 -E "Agent Harbor WebUI:|^http://|^https://" "$STDOUT_FILE" 2>/dev/null || true)
     if [ -n "$url_line" ]; then
       BASE_URL=$(echo "$url_line" | sed 's/.*Agent Harbor WebUI: //')
+      BASE_URL="${BASE_URL%/}"
       info "Server URL: ${BASE_URL}"
     fi
   fi
@@ -189,6 +225,16 @@ if ! curl -sf "${BASE_URL}/api/v1/healthz" >/dev/null 2>&1; then
   echo "--- end ---"
   exit 1
 fi
+
+DAEMON_PID="$(
+  python3 - "$AH_PID_FILE" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    print(json.load(handle)["pid"])
+PY
+)"
 
 info "Server is healthy. Running smoke tests..."
 echo ""
@@ -337,7 +383,70 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Test 7: API routes still work alongside webui
+# Test 7: Browser-executed CSR app mounts
+# ---------------------------------------------------------------------------
+
+render_check_output=""
+if render_check_output=$(
+  cd "$REPO_ROOT" && BASE_URL="$BASE_URL" node <<'NODESCRIPT'
+const { chromium } = require('playwright');
+
+const baseUrl = process.env.BASE_URL;
+if (!baseUrl) {
+  throw new Error('BASE_URL is required');
+}
+
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const runtimeErrors = [];
+
+  page.on('pageerror', error => {
+    runtimeErrors.push(error.message);
+  });
+
+  page.on('response', response => {
+    if (response.status() >= 500) {
+      runtimeErrors.push(`${response.status()} ${response.url()}`);
+    }
+  });
+
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  await page.waitForSelector('[data-testid="task-feed"]', { timeout: 15000 });
+
+  const metrics = await page.evaluate(() => ({
+    hydrated: document.body.dataset.hydrated === 'true',
+    hasMain: document.querySelector('main') !== null,
+    hasTaskFeed: document.querySelector('[data-testid="task-feed"]') !== null,
+    taskCards: document.querySelectorAll('[data-testid="task-card"]').length,
+    draftCards: document.querySelectorAll('[data-testid="draft-task-card"]').length,
+    bodyTextLength: document.body.innerText.length,
+  }));
+
+  await browser.close();
+
+  if (runtimeErrors.length > 0) {
+    throw new Error(`runtime errors: ${runtimeErrors.join('; ')}`);
+  }
+  if (!metrics.hasMain || !metrics.hasTaskFeed || metrics.bodyTextLength === 0) {
+    throw new Error(`dashboard did not mount: ${JSON.stringify(metrics)}`);
+  }
+
+  console.log(JSON.stringify(metrics));
+})().catch(error => {
+  console.error(error.stack || error.message || String(error));
+  process.exit(1);
+});
+NODESCRIPT
+); then
+  pass "Browser renders WebUI task feed"
+  info "Browser render metrics: ${render_check_output}"
+else
+  fail "Browser renders WebUI task feed" "$render_check_output"
+fi
+
+# ---------------------------------------------------------------------------
+# Test 8: API routes still work alongside webui
 # ---------------------------------------------------------------------------
 
 version_http_code=$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}/api/v1/version" 2>&1 || echo "000")

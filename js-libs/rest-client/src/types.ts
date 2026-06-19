@@ -691,6 +691,10 @@ export interface SessionPromptResponse {
 export interface SessionsListResponse {
   /** Array of sessions */
   items: Session[];
+  /** Optional cursor/URL for the next page, as returned by current REST servers. */
+  nextPage?: string;
+  /** Optional top-level total, as returned by current REST servers. */
+  total?: number;
   /** Pagination metadata */
   pagination: {
     /** Current page number (1-indexed) */
