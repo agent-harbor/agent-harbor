@@ -418,8 +418,7 @@ pub fn simulate_rpc_session<R: BufRead, W: Write>(
 /// Simulates a mock RPC server session and captures the incoming request.
 ///
 /// This variant of `simulate_rpc_session` returns the captured request along with
-/// the session output, which is useful for testing that specific parameters
-/// (like `browserExecutable`) are passed correctly.
+/// the session output, which is useful for testing exact RPC parameter shapes.
 ///
 /// # Arguments
 ///

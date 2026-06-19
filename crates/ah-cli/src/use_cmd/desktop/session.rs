@@ -1,85 +1,165 @@
-// Copyright 2026 Schelling Point Labs Inc
+// Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah desktop session {bind,show}` — manage Computer-Use M10
-//! per-session metadata: optional `platform_account`,
-//! `platform_bindings`, and `fingerprint` fields on
-//! [`DesktopSession`].
-//!
-//! ## Backing store
-//!
-//! The Computer-Use desktop runtime does not yet have a long-lived
-//! session daemon that owns the [`SessionSupervisor`] in-memory map —
-//! lifecycles today are bound to the lifetime of an `ah desktop` CLI
-//! invocation (see `lifecycle.rs`). That means `bind` and `show`, which
-//! the spec frames as durable per-session operations, need somewhere
-//! to persist across invocations.
-//!
-//! M10 takes the same approach as `remote_view_cmd.rs`: a JSON file on
-//! disk per session, keyed by `session_id`, under
-//! `${AH_DESKTOP_SESSION_METADATA_DIR:-${TMPDIR}/ah-desktop-session-metadata}`.
-//! Each session's metadata file contains the canonical
-//! camelCase-serialized [`DesktopSession`] (with the M10 additions).
-//! When the session-daemon work lands the bind/show subcommands will
-//! switch to its API; the file-store path is forward compatible
-//! because the JSON shape is exactly the wire format.
-//!
-//! ## Subcommands
-//!
-//! ```text
-//! ah desktop session bind \
-//!   --session <id> \
-//!   --platform <name> \
-//!   --account <id> \
-//!   [--display-name <text>] \
-//!   [--platform-account <os-account>] \
-//!   [--locale <bcp47>] \
-//!   [--timezone <iana>] \
-//!   [--hostname-suffix <text>]
-//!
-//! ah desktop session show --session <id> [--json]
-//! ```
+//! Shared lifecycle and metadata integration for `ah desktop session`.
 
-#![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
+#![allow(clippy::disallowed_methods)] // CLI commands intentionally print user-facing output.
 
-use ah_domain_types::desktop_session::*;
-use anyhow::{Context, Result, anyhow};
-use clap::{Args, Subcommand};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// CLI args
-// ---------------------------------------------------------------------------
+use ah_automation_sessions::{
+    Entity, EntityKind, NewEntity, ProcessRef, Registry, read_process_info,
+};
+use ah_domain_types::desktop_session::*;
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+use tokio::time::sleep;
 
-#[derive(Args, Clone, Debug)]
+pub(crate) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+pub(crate) const DEFAULT_APPIUM_ENDPOINT: &str = "http://127.0.0.1:4723";
+const EXIT_UNAVAILABLE: i32 = 69;
+
+#[derive(Debug, Clone, Args)]
 pub struct SessionArgs {
     #[command(subcommand)]
-    pub subcommand: SessionCommands,
+    pub command: SessionCommands,
 }
 
-#[derive(Subcommand, Clone, Debug)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum SessionCommands {
-    /// Bind the session to a third-party platform account (and
-    /// optionally pin `platform_account` / `fingerprint`).
+    /// Create a desktop session
+    New(NewSessionArgs),
+    /// List alive desktop sessions
+    List(ListSessionsArgs),
+    /// Show one desktop session
+    Info(InfoSessionArgs),
+    /// Attach the current shell to a session for implicit targeting
+    Attach(AttachSessionArgs),
+    /// Start a subshell with AH_DESKTOP_SESSION exported
+    Shell(ShellSessionArgs),
+    /// Kill desktop sessions
+    Kill(KillSessionArgs),
+    /// Bind platform/fingerprint metadata to a desktop session
     Bind(SessionBindArgs),
-    /// Show the session's stored metadata (M10 fields included).
+    /// Show stored desktop session metadata
     Show(SessionShowArgs),
 }
 
+impl SessionArgs {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            SessionCommands::New(args) => args.run().await,
+            SessionCommands::List(args) => args.run(),
+            SessionCommands::Info(args) => args.run(),
+            SessionCommands::Attach(args) => args.run(),
+            SessionCommands::Shell(args) => args.run(),
+            SessionCommands::Kill(args) => args.run(),
+            SessionCommands::Bind(args) => args.run().await,
+            SessionCommands::Show(args) => args.run().await,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NewSessionArgs {
+    /// Friendly name for later lookup
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Idle timeout in seconds; 0 disables host-side idle reaping
+    #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECS)]
+    pub idle_timeout: u64,
+
+    /// Start an interactive shell with AH_DESKTOP_SESSION exported
+    #[arg(long)]
+    pub start_shell: bool,
+
+    /// Emit JSON instead of the bare session ID
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ListSessionsArgs {
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InfoSessionArgs {
+    /// Session ID or friendly name
+    pub id_or_name: String,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AttachSessionArgs {
+    /// Session ID or friendly name
+    pub id_or_name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ShellSessionArgs {
+    /// Session ID or friendly name
+    pub id_or_name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct KillSessionArgs {
+    /// Session IDs or friendly names
+    pub targets: Vec<String>,
+
+    /// Kill all alive desktop sessions
+    #[arg(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InternalSessionHostArgs {
+    #[arg(long)]
+    pub id: String,
+
+    #[arg(long)]
+    pub profile: String,
+
+    #[arg(long)]
+    pub idle_timeout: u64,
+
+    #[arg(long)]
+    pub owner_pid: u32,
+
+    #[arg(long)]
+    pub owner_pid_start_time: u64,
+
+    #[arg(long)]
+    pub endpoint: String,
+
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
 /// `ah desktop session bind` — attach M10 metadata to a session.
-#[derive(Args, Clone, Debug)]
+#[derive(Debug, Clone, Args)]
 pub struct SessionBindArgs {
     /// Session id to bind metadata to.
     #[arg(long)]
     pub session: String,
 
-    /// Third-party platform key, e.g. `imessage`, `signal`,
-    /// `kakaotalk`, `whatsapp`.
+    /// Third-party platform key, e.g. `imessage`, `signal`, `kakaotalk`,
+    /// `whatsapp`.
     #[arg(long)]
     pub platform: String,
 
-    /// Stable account identifier within the platform (handle, phone
-    /// number, DID, ...).
+    /// Stable account identifier within the platform.
     #[arg(long)]
     pub account: String,
 
@@ -87,24 +167,20 @@ pub struct SessionBindArgs {
     #[arg(long)]
     pub display_name: Option<String>,
 
-    /// Opaque identifier of the local OS account hosting the session
-    /// (e.g. `agent-harbor-3` on macOS, `AHAgent$` on Windows). Sets
-    /// the session's `platform_account` field.
+    /// Opaque identifier of the local OS account hosting the session.
     #[arg(long)]
     pub platform_account: Option<String>,
 
-    /// Locale (BCP-47), e.g. `en-US`. Required when populating the
-    /// `fingerprint` field; ignored otherwise.
+    /// Locale (BCP-47), e.g. `en-US`. Required when populating fingerprint.
     #[arg(long)]
     pub locale: Option<String>,
 
-    /// IANA timezone identifier, e.g. `America/Los_Angeles`. Required
-    /// when populating the `fingerprint` field; ignored otherwise.
+    /// IANA timezone identifier, e.g. `America/Los_Angeles`. Required when
+    /// populating fingerprint.
     #[arg(long)]
     pub timezone: Option<String>,
 
-    /// Stable hostname suffix used by the desktop session — optional
-    /// extra fingerprint detail.
+    /// Stable hostname suffix used by the desktop session.
     #[arg(long)]
     pub hostname_suffix: Option<String>,
 
@@ -114,7 +190,7 @@ pub struct SessionBindArgs {
 }
 
 /// `ah desktop session show` — print stored session metadata.
-#[derive(Args, Clone, Debug)]
+#[derive(Debug, Clone, Args)]
 pub struct SessionShowArgs {
     /// Session id to show metadata for.
     #[arg(long)]
@@ -125,13 +201,42 @@ pub struct SessionShowArgs {
     pub json: bool,
 }
 
-// ---------------------------------------------------------------------------
-// On-disk store
-// ---------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub(crate) struct DesktopTargetSession {
+    pub entity: Entity,
+    pub created: bool,
+    pub backend: DesktopSessionBackend,
+    endpoint: String,
+}
 
-/// Per-session metadata directory. Honors
-/// `AH_DESKTOP_SESSION_METADATA_DIR` so nextest can isolate
-/// concurrent CLI processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DesktopSessionBackend {
+    Real,
+    Mock,
+}
+
+impl DesktopSessionBackend {
+    pub(crate) fn from_env() -> Self {
+        if std::env::var("AH_DESKTOP_SESSION_BACKEND").as_deref() == Ok("mock") {
+            Self::Mock
+        } else {
+            Self::Real
+        }
+    }
+}
+
+impl DesktopTargetSession {
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub(crate) fn is_mock(&self) -> bool {
+        self.backend == DesktopSessionBackend::Mock
+    }
+}
+
+/// Per-session metadata directory. Honors `AH_DESKTOP_SESSION_METADATA_DIR` so
+/// nextest can isolate concurrent CLI processes.
 fn metadata_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("AH_DESKTOP_SESSION_METADATA_DIR") {
         return PathBuf::from(path);
@@ -143,9 +248,7 @@ fn metadata_path(session_id: &str) -> PathBuf {
     metadata_dir().join(format!("{session_id}.json"))
 }
 
-/// Load a session's metadata file. Returns `Ok(None)` if no file
-/// exists yet (for an `ah desktop session show` against a session
-/// that has never been bound).
+/// Load a session's metadata file.
 pub fn load_metadata(session_id: &str) -> Result<Option<DesktopSession>> {
     let path = metadata_path(session_id);
     if !path.exists() {
@@ -171,15 +274,9 @@ pub fn save_metadata(session: &DesktopSession) -> Result<()> {
     Ok(())
 }
 
-/// Bind metadata to an existing session, or — if no file exists —
-/// synthesize a placeholder session record so the bind is durable
-/// even before the long-lived session daemon is wired in. The
-/// placeholder preserves the session id, marks the state as
-/// `Starting`, and leaves the substrate-specific handles empty for
-/// the daemon to populate.
 fn apply_bind(args: &SessionBindArgs) -> Result<DesktopSession> {
     let mut session = match load_metadata(&args.session)? {
-        Some(s) => s,
+        Some(session) => session,
         None => DesktopSession {
             session_id: args.session.clone(),
             host_id: String::new(),
@@ -200,15 +297,14 @@ fn apply_bind(args: &SessionBindArgs) -> Result<DesktopSession> {
         },
     };
 
-    // Apply binding.
     session.platform_bindings.push(DesktopPlatformBinding {
         platform: args.platform.clone(),
         account_identifier: args.account.clone(),
         display_name: args.display_name.clone(),
     });
 
-    if let Some(pa) = &args.platform_account {
-        session.platform_account = Some(pa.clone());
+    if let Some(platform_account) = &args.platform_account {
+        session.platform_account = Some(platform_account.clone());
     }
 
     if args.locale.is_some() || args.timezone.is_some() || args.hostname_suffix.is_some() {
@@ -231,16 +327,137 @@ fn apply_bind(args: &SessionBindArgs) -> Result<DesktopSession> {
     Ok(session)
 }
 
-// ---------------------------------------------------------------------------
-// Entry points
-// ---------------------------------------------------------------------------
+impl NewSessionArgs {
+    async fn run(self) -> Result<()> {
+        let created = create_desktop_session(CreateDesktopSessionOptions {
+            name: self.name,
+            idle_timeout: Duration::from_secs(resolve_requested_idle_timeout(self.idle_timeout)?),
+            endpoint: DEFAULT_APPIUM_ENDPOINT.to_string(),
+        })
+        .await?;
 
-impl SessionArgs {
-    pub async fn run(self) -> Result<()> {
-        match self.subcommand {
-            SessionCommands::Bind(args) => args.run().await,
-            SessionCommands::Show(args) => args.run().await,
+        if self.start_shell {
+            print_shell_banner(&created);
+            std::process::exit(spawn_session_shell(&created)?);
         }
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&entity_json(&created))?);
+        } else {
+            println!("{}", created.id);
+        }
+        Ok(())
+    }
+}
+
+impl ListSessionsArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Desktop)?;
+        let mut entities = registry.list()?;
+        entities.sort_by(|a, b| a.id.cmp(&b.id));
+
+        if self.json {
+            let rows: Vec<Value> = entities.iter().map(entity_json).collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "sessions": rows }))?
+            );
+            return Ok(());
+        }
+
+        if entities.is_empty() {
+            println!("No desktop sessions found.");
+            return Ok(());
+        }
+
+        println!("{:<18} {:<18} {:<14} PID", "ID", "NAME", "BACKEND");
+        for entity in entities {
+            println!(
+                "{:<18} {:<18} {:<14} {}",
+                entity.id,
+                entity.name.as_deref().unwrap_or("-"),
+                backend_from_entity(&entity),
+                entity.pid
+            );
+        }
+        Ok(())
+    }
+}
+
+impl InfoSessionArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Desktop)?;
+        let entity = match registry.get(&self.id_or_name)? {
+            Some(entity) => entity,
+            None => exit_session_not_found(&self.id_or_name),
+        };
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&entity_json(&entity))?);
+        } else {
+            println!("ID:        {}", entity.id);
+            println!("Name:      {}", entity.name.as_deref().unwrap_or("-"));
+            println!("Backend:   {}", backend_from_entity(&entity));
+            println!("PID:       {}", entity.pid);
+            println!("Idle:      {}s", entity.idle_timeout_seconds);
+            println!(
+                "Endpoint:  {}",
+                endpoint_from_entity(&entity, DEFAULT_APPIUM_ENDPOINT)
+            );
+            println!("State:     lifecycle-ready");
+        }
+        Ok(())
+    }
+}
+
+impl AttachSessionArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Desktop)?;
+        let owner = owner_process_ref()?;
+        let entity = match registry.attach(&self.id_or_name, owner) {
+            Ok(entity) => entity,
+            Err(ah_automation_sessions::Error::NotFound(_)) => {
+                exit_session_not_found(&self.id_or_name)
+            }
+            Err(err) => return Err(err.into()),
+        };
+        println!(
+            "Attached ah desktop session: {}",
+            display_entity_name(&entity)
+        );
+        Ok(())
+    }
+}
+
+impl ShellSessionArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Desktop)?;
+        let entity = match registry.get(&self.id_or_name)? {
+            Some(entity) => entity,
+            None => exit_session_not_found(&self.id_or_name),
+        };
+        print_shell_banner(&entity);
+        std::process::exit(spawn_session_shell(&entity)?);
+    }
+}
+
+impl KillSessionArgs {
+    fn run(self) -> Result<()> {
+        if (self.all && !self.targets.is_empty()) || (!self.all && self.targets.is_empty()) {
+            bail!("pass at least one session ID/name, or use --all");
+        }
+
+        let registry = Registry::open(EntityKind::Desktop)?;
+        let targets = if self.all {
+            registry.list()?.into_iter().map(|entity| entity.id).collect()
+        } else {
+            self.targets
+        };
+
+        for target in targets {
+            kill_one(&registry, &target)?;
+        }
+        Ok(())
     }
 }
 
@@ -248,25 +465,26 @@ impl SessionBindArgs {
     pub async fn run(self) -> Result<()> {
         let session = apply_bind(&self)?;
         if self.json {
-            let s = serde_json::to_string_pretty(&session)?;
-            println!("{s}");
+            let output = serde_json::to_string_pretty(&session)?;
+            println!("{output}");
         } else {
             println!(
                 "Bound platform {} (account: {}) to session {}",
                 self.platform, self.account, self.session
             );
-            if let Some(pa) = &session.platform_account {
-                println!("  platform_account: {pa}");
+            if let Some(platform_account) = &session.platform_account {
+                println!("  platform_account: {platform_account}");
             }
             println!("  bindings: {}", session.platform_bindings.len());
-            if let Some(fp) = &session.fingerprint {
+            if let Some(fingerprint) = &session.fingerprint {
                 println!(
                     "  fingerprint: locale={}, timezone={}{}",
-                    fp.locale,
-                    fp.timezone,
-                    fp.hostname_suffix
+                    fingerprint.locale,
+                    fingerprint.timezone,
+                    fingerprint
+                        .hostname_suffix
                         .as_deref()
-                        .map(|s| format!(", hostname_suffix={s}"))
+                        .map(|suffix| format!(", hostname_suffix={suffix}"))
                         .unwrap_or_default()
                 );
             }
@@ -280,34 +498,38 @@ impl SessionShowArgs {
         match load_metadata(&self.session)? {
             Some(session) => {
                 if self.json {
-                    let s = serde_json::to_string_pretty(&session)?;
-                    println!("{s}");
+                    let output = serde_json::to_string_pretty(&session)?;
+                    println!("{output}");
                 } else {
                     println!("Session: {}", session.session_id);
                     println!("State:   {:?}", session.state);
-                    if let Some(pa) = &session.platform_account {
-                        println!("Platform account: {pa}");
+                    if let Some(platform_account) = &session.platform_account {
+                        println!("Platform account: {platform_account}");
                     }
-                    if !session.platform_bindings.is_empty() {
+                    if session.platform_bindings.is_empty() {
+                        println!("Platform bindings: (none)");
+                    } else {
                         println!("Platform bindings:");
-                        for (i, b) in session.platform_bindings.iter().enumerate() {
-                            print!("  [{i}] {} -> {}", b.platform, b.account_identifier);
-                            if let Some(dn) = &b.display_name {
-                                print!(" ({dn})");
+                        for (index, binding) in session.platform_bindings.iter().enumerate() {
+                            print!(
+                                "  [{index}] {} -> {}",
+                                binding.platform, binding.account_identifier
+                            );
+                            if let Some(display_name) = &binding.display_name {
+                                print!(" ({display_name})");
                             }
                             println!();
                         }
-                    } else {
-                        println!("Platform bindings: (none)");
                     }
-                    if let Some(fp) = &session.fingerprint {
+                    if let Some(fingerprint) = &session.fingerprint {
                         println!(
                             "Fingerprint: locale={}, timezone={}{}",
-                            fp.locale,
-                            fp.timezone,
-                            fp.hostname_suffix
+                            fingerprint.locale,
+                            fingerprint.timezone,
+                            fingerprint
+                                .hostname_suffix
                                 .as_deref()
-                                .map(|s| format!(", hostname_suffix={s}"))
+                                .map(|suffix| format!(", hostname_suffix={suffix}"))
                                 .unwrap_or_default()
                         );
                     } else {
@@ -320,53 +542,498 @@ impl SessionShowArgs {
                 if self.json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
+                        serde_json::to_string_pretty(&json!({
                             "error": "no metadata stored for session",
                             "session_id": self.session,
                         }))?
                     );
                     Ok(())
                 } else {
-                    anyhow::bail!("No metadata stored for session {}", self.session)
+                    bail!("No metadata stored for session {}", self.session)
                 }
             }
         }
     }
 }
 
+impl InternalSessionHostArgs {
+    pub async fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Desktop)?;
+        let backend = DesktopSessionBackend::from_env();
+
+        #[cfg(target_os = "linux")]
+        let mut _substrate = None;
+        #[cfg(target_os = "linux")]
+        if backend == DesktopSessionBackend::Real {
+            _substrate = Some(super::linux_substrate::LinuxSubstrate::bootstrap()?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if backend == DesktopSessionBackend::Real {
+            bail!("desktop session hosts are only implemented on Linux outside mock mode");
+        }
+
+        let self_ref = self_process_ref()?;
+        let entity = registry.register(NewEntity {
+            id: self.id.clone(),
+            name: self.name,
+            profile: self.profile,
+            pid: self_ref.pid,
+            pid_start_time: self_ref.start_time,
+            owner_pid: self.owner_pid,
+            owner_pid_start_time: self.owner_pid_start_time,
+            rpc_endpoint: Some(rpc_endpoint_for_backend(backend, &self.endpoint)),
+            idle_timeout: Duration::from_secs(self.idle_timeout),
+        })?;
+
+        loop {
+            sleep(Duration::from_millis(250)).await;
+            let entity = match registry.get(&entity.id)? {
+                Some(entity) => entity,
+                None => break,
+            };
+            if should_reap(&entity) {
+                let _ = registry.remove(&entity.id);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CreateDesktopSessionOptions {
+    pub name: Option<String>,
+    pub idle_timeout: Duration,
+    pub endpoint: String,
+}
+
+pub(crate) async fn create_desktop_session(options: CreateDesktopSessionOptions) -> Result<Entity> {
+    ensure_unique_name(options.name.as_deref())?;
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let uuid = uuid::Uuid::now_v7().simple().to_string();
+    let id = format!("d-{}", &uuid[..12]);
+    let owner = owner_process_ref()?;
+
+    let mut host = spawn_lifecycle_host(&id, &options, owner)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(entity) = registry.get(&id)? {
+            std::mem::forget(host);
+            return Ok(entity);
+        }
+        if let Some(status) = host.try_wait()? {
+            bail!("desktop lifecycle host exited before registration: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = host.kill();
+            let _ = host.wait();
+            bail!("timed out waiting for desktop session registration {id}");
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub(crate) fn register_current_process_session(
+    name: Option<String>,
+    idle_timeout: Duration,
+    endpoint: String,
+) -> Result<Entity> {
+    ensure_unique_name(name.as_deref())?;
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let uuid = uuid::Uuid::now_v7().simple().to_string();
+    let id = format!("d-{}", &uuid[..12]);
+    let self_ref = self_process_ref()?;
+    let owner = owner_process_ref().unwrap_or(self_ref);
+    registry
+        .register(NewEntity {
+            id,
+            name,
+            profile: "local".to_string(),
+            pid: self_ref.pid,
+            pid_start_time: self_ref.start_time,
+            owner_pid: owner.pid,
+            owner_pid_start_time: owner.start_time,
+            rpc_endpoint: Some(rpc_endpoint_for_backend(
+                DesktopSessionBackend::from_env(),
+                &endpoint,
+            )),
+            idle_timeout,
+        })
+        .map_err(Into::into)
+}
+
+pub(crate) fn unregister_session(id: &str) {
+    if let Ok(registry) = Registry::open(EntityKind::Desktop) {
+        let _ = registry.remove(id);
+    }
+}
+
+pub(crate) async fn resolve_or_create_target_session(
+    explicit: Option<&str>,
+    force_new: bool,
+    endpoint: &str,
+) -> Result<DesktopTargetSession> {
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let (entity, created) = if force_new {
+        let entity = create_desktop_session(CreateDesktopSessionOptions {
+            name: None,
+            idle_timeout: Duration::from_secs(default_idle_timeout_secs()?),
+            endpoint: endpoint.to_string(),
+        })
+        .await?;
+        eprintln!("Created desktop session: {}", entity.id);
+        (entity, true)
+    } else {
+        match resolve_target_session(&registry, explicit)? {
+            Some(entity) => (entity, false),
+            None => {
+                let entity = create_desktop_session(CreateDesktopSessionOptions {
+                    name: None,
+                    idle_timeout: Duration::from_secs(default_idle_timeout_secs()?),
+                    endpoint: endpoint.to_string(),
+                })
+                .await?;
+                (entity, true)
+            }
+        }
+    };
+    let entity = registry.touch(&entity.id)?;
+    let backend = backend_from_entity_kind(&entity);
+    let endpoint = endpoint_from_entity(&entity, endpoint);
+    Ok(DesktopTargetSession {
+        entity,
+        created,
+        backend,
+        endpoint,
+    })
+}
+
+pub(crate) fn resolve_existing_target_session(
+    explicit: Option<&str>,
+    endpoint: &str,
+) -> Result<DesktopTargetSession> {
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let entity = match resolve_target_session(&registry, explicit)? {
+        Some(entity) => entity,
+        None => {
+            eprintln!("No desktop session resolved");
+            std::process::exit(EXIT_UNAVAILABLE);
+        }
+    };
+    let entity = registry.touch(&entity.id)?;
+    let backend = backend_from_entity_kind(&entity);
+    let endpoint = endpoint_from_entity(&entity, endpoint);
+    Ok(DesktopTargetSession {
+        entity,
+        created: false,
+        backend,
+        endpoint,
+    })
+}
+
+pub(crate) fn mock_tree(
+    session: &DesktopTargetSession,
+) -> ah_domain_types::desktop_protocol::AccessibilityNode {
+    ah_domain_types::desktop_protocol::AccessibilityNode {
+        path: "/desktop".to_string(),
+        role: "desktop".to_string(),
+        name: format!("Mock Desktop Session {}", session.entity.id),
+        value: None,
+        text: None,
+        bounds: Some([0.0, 0.0, 1280.0, 900.0]),
+        states: vec!["enabled".to_string()],
+        actions: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result<Option<Entity>> {
+    if let Some(id_or_name) = explicit {
+        return match registry.get(id_or_name)? {
+            Some(entity) => Ok(Some(entity)),
+            None => {
+                eprintln!("Desktop session not found: {id_or_name}");
+                std::process::exit(EXIT_UNAVAILABLE);
+            }
+        };
+    }
+
+    if let Ok(value) = std::env::var(EntityKind::Desktop.env_var()) {
+        if !value.trim().is_empty() {
+            return match registry.get(value.trim())? {
+                Some(entity) => Ok(Some(entity)),
+                None => {
+                    eprintln!(
+                        "{} points to a missing desktop session: {}",
+                        EntityKind::Desktop.env_var(),
+                        value.trim()
+                    );
+                    std::process::exit(EXIT_UNAVAILABLE);
+                }
+            };
+        }
+    }
+
+    Ok(registry.resolve_default(std::process::id(), None)?)
+}
+
+fn spawn_lifecycle_host(
+    id: &str,
+    options: &CreateDesktopSessionOptions,
+    owner: ProcessRef,
+) -> Result<std::process::Child> {
+    let exe = std::env::current_exe().context("resolving current ah executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("desktop")
+        .arg("internal-session-host")
+        .arg("--id")
+        .arg(id)
+        .arg("--profile")
+        .arg("local")
+        .arg("--idle-timeout")
+        .arg(options.idle_timeout.as_secs().to_string())
+        .arg("--owner-pid")
+        .arg(owner.pid.to_string())
+        .arg("--owner-pid-start-time")
+        .arg(owner.start_time.to_string())
+        .arg("--endpoint")
+        .arg(&options.endpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(name) = options.name.as_deref() {
+        cmd.arg("--name").arg(name);
+    }
+    cmd.spawn().context("spawning desktop lifecycle host")
+}
+
+fn validate_idle_timeout(value: u64) -> Result<u64> {
+    if value > MAX_IDLE_TIMEOUT_SECS {
+        bail!("--idle-timeout must be <= {MAX_IDLE_TIMEOUT_SECS} seconds");
+    }
+    Ok(value)
+}
+
+fn resolve_requested_idle_timeout(value: u64) -> Result<u64> {
+    if value == DEFAULT_IDLE_TIMEOUT_SECS {
+        default_idle_timeout_secs()
+    } else {
+        validate_idle_timeout(value)
+    }
+}
+
+fn default_idle_timeout_secs() -> Result<u64> {
+    let value = std::env::var("AH_DESKTOP_TEST_DEFAULT_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
+    validate_idle_timeout(value)
+}
+
+fn ensure_unique_name(name: Option<&str>) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let registry = Registry::open(EntityKind::Desktop)?;
+    if registry
+        .list()?
+        .iter()
+        .any(|entity| entity.name.as_deref().is_some_and(|entity_name| entity_name == name))
+    {
+        bail!("desktop session name is already in use: {name}");
+    }
+    Ok(())
+}
+
+fn entity_json(entity: &Entity) -> Value {
+    let mut value = serde_json::to_value(entity).expect("entity serializes");
+    if let Value::Object(ref mut map) = value {
+        map.insert(
+            "state".to_string(),
+            Value::String("lifecycle-ready".to_string()),
+        );
+        map.insert(
+            "backend".to_string(),
+            Value::String(backend_from_entity(entity).to_string()),
+        );
+        map.insert(
+            "endpoint".to_string(),
+            Value::String(endpoint_from_entity(entity, DEFAULT_APPIUM_ENDPOINT)),
+        );
+        map.insert(
+            "idle_seconds_remaining".to_string(),
+            match seconds_until_reap(entity) {
+                Some(seconds) => Value::Number(seconds.into()),
+                None => Value::Null,
+            },
+        );
+    }
+    value
+}
+
+fn should_reap(entity: &Entity) -> bool {
+    if entity.idle_timeout_seconds == 0 {
+        return false;
+    }
+    let idle_for = Utc::now()
+        .signed_duration_since(entity.last_active_at)
+        .to_std()
+        .unwrap_or_default();
+    idle_for >= Duration::from_secs(entity.idle_timeout_seconds.into())
+}
+
+fn seconds_until_reap(entity: &Entity) -> Option<u64> {
+    if entity.idle_timeout_seconds == 0 {
+        return None;
+    }
+    let idle_for = Utc::now()
+        .signed_duration_since(entity.last_active_at)
+        .to_std()
+        .unwrap_or_default();
+    Some(
+        Duration::from_secs(entity.idle_timeout_seconds.into())
+            .saturating_sub(idle_for)
+            .as_secs(),
+    )
+}
+
+fn owner_process_ref() -> Result<ProcessRef> {
+    let self_pid = std::process::id();
+    let self_info = read_process_info(self_pid)?
+        .ok_or_else(|| anyhow!("current process {self_pid} is not visible"))?;
+    let parent_info = read_process_info(self_info.ppid)?
+        .ok_or_else(|| anyhow!("parent process {} is not visible", self_info.ppid))?;
+    Ok(ProcessRef {
+        pid: parent_info.pid,
+        start_time: parent_info.start_time,
+    })
+}
+
+fn self_process_ref() -> Result<ProcessRef> {
+    let pid = std::process::id();
+    let info = read_process_info(pid)?.ok_or_else(|| anyhow!("current process is not visible"))?;
+    Ok(ProcessRef {
+        pid: info.pid,
+        start_time: info.start_time,
+    })
+}
+
+fn rpc_endpoint_for_backend(backend: DesktopSessionBackend, endpoint: &str) -> String {
+    match backend {
+        DesktopSessionBackend::Real => format!("appium:{endpoint}"),
+        DesktopSessionBackend::Mock => format!("mock:{endpoint}"),
+    }
+}
+
+fn backend_from_entity(entity: &Entity) -> &'static str {
+    match backend_from_entity_kind(entity) {
+        DesktopSessionBackend::Real => "real",
+        DesktopSessionBackend::Mock => "mock",
+    }
+}
+
+fn backend_from_entity_kind(entity: &Entity) -> DesktopSessionBackend {
+    match entity.rpc_endpoint.as_deref() {
+        Some(endpoint) if endpoint.starts_with("mock:") => DesktopSessionBackend::Mock,
+        _ => DesktopSessionBackend::Real,
+    }
+}
+
+fn endpoint_from_entity(entity: &Entity, fallback: &str) -> String {
+    entity
+        .rpc_endpoint
+        .as_deref()
+        .and_then(|endpoint| {
+            endpoint.strip_prefix("appium:").or_else(|| endpoint.strip_prefix("mock:"))
+        })
+        .filter(|endpoint| !endpoint.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn display_entity_name(entity: &Entity) -> &str {
+    entity.name.as_deref().unwrap_or(&entity.id)
+}
+
+fn print_shell_banner(entity: &Entity) {
+    let idle = if entity.idle_timeout_seconds == 0 {
+        "disabled".to_string()
+    } else {
+        format!("{}s", entity.idle_timeout_seconds)
+    };
+    println!(
+        "Active ah desktop session: {} (idle: {})",
+        display_entity_name(entity),
+        idle
+    );
+}
+
+fn spawn_session_shell(entity: &Entity) -> Result<i32> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let status = Command::new(&shell)
+        .arg("-i")
+        .env(EntityKind::Desktop.env_var(), &entity.id)
+        .status()
+        .with_context(|| format!("spawning interactive shell {shell}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn kill_one(registry: &Registry, target: &str) -> Result<()> {
+    let entity = match registry.get(target)? {
+        Some(entity) => entity,
+        None => {
+            eprintln!("Warning: desktop session not found or already reaped: {target}");
+            return Ok(());
+        }
+    };
+    let _ = registry.remove(&entity.id)?;
+    terminate_process(entity.pid);
+    Ok(())
+}
+
+fn terminate_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+    }
+}
+
+fn exit_session_not_found(target: &str) -> ! {
+    eprintln!("Desktop session not found: {target}");
+    std::process::exit(EXIT_UNAVAILABLE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Use a per-test temp dir so concurrent nextest processes don't
-    /// clobber each other's metadata files.
-    fn isolated_metadata_dir() -> (tempfile::TempDir, std::ffi::OsString) {
+    fn isolated_metadata_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().to_path_buf();
-        let prev = std::env::var_os("AH_DESKTOP_SESSION_METADATA_DIR");
-        // SAFETY: tests run with single-threaded env-var access (no other
-        // concurrent reader / writer touches AH_DESKTOP_SESSION_METADATA_DIR).
-        unsafe { std::env::set_var("AH_DESKTOP_SESSION_METADATA_DIR", path) };
-        let prev = prev.unwrap_or_default();
-        (dir, prev)
+        // SAFETY: these tests are expected to run with isolated process-level
+        // environment access under nextest; the variable only scopes this
+        // module's file-backed metadata store.
+        unsafe { std::env::set_var("AH_DESKTOP_SESSION_METADATA_DIR", dir.path()) };
+        dir
     }
 
     #[tokio::test]
     async fn bind_creates_metadata_file_and_show_reads_it() {
-        let (_dir, _prev) = isolated_metadata_dir();
+        let _dir = isolated_metadata_dir();
         let sid = "sess-m10-bind-show";
 
-        // Pre-bind: show errors out (no file).
         let res = SessionShowArgs {
             session: sid.to_string(),
             json: true,
         }
         .run()
         .await;
-        // JSON mode reports an error in JSON and returns Ok(()).
         assert!(res.is_ok());
 
-        // Bind: persists metadata to disk.
         SessionBindArgs {
             session: sid.to_string(),
             platform: "imessage".to_string(),
@@ -382,7 +1049,6 @@ mod tests {
         .await
         .expect("bind");
 
-        // Show: now succeeds and the file exists.
         let stored = load_metadata(sid).expect("load").expect("metadata file exists");
         assert_eq!(stored.session_id, sid);
         assert_eq!(stored.platform_account.as_deref(), Some("agent-harbor-3"));
@@ -392,18 +1058,17 @@ mod tests {
             stored.platform_bindings[0].account_identifier,
             "+15551234567"
         );
-        let fp = stored.fingerprint.expect("fingerprint set");
-        assert_eq!(fp.locale, "en-US");
-        assert_eq!(fp.timezone, "America/Los_Angeles");
-        assert_eq!(fp.hostname_suffix.as_deref(), Some("ah-mac-3"));
+        let fingerprint = stored.fingerprint.expect("fingerprint set");
+        assert_eq!(fingerprint.locale, "en-US");
+        assert_eq!(fingerprint.timezone, "America/Los_Angeles");
+        assert_eq!(fingerprint.hostname_suffix.as_deref(), Some("ah-mac-3"));
     }
 
     #[tokio::test]
     async fn bind_appends_to_existing_session() {
-        let (_dir, _prev) = isolated_metadata_dir();
+        let _dir = isolated_metadata_dir();
         let sid = "sess-m10-multi-bind";
 
-        // First bind.
         SessionBindArgs {
             session: sid.to_string(),
             platform: "imessage".to_string(),
@@ -419,7 +1084,6 @@ mod tests {
         .await
         .expect("bind 1");
 
-        // Second bind: appends to platform_bindings.
         SessionBindArgs {
             session: sid.to_string(),
             platform: "signal".to_string(),
@@ -443,10 +1107,9 @@ mod tests {
 
     #[tokio::test]
     async fn bind_requires_locale_and_timezone_for_fingerprint() {
-        let (_dir, _prev) = isolated_metadata_dir();
+        let _dir = isolated_metadata_dir();
         let sid = "sess-m10-fp-validation";
 
-        // Only --locale supplied — error.
         let err = SessionBindArgs {
             session: sid.to_string(),
             platform: "imessage".to_string(),

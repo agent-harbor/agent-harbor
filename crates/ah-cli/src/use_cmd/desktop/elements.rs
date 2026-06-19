@@ -33,6 +33,14 @@ pub struct FindElementsArgs {
     #[arg(long)]
     pub app: Option<String>,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
@@ -52,6 +60,14 @@ pub struct GetElementArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Appium server endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
@@ -62,6 +78,14 @@ pub struct GetElementArgs {
 pub struct GetTextArgs {
     /// Element path
     pub path: String,
+
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Appium server endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
@@ -81,6 +105,14 @@ pub struct WaitArgs {
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
+
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Appium server endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
@@ -299,15 +331,13 @@ impl FindElementsArgs {
 
     #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        use super::tree::appium_client::AppiumClient;
-
-        let client = AppiumClient::new(&self.endpoint);
-        client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
-        let source_result = client.get_source(&session_id).await;
-        let _ = client.delete_session(&session_id).await;
-        let source = source_result?;
-        super::tree::parse_atspi_source(&source, 50)
+        fetch_tree_with_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+            self.app.as_deref(),
+        )
+        .await
     }
 }
 
@@ -364,15 +394,13 @@ impl GetElementArgs {
 
     #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        use super::tree::appium_client::AppiumClient;
-
-        let client = AppiumClient::new(&self.endpoint);
-        client.check_status().await?;
-        let session_id = client.create_session(None).await?;
-        let source_result = client.get_source(&session_id).await;
-        let _ = client.delete_session(&session_id).await;
-        let source = source_result?;
-        super::tree::parse_atspi_source(&source, 50)
+        fetch_tree_with_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+            None,
+        )
+        .await
     }
 }
 
@@ -401,15 +429,13 @@ impl GetTextArgs {
 
     #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        use super::tree::appium_client::AppiumClient;
-
-        let client = AppiumClient::new(&self.endpoint);
-        client.check_status().await?;
-        let session_id = client.create_session(None).await?;
-        let source_result = client.get_source(&session_id).await;
-        let _ = client.delete_session(&session_id).await;
-        let source = source_result?;
-        super::tree::parse_atspi_source(&source, 50)
+        fetch_tree_with_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+            None,
+        )
+        .await
     }
 }
 
@@ -473,16 +499,38 @@ impl WaitArgs {
 
     #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        use super::tree::appium_client::AppiumClient;
-
-        let client = AppiumClient::new(&self.endpoint);
-        client.check_status().await?;
-        let session_id = client.create_session(None).await?;
-        let source_result = client.get_source(&session_id).await;
-        let _ = client.delete_session(&session_id).await;
-        let source = source_result?;
-        super::tree::parse_atspi_source(&source, 50)
+        fetch_tree_with_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+            None,
+        )
+        .await
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn fetch_tree_with_session(
+    explicit: Option<&str>,
+    force_new: bool,
+    endpoint: &str,
+    app: Option<&str>,
+) -> Result<AccessibilityNode> {
+    use super::tree::appium_client::AppiumClient;
+
+    let target =
+        super::session::resolve_or_create_target_session(explicit, force_new, endpoint).await?;
+    if target.is_mock() {
+        return Ok(super::session::mock_tree(&target));
+    }
+
+    let client = AppiumClient::new(target.endpoint());
+    client.check_status().await?;
+    let session_id = client.create_session(app).await?;
+    let source_result = client.get_source(&session_id).await;
+    let _ = client.delete_session(&session_id).await;
+    let source = source_result?;
+    super::tree::parse_atspi_source(&source, 50)
 }
 
 // ---------------------------------------------------------------------------

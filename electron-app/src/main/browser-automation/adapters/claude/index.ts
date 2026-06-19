@@ -42,6 +42,7 @@ import {
   type ExportedChat,
   type ArtifactInfo,
   type ArtifactType,
+  type UsageRecord,
 } from '../types.js';
 import {
   claudeSelectors,
@@ -52,7 +53,9 @@ import {
   claudeFeatureSelectors,
   claudeExportSelectors,
 } from './selectors.js';
+export { getClaudeUsageInfo, parseClaudeUsageMeters } from './usage.js';
 import { ChatError } from '../errors.js';
+import { getClaudeUsageInfo } from './usage.js';
 
 /**
  * Project information for Claude's Projects feature.
@@ -264,6 +267,16 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
   // ============================================================================
   // Authentication (M-Claude-0)
   // ============================================================================
+
+  /**
+   * Collect Claude usage-limit telemetry from Settings > Usage.
+   *
+   * @param frame - The Playwright Frame containing the Claude UI
+   * @returns Usage telemetry for the current authenticated account
+   */
+  async getUsageInfo(frame: Frame): Promise<UsageRecord> {
+    return getClaudeUsageInfo(frame);
+  }
 
   /**
    * Verify the login status for Claude.

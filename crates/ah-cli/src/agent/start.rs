@@ -955,7 +955,9 @@ impl AgentStartArgs {
         let mut _desktop_lifecycle = if self.with_desktop.is_some() {
             let session_name = self.with_desktop.as_deref().filter(|s| *s != "auto");
             let lifecycle =
-                crate::use_cmd::desktop::lifecycle::DesktopSessionLifecycle::new(session_name)?;
+                crate::use_cmd::desktop::lifecycle::DesktopSessionLifecycle::new_agent_owned(
+                    session_name,
+                )?;
             tracing::info!(
                 session_id = %lifecycle.session_id(),
                 "Desktop session ready for agent"

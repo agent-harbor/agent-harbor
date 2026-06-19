@@ -221,8 +221,7 @@ pub struct BrowserBackendConfig {
     /// Cloud provider type for the browser adapter (e.g., "claude", "chatgpt", "gemini", "grok").
     pub provider_type: String,
 
-    /// Optional path to an alternative browser executable (Chromium, Chrome, or Edge).
-    /// When specified, bypasses Electron and uses Playwright directly.
+    /// Deprecated and ignored. Browser automation always uses the Electron app browser.
     pub browser_executable: Option<String>,
 
     /// Timeout in seconds for browser operations (default: 300).

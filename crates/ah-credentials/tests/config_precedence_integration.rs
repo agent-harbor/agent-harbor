@@ -236,6 +236,7 @@ async fn test_ah_home_environment_override() {
         storage_path: None, // No custom storage path set
         default_accounts: HashMap::new(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
@@ -279,6 +280,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
         storage_path: Some("/explicit/custom/path".into()), // Explicit storage path
         default_accounts: HashMap::new(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
@@ -322,6 +324,7 @@ async fn test_credentials_config_serialization() {
             on_start: true,
             interval: Some(7200),
         },
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
@@ -477,6 +480,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         storage_path: Some("/explicit/custom/path".into()),
         default_accounts: HashMap::new(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,

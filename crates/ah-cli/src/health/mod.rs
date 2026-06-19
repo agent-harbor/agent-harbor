@@ -185,6 +185,12 @@ impl HealthArgs {
             Some(browser_profiles::collect_browser_profiles_health())
         };
 
+        let browser_doctor_health = if self.skip_browser_profiles {
+            None
+        } else {
+            Some(crate::browser::collect_doctor_health_for_profiles().await)
+        };
+
         // Collect FS snapshot provider status unless skipped
         let fs_snapshot_status = if self.skip_fs {
             None
@@ -237,6 +243,12 @@ impl HealthArgs {
                         "remediation": fuse_preflight.remediation,
                     }),
                 );
+                if let Some(doctor_health) = &browser_doctor_health {
+                    map.insert(
+                        "browser_doctor".to_string(),
+                        serde_json::to_value(doctor_health).unwrap_or_default(),
+                    );
+                }
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -271,6 +283,12 @@ impl HealthArgs {
                 if let Some(fix) = &fuse_preflight.remediation {
                     println!("  remediation: {fix}");
                 }
+            }
+            if let Some(doctor_health) = &browser_doctor_health {
+                print!(
+                    "{}",
+                    crate::browser::format_doctor_health_human(doctor_health)
+                );
             }
         }
 

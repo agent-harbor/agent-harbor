@@ -13,11 +13,14 @@
  * @module automation-rpc
  */
 
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, session as electronSession, type Session } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
-import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
-import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
+import { existsSync, readFileSync } from 'fs';
+import { join } from 'path';
+import vm from 'node:vm';
+import { chromium, type Browser, type Frame, type Page } from 'playwright';
+import { type AutomationShell } from './browser-automation/automation-shell';
 import {
   ChatServiceAdapter,
   ChatGptAdapter,
@@ -26,44 +29,6 @@ import {
   GrokAdapter,
   chatStreamEventToJson,
 } from './browser-automation/adapters';
-
-// ============================================================================
-// Standalone Browser Configuration
-// ============================================================================
-
-/**
- * Anti-detection arguments for standalone Chromium browser.
- * These flags help bypass Cloudflare bot detection when using browserExecutable.
- *
- * @see https://github.com/nickvdyck/playwright-extra/issues/68
- */
-const ANTI_DETECTION_ARGS = [
-  // Disable automation-related Blink features
-  '--disable-blink-features=AutomationControlled',
-  // Disable automation-related Chrome features
-  '--disable-features=AutomationControlled',
-  // Skip first-run dialogs
-  '--no-first-run',
-  // Hide "Chrome is being controlled by automated test software" infobar
-  '--disable-infobars',
-  // Use GNOME Keyring for cookie decryption on Linux (matches what
-  // `ah browser-profiles login` uses with the system Chromium).
-  // Playwright defaults to --password-store=basic which cannot decrypt
-  // cookies encrypted with GNOME Keyring's v10 key.
-  '--password-store=gnome-libsecret',
-];
-
-/**
- * Default arguments that Playwright adds which should be removed for anti-detection.
- */
-const IGNORED_DEFAULT_ARGS = [
-  '--enable-automation',
-  // Playwright defaults to --password-store=basic and --use-mock-keychain,
-  // which prevent Chromium from using the system keyring. We override
-  // password-store above and must suppress mock-keychain here.
-  '--password-store=basic',
-  '--use-mock-keychain',
-];
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -188,6 +153,86 @@ export interface StartSessionRequest {
 }
 
 /**
+ * Request parameters for opening a profile-bound browser automation instance.
+ */
+export interface SessionOpenRequest {
+  /** Path to the Agent Browser Profile root. */
+  profile: string;
+  /** Additional session options. */
+  options?: {
+    /** Whether to run hidden. Default: true */
+    headless?: boolean;
+    /** Initial URL. Default: about:blank */
+    startUrl?: string;
+    /** Navigation timeout in milliseconds. Default: 60000 */
+    timeout?: number;
+    /** Window width. Default: 1280 */
+    width?: number;
+    /** Window height. Default: 900 */
+    height?: number;
+  };
+}
+
+export interface SessionEvalScriptRequest {
+  instance_id?: string;
+  instanceId?: string;
+  script: string;
+  profile?: {
+    name?: string;
+    root?: string;
+  };
+  options?: {
+    timeoutMs?: number;
+    includeBody?: boolean;
+    memoryCapBytes?: number;
+  };
+}
+
+interface BrowserRunArtifact {
+  name: string;
+  path: string;
+  mime: string;
+  bytes: number;
+  body_base64: string;
+}
+
+interface BrowserRunEvent {
+  type: string;
+  ts_ms: number;
+  level?: string;
+  text?: string;
+  url?: string;
+}
+
+interface BrowserNetworkEntry {
+  url: string;
+  method: string;
+  status?: number;
+  requestHeaders: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  timing: { startedMs: number; durationMs: number };
+  body?: string;
+}
+
+interface SessionEvalScriptResponse {
+  result: unknown;
+  artifacts: BrowserRunArtifact[];
+  events: BrowserRunEvent[];
+  error?: {
+    code: BrowserErrorCode;
+    message: string;
+  };
+}
+
+type BrowserErrorCode =
+  | 'TIMEOUT'
+  | 'NAVIGATION_FAILED'
+  | 'SELECTOR_NOT_FOUND'
+  | 'EVAL_ERROR'
+  | 'PROFILE_NOT_READY'
+  | 'INTERNAL';
+
+/**
  * State of an automation session.
  */
 export type SessionState = 'starting' | 'ready' | 'busy' | 'error' | 'closed';
@@ -234,13 +279,6 @@ export interface SubmitResearchBriefRequest {
     width?: number;
     /** Window height. Default: 900 */
     height?: number;
-    /**
-     * Path to alternative browser executable (Chromium, Chrome, or Edge).
-     * When specified, bypasses Electron and uses Playwright directly with
-     * the specified browser. This is useful for testing without Electron
-     * or in CI/CD environments with headless browsers.
-     */
-    browserExecutable?: string;
     /**
      * Enable deep research mode for more thorough research with multi-step
      * web searches. Supported by ChatGPT and Gemini.
@@ -307,12 +345,24 @@ interface AutomationSession {
   adapter?: ChatServiceAdapter;
   /** Playwright Frame for adapter operations. */
   frame?: Frame;
-  /** CDP-connected browser (used in Electron mode to connect Playwright to self). */
-  cdpBrowser?: import('playwright').Browser;
-  /** Standalone browser context (used when browserExecutable is specified). */
-  standaloneBrowserContext?: BrowserContext;
-  /** Standalone browser page (used when browserExecutable is specified). */
-  standalonePage?: Page;
+  /** Profile-bound browser instance that owns the Electron BrowserWindow. */
+  browserInstanceId?: string;
+  /** Playwright Page attached over CDP to the Electron BrowserWindow. */
+  page?: Page;
+}
+
+interface BrowserAutomationInstance {
+  id: string;
+  profile: string;
+  chromiumProfilePath: string;
+  electronSession: Session;
+  window: BrowserWindow;
+  startedAt: Date;
+  timeout: number;
+  timeoutHandle?: ReturnType<typeof setTimeout>;
+  network: BrowserNetworkEntry[];
+  networkStartedAt: number;
+  pendingRequests: Map<string, { url: string; method: string; startedAt: number }>;
 }
 
 // ============================================================================
@@ -343,6 +393,8 @@ type RpcMethodHandler = (params: unknown) => Promise<unknown>;
  */
 export class AutomationRpcServer {
   private sessions: Map<string, AutomationSession> = new Map();
+  private browserInstances: Map<string, BrowserAutomationInstance> = new Map();
+  private cdpBrowser: Browser | null = null;
   private readline: Interface | null = null;
   private isShuttingDown = false;
   private methods: Map<string, RpcMethodHandler>;
@@ -359,6 +411,8 @@ export class AutomationRpcServer {
       ['hideSession', this.handleHideSession.bind(this)],
       ['listSessions', this.handleListSessions.bind(this)],
       ['shutdown', this.handleShutdown.bind(this)],
+      ['sessionOpen', this.handleSessionOpen.bind(this)],
+      ['sessionEvalScript', this.handleSessionEvalScript.bind(this)],
       ['submitResearchBrief', this.handleSubmitResearchBrief.bind(this)],
       ['continueResearchBrief', this.handleContinueResearchBrief.bind(this)],
     ]);
@@ -580,16 +634,13 @@ export class AutomationRpcServer {
     // Determine start URL
     const startUrl = request.options?.startUrl ?? PROVIDER_URLS[request.provider];
 
-    // Create automation shell for this session
-    const shell = new AutomationShell();
-
     // Create session record
     const session: AutomationSession = {
       id: sessionId,
       provider: request.provider,
       profilePath: request.profilePath,
       state: 'starting',
-      shell,
+      shell: null,
       window: null,
       startedAt: new Date(),
       timeout: request.options?.timeout ?? 300000,
@@ -603,23 +654,15 @@ export class AutomationRpcServer {
     }, session.timeout);
 
     try {
-      // Set user data path for profile isolation
-      // Note: This must be done before any windows are created
-      // In automation mode, we set this on app startup based on the first session
-      // For subsequent sessions with different profiles, we rely on webview partitions
-
-      // Create the window
-      const windowOpts: AutomationShellOptions = {
-        show: request.options?.headless === false,
-        width: request.options?.width ?? 1280,
-        height: request.options?.height ?? 900,
-      };
-
-      const window = await shell.ensureWindow(windowOpts);
-      session.window = window;
-
-      // Load the target URL
-      await shell.loadTarget(startUrl);
+      const instance = await this.openBrowserAutomationInstance(request.profilePath, {
+        headless: request.options?.headless,
+        startUrl,
+        timeout: session.timeout,
+        width: request.options?.width,
+        height: request.options?.height,
+      });
+      session.browserInstanceId = instance.id;
+      session.window = instance.window;
 
       // Update session state
       session.state = 'ready';
@@ -641,6 +684,566 @@ export class AutomationRpcServer {
 
       throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
     }
+  }
+
+  /**
+   * Open a profile-bound browser automation instance.
+   *
+   * The BrowserWindow is backed by an Electron session rooted at
+   * `<profile>/browsers/chromium`, matching the Agent Browser Profile storage
+   * layout and Electron's `session.fromPath()` profile model.
+   */
+  private async handleSessionOpen(params: unknown): Promise<string> {
+    const request = this.validateSessionOpenRequest(params);
+
+    try {
+      const instance = await this.openBrowserAutomationInstance(request.profile, {
+        headless: request.options?.headless,
+        startUrl: request.options?.startUrl,
+        timeout: request.options?.timeout,
+        width: request.options?.width,
+        height: request.options?.height,
+      });
+      return instance.id;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown sessionOpen error';
+      throw new RpcError(JsonRpcErrorCode.SessionError, message);
+    }
+  }
+
+  private async openBrowserAutomationInstance(
+    profile: string,
+    options?: {
+      headless?: boolean;
+      startUrl?: string;
+      timeout?: number;
+      width?: number;
+      height?: number;
+    },
+  ): Promise<BrowserAutomationInstance> {
+    const instanceId = randomUUID();
+    const timeout = options?.timeout ?? 60000;
+    const chromiumProfilePath = join(profile, 'browsers', 'chromium');
+    const profileSession = electronSession.fromPath(chromiumProfilePath);
+
+    const window = new BrowserWindow({
+      show: options?.headless === false,
+      width: options?.width ?? 1280,
+      height: options?.height ?? 900,
+      webPreferences: {
+        session: profileSession,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+    const instance: BrowserAutomationInstance = {
+      id: instanceId,
+      profile,
+      chromiumProfilePath,
+      electronSession: profileSession,
+      window,
+      startedAt: new Date(),
+      timeout,
+      network: [],
+      networkStartedAt: Date.now(),
+      pendingRequests: new Map(),
+    };
+
+    this.browserInstances.set(instanceId, instance);
+    this.attachBrowserInstanceObservers(instance);
+    instance.timeoutHandle = setTimeout(() => {
+      this.closeBrowserInstanceById(instanceId).catch((error: unknown) => {
+        console.error(`[AutomationRpcServer] Error closing timed-out browser instance:`, error);
+      });
+    }, timeout);
+
+    try {
+      await window.loadURL(options?.startUrl ?? 'about:blank');
+      return instance;
+    } catch (error) {
+      await this.closeBrowserInstanceById(instanceId);
+      throw error;
+    }
+  }
+
+  /**
+   * Validate SessionOpenRequest parameters.
+   */
+  private validateSessionOpenRequest(params: unknown): SessionOpenRequest {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.profile !== 'string' || obj.profile.trim() === '') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profile must be a non-empty string');
+    }
+
+    if (obj.options !== undefined) {
+      if (typeof obj.options !== 'object' || obj.options === null) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options must be an object');
+      }
+
+      const options = obj.options as Record<string, unknown>;
+      if (options.headless !== undefined && typeof options.headless !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.headless must be a boolean');
+      }
+      if (options.startUrl !== undefined && typeof options.startUrl !== 'string') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.startUrl must be a string');
+      }
+      if (options.timeout !== undefined && typeof options.timeout !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeout must be a number');
+      }
+      if (options.width !== undefined && typeof options.width !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
+      }
+      if (options.height !== undefined && typeof options.height !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
+      }
+    }
+
+    return params as SessionOpenRequest;
+  }
+
+  private async handleSessionEvalScript(params: unknown): Promise<SessionEvalScriptResponse> {
+    const request = this.validateSessionEvalScriptRequest(params);
+    const instanceId = request.instance_id ?? request.instanceId;
+    const instance = this.browserInstances.get(instanceId);
+    if (!instance || instance.window.isDestroyed()) {
+      return {
+        result: null,
+        artifacts: [],
+        events: [],
+        error: {
+          code: 'PROFILE_NOT_READY',
+          message: `Browser instance not ready: ${instanceId}`,
+        },
+      };
+    }
+
+    const startedAt = Date.now();
+    const events: BrowserRunEvent[] = [];
+    const artifacts: BrowserRunArtifact[] = [];
+    let artifactBytes = 0;
+    const timeoutMs = request.options?.timeoutMs ?? 60000;
+    const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
+      events.push({ ...event, ts_ms: Date.now() - startedAt });
+    };
+
+    const recordArtifact = (name: string, body: Buffer, mimeType?: string): { path: string } => {
+      const path = sanitizeArtifactName(name);
+      if (artifactBytes + body.length > 5 * 1024 * 1024) {
+        throw browserError(
+          'INTERNAL',
+          `artifact output exceeds 5 MiB cap (${artifactBytes + body.length} bytes)`,
+        );
+      }
+      artifactBytes += body.length;
+      artifacts.push({
+        name: path.replace(/\.[^.]+$/, '') || path,
+        path,
+        mime: inferArtifactMime(path, mimeType),
+        bytes: body.length,
+        body_base64: body.toString('base64'),
+      });
+      return { path };
+    };
+
+    try {
+      enforceMemoryCap(request.options?.memoryCapBytes);
+      await this.installBrowserPageEventBridge(instance);
+      const browser = this.createBrowserGlobal(
+        instance,
+        request.profile,
+        recordArtifact,
+        request.options?.includeBody === true,
+        pushEvent,
+      );
+      const runConsole = createRunConsole(pushEvent);
+      const context = vm.createContext({
+        browser,
+        console: runConsole,
+        Buffer,
+        TextEncoder,
+        TextDecoder,
+        URL,
+        setTimeout,
+        clearTimeout,
+      });
+      const source = `"use strict"; (async () => { ${request.script}\n })()`;
+      const result = await Promise.race([
+        vm.runInContext(source, context, {
+          timeout: Math.min(timeoutMs, 5000),
+        }) as Promise<unknown>,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(browserError('TIMEOUT', 'browser script timed out')), timeoutMs);
+        }),
+      ]);
+      enforceMemoryCap(request.options?.memoryCapBytes);
+      return { result: result ?? null, artifacts, events };
+    } catch (error) {
+      const mapped = mapBrowserError(error);
+      return {
+        result: null,
+        artifacts,
+        events,
+        error: mapped,
+      };
+    }
+  }
+
+  private validateSessionEvalScriptRequest(params: unknown): Required<SessionEvalScriptRequest> {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+    const instanceId = obj.instance_id ?? obj.instanceId;
+    if (typeof instanceId !== 'string' || instanceId.trim() === '') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'instance_id must be a non-empty string');
+    }
+    if (typeof obj.script !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'script must be a string');
+    }
+    if (obj.profile !== undefined && (typeof obj.profile !== 'object' || obj.profile === null)) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profile must be an object');
+    }
+    if (obj.options !== undefined && (typeof obj.options !== 'object' || obj.options === null)) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options must be an object');
+    }
+
+    const options = (obj.options ?? {}) as Record<string, unknown>;
+    if (options.timeoutMs !== undefined && typeof options.timeoutMs !== 'number') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeoutMs must be a number');
+    }
+    if (options.includeBody !== undefined && typeof options.includeBody !== 'boolean') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.includeBody must be a boolean');
+    }
+    if (options.memoryCapBytes !== undefined && typeof options.memoryCapBytes !== 'number') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.memoryCapBytes must be a number');
+    }
+
+    return {
+      instance_id: instanceId,
+      instanceId,
+      script: obj.script,
+      profile: (obj.profile ?? {}) as { name?: string; root?: string },
+      options: {
+        timeoutMs: (options.timeoutMs as number | undefined) ?? 60000,
+        includeBody: (options.includeBody as boolean | undefined) ?? false,
+        memoryCapBytes: (options.memoryCapBytes as number | undefined) ?? 256 * 1024 * 1024,
+      },
+    };
+  }
+
+  private attachBrowserInstanceObservers(instance: BrowserAutomationInstance): void {
+    instance.window.webContents.on('console-message', (_event, level, message) => {
+      const normalized = typeof level === 'string' ? level : String(level);
+      if (message.startsWith('__AH_BROWSER_PAGEERROR__:')) {
+        instance.networkStartedAt = instance.networkStartedAt || Date.now();
+        return;
+      }
+      // Console messages are copied during a run by installBrowserPageEventBridge;
+      // this listener keeps the webContents alive for host-level diagnostics.
+      console.debug(`[ah browser console:${normalized}] ${message}`);
+    });
+
+    instance.electronSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      console.debug(`[ah browser permissionrequest] ${permission}`);
+      callback(false);
+    });
+
+    const filter = { urls: ['http://*/*', 'https://*/*'] };
+    instance.electronSession.webRequest.onBeforeRequest(filter, (details, callback) => {
+      instance.pendingRequests.set(details.id.toString(), {
+        url: details.url,
+        method: details.method,
+        startedAt: Date.now(),
+      });
+      callback({});
+    });
+    instance.electronSession.webRequest.onCompleted(filter, details => {
+      const started = instance.pendingRequests.get(details.id.toString());
+      instance.pendingRequests.delete(details.id.toString());
+      instance.network.push({
+        url: details.url,
+        method: started?.method ?? details.method,
+        status: details.statusCode,
+        requestHeaders: {},
+        responseHeaders: normalizeHeaders(details.responseHeaders),
+        timing: {
+          startedMs: (started?.startedAt ?? Date.now()) - instance.networkStartedAt,
+          durationMs: Date.now() - (started?.startedAt ?? Date.now()),
+        },
+      });
+    });
+    instance.electronSession.webRequest.onErrorOccurred(filter, details => {
+      const started = instance.pendingRequests.get(details.id.toString());
+      instance.pendingRequests.delete(details.id.toString());
+      instance.network.push({
+        url: details.url,
+        method: started?.method ?? details.method,
+        requestHeaders: {},
+        timing: {
+          startedMs: (started?.startedAt ?? Date.now()) - instance.networkStartedAt,
+          durationMs: Date.now() - (started?.startedAt ?? Date.now()),
+        },
+      });
+    });
+  }
+
+  private async installBrowserPageEventBridge(instance: BrowserAutomationInstance): Promise<void> {
+    if (instance.window.isDestroyed()) {
+      throw browserError('PROFILE_NOT_READY', 'browser window is closed');
+    }
+    await instance.window.webContents.executeJavaScript(
+      `
+      (() => {
+        if (window.__ahBrowserEventsInstalled) return;
+        Object.defineProperty(window, "__ahBrowserEventsInstalled", { value: true });
+        window.addEventListener("error", event => {
+          console.error("__AH_BROWSER_PAGEERROR__:" + (event.error?.message || event.message || "page error"));
+        });
+        window.addEventListener("unhandledrejection", event => {
+          console.error("__AH_BROWSER_PAGEERROR__:" + (event.reason?.message || String(event.reason)));
+        });
+      })();
+      `,
+      true,
+    );
+  }
+
+  private createBrowserGlobal(
+    instance: BrowserAutomationInstance,
+    profile: { name?: string; root?: string },
+    recordArtifact: (name: string, body: Buffer, mimeType?: string) => { path: string },
+    includeBody: boolean,
+    pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void,
+  ): Record<string, unknown> {
+    const webContents = instance.window.webContents;
+    const runInPage = async <T>(script: string): Promise<T> => {
+      try {
+        return (await webContents.executeJavaScript(script, true)) as T;
+      } catch (error) {
+        throw browserError(
+          errorCodeFromMessage(error, 'EVAL_ERROR'),
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    };
+
+    webContents.on('console-message', (_event, level, message) => {
+      if (message.startsWith('__AH_BROWSER_PAGEERROR__:')) {
+        pushEvent({ type: 'pageerror', text: message.slice('__AH_BROWSER_PAGEERROR__:'.length) });
+        return;
+      }
+      pushEvent({ type: 'console', level: String(level), text: message });
+    });
+
+    instance.electronSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      pushEvent({ type: 'permissionrequest', text: permission });
+      callback(false);
+    });
+
+    return Object.freeze({
+      goto: async (url: string, opts?: { waitUntil?: string; timeout?: number }) => {
+        try {
+          await Promise.race([
+            instance.window.loadURL(url),
+            timeoutPromise(opts?.timeout ?? 60000, 'navigation timed out'),
+          ]);
+          await this.installBrowserPageEventBridge(instance);
+          return { url: webContents.getURL(), status: 200 };
+        } catch (error) {
+          throw browserError(
+            errorCodeFromMessage(error, 'NAVIGATION_FAILED'),
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      },
+      dom: async (opts?: { accessibility?: boolean; html?: boolean; selector?: string }) => {
+        if (opts?.html) {
+          return runInPage<string>(domHtmlScript(opts.selector));
+        }
+        return runInPage<unknown>(accessibilitySnapshotScript(opts?.selector));
+      },
+      screenshot: async (
+        name: string,
+        opts?: { fullPage?: boolean; selector?: string; type?: string; quality?: number },
+      ) => {
+        const bounds = instance.window.getBounds();
+        if (opts?.fullPage) {
+          const size = await runInPage<{ width: number; height: number }>(
+            `(() => ({
+              width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0, ${bounds.width}),
+              height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0, ${bounds.height})
+            }))()`,
+          );
+          instance.window.setSize(
+            Math.max(bounds.width, Math.min(size.width, 4096)),
+            Math.max(bounds.height, Math.min(size.height, 20000)),
+          );
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const image = await webContents.capturePage();
+        if (opts?.fullPage) {
+          instance.window.setBounds(bounds);
+        }
+        return recordArtifact(name, image.toPNG(), 'image/png');
+      },
+      evaluate: async (
+        jsExprOrFn: string | ((...args: unknown[]) => unknown),
+        ...args: unknown[]
+      ) => {
+        const source =
+          typeof jsExprOrFn === 'function'
+            ? `(${jsExprOrFn.toString()})(...${JSON.stringify(args)})`
+            : String(jsExprOrFn);
+        return runInPage<unknown>(`Promise.resolve(${source})`);
+      },
+      fetch: async (url: string, init?: RequestInit) => {
+        const payload = JSON.stringify({ url, init: init ?? {}, includeBody });
+        return runInPage<unknown>(
+          `fetch(${payload}.url, ${payload}.init).then(async response => {
+            const headers = {};
+            response.headers.forEach((value, key) => { headers[key] = value; });
+            return { status: response.status, headers, body: await response.text() };
+          })`,
+        );
+      },
+      network: async () => instance.network.map(entry => ({ ...entry })),
+      clearNetwork: () => {
+        instance.network = [];
+        instance.pendingRequests.clear();
+        instance.networkStartedAt = Date.now();
+      },
+      click: async (selector: string) => {
+        const ok = await runInPage<boolean>(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return false;
+            el.click();
+            return true;
+          })()`,
+        );
+        if (!ok) throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
+      },
+      type: async (selector: string, text: string) => {
+        const ok = await runInPage<boolean>(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return false;
+            el.focus();
+            el.value = ${JSON.stringify(text)};
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            return true;
+          })()`,
+        );
+        if (!ok) throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
+      },
+      waitFor: async (selector: string, opts?: { timeout?: number; state?: string }) => {
+        const deadline = Date.now() + (opts?.timeout ?? 60000);
+        const state = opts?.state ?? 'attached';
+        while (Date.now() < deadline) {
+          const ok = await runInPage<boolean>(
+            `(() => {
+              const el = document.querySelector(${JSON.stringify(selector)});
+              if (${JSON.stringify(state)} === "hidden") return !el;
+              if (!el) return false;
+              if (${JSON.stringify(state)} === "visible") {
+                const style = getComputedStyle(el);
+                return style.visibility !== "hidden" && style.display !== "none";
+              }
+              return true;
+            })()`,
+          );
+          if (ok) return;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw browserError('SELECTOR_NOT_FOUND', `selector not found before timeout: ${selector}`);
+      },
+      cookies: async (domain?: string) => {
+        return instance.electronSession.cookies.get(domain ? { domain } : {});
+      },
+      artifact: async (name: string, body: string | Uint8Array, mimeType?: string) => {
+        return recordArtifact(name, Buffer.isBuffer(body) ? body : Buffer.from(body), mimeType);
+      },
+      profile: Object.freeze({
+        name: profile.name ?? 'default',
+        root: profile.root ?? instance.profile,
+      }),
+      dispose: async () => undefined,
+    });
+  }
+
+  private async attachPlaywrightToBrowserInstance(
+    instance: BrowserAutomationInstance,
+    timeoutMs: number,
+  ): Promise<Page> {
+    const browser = await this.ensureCdpBrowser();
+    const marker = `ah-browser-instance:${instance.id}`;
+    await instance.window.webContents.executeJavaScript(
+      `Object.defineProperty(window, "__ahBrowserInstanceId", { value: ${JSON.stringify(marker)}, configurable: true });`,
+      true,
+    );
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      for (const context of browser.contexts()) {
+        for (const page of context.pages()) {
+          const matches = await page
+            .evaluate(expected => (globalThis as any).__ahBrowserInstanceId === expected, marker)
+            .catch(() => false);
+          if (matches) {
+            return page;
+          }
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    throw new RpcError(
+      JsonRpcErrorCode.SessionError,
+      `Unable to attach Playwright to Electron browser instance ${instance.id}`,
+    );
+  }
+
+  private async ensureCdpBrowser(): Promise<Browser> {
+    if (this.cdpBrowser?.isConnected()) {
+      return this.cdpBrowser;
+    }
+
+    const endpoint = await this.resolveDevToolsEndpoint();
+    this.cdpBrowser = await chromium.connectOverCDP(endpoint);
+    return this.cdpBrowser;
+  }
+
+  private async resolveDevToolsEndpoint(): Promise<string> {
+    const activePortPath = join(app.getPath('userData'), 'DevToolsActivePort');
+    const deadline = Date.now() + 10000;
+
+    while (Date.now() < deadline) {
+      if (existsSync(activePortPath)) {
+        const [port] = readFileSync(activePortPath, 'utf8').trim().split(/\r?\n/);
+        if (/^\d+$/.test(port)) {
+          return `http://127.0.0.1:${port}`;
+        }
+        throw new RpcError(
+          JsonRpcErrorCode.SessionError,
+          `Invalid DevToolsActivePort file at ${activePortPath}`,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    throw new RpcError(
+      JsonRpcErrorCode.SessionError,
+      `DevToolsActivePort file not found at ${activePortPath}. Electron must be started with --remote-debugging-port=0 for browser automation.`,
+    );
   }
 
   /**
@@ -703,7 +1306,7 @@ export class AutomationRpcServer {
     // Get current URL if window is available
     let currentUrl: string | undefined;
     if (session.window && !session.window.isDestroyed()) {
-      currentUrl = session.shell?.url() ?? undefined;
+      currentUrl = session.shell?.url() ?? session.window.webContents.getURL() ?? undefined;
     }
 
     // Check if window is visible
@@ -837,7 +1440,12 @@ export class AutomationRpcServer {
     const { sessionId } = this.validateSessionIdParam(params);
     const session = this.getSession(sessionId);
 
-    session.shell!.show();
+    if (session.shell) {
+      session.shell.show();
+    } else if (session.window && !session.window.isDestroyed()) {
+      session.window.show();
+      session.window.focus();
+    }
   }
 
   /**
@@ -847,7 +1455,11 @@ export class AutomationRpcServer {
     const { sessionId } = this.validateSessionIdParam(params);
     const session = this.getSession(sessionId);
 
-    session.shell!.hide();
+    if (session.shell) {
+      session.shell.hide();
+    } else if (session.window && !session.window.isDestroyed()) {
+      session.window.hide();
+    }
   }
 
   /**
@@ -859,7 +1471,11 @@ export class AutomationRpcServer {
     // Use Array.from to convert Map values to array for iteration compatibility
     const sessionsArray = Array.from(this.sessions.values());
     for (const session of sessionsArray) {
-      const currentUrl = session.shell?.url() ?? undefined;
+      const currentUrl =
+        session.shell?.url() ??
+        (session.window && !session.window.isDestroyed()
+          ? session.window.webContents.getURL()
+          : undefined);
       const visible = session.window?.isVisible() ?? false;
 
       statuses.push({
@@ -917,10 +1533,6 @@ export class AutomationRpcServer {
     // Calculate timeout in milliseconds (default: 300 seconds = 5 minutes)
     const timeoutMs = (request.options?.timeout ?? 300) * 1000;
     const shouldStream = request.options?.stream !== false;
-    const browserExecutable = request.options?.browserExecutable;
-
-    // Determine if we should use standalone browser mode (bypass Electron)
-    const useStandaloneBrowser = !!browserExecutable;
 
     // Create adapter based on provider
     const adapter = this.createAdapter(request.provider);
@@ -951,132 +1563,53 @@ export class AutomationRpcServer {
         this.sendNotification('researchBriefStarting', {
           sessionId,
           provider: request.provider,
-          browserExecutable: browserExecutable ?? undefined,
         });
       }
 
       // Determine start URL
       const startUrl = PROVIDER_URLS[request.provider];
 
-      // Frame/Page reference for the adapter (either from Electron webview or standalone browser)
-      let frame: Frame | Page;
+      const instance = await this.openBrowserAutomationInstance(request.profilePath, {
+        startUrl,
+        timeout: timeoutMs,
+        width: request.options?.width,
+        height: request.options?.height,
+      });
+      session.browserInstanceId = instance.id;
+      session.window = instance.window;
 
-      if (useStandaloneBrowser) {
-        // ============================================================
-        // Standalone Browser Mode (using browserExecutable)
-        // ============================================================
-        // This mode bypasses Electron entirely and uses Playwright directly
-        // with the specified browser executable (Chromium, Chrome, or Edge).
-        // Useful for testing without Electron or in CI/CD environments.
-        // ============================================================
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      session.page = page;
 
-        console.log(`[AutomationRpcServer] Using standalone browser: ${browserExecutable}`);
+      await page
+        .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
+        .catch(() => undefined);
 
-        // Construct the chromium profile path from the agent browser profile
-        // The profile structure is: <profilePath>/browsers/chromium/
-        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
-
-        // Launch persistent browser context with anti-detection flags
-        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
-          headless: true, // Always headless for research briefs via CLI
-          executablePath: browserExecutable,
-          timeout: timeoutMs,
-          args: ANTI_DETECTION_ARGS,
-          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
-          viewport: {
-            width: request.options?.width ?? 1280,
-            height: request.options?.height ?? 900,
-          },
-          locale: 'en-US',
-        });
-
-        session.standaloneBrowserContext = browserContext;
-
-        // Get or create the first page
-        const pages = browserContext.pages();
-        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
-        session.standalonePage = page;
-
-        // Navigate to the provider URL
-        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-
-        // Use the page directly as the frame interface
-        // The adapters use Page-compatible Frame interface
-        frame = page.mainFrame();
-      } else {
-        // ============================================================
-        // Electron Mode (default) — Persistent Chromium Context
-        // ============================================================
-        // Use Playwright's persistent context with the profile's
-        // browsers/chromium directory. This shares cookies with the
-        // health check and standalone browser mode, and uses Electron's
-        // Chromium binary for a stock rendering engine.
-        //
-        // The Electron process itself serves only as the RPC host; the
-        // actual browser automation runs in a Playwright-driven Chromium
-        // instance that shares the profile's cookie store.
-
-        // Construct the chromium profile path
-        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
-
-        // Launch persistent browser context with the system Chromium binary.
-        // The system Chromium shares the same cookie encryption key (GNOME
-        // Keyring on Linux) as the browser used for `ah browser-profiles login`,
-        // so it can decrypt existing session cookies. AH_CHROMIUM_PATH is set
-        // by the Rust CLI; if absent we fall back to Playwright's bundled
-        // Chromium (which uses --password-store=basic and can only read
-        // cookies stored with that key).
-        const systemChromium = process.env.AH_CHROMIUM_PATH;
-        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
-          headless: false,
-          ...(systemChromium ? { executablePath: systemChromium } : {}),
-          timeout: timeoutMs,
-          args: ANTI_DETECTION_ARGS,
-          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
-          viewport: {
-            width: request.options?.width ?? 1280,
-            height: request.options?.height ?? 900,
-          },
-          locale: 'en-US',
-        });
-
-        session.standaloneBrowserContext = browserContext;
-
-        // Get or create the first page
-        const pages = browserContext.pages();
-        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
-        session.standalonePage = page;
-
-        // Navigate to the provider URL
-        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-
-        // Handle Google consent page (shown for Gemini/Google services
-        // when no CONSENT cookie is set in the profile)
-        if (page.url().includes('consent.google.com')) {
-          const consentButtons = [
-            'button[aria-label="Accept all"]',
-            'button:has-text("Accept all")',
-            'button:has-text("I agree")',
-            'button:has-text("Agree")',
-            'form[action*="consent"] button',
-          ];
-          for (const selector of consentButtons) {
-            try {
-              const btn = await page.$(selector);
-              if (btn) {
-                await btn.click();
-                await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
-                break;
-              }
-            } catch {
-              // Try next selector
+      // Handle Google consent page (shown for Gemini/Google services when no
+      // CONSENT cookie is set in the profile).
+      if (page.url().includes('consent.google.com')) {
+        const consentButtons = [
+          'button[aria-label="Accept all"]',
+          'button:has-text("Accept all")',
+          'button:has-text("I agree")',
+          'button:has-text("Agree")',
+          'form[action*="consent"] button',
+        ];
+        for (const selector of consentButtons) {
+          try {
+            const btn = await page.$(selector);
+            if (btn) {
+              await btn.click();
+              await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+              break;
             }
+          } catch {
+            // Try next selector.
           }
         }
-
-        frame = page.mainFrame();
       }
 
+      const frame = page.mainFrame();
       session.frame = frame;
 
       // Update session state
@@ -1489,13 +2022,10 @@ export class AutomationRpcServer {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
       }
 
-      if (
-        options.browserExecutable !== undefined &&
-        typeof options.browserExecutable !== 'string'
-      ) {
+      if (options.browserExecutable !== undefined) {
         throw new RpcError(
           JsonRpcErrorCode.InvalidParams,
-          'options.browserExecutable must be a string',
+          'options.browserExecutable is no longer supported; browser automation uses the Electron app browser',
         );
       }
 
@@ -1585,32 +2115,9 @@ export class AutomationRpcServer {
     // Update state
     session.state = 'closed';
 
-    // Close standalone browser context if it exists (alternative browser mode)
-    if (session.standaloneBrowserContext) {
-      try {
-        await session.standaloneBrowserContext.close();
-      } catch (error) {
-        console.error(
-          `[AutomationRpcServer] Error closing standalone browser for session ${sessionId}:`,
-          error,
-        );
-      }
-    }
-
-    // Close CDP browser connection if it exists (Electron mode)
-    if (session.cdpBrowser) {
-      try {
-        await session.cdpBrowser.close();
-      } catch (error) {
-        console.error(
-          `[AutomationRpcServer] Error closing CDP browser for session ${sessionId}:`,
-          error,
-        );
-      }
-    }
-
-    // Close the window if it exists (Electron mode)
-    if (session.window && !session.window.isDestroyed()) {
+    if (session.browserInstanceId) {
+      await this.closeBrowserInstanceById(session.browserInstanceId);
+    } else if (session.window && !session.window.isDestroyed()) {
       session.window.close();
     }
 
@@ -1619,6 +2126,24 @@ export class AutomationRpcServer {
 
     // Notify about session closure
     this.sendNotification('sessionClosed', { sessionId });
+  }
+
+  private async closeBrowserInstanceById(instanceId: string): Promise<void> {
+    const instance = this.browserInstances.get(instanceId);
+    if (!instance) {
+      return;
+    }
+
+    if (instance.timeoutHandle) {
+      clearTimeout(instance.timeoutHandle);
+    }
+
+    if (!instance.window.isDestroyed()) {
+      instance.window.close();
+    }
+
+    this.browserInstances.delete(instanceId);
+    this.sendNotification('browserInstanceClosed', { instanceId });
   }
 
   /**
@@ -1670,6 +2195,15 @@ export class AutomationRpcServer {
       }
     }
 
+    const browserInstanceIds = Array.from(this.browserInstances.keys());
+    for (const instanceId of browserInstanceIds) {
+      try {
+        await this.closeBrowserInstanceById(instanceId);
+      } catch (error) {
+        console.error(`[AutomationRpcServer] Error closing browser instance ${instanceId}:`, error);
+      }
+    }
+
     // Notify about shutdown
     this.sendNotification('shutdown', {});
 
@@ -1703,12 +2237,157 @@ export class AutomationRpcServer {
     return this.sessions.size;
   }
 
+  getBrowserInstanceCount(): number {
+    return this.browserInstances.size;
+  }
+
   /**
    * Check if a session exists (exposed for testing).
    */
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId);
   }
+}
+
+function browserError(code: BrowserErrorCode, message: string): Error & { code: BrowserErrorCode } {
+  const error = new Error(message) as Error & { code: BrowserErrorCode };
+  error.code = code;
+  return error;
+}
+
+function mapBrowserError(error: unknown): { code: BrowserErrorCode; message: string } {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === 'TIMEOUT' ||
+      code === 'NAVIGATION_FAILED' ||
+      code === 'SELECTOR_NOT_FOUND' ||
+      code === 'EVAL_ERROR' ||
+      code === 'PROFILE_NOT_READY' ||
+      code === 'INTERNAL'
+    ) {
+      return {
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    code: errorCodeFromMessage(error, 'EVAL_ERROR'),
+    message,
+  };
+}
+
+function errorCodeFromMessage(error: unknown, fallback: BrowserErrorCode): BrowserErrorCode {
+  const message =
+    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  if (message.includes('timeout') || message.includes('timed out')) return 'TIMEOUT';
+  if (message.includes('selector')) return 'SELECTOR_NOT_FOUND';
+  if (message.includes('navigation') || message.includes('loadurl')) return 'NAVIGATION_FAILED';
+  return fallback;
+}
+
+function timeoutPromise(timeoutMs: number, message: string): Promise<never> {
+  return new Promise((_, reject) => {
+    setTimeout(() => reject(browserError('TIMEOUT', message)), timeoutMs);
+  });
+}
+
+function enforceMemoryCap(memoryCapBytes = 256 * 1024 * 1024): void {
+  if (process.memoryUsage().rss > memoryCapBytes) {
+    throw browserError('INTERNAL', `browser script host exceeded ${memoryCapBytes} byte RSS cap`);
+  }
+}
+
+function sanitizeArtifactName(name: string): string {
+  const raw = String(name || 'artifact').replaceAll('\\', '/');
+  const leaf = raw.split('/').filter(Boolean).pop() || 'artifact';
+  return leaf.replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+function inferArtifactMime(path: string, fallback?: string): string {
+  if (fallback) return fallback;
+  const lowered = path.toLowerCase();
+  if (lowered.endsWith('.png')) return 'image/png';
+  if (lowered.endsWith('.jpg') || lowered.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowered.endsWith('.json')) return 'application/json';
+  if (lowered.endsWith('.html')) return 'text/html';
+  if (lowered.endsWith('.txt')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function normalizeHeaders(
+  headers: Record<string, string | string[]> | undefined,
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    normalized[key] = Array.isArray(value) ? value.join(', ') : value;
+  }
+  return normalized;
+}
+
+function createRunConsole(pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void): Console {
+  const logger =
+    (level: string) =>
+    (...args: unknown[]) => {
+      pushEvent({ type: 'console', level, text: args.map(String).join(' ') });
+    };
+  return {
+    ...console,
+    log: logger('log'),
+    info: logger('info'),
+    warn: logger('warn'),
+    error: logger('error'),
+  };
+}
+
+function domHtmlScript(selector?: string): string {
+  if (!selector) {
+    return 'document.documentElement.outerHTML';
+  }
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) throw new Error("selector not found: ${selector.replaceAll('"', '\\"')}");
+    return el.outerHTML;
+  })()`;
+}
+
+function accessibilitySnapshotScript(selector?: string): string {
+  return `(() => {
+    const root = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.body || document.documentElement'};
+    if (!root) throw new Error("selector not found: ${selector ?? 'document'}");
+    const roleFor = element => {
+      if (element.getAttribute("role")) return element.getAttribute("role");
+      const tag = element.tagName.toLowerCase();
+      if (tag === "header") return "banner";
+      if (tag === "nav") return "navigation";
+      if (tag === "main") return "main";
+      if (tag === "footer") return "contentinfo";
+      if (tag === "button") return "button";
+      if (tag === "a" && element.hasAttribute("href")) return "link";
+      if (/^h[1-6]$/.test(tag)) return "heading";
+      return null;
+    };
+    const nameFor = element =>
+      element.getAttribute("aria-label") ||
+      element.getAttribute("title") ||
+      (element.innerText || element.textContent || "").trim().replace(/\\s+/g, " ").slice(0, 120);
+    const visit = element => {
+      const children = Array.from(element.children).map(visit).filter(Boolean);
+      const role = roleFor(element);
+      if (!role) return children.length ? { role: "group", name: "", children } : null;
+      const node = { role, name: nameFor(element) };
+      if (children.length) node.children = children;
+      return node;
+    };
+    return {
+      role: "WebArea",
+      name: document.title || "",
+      children: Array.from(root.children).map(visit).filter(Boolean),
+    };
+  })()`;
 }
 
 // ============================================================================

@@ -257,15 +257,8 @@ fn failure_backoff_score(telemetry: &HealthTelemetry, weights: &PolicyWeights) -
     failures * failures * weights.w_backoff
 }
 
-/// Best-effort window-length inference. `RateLimitInfo` doesn't (yet)
-/// carry the window length explicitly, so this returns `None` until
-/// a future field (e.g. `window_seconds`) is added. The framework is
-/// in place; the policy stays neutral until adapters supply real data.
-///
-/// `reset_at` is unused for now but is the obvious anchor for a future
-/// "window_seconds = reset_at - window_start" calculation.
-fn window_total_seconds(_rl: &RateLimitInfo, _reset_at: DateTime<Utc>) -> Option<f64> {
-    None
+fn window_total_seconds(rl: &RateLimitInfo, _reset_at: DateTime<Utc>) -> Option<f64> {
+    rl.window_seconds.map(|seconds| seconds as f64).filter(|seconds| *seconds > 0.0)
 }
 
 const EPS: f64 = 1e-6;
@@ -622,16 +615,22 @@ mod tests {
         let weights = PolicyWeights::default();
         let mut a = cand("a", 1);
         a.account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_used: Some(10),
             requests_limit: Some(100),
             requests_remaining: Some(90),
             reset_at: Some(now() + chrono::Duration::hours(5)),
+            window_seconds: None,
+            observed_at: now(),
             usage_percent: Some(10),
         });
         let mut b = cand("b", 1);
         b.account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_used: Some(90),
             requests_limit: Some(100),
             requests_remaining: Some(10),
             reset_at: Some(now() + chrono::Duration::hours(5)),
+            window_seconds: None,
+            observed_at: now(),
             usage_percent: Some(90),
         });
         let sa = score_account(&a, &weights, now(), None, 0).unwrap();
@@ -641,6 +640,57 @@ mod tests {
         assert!(
             sa > sb,
             "low-headroom account must rank below high-headroom: a={sa} b={sb}"
+        );
+    }
+
+    #[test]
+    fn test_select_via_policy_consumes_window_pressure() {
+        let weights = PolicyWeights::default();
+        let mut urgent = cand("urgent-window", 0);
+        urgent.account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_used: Some(10),
+            requests_limit: Some(100),
+            requests_remaining: Some(90),
+            reset_at: Some(now() + chrono::Duration::hours(6)),
+            window_seconds: Some(7 * 24 * 60 * 60),
+            observed_at: now(),
+            usage_percent: Some(10),
+        });
+        let mut relaxed = cand("relaxed-window", 0);
+        relaxed.account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_used: Some(10),
+            requests_limit: Some(100),
+            requests_remaining: Some(90),
+            reset_at: Some(now() + chrono::Duration::days(6)),
+            window_seconds: Some(7 * 24 * 60 * 60),
+            observed_at: now(),
+            usage_percent: Some(10),
+        });
+
+        let urgent_score = score_account(&urgent, &weights, now(), None, 0).unwrap();
+        let relaxed_score = score_account(&relaxed, &weights, now(), None, 1).unwrap();
+        assert!(
+            urgent_score > relaxed_score,
+            "the account with the same remaining quota but less time left should rank higher \
+             so quota is depleted before reset: urgent={urgent_score} relaxed={relaxed_score}"
+        );
+
+        let rotation = RotationState::new();
+        let assignments = select_assignments(
+            &[relaxed, urgent],
+            1,
+            &weights,
+            &rotation,
+            &AgentSoftware::Claude,
+            now(),
+        );
+        assert_eq!(
+            assignments,
+            vec![AccountAssignment {
+                slot: 0,
+                account_name: "urgent-window".to_string(),
+            }],
+            "Auto selection should consume explicit window pressure, not input order"
         );
     }
 

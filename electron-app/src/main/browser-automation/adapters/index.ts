@@ -42,6 +42,8 @@ export {
   type ModelInfoJson,
   type TierInfo,
   type RateLimits,
+  type UsageModelBreakdown,
+  type UsageRecord,
   type ChatCapabilities,
   type ChatMessage,
   type ChatMessageJson,
@@ -95,6 +97,7 @@ export {
   modelInfoFromJson,
   chatMessageToJson,
   chatMessageFromJson,
+  usageRecordToJson,
   chatStreamEventToJson,
   chatStreamEventFromJson,
   chatSummaryToJson,
@@ -146,6 +149,8 @@ export {
   type ProjectInfo,
   type McpServerInfo,
   type ClaudeService,
+  getClaudeUsageInfo,
+  parseClaudeUsageMeters,
 } from './claude/index.js';
 
 // Re-export Gemini adapter and selectors
@@ -164,6 +169,8 @@ export {
   type GemInfo,
   type GeminiResearchOptions,
   type GeminiService,
+  getGeminiUsageInfo,
+  parseGeminiQuotaPayload,
 } from './gemini/index.js';
 
 // Re-export Grok adapter and selectors

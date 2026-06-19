@@ -307,9 +307,9 @@ pub struct ReviewCommonArgs {
 
     /// Credential account to use for the selected direct agent launcher.
     /// When set, every reviewer in the campaign launches with this single
-    /// account (back-compat). To fan out N reviewers across multiple
-    /// accounts, leave `--account` unset and pass
-    /// `--accounts-strategy auto` (or configure `accounts.toml`).
+    /// account (back-compat). `review codebase` defaults to Auto fan-out
+    /// when this is unset; other review modes can opt in with
+    /// `--accounts-strategy auto` or `accounts.toml`.
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
@@ -500,7 +500,14 @@ impl ReviewInvocation {
 
         if self.common.dry_run {
             println!("\n--- Dry Run ---");
-            for run in &reviewer_runs {
+            let per_reviewer_accounts = resolve_per_reviewer_accounts(
+                &self.common,
+                self.mode,
+                &reviewers,
+                chrono::Utc::now(),
+            )
+            .await?;
+            for (reviewer_index, run) in reviewer_runs.iter().enumerate() {
                 let dry_run_working_copy = if execution.uses_prepared_workspaces() {
                     WorkingCopyMode::InPlace
                 } else {
@@ -519,11 +526,14 @@ impl ReviewInvocation {
                         execution.working_copy.as_str()
                     );
                 }
-                let args = build_launcher_args(
+                let account_override =
+                    per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
+                let args = build_launcher_args_with_account(
                     &self.common,
                     &run.prompt_file,
                     dry_run_repo_root,
                     dry_run_working_copy,
+                    account_override,
                 )?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
@@ -902,7 +912,8 @@ impl ReviewInvocation {
         // vector of `None` so each per-reviewer launcher resolves its
         // own account via the existing M9 single-account path.
         let per_reviewer_accounts =
-            resolve_per_reviewer_accounts(&self.common, reviewers, chrono::Utc::now()).await?;
+            resolve_per_reviewer_accounts(&self.common, self.mode, reviewers, chrono::Utc::now())
+                .await?;
 
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
@@ -1617,10 +1628,11 @@ fn build_launcher_args(
 ///
 /// Registry load failures are logged but do not fail the campaign;
 /// the function returns all `None`s and per-launcher resolution takes
-/// over. This keeps the multi-slot fan-out opt-in via configuration
-/// without making the registry a hard dependency of every review run.
+/// over. Codebase review defaults to Auto; other review modes keep
+/// fan-out opt-in via configuration or `--accounts-strategy auto`.
 async fn resolve_per_reviewer_accounts(
     common: &ReviewCommonArgs,
+    mode: ReviewSubjectKind,
     reviewers: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<Option<String>>> {
@@ -1642,6 +1654,10 @@ async fn resolve_per_reviewer_accounts(
     };
     if let Some(strategy_override) = common.accounts_strategy {
         credentials_config.selection_strategy = strategy_override;
+    } else if mode == ReviewSubjectKind::Codebase
+        && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
+    {
+        credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
     }
 
     // Rule 3a: only Auto triggers the multi-slot fan-out path. Other

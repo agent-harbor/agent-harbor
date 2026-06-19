@@ -27,6 +27,7 @@ impl TestCredentialsFixture {
             storage_path: Some(storage_path),
             default_accounts: Default::default(),
             auto_verify: Default::default(),
+            usage_refresh: Default::default(),
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,

@@ -29,6 +29,14 @@ pub struct OcrArgs {
     #[arg(long)]
     pub region: Option<String>,
 
+    /// Existing desktop session ID or friendly name.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command.
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
@@ -251,6 +259,8 @@ impl OcrArgs {
         let screenshot_args = capture::ScreenshotArgs {
             app: self.app.clone(),
             region: None, // capture full screen first
+            session: self.session.clone(),
+            new_session: self.new_session,
             output: None,
             json: false,
         };

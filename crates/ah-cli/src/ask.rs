@@ -126,8 +126,8 @@ pub struct AskArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Path to browser executable (bypasses Electron).
-    #[arg(long, value_name = "PATH")]
+    /// Deprecated and ignored. Browser automation always uses the Electron app browser.
+    #[arg(long, value_name = "PATH", hide = true)]
     pub browser_executable: Option<std::path::PathBuf>,
 
     // Thinking level flags (mutually exclusive)
@@ -276,10 +276,6 @@ impl AskArgs {
         let query_config = QueryConfig {
             timeout_secs: timeout,
             stream,
-            browser_executable: self
-                .browser_executable
-                .clone()
-                .or(ask_config.browser_executable.clone()),
             deep_research,
         };
 

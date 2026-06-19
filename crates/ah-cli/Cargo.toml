@@ -139,6 +139,7 @@ default = ["zfs", "btrfs", "embeddings"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
+test-support = []
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
@@ -200,6 +201,7 @@ ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.

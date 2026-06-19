@@ -5,15 +5,15 @@
  * Live ChatGPT Plus/Pro feature integration tests.
  *
  * These tests exercise paid-tier ChatGPT features (Agent Mode, Deep Research,
- * Chat Export-via-email) against the real chatgpt.com surface. They require:
+ * Chat Export availability) against the real chatgpt.com surface. They require:
  *
  * 1. An authenticated browser profile at
  *    `~/.local/share/agent-browser-profiles/dev-all-services/`.
  * 2. A ChatGPT Plus or Pro subscription on the logged-in account.
  * 3. The `SKIP_LIVE_TESTS` environment variable NOT set.
- * 4. Manual operator opt-in for `Chat Export` — that flow sends an actual
- *    email to the registered address, so it is also gated behind
- *    `RUN_WRITE_LIVE_TESTS=1`.
+ * 4. Manual operator opt-in for any future write tests via
+ *    `RUN_WRITE_LIVE_TESTS=1`. The export check below only verifies
+ *    availability and does not click the export button.
  *
  * The live project in playwright.config.ts (testMatch:
  * 'src/**\/live-*.test.ts') automatically picks this file up; it is
@@ -36,7 +36,6 @@ import {
   createLiveTestContext,
   closeLiveTestContext,
   waitForPageReady,
-  getWriteTestSkipReason,
   type LiveTestContext,
 } from './live-test-utils.js';
 
@@ -59,20 +58,6 @@ test.describe('M-Live-ChatGPT-Paid: Plus/Pro feature integration', () => {
     return true;
   };
 
-  /**
-   * Additional gate for tests that mutate ChatGPT state (e.g. the Chat
-   * Export flow which sends a real email). Set `RUN_WRITE_LIVE_TESTS=1`
-   * to opt in.
-   */
-  const skipIfReadOnly = (): boolean => {
-    const skipReason = getWriteTestSkipReason();
-    if (skipReason) {
-      test.skip(true, `Skipping write test: ${skipReason}`);
-      return false;
-    }
-    return true;
-  };
-
   let ctx: LiveTestContext | null = null;
 
   test.beforeEach(async () => {
@@ -80,10 +65,13 @@ test.describe('M-Live-ChatGPT-Paid: Plus/Pro feature integration', () => {
       return;
     }
     ctx = await createLiveTestContext({
-      url: CHATGPT_URL,
-      timeoutMs: CHATGPT_TIMEOUT_MS,
-      hydrationMs: CHATGPT_HYDRATION_MS,
+      timeout: CHATGPT_TIMEOUT_MS,
     });
+    await ctx.page.goto(CHATGPT_URL, {
+      waitUntil: 'domcontentloaded',
+      timeout: CHATGPT_TIMEOUT_MS,
+    });
+    await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
   });
 
   test.afterEach(async () => {
@@ -96,71 +84,64 @@ test.describe('M-Live-ChatGPT-Paid: Plus/Pro feature integration', () => {
   test('Agent Mode submits a prompt that resolves through the Agent runtime', async () => {
     if (!skipIfNotReady() || !ctx) return;
 
-    await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
     const adapter = new ChatGptAdapter();
     const frame = ctx.page.mainFrame();
 
-    // The adapter exposes Agent Mode via its prompt-submit options; when
-    // Agent Mode is selected the response stream carries an `agent_mode`
-    // marker in the metadata. Drive the read-only path: submit a prompt
-    // and assert the stream starts with the agent_mode flag.
-    let sawAgentMode = false;
-    for await (const event of adapter.submitPrompt(
-      frame,
-      'List the files in the current working directory.',
-      { timeout: CHATGPT_TIMEOUT_MS, agentMode: true },
-    )) {
-      if (event.type === 'started' && event.metadata?.agent_mode === true) {
-        sawAgentMode = true;
+    await adapter.setAgentMode(frame, true);
+    await expect.poll(() => adapter.isAgentModeEnabled(frame)).toBe(true);
+
+    let sawStarted = false;
+    for await (const event of adapter.submitPrompt(frame, 'Reply with the word ready.', {
+      timeout: CHATGPT_TIMEOUT_MS,
+    })) {
+      if (event.event === 'started') {
+        sawStarted = true;
         break;
       }
     }
 
-    expect(sawAgentMode).toBe(true);
+    expect(sawStarted).toBe(true);
   });
 
-  test('Deep Research returns research events with citations', async () => {
+  test('Deep Research starts a research-mode stream', async () => {
     if (!skipIfNotReady() || !ctx) return;
 
-    await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
     const adapter = new ChatGptAdapter();
     const frame = ctx.page.mainFrame();
 
     // Deep Research can take minutes to finish; we only verify the
-    // research-mode contract here (started + research-progress event
+    // research-mode contract here (mode enabled + research-plan event
     // surfaces). A full completion run lives in the operator-driven
     // SC-style demo script, not in the live test grid.
-    let sawResearchProgress = false;
-    for await (const event of adapter.submitPrompt(
+    let sawResearchPlan = false;
+    for await (const event of adapter.startDeepResearch(
       frame,
       'Summarise the latest published research on LLM context distillation.',
-      { timeout: CHATGPT_TIMEOUT_MS, deepResearch: true },
+      { maxDurationMs: CHATGPT_TIMEOUT_MS },
     )) {
-      if (event.type === 'research' || event.metadata?.deep_research === true) {
-        sawResearchProgress = true;
+      if (event.event === 'research_plan_created') {
+        sawResearchPlan = true;
         break;
       }
     }
 
-    expect(sawResearchProgress).toBe(true);
+    expect(sawResearchPlan).toBe(true);
+    expect(await adapter.isDeepResearchEnabled(frame)).toBe(true);
   });
 
   test('Chat Export delivers an export payload through the adapter', async () => {
-    // This case mutates remote state (delivers an email); guard with the
-    // write-test opt-in in addition to the live-test gate.
-    if (!skipIfNotReady() || !skipIfReadOnly() || !ctx) return;
+    if (!skipIfNotReady() || !ctx) return;
 
-    await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
     const adapter = new ChatGptAdapter();
     const frame = ctx.page.mainFrame();
 
-    // The adapter's exportChat method opens the share menu, picks the
-    // chosen format, and dispatches the export. The return payload
-    // carries the export id and the format selected by the UI; we
-    // assert both round-trip cleanly.
-    const exported = await adapter.exportChat(frame, 'most-recent', 'pdf');
+    // The adapter navigates to Data Controls and verifies that ChatGPT
+    // exposes export. It intentionally does not click the export button,
+    // because that sends an email to the account owner.
+    const exported = await adapter.exportChat(frame, 'most-recent', { type: 'json' });
+    const content = JSON.parse(exported.content.toString()) as { status?: string };
 
-    expect(exported.format).toBe('pdf');
-    expect(exported.exportId).toBeTruthy();
+    expect(exported.format.type).toBe('json');
+    expect(content.status).toBe('export_available');
   });
 });

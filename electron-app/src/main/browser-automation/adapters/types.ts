@@ -138,6 +138,72 @@ export interface RateLimits {
 }
 
 /**
+ * Per-model usage window returned by provider usage collectors.
+ */
+export interface UsageModelBreakdown {
+  /** Provider-specific model identifier or display name */
+  model: string;
+  /** Messages consumed in this model/window, if exposed by the provider */
+  messages_used?: number;
+  /** Message limit for this model/window, if exposed by the provider */
+  messages_limit?: number | null;
+  /** Window length in seconds, if this model has its own window */
+  window_seconds?: number;
+  /** UTC ISO-8601 reset timestamp for this model/window, if exposed */
+  window_reset_at?: string | null;
+}
+
+/**
+ * Provider usage-limit telemetry from authenticated browser adapters.
+ *
+ * Field names intentionally use snake_case to match the Rust credentials schema
+ * and the milestone contract.
+ */
+export interface UsageRecord {
+  /** Total messages consumed in the active usage window */
+  messages_used: number;
+  /** Total message limit in the active usage window, or null when undisclosed */
+  messages_limit: number | null;
+  /** Active usage window length in seconds */
+  window_seconds: number;
+  /** UTC ISO-8601 reset timestamp, or null when undisclosed */
+  window_reset_at: string | null;
+  /** Optional provider/model-level breakdowns */
+  model_breakdown: UsageModelBreakdown[];
+  /** Provider identifier such as claude or gemini */
+  provider?: string;
+  /** Provider-reported subscription tier, if visible */
+  tier?: string;
+  /** UTC ISO-8601 observation time */
+  observed_at: string;
+  /** Extra provider-specific metadata that must not affect stable fields */
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Return a plain JSON UsageRecord with stable field names.
+ */
+export function usageRecordToJson(record: UsageRecord): UsageRecord {
+  return {
+    messages_used: record.messages_used,
+    messages_limit: record.messages_limit,
+    window_seconds: record.window_seconds,
+    window_reset_at: record.window_reset_at,
+    model_breakdown: record.model_breakdown.map(entry => ({
+      model: entry.model,
+      messages_used: entry.messages_used,
+      messages_limit: entry.messages_limit,
+      window_seconds: entry.window_seconds,
+      window_reset_at: entry.window_reset_at,
+    })),
+    provider: record.provider,
+    tier: record.tier,
+    observed_at: record.observed_at,
+    metadata: record.metadata,
+  };
+}
+
+/**
  * Capability discovery interface for chat services.
  * Provides methods to query what features a service supports.
  */

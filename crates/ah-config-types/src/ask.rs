@@ -75,7 +75,7 @@ pub struct AskConfig {
     /// Default browser profile name for authentication.
     pub browser_profile: Option<String>,
 
-    /// Path to alternative browser executable.
+    /// Deprecated and ignored. Browser automation uses the Electron app browser.
     pub browser_executable: Option<std::path::PathBuf>,
 
     /// Default thinking level for queries.

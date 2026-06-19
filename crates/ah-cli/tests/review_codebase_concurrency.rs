@@ -20,6 +20,11 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+use ah_credentials::{
+    Account, AccountStatus, AgentSoftware, CredentialsConfig, RateLimitInfo,
+    storage::save_registry, types::AccountRegistry,
+};
+
 fn ah_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah"))
 }
@@ -50,6 +55,10 @@ fn run_git(cwd: &Path, args: &[&str]) {
 }
 
 fn run_dry_run(repo: &Path, extra: &[&str]) -> String {
+    run_dry_run_with_env(repo, extra, &[])
+}
+
+fn run_dry_run_with_env(repo: &Path, extra: &[&str], envs: &[(&str, &Path)]) -> String {
     let mut cmd = Command::new(ah_bin());
     cmd.current_dir(repo);
     cmd.args([
@@ -67,6 +76,9 @@ fn run_dry_run(repo: &Path, extra: &[&str]) -> String {
         "--dry-run",
     ]);
     cmd.args(extra);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     let output = cmd.output().expect("spawn ah");
     // Combined stream — the "Running … concurrency …" line goes to stdout
     // but tracing diagnostics may land on stderr; concatenate both for
@@ -81,6 +93,70 @@ fn run_dry_run(repo: &Path, extra: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     combined
+}
+
+fn run_codebase_dry_run_with_env(repo: &Path, args: &[&str], envs: &[(&str, &Path)]) -> String {
+    let mut cmd = Command::new(ah_bin());
+    cmd.current_dir(repo);
+    cmd.args(["review", "codebase"]);
+    cmd.args(args);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().expect("spawn ah");
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "ah review codebase --dry-run failed (status={:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    combined
+}
+
+fn save_claude_accounts_with_window_pressure(home: &TempDir) {
+    let config = CredentialsConfig {
+        storage_path: Some(home.path().join("credentials")),
+        ..CredentialsConfig::default()
+    };
+    let now = chrono::Utc::now();
+    let mut urgent = Account::new("urgent-window".to_string(), AgentSoftware::Claude);
+    urgent.status = AccountStatus::Active;
+    urgent.last_used = now;
+    urgent.created = now - chrono::Duration::hours(1);
+    urgent.telemetry.rate_limits = Some(RateLimitInfo {
+        requests_used: Some(10),
+        requests_limit: Some(100),
+        requests_remaining: Some(90),
+        reset_at: Some(now + chrono::Duration::hours(6)),
+        window_seconds: Some(7 * 24 * 60 * 60),
+        observed_at: now,
+        usage_percent: Some(10),
+    });
+
+    let mut relaxed = Account::new("relaxed-window".to_string(), AgentSoftware::Claude);
+    relaxed.status = AccountStatus::Active;
+    relaxed.last_used = now - chrono::Duration::minutes(1);
+    relaxed.created = now - chrono::Duration::hours(1);
+    relaxed.telemetry.rate_limits = Some(RateLimitInfo {
+        requests_used: Some(10),
+        requests_limit: Some(100),
+        requests_remaining: Some(90),
+        reset_at: Some(now + chrono::Duration::days(6)),
+        window_seconds: Some(7 * 24 * 60 * 60),
+        observed_at: now,
+        usage_percent: Some(10),
+    });
+
+    let mut registry = AccountRegistry::new();
+    registry.add_account(urgent);
+    registry.add_account(relaxed);
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        save_registry(&config, &registry).await.expect("save account registry");
+    });
 }
 
 fn extract_concurrency(output: &str) -> u64 {
@@ -168,5 +244,54 @@ fn dry_run_default_concurrency_for_codex_is_not_capped() {
         concurrency >= 6,
         "Bug F parity: --agent codex must not inherit the Claude cap; \
          got {concurrency} from dry-run output:\n{combined}"
+    );
+}
+
+#[test]
+fn e2e_review_codebase_default_strategy_auto() {
+    let repo = seed_repo();
+    let home = TempDir::new().expect("tempdir");
+    save_claude_accounts_with_window_pressure(&home);
+
+    let output = run_codebase_dry_run_with_env(
+        repo.path(),
+        &[
+            "--agent",
+            "claude",
+            "--path",
+            "platform",
+            "--reviewers",
+            "goal-adherence,test-integrity",
+            "--jobs",
+            "2",
+            "--fs-snapshots",
+            "git",
+            "--dry-run",
+        ],
+        &[("AH_HOME", home.path())],
+    );
+
+    let goal_line = output
+        .lines()
+        .find(|line| line.starts_with("goal-adherence: "))
+        .unwrap_or_else(|| panic!("missing goal-adherence dry-run command:\n{output}"));
+    let test_line = output
+        .lines()
+        .find(|line| line.starts_with("test-integrity: "))
+        .unwrap_or_else(|| panic!("missing test-integrity dry-run command:\n{output}"));
+
+    assert!(
+        goal_line.contains("--account urgent-window"),
+        "codebase review should default to Auto and assign the higher-pressure account first: \
+         goal_line={goal_line:?}\nfull output:\n{output}"
+    );
+    assert!(
+        test_line.contains("--account relaxed-window"),
+        "multi-account fan-out should use the lower-pressure account for the next slot instead \
+         of doubling up immediately: test_line={test_line:?}\nfull output:\n{output}"
+    );
+    assert!(
+        !output.contains("--accounts-strategy auto"),
+        "the test must exercise the codebase default, not an explicit Auto flag:\n{output}"
     );
 }

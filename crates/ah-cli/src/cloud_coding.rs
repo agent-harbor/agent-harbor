@@ -278,7 +278,7 @@ impl std::fmt::Display for ChatService {
 /// Arguments for ask-expert command (used by agent subcommand)
 ///
 /// Configuration precedence (highest to lowest):
-/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`, `--deep-research`)
+/// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--deep-research`)
 /// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
 ///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AH_AGENT_BROWSER_EXECUTABLE`,
 ///    `AGENT_RESEARCH_DEEP_RESEARCH`)
@@ -298,9 +298,6 @@ impl std::fmt::Display for ChatService {
 /// export AGENT_RESEARCH_SERVICE=claude
 /// export AGENT_RESEARCH_STREAM=true
 /// echo "..." | ah agent ask-expert
-///
-/// # Use a custom browser executable (Chromium, Chrome, or Edge) instead of Electron
-/// echo "..." | ah agent ask-expert --browser-executable /usr/bin/chromium
 ///
 /// # Use deep research mode for thorough multi-step web research (ChatGPT/Gemini only)
 /// echo "What are the latest AI developments?" | ah agent ask-expert --service chatgpt --deep-research
@@ -327,11 +324,8 @@ pub struct AskExpertArgs {
     #[arg(long)]
     pub stream: bool,
 
-    /// Path to a browser executable (Chromium, Chrome, or Edge) to use instead of Electron.
-    /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
-    /// This is useful for testing without Electron installed or in CI/CD environments.
-    /// Overrides AH_AGENT_BROWSER_EXECUTABLE env var and config file.
-    #[arg(long, value_name = "PATH")]
+    /// Deprecated and ignored. Browser automation always uses the Electron app browser.
+    #[arg(long, value_name = "PATH", hide = true)]
     pub browser_executable: Option<std::path::PathBuf>,
 
     /// Enable deep research mode.
@@ -357,7 +351,7 @@ pub mod env_vars {
     pub const AGENT_RESEARCH_TIMEOUT: &str = "AGENT_RESEARCH_TIMEOUT";
     /// Enable streaming output ("true" or "false")
     pub const AGENT_RESEARCH_STREAM: &str = "AGENT_RESEARCH_STREAM";
-    /// Path to alternative browser executable (Chromium, Chrome, or Edge)
+    /// Deprecated browser executable override. Kept for compatibility and ignored.
     pub const AH_AGENT_BROWSER_EXECUTABLE: &str = "AH_AGENT_BROWSER_EXECUTABLE";
     /// Enable deep research mode ("true" or "false")
     pub const AGENT_RESEARCH_DEEP_RESEARCH: &str = "AGENT_RESEARCH_DEEP_RESEARCH";
@@ -377,8 +371,7 @@ pub struct ResolvedAskExpertConfig {
     pub timeout: u64,
     /// Whether to stream output
     pub stream: bool,
-    /// Path to alternative browser executable (Chromium, Chrome, or Edge)
-    /// When set, bypasses Electron and uses Playwright directly with the specified browser.
+    /// Deprecated and always `None`; browser automation uses the Electron app browser.
     pub browser_executable: Option<std::path::PathBuf>,
     /// Whether to enable deep research mode.
     /// When enabled, the chat service performs more thorough research with multi-step
@@ -426,12 +419,23 @@ impl AskExpertArgs {
             Self::env_stream().or_else(|| config.and_then(|c| c.stream)).unwrap_or(false)
         };
 
-        // Browser executable resolution: CLI > env > config > None (use Electron)
-        let browser_executable = self
-            .browser_executable
-            .clone()
-            .or_else(Self::env_browser_executable)
-            .or_else(|| config.and_then(|c| c.browser_executable.clone()));
+        if let Some(path) = &self.browser_executable {
+            warn!(
+                "Ignoring deprecated --browser-executable {}; browser automation uses the Electron app browser",
+                path.display()
+            );
+        }
+        if std::env::var(env_vars::AH_AGENT_BROWSER_EXECUTABLE).is_ok() {
+            warn!(
+                "Ignoring deprecated {}; browser automation uses the Electron app browser",
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE
+            );
+        }
+        if config.and_then(|c| c.browser_executable.as_ref()).is_some() {
+            warn!(
+                "Ignoring deprecated research.browser_executable; browser automation uses the Electron app browser"
+            );
+        }
 
         // Deep research resolution: CLI > env > config > default (false)
         // Note: CLI --deep-research is a flag (bool), so we treat it as "true if provided"
@@ -448,7 +452,7 @@ impl AskExpertArgs {
             browser_profile,
             timeout,
             stream,
-            browser_executable,
+            browser_executable: None,
             deep_research,
         }
     }
@@ -503,24 +507,6 @@ impl AskExpertArgs {
                 None
             }
         }
-    }
-
-    /// Parse AH_AGENT_BROWSER_EXECUTABLE environment variable
-    fn env_browser_executable() -> Option<std::path::PathBuf> {
-        let val = std::env::var(env_vars::AH_AGENT_BROWSER_EXECUTABLE).ok()?;
-        let path = std::path::PathBuf::from(&val);
-
-        // Validate the path exists and is executable
-        if !path.exists() {
-            warn!(
-                "Browser executable specified in {} does not exist: {}",
-                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
-                val
-            );
-            return None;
-        }
-
-        Some(path)
     }
 
     /// Parse AGENT_RESEARCH_DEEP_RESEARCH environment variable
@@ -625,14 +611,48 @@ pub(crate) struct SubmitResearchBriefParams {
 pub(crate) struct SubmitResearchBriefOptions {
     pub(crate) timeout: u64,
     pub(crate) stream: bool,
-    /// Path to alternative browser executable (Chromium, Chrome, or Edge).
-    /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) browser_executable: Option<String>,
     /// Enable deep research mode for more thorough research with multi-step web searches.
     /// Supported by ChatGPT and Gemini.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deep_research: Option<bool>,
+}
+
+fn build_submit_research_brief_params(
+    resolved: &ResolvedAskExpertConfig,
+    profile_path: &std::path::Path,
+    research_brief: &str,
+) -> SubmitResearchBriefParams {
+    SubmitResearchBriefParams {
+        provider: resolved.service.to_provider_string(),
+        profile_path: profile_path.to_string_lossy().to_string(),
+        research_brief: research_brief.trim().to_string(),
+        options: Some(SubmitResearchBriefOptions {
+            timeout: resolved.timeout,
+            stream: resolved.stream,
+            deep_research: if resolved.deep_research {
+                Some(true)
+            } else {
+                None
+            },
+        }),
+    }
+}
+
+/// Build the JSON-RPC request that `ah agent ask-expert` sends to Electron.
+///
+/// This is test support for downstream integration tests that need to exercise
+/// the real Rust request-construction path without spawning Electron.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn build_ask_expert_submit_research_brief_request_for_testing(
+    resolved: &ResolvedAskExpertConfig,
+    profile_path: &std::path::Path,
+    research_brief: &str,
+    id: u64,
+) -> Result<serde_json::Value> {
+    let params = build_submit_research_brief_params(resolved, profile_path, research_brief);
+    let request = JsonRpcRequest::new("submitResearchBrief", serde_json::to_value(params)?, id);
+    Ok(serde_json::to_value(request)?)
 }
 
 /// Response from submitResearchBrief RPC method.
@@ -947,16 +967,6 @@ impl ElectronRpcClient {
         // Electron instance via connectOverCDP() — no second Electron needed.
         cmd.arg("--remote-debugging-port=0");
 
-        // Pass system Chromium path so the Electron process uses the same
-        // browser binary as `ah browser-profiles login`. This ensures cookie
-        // encryption keys (GNOME Keyring on Linux) are compatible.
-        if let Ok(chromium) = which::which("chromium")
-            .or_else(|_| which::which("google-chrome"))
-            .or_else(|_| which::which("google-chrome-stable"))
-        {
-            cmd.env("AH_CHROMIUM_PATH", chromium);
-        }
-
         let mut child = cmd
             .arg("--automation-mode")
             .arg(format!("--profile-path={}", profile_path.display()))
@@ -1144,6 +1154,204 @@ impl ElectronRpcClient {
         }
 
         anyhow::bail!("Electron process exited unexpectedly")
+    }
+
+    /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
+    pub(crate) fn call_session_open(
+        &mut self,
+        profile_path: &std::path::Path,
+        options: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(
+            "sessionOpen",
+            serde_json::json!({
+                "profile": profile_path.to_string_lossy(),
+                "options": options,
+            }),
+            id,
+        );
+
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        let request_json = serde_json::to_string(&request)?;
+        trace!(request = %request_json, "Sending sessionOpen RPC request");
+        writeln!(stdin, "{}", request_json)?;
+        stdin.flush()?;
+
+        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
+        let reader = BufReader::new(stdout);
+
+        let start = std::time::Instant::now();
+        for line in reader.lines() {
+            if start.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for sessionOpen response");
+            }
+
+            let line = line.context("Failed to read from Electron stdout")?;
+            trace!(line = %line, "Received from Electron");
+
+            if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
+                if response.id == Some(id) {
+                    if let Some(error) = response.error {
+                        return Err(anyhow!(
+                            "RPC error (code {}): {}{}",
+                            error.code,
+                            error.message,
+                            error
+                                .data
+                                .as_ref()
+                                .map(|data| format!(" data={data}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+
+                    let result = response
+                        .result
+                        .ok_or_else(|| anyhow!("sessionOpen response missing result"))?;
+                    if let Some(instance_id) = result.as_str() {
+                        return Ok(instance_id.to_string());
+                    }
+                    if let Some(instance_id) =
+                        result.get("instance_id").and_then(serde_json::Value::as_str)
+                    {
+                        return Ok(instance_id.to_string());
+                    }
+                    anyhow::bail!("sessionOpen response did not contain an instance id: {result}");
+                }
+            }
+        }
+
+        anyhow::bail!("Electron process exited before sessionOpen response")
+    }
+
+    /// Open a profile-bound browser session and evaluate an AH Browser script.
+    ///
+    /// This combined helper keeps ownership of Electron stdout for the whole
+    /// two-request sequence. The older one-shot helpers take stdout while
+    /// waiting for their response, so reusing them back-to-back would make the
+    /// second request unable to read from the child process.
+    pub(crate) fn call_session_eval_script(
+        &mut self,
+        profile_path: &std::path::Path,
+        open_options: serde_json::Value,
+        eval_options: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let open_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let eval_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let open_request = JsonRpcRequest::new(
+            "sessionOpen",
+            serde_json::json!({
+                "profile": profile_path.to_string_lossy(),
+                "options": open_options,
+            }),
+            open_id,
+        );
+
+        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
+        let mut reader = BufReader::new(stdout);
+
+        let request_json = serde_json::to_string(&open_request)?;
+        {
+            let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+            trace!(request = %request_json, "Sending sessionOpen RPC request");
+            writeln!(stdin, "{request_json}")?;
+            stdin.flush()?;
+        }
+
+        let started = std::time::Instant::now();
+        let instance_id = loop {
+            if started.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for sessionOpen response");
+            }
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("Electron process exited before sessionOpen response");
+            }
+            trace!(line = %line.trim_end(), "Received from Electron");
+            let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
+                continue;
+            };
+            if response.id != Some(open_id) {
+                continue;
+            }
+            if let Some(error) = response.error {
+                anyhow::bail!(
+                    "RPC error (code {}): {}{}",
+                    error.code,
+                    error.message,
+                    error.data.as_ref().map(|data| format!(" data={data}")).unwrap_or_default()
+                );
+            }
+            let result =
+                response.result.ok_or_else(|| anyhow!("sessionOpen response missing result"))?;
+            if let Some(instance_id) = result.as_str() {
+                break instance_id.to_string();
+            }
+            if let Some(instance_id) = result.get("instance_id").and_then(serde_json::Value::as_str)
+            {
+                break instance_id.to_string();
+            }
+            anyhow::bail!("sessionOpen response did not contain an instance id: {result}");
+        };
+
+        let eval_request = JsonRpcRequest::new(
+            "sessionEvalScript",
+            serde_json::json!({
+                "instance_id": instance_id,
+                "script": eval_options
+                    .get("script")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                "profile": eval_options.get("profile").cloned().unwrap_or(serde_json::Value::Null),
+                "options": eval_options.get("options").cloned().unwrap_or(serde_json::Value::Null),
+            }),
+            eval_id,
+        );
+        let request_json = serde_json::to_string(&eval_request)?;
+        {
+            let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+            trace!(request = %request_json, "Sending sessionEvalScript RPC request");
+            writeln!(stdin, "{request_json}")?;
+            stdin.flush()?;
+        }
+
+        loop {
+            if started.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for sessionEvalScript response");
+            }
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("Electron process exited before sessionEvalScript response");
+            }
+            trace!(line = %line.trim_end(), "Received from Electron");
+            let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
+                continue;
+            };
+            if response.id != Some(eval_id) {
+                continue;
+            }
+            if let Some(error) = response.error {
+                return Ok(serde_json::json!({
+                    "result": null,
+                    "artifacts": [],
+                    "events": [],
+                    "error": {
+                        "code": error
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.get("code"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("INTERNAL"),
+                        "message": error.message,
+                    }
+                }));
+            }
+            return response
+                .result
+                .ok_or_else(|| anyhow!("sessionEvalScript response missing result"));
+        }
     }
 
     /// Handle a single streaming event with appropriate formatting.
@@ -1484,7 +1692,6 @@ pub(crate) fn query_chat_service(
     profile_path: &std::path::Path,
     timeout_secs: u64,
     stream: bool,
-    browser_executable: Option<&std::path::Path>,
     deep_research: bool,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
@@ -1516,7 +1723,6 @@ pub(crate) fn query_chat_service(
         options: Some(SubmitResearchBriefOptions {
             timeout: timeout_secs,
             stream,
-            browser_executable: browser_executable.map(|p| p.to_string_lossy().to_string()),
             deep_research: if deep_research { Some(true) } else { None },
         }),
     };
@@ -2209,25 +2415,7 @@ impl AskExpertArgs {
         )?;
 
         // Prepare RPC request parameters
-        let provider = resolved.service.to_provider_string();
-        let params = SubmitResearchBriefParams {
-            provider,
-            profile_path: profile.path.to_string_lossy().to_string(),
-            research_brief: research_brief.trim().to_string(),
-            options: Some(SubmitResearchBriefOptions {
-                timeout: resolved.timeout,
-                stream: resolved.stream,
-                browser_executable: resolved
-                    .browser_executable
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                deep_research: if resolved.deep_research {
-                    Some(true)
-                } else {
-                    None
-                },
-            }),
-        };
+        let params = build_submit_research_brief_params(&resolved, &profile.path, &research_brief);
 
         // Call RPC method with timeout
         let timeout = Duration::from_secs(resolved.timeout);
@@ -3010,9 +3198,10 @@ mod research_config_tests {
         assert_eq!(resolved.timeout, 720);
         assert!(resolved.stream);
         assert!(resolved.deep_research); // Config value is used
-        // browser_executable from config should be used since CLI and env are not set
-        // Note: env_browser_executable checks if path exists, so config path may be ignored
-        // if it doesn't exist on this system
+        assert!(
+            resolved.browser_executable.is_none(),
+            "deprecated browser_executable config must be ignored"
+        );
     }
 
     /// Test that defaults are used when nothing is configured.
@@ -3207,11 +3396,11 @@ mod research_config_tests {
         assert!(!resolved2.stream);
     }
 
-    /// Test browser_executable CLI argument takes precedence over env and config.
+    /// Test browser_executable CLI/env/config inputs are ignored.
     #[test]
     #[serial]
-    fn test_browser_executable_cli_precedence() {
-        let _log_path = write_log("test_browser_executable_cli_precedence");
+    fn test_browser_executable_cli_ignored() {
+        let _log_path = write_log("test_browser_executable_cli_ignored");
 
         // Create a temp file to use as a mock browser executable
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -3237,7 +3426,6 @@ mod research_config_tests {
             ..Default::default()
         };
 
-        // CLI takes precedence
         let args = AskExpertArgs {
             service: None,
             browser_profile: None,
@@ -3249,14 +3437,14 @@ mod research_config_tests {
 
         let resolved = args.resolve_config(Some(&config));
 
-        assert_eq!(resolved.browser_executable, Some(cli_exe));
+        assert!(resolved.browser_executable.is_none());
     }
 
-    /// Test browser_executable env var is used when CLI is not set.
+    /// Test browser_executable env var is ignored when CLI is not set.
     #[test]
     #[serial]
-    fn test_browser_executable_env_over_config() {
-        let _log_path = write_log("test_browser_executable_env_over_config");
+    fn test_browser_executable_env_ignored() {
+        let _log_path = write_log("test_browser_executable_env_ignored");
 
         // Create a temp file to use as a mock browser executable
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -3292,14 +3480,14 @@ mod research_config_tests {
 
         let resolved = args.resolve_config(Some(&config));
 
-        assert_eq!(resolved.browser_executable, Some(env_exe));
+        assert!(resolved.browser_executable.is_none());
     }
 
-    /// Test browser_executable config is used when CLI and env are not set.
+    /// Test browser_executable config is ignored when CLI and env are not set.
     #[test]
     #[serial]
-    fn test_browser_executable_config_used() {
-        let _log_path = write_log("test_browser_executable_config_used");
+    fn test_browser_executable_config_ignored() {
+        let _log_path = write_log("test_browser_executable_config_ignored");
 
         // Create a temp file to use as a mock browser executable
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -3327,7 +3515,7 @@ mod research_config_tests {
 
         let resolved = args.resolve_config(Some(&config));
 
-        assert_eq!(resolved.browser_executable, Some(config_exe));
+        assert!(resolved.browser_executable.is_none());
     }
 
     /// Test that non-existent browser_executable in env var is ignored.
@@ -3366,8 +3554,7 @@ mod research_config_tests {
 
         let resolved = args.resolve_config(Some(&config));
 
-        // Non-existent env value should be ignored, config value should be used
-        assert_eq!(resolved.browser_executable, Some(config_exe));
+        assert!(resolved.browser_executable.is_none());
     }
 
     /// Test deep_research CLI flag takes precedence over env and config.
@@ -3758,7 +3945,6 @@ mod ask_expert_tests {
             options: Some(SubmitResearchBriefOptions {
                 timeout: 300,
                 stream: true,
-                browser_executable: None,
                 deep_research: None,
             }),
         };
@@ -3778,10 +3964,11 @@ mod ask_expert_tests {
         assert!(parsed["options"]["deepResearch"].is_null());
     }
 
-    /// Verifies SubmitResearchBriefParams serialization includes browserExecutable when set.
+    /// Verifies SubmitResearchBriefParams serialization cannot include browserExecutable.
     #[test]
-    fn test_submit_research_brief_params_with_browser_executable() {
-        let _log_path = write_log("test_submit_research_brief_params_with_browser_executable");
+    fn test_submit_research_brief_params_never_include_browser_executable() {
+        let _log_path =
+            write_log("test_submit_research_brief_params_never_include_browser_executable");
 
         let params = SubmitResearchBriefParams {
             provider: "chatgpt".to_string(),
@@ -3790,7 +3977,6 @@ mod ask_expert_tests {
             options: Some(SubmitResearchBriefOptions {
                 timeout: 600,
                 stream: false,
-                browser_executable: Some("/usr/bin/chromium".to_string()),
                 deep_research: None,
             }),
         };
@@ -3798,11 +3984,11 @@ mod ask_expert_tests {
         let json = serde_json::to_string(&params).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse");
 
-        // Verify camelCase field names including browserExecutable
+        // Verify camelCase field names and absence of the legacy browserExecutable bypass.
         assert_eq!(parsed["provider"], "chatgpt");
         assert_eq!(parsed["options"]["timeout"], 600);
         assert_eq!(parsed["options"]["stream"], false);
-        assert_eq!(parsed["options"]["browserExecutable"], "/usr/bin/chromium");
+        assert!(parsed["options"]["browserExecutable"].is_null());
     }
 
     /// Verifies SubmitResearchBriefParams serialization includes deepResearch when set.
@@ -3817,7 +4003,6 @@ mod ask_expert_tests {
             options: Some(SubmitResearchBriefOptions {
                 timeout: 900,
                 stream: true,
-                browser_executable: None,
                 deep_research: Some(true),
             }),
         };
@@ -3846,7 +4031,6 @@ mod ask_expert_tests {
             options: Some(SubmitResearchBriefOptions {
                 timeout: 300,
                 stream: false,
-                browser_executable: None,
                 deep_research: None, // Not set, should be omitted
             }),
         };

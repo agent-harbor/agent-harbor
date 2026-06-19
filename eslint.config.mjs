@@ -61,6 +61,8 @@ export default defineConfig(
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',
             'crates/*/test-harness/*.ts',
+            'crates/ah-cli/src/browser_local_runtime.js',
+            'crates/ah-cli/src/browser_usage_runtime.js',
           ],
         },
       },

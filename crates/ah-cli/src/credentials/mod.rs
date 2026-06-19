@@ -10,6 +10,7 @@ pub mod refresh_adapter;
 pub mod remote_refresh;
 pub mod share;
 pub mod sync;
+pub mod usage_refresh;
 pub mod web_reauth;
 
 pub use acquisition_service::{AcquisitionService, StoredAcquisition};

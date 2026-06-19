@@ -1,0 +1,2331 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+#![allow(clippy::disallowed_methods)] // CLI commands intentionally print user-facing output.
+
+//! `ah browser` lifecycle and health-check commands.
+//!
+//! M2 binds the shared automation-session registry to browser profiles. The
+//! profile lock is a small JSON file at `<profile-root>/.ah-browser.lock`; it
+//! records the alive host PID and the instance ID so concurrent `new` callers
+//! can report the existing instance deterministically.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ah_automation_sessions::{
+    Entity, EntityKind, NewEntity, ProcessRef, Registry, read_process_info,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use chrono::Utc;
+use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::sleep;
+use url::Url;
+use wait_timeout::ChildExt;
+
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+const PROFILE_LOCK_FILE: &str = ".ah-browser.lock";
+const EXIT_UNAVAILABLE: i32 = 69;
+const EXIT_TEMPFAIL: i32 = 75;
+const EXIT_DOCTOR_FAILED: i32 = 2;
+const EXIT_TIMEOUT: i32 = 124;
+const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
+const MIN_COMMAND_TIMEOUT_SECS: u64 = 5;
+const MAX_NETWORK_DURATION_SECS: u64 = 120;
+const LOCAL_SCRIPT_RUNTIME: &str = include_str!("browser_local_runtime.js");
+const USAGE_SCRIPT_RUNTIME: &str = include_str!("browser_usage_runtime.js");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoctorCanaryMode {
+    Electron,
+    Local,
+}
+
+impl DoctorCanaryMode {
+    fn from_env() -> Self {
+        if std::env::var("AH_BROWSER_DOCTOR_CANARY_MODE").as_deref() == Ok("local") {
+            Self::Local
+        } else {
+            Self::Electron
+        }
+    }
+
+    fn is_local(self) -> bool {
+        self == Self::Local
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+#[command(name = "browser")]
+pub struct BrowserArgs {
+    #[command(subcommand)]
+    pub command: BrowserCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BrowserCommands {
+    /// Manage long-lived browser automation instances
+    Instance(InstanceArgs),
+
+    /// Run browser automation health checks
+    Doctor(DoctorArgs),
+
+    /// Run a JavaScript/TypeScript browser automation script
+    #[command(name = "run-script")]
+    RunScript(RunScriptArgs),
+
+    /// Capture a page screenshot
+    Screenshot(ScreenshotArgs),
+
+    /// Dump a page DOM or accessibility snapshot
+    Dom(DomArgs),
+
+    /// Evaluate JavaScript in a page
+    Eval(EvalArgs),
+
+    /// Capture page network activity
+    Network(NetworkArgs),
+
+    /// Hidden lifecycle host process used by `instance new`.
+    #[command(name = "internal-host", hide = true)]
+    Host(HostArgs),
+
+    /// Hidden probe used by Rust tests for deterministic doctor launch checks.
+    #[command(name = "internal-electron-probe", hide = true)]
+    ElectronProbe,
+
+    /// Hidden probe used by Rust tests for deterministic doctor canary checks.
+    #[command(name = "internal-canary-probe", hide = true)]
+    CanaryProbe {
+        #[arg(long)]
+        profile_root: PathBuf,
+    },
+}
+
+impl BrowserArgs {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            BrowserCommands::Instance(args) => args.run().await,
+            BrowserCommands::Doctor(args) => {
+                let report = args.run_report().await?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_doctor_report(&report);
+                }
+                if !report.ok {
+                    std::process::exit(EXIT_DOCTOR_FAILED);
+                }
+                Ok(())
+            }
+            BrowserCommands::RunScript(args) => args.run().await,
+            BrowserCommands::Screenshot(args) => args.run().await,
+            BrowserCommands::Dom(args) => args.run().await,
+            BrowserCommands::Eval(args) => args.run().await,
+            BrowserCommands::Network(args) => args.run().await,
+            BrowserCommands::Host(args) => args.run().await,
+            BrowserCommands::ElectronProbe => Ok(()),
+            BrowserCommands::CanaryProbe { profile_root } => {
+                let chromium_dir = profile_root.join("browsers").join("chromium");
+                ensure_readable_dir(&chromium_dir)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InstanceArgs {
+    #[command(subcommand)]
+    pub command: InstanceCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum InstanceCommands {
+    /// Create a browser instance for a profile
+    New(NewInstanceArgs),
+    /// List alive browser instances
+    List(ListInstancesArgs),
+    /// Show one browser instance
+    Info(InfoInstanceArgs),
+    /// Attach the current shell to an instance for implicit targeting
+    Attach(AttachInstanceArgs),
+    /// Start a subshell with AH_BROWSER_INSTANCE exported
+    Shell(ShellInstanceArgs),
+    /// Kill browser instances
+    Kill(KillInstanceArgs),
+}
+
+impl InstanceArgs {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            InstanceCommands::New(args) => args.run().await,
+            InstanceCommands::List(args) => args.run(),
+            InstanceCommands::Info(args) => args.run(),
+            InstanceCommands::Attach(args) => args.run(),
+            InstanceCommands::Shell(args) => args.run(),
+            InstanceCommands::Kill(args) => args.run(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NewInstanceArgs {
+    /// Profile name to bind for the instance
+    #[arg(long)]
+    pub profile: String,
+
+    /// Friendly name for later lookup
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Idle timeout in seconds; 0 disables host-side idle reaping
+    #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECS)]
+    pub idle_timeout: u64,
+
+    /// Start an interactive shell with AH_BROWSER_INSTANCE exported
+    #[arg(long)]
+    pub start_shell: bool,
+
+    /// Request a headed browser window when the Electron host is wired in
+    #[arg(long)]
+    pub headed: bool,
+
+    /// Emit JSON instead of the bare instance ID
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ListInstancesArgs {
+    /// Filter by profile name
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InfoInstanceArgs {
+    /// Instance ID or friendly name
+    pub id_or_name: String,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AttachInstanceArgs {
+    /// Instance ID or friendly name
+    pub id_or_name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ShellInstanceArgs {
+    /// Instance ID or friendly name
+    pub id_or_name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct KillInstanceArgs {
+    /// Instance IDs or friendly names
+    pub targets: Vec<String>,
+
+    /// Kill all alive browser instances
+    #[arg(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DoctorArgs {
+    /// Profile name. If omitted, an implicit live instance may supply it.
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running doctor
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service name or URL whose entrypoint should be reachable
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// Overall timeout in seconds
+    #[arg(long, default_value_t = 60)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RunScriptArgs {
+    /// Script path. Reads stdin when omitted.
+    pub script_path: Option<PathBuf>,
+
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the script
+    #[arg(long)]
+    pub new: bool,
+
+    /// Directory where script artifacts are materialized
+    #[arg(long)]
+    pub output_dir: Option<PathBuf>,
+
+    /// Request a headed browser window when a fresh instance is created
+    #[arg(long)]
+    pub headed: bool,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScreenshotArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to capture
+    #[arg(long)]
+    pub url: String,
+
+    /// Output PNG file
+    #[arg(long)]
+    pub output: PathBuf,
+
+    /// Request a headed browser window when a fresh instance is created
+    #[arg(long)]
+    pub headed: bool,
+
+    /// Capture the full scroll extent
+    #[arg(long)]
+    pub full_page: bool,
+
+    /// Wait for a selector before capturing
+    #[arg(long)]
+    pub wait_for: Option<String>,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DomArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to inspect
+    #[arg(long)]
+    pub url: String,
+
+    /// Return an accessibility snapshot
+    #[arg(long)]
+    pub accessibility: bool,
+
+    /// Return rendered HTML
+    #[arg(long)]
+    pub html: bool,
+
+    /// Scope DOM output to a selector
+    #[arg(long)]
+    pub selector: Option<String>,
+
+    /// Wait for a selector before dumping DOM
+    #[arg(long)]
+    pub wait_for: Option<String>,
+
+    /// Optional output file
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EvalArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to evaluate against
+    #[arg(long)]
+    pub url: String,
+
+    /// JavaScript expression or async arrow function
+    #[arg(long)]
+    pub js: String,
+
+    /// Wait for a selector before evaluating
+    #[arg(long)]
+    pub wait_for: Option<String>,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON envelope
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NetworkArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to navigate to
+    #[arg(long)]
+    pub url: String,
+
+    /// Regex used to filter captured request URLs
+    #[arg(long)]
+    pub filter: Option<String>,
+
+    /// Include base64 request/response bodies where supported
+    #[arg(long)]
+    pub include_body: bool,
+
+    /// Capture duration in seconds
+    #[arg(long, default_value_t = 10)]
+    pub duration: u64,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Optional output file
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostArgs {
+    #[arg(long)]
+    pub id: String,
+
+    #[arg(long)]
+    pub profile_root: PathBuf,
+
+    #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECS)]
+    pub idle_timeout: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserDoctorReport {
+    pub profile: String,
+    pub profile_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCheck {
+    pub name: &'static str,
+    pub status: DoctorCheckStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DoctorCheckStatus {
+    Pass,
+    Fail,
+    Skipped,
+}
+
+impl DoctorCheck {
+    fn pass(name: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: DoctorCheckStatus::Pass,
+            message: message.into(),
+        }
+    }
+
+    fn fail(name: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: DoctorCheckStatus::Fail,
+            message: message.into(),
+        }
+    }
+
+    fn skipped(name: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: DoctorCheckStatus::Skipped,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserDoctorHealth {
+    pub profiles: Vec<BrowserDoctorReport>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BrowserProfileLock {
+    instance_id: String,
+    pid: u32,
+    pid_start_time: u64,
+    profile: String,
+}
+
+impl NewInstanceArgs {
+    async fn run(self) -> Result<()> {
+        let created = create_instance(CreateInstanceOptions {
+            profile: self.profile,
+            name: self.name,
+            idle_timeout: Duration::from_secs(validate_idle_timeout(self.idle_timeout)?),
+            headed: self.headed,
+        })
+        .await?;
+
+        if self.start_shell {
+            print_shell_banner(&created);
+            std::process::exit(spawn_instance_shell(&created)?);
+        }
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&entity_json(&created))?);
+        } else {
+            println!("{}", created.id);
+        }
+
+        Ok(())
+    }
+}
+
+impl ListInstancesArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let mut entities = registry.list()?;
+        if let Some(profile) = self.profile {
+            entities.retain(|entity| entity.profile == profile);
+        }
+        entities.sort_by(|a, b| a.id.cmp(&b.id));
+
+        if self.json {
+            let rows: Vec<Value> = entities.iter().map(entity_json).collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "instances": rows }))?
+            );
+            return Ok(());
+        }
+
+        if entities.is_empty() {
+            println!("No browser instances found.");
+            return Ok(());
+        }
+
+        println!("{:<18} {:<18} {:<16} PID", "ID", "NAME", "PROFILE");
+        for entity in entities {
+            println!(
+                "{:<18} {:<18} {:<16} {}",
+                entity.id,
+                entity.name.as_deref().unwrap_or("-"),
+                entity.profile,
+                entity.pid
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl InfoInstanceArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let entity = match registry.get(&self.id_or_name)? {
+            Some(entity) => entity,
+            None => {
+                eprintln!("Browser instance not found: {}", self.id_or_name);
+                std::process::exit(EXIT_UNAVAILABLE);
+            }
+        };
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&entity_json(&entity))?);
+        } else {
+            println!("ID:        {}", entity.id);
+            println!("Name:      {}", entity.name.as_deref().unwrap_or("-"));
+            println!("Profile:   {}", entity.profile);
+            println!("PID:       {}", entity.pid);
+            println!("Idle:      {}s", entity.idle_timeout_seconds);
+            println!("URL:       about:blank");
+            println!("State:     lifecycle-ready");
+            println!("Cookies:   0");
+        }
+
+        Ok(())
+    }
+}
+
+impl AttachInstanceArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let owner = owner_process_ref()?;
+        let entity = match registry.attach(&self.id_or_name, owner) {
+            Ok(entity) => entity,
+            Err(ah_automation_sessions::Error::NotFound(_)) => {
+                eprintln!("Browser instance not found: {}", self.id_or_name);
+                std::process::exit(EXIT_UNAVAILABLE);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        println!(
+            "Attached ah browser instance: {} (profile: {})",
+            display_entity_name(&entity),
+            entity.profile
+        );
+        Ok(())
+    }
+}
+
+impl ShellInstanceArgs {
+    fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let entity = match registry.get(&self.id_or_name)? {
+            Some(entity) => entity,
+            None => {
+                eprintln!("Browser instance not found: {}", self.id_or_name);
+                std::process::exit(EXIT_UNAVAILABLE);
+            }
+        };
+        print_shell_banner(&entity);
+        std::process::exit(spawn_instance_shell(&entity)?);
+    }
+}
+
+impl KillInstanceArgs {
+    fn run(self) -> Result<()> {
+        if (self.all && !self.targets.is_empty()) || (!self.all && self.targets.is_empty()) {
+            bail!("pass at least one instance ID/name, or use --all");
+        }
+
+        let registry = Registry::open(EntityKind::Browser)?;
+        let targets = if self.all {
+            registry.list()?.into_iter().map(|entity| entity.id).collect()
+        } else {
+            self.targets
+        };
+
+        for target in targets {
+            kill_one(&registry, &target)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl DoctorArgs {
+    async fn run_report(&self) -> Result<BrowserDoctorReport> {
+        self.run_report_with_canary_mode(DoctorCanaryMode::from_env()).await
+    }
+
+    async fn run_report_with_canary_mode(
+        &self,
+        canary_mode: DoctorCanaryMode,
+    ) -> Result<BrowserDoctorReport> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let instance = if self.new {
+            let profile = self.profile.clone().unwrap_or_else(|| "default".to_string());
+            Some(
+                create_instance(CreateInstanceOptions {
+                    profile,
+                    name: None,
+                    idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+                    headed: false,
+                })
+                .await?,
+            )
+        } else {
+            resolve_target_instance(&registry, self.instance.as_deref(), self.profile.as_deref())?
+        };
+
+        let profile_name = instance
+            .as_ref()
+            .map(|entity| entity.profile.clone())
+            .or_else(|| self.profile.clone())
+            .unwrap_or_else(|| "default".to_string());
+
+        if let Some(entity) = instance.as_ref() {
+            let _ = registry.touch(&entity.id);
+        }
+
+        let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&profile_name))
+            .with_context(|| format!("resolving browser profile '{profile_name}'"))?;
+        let mut checks = Vec::new();
+
+        let profile = match validate_profile(&profile_name, &profile_dir) {
+            Ok(profile) => {
+                checks.push(DoctorCheck::pass(
+                    "profile_metadata",
+                    format!(
+                        "profile '{}' loaded from {}",
+                        profile.name,
+                        profile.path.display()
+                    ),
+                ));
+                Some(profile)
+            }
+            Err(err) => {
+                checks.push(DoctorCheck::fail("profile_metadata", err.to_string()));
+                None
+            }
+        };
+
+        checks.push(check_electron_launch(canary_mode).await);
+
+        if let Some(profile) = profile.as_ref() {
+            checks.push(check_profile_canary(&profile.path, self.timeout, canary_mode).await);
+        } else {
+            checks.push(DoctorCheck::skipped(
+                "profile_bound_canary",
+                "profile metadata failed",
+            ));
+        }
+
+        if let Some(service) = self.service.as_deref() {
+            checks.push(check_service_entrypoint(service, self.timeout).await);
+        } else {
+            checks.push(DoctorCheck::skipped(
+                "service_entrypoint",
+                "no --service supplied",
+            ));
+        }
+
+        let ok = checks.iter().all(|check| check.status != DoctorCheckStatus::Fail);
+        Ok(BrowserDoctorReport {
+            profile: profile_name,
+            profile_path: profile_dir.display().to_string(),
+            instance_id: instance.map(|entity| entity.id),
+            ok,
+            checks,
+        })
+    }
+}
+
+impl RunScriptArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        let service = self.service.clone();
+        let user_script = read_user_script(self.script_path.as_deref())?;
+        let script = prepare_browser_script(service.as_deref(), &user_script)?;
+        let output_dir = self.output_dir.clone().unwrap_or_else(default_artifact_output_dir);
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "run-script",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: self.headed,
+            timeout,
+        })
+        .await?;
+
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
+        let result = json!({ "payload": execution.result.clone().unwrap_or(Value::Null) });
+        run.finish(
+            self.json,
+            result,
+            artifacts,
+            execution.events,
+            execution.error,
+            vec![format!("artifacts_dir={}", output_dir.display())],
+        )
+    }
+}
+
+impl ScreenshotArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        ensure_output_can_be_created(&self.output)?;
+        let output_dir = output_parent_dir(&self.output)?;
+        let artifact_name = output_file_name(&self.output)?;
+        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let script = format!(
+            r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+const shot = await browser.screenshot({artifact_name}, {{ fullPage: {full_page} }});
+return {{ path: shot.path, full_page: {full_page} }};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            wait = wait,
+            artifact_name = js_string(&artifact_name)?,
+            full_page = self.full_page,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "screenshot",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: self.headed,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
+        let (width, height) = png_dimensions(&self.output).unwrap_or((0, 0));
+        let payload = json!({
+            "path": self.output.display().to_string(),
+            "width": width,
+            "height": height,
+            "full_page": self.full_page,
+        });
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            artifacts,
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl DomArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        if self.accessibility && self.html {
+            bail!("--accessibility and --html are mutually exclusive");
+        }
+        if let Some(output) = self.output.as_ref() {
+            ensure_output_can_be_created(output)?;
+        }
+        let kind = if self.html { "html" } else { "accessibility" };
+        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let selector = option_js_string(self.selector.as_deref())?;
+        let script = format!(
+            r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+const value = await browser.dom({{ html: {html}, accessibility: {accessibility}, selector: {selector} }});
+return {{
+  kind: {kind},
+  value,
+  bytes: Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8")
+}};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            wait = wait,
+            html = self.html,
+            accessibility = !self.html,
+            selector = selector,
+            kind = js_string(kind)?,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "dom",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: false,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let mut payload = execution.result.clone().unwrap_or(Value::Null);
+        if let (None, Some(output)) = (execution.error.as_ref(), self.output.as_ref()) {
+            write_dom_output(output, &payload)?;
+            if let Value::Object(map) = &mut payload {
+                map.insert(
+                    "path".to_string(),
+                    Value::String(output.display().to_string()),
+                );
+            }
+        }
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            Vec::new(),
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl EvalArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let js = eval_expression_script(&self.js)?;
+        let script = format!(
+            r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+const value = await browser.evaluate({js});
+return {{ value, kind: "json" }};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            wait = wait,
+            js = js,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "eval",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: false,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let payload = execution.result.clone().unwrap_or(Value::Null);
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            Vec::new(),
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl NetworkArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        if self.duration > MAX_NETWORK_DURATION_SECS {
+            bail!("--duration must be <= {MAX_NETWORK_DURATION_SECS} seconds");
+        }
+        if let Some(output) = self.output.as_ref() {
+            ensure_output_can_be_created(output)?;
+        }
+        let filter = option_js_string(self.filter.as_deref())?;
+        let script = format!(
+            r#"
+browser.clearNetwork();
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+if ({duration_ms} > 0) {{
+  await new Promise(resolve => setTimeout(resolve, {duration_ms}));
+}}
+const matcher = {filter} === null ? null : new RegExp({filter});
+const entries = (await browser.network()).filter(entry => !matcher || matcher.test(entry.url));
+return {{ entries, duration_ms: {duration_ms}, truncated: false }};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            duration_ms = self.duration * 1000,
+            filter = filter,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "network",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: false,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(
+            &run,
+            &script,
+            BrowserScriptOptions {
+                include_body: self.include_body,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(BrowserScriptExecution::from_error);
+        let payload = execution.result.clone().unwrap_or(Value::Null);
+        if let (None, Some(output)) = (execution.error.as_ref(), self.output.as_ref()) {
+            fs::write(output, serde_json::to_vec_pretty(&payload)?)
+                .with_context(|| format!("writing {}", output.display()))?;
+        }
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            Vec::new(),
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl HostArgs {
+    async fn run(self) -> Result<()> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let lock_path = self.profile_root.join(PROFILE_LOCK_FILE);
+        wait_for_registration(&registry, &self.id, Duration::from_secs(5)).await?;
+
+        loop {
+            sleep(Duration::from_millis(250)).await;
+            let entity = match registry.get(&self.id)? {
+                Some(entity) => entity,
+                None => break,
+            };
+
+            if self.idle_timeout > 0 {
+                let idle_for = Utc::now()
+                    .signed_duration_since(entity.last_active_at)
+                    .to_std()
+                    .unwrap_or_default();
+                if idle_for >= Duration::from_secs(self.idle_timeout) {
+                    let _ = registry.remove(&self.id);
+                    remove_lock_if_matches(&lock_path, &self.id);
+                    break;
+                }
+            }
+        }
+
+        remove_lock_if_matches(&lock_path, &self.id);
+        Ok(())
+    }
+}
+
+struct CommandRunOptions {
+    command: &'static str,
+    profile: Option<String>,
+    service: Option<String>,
+    instance: Option<String>,
+    new_instance: bool,
+    headed: bool,
+    timeout: Duration,
+}
+
+struct BrowserCommandRun {
+    command: &'static str,
+    profile: agent_browser_profiles::DiscoveredProfile,
+    service: Option<String>,
+    instance: Entity,
+    instance_created: bool,
+    timeout: Duration,
+    started_at: chrono::DateTime<Utc>,
+    started_instant: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct BrowserScriptOptions {
+    include_body: bool,
+    memory_cap_bytes: u64,
+}
+
+impl Default for BrowserScriptOptions {
+    fn default() -> Self {
+        Self {
+            include_body: false,
+            memory_cap_bytes: std::env::var("AH_BROWSER_MEMORY_CAP_BYTES")
+                .ok()
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(256 * 1024 * 1024),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct BrowserRpcArtifact {
+    name: String,
+    path: String,
+    mime: String,
+    bytes: u64,
+    #[serde(default, skip_serializing)]
+    body_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct BrowserScriptError {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct BrowserScriptExecution {
+    result: Option<Value>,
+    artifacts: Vec<BrowserRpcArtifact>,
+    events: Vec<Value>,
+    error: Option<BrowserScriptError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalRuntimeResponse {
+    ok: bool,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    artifacts: Vec<BrowserRpcArtifact>,
+    #[serde(default)]
+    events: Vec<Value>,
+    #[serde(default)]
+    error: Option<BrowserScriptError>,
+}
+
+impl BrowserCommandRun {
+    async fn prepare(options: CommandRunOptions) -> Result<Self> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let profile_seed =
+            resolve_profile_seed(options.profile.as_deref(), options.service.as_deref())?;
+        let (instance, instance_created) = if options.new_instance {
+            let entity = create_instance(CreateInstanceOptions {
+                profile: profile_seed.clone(),
+                name: None,
+                idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+                headed: options.headed,
+            })
+            .await?;
+            eprintln!("Created browser instance: {}", entity.id);
+            (entity, true)
+        } else {
+            match resolve_target_instance(
+                &registry,
+                options.instance.as_deref(),
+                Some(&profile_seed),
+            )? {
+                Some(entity) => (entity, false),
+                None => {
+                    let entity = create_instance(CreateInstanceOptions {
+                        profile: profile_seed.clone(),
+                        name: None,
+                        idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+                        headed: options.headed,
+                    })
+                    .await?;
+                    (entity, true)
+                }
+            }
+        };
+
+        let _ = registry.touch(&instance.id);
+        let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&instance.profile))
+            .with_context(|| format!("resolving browser profile '{}'", instance.profile))?;
+        let profile = validate_profile(&instance.profile, &profile_dir)?;
+
+        Ok(Self {
+            command: options.command,
+            profile,
+            service: options.service,
+            instance,
+            instance_created,
+            timeout: options.timeout,
+            started_at: Utc::now(),
+            started_instant: Instant::now(),
+        })
+    }
+
+    fn finish(
+        &mut self,
+        json_output: bool,
+        result: Value,
+        artifacts: Vec<BrowserRpcArtifact>,
+        events: Vec<Value>,
+        error: Option<BrowserScriptError>,
+        warnings: Vec<String>,
+    ) -> Result<()> {
+        let finished_at = Utc::now();
+        let wall_ms = self.started_instant.elapsed().as_millis() as u64;
+        let (status, exit_code) = match error.as_ref().map(|err| err.code.as_str()) {
+            None => ("ok", 0),
+            Some("TIMEOUT") => ("error", EXIT_TIMEOUT),
+            Some(_) => ("error", 1),
+        };
+        let envelope = json!({
+            "command": self.command,
+            "profile": self.profile.name,
+            "service": self.service,
+            "instance_id": self.instance.id,
+            "instance_created": self.instance_created,
+            "status": status,
+            "exit_code": exit_code,
+            "started_at": self.started_at.to_rfc3339(),
+            "finished_at": finished_at.to_rfc3339(),
+            "wall_ms": wall_ms,
+            "timing": {
+                "started_at": self.started_at.to_rfc3339(),
+                "finished_at": finished_at.to_rfc3339(),
+                "wall_ms": wall_ms,
+            },
+            "result": result,
+            "artifacts": artifacts,
+            "events": events,
+            "warnings": warnings,
+            "error": error,
+        });
+
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
+        } else if exit_code == 0 {
+            print_human_browser_result(self.command, &envelope)?;
+        } else if let Some(error) = envelope.get("error") {
+            eprintln!("{}", serde_json::to_string_pretty(error)?);
+        }
+
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        Ok(())
+    }
+}
+
+impl BrowserScriptExecution {
+    fn from_error(error: anyhow::Error) -> Self {
+        Self {
+            result: None,
+            artifacts: Vec::new(),
+            events: Vec::new(),
+            error: Some(BrowserScriptError {
+                code: "INTERNAL".to_string(),
+                message: error.to_string(),
+            }),
+        }
+    }
+}
+
+async fn execute_browser_script(
+    run: &BrowserCommandRun,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    if std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() == Ok("local") {
+        return execute_browser_script_local(run, script, options);
+    }
+    execute_browser_script_electron(run, script, options).await
+}
+
+fn execute_browser_script_local(
+    run: &BrowserCommandRun,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    let node = std::env::var("AH_BROWSER_LOCAL_NODE").unwrap_or_else(|_| "node".to_string());
+    let mut child = Command::new(&node)
+        .arg("-e")
+        .arg(LOCAL_SCRIPT_RUNTIME)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning local browser script runtime via {node}"))?;
+
+    let request = json!({
+        "method": "sessionEvalScript",
+        "instance_id": run.instance.id,
+        "profile": {
+            "name": run.profile.name,
+            "root": run.profile.path,
+        },
+        "script": script,
+        "options": {
+            "timeoutMs": run.timeout.as_millis() as u64,
+            "includeBody": options.include_body,
+            "memoryCapBytes": options.memory_cap_bytes,
+        }
+    });
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("local browser script runtime stdin unavailable"))?;
+        serde_json::to_writer(&mut *stdin, &request)?;
+        stdin.flush()?;
+    }
+    drop(child.stdin.take());
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("local browser script runtime stdout unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("local browser script runtime stderr unavailable"))?;
+    let stdout_reader = std::thread::spawn(move || -> Result<String> {
+        let mut stdout = stdout;
+        let mut body = String::new();
+        stdout.read_to_string(&mut body)?;
+        Ok(body)
+    });
+    let stderr_reader = std::thread::spawn(move || -> Result<String> {
+        let mut stderr = stderr;
+        let mut body = String::new();
+        stderr.read_to_string(&mut body)?;
+        Ok(body)
+    });
+
+    let status = match child.wait_timeout(run.timeout)? {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(BrowserScriptExecution {
+                result: None,
+                artifacts: Vec::new(),
+                events: Vec::new(),
+                error: Some(BrowserScriptError {
+                    code: "TIMEOUT".to_string(),
+                    message: format!("browser script exceeded {}s timeout", run.timeout.as_secs()),
+                }),
+            });
+        }
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow!("local browser script stdout reader panicked"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("local browser script stderr reader panicked"))??;
+    if !status.success() && stdout.trim().is_empty() {
+        bail!("local browser script runtime exited with {status}: {stderr}");
+    }
+    let response: LocalRuntimeResponse = serde_json::from_str(stdout.trim())
+        .with_context(|| format!("parsing local browser runtime response: {stdout}"))?;
+    Ok(BrowserScriptExecution {
+        result: response.result,
+        artifacts: response.artifacts,
+        events: response.events,
+        error: if response.ok { None } else { response.error },
+    })
+}
+
+async fn execute_browser_script_electron(
+    run: &BrowserCommandRun,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    let electron_config = ah_core::nodejs_interpreter::find_electron_for_automation()
+        .context("finding Electron automation host")?;
+    let display_session = crate::display_session::DisplaySession::ensure()
+        .context("ensuring display session for Electron")?;
+    let mut client = crate::cloud_coding::ElectronRpcClient::spawn(
+        &electron_config,
+        &run.profile.path,
+        &display_session,
+    )?;
+    client.wait_for_ready(Duration::from_secs(30))?;
+    let result = client.call_session_eval_script(
+        &run.profile.path,
+        json!({
+            "headless": true,
+            "startUrl": "about:blank",
+            "timeout": run.timeout.as_millis() as u64,
+            "width": 1280,
+            "height": 900,
+        }),
+        json!({
+            "script": script,
+            "profile": {
+                "name": run.profile.name,
+                "root": run.profile.path,
+            },
+            "options": {
+                "timeoutMs": run.timeout.as_millis() as u64,
+                "includeBody": options.include_body,
+                "memoryCapBytes": options.memory_cap_bytes,
+            }
+        }),
+        run.timeout,
+    );
+    let shutdown_result = client.shutdown();
+    if let Err(err) = shutdown_result {
+        tracing::debug!(error = %err, "Electron shutdown after browser script failed");
+    }
+    let value = result?;
+    Ok(BrowserScriptExecution {
+        result: value.get("result").cloned(),
+        artifacts: serde_json::from_value(
+            value.get("artifacts").cloned().unwrap_or(Value::Array(Vec::new())),
+        )?,
+        events: value.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
+        error: value.get("error").cloned().map(serde_json::from_value).transpose()?,
+    })
+}
+
+fn read_user_script(path: Option<&Path>) -> Result<String> {
+    let mut script = String::new();
+    match path {
+        Some(path) => {
+            fs::File::open(path)
+                .with_context(|| format!("opening script {}", path.display()))?
+                .read_to_string(&mut script)
+                .with_context(|| format!("reading script {}", path.display()))?;
+        }
+        None => {
+            std::io::stdin()
+                .read_to_string(&mut script)
+                .context("reading browser script from stdin")?;
+        }
+    }
+    Ok(script)
+}
+
+fn prepare_browser_script(service: Option<&str>, user_script: &str) -> Result<String> {
+    let Some(service) = service else {
+        return Ok(user_script.to_string());
+    };
+    let lowered = service.to_ascii_lowercase();
+    if !matches!(lowered.as_str(), "claude" | "gemini") {
+        return Ok(user_script.to_string());
+    }
+    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL").ok().unwrap_or_else(|| match lowered
+        .as_str()
+    {
+        "claude" => "https://claude.ai".to_string(),
+        "gemini" => "https://gemini.google.com".to_string(),
+        _ => unreachable!("service matched above"),
+    });
+    let runtime = USAGE_SCRIPT_RUNTIME
+        .replace("__AH_BROWSER_USAGE_SERVICE__", &js_string(&lowered)?)
+        .replace("__AH_BROWSER_USAGE_BASE_URL__", &js_string(&base_url)?);
+    Ok(format!("{runtime}\n{user_script}"))
+}
+
+fn validate_command_timeout(value: u64) -> Result<Duration> {
+    if value < MIN_COMMAND_TIMEOUT_SECS {
+        bail!("--timeout must be >= {MIN_COMMAND_TIMEOUT_SECS} seconds");
+    }
+    Ok(Duration::from_secs(value))
+}
+
+fn default_artifact_output_dir() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "ah-browser-artifacts-{}",
+        uuid::Uuid::now_v7().simple()
+    ))
+}
+
+fn output_parent_dir(path: &Path) -> Result<PathBuf> {
+    Ok(match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::env::current_dir().context("resolving current directory")?,
+    })
+}
+
+fn output_file_name(path: &Path) -> Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            anyhow!(
+                "output path must include a UTF-8 file name: {}",
+                path.display()
+            )
+        })
+}
+
+fn ensure_output_can_be_created(path: &Path) -> Result<()> {
+    if path.exists() {
+        bail!(
+            "refusing to overwrite existing output file: {}",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn materialize_artifacts(
+    artifacts: &[BrowserRpcArtifact],
+    output_dir: &Path,
+) -> Result<Vec<BrowserRpcArtifact>> {
+    fs::create_dir_all(output_dir).with_context(|| format!("creating {}", output_dir.display()))?;
+    let mut manifest = Vec::new();
+    for artifact in artifacts {
+        let relative = safe_relative_artifact_path(&artifact.path)?;
+        let target = output_dir.join(&relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let body = artifact
+            .body_base64
+            .as_ref()
+            .ok_or_else(|| anyhow!("artifact {} did not include a body", artifact.path))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .with_context(|| format!("decoding artifact {}", artifact.path))?;
+        fs::write(&target, &bytes).with_context(|| format!("writing {}", target.display()))?;
+        let mut entry = artifact.clone();
+        entry.body_base64 = None;
+        entry.bytes = bytes.len() as u64;
+        entry.path = relative.display().to_string();
+        manifest.push(entry);
+    }
+    Ok(manifest)
+}
+
+fn safe_relative_artifact_path(path: &str) -> Result<PathBuf> {
+    let candidate = PathBuf::from(path);
+    if candidate.is_absolute() {
+        bail!("artifact path must be relative: {path}");
+    }
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("artifact path must not contain '..': {path}");
+    }
+    Ok(candidate)
+}
+
+fn write_dom_output(output: &Path, payload: &Value) -> Result<()> {
+    let value = payload.get("value").cloned().unwrap_or(Value::Null);
+    match value {
+        Value::String(text) => {
+            fs::write(output, text).with_context(|| format!("writing {}", output.display()))?;
+        }
+        other => {
+            fs::write(output, serde_json::to_vec_pretty(&other)?)
+                .with_context(|| format!("writing {}", output.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn with_payload_fields(payload: Value) -> Value {
+    match payload {
+        Value::Object(mut map) => {
+            map.insert("payload".to_string(), Value::Object(map.clone()));
+            Value::Object(map)
+        }
+        other => json!({ "payload": other }),
+    }
+}
+
+fn packaged_wait_for(selector: Option<&str>) -> Result<String> {
+    Ok(match selector {
+        Some(selector) => format!("await browser.waitFor({});", js_string(selector)?),
+        None => String::new(),
+    })
+}
+
+fn eval_expression_script(js: &str) -> Result<String> {
+    let trimmed = js.trim();
+    if trimmed.starts_with("async ") || trimmed.starts_with("function") || trimmed.contains("=>") {
+        return Ok(trimmed.to_string());
+    }
+    js_string(trimmed)
+}
+
+fn js_string(value: &str) -> Result<String> {
+    serde_json::to_string(value).context("serializing JavaScript string")
+}
+
+fn option_js_string(value: Option<&str>) -> Result<String> {
+    value
+        .map(js_string)
+        .transpose()
+        .map(|value| value.unwrap_or_else(|| "null".to_string()))
+}
+
+fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        bail!("not a PNG: {}", path.display());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((width, height))
+}
+
+fn resolve_profile_seed(profile: Option<&str>, service: Option<&str>) -> Result<String> {
+    if let Some(profile) = profile {
+        return Ok(agent_browser_profiles::resolve_profile_name(Some(profile))?);
+    }
+    if let Some(service) = service {
+        let url = service_entry_url(service)?;
+        let origin = Url::parse(&url).with_context(|| format!("parsing service URL {url}"))?;
+        let profiles = agent_browser_profiles::discover_profiles(&origin, None)?;
+        return match profiles.as_slice() {
+            [profile] => Ok(profile.name.clone()),
+            [] => Ok(agent_browser_profiles::resolve_profile_name(None)?),
+            many => {
+                let names =
+                    many.iter().map(|profile| profile.name.as_str()).collect::<Vec<_>>().join(", ");
+                bail!("multiple browser profiles match service '{service}': {names}");
+            }
+        };
+    }
+    Ok(agent_browser_profiles::resolve_profile_name(None)?)
+}
+
+fn print_human_browser_result(command: &str, envelope: &Value) -> Result<()> {
+    match command {
+        "run-script" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&envelope["result"]["payload"])?
+            );
+        }
+        "screenshot" => {
+            println!(
+                "{}",
+                envelope["result"]["path"].as_str().unwrap_or("screenshot written")
+            );
+        }
+        "dom" | "eval" | "network" => {
+            println!("{}", serde_json::to_string_pretty(&envelope["result"])?);
+        }
+        _ => println!("{}", serde_json::to_string_pretty(envelope)?),
+    }
+    Ok(())
+}
+
+struct CreateInstanceOptions {
+    profile: String,
+    name: Option<String>,
+    idle_timeout: Duration,
+    headed: bool,
+}
+
+async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
+    let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&options.profile))
+        .with_context(|| format!("resolving browser profile '{}'", options.profile))?;
+    let profile = validate_profile(&options.profile, &profile_dir)?;
+    ensure_unique_name(options.name.as_deref())?;
+
+    let registry = Registry::open(EntityKind::Browser)?;
+    if let Some(existing) = alive_for_profile(&registry, &profile.name)? {
+        eprintln!(
+            "Browser profile '{}' already has an alive instance: {}",
+            profile.name, existing.id
+        );
+        std::process::exit(EXIT_TEMPFAIL);
+    }
+
+    let uuid = uuid::Uuid::now_v7().simple().to_string();
+    let id = format!("b-{}", &uuid[..12]);
+    let lock_path = profile.path.join(PROFILE_LOCK_FILE);
+    let lock = acquire_profile_lock(&lock_path, &id, &profile.name)?;
+
+    let host = spawn_lifecycle_host(&id, &profile.path, options.idle_timeout)?;
+    let host_pid = host.id();
+    std::mem::forget(host);
+
+    let host_info = match read_process_info(host_pid)? {
+        Some(info) => info,
+        None => bail!("browser lifecycle host exited before registration"),
+    };
+    let owner = owner_process_ref()?;
+
+    let entity = registry.register(NewEntity {
+        id: id.clone(),
+        name: options.name,
+        profile: profile.name.clone(),
+        pid: host_pid,
+        pid_start_time: host_info.start_time,
+        owner_pid: owner.pid,
+        owner_pid_start_time: owner.start_time,
+        rpc_endpoint: Some(format!(
+            "local-lifecycle-host://{}?headed={}",
+            profile.path.display(),
+            options.headed
+        )),
+        idle_timeout: options.idle_timeout,
+    })?;
+
+    rewrite_profile_lock(
+        &lock_path,
+        &BrowserProfileLock {
+            instance_id: entity.id.clone(),
+            pid: entity.pid,
+            pid_start_time: entity.pid_start_time,
+            profile: entity.profile.clone(),
+        },
+    )
+    .with_context(|| format!("updating profile lock {}", lock_path.display()))?;
+    std::mem::forget(lock);
+
+    Ok(entity)
+}
+
+fn validate_idle_timeout(value: u64) -> Result<u64> {
+    if value > MAX_IDLE_TIMEOUT_SECS {
+        bail!("--idle-timeout must be <= {MAX_IDLE_TIMEOUT_SECS} seconds");
+    }
+    Ok(value)
+}
+
+fn validate_profile(
+    expected_name: &str,
+    profile_dir: &Path,
+) -> Result<agent_browser_profiles::DiscoveredProfile> {
+    let profile = agent_browser_profiles::load_profile(profile_dir)
+        .with_context(|| format!("loading browser profile '{expected_name}'"))?;
+    if profile.name != expected_name {
+        bail!(
+            "profile metadata name '{}' does not match requested profile '{}'",
+            profile.name,
+            expected_name
+        );
+    }
+    ensure_readable_dir(&profile.path.join("browsers").join("chromium"))?;
+    Ok(profile)
+}
+
+fn ensure_readable_dir(path: &Path) -> Result<()> {
+    if !path.is_dir() {
+        bail!("required directory is missing: {}", path.display());
+    }
+    fs::read_dir(path)
+        .with_context(|| format!("required directory is not readable: {}", path.display()))?;
+    Ok(())
+}
+
+fn ensure_unique_name(name: Option<&str>) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let registry = Registry::open(EntityKind::Browser)?;
+    if registry
+        .list()?
+        .iter()
+        .any(|entity| entity.name.as_deref().is_some_and(|entity_name| entity_name == name))
+    {
+        bail!("browser instance name is already in use: {name}");
+    }
+    Ok(())
+}
+
+fn alive_for_profile(registry: &Registry, profile: &str) -> Result<Option<Entity>> {
+    Ok(registry.list()?.into_iter().find(|entity| entity.profile == profile))
+}
+
+struct ReservedProfileLock {
+    path: PathBuf,
+    instance_id: String,
+}
+
+impl Drop for ReservedProfileLock {
+    fn drop(&mut self) {
+        if let Ok(lock) = read_profile_lock(&self.path) {
+            if lock.instance_id == self.instance_id {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn acquire_profile_lock(
+    lock_path: &Path,
+    instance_id: &str,
+    profile: &str,
+) -> Result<ReservedProfileLock> {
+    loop {
+        let self_info = self_process_ref()?;
+        let lock = BrowserProfileLock {
+            instance_id: instance_id.to_string(),
+            pid: self_info.pid,
+            pid_start_time: self_info.start_time,
+            profile: profile.to_string(),
+        };
+        let serialized = serde_json::to_vec_pretty(&lock)?;
+        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
+            Ok(mut file) => {
+                file.write_all(&serialized)
+                    .with_context(|| format!("writing {}", lock_path.display()))?;
+                file.sync_all().with_context(|| format!("syncing {}", lock_path.display()))?;
+                return Ok(ReservedProfileLock {
+                    path: lock_path.to_path_buf(),
+                    instance_id: instance_id.to_string(),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                match read_profile_lock(lock_path) {
+                    Ok(existing) => {
+                        if ah_automation_sessions::process_alive(ProcessRef {
+                            pid: existing.pid,
+                            start_time: existing.pid_start_time,
+                        }) {
+                            eprintln!(
+                                "Browser profile '{}' already has an alive instance: {}",
+                                existing.profile, existing.instance_id
+                            );
+                            std::process::exit(EXIT_TEMPFAIL);
+                        }
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating {}", lock_path.display()));
+            }
+        }
+    }
+}
+
+fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
+    let tmp_path = path.with_file_name(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|name| name.to_str()).unwrap_or(PROFILE_LOCK_FILE)
+    ));
+    let body = serde_json::to_vec_pretty(lock)?;
+    let mut file =
+        fs::File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
+    file.write_all(&body)
+        .with_context(|| format!("writing {}", tmp_path.display()))?;
+    file.sync_all().with_context(|| format!("syncing {}", tmp_path.display()))?;
+    drop(file);
+    fs::rename(&tmp_path, path).with_context(|| format!("renaming {}", path.display()))?;
+    Ok(())
+}
+
+fn read_profile_lock(path: &Path) -> Result<BrowserProfileLock> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut body = String::new();
+    file.read_to_string(&mut body)
+        .with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&body).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn remove_lock_if_matches(path: &Path, instance_id: &str) {
+    if let Ok(lock) = read_profile_lock(path) {
+        if lock.instance_id == instance_id {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn spawn_lifecycle_host(
+    id: &str,
+    profile_root: &Path,
+    idle_timeout: Duration,
+) -> Result<std::process::Child> {
+    let exe = std::env::current_exe().context("resolving current ah executable")?;
+    Command::new(exe)
+        .arg("browser")
+        .arg("internal-host")
+        .arg("--id")
+        .arg(id)
+        .arg("--profile-root")
+        .arg(profile_root)
+        .arg("--idle-timeout")
+        .arg(idle_timeout.as_secs().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawning browser lifecycle host")
+}
+
+async fn wait_for_registration(registry: &Registry, id: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if registry.get(id)?.is_some() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    bail!("timed out waiting for registration {id}");
+}
+
+fn owner_process_ref() -> Result<ProcessRef> {
+    let self_pid = std::process::id();
+    let self_info = read_process_info(self_pid)?
+        .ok_or_else(|| anyhow!("current process {self_pid} is not visible"))?;
+    let parent_info = read_process_info(self_info.ppid)?
+        .ok_or_else(|| anyhow!("parent process {} is not visible", self_info.ppid))?;
+    Ok(ProcessRef {
+        pid: parent_info.pid,
+        start_time: parent_info.start_time,
+    })
+}
+
+fn self_process_ref() -> Result<ProcessRef> {
+    let pid = std::process::id();
+    let info = read_process_info(pid)?.ok_or_else(|| anyhow!("current process is not visible"))?;
+    Ok(ProcessRef {
+        pid: info.pid,
+        start_time: info.start_time,
+    })
+}
+
+fn resolve_target_instance(
+    registry: &Registry,
+    explicit: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Option<Entity>> {
+    if let Some(id_or_name) = explicit {
+        return match registry.get(id_or_name)? {
+            Some(entity) => Ok(Some(entity)),
+            None => {
+                eprintln!("Browser instance not found: {id_or_name}");
+                std::process::exit(EXIT_UNAVAILABLE);
+            }
+        };
+    }
+
+    if let Ok(value) = std::env::var(EntityKind::Browser.env_var()) {
+        if !value.trim().is_empty() {
+            return match registry.get(value.trim())? {
+                Some(entity) => Ok(Some(entity)),
+                None => {
+                    eprintln!(
+                        "{} points to a missing browser instance: {}",
+                        EntityKind::Browser.env_var(),
+                        value.trim()
+                    );
+                    std::process::exit(EXIT_UNAVAILABLE);
+                }
+            };
+        }
+    }
+
+    Ok(registry.resolve_default(std::process::id(), profile)?)
+}
+
+fn entity_json(entity: &Entity) -> Value {
+    let mut value = serde_json::to_value(entity).expect("entity serializes");
+    if let Value::Object(ref mut map) = value {
+        map.insert(
+            "current_url".to_string(),
+            Value::String("about:blank".to_string()),
+        );
+        map.insert(
+            "loaded_state".to_string(),
+            Value::String("lifecycle-ready".to_string()),
+        );
+        map.insert("cookies_count".to_string(), Value::Number(0.into()));
+    }
+    value
+}
+
+fn display_entity_name(entity: &Entity) -> &str {
+    entity.name.as_deref().unwrap_or(&entity.id)
+}
+
+fn print_shell_banner(entity: &Entity) {
+    let idle = if entity.idle_timeout_seconds == 0 {
+        "disabled".to_string()
+    } else {
+        format!("{}s", entity.idle_timeout_seconds)
+    };
+    println!(
+        "Active ah browser instance: {} (profile: {}, idle: {})",
+        display_entity_name(entity),
+        entity.profile,
+        idle
+    );
+}
+
+fn spawn_instance_shell(entity: &Entity) -> Result<i32> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let status = Command::new(&shell)
+        .arg("-i")
+        .env(EntityKind::Browser.env_var(), &entity.id)
+        .status()
+        .with_context(|| format!("spawning interactive shell {shell}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn kill_one(registry: &Registry, target: &str) -> Result<()> {
+    let entity = match registry.get(target)? {
+        Some(entity) => entity,
+        None => {
+            eprintln!("Warning: browser instance not found or already reaped: {target}");
+            return Ok(());
+        }
+    };
+
+    let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&entity.profile))
+        .with_context(|| format!("resolving browser profile '{}'", entity.profile))?;
+    let lock_path = profile_dir.join(PROFILE_LOCK_FILE);
+
+    let _ = registry.remove(&entity.id)?;
+    terminate_process(entity.pid);
+    remove_lock_if_matches(&lock_path, &entity.id);
+    Ok(())
+}
+
+fn terminate_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let mut system = System::new();
+        let target = Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::everything(),
+        );
+        if let Some(process) = system.process(target) {
+            let _ = process.kill();
+        }
+    }
+}
+
+async fn check_electron_launch(canary_mode: DoctorCanaryMode) -> DoctorCheck {
+    if canary_mode.is_local() {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                return DoctorCheck::fail("electron_launcher", err.to_string());
+            }
+        };
+        return match Command::new(exe)
+            .args(["browser", "internal-electron-probe"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => DoctorCheck::pass(
+                "electron_launcher",
+                "local test probe launched successfully",
+            ),
+            Ok(status) => DoctorCheck::fail(
+                "electron_launcher",
+                format!("local test probe exited with {status}"),
+            ),
+            Err(err) => DoctorCheck::fail("electron_launcher", err.to_string()),
+        };
+    }
+
+    match ah_core::nodejs_interpreter::find_electron_for_automation() {
+        Ok(config) => DoctorCheck::pass(
+            "electron_launcher",
+            format!("resolved Electron at {}", config.binary_path.display()),
+        ),
+        Err(err) => DoctorCheck::fail("electron_launcher", err.to_string()),
+    }
+}
+
+async fn check_profile_canary(
+    profile_root: &Path,
+    timeout_secs: u64,
+    canary_mode: DoctorCanaryMode,
+) -> DoctorCheck {
+    if canary_mode.is_local() {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => return DoctorCheck::fail("profile_bound_canary", err.to_string()),
+        };
+        return match Command::new(exe)
+            .arg("browser")
+            .arg("internal-canary-probe")
+            .arg("--profile-root")
+            .arg(profile_root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => DoctorCheck::pass(
+                "profile_bound_canary",
+                "local test canary opened the Chromium profile directory",
+            ),
+            Ok(status) => DoctorCheck::fail(
+                "profile_bound_canary",
+                format!("local test canary exited with {status}"),
+            ),
+            Err(err) => DoctorCheck::fail("profile_bound_canary", err.to_string()),
+        };
+    }
+
+    match run_electron_session_open_canary(profile_root, Duration::from_secs(timeout_secs)).await {
+        Ok(instance_id) => DoctorCheck::pass(
+            "profile_bound_canary",
+            format!("Electron sessionOpen canary returned {instance_id}"),
+        ),
+        Err(err) => DoctorCheck::fail("profile_bound_canary", err.to_string()),
+    }
+}
+
+async fn run_electron_session_open_canary(
+    profile_root: &Path,
+    timeout: Duration,
+) -> Result<String> {
+    let electron_config = ah_core::nodejs_interpreter::find_electron_for_automation()
+        .context("finding Electron automation host")?;
+    let display_session = crate::display_session::DisplaySession::ensure()
+        .context("ensuring display session for Electron")?;
+    let mut client = crate::cloud_coding::ElectronRpcClient::spawn(
+        &electron_config,
+        profile_root,
+        &display_session,
+    )?;
+    client.wait_for_ready(Duration::from_secs(30))?;
+    let result = client.call_session_open(
+        profile_root,
+        json!({
+            "headless": true,
+            "startUrl": "data:text/html,<title>ah-browser-doctor</title><body>ok</body>",
+            "timeout": timeout.as_millis() as u64,
+            "width": 800,
+            "height": 600,
+        }),
+        timeout,
+    );
+    let shutdown_result = client.shutdown();
+    match (result, shutdown_result) {
+        (Ok(instance_id), Ok(())) => Ok(instance_id),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+    }
+}
+
+async fn check_service_entrypoint(service: &str, timeout_secs: u64) -> DoctorCheck {
+    let url = match service_entry_url(service) {
+        Ok(url) => url,
+        Err(err) => return DoctorCheck::fail("service_entrypoint", err.to_string()),
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(5)))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => return DoctorCheck::fail("service_entrypoint", err.to_string()),
+    };
+
+    let head = client.head(&url).send().await;
+    let response = match head {
+        Ok(response) => response,
+        Err(_) => match client.get(&url).send().await {
+            Ok(response) => response,
+            Err(err) => return DoctorCheck::fail("service_entrypoint", err.to_string()),
+        },
+    };
+
+    if response.status().is_success() || response.status().is_redirection() {
+        DoctorCheck::pass(
+            "service_entrypoint",
+            format!("{} returned {}", url, response.status()),
+        )
+    } else {
+        DoctorCheck::fail(
+            "service_entrypoint",
+            format!("{} returned {}", url, response.status()),
+        )
+    }
+}
+
+fn service_entry_url(service: &str) -> Result<String> {
+    let lowered = service.to_ascii_lowercase();
+    let url = match lowered.as_str() {
+        "chatgpt" | "codex" => "https://chatgpt.com".to_string(),
+        "claude" => "https://claude.ai".to_string(),
+        "gemini" => "https://gemini.google.com".to_string(),
+        "grok" => "https://grok.com".to_string(),
+        raw if raw.starts_with("http://") || raw.starts_with("https://") => raw.to_string(),
+        _ => bail!("unknown browser service: {service}"),
+    };
+    Ok(url)
+}
+
+fn print_doctor_report(report: &BrowserDoctorReport) {
+    println!("Browser doctor: {}", report.profile);
+    if let Some(instance_id) = &report.instance_id {
+        println!("Instance: {}", instance_id);
+    }
+    for check in &report.checks {
+        let marker = match check.status {
+            DoctorCheckStatus::Pass => "PASS",
+            DoctorCheckStatus::Fail => "FAIL",
+            DoctorCheckStatus::Skipped => "SKIP",
+        };
+        println!("  {:<5} {:<24} {}", marker, check.name, check.message);
+    }
+}
+
+pub async fn collect_doctor_health_for_profiles() -> BrowserDoctorHealth {
+    let profiles = match profiles_with_sites() {
+        Ok(profiles) => profiles,
+        Err(err) => {
+            return BrowserDoctorHealth {
+                profiles: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let mut reports = Vec::new();
+    let canary_mode = DoctorCanaryMode::from_env();
+    for profile in profiles {
+        let args = DoctorArgs {
+            profile: Some(profile.name),
+            instance: None,
+            new: false,
+            service: None,
+            timeout: 60,
+            json: true,
+        };
+        match args.run_report_with_canary_mode(canary_mode).await {
+            Ok(report) => reports.push(report),
+            Err(err) => reports.push(BrowserDoctorReport {
+                profile: profile.path.display().to_string(),
+                profile_path: profile.path.display().to_string(),
+                instance_id: None,
+                ok: false,
+                checks: vec![DoctorCheck::fail("browser_doctor", err.to_string())],
+            }),
+        }
+    }
+
+    BrowserDoctorHealth {
+        profiles: reports,
+        error: None,
+    }
+}
+
+fn profiles_with_sites() -> Result<Vec<agent_browser_profiles::DiscoveredProfile>> {
+    let base_dir = agent_browser_profiles::resolve_base_dir()?;
+    if !base_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut profiles = Vec::new();
+    for entry in fs::read_dir(&base_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Ok(profile) = agent_browser_profiles::load_profile(entry.path()) {
+            if !profile.metadata.login_expectations.is_empty() {
+                profiles.push(profile);
+            }
+        }
+    }
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(profiles)
+}
+
+pub fn format_doctor_health_human(health: &BrowserDoctorHealth) -> String {
+    let mut out = String::new();
+    out.push_str("\nBrowser Automation Doctor\n");
+    if let Some(error) = &health.error {
+        out.push_str(&format!("  Error: {error}\n"));
+        return out;
+    }
+    if health.profiles.is_empty() {
+        out.push_str("  No browser profiles with metadata sites found.\n");
+        return out;
+    }
+
+    for report in &health.profiles {
+        let status = if report.ok { "PASS" } else { "FAIL" };
+        out.push_str(&format!("  {} {}\n", status, report.profile));
+        for check in &report.checks {
+            out.push_str(&format!("    {:?}: {}\n", check.status, check.name));
+        }
+    }
+    out
+}

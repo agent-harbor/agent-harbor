@@ -437,6 +437,7 @@ mod tests {
             requests_remaining: Some(remaining),
             reset_at: None,
             usage_percent: None,
+            ..RateLimitInfo::default()
         });
         account
     }

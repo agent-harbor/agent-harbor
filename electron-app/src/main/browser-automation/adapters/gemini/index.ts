@@ -45,6 +45,7 @@ import {
   type ChatSummary,
   type LoginStatus,
   type DeepResearchOptions,
+  type UsageRecord,
 } from '../types.js';
 import {
   geminiSelectors,
@@ -56,6 +57,7 @@ import {
   geminiWorkspaceSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { getGeminiUsageInfo } from './usage.js';
 
 /**
  * Gemini quality mode type.
@@ -251,6 +253,16 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   // ============================================================================
   // Authentication (M-Gemini-0)
   // ============================================================================
+
+  /**
+   * Collect Gemini usage-limit telemetry through the authenticated quota fetch.
+   *
+   * @param frame - The Playwright Frame containing the Gemini UI
+   * @returns Usage telemetry for the current authenticated account
+   */
+  async getUsageInfo(frame: Frame): Promise<UsageRecord> {
+    return getGeminiUsageInfo(frame);
+  }
 
   /**
    * Verify the login status for Gemini.
@@ -1222,3 +1234,4 @@ export {
   geminiWorkspaceSelectors,
   geminiFeatureSelectors,
 } from './selectors.js';
+export { getGeminiUsageInfo, parseGeminiQuotaPayload } from './usage.js';

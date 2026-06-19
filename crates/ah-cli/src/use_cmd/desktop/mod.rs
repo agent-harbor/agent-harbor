@@ -34,6 +34,8 @@ pub struct DesktopArgs {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum DesktopCommands {
+    /// Manage long-lived desktop automation sessions
+    Session(session::SessionArgs),
     /// Check desktop automation prerequisites and report capabilities
     Doctor(doctor::DoctorArgs),
     /// Query the accessibility tree via Appium WebDriver
@@ -102,8 +104,7 @@ pub enum DesktopCommands {
     ProfileLogin(browser_profile::ProfileLoginArgs),
     /// Run as an MCP stdio server for desktop automation tools
     McpServer(mcp_server::McpServerArgs),
-    /// Per-session metadata management (Computer-Use M10):
-    /// `bind` attaches platform / fingerprint metadata to a session;
-    /// `show` prints stored metadata.
-    Session(session::SessionArgs),
+    /// Hidden lifecycle host process used by `session new`.
+    #[command(name = "internal-session-host", hide = true)]
+    InternalSessionHost(session::InternalSessionHostArgs),
 }

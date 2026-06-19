@@ -18,7 +18,6 @@ use tracing::{debug, warn};
 pub(crate) struct QueryConfig {
     pub timeout_secs: u64,
     pub stream: bool,
-    pub browser_executable: Option<std::path::PathBuf>,
     pub deep_research: bool,
 }
 
@@ -119,7 +118,6 @@ async fn query_single(
                     &profile_path,
                     config.timeout_secs,
                     config.stream,
-                    config.browser_executable.as_deref(),
                     config.deep_research,
                     &display_session,
                 )

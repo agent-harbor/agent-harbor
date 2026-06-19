@@ -22,7 +22,7 @@ pub mod types;
 pub mod validation;
 
 /// Re-export key types for convenience
-pub use config::{CredentialsConfig, SelectionStrategy};
+pub use config::{CredentialsConfig, SelectionStrategy, UsageRefreshConfig};
 pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
     encrypt_credential_data, generate_salt, rotate_account_key,
@@ -38,7 +38,8 @@ pub use selection::{
     AccountAssignment, AccountCandidate, PolicyWeights, score_account, select_assignments,
 };
 pub use types::{
-    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult,
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
+    UsageRecord, VerifyResult,
 };
 
 /// Test utilities for logging and fixtures

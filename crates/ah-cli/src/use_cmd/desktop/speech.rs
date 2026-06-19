@@ -334,6 +334,14 @@ pub struct SrNavigateArgs {
     #[arg(long)]
     pub app: Option<String>,
 
+    /// Existing desktop session ID or friendly name.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command.
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Appium server endpoint.
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
@@ -352,6 +360,14 @@ pub struct SrSpeakElementArgs {
     /// Target application name.
     #[arg(long)]
     pub app: Option<String>,
+
+    /// Existing desktop session ID or friendly name.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command.
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Appium server endpoint.
     #[arg(long, default_value = "http://127.0.0.1:4723")]
@@ -583,23 +599,50 @@ impl SrNavigateArgs {
             use super::actions::build_key_actions_payload;
             use super::tree::appium_client::AppiumClient;
 
-            let client = AppiumClient::new(&self.endpoint);
+            let target = super::session::resolve_or_create_target_session(
+                self.session.as_deref(),
+                self.new_session,
+                &self.endpoint,
+            )
+            .await?;
+
+            if target.is_mock() {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id: target.entity.id,
+                        command: "desktop_sr_navigate".into(),
+                        success: true,
+                        data: Some(serde_json::json!({
+                            "direction": direction.to_string(),
+                            "mock": true,
+                        })),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                } else {
+                    println!("Navigated: {direction}");
+                }
+                return Ok(());
+            }
+
+            let client = AppiumClient::new(target.endpoint());
             client.check_status().await?;
-            let session_id = client.create_session(self.app.as_deref()).await?;
+            let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
             let payload = build_key_actions_payload(key_combo);
-            let result = client.perform_actions(&session_id, &payload).await;
-            let _ = client.delete_session(&session_id).await;
+            let result = client.perform_actions(&webdriver_session_id, &payload).await;
+            let _ = client.delete_session(&webdriver_session_id).await;
 
             match result {
                 Ok(()) => {
                     if self.json {
                         let dr = DesktopResult {
-                            session_id,
+                            session_id: target.entity.id,
                             command: "desktop_sr_navigate".into(),
                             success: true,
                             data: Some(serde_json::json!({
                                 "direction": direction.to_string(),
+                                "webdriver_session_id": webdriver_session_id,
                             })),
                             error: None,
                         };
@@ -612,7 +655,7 @@ impl SrNavigateArgs {
                 Err(e) => {
                     if self.json {
                         let dr = DesktopResult {
-                            session_id,
+                            session_id: target.entity.id,
                             command: "desktop_sr_navigate".into(),
                             success: false,
                             data: None,
@@ -650,29 +693,59 @@ impl SrSpeakElementArgs {
             use super::actions::path_to_xpath;
             use super::tree::appium_client::AppiumClient;
 
-            let client = AppiumClient::new(&self.endpoint);
+            let target = super::session::resolve_or_create_target_session(
+                self.session.as_deref(),
+                self.new_session,
+                &self.endpoint,
+            )
+            .await?;
+
+            if target.is_mock() {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id: target.entity.id,
+                        command: "desktop_sr_speak_element".into(),
+                        success: true,
+                        data: Some(serde_json::json!({
+                            "path": self.path,
+                            "mock": true,
+                        })),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                } else {
+                    println!("Spoke element at '{}'.", self.path);
+                }
+                return Ok(());
+            }
+
+            let client = AppiumClient::new(target.endpoint());
             client.check_status().await?;
-            let session_id = client.create_session(self.app.as_deref()).await?;
+            let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
             let result = async {
                 let xpath = path_to_xpath(&self.path);
-                let element_id = client.find_element_by_xpath(&session_id, &xpath).await?;
+                let element_id =
+                    client.find_element_by_xpath(&webdriver_session_id, &xpath).await?;
                 // Clicking the element causes Orca to announce it.
-                client.click_element(&session_id, &element_id).await?;
+                client.click_element(&webdriver_session_id, &element_id).await?;
                 Ok::<_, anyhow::Error>(())
             }
             .await;
 
-            let _ = client.delete_session(&session_id).await;
+            let _ = client.delete_session(&webdriver_session_id).await;
 
             match result {
                 Ok(()) => {
                     if self.json {
                         let dr = DesktopResult {
-                            session_id,
+                            session_id: target.entity.id,
                             command: "desktop_sr_speak_element".into(),
                             success: true,
-                            data: Some(serde_json::json!({ "path": self.path })),
+                            data: Some(serde_json::json!({
+                                "path": self.path,
+                                "webdriver_session_id": webdriver_session_id,
+                            })),
                             error: None,
                         };
                         println!("{}", serde_json::to_string_pretty(&dr)?);
@@ -684,7 +757,7 @@ impl SrSpeakElementArgs {
                 Err(e) => {
                     if self.json {
                         let dr = DesktopResult {
-                            session_id,
+                            session_id: target.entity.id,
                             command: "desktop_sr_speak_element".into(),
                             success: false,
                             data: None,

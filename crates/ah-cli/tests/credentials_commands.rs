@@ -16,7 +16,7 @@
 
 use ah_credentials::{
     config::CredentialsConfig,
-    storage::save_registry,
+    storage::{load_registry, save_registry, write_account_credentials},
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware},
 };
 use assert_cmd::prelude::*;
@@ -60,6 +60,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         storage_path: Some(home.path().join("credentials")),
         default_accounts: Default::default(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
@@ -1145,6 +1146,131 @@ fn verify_updates_status_and_timestamp() -> Result<(), Box<dyn std::error::Error
         report_log_on_failure(&log_path);
         panic!("Verify should report active status, got:\n{}", json);
     }
+
+    Ok(())
+}
+
+#[test]
+fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let cfg = config_for(&home);
+    let mut registry = AccountRegistry::new();
+    let mut account = Account::new("claude-main".to_string(), AgentSoftware::Claude);
+    account.browser_profile = Some("claude-work-profile".to_string());
+    registry.add_account(account.clone());
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        save_registry(&cfg, &registry).await.unwrap();
+        write_account_credentials(
+            &cfg,
+            &account,
+            &serde_json::json!({"session": "ok"}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+
+    let fixture_path = home.path().join("usage-records.json");
+    std::fs::write(
+        &fixture_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "claude-main": {
+                "messages_used": 12,
+                "messages_limit": 45,
+                "window_seconds": 18_000,
+                "window_reset_at": "2026-06-19T12:00:00Z",
+                "observed_at": "2026-06-19T07:00:00Z",
+                "model_breakdown": [{
+                    "model": "session",
+                    "messages_used": 12,
+                    "messages_limit": 45,
+                    "window_seconds": 18_000,
+                    "window_reset_at": "2026-06-19T12:00:00Z"
+                }],
+                "provider": "claude",
+                "tier": "pro",
+                "metadata": {"source_kind": "fixture"}
+            }
+        }))?,
+    )?;
+
+    let mut refresh = ah_bin();
+    refresh.env("AH_HOME", home.path()).args([
+        "credentials",
+        "refresh-usage",
+        "claude-main",
+        "--fixture-json",
+        fixture_path.to_str().expect("fixture path"),
+        "--json",
+    ]);
+    let refresh_output = refresh.output()?;
+    let mut refresh_log = Vec::new();
+    refresh_log.extend_from_slice(&refresh_output.stdout);
+    refresh_log.extend_from_slice(&refresh_output.stderr);
+    let refresh_log_path = write_test_log("e2e_credentials_usage_refresh", &refresh_log);
+    if !refresh_output.status.success() {
+        report_log_on_failure(&refresh_log_path);
+        panic!(
+            "usage refresh should pass, status={:?}\nstdout:\n{}\nstderr:\n{}",
+            refresh_output.status,
+            String::from_utf8_lossy(&refresh_output.stdout),
+            String::from_utf8_lossy(&refresh_output.stderr)
+        );
+    }
+
+    let refresh_payload: serde_json::Value = serde_json::from_slice(&refresh_output.stdout)?;
+    assert_eq!(
+        refresh_payload["accounts"][0]["browser_profile"].as_str(),
+        Some("claude-work-profile"),
+        "refresh must use the account's explicit browser profile binding, not assume \
+         account name equals profile name: {refresh_payload}"
+    );
+
+    rt.block_on(async {
+        let stored = load_registry(&cfg).await.expect("load refreshed registry");
+        let refreshed =
+            stored.find_account("claude-main").expect("refreshed account should persist");
+        assert_eq!(
+            refreshed.browser_profile.as_deref(),
+            Some("claude-work-profile"),
+            "usage refresh should not discard the profile binding"
+        );
+    });
+
+    let mut verify = ah_bin();
+    verify
+        .env("AH_HOME", home.path())
+        .args(["credentials", "verify", "claude-main", "--json"]);
+    let verify_output = verify.output()?;
+    let mut verify_log = Vec::new();
+    verify_log.extend_from_slice(&verify_output.stdout);
+    verify_log.extend_from_slice(&verify_output.stderr);
+    let verify_log_path = write_test_log("e2e_credentials_verify_latest_usage", &verify_log);
+    if !verify_output.status.success() {
+        report_log_on_failure(&verify_log_path);
+        panic!(
+            "verify should pass, status={:?}\nstdout:\n{}\nstderr:\n{}",
+            verify_output.status,
+            String::from_utf8_lossy(&verify_output.stdout),
+            String::from_utf8_lossy(&verify_output.stderr)
+        );
+    }
+
+    let payload: serde_json::Value = serde_json::from_slice(&verify_output.stdout)?;
+    let usage = payload.get("usage").expect("usage field");
+    assert_eq!(usage["messages_used"].as_u64(), Some(12), "{payload}");
+    assert_eq!(usage["messages_limit"].as_u64(), Some(45), "{payload}");
+    assert_eq!(usage["window_seconds"].as_u64(), Some(18_000), "{payload}");
+    assert_eq!(
+        usage["observed_at"].as_str(),
+        Some("2026-06-19T07:00:00+00:00"),
+        "{payload}"
+    );
+    assert_eq!(usage["requests_remaining"].as_u64(), Some(33), "{payload}");
+    assert_eq!(usage["usage_percent"].as_u64(), Some(26), "{payload}");
 
     Ok(())
 }

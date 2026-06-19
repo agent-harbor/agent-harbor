@@ -56,6 +56,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         storage_path: Some(home.path().join("credentials")),
         default_accounts: Default::default(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: SelectionStrategy::Default,
         proxy_auto_switch: false,
@@ -69,6 +70,7 @@ fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> Credenti
         storage_path: Some(home.path().join("credentials")),
         default_accounts: Default::default(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: strategy,
         proxy_auto_switch: false,
@@ -80,6 +82,15 @@ fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> Credenti
 /// Get the path to the ah binary for testing.
 fn ah_bin() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("ah"))
+}
+
+fn ah_health_bin(home: &TempDir) -> Command {
+    let mut cmd = ah_bin();
+    let browser_profiles_dir = home.path().join("browser-profiles");
+    std::fs::create_dir_all(&browser_profiles_dir).expect("create isolated browser profile dir");
+    cmd.env("AH_HOME", home.path())
+        .env("AGENT_BROWSER_PROFILES_DIR", browser_profiles_dir);
+    cmd
 }
 
 // =============================================================================
@@ -210,8 +221,8 @@ fn agent_start_selects_correct_account_by_name() -> Result<(), Box<dyn std::erro
 fn health_includes_credentials_section() {
     let home = TempDir::new().unwrap();
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -247,8 +258,8 @@ fn health_shows_account_counts_per_agent() -> Result<(), Box<dyn std::error::Err
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -291,8 +302,8 @@ fn health_shows_per_account_status() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -332,8 +343,8 @@ fn health_generates_recommendations_for_expired() -> Result<(), Box<dyn std::err
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -373,8 +384,8 @@ fn health_json_includes_credentials() -> Result<(), Box<dyn std::error::Error>> 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--json",
         "--skip-fs",
@@ -433,8 +444,8 @@ fn health_recommends_setting_default_for_multiple_accounts()
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
-    let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
+    let mut cmd = ah_health_bin(&home);
+    cmd.args([
         "health",
         "--skip-fs",
         "--supported-agents=none",
@@ -730,6 +741,7 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
             requests_remaining: Some(100),
             reset_at: None,
             usage_percent: Some(90),
+            ..RateLimitInfo::default()
         });
 
         let mut high_quota = Account::new("high-quota".to_string(), AgentSoftware::Codex);
@@ -738,6 +750,7 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
             requests_remaining: Some(900),
             reset_at: None,
             usage_percent: Some(10),
+            ..RateLimitInfo::default()
         });
 
         let mut mid_quota = Account::new("mid-quota".to_string(), AgentSoftware::Codex);
@@ -746,6 +759,7 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
             requests_remaining: Some(500),
             reset_at: None,
             usage_percent: Some(50),
+            ..RateLimitInfo::default()
         });
 
         let accounts = vec![low_quota, high_quota, mid_quota];
@@ -794,6 +808,7 @@ fn highest_limit_tie_breaks_by_lru() -> Result<(), Box<dyn std::error::Error>> {
             requests_remaining: Some(500),
             reset_at: None,
             usage_percent: None,
+            ..RateLimitInfo::default()
         });
         recently_used.last_used = Utc::now();
         recently_used.created = recently_used.last_used - chrono::Duration::hours(1);
@@ -804,6 +819,7 @@ fn highest_limit_tie_breaks_by_lru() -> Result<(), Box<dyn std::error::Error>> {
             requests_remaining: Some(500), // Same quota
             reset_at: None,
             usage_percent: None,
+            ..RateLimitInfo::default()
         });
         older_used.last_used = Utc::now() - chrono::Duration::days(1);
         older_used.created = older_used.last_used - chrono::Duration::hours(1);

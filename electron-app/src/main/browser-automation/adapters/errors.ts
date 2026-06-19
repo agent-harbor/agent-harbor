@@ -29,6 +29,8 @@ export type ChatErrorCode =
   | 'RateLimited'
   /** A required DOM element was not found */
   | 'ElementNotFound'
+  /** Provider usage DOM/API shape drifted from the expected usage collector contract */
+  | 'USAGE_DOM_DRIFT'
   /** An operation timed out */
   | 'Timeout'
   /** Page navigation failed */
@@ -159,6 +161,26 @@ export class ChatError extends Error {
       ? `Element not found: ${description} (${selector})`
       : `Element not found: ${selector}`;
     return new ChatError('ElementNotFound', message, { selector, description });
+  }
+
+  /**
+   * Create an error for provider usage page/API drift.
+   *
+   * The usage collector must never silently return zero when the provider stops
+   * exposing the expected data shape; callers depend on this typed failure to
+   * avoid making account-selection decisions from fabricated limits.
+   *
+   * @param provider - Provider identifier
+   * @param message - Human-readable drift description
+   * @param details - Optional additional details for debugging
+   * @returns A ChatError with code 'USAGE_DOM_DRIFT'
+   */
+  static usageDomDrift(
+    provider: string,
+    message: string,
+    details?: Record<string, unknown>,
+  ): ChatError {
+    return new ChatError('USAGE_DOM_DRIFT', message, { provider, ...details });
   }
 
   /**

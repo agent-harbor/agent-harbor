@@ -30,6 +30,14 @@ pub struct DoActionArgs {
     #[arg(long)]
     pub app: Option<String>,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
@@ -49,6 +57,14 @@ pub struct FocusArgs {
     #[arg(long)]
     pub app: Option<String>,
 
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
+
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
@@ -67,6 +83,14 @@ pub struct TypeArgs {
     /// Target application name
     #[arg(long)]
     pub app: Option<String>,
+
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Output in JSON format
     #[arg(long)]
@@ -94,6 +118,14 @@ pub struct KeyArgs {
     /// Target application name
     #[arg(long)]
     pub app: Option<String>,
+
+    /// Existing desktop session ID or friendly name
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Create a fresh desktop lifecycle session before running the command
+    #[arg(long = "new")]
+    pub new_session: bool,
 
     /// Output in JSON format
     #[arg(long)]
@@ -399,33 +431,45 @@ impl DoActionArgs {
         use super::tree::appium_client::AppiumClient;
         use ah_domain_types::desktop_protocol::DesktopResult;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
         let result = async {
             // Find the element by path using XPath
             let xpath = path_to_xpath(&self.path);
-            let element_id = client.find_element_by_xpath(&session_id, &xpath).await?;
+            let element_id = client.find_element_by_xpath(&webdriver_session_id, &xpath).await?;
 
             // Perform the action
             match self.action.to_lowercase().as_str() {
                 "click" => {
-                    client.click_element(&session_id, &element_id).await?;
+                    client.click_element(&webdriver_session_id, &element_id).await?;
                 }
                 "set_value" | "setvalue" | "set-value" => {
                     let value = self
                         .value
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("set_value action requires --value"))?;
-                    client.send_keys_to_element(&session_id, &element_id, value).await?;
+                    client.send_keys_to_element(&webdriver_session_id, &element_id, value).await?;
                 }
                 action => {
                     // Try a generic click for activate, select, etc.
                     // Many AT-SPI actions map to click in WebDriver.
-                    client.click_element(&session_id, &element_id).await.map_err(|e| {
-                        anyhow::anyhow!("Action '{}' failed (attempted via click): {}", action, e)
-                    })?;
+                    client.click_element(&webdriver_session_id, &element_id).await.map_err(
+                        |e| {
+                            anyhow::anyhow!(
+                                "Action '{}' failed (attempted via click): {}",
+                                action,
+                                e
+                            )
+                        },
+                    )?;
                 }
             }
 
@@ -433,13 +477,13 @@ impl DoActionArgs {
         }
         .await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_do_action".into(),
                         success: true,
                         data: Some(serde_json::json!({
@@ -457,7 +501,7 @@ impl DoActionArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_do_action".into(),
                         success: false,
                         data: None,
@@ -499,26 +543,32 @@ impl FocusArgs {
         use super::tree::appium_client::AppiumClient;
         use ah_domain_types::desktop_protocol::DesktopResult;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
         let result = async {
             let xpath = path_to_xpath(&self.path);
-            let element_id = client.find_element_by_xpath(&session_id, &xpath).await?;
+            let element_id = client.find_element_by_xpath(&webdriver_session_id, &xpath).await?;
             // WebDriver focuses an element on click
-            client.click_element(&session_id, &element_id).await?;
+            client.click_element(&webdriver_session_id, &element_id).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_focus".into(),
                         success: true,
                         data: Some(serde_json::json!({ "path": self.path })),
@@ -533,7 +583,7 @@ impl FocusArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_focus".into(),
                         success: false,
                         data: None,
@@ -575,19 +625,25 @@ impl TypeArgs {
         use super::tree::appium_client::AppiumClient;
         use ah_domain_types::desktop_protocol::DesktopResult;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
-        let result = client.send_keys(&session_id, &self.text).await;
+        let result = client.send_keys(&webdriver_session_id, &self.text).await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_type".into(),
                         success: true,
                         data: Some(serde_json::json!({
@@ -604,7 +660,7 @@ impl TypeArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_type".into(),
                         success: false,
                         data: None,
@@ -646,20 +702,26 @@ impl KeyArgs {
         use super::tree::appium_client::AppiumClient;
         use ah_domain_types::desktop_protocol::DesktopResult;
 
-        let client = AppiumClient::new(&self.endpoint);
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+        )
+        .await?;
+        let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
-        let session_id = client.create_session(self.app.as_deref()).await?;
+        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
 
         let payload = build_key_actions_payload(&self.key);
-        let result = client.perform_actions(&session_id, &payload).await;
+        let result = client.perform_actions(&webdriver_session_id, &payload).await;
 
-        let _ = client.delete_session(&session_id).await;
+        let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
             Ok(()) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_key".into(),
                         success: true,
                         data: Some(serde_json::json!({ "key": self.key })),
@@ -674,7 +736,7 @@ impl KeyArgs {
             Err(e) => {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id,
+                        session_id: target.entity.id.clone(),
                         command: "desktop_key".into(),
                         success: false,
                         data: None,

@@ -44,6 +44,32 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AH_AGENT_START_WITH_DESKTOP_PROBE").is_some() {
+        if let Some(Commands::Agent { subcommand }) = &cli.command {
+            if let AgentCommands::Start(args) = subcommand.as_ref() {
+                if args.with_desktop.is_some() {
+                    let session_name = args.with_desktop.as_deref().filter(|s| *s != "auto");
+                    let lifecycle =
+                        ah_cli::use_cmd::desktop::lifecycle::DesktopSessionLifecycle::new_agent_owned(
+                            session_name,
+                        )?;
+                    {
+                        use std::io::Write as _;
+                        let mut stdout = std::io::stdout();
+                        writeln!(stdout, "{}", lifecycle.session_id())?;
+                    }
+                    let hold_ms = std::env::var("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS")
+                        .ok()
+                        .and_then(|raw| raw.parse::<u64>().ok())
+                        .unwrap_or(1000);
+                    tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
     let cli_overrides = cli.to_json_overrides();
@@ -67,6 +93,8 @@ async fn main() -> Result<()> {
         Some(Commands::Plan(_)) => true,
         // browser-profiles reads cookie databases which produces debug output
         Some(Commands::BrowserProfiles(_)) => true,
+        // browser automation lifecycle/doctor checks may launch Electron.
+        Some(Commands::Browser(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
@@ -323,6 +351,7 @@ async fn main() -> Result<()> {
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
+        Some(Commands::Browser(args)) => args.run().await,
         Some(Commands::Daemon(args)) => args.run().await,
         Some(Commands::Webui(args)) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
@@ -400,6 +429,9 @@ async fn main() -> Result<()> {
             ah_cli::workspace_cmd::run(args, &cwd).await
         }
         Some(Commands::Desktop(ref desktop_args)) => match desktop_args.subcommand {
+            ah_cli::use_cmd::desktop::DesktopCommands::Session(ref args) => {
+                args.clone().run().await
+            }
             ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
                 doctor_args.clone().run().await
             }
@@ -474,7 +506,7 @@ async fn main() -> Result<()> {
             ah_cli::use_cmd::desktop::DesktopCommands::McpServer(ref args) => {
                 args.clone().run().await
             }
-            ah_cli::use_cmd::desktop::DesktopCommands::Session(ref args) => {
+            ah_cli::use_cmd::desktop::DesktopCommands::InternalSessionHost(ref args) => {
                 args.clone().run().await
             }
         },

@@ -389,7 +389,6 @@ impl BrowserBackendDispatcher {
                 "timeout": self.config.timeout_seconds,
                 "stream": true,
                 "model": model,
-                "browserExecutable": self.config.browser_executable,
                 "keepAlive": true,
             }
         });
@@ -1428,5 +1427,37 @@ impl BrowserBackendPool {
 impl Default for BrowserBackendPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_rpc_omits_deprecated_browser_executable() {
+        let config = BrowserBackendConfig {
+            browser_profile_path: "/tmp/profile".to_string(),
+            provider_type: "claude".to_string(),
+            browser_executable: Some("/usr/bin/chromium".to_string()),
+            timeout_seconds: 300,
+        };
+        let dispatcher = BrowserBackendDispatcher::new(config);
+
+        let request = dispatcher.build_submit_rpc("hello", &None, 7);
+        let options = request
+            .params
+            .get("options")
+            .and_then(|value| value.as_object())
+            .expect("submitResearchBrief options should be an object");
+
+        assert!(
+            !options.contains_key("browserExecutable"),
+            "deprecated browser_executable config must not be forwarded to Electron RPC"
+        );
+        assert_eq!(
+            options.get("keepAlive").and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 }
