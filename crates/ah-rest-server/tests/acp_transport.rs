@@ -57,6 +57,105 @@ async fn acp_query_api_key_is_rejected() {
     handle.abort();
 }
 
+/// Verifies UDS ACP clients cannot create sessions before authenticating when
+/// ACP inherits the REST API key/JWT policy.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_uds_rejects_session_new_before_authenticate() {
+    use common::acp::spawn_acp_server;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let socket_dir = tempfile::tempdir().expect("socket dir");
+    let socket_path = socket_dir.path().join("acp.sock");
+    let configured_socket_path = socket_path.clone();
+    let (_acp_url, handle) = spawn_acp_server(
+        |cfg| {
+            cfg.acp.uds_path = Some(configured_socket_path);
+        },
+        None,
+    )
+    .await;
+
+    for _ in 0..100 {
+        if socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        socket_path.exists(),
+        "ACP UDS socket was not created at {}",
+        socket_path.display()
+    );
+
+    let stream = ah_ipc::connect(&socket_path).await.expect("connect ACP UDS");
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = BufReader::new(reader).lines();
+
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"1.0"}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write initialize");
+    let init_line = lines
+        .next_line()
+        .await
+        .expect("read initialize response")
+        .expect("initialize response line");
+    let init_response: serde_json::Value =
+        serde_json::from_str(&init_line).expect("initialize response json");
+    assert_eq!(init_response.get("id").and_then(|v| v.as_i64()), Some(1));
+    assert!(
+        init_response.get("result").is_some(),
+        "initialize should remain available before authentication: {init_response}"
+    );
+
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({
+                    "id":2,
+                    "method":"session/new",
+                    "params":{
+                        "prompt":"unauthenticated UDS session creation attempt",
+                        "agent":"sonnet"
+                    }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write unauthenticated session/new");
+    let denied_line = lines
+        .next_line()
+        .await
+        .expect("read denied response")
+        .expect("denied response line");
+    let denied: serde_json::Value = serde_json::from_str(&denied_line).expect("denied json");
+
+    assert_eq!(denied.get("id").and_then(|v| v.as_i64()), Some(2));
+    assert!(
+        denied.get("error").is_some(),
+        "unauthenticated session/new must be denied: {denied}"
+    );
+    assert!(
+        denied.to_string().contains("authenticate must be called"),
+        "denial must identify the missing ACP authentication step: {denied}"
+    );
+    assert!(
+        denied.pointer("/result/sessionId").is_none(),
+        "denied response must not expose a session capability: {denied}"
+    );
+
+    handle.abort();
+}
+
 /// Verifies ACP rate limiting rejects connections exceeding limit.
 #[tokio::test]
 async fn acp_rate_limit() {

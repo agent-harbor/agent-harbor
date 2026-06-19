@@ -292,6 +292,7 @@ pub async fn run_stdio(state: AcpTransportState) -> crate::acp::AcpResult<()> {
 
     let context = Arc::new(Mutex::new(AcpSessionContext {
         auth_claims: None,
+        authenticated: false,
         notifier: notifier.clone(),
         ..Default::default()
     }));
@@ -439,6 +440,7 @@ async fn handle_uds_stream(
     let notifier = Notifier::new_threaded();
     let context = Arc::new(Mutex::new(AcpSessionContext {
         auth_claims: None,
+        authenticated: false,
         notifier: notifier.clone(),
         ..Default::default()
     }));
@@ -613,6 +615,7 @@ async fn handle_socket(
     let notifier = Notifier::new_threaded();
     let context = Arc::new(Mutex::new(AcpSessionContext {
         auth_claims: claims,
+        authenticated: true,
         notifier: notifier.clone(),
         ..Default::default()
     }));
@@ -742,6 +745,7 @@ async fn route_wrapped_request(
         }
         ClientRequest::NewSessionRequest(_) => {
             require_initialized(&guard)?;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_new(state, &mut guard, driver, sender, request.raw)
@@ -750,6 +754,7 @@ async fn route_wrapped_request(
         }
         ClientRequest::LoadSessionRequest(_) => {
             require_initialized(&guard)?;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_load(state, &mut guard, request.raw)
@@ -758,6 +763,7 @@ async fn route_wrapped_request(
         }
         ClientRequest::PromptRequest(_) => {
             require_initialized(&guard)?;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_prompt(state, &mut guard, driver, sender, request.raw)
@@ -765,58 +771,64 @@ async fn route_wrapped_request(
                 .map_err(server_error_to_rpc)
         }
         ClientRequest::SetSessionModeRequest(_) => Err(Error::method_not_found()),
-        ClientRequest::ExtMethodRequest(ext) => match ext.method.as_ref() {
-            "session/list" => handle_session_list(state, request.raw, &guard)
-                .await
-                .map_err(server_error_to_rpc),
-            "session/cancel" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_session_cancel(state, &mut guard, driver, sender, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
+        ClientRequest::ExtMethodRequest(ext) => {
+            let method = ext.method.as_ref();
+            if method != "ping" {
+                require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             }
-            "session/pause" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_session_pause(state, &mut guard, driver, sender, request.raw)
+            match method {
+                "session/list" => handle_session_list(state, request.raw, &guard)
                     .await
-                    .map_err(server_error_to_rpc)
+                    .map_err(server_error_to_rpc),
+                "session/cancel" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_session_cancel(state, &mut guard, driver, sender, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "session/pause" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_session_pause(state, &mut guard, driver, sender, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "session/resume" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_session_resume(state, &mut guard, driver, sender, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ah/terminal/follow" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_terminal_follow(state, &mut guard, driver, sender, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ah/terminal/write" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_terminal_write(state, &mut guard, driver, sender, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ah/terminal/detach" => {
+                    drop(guard);
+                    let notifier = {
+                        let g = ctx.lock().await;
+                        g.notifier.clone()
+                    };
+                    handle_terminal_detach(driver, sender, request.raw, &notifier)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ping" => Ok(request.raw),
+                _ => Err(Error::method_not_found()),
             }
-            "session/resume" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_session_resume(state, &mut guard, driver, sender, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ah/terminal/follow" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_terminal_follow(state, &mut guard, driver, sender, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ah/terminal/write" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_terminal_write(state, &mut guard, driver, sender, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ah/terminal/detach" => {
-                drop(guard);
-                let notifier = {
-                    let g = ctx.lock().await;
-                    g.notifier.clone()
-                };
-                handle_terminal_detach(driver, sender, request.raw, &notifier)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ping" => Ok(request.raw),
-            _ => Err(Error::method_not_found()),
-        },
+        }
         _ => Err(Error::method_not_found()),
     }
 }
@@ -832,6 +844,7 @@ async fn route_notification(
     match notification.typed {
         ClientNotification::CancelNotification(_) => {
             let mut guard = ctx.lock().await;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             handle_session_cancel(state, &mut guard, driver, sender, notification.raw)
                 .await
                 .map_err(server_error_to_rpc)?;
@@ -847,6 +860,22 @@ fn require_initialized(ctx: &AcpSessionContext) -> Result<(), Error> {
             .with_data("initialize must be called before session operations"))
     } else {
         Ok(())
+    }
+}
+
+fn require_authenticated_session(
+    state: &AcpTransportState,
+    ctx: &AcpSessionContext,
+) -> ServerResult<()> {
+    if matches!(state.config.auth_policy, AcpAuthPolicy::Anonymous)
+        || !state.auth.requires_auth()
+        || ctx.authenticated
+    {
+        Ok(())
+    } else {
+        Err(ServerError::Auth(
+            "ACP authenticate must be called before session operations".to_string(),
+        ))
     }
 }
 
@@ -890,6 +919,7 @@ async fn route_request_stdio(
         }
         ClientRequest::NewSessionRequest(_) => {
             require_initialized(&guard)?;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_new_stdio(state, &mut guard, driver, writer, request.raw)
@@ -898,6 +928,7 @@ async fn route_request_stdio(
         }
         ClientRequest::LoadSessionRequest(_) => {
             require_initialized(&guard)?;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_load_stdio(state, &mut guard, driver, writer, request.raw)
@@ -906,6 +937,7 @@ async fn route_request_stdio(
         }
         ClientRequest::PromptRequest(_) => {
             require_initialized(&guard)?;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_prompt_stdio(state, &mut guard, driver, writer, request.raw)
@@ -913,57 +945,63 @@ async fn route_request_stdio(
                 .map_err(server_error_to_rpc)
         }
         ClientRequest::SetSessionModeRequest(_) => Err(Error::method_not_found()),
-        ClientRequest::ExtMethodRequest(ext) => match ext.method.as_ref() {
-            "session/list" => handle_session_list(state, request.raw, &guard)
-                .await
-                .map_err(server_error_to_rpc),
-            "session/cancel" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_session_cancel_stdio(state, &mut guard, driver, writer, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
+        ClientRequest::ExtMethodRequest(ext) => {
+            let method = ext.method.as_ref();
+            if method != "ping" {
+                require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             }
-            "session/pause" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_session_pause_stdio(state, &mut guard, driver, writer, request.raw)
+            match method {
+                "session/list" => handle_session_list(state, request.raw, &guard)
                     .await
-                    .map_err(server_error_to_rpc)
+                    .map_err(server_error_to_rpc),
+                "session/cancel" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_session_cancel_stdio(state, &mut guard, driver, writer, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "session/pause" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_session_pause_stdio(state, &mut guard, driver, writer, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "session/resume" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_session_resume_stdio(state, &mut guard, driver, writer, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ah/terminal/follow" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_terminal_follow_stdio(state, &mut guard, driver, writer, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ah/terminal/write" => {
+                    drop(guard);
+                    let mut guard = ctx.lock().await;
+                    handle_terminal_write_stdio(state, &mut guard, driver, writer, request.raw)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                "ah/terminal/detach" => {
+                    drop(guard);
+                    let notifier = {
+                        let g = ctx.lock().await;
+                        g.notifier.clone()
+                    };
+                    handle_terminal_detach_stdio(driver, writer, request.raw, &notifier)
+                        .await
+                        .map_err(server_error_to_rpc)
+                }
+                _ => Err(Error::method_not_found()),
             }
-            "session/resume" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_session_resume_stdio(state, &mut guard, driver, writer, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ah/terminal/follow" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_terminal_follow_stdio(state, &mut guard, driver, writer, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ah/terminal/write" => {
-                drop(guard);
-                let mut guard = ctx.lock().await;
-                handle_terminal_write_stdio(state, &mut guard, driver, writer, request.raw)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            "ah/terminal/detach" => {
-                drop(guard);
-                let notifier = {
-                    let g = ctx.lock().await;
-                    g.notifier.clone()
-                };
-                handle_terminal_detach_stdio(driver, writer, request.raw, &notifier)
-                    .await
-                    .map_err(server_error_to_rpc)
-            }
-            _ => Err(Error::method_not_found()),
-        },
+        }
         _ => Err(Error::method_not_found()),
     }
 }
@@ -979,6 +1017,7 @@ async fn route_notification_stdio(
     match notification.typed {
         ClientNotification::CancelNotification(_) => {
             let mut guard = ctx.lock().await;
+            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
             handle_session_cancel_stdio(state, &mut guard, driver, writer, notification.raw)
                 .await
                 .map_err(server_error_to_rpc)?;
@@ -995,6 +1034,7 @@ struct AcpSessionContext {
     receivers: HashMap<String, Receiver<SessionEvent>>,
     pty_receivers: HashMap<String, tokio::sync::broadcast::Receiver<TaskManagerMessage>>,
     auth_claims: Option<Claims>,
+    authenticated: bool,
     /// Cached execution commands derived from recorded tool events to avoid trusting
     /// client-supplied follow commands.
     execution_commands: HashMap<String, HashMap<String, String>>,
@@ -1146,6 +1186,7 @@ async fn handle_authenticate_with_raw(
 
     let claims = authenticate(&state.auth, state.config.auth_policy, &credentials, headers)?;
     ctx.auth_claims = claims.clone();
+    ctx.authenticated = true;
 
     Ok(json!({
         "authenticated": true,
