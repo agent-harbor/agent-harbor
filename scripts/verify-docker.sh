@@ -99,38 +99,59 @@ echo "[2/3] Testing ah webui smoke test..."
 # Generate a unique container name to avoid conflicts
 CONTAINER_NAME="ah-webui-test-$$"
 
-# Start the webui server in a container with port mapping
-# The image exposes port 3000 by default
-docker run -d --rm \
-  --name "${CONTAINER_NAME}" \
-  -p 18080:3000 \
-  "${IMAGE}" webui --host 0.0.0.0 --port 3000 >/dev/null
+# Run the webui container with the given docker network args, wait for startup,
+# and curl the given URL. Echoes the resulting HTTP code on stdout; returns
+# non-zero if `docker run` itself fails (e.g. the daemon cannot program a
+# port-publish DNAT rule) or the container dies before it can serve.
+run_webui_smoke() {
+  local net_args="$1"
+  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  # shellcheck disable=SC2086 # net_args is intentionally word-split
+  if ! docker run -d --rm --name "${CONTAINER_NAME}" ${net_args} \
+    "${IMAGE}" webui --host 0.0.0.0 --port 3000 >/dev/null 2>"${CONTAINER_NAME}.runerr"; then
+    echo "      docker run failed (${net_args}):" >&2
+    sed 's/^/        /' "${CONTAINER_NAME}.runerr" >&2 || true
+    rm -f "${CONTAINER_NAME}.runerr"
+    return 2
+  fi
+  rm -f "${CONTAINER_NAME}.runerr"
+  sleep 5
+  if ! docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
+    echo "ERROR: ah webui container died unexpectedly" >&2
+    docker logs "${CONTAINER_NAME}" 2>&1 || true
+    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    return 1
+  fi
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" "$2" --max-time 10 || echo "000")
+  docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  echo "${code}"
+  [[ "${code}" == "200" ]]
+}
 
-# Give the server time to start
+# Prefer published-port mode (mirrors how users actually run the image). Fall
+# back to host networking if the daemon cannot set up the port-publish DNAT rule
+# — e.g. the host's Docker iptables/nftables NAT chain was flushed
+# ("iptables: No chain/target/match by that name"), as seen on the nftables CI
+# runners. Host networking shares the host netns and needs no DNAT rule, so the
+# smoke test stays valid regardless of the runner's firewall state.
 echo "      Waiting for webui server to start..."
-sleep 5
+HTTP_CODE=$(run_webui_smoke "-p 18080:3000" "http://127.0.0.1:18080/") && SMOKE_OK=1 || SMOKE_OK=0
 
-# Check if the container is still running
-if ! docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
-  echo "ERROR: ah webui container died unexpectedly" >&2
-  # Try to get logs
-  docker logs "${CONTAINER_NAME}" 2>&1 || true
-  exit 1
+if [[ "${SMOKE_OK}" != "1" ]]; then
+  echo "      Published-port smoke test did not pass (HTTP ${HTTP_CODE:-n/a}); retrying with --network host..." >&2
+  HTTP_CODE=$(run_webui_smoke "--network host" "http://127.0.0.1:3000/") && SMOKE_OK=1 || SMOKE_OK=0
 fi
 
-# Try to fetch the index page
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ --max-time 10 || echo "000")
-
-# Stop and remove the container
-docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-
-if [[ "${HTTP_CODE}" == "200" ]]; then
+if [[ "${SMOKE_OK}" == "1" ]]; then
   echo "      PASSED: ah webui serves content (HTTP 200)."
 else
-  echo "ERROR: ah webui returned HTTP ${HTTP_CODE} (expected 200)" >&2
-  echo "      The webui CSR assets were not embedded in the binary." >&2
-  echo "      Ensure the CI builds webui assets before the Nix build step." >&2
-  echo "      See: .github/workflows/release.yml 'Build WebUI CSR assets' step" >&2
+  echo "ERROR: ah webui smoke test failed (last HTTP ${HTTP_CODE:-n/a}, expected 200)" >&2
+  echo "      Two common causes:" >&2
+  echo "      - webui CSR assets not embedded in the binary (HTTP 404): ensure CI builds" >&2
+  echo "        webui assets before the Nix build — see release.yml 'Build WebUI CSR assets'." >&2
+  echo "      - the Docker daemon could not publish ports (run failure above): check the" >&2
+  echo "        host's Docker iptables/nftables NAT chains." >&2
   exit 1
 fi
 echo ""
