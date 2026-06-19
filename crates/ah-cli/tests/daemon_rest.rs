@@ -146,6 +146,34 @@ impl TestEnv {
     }
 }
 
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 async fn wait_for_pid_file_with_rest(
     path: &std::path::Path,
     timeout: Duration,
@@ -660,6 +688,116 @@ async fn webui_command_cold_starts_local_daemon() -> Result<()> {
     wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     terminate_daemon_from_pid_file(&env.pid_file).await;
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+    Ok(())
+}
+
+/// A WebUI cold start must not publish the unauthenticated local daemon REST
+/// API on a non-loopback address. The session and monitoring endpoints expose
+/// local workspace/session state and controls, so a LAN bind is only allowed
+/// when the daemon has a real REST credential configured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = env._tmp.path().join("runtime");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = env._tmp.path().join("sockets");
+    let log_file = env._tmp.path().join("webui-non-loopback.log");
+    std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(&data_home)?;
+    std::fs::create_dir_all(&socket_dir)?;
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(["webui", "--host", "0.0.0.0"])
+        .env("AH_HOME", &ah_home)
+        .env("HOME", &ah_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_DAEMON_PID_FILE", &env.pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
+        .env("AH_WEBUI_PID_FILE", &env.webui_pid_file)
+        .env("AH_DAEMON_DB_PATH", env._db.path())
+        .env("AH_LOG_FILE", &log_file)
+        .env("AH_REST_PORT", "0")
+        .env_remove("AH_DAEMON_INPROC")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_KEY")
+        .env_remove("AH_JWT_SECRET")
+        .env_remove("AH_JWT")
+        .env_remove("AH_BEARER")
+        .env_remove("AH_REST_TOKEN")
+        .env_remove("AH_REST_BEARER")
+        .output()
+        .context("run ah webui with unauthenticated non-loopback daemon bind")?;
+
+    if output.status.success() {
+        terminate_daemon_from_pid_file(&env.pid_file).await;
+        bail!(
+            "ah webui unexpectedly started unauthenticated non-loopback REST; stdout={}; stderr={}; log={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            log_file_ref(&log_file)
+        );
+    }
+    assert!(
+        !env.pid_file.exists(),
+        "rejected non-loopback startup must not publish daemon.pid"
+    );
+    Ok(())
+}
+
+/// When an operator intentionally binds daemon REST off-loopback, the daemon
+/// must honor the configured API key and deny unauthenticated session reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn non_loopback_daemon_rest_requires_configured_api_key_for_sessions() -> Result<()> {
+    let env = TestEnv::new();
+    let _api_key = EnvVarGuard::set("AH_API_KEY", "daemon-test-api-key");
+    let _jwt_secret = EnvVarGuard::remove("AH_JWT_SECRET");
+    let mut args = env.serve_args_with_rest(60);
+    args.rest_host = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+    let handle = tokio::spawn(args.run());
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("API-key protected non-loopback daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    assert_eq!(rest.host, "0.0.0.0");
+
+    let url = format!("http://127.0.0.1:{}/api/v1/sessions", rest.port);
+    let unauthenticated = reqwest::get(&url).await?;
+    assert_eq!(
+        unauthenticated.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "session list must reject requests without the configured API key"
+    );
+
+    let authenticated = reqwest::Client::new()
+        .get(&url)
+        .header(reqwest::header::AUTHORIZATION, "ApiKey daemon-test-api-key")
+        .send()
+        .await?;
+    let status = authenticated.status();
+    let body = authenticated.text().await?;
+    assert!(
+        status.is_success(),
+        "session list with configured API key should succeed, got {status}: {body}"
+    );
+    let json: Value = serde_json::from_str(&body)?;
+    assert!(
+        json["items"].as_array().is_some(),
+        "authenticated session list should return REST JSON: {json}"
+    );
+
+    terminate_daemon_from_pid_file(&env.pid_file).await;
+    handle.abort();
+    let _ = handle.await;
     let _ = std::fs::remove_file(&env.control_sock);
     let _ = std::fs::remove_file(&env.webui_pid_file);
     Ok(())

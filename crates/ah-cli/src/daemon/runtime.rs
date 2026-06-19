@@ -138,6 +138,13 @@ pub async fn run_unified_server(_config: UnifiedServerConfig) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| (!value.trim().is_empty()).then_some(value))
+}
+
+#[cfg(unix)]
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Install signal handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test sends
@@ -271,6 +278,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     );
     let reconcile_stale_sessions_on_startup =
         should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref());
+    let env_jwt_secret = nonempty_env("AH_JWT_SECRET");
+    let env_api_key = nonempty_env("AH_API_KEY");
+    let rest_auth_configured = env_jwt_secret.is_some() || env_api_key.is_some();
 
     // Probe a free REST port (drop the probe listener, then let the REST
     // server re-bind it). The brief window between probe-drop and rebind
@@ -278,6 +288,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let (rest_endpoint, rest_join, rest_started_at) = if no_rest {
         (None, None, None)
     } else {
+        if !rest_host.is_loopback() && !rest_auth_configured {
+            bail!(
+                "refusing to bind unauthenticated daemon REST to non-loopback host {rest_host}; \
+                 set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1"
+            );
+        }
+
         let probe = bind_rest_listener(rest_host, rest_port_pref)
             .context("binding REST listener for daemon-hosted server")?;
         let bound: SocketAddr = probe.local_addr().context("reading REST local_addr")?;
@@ -384,7 +401,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             public_base_url,
             platform_bot_token_source,
             ..ah_rest_server::ServerConfig::default()
-        };
+        }
+        .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone());
 
         let deps =
             ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
