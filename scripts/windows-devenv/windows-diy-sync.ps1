@@ -54,8 +54,30 @@ function Download-File {
     [string]$Url,
     [string]$OutFile
   )
-  Write-Host "Downloading $Url"
-  Invoke-WebRequest -Uri $Url -OutFile $OutFile
+  # Retry with exponential backoff. Several upstreams we pull from are flaky:
+  # mirror.msys2.org (tmux/libevent/ncurses) is a load balancer that 302-redirects
+  # to a *random* community mirror, and any individual mirror can be momentarily
+  # down or slow — a single Invoke-WebRequest then aborts the entire sync with
+  # WebCmdletWebResponseException (observed breaking the Windows release job on the
+  # tmux download). Re-requesting usually lands on a different/healthy mirror.
+  # -MaximumRetryCount/-RetryIntervalSec are PowerShell 6+ only, so retry manually
+  # to stay compatible with Windows PowerShell 5.1.
+  $maxAttempts = 5
+  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    try {
+      Write-Host "Downloading $Url (attempt $attempt/$maxAttempts)"
+      Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 180
+      return
+    }
+    catch {
+      if ($attempt -eq $maxAttempts) {
+        throw "Failed to download $Url after $maxAttempts attempts: $($_.Exception.Message)"
+      }
+      $delay = [Math]::Min(30, [Math]::Pow(2, $attempt))
+      Write-Warning "Download failed (attempt $attempt/$maxAttempts): $($_.Exception.Message). Retrying in $delay s..."
+      Start-Sleep -Seconds $delay
+    }
+  }
 }
 
 function Get-RequiredSha256 {
