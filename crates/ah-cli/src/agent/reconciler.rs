@@ -399,7 +399,31 @@ impl Reconciler {
         total_leaked: &mut u64,
     ) {
         let store = LeaseStore::new(&self.pool);
-        let vm_id = lease.vm_id.as_deref().unwrap_or("");
+        let recorded_vm_id = lease.vm_id.as_deref().filter(|id| !id.is_empty());
+        let matched_vm_id = resource.map(|r| r.vm_id.as_str()).filter(|id| !id.is_empty());
+        let vm_id = recorded_vm_id.or(matched_vm_id).unwrap_or("");
+
+        if recorded_vm_id.is_none() {
+            if let Some(r) = resource {
+                if !r.vm_id.is_empty() {
+                    if let Err(e) = store
+                        .record_substrate_id(
+                            &lease.lease_id,
+                            Some(&r.vm_id),
+                            r.cloud_resource_uri.as_deref(),
+                        )
+                        .await
+                    {
+                        warn!(
+                            lease_id = %lease.lease_id,
+                            vm_id = %r.vm_id,
+                            error = %e,
+                            "M3: failed to persist matched substrate id during reconcile"
+                        );
+                    }
+                }
+            }
+        }
 
         // --- managed_executor_host stop/start lifecycle (§2/§3): a host is
         //     NEVER reaped; it is driven between running and stopped. ---

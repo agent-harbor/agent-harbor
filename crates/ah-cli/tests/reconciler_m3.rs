@@ -333,11 +333,10 @@ async fn reaper_terminates_orphan_after_crash() {
     // The substrate create DID succeed (tagged with the lease id) — the
     // leaked resource. The lease still has no vm_id recorded.
     cloud.seed_tagged("vm-orphan", lease_id, VmState::Running);
-    // The reconciler must record the matched substrate id from the tag, so a
-    // delete is actually issued. We model adoption: on match, the lease's
-    // vm_id is learned. Record it here would defeat the test, so instead we
-    // verify the resource is gone via the tagged inventory afterwards.
-    store.record_substrate_id(lease_id, Some("vm-orphan"), None).await.unwrap();
+    // The persisted lease deliberately has no vm_id: this is the crash window
+    // where create returned after the durable intent but before the substrate
+    // id could be recorded. The reconciler must learn the id from the matched
+    // tag inventory before issuing the delete.
 
     // No executor ever enrolled → not live. Let the create TTL (1ms) elapse
     // so the create-then-crash orphan is past its TTL.
@@ -364,6 +363,11 @@ async fn reaper_terminates_orphan_after_crash() {
     );
     // delete_vm AND a confirming list ran.
     assert!(cloud.calls().iter().any(|c| c == "delete_vm:vm-orphan"));
+    assert_eq!(
+        lease.vm_id.as_deref(),
+        Some("vm-orphan"),
+        "matched substrate id should be persisted for crash recovery"
+    );
     // Metrics: a reap was counted.
     assert_eq!(r.metrics().snapshot().reaps_total, 1);
 }
