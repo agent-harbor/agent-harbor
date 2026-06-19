@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 // Re-export AgentSoftware as the canonical agent type for credentials
@@ -23,6 +24,51 @@ pub struct RateLimitInfo {
     pub reset_at: Option<DateTime<Utc>>,
     /// Usage percentage (0-100) if available from provider
     pub usage_percent: Option<u8>,
+}
+
+/// Per-model usage-limit details returned by browser usage adapters.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Default)]
+pub struct UsageModelBreakdown {
+    /// Provider-specific model identifier or display name.
+    pub model: String,
+    /// Messages consumed in this model/window, if exposed by the provider.
+    pub messages_used: Option<u64>,
+    /// Message limit for this model/window, if exposed by the provider.
+    pub messages_limit: Option<u64>,
+    /// Window length in seconds, if this model has its own window.
+    pub window_seconds: Option<u64>,
+    /// UTC timestamp when this model/window resets, if exposed.
+    #[schemars(with = "Option<String>")]
+    pub window_reset_at: Option<DateTime<Utc>>,
+}
+
+/// Usage-limit telemetry emitted by browser service adapters.
+///
+/// This mirrors `electron-app/src/main/browser-automation/adapters/types.ts`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Default)]
+pub struct UsageRecord {
+    /// Total messages consumed in the active usage window.
+    pub messages_used: u64,
+    /// Total message limit in the active usage window, or none when undisclosed.
+    pub messages_limit: Option<u64>,
+    /// Active usage window length in seconds.
+    pub window_seconds: u64,
+    /// UTC timestamp when the active usage window resets, if exposed.
+    #[schemars(with = "Option<String>")]
+    pub window_reset_at: Option<DateTime<Utc>>,
+    /// Optional provider/model-level breakdowns.
+    #[serde(default)]
+    pub model_breakdown: Vec<UsageModelBreakdown>,
+    /// Provider identifier such as claude or gemini.
+    pub provider: Option<String>,
+    /// Provider-reported subscription tier, if visible.
+    pub tier: Option<String>,
+    /// UTC timestamp when the adapter observed the usage data.
+    #[schemars(with = "String")]
+    pub observed_at: DateTime<Utc>,
+    /// Extra provider-specific metadata that must not affect stable fields.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
 /// Telemetry data collected during health verification
@@ -346,6 +392,9 @@ impl AccountRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use std::process::Command;
 
     /// Verifies new Account has correct defaults for name, agent, and status.
     #[test]
@@ -558,6 +607,94 @@ mod tests {
         assert_eq!(deserialized_account.aliases, vec!["alias1"]);
         assert!(deserialized_account.encrypted);
         assert_eq!(deserialized_account.status, AccountStatus::Active);
+    }
+
+    /// Verifies TypeScript UsageRecord JSON deserializes into the Rust mirror
+    /// without losing stable fields.
+    #[test]
+    fn test_usage_record_schema_round_trip() {
+        let log = crate::test_utils::setup_test_logging("test_usage_record_schema_round_trip");
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().and_then(std::path::Path::parent).expect("repo root");
+        let tsx = repo_root.join("node_modules/.bin/tsx");
+        let types_url = format!(
+            "file://{}",
+            repo_root
+                .join("electron-app/src/main/browser-automation/adapters/types.ts")
+                .display()
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script_path = temp.path().join("usage-record-round-trip.ts");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"
+import {{ usageRecordToJson }} from {types_url:?};
+
+const record = usageRecordToJson({{
+  provider: 'claude',
+  tier: 'pro',
+  messages_used: 12,
+  messages_limit: 45,
+  window_seconds: 18000,
+  window_reset_at: '2026-06-19T12:00:00.000Z',
+  observed_at: '2026-06-19T07:00:00.000Z',
+  model_breakdown: [{{
+    model: 'session',
+    messages_used: 12,
+    messages_limit: 45,
+    window_seconds: 18000,
+    window_reset_at: '2026-06-19T12:00:00.000Z',
+  }}],
+  metadata: {{ source_kind: 'settings_usage_dom' }},
+}});
+
+process.stdout.write(JSON.stringify(record));
+"#
+            ),
+        )
+        .expect("write ts round-trip script");
+
+        let output = Command::new(&tsx)
+            .arg(&script_path)
+            .output()
+            .unwrap_or_else(|err| panic!("run {}: {err}", tsx.display()));
+        let mut log_file = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
+        writeln!(log_file, "status={}", output.status).unwrap();
+        writeln!(log_file, "-- stdout --").unwrap();
+        log_file.write_all(&output.stdout).unwrap();
+        writeln!(log_file, "\n-- stderr --").unwrap();
+        log_file.write_all(&output.stderr).unwrap();
+
+        assert!(
+            output.status.success(),
+            "TypeScript UsageRecord serialization failed; log={} size={} bytes",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+
+        let ts_json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("typescript usage JSON");
+        let record: UsageRecord = serde_json::from_value(ts_json).expect("deserialize UsageRecord");
+        let rust_json = serde_json::to_value(&record).expect("reserialize UsageRecord");
+        let expected = json!({
+            "provider": "claude",
+            "tier": "pro",
+            "messages_used": 12,
+            "messages_limit": 45,
+            "window_seconds": 18000,
+            "window_reset_at": "2026-06-19T12:00:00Z",
+            "observed_at": "2026-06-19T07:00:00Z",
+            "model_breakdown": [{
+                "model": "session",
+                "messages_used": 12,
+                "messages_limit": 45,
+                "window_seconds": 18000,
+                "window_reset_at": "2026-06-19T12:00:00Z"
+            }],
+            "metadata": { "source_kind": "settings_usage_dom" }
+        });
+        assert_eq!(rust_json, expected);
     }
 
     // =========================================================================

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M5 — implement provider usage-limit adapters for Claude and Gemini now that browser scripting and desktop lifecycle migration are complete.
+  :next_steps: Begin M6 — persist M5 UsageRecord data into credential health telemetry and wire SelectionStrategy::Auto to real provider usage signals.
   :last_updated: 2026-06-19
-  :current_milestone: M5
-  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge. M4 migrates `ah desktop session` and implicit desktop targeting onto the shared Automation-Session-Lifecycle registry, including attach/shell/info, AH_DESKTOP_SESSION resolution, idle reaping, and agent-owned no-reap sessions.
+  :current_milestone: M6
+  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge. M4 migrates `ah desktop session` and implicit desktop targeting onto the shared Automation-Session-Lifecycle registry, including attach/shell/info, AH_DESKTOP_SESSION resolution, idle reaping, and agent-owned no-reap sessions. M5 adds Claude/Gemini usage-limit adapters, a shared UsageRecord schema mirrored in Rust, fixture-backed adapter/CLI regression coverage, and typed usage-drift failures; live-auth provider verification remains an M6 readiness task when authenticated profiles are available.
   :END:
 
 * Introduction
@@ -472,7 +472,7 @@
 
 ** M5: Usage-limit adapters (Claude, Gemini)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
@@ -488,29 +488,78 @@
    to these scripts so operators can re-run them by hand for debugging.
 
 *** Deliverables
-    - [ ] =getUsageInfo(): Promise<UsageRecord>= added to =ChatServiceAdapter= base class.
-    - [ ] Claude adapter scrapes =/settings/usage=, emits =UsageRecord { messages_used, messages_limit, window_seconds, window_reset_at, model_breakdown }=.
-    - [ ] Gemini adapter scrapes =v1internal:retrieveUserQuota= via authenticated fetch, emits the same shape.
-    - [ ] UsageRecord schema defined in shared TypeScript types and mirrored in =crates/ah-credentials/= as Rust.
-    - [ ] =ah browser run-script --service claude --output-dir /tmp/u path/to/adapter-test.ts= reproduces the scrape end-to-end.
-    - [ ] DOM-drift detection: when expected selectors are missing, the adapter raises a typed error rather than silently returning zeros.
+    - [X] =getUsageInfo(): Promise<UsageRecord>= added to =ChatServiceAdapter= base class.
+    - [X] Claude adapter scrapes =/settings/usage=, emits =UsageRecord { messages_used, messages_limit, window_seconds, window_reset_at, model_breakdown }=.
+    - [X] Gemini adapter scrapes =v1internal:retrieveUserQuota= via authenticated fetch, emits the same shape.
+    - [X] UsageRecord schema defined in shared TypeScript types and mirrored in =crates/ah-credentials/= as Rust.
+    - [X] =ah browser run-script --service claude --output-dir /tmp/u path/to/adapter-test.ts= reproduces the scrape end-to-end.
+    - [X] DOM-drift detection: when expected selectors are missing, the adapter raises a typed error rather than silently returning zeros.
 
 *** Verification
     - test_name: e2e_usage_claude_adapter_returns_window
-      description: Runs the Claude adapter against an authenticated profile and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0.
-      status: pending
+      description: Runs the Claude adapter against a production-shaped fixture profile/page and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0. Live authenticated provider profile verification was not run in this environment.
+      status: passing fixture-backed
 
     - test_name: e2e_usage_gemini_adapter_returns_window
-      description: Runs the Gemini adapter against an authenticated profile and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0.
-      status: pending
+      description: Runs the Gemini adapter against a production-shaped fixture profile/API response and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0. Live authenticated provider profile verification was not run in this environment.
+      status: passing fixture-backed
 
     - test_name: e2e_usage_adapter_dom_drift_typed_error
-      description: Mutates the live page to remove the expected selector before the adapter runs; verifies the adapter raises USAGE_DOM_DRIFT, not a silent zero.
-      status: pending
+      description: Mutates/removes expected Claude DOM and Gemini quota fields before the adapter runs; verifies the adapter raises USAGE_DOM_DRIFT, not a silent zero.
+      status: passing
 
     - test_name: test_usage_record_schema_round_trip
       description: UsageRecord JSON serialises from TypeScript and deserialises into the Rust struct with no field loss.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    M5 adds a shared TypeScript =UsageRecord= schema in
+    =electron-app/src/main/browser-automation/adapters/types.ts= and a Rust
+    mirror in =crates/ah-credentials/src/types.rs=. Stable JSON field names
+    are snake_case: =messages_used=, =messages_limit=, =window_seconds=,
+    =window_reset_at=, and =model_breakdown=. Provider/tier/observation
+    metadata is optional and kept outside the required stable fields.
+
+    =ChatServiceAdapter= now exposes =getUsageInfo(frame)= with a default
+    fail-closed implementation. Claude and Gemini override it through
+    provider-specific usage modules. Claude navigates to Settings > Usage,
+    extracts structured progress/meter data, and refuses to fabricate zeros
+    when the page does not expose used/window fields. Gemini calls
+    =/v1internal:retrieveUserQuota= from the authenticated page context,
+    validates the response body, and treats missing usage/window fields as a
+    typed drift failure.
+
+    The typed drift failure code is =USAGE_DOM_DRIFT=. It is used for both
+    DOM and private-API body drift because both mean the collector contract is
+    no longer trustworthy. The error details include the provider and drift
+    surface so follow-up debugging can distinguish DOM from API changes.
+
+    =ah browser run-script --service claude|gemini= now prepends a packaged
+    usage helper that exposes =ahBrowserUsage.getUsageInfo()= to service
+    debug scripts. The helper uses the same Browser-Command VM/browser-global
+    path as normal scripts and is fixture-testable through
+    =AH_BROWSER_USAGE_BASE_URL=. Generic =run-script= behavior is unchanged
+    when no supported service shortcut is supplied.
+
+*** Key Source Files
+    - electron-app/src/main/browser-automation/adapters/types.ts — shared TypeScript =UsageRecord= and JSON helper.
+    - electron-app/src/main/browser-automation/adapters/usage.ts — shared parsing/building/drift utilities.
+    - electron-app/src/main/browser-automation/adapters/claude/usage.ts and gemini/usage.ts — provider collectors.
+    - crates/ah-credentials/src/types.rs — Rust =UsageRecord= mirror and TS/Rust schema round-trip test.
+    - crates/ah-cli/src/browser.rs and browser_usage_runtime.js — service shortcut packaging for usage debug scripts.
+    - crates/ah-cli/tests/browser_instance.rs — required CLI/RPC-shaped usage e2e tests.
+    - electron-app/src/main/browser-automation/adapters/__tests__/usage-adapters.test.ts — direct adapter fixture tests.
+
+*** Verification Notes
+    - =just test-rust-single e2e_usage_claude_adapter_returns_window= passes with a deterministic Claude Settings > Usage fixture.
+    - =just test-rust-single e2e_usage_gemini_adapter_returns_window= passes with a deterministic Gemini quota API fixture.
+    - =just test-rust-single e2e_usage_adapter_dom_drift_typed_error= passes for Claude DOM drift and Gemini quota-body drift.
+    - =just test-rust-single test_usage_record_schema_round_trip= passes by serializing from TypeScript through =tsx= and deserializing the same JSON into the Rust struct.
+    - =yarn --cwd electron-app test --project=unit src/main/browser-automation/adapters/__tests__/usage-adapters.test.ts= passes all three direct adapter tests.
+    - Live authenticated Claude/Gemini profiles were not available in this environment, so M5 does not claim live-provider e2e verification.
+
+*** Outstanding Tasks
+    - [ ] Run the M5 Claude/Gemini usage adapters against live authenticated profiles before enabling unattended M6 background refresh in a user environment with valid provider sessions.
 
 ** M6: Wire telemetry into HealthTelemetry; activate SelectionStrategy::Auto
    :PROPERTIES:

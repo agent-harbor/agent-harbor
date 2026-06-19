@@ -39,6 +39,7 @@ const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
 const MIN_COMMAND_TIMEOUT_SECS: u64 = 5;
 const MAX_NETWORK_DURATION_SECS: u64 = 120;
 const LOCAL_SCRIPT_RUNTIME: &str = include_str!("browser_local_runtime.js");
+const USAGE_SCRIPT_RUNTIME: &str = include_str!("browser_usage_runtime.js");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DoctorCanaryMode {
@@ -808,7 +809,9 @@ impl DoctorArgs {
 impl RunScriptArgs {
     async fn run(self) -> Result<()> {
         let timeout = validate_command_timeout(self.timeout)?;
-        let script = read_user_script(self.script_path.as_deref())?;
+        let service = self.service.clone();
+        let user_script = read_user_script(self.script_path.as_deref())?;
+        let script = prepare_browser_script(service.as_deref(), &user_script)?;
         let output_dir = self.output_dir.clone().unwrap_or_else(default_artifact_output_dir);
         let mut run = BrowserCommandRun::prepare(CommandRunOptions {
             command: "run-script",
@@ -1461,6 +1464,27 @@ fn read_user_script(path: Option<&Path>) -> Result<String> {
         }
     }
     Ok(script)
+}
+
+fn prepare_browser_script(service: Option<&str>, user_script: &str) -> Result<String> {
+    let Some(service) = service else {
+        return Ok(user_script.to_string());
+    };
+    let lowered = service.to_ascii_lowercase();
+    if !matches!(lowered.as_str(), "claude" | "gemini") {
+        return Ok(user_script.to_string());
+    }
+    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL").ok().unwrap_or_else(|| match lowered
+        .as_str()
+    {
+        "claude" => "https://claude.ai".to_string(),
+        "gemini" => "https://gemini.google.com".to_string(),
+        _ => unreachable!("service matched above"),
+    });
+    let runtime = USAGE_SCRIPT_RUNTIME
+        .replace("__AH_BROWSER_USAGE_SERVICE__", &js_string(&lowered)?)
+        .replace("__AH_BROWSER_USAGE_BASE_URL__", &js_string(&base_url)?);
+    Ok(format!("{runtime}\n{user_script}"))
 }
 
 fn validate_command_timeout(value: u64) -> Result<Duration> {

@@ -38,7 +38,8 @@ pub use selection::{
     AccountAssignment, AccountCandidate, PolicyWeights, score_account, select_assignments,
 };
 pub use types::{
-    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult,
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
+    UsageRecord, VerifyResult,
 };
 
 /// Test utilities for logging and fixtures

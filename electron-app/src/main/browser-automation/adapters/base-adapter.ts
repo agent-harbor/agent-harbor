@@ -39,6 +39,7 @@ import {
   type ShareOptions,
   type ShareResult,
   type LoginStatus,
+  type UsageRecord,
 } from './types.js';
 
 // Re-export MessageRole for convenience since it's needed for selectors
@@ -491,6 +492,18 @@ export abstract class ChatServiceAdapter
    * @returns Login status information
    */
   abstract verifyLogin(frame: Frame): Promise<LoginStatus>;
+
+  /**
+   * Collect provider usage-limit telemetry from the authenticated browser page.
+   *
+   * Default implementation is explicit so unsupported providers fail closed.
+   *
+   * @param _frame - The Playwright Frame containing the provider UI
+   * @returns Provider usage telemetry
+   */
+  async getUsageInfo(_frame: Frame): Promise<UsageRecord> {
+    throw ChatError.notImplemented('getUsageInfo');
+  }
 
   // ============================================================================
   // Selectors (abstract - must be implemented by subclasses)

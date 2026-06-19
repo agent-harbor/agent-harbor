@@ -97,9 +97,16 @@ impl TestEnv {
     }
 
     fn output(&self, label: &str, args: &[&str]) -> Output {
-        let output = self
-            .command()
-            .args(args)
+        self.output_env(label, args, &[])
+    }
+
+    fn output_env(&self, label: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut command = self.command();
+        command.args(args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
             .output()
             .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
         self.log_output(label, args, &output);
@@ -840,6 +847,132 @@ return chunks.length;
     );
 }
 
+#[test]
+fn e2e_usage_claude_adapter_returns_window() {
+    let env = TestEnv::new("e2e_usage_claude_adapter_returns_window");
+    env.create_profile("default", &["https://claude.ai".to_string()]);
+    let server = UsageFixtureServer::start(UsageFixtureMode::Normal);
+    let script_path = env._tmp.path().join("claude-adapter-test.ts");
+    fs::write(
+        &script_path,
+        "return await ahBrowserUsage.getUsageInfo();\n",
+    )
+    .expect("usage script");
+    let output_dir = env._tmp.path().join("usage-artifacts");
+
+    let output = env.output_env(
+        "claude-usage",
+        &[
+            "browser",
+            "run-script",
+            script_path.to_str().unwrap(),
+            "--profile",
+            "default",
+            "--service",
+            "claude",
+            "--output-dir",
+            output_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[("AH_BROWSER_USAGE_BASE_URL", server.base_url.as_str())],
+    );
+    env.assert_success("claude usage", &output);
+    let envelope = env.parse_json_stdout(&output);
+    let usage = &envelope["result"]["payload"];
+    assert_eq!(usage["provider"], "claude");
+    let used = usage["messages_used"].as_u64().expect("messages_used");
+    let limit = usage["messages_limit"].as_u64().expect("messages_limit");
+    assert_eq!(used, 12);
+    assert!(
+        used <= limit,
+        "usage count should be bounded by fixture limit: {usage}"
+    );
+    assert!(usage["window_seconds"].as_u64().unwrap() > 0);
+    assert_eq!(usage["model_breakdown"][0]["model"], "session");
+}
+
+#[test]
+fn e2e_usage_gemini_adapter_returns_window() {
+    let env = TestEnv::new("e2e_usage_gemini_adapter_returns_window");
+    env.create_profile("default", &["https://gemini.google.com".to_string()]);
+    let server = UsageFixtureServer::start(UsageFixtureMode::Normal);
+    let script_path = env._tmp.path().join("gemini-adapter-test.ts");
+    fs::write(
+        &script_path,
+        "return await ahBrowserUsage.getUsageInfo();\n",
+    )
+    .expect("usage script");
+    let output_dir = env._tmp.path().join("usage-artifacts");
+
+    let output = env.output_env(
+        "gemini-usage",
+        &[
+            "browser",
+            "run-script",
+            script_path.to_str().unwrap(),
+            "--profile",
+            "default",
+            "--service",
+            "gemini",
+            "--output-dir",
+            output_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[("AH_BROWSER_USAGE_BASE_URL", server.base_url.as_str())],
+    );
+    env.assert_success("gemini usage", &output);
+    let envelope = env.parse_json_stdout(&output);
+    let usage = &envelope["result"]["payload"];
+    assert_eq!(usage["provider"], "gemini");
+    assert_eq!(usage["messages_used"].as_u64().expect("messages_used"), 7);
+    assert!(usage["window_seconds"].as_u64().unwrap() > 0);
+    assert_eq!(usage["model_breakdown"][0]["model"], "gemini-2.5-pro");
+}
+
+#[test]
+fn e2e_usage_adapter_dom_drift_typed_error() {
+    let env = TestEnv::new("e2e_usage_adapter_dom_drift_typed_error");
+    env.create_profile("default", &["https://claude.ai".to_string()]);
+    let server = UsageFixtureServer::start(UsageFixtureMode::Drift);
+    let script_path = env._tmp.path().join("usage-adapter-test.ts");
+    fs::write(
+        &script_path,
+        "return await ahBrowserUsage.getUsageInfo();\n",
+    )
+    .expect("usage script");
+
+    for service in ["claude", "gemini"] {
+        let output = env.output_env(
+            service,
+            &[
+                "browser",
+                "run-script",
+                script_path.to_str().unwrap(),
+                "--profile",
+                "default",
+                "--service",
+                service,
+                "--json",
+            ],
+            &[("AH_BROWSER_USAGE_BASE_URL", server.base_url.as_str())],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{service} drift should fail with typed usage error"
+        );
+        let envelope = env.parse_json_stdout(&output);
+        assert_eq!(
+            envelope["status"], "error",
+            "{service} envelope: {envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["code"], "USAGE_DOM_DRIFT",
+            "{service} should not return silent zero on drift: {envelope}"
+        );
+    }
+}
+
 fn assert_check_passed(report: &Value, name: &str) {
     assert_check_status(report, name, "pass");
 }
@@ -975,5 +1108,69 @@ impl NetworkFixtureServer {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UsageFixtureMode {
+    Normal,
+    Drift,
+}
+
+struct UsageFixtureServer {
+    base_url: String,
+}
+
+impl UsageFixtureServer {
+    fn start(mode: UsageFixtureMode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind usage fixture");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut request_buf = [0_u8; 2048];
+                let read = stream.read(&mut request_buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request_buf[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (content_type, body) = match (path, mode) {
+                    ("/settings/usage", UsageFixtureMode::Normal) => (
+                        "text/html",
+                        r#"<!doctype html><title>Usage</title><main data-testid="usage-page" data-tier="pro"><section data-testid="usage-meter" data-model="session" data-messages-used="12" data-messages-limit="45" data-window-seconds="18000" data-window-reset-at="2026-06-19T12:00:00Z">Current session 12 of 45 messages used in a 5 hour window.</section></main>"#,
+                    ),
+                    ("/settings/usage", UsageFixtureMode::Drift) => (
+                        "text/html",
+                        r#"<!doctype html><title>Usage</title><main data-testid="usage-page">No usage meters here</main>"#,
+                    ),
+                    ("/v1internal:retrieveUserQuota", UsageFixtureMode::Normal) => (
+                        "application/json",
+                        r#"{"quota":{"messages_used":7,"messages_limit":25,"window_seconds":18000,"window_reset_at":"2026-06-19T12:30:00Z","tier":"ai-pro","model_breakdown":[{"model":"gemini-2.5-pro","messages_used":7,"messages_limit":25,"window_seconds":18000,"window_reset_at":"2026-06-19T12:30:00Z"}]}}"#,
+                    ),
+                    ("/v1internal:retrieveUserQuota", UsageFixtureMode::Drift) => (
+                        "application/json",
+                        r#"{"quota":{"messages_used":7,"messages_limit":25,"window_seconds":18000,"model_breakdown":[{"unexpected":true}]}}"#,
+                    ),
+                    _ => (
+                        "text/html",
+                        "<!doctype html><title>Usage fixture</title><body>ok</body>",
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+        }
     }
 }
