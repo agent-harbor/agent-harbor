@@ -50,6 +50,7 @@ use serde::Deserialize;
 use serde_json::{self, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2967,10 +2968,7 @@ fn read_git_worktree_session_file_content(
     }
 
     let workspace = git_worktree_workspace(session)?;
-    let path = safe_join_session_workspace(&workspace, &stat.path)?;
-    let bytes = fs::read(&path).map_err(|err| {
-        ServerError::Internal(format!("failed to read '{}': {err}", path.display()))
-    })?;
+    let bytes = read_git_worktree_regular_file(session, &workspace, &stat.path)?;
     let content_type = content_type_for_bytes(&bytes);
     raw_file_response(
         &headers,
@@ -3031,17 +3029,8 @@ fn git_worktree_session_file_metadata(
     let content = if stat.status == "deleted" {
         None
     } else {
-        let path = safe_join_session_workspace(&workspace, &stat.path)?;
-        match fs::read(&path) {
-            Ok(bytes) => Some((bytes.len() as u64, content_type_for_bytes(&bytes))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(ServerError::Internal(format!(
-                    "failed to read '{}': {err}",
-                    path.display()
-                )));
-            }
-        }
+        try_read_git_worktree_regular_file(&workspace, &stat.path)?
+            .map(|bytes| (bytes.len() as u64, content_type_for_bytes(&bytes)))
     };
 
     Ok(SessionFileMetadata {
@@ -3111,8 +3100,7 @@ fn git_worktree_file_stats(
         entry.status = status.to_string();
         entry.old_path = old_path;
         if status == "added" && entry.lines_added == 0 {
-            let path = safe_join_session_workspace(workspace, &entry.path)?;
-            if let Ok(bytes) = fs::read(&path) {
+            if let Some(bytes) = try_read_git_worktree_regular_file(workspace, &entry.path)? {
                 entry.binary = !is_text_bytes(&bytes);
                 entry.lines_added =
                     String::from_utf8(bytes).map(|text| text.lines().count()).unwrap_or(0);
@@ -3152,9 +3140,149 @@ fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
     Ok(workspace)
 }
 
-fn safe_join_session_workspace(workspace: &FsPath, path: &str) -> ServerResult<PathBuf> {
-    let path = safe_agentfs_snapshot_relative_path(path)?;
-    Ok(workspace.join(path))
+fn read_git_worktree_regular_file(
+    session: &Session,
+    workspace: &FsPath,
+    relative_path: &str,
+) -> ServerResult<Vec<u8>> {
+    let path = safe_agentfs_snapshot_relative_path(relative_path)?;
+    let display_path = workspace.join(&path);
+    match read_regular_file_no_follow(workspace, &path) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(ServerError::BadRequest(format!(
+            "session '{}' file '{}' is not a regular file in git worktree",
+            session.id, relative_path
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(ServerError::NotFound(format!(
+                "session '{}' file '{}' was not found in git worktree",
+                session.id, relative_path
+            )))
+        }
+        Err(err) if is_symlink_follow_error(&err) => Err(ServerError::BadRequest(format!(
+            "session '{}' file '{}' is a symlink; refusing to follow it from git worktree",
+            session.id, relative_path
+        ))),
+        Err(err) => Err(ServerError::Internal(format!(
+            "failed to read '{}': {err}",
+            display_path.display()
+        ))),
+    }
+}
+
+fn try_read_git_worktree_regular_file(
+    workspace: &FsPath,
+    relative_path: &str,
+) -> ServerResult<Option<Vec<u8>>> {
+    let path = safe_agentfs_snapshot_relative_path(relative_path)?;
+    let display_path = workspace.join(&path);
+    match read_regular_file_no_follow(workspace, &path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound || is_symlink_follow_error(&err) => {
+            Ok(None)
+        }
+        Err(err) => Err(ServerError::Internal(format!(
+            "failed to read '{}': {err}",
+            display_path.display()
+        ))),
+    }
+}
+
+fn read_regular_file_no_follow(
+    workspace: &FsPath,
+    relative_path: &FsPath,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = open_regular_file_no_follow(workspace, relative_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Ok(None);
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn open_regular_file_no_follow(
+    workspace: &FsPath,
+    relative_path: &FsPath,
+) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Component;
+
+    let mut dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(workspace)?;
+    let mut components = relative_path.components().peekable();
+
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "git worktree file path must be relative",
+            ));
+        };
+        let name = CString::new(part.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "git worktree file path contains an interior NUL byte",
+            )
+        })?;
+        let is_leaf = components.peek().is_none();
+        let flags = if is_leaf {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        let fd = unsafe {
+            // SAFETY: `dir` is an open directory file descriptor and `name` is a
+            // NUL-terminated component derived from a validated relative path.
+            libc::openat(dir.as_raw_fd(), name.as_ptr(), flags)
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let opened = unsafe {
+            // SAFETY: `fd` was returned by a successful `openat` call above and
+            // is transferred exactly once into `File` ownership here.
+            fs::File::from_raw_fd(fd)
+        };
+        if is_leaf {
+            return Ok(opened);
+        }
+        dir = opened;
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "git worktree file path must name a file",
+    ))
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_no_follow(
+    workspace: &FsPath,
+    relative_path: &FsPath,
+) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).open(workspace.join(relative_path))
+}
+
+fn is_symlink_follow_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 fn run_git(workspace: &FsPath, args: &[&str]) -> ServerResult<String> {
