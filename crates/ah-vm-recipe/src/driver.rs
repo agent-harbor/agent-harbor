@@ -123,6 +123,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         opts: BuildOptions,
         ah_self_digest: &str,
     ) -> anyhow::Result<BuildOutcome> {
+        recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+
         // 1. Resolve base image alias → digest.  For devcontainer
         // recipes we historically used the image string verbatim
         // because the VmOrchestrator was VM-only.  SC25 C3 added

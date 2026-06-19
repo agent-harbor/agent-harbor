@@ -91,6 +91,8 @@ pub struct CacheInputs<'a> {
 pub fn compute_per_stage_cache_keys(
     inputs: &CacheInputs<'_>,
 ) -> anyhow::Result<Vec<(usize, CacheKey)>> {
+    inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+
     // Recipe-meta prefix: feed once at the top, then per-stage we
     // extend it. `sha2::Sha256` is `Clone`, so we incrementally
     // extend a running hasher and snapshot it after each stage.
@@ -135,6 +137,8 @@ pub fn compute_per_stage_cache_keys(
 
 /// Compute the cache key per the spec.
 pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
+    inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+
     let mut hasher = Sha256::new();
 
     // (1) base image digest

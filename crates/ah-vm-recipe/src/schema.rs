@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -440,6 +440,28 @@ impl Recipe {
                 )));
             }
 
+            validate_recipe_relative_path(
+                &format!("stage '{}': script", stage.name),
+                &stage.script,
+                false,
+            )?;
+
+            for input in &stage.cache_key_inputs {
+                validate_recipe_relative_path(
+                    &format!("stage '{}': cache_key_inputs", stage.name),
+                    input,
+                    false,
+                )?;
+            }
+
+            for share in &stage.shares {
+                validate_recipe_relative_path(
+                    &format!("stage '{}': [[stage.share]].host", stage.name),
+                    &share.host,
+                    true,
+                )?;
+            }
+
             // Stage env keys render into shell variable assignments
             // in the Docker dispatch path; keep them to portable
             // POSIX-style identifiers.
@@ -487,6 +509,10 @@ impl Recipe {
             }
         }
 
+        if let Some(finalize_script) = &self.shutdown.finalize_script {
+            validate_recipe_relative_path("[shutdown].finalize_script", finalize_script, false)?;
+        }
+
         Ok(())
     }
 }
@@ -531,6 +557,45 @@ fn is_valid_env_name(name: &str) -> bool {
         return false;
     }
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn validate_recipe_relative_path(
+    field: &str,
+    value: &str,
+    allow_current_dir: bool,
+) -> Result<(), RecipeError> {
+    if value.is_empty() {
+        return Err(RecipeError::Validation(format!(
+            "{field} must be a non-empty recipe-relative path"
+        )));
+    }
+    if value.contains('\\') {
+        return Err(RecipeError::Validation(format!(
+            "{field} = '{value}' must use POSIX '/' separators and stay under the recipe root"
+        )));
+    }
+
+    let mut has_normal_component = false;
+    for component in Path::new(value).components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RecipeError::Validation(format!(
+                    "{field} = '{value}' must stay under the recipe root and must not contain \
+                     absolute paths or '..' components"
+                )));
+            }
+        }
+    }
+
+    if !allow_current_dir && !has_normal_component {
+        return Err(RecipeError::Validation(format!(
+            "{field} = '{value}' must name a file under the recipe root"
+        )));
+    }
+
+    Ok(())
 }
 
 /// Per-spec §"Secret + host-file hygiene": dest paths must be under
@@ -995,6 +1060,132 @@ tags = ["latest"]
         let err = Recipe::from_str(bad).expect_err("should reject /etc dest");
         let msg = format!("{err}");
         assert!(msg.contains("/etc"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_recipe_relative_path_traversal() {
+        let bad_script = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "../outside.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad_script).expect_err("should reject script traversal");
+        let msg = format!("{err}");
+        assert!(msg.contains("script"), "got: {msg}");
+        assert!(msg.contains("recipe root"), "got: {msg}");
+
+        let bad_share = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "stage.sh"
+
+[[stage.share]]
+host = "../outside"
+tag = "host"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad_share).expect_err("should reject share traversal");
+        let msg = format!("{err}");
+        assert!(msg.contains("[[stage.share]].host"), "got: {msg}");
+
+        let bad_cache_input = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "stage.sh"
+cache_key_inputs = ["../secret/**"]
+
+[output]
+tags = ["latest"]
+"#;
+        let err =
+            Recipe::from_str(bad_cache_input).expect_err("should reject cache input traversal");
+        let msg = format!("{err}");
+        assert!(msg.contains("cache_key_inputs"), "got: {msg}");
+
+        let bad_finalize = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "stage.sh"
+
+[output]
+tags = ["latest"]
+
+[shutdown]
+finalize_script = "../finalize.sh"
+"#;
+        let err = Recipe::from_str(bad_finalize).expect_err("should reject finalize traversal");
+        let msg = format!("{err}");
+        assert!(msg.contains("finalize_script"), "got: {msg}");
+    }
+
+    #[test]
+    fn accepts_current_directory_stage_share() {
+        let good = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+image = "img"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s"
+script = "stage.sh"
+
+[[stage.share]]
+host = "."
+tag = "host"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(good).expect("current directory share should be valid");
+        assert_eq!(recipe.stages[0].shares[0].host, ".");
     }
 
     // ------------------------------------------------------------------
