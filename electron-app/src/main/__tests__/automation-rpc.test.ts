@@ -10,11 +10,16 @@
  * - Type definitions and interfaces
  * - Protocol compliance
  *
- * Note: Since the actual AutomationRpcServer depends on Electron APIs that aren't
- * available in the test environment, we test the protocol and types separately.
+ * Electron-dependent server behavior is exercised through bundled test-time mocks
+ * for Electron and Playwright.
  */
 
 import { test, expect } from '@playwright/test';
+import { build } from 'esbuild';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { pathToFileURL } from 'url';
 
 // ============================================================================
 // JSON-RPC 2.0 Error Codes (mirrored from automation-rpc.ts for testing)
@@ -133,6 +138,399 @@ interface SubmitResearchBriefResponse {
   model?: string;
   durationMs?: number;
 }
+
+// ============================================================================
+// Behavioral AutomationRpcServer Test Harness
+// ============================================================================
+
+interface AutomationRpcTestState {
+  fromPathCalls: string[];
+  sessions: Array<Record<string, unknown>>;
+  browserWindows: Array<{
+    options: {
+      show?: boolean;
+      width?: number;
+      height?: number;
+      webPreferences?: {
+        session?: Record<string, unknown>;
+      };
+    };
+    loadedUrls: string[];
+    closed: boolean;
+  }>;
+  launchPersistentContextCalls: unknown[][];
+}
+
+declare global {
+  // Test-time shared state used by the bundled Electron/Playwright mocks.
+  // eslint-disable-next-line no-var
+  var __automationRpcTestState: AutomationRpcTestState | undefined;
+}
+
+interface AutomationRpcModule {
+  AutomationRpcServer: new () => Record<string, unknown>;
+  JsonRpcErrorCode: typeof JsonRpcErrorCode;
+}
+
+function createAutomationRpcTestState(): AutomationRpcTestState {
+  return {
+    fromPathCalls: [],
+    sessions: [],
+    browserWindows: [],
+    launchPersistentContextCalls: [],
+  };
+}
+
+async function withAutomationRpcModule<T>(
+  run: (module: AutomationRpcModule, state: AutomationRpcTestState) => Promise<T>,
+): Promise<T> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'automation-rpc-test-'));
+  const electronMockPath = join(tempDir, 'electron-mock.mjs');
+  const playwrightMockPath = join(tempDir, 'playwright-mock.mjs');
+  const adaptersMockPath = join(tempDir, 'adapters-mock.mjs');
+  const bundlePath = join(tempDir, 'automation-rpc.bundle.mjs');
+
+  await writeFile(
+    electronMockPath,
+    `
+const state = () => {
+  if (!globalThis.__automationRpcTestState) {
+    throw new Error('automation RPC test state is not installed');
+  }
+  return globalThis.__automationRpcTestState;
+};
+
+export const app = {
+  getPath: name => '/tmp/automation-rpc-test-user-data',
+  quit: () => undefined,
+};
+
+export const session = {
+  fromPath: path => {
+    const profileSession = {
+      path,
+      cookies: { get: async () => [] },
+      setPermissionRequestHandler: () => undefined,
+      webRequest: {
+        onBeforeRequest: () => undefined,
+        onCompleted: () => undefined,
+        onErrorOccurred: () => undefined,
+      },
+    };
+    state().fromPathCalls.push(path);
+    state().sessions.push(profileSession);
+    return profileSession;
+  },
+};
+
+export class BrowserWindow {
+  constructor(options) {
+    this.options = options;
+    this.loadedUrls = [];
+    this.closed = false;
+    this.visible = options.show === true;
+    this.webContents = {
+      on: () => undefined,
+      setWindowOpenHandler: () => undefined,
+      executeJavaScript: async () => undefined,
+      getURL: () => this.loadedUrls.at(-1) || 'about:blank',
+      sendInputEvent: () => undefined,
+      insertText: async () => undefined,
+      capturePage: async () => ({ toPNG: () => Buffer.from('') }),
+    };
+    state().browserWindows.push(this);
+  }
+
+  async loadURL(url) {
+    this.loadedUrls.push(url);
+  }
+
+  isDestroyed() {
+    return this.closed;
+  }
+
+  isVisible() {
+    return this.visible;
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  show() {
+    this.visible = true;
+  }
+
+  hide() {
+    this.visible = false;
+  }
+
+  focus() {}
+
+  getBounds() {
+    return { width: this.options.width || 1280, height: this.options.height || 900 };
+  }
+
+  setSize(width, height) {
+    this.options.width = width;
+    this.options.height = height;
+  }
+
+  setBounds(bounds) {
+    this.options.width = bounds.width;
+    this.options.height = bounds.height;
+  }
+}
+`,
+  );
+
+  await writeFile(
+    playwrightMockPath,
+    `
+export const chromium = {
+  connectOverCDP: async () => ({
+    isConnected: () => true,
+    contexts: () => [],
+  }),
+  launchPersistentContext: async (...args) => {
+    globalThis.__automationRpcTestState.launchPersistentContextCalls.push(args);
+    throw new Error('standalone Chromium must not be launched');
+  },
+};
+`,
+  );
+
+  await writeFile(
+    adaptersMockPath,
+    `
+class MockAdapter {
+  async verifyLogin() {
+    return { status: 'authenticated', username: 'test-user' };
+  }
+
+  async selectModel() {}
+
+  async *submitPrompt() {
+    yield { event: 'started', model: 'mock-model' };
+    yield { event: 'text_delta', content: 'mock content' };
+    yield { event: 'completed', durationMs: 7 };
+  }
+
+  async *startDeepResearch(frame, prompt, options) {
+    yield* this.submitPrompt(frame, prompt, options);
+  }
+}
+
+export class ChatServiceAdapter {}
+export const ChatGptAdapter = MockAdapter;
+export const ClaudeAdapter = MockAdapter;
+export const GeminiAdapter = MockAdapter;
+export const GrokAdapter = MockAdapter;
+export const chatStreamEventToJson = event => event;
+`,
+  );
+
+  await build({
+    entryPoints: [join(process.cwd(), 'src/main/automation-rpc.ts')],
+    outfile: bundlePath,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+    logLevel: 'silent',
+    plugins: [
+      {
+        name: 'automation-rpc-test-mocks',
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^electron$/ }, () => ({ path: electronMockPath }));
+          buildApi.onResolve({ filter: /^playwright$/ }, () => ({ path: playwrightMockPath }));
+          buildApi.onResolve({ filter: /^\.\/browser-automation\/adapters$/ }, () => ({
+            path: adaptersMockPath,
+          }));
+        },
+      },
+    ],
+  });
+
+  const state = createAutomationRpcTestState();
+  globalThis.__automationRpcTestState = state;
+
+  try {
+    const module = (await import(
+      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
+    )) as AutomationRpcModule;
+    return await run(module, state);
+  } finally {
+    delete globalThis.__automationRpcTestState;
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function captureStdout(run: () => Promise<void>): Promise<unknown[]> {
+  const originalWrite = process.stdout.write;
+  const chunks: string[] = [];
+  process.stdout.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+    const callback = args.find((arg): arg is () => void => typeof arg === 'function');
+    callback?.();
+    return true;
+  }) as typeof process.stdout.write;
+
+  try {
+    await run();
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+
+  return chunks
+    .join('')
+    .split(/\n/)
+    .filter(line => line.trim() !== '')
+    .map(line => JSON.parse(line) as unknown);
+}
+
+async function invokeRpc(
+  server: Record<string, unknown>,
+  method: string,
+  params: unknown,
+  id: number,
+): Promise<Array<Record<string, unknown>>> {
+  const request = JSON.stringify({ jsonrpc: '2.0', method, params, id });
+  const messages = await captureStdout(async () => {
+    await (server as { handleLine(line: string): Promise<void> }).handleLine(request);
+  });
+  return messages as Array<Record<string, unknown>>;
+}
+
+async function shutdownServer(server: Record<string, unknown>): Promise<void> {
+  await captureStdout(async () => {
+    await (server as { shutdown(): Promise<void> }).shutdown();
+  });
+}
+
+function rpcResponse(
+  messages: Array<Record<string, unknown>>,
+  id: number,
+): Record<string, unknown> {
+  const response = messages.find(message => message.id === id);
+  expect(response).toBeTruthy();
+  return response!;
+}
+
+test.describe('modern browser automation path', () => {
+  test('submitResearchBrief rejects options.browserExecutable with the modern-path error', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }) => {
+      const server = new AutomationRpcServer();
+
+      const messages = await invokeRpc(
+        server,
+        'submitResearchBrief',
+        {
+          provider: 'claude',
+          profilePath: '/tmp/test-profile',
+          researchBrief: 'Test brief',
+          options: {
+            browserExecutable: '/usr/bin/chromium',
+          },
+        },
+        101,
+      );
+
+      const response = rpcResponse(messages, 101);
+      expect(response.error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        message:
+          'options.browserExecutable is no longer supported; browser automation uses the Electron app browser',
+      });
+    });
+  });
+
+  test('submitResearchBrief opens the shared Electron session.fromPath browser path', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      (
+        server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        waitForLoadState: async () => undefined,
+        url: () => 'https://claude.ai/chat',
+        $: async () => null,
+        waitForNavigation: async () => undefined,
+        mainFrame: () => ({ url: () => 'https://claude.ai/chat' }),
+      });
+
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+        realSetTimeout(handler, timeout === 3000 ? 0 : timeout, ...args)) as typeof setTimeout;
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'submitResearchBrief',
+          {
+            provider: 'claude',
+            profilePath: '/tmp/ah-profile',
+            researchBrief: 'Test brief',
+            options: {
+              timeout: 300,
+              stream: false,
+            },
+          },
+          102,
+        );
+
+        const response = rpcResponse(messages, 102);
+        expect(response.result).toMatchObject({
+          content: 'mock content',
+          model: 'mock-model',
+          durationMs: 7,
+        });
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join('/tmp/ah-profile', 'browsers', 'chromium')]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession opens the shared Electron session.fromPath browser path', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath: '/tmp/start-profile',
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          103,
+        );
+
+        const response = rpcResponse(messages, 103);
+        expect(response.result).toMatchObject({
+          sessionId: expect.any(String),
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([join('/tmp/start-profile', 'browsers', 'chromium')]);
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+});
 
 // ============================================================================
 // Request Validation Helper

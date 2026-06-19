@@ -125,6 +125,7 @@ default = ["zfs", "btrfs", "embeddings"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
+test-support = []
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are

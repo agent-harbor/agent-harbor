@@ -641,6 +641,18 @@
     narrowly defaults =SelectionStrategy::Auto= when account selection is not
     otherwise specified; other review entry points keep their previous defaults.
 
+    Follow-up browser path alignment on 2026-06-19 removed the legacy
+    standalone Chromium bypass from production ask-expert/proxy RPC paths.
+    =submitResearchBrief= and legacy =startSession= now create their windows
+    through the same Electron app browser path as =sessionOpen=, using
+    =session.fromPath(<profile>/browsers/chromium)= for profile isolation.
+    =submitResearchBrief= then attaches Playwright to that Electron window over
+    CDP so the existing provider adapters can drive the page. The deprecated
+    =--browser-executable=, =AH_AGENT_BROWSER_EXECUTABLE=, and config
+    =browser_executable= inputs remain accepted only for compatibility and are
+    ignored instead of being forwarded to Electron; the ask-expert resolution
+    path emits compatibility warnings for those deprecated inputs.
+
 *** Key Source Files
     - crates/ah-credentials/src/types.rs — =RateLimitInfo= fields, account =browser_profile= binding, legacy serde defaults, =UsageRecord= conversion, telemetry persistence tests.
     - crates/ah-credentials/src/selection.rs — Auto scoring consumes explicit =window_seconds= and policy regression coverage.
@@ -648,6 +660,8 @@
     - crates/ah-cli/src/credentials/usage_refresh.rs — opt-in refresh worker/loop, production browser runner with explicit profile binding, deterministic fixture runner.
     - crates/ah-cli/src/credentials/commands.rs — =refresh-usage= command and =verify --json= usage payload.
     - crates/ah-cli/src/review.rs — =review codebase= Auto default and dry-run fan-out display.
+    - electron-app/src/main/automation-rpc.ts — shared Electron app browser opening path for =sessionOpen=, =startSession=, and =submitResearchBrief=; deprecated =browserExecutable= requests are rejected.
+    - crates/ah-cli/src/cloud_coding.rs and crates/llm-api-proxy/src/browser_backend.rs — ask-expert/proxy RPC callers no longer forward deprecated browser executable overrides.
     - crates/ah-cli/tests/credentials_commands.rs and review_codebase_concurrency.rs — required CLI e2e coverage.
 
 *** Verification Notes
@@ -660,6 +674,12 @@
     - =cargo fmt --all -- --check= passes.
     - =cargo check -p ah-cli -p ah-credentials= passes.
     - =just lint-rust= passes.
+    - =just test-rust-single test_submit_research_brief_params_never_include_browser_executable= passes.
+    - =just test-rust-single test_browser_executable_cli_ignored= passes.
+    - =just test-rust-single submit_rpc_omits_deprecated_browser_executable= passes.
+    - =just test-rust-single test_submit_research_brief_rpc_params_do_not_include_browser_executable= passes.
+    - =cd electron-app && npx tsc --noEmit= passes.
+    - =cd electron-app && npx playwright test src/main/__tests__/automation-rpc.test.ts --grep "modern browser automation path"= passes.
     - =prek run= passes on the staged M6 candidate; unrelated unstaged =yarn.lock= and =crates/agentfs-core/bin/= state was stashed/restored by the hook runner.
     - =just test-rust= was run on the final code tree and failed outside M6: 13,842 passed, 7 failed, 69 skipped. Reported failures were =test_workspace_zfs_snapshot= (privileged ZFS daemon not running), =test_overlay_isolation_via_rest_api= (overlay working-copy mode unavailable), =verify_complete_rest_coverage_matrix= and =verify_complete_rest_coverage_matrix_green= (pre-existing GET /api/v1/messages coverage gap), =scenario_emacs_open_new_instance_tmux= (tmux socket path-length error), =session_file_agreement_codex= (Codex session-file agreement timeout), and =e2e_neovim_sandboxed_retarget= (missing AH_JSON_END marker in Neovim harness output).
 

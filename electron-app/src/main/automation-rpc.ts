@@ -16,10 +16,11 @@
 import { app, BrowserWindow, session as electronSession, type Session } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import vm from 'node:vm';
-import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
-import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
+import { chromium, type Browser, type Frame, type Page } from 'playwright';
+import { type AutomationShell } from './browser-automation/automation-shell';
 import {
   ChatServiceAdapter,
   ChatGptAdapter,
@@ -28,44 +29,6 @@ import {
   GrokAdapter,
   chatStreamEventToJson,
 } from './browser-automation/adapters';
-
-// ============================================================================
-// Standalone Browser Configuration
-// ============================================================================
-
-/**
- * Anti-detection arguments for standalone Chromium browser.
- * These flags help bypass Cloudflare bot detection when using browserExecutable.
- *
- * @see https://github.com/nickvdyck/playwright-extra/issues/68
- */
-const ANTI_DETECTION_ARGS = [
-  // Disable automation-related Blink features
-  '--disable-blink-features=AutomationControlled',
-  // Disable automation-related Chrome features
-  '--disable-features=AutomationControlled',
-  // Skip first-run dialogs
-  '--no-first-run',
-  // Hide "Chrome is being controlled by automated test software" infobar
-  '--disable-infobars',
-  // Use GNOME Keyring for cookie decryption on Linux (matches what
-  // `ah browser-profiles login` uses with the system Chromium).
-  // Playwright defaults to --password-store=basic which cannot decrypt
-  // cookies encrypted with GNOME Keyring's v10 key.
-  '--password-store=gnome-libsecret',
-];
-
-/**
- * Default arguments that Playwright adds which should be removed for anti-detection.
- */
-const IGNORED_DEFAULT_ARGS = [
-  '--enable-automation',
-  // Playwright defaults to --password-store=basic and --use-mock-keychain,
-  // which prevent Chromium from using the system keyring. We override
-  // password-store above and must suppress mock-keychain here.
-  '--password-store=basic',
-  '--use-mock-keychain',
-];
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -317,13 +280,6 @@ export interface SubmitResearchBriefRequest {
     /** Window height. Default: 900 */
     height?: number;
     /**
-     * Path to alternative browser executable (Chromium, Chrome, or Edge).
-     * When specified, bypasses Electron and uses Playwright directly with
-     * the specified browser. This is useful for testing without Electron
-     * or in CI/CD environments with headless browsers.
-     */
-    browserExecutable?: string;
-    /**
      * Enable deep research mode for more thorough research with multi-step
      * web searches. Supported by ChatGPT and Gemini.
      * Note: Deep research takes significantly longer than normal queries.
@@ -389,12 +345,10 @@ interface AutomationSession {
   adapter?: ChatServiceAdapter;
   /** Playwright Frame for adapter operations. */
   frame?: Frame;
-  /** CDP-connected browser (used in Electron mode to connect Playwright to self). */
-  cdpBrowser?: import('playwright').Browser;
-  /** Standalone browser context (used when browserExecutable is specified). */
-  standaloneBrowserContext?: BrowserContext;
-  /** Standalone browser page (used when browserExecutable is specified). */
-  standalonePage?: Page;
+  /** Profile-bound browser instance that owns the Electron BrowserWindow. */
+  browserInstanceId?: string;
+  /** Playwright Page attached over CDP to the Electron BrowserWindow. */
+  page?: Page;
 }
 
 interface BrowserAutomationInstance {
@@ -440,6 +394,7 @@ type RpcMethodHandler = (params: unknown) => Promise<unknown>;
 export class AutomationRpcServer {
   private sessions: Map<string, AutomationSession> = new Map();
   private browserInstances: Map<string, BrowserAutomationInstance> = new Map();
+  private cdpBrowser: Browser | null = null;
   private readline: Interface | null = null;
   private isShuttingDown = false;
   private methods: Map<string, RpcMethodHandler>;
@@ -679,16 +634,13 @@ export class AutomationRpcServer {
     // Determine start URL
     const startUrl = request.options?.startUrl ?? PROVIDER_URLS[request.provider];
 
-    // Create automation shell for this session
-    const shell = new AutomationShell();
-
     // Create session record
     const session: AutomationSession = {
       id: sessionId,
       provider: request.provider,
       profilePath: request.profilePath,
       state: 'starting',
-      shell,
+      shell: null,
       window: null,
       startedAt: new Date(),
       timeout: request.options?.timeout ?? 300000,
@@ -702,23 +654,15 @@ export class AutomationRpcServer {
     }, session.timeout);
 
     try {
-      // Set user data path for profile isolation
-      // Note: This must be done before any windows are created
-      // In automation mode, we set this on app startup based on the first session
-      // For subsequent sessions with different profiles, we rely on webview partitions
-
-      // Create the window
-      const windowOpts: AutomationShellOptions = {
-        show: request.options?.headless === false,
-        width: request.options?.width ?? 1280,
-        height: request.options?.height ?? 900,
-      };
-
-      const window = await shell.ensureWindow(windowOpts);
-      session.window = window;
-
-      // Load the target URL
-      await shell.loadTarget(startUrl);
+      const instance = await this.openBrowserAutomationInstance(request.profilePath, {
+        headless: request.options?.headless,
+        startUrl,
+        timeout: session.timeout,
+        width: request.options?.width,
+        height: request.options?.height,
+      });
+      session.browserInstanceId = instance.id;
+      session.window = instance.window;
 
       // Update session state
       session.state = 'ready';
@@ -751,15 +695,41 @@ export class AutomationRpcServer {
    */
   private async handleSessionOpen(params: unknown): Promise<string> {
     const request = this.validateSessionOpenRequest(params);
+
+    try {
+      const instance = await this.openBrowserAutomationInstance(request.profile, {
+        headless: request.options?.headless,
+        startUrl: request.options?.startUrl,
+        timeout: request.options?.timeout,
+        width: request.options?.width,
+        height: request.options?.height,
+      });
+      return instance.id;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown sessionOpen error';
+      throw new RpcError(JsonRpcErrorCode.SessionError, message);
+    }
+  }
+
+  private async openBrowserAutomationInstance(
+    profile: string,
+    options?: {
+      headless?: boolean;
+      startUrl?: string;
+      timeout?: number;
+      width?: number;
+      height?: number;
+    },
+  ): Promise<BrowserAutomationInstance> {
     const instanceId = randomUUID();
-    const timeout = request.options?.timeout ?? 60000;
-    const chromiumProfilePath = join(request.profile, 'browsers', 'chromium');
+    const timeout = options?.timeout ?? 60000;
+    const chromiumProfilePath = join(profile, 'browsers', 'chromium');
     const profileSession = electronSession.fromPath(chromiumProfilePath);
 
     const window = new BrowserWindow({
-      show: request.options?.headless === false,
-      width: request.options?.width ?? 1280,
-      height: request.options?.height ?? 900,
+      show: options?.headless === false,
+      width: options?.width ?? 1280,
+      height: options?.height ?? 900,
       webPreferences: {
         session: profileSession,
         contextIsolation: true,
@@ -771,7 +741,7 @@ export class AutomationRpcServer {
 
     const instance: BrowserAutomationInstance = {
       id: instanceId,
-      profile: request.profile,
+      profile,
       chromiumProfilePath,
       electronSession: profileSession,
       window,
@@ -791,12 +761,11 @@ export class AutomationRpcServer {
     }, timeout);
 
     try {
-      await window.loadURL(request.options?.startUrl ?? 'about:blank');
-      return instanceId;
+      await window.loadURL(options?.startUrl ?? 'about:blank');
+      return instance;
     } catch (error) {
       await this.closeBrowserInstanceById(instanceId);
-      const message = error instanceof Error ? error.message : 'Unknown sessionOpen error';
-      throw new RpcError(JsonRpcErrorCode.SessionError, message);
+      throw error;
     }
   }
 
@@ -1211,6 +1180,72 @@ export class AutomationRpcServer {
     });
   }
 
+  private async attachPlaywrightToBrowserInstance(
+    instance: BrowserAutomationInstance,
+    timeoutMs: number,
+  ): Promise<Page> {
+    const browser = await this.ensureCdpBrowser();
+    const marker = `ah-browser-instance:${instance.id}`;
+    await instance.window.webContents.executeJavaScript(
+      `Object.defineProperty(window, "__ahBrowserInstanceId", { value: ${JSON.stringify(marker)}, configurable: true });`,
+      true,
+    );
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      for (const context of browser.contexts()) {
+        for (const page of context.pages()) {
+          const matches = await page
+            .evaluate(expected => (globalThis as any).__ahBrowserInstanceId === expected, marker)
+            .catch(() => false);
+          if (matches) {
+            return page;
+          }
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    throw new RpcError(
+      JsonRpcErrorCode.SessionError,
+      `Unable to attach Playwright to Electron browser instance ${instance.id}`,
+    );
+  }
+
+  private async ensureCdpBrowser(): Promise<Browser> {
+    if (this.cdpBrowser?.isConnected()) {
+      return this.cdpBrowser;
+    }
+
+    const endpoint = await this.resolveDevToolsEndpoint();
+    this.cdpBrowser = await chromium.connectOverCDP(endpoint);
+    return this.cdpBrowser;
+  }
+
+  private async resolveDevToolsEndpoint(): Promise<string> {
+    const activePortPath = join(app.getPath('userData'), 'DevToolsActivePort');
+    const deadline = Date.now() + 10000;
+
+    while (Date.now() < deadline) {
+      if (existsSync(activePortPath)) {
+        const [port] = readFileSync(activePortPath, 'utf8').trim().split(/\r?\n/);
+        if (/^\d+$/.test(port)) {
+          return `http://127.0.0.1:${port}`;
+        }
+        throw new RpcError(
+          JsonRpcErrorCode.SessionError,
+          `Invalid DevToolsActivePort file at ${activePortPath}`,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    throw new RpcError(
+      JsonRpcErrorCode.SessionError,
+      `DevToolsActivePort file not found at ${activePortPath}. Electron must be started with --remote-debugging-port=0 for browser automation.`,
+    );
+  }
+
   /**
    * Validate StartSessionRequest parameters.
    */
@@ -1271,7 +1306,7 @@ export class AutomationRpcServer {
     // Get current URL if window is available
     let currentUrl: string | undefined;
     if (session.window && !session.window.isDestroyed()) {
-      currentUrl = session.shell?.url() ?? undefined;
+      currentUrl = session.shell?.url() ?? session.window.webContents.getURL() ?? undefined;
     }
 
     // Check if window is visible
@@ -1405,7 +1440,12 @@ export class AutomationRpcServer {
     const { sessionId } = this.validateSessionIdParam(params);
     const session = this.getSession(sessionId);
 
-    session.shell!.show();
+    if (session.shell) {
+      session.shell.show();
+    } else if (session.window && !session.window.isDestroyed()) {
+      session.window.show();
+      session.window.focus();
+    }
   }
 
   /**
@@ -1415,7 +1455,11 @@ export class AutomationRpcServer {
     const { sessionId } = this.validateSessionIdParam(params);
     const session = this.getSession(sessionId);
 
-    session.shell!.hide();
+    if (session.shell) {
+      session.shell.hide();
+    } else if (session.window && !session.window.isDestroyed()) {
+      session.window.hide();
+    }
   }
 
   /**
@@ -1427,7 +1471,11 @@ export class AutomationRpcServer {
     // Use Array.from to convert Map values to array for iteration compatibility
     const sessionsArray = Array.from(this.sessions.values());
     for (const session of sessionsArray) {
-      const currentUrl = session.shell?.url() ?? undefined;
+      const currentUrl =
+        session.shell?.url() ??
+        (session.window && !session.window.isDestroyed()
+          ? session.window.webContents.getURL()
+          : undefined);
       const visible = session.window?.isVisible() ?? false;
 
       statuses.push({
@@ -1485,10 +1533,6 @@ export class AutomationRpcServer {
     // Calculate timeout in milliseconds (default: 300 seconds = 5 minutes)
     const timeoutMs = (request.options?.timeout ?? 300) * 1000;
     const shouldStream = request.options?.stream !== false;
-    const browserExecutable = request.options?.browserExecutable;
-
-    // Determine if we should use standalone browser mode (bypass Electron)
-    const useStandaloneBrowser = !!browserExecutable;
 
     // Create adapter based on provider
     const adapter = this.createAdapter(request.provider);
@@ -1519,132 +1563,53 @@ export class AutomationRpcServer {
         this.sendNotification('researchBriefStarting', {
           sessionId,
           provider: request.provider,
-          browserExecutable: browserExecutable ?? undefined,
         });
       }
 
       // Determine start URL
       const startUrl = PROVIDER_URLS[request.provider];
 
-      // Frame/Page reference for the adapter (either from Electron webview or standalone browser)
-      let frame: Frame | Page;
+      const instance = await this.openBrowserAutomationInstance(request.profilePath, {
+        startUrl,
+        timeout: timeoutMs,
+        width: request.options?.width,
+        height: request.options?.height,
+      });
+      session.browserInstanceId = instance.id;
+      session.window = instance.window;
 
-      if (useStandaloneBrowser) {
-        // ============================================================
-        // Standalone Browser Mode (using browserExecutable)
-        // ============================================================
-        // This mode bypasses Electron entirely and uses Playwright directly
-        // with the specified browser executable (Chromium, Chrome, or Edge).
-        // Useful for testing without Electron or in CI/CD environments.
-        // ============================================================
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      session.page = page;
 
-        console.log(`[AutomationRpcServer] Using standalone browser: ${browserExecutable}`);
+      await page
+        .waitForLoadState('domcontentloaded', { timeout: timeoutMs })
+        .catch(() => undefined);
 
-        // Construct the chromium profile path from the agent browser profile
-        // The profile structure is: <profilePath>/browsers/chromium/
-        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
-
-        // Launch persistent browser context with anti-detection flags
-        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
-          headless: true, // Always headless for research briefs via CLI
-          executablePath: browserExecutable,
-          timeout: timeoutMs,
-          args: ANTI_DETECTION_ARGS,
-          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
-          viewport: {
-            width: request.options?.width ?? 1280,
-            height: request.options?.height ?? 900,
-          },
-          locale: 'en-US',
-        });
-
-        session.standaloneBrowserContext = browserContext;
-
-        // Get or create the first page
-        const pages = browserContext.pages();
-        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
-        session.standalonePage = page;
-
-        // Navigate to the provider URL
-        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-
-        // Use the page directly as the frame interface
-        // The adapters use Page-compatible Frame interface
-        frame = page.mainFrame();
-      } else {
-        // ============================================================
-        // Electron Mode (default) — Persistent Chromium Context
-        // ============================================================
-        // Use Playwright's persistent context with the profile's
-        // browsers/chromium directory. This shares cookies with the
-        // health check and standalone browser mode, and uses Electron's
-        // Chromium binary for a stock rendering engine.
-        //
-        // The Electron process itself serves only as the RPC host; the
-        // actual browser automation runs in a Playwright-driven Chromium
-        // instance that shares the profile's cookie store.
-
-        // Construct the chromium profile path
-        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
-
-        // Launch persistent browser context with the system Chromium binary.
-        // The system Chromium shares the same cookie encryption key (GNOME
-        // Keyring on Linux) as the browser used for `ah browser-profiles login`,
-        // so it can decrypt existing session cookies. AH_CHROMIUM_PATH is set
-        // by the Rust CLI; if absent we fall back to Playwright's bundled
-        // Chromium (which uses --password-store=basic and can only read
-        // cookies stored with that key).
-        const systemChromium = process.env.AH_CHROMIUM_PATH;
-        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
-          headless: false,
-          ...(systemChromium ? { executablePath: systemChromium } : {}),
-          timeout: timeoutMs,
-          args: ANTI_DETECTION_ARGS,
-          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
-          viewport: {
-            width: request.options?.width ?? 1280,
-            height: request.options?.height ?? 900,
-          },
-          locale: 'en-US',
-        });
-
-        session.standaloneBrowserContext = browserContext;
-
-        // Get or create the first page
-        const pages = browserContext.pages();
-        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
-        session.standalonePage = page;
-
-        // Navigate to the provider URL
-        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-
-        // Handle Google consent page (shown for Gemini/Google services
-        // when no CONSENT cookie is set in the profile)
-        if (page.url().includes('consent.google.com')) {
-          const consentButtons = [
-            'button[aria-label="Accept all"]',
-            'button:has-text("Accept all")',
-            'button:has-text("I agree")',
-            'button:has-text("Agree")',
-            'form[action*="consent"] button',
-          ];
-          for (const selector of consentButtons) {
-            try {
-              const btn = await page.$(selector);
-              if (btn) {
-                await btn.click();
-                await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
-                break;
-              }
-            } catch {
-              // Try next selector
+      // Handle Google consent page (shown for Gemini/Google services when no
+      // CONSENT cookie is set in the profile).
+      if (page.url().includes('consent.google.com')) {
+        const consentButtons = [
+          'button[aria-label="Accept all"]',
+          'button:has-text("Accept all")',
+          'button:has-text("I agree")',
+          'button:has-text("Agree")',
+          'form[action*="consent"] button',
+        ];
+        for (const selector of consentButtons) {
+          try {
+            const btn = await page.$(selector);
+            if (btn) {
+              await btn.click();
+              await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+              break;
             }
+          } catch {
+            // Try next selector.
           }
         }
-
-        frame = page.mainFrame();
       }
 
+      const frame = page.mainFrame();
       session.frame = frame;
 
       // Update session state
@@ -2057,13 +2022,10 @@ export class AutomationRpcServer {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
       }
 
-      if (
-        options.browserExecutable !== undefined &&
-        typeof options.browserExecutable !== 'string'
-      ) {
+      if (options.browserExecutable !== undefined) {
         throw new RpcError(
           JsonRpcErrorCode.InvalidParams,
-          'options.browserExecutable must be a string',
+          'options.browserExecutable is no longer supported; browser automation uses the Electron app browser',
         );
       }
 
@@ -2153,32 +2115,9 @@ export class AutomationRpcServer {
     // Update state
     session.state = 'closed';
 
-    // Close standalone browser context if it exists (alternative browser mode)
-    if (session.standaloneBrowserContext) {
-      try {
-        await session.standaloneBrowserContext.close();
-      } catch (error) {
-        console.error(
-          `[AutomationRpcServer] Error closing standalone browser for session ${sessionId}:`,
-          error,
-        );
-      }
-    }
-
-    // Close CDP browser connection if it exists (Electron mode)
-    if (session.cdpBrowser) {
-      try {
-        await session.cdpBrowser.close();
-      } catch (error) {
-        console.error(
-          `[AutomationRpcServer] Error closing CDP browser for session ${sessionId}:`,
-          error,
-        );
-      }
-    }
-
-    // Close the window if it exists (Electron mode)
-    if (session.window && !session.window.isDestroyed()) {
+    if (session.browserInstanceId) {
+      await this.closeBrowserInstanceById(session.browserInstanceId);
+    } else if (session.window && !session.window.isDestroyed()) {
       session.window.close();
     }
 

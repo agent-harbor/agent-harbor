@@ -32,8 +32,9 @@ harness = true
 
 # Browser profiles
 agent-browser-profiles = { workspace = true }
-# Agent Harbor CLI (for types and utilities)
-ah-cli = { workspace = true }
+# Agent Harbor CLI (for types and request-construction test support)
+ah-cli = { workspace = true, features = ["test-support"] }
+ah-config-types = { workspace = true }
 
 # Core dependencies
 anyhow = "1.0"

@@ -50,7 +50,6 @@ impl std::fmt::Display for ResearchService {
 /// browser-profile = "research-agent"
 /// timeout = 600
 /// stream = true
-/// browser-executable = "/usr/bin/chromium"
 /// ```
 ///
 /// Environment variable overrides:
@@ -58,7 +57,7 @@ impl std::fmt::Display for ResearchService {
 /// - `AGENT_RESEARCH_PROFILE`: Browser profile name (falls back to `AGENT_BROWSER_PROFILE`)
 /// - `AGENT_RESEARCH_TIMEOUT`: Request timeout in seconds
 /// - `AGENT_RESEARCH_STREAM`: Enable streaming output ("true" or "false")
-/// - `AH_AGENT_BROWSER_EXECUTABLE`: Path to alternative browser executable
+/// - `AH_AGENT_BROWSER_EXECUTABLE`: Deprecated and ignored browser executable override
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ResearchConfig {
@@ -80,10 +79,7 @@ pub struct ResearchConfig {
     /// Defaults to false if not specified.
     pub stream: Option<bool>,
 
-    /// Path to alternative browser executable (Chromium, Chrome, or Edge).
-    /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
-    /// This is useful for testing without Electron installed or in CI/CD environments.
-    /// Supports Chromium-based browsers: Chromium, Google Chrome, Microsoft Edge.
+    /// Deprecated and ignored. Browser automation uses the Electron app browser.
     pub browser_executable: Option<std::path::PathBuf>,
 
     /// Enable deep research mode for supported services.

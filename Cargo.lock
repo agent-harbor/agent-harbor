@@ -3041,6 +3041,7 @@ version = "0.1.0"
 dependencies = [
  "agent-browser-profiles",
  "ah-cli",
+ "ah-config-types",
  "anyhow",
  "async-trait",
  "chrono",
