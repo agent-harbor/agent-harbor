@@ -230,7 +230,7 @@ pub(crate) fn signal_readiness_if_requested() {
     match ah_ipc::ReadinessNotifier::from_token(&token).and_then(|n| n.notify_ready()) {
         Ok(()) => info!("signalled readiness to launcher/upgrade coordinator"),
         Err(err) => {
-            warn!(%err, token = %token, "failed to signal readiness; launcher will fall back to PID-file polling")
+            warn!(%err, "failed to signal readiness; launcher will fall back to PID-file polling")
         }
     }
 }
@@ -365,4 +365,129 @@ pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::{self, Write};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone)]
+    struct SharedTraceBuffer(Arc<Mutex<Vec<u8>>>);
+
+    struct SharedTraceWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedTraceBuffer {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn contents(&self) -> String {
+            let bytes = self.0.lock().expect("trace buffer lock").clone();
+            String::from_utf8(bytes).expect("trace output must be utf-8")
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedTraceBuffer {
+        type Writer = SharedTraceWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedTraceWriter(self.0.clone())
+        }
+    }
+
+    impl Write for SharedTraceWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("trace buffer lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = env::var_os(key);
+            env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(old) = self.old.as_ref() {
+                env::set_var(self.key, old);
+            } else {
+                env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/daemon-upgrade-readiness");
+        fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{now}.log"));
+        fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn readiness_signal_failure_log_does_not_expose_ready_token() {
+        let sentinel = "AH_READY_SENTINEL_TOKEN_NEVER_LOGGED_8e7e9efb";
+        let _env = EnvGuard::set(ah_daemon::client::READY_TOKEN_ENV, sentinel);
+        let traces = SharedTraceBuffer::new();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(traces.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, signal_readiness_if_requested);
+
+        let output = traces.contents();
+        let log_path = write_test_log(
+            "readiness_signal_failure_log_does_not_expose_ready_token",
+            &output,
+        );
+        let log_size = fs::metadata(&log_path).expect("test log metadata").len();
+
+        assert!(
+            output.contains("failed to signal readiness"),
+            "expected readiness warning to be logged; log={} size={}",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            !output.contains(sentinel),
+            "readiness warning leaked the raw token; log={} size={}",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            !output.contains("token="),
+            "readiness warning should not include a token field; log={} size={}",
+            log_path.display(),
+            log_size
+        );
+    }
 }
