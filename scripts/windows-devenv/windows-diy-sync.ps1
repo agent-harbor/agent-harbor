@@ -51,33 +51,42 @@ function Ensure-Dir {
 
 function Download-File {
   param(
-    [string]$Url,
-    [string]$OutFile
+    [string[]]$Url,
+    [string]$OutFile,
+    [int]$PerUrlAttempts = 3
   )
-  # Retry with exponential backoff. Several upstreams we pull from are flaky:
-  # mirror.msys2.org (tmux/libevent/ncurses) is a load balancer that 302-redirects
-  # to a *random* community mirror, and any individual mirror can be momentarily
-  # down or slow — a single Invoke-WebRequest then aborts the entire sync with
-  # WebCmdletWebResponseException (observed breaking the Windows release job on the
-  # tmux download). Re-requesting usually lands on a different/healthy mirror.
+  # Try each candidate URL (mirror), with exponential-backoff retries per URL.
+  #
+  # Why a mirror LIST and not just retries: the MSYS2 packages (tmux/libevent/
+  # ncurses) come from mirror.msys2.org, a load balancer that 302-redirects to a
+  # *random* community mirror. From CI we saw a deterministic 403 Forbidden — the
+  # runner kept getting redirected to a mirror that refuses its egress, so retrying
+  # the same URL can't help (the same URL returns 206 from other networks). Passing
+  # several *specific* mirrors lets us fall through to a healthy one. Single-URL
+  # callers (GitHub releases, etc.) still work — a lone string coerces to a 1-element
+  # array. A browser User-Agent avoids mirrors that block scripted UAs.
   # -MaximumRetryCount/-RetryIntervalSec are PowerShell 6+ only, so retry manually
   # to stay compatible with Windows PowerShell 5.1.
-  $maxAttempts = 5
-  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-    try {
-      Write-Host "Downloading $Url (attempt $attempt/$maxAttempts)"
-      Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 180
-      return
-    }
-    catch {
-      if ($attempt -eq $maxAttempts) {
-        throw "Failed to download $Url after $maxAttempts attempts: $($_.Exception.Message)"
+  $browserUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+  $lastError = $null
+  foreach ($candidate in $Url) {
+    for ($attempt = 1; $attempt -le $PerUrlAttempts; $attempt++) {
+      try {
+        Write-Host "Downloading $candidate (attempt $attempt/$PerUrlAttempts)"
+        Invoke-WebRequest -Uri $candidate -OutFile $OutFile -UseBasicParsing -TimeoutSec 180 -UserAgent $browserUa
+        return
       }
-      $delay = [Math]::Min(30, [Math]::Pow(2, $attempt))
-      Write-Warning "Download failed (attempt $attempt/$maxAttempts): $($_.Exception.Message). Retrying in $delay s..."
-      Start-Sleep -Seconds $delay
+      catch {
+        $lastError = $_.Exception.Message
+        Write-Warning "Download failed [$candidate] (attempt $attempt/$PerUrlAttempts): $lastError"
+        if ($attempt -lt $PerUrlAttempts) {
+          Start-Sleep -Seconds ([Math]::Min(15, [Math]::Pow(2, $attempt)))
+        }
+      }
     }
+    if ($Url.Count -gt 1) { Write-Warning "Mirror exhausted: $candidate — trying next mirror." }
   }
+  throw "Failed to download $OutFile after trying $($Url.Count) URL(s): $($Url -join ', '). Last error: $lastError"
 }
 
 function Get-RequiredSha256 {
@@ -1157,7 +1166,18 @@ if (-not $wtExe) {
 $tmuxBinDir = Join-Path $tmuxDir "bin"
 $tmuxExe = Join-Path $tmuxBinDir "tmux.exe"
 if ($Force -or -not (Test-Path $tmuxExe)) {
-  $msys2Base = "https://mirror.msys2.org/msys/x86_64"
+  # Several SPECIFIC MSYS2 mirrors, tried in order, instead of only the
+  # mirror.msys2.org load balancer (which 302-redirects to a random community
+  # mirror and was observed handing the CI runner a mirror that returns 403). The
+  # primary repo.msys2.org first, then geographically-spread direct mirrors as
+  # fallback. Download-File walks the list until one succeeds.
+  $msys2Bases = @(
+    "https://repo.msys2.org/msys/x86_64",
+    "https://mirror.msys2.org/msys/x86_64",
+    "https://mirror.umd.edu/msys2/msys/x86_64",
+    "https://mirrors.dotsrc.org/msys2/msys/x86_64",
+    "https://ftp.nluug.nl/pub/os/windows/msys2/builds/msys/x86_64"
+  )
   $tmuxPackages = @(
     @{ Name = "tmux"; File = "tmux-$tmuxVersion-x86_64.pkg.tar.zst"; ShaKey = "TMUX_SHA256_X86_64" },
     @{ Name = "libevent"; File = "libevent-$tmuxLibeventVersion-x86_64.pkg.tar.zst"; ShaKey = "TMUX_LIBEVENT_SHA256_X86_64" },
@@ -1171,7 +1191,8 @@ if ($Force -or -not (Test-Path $tmuxExe)) {
   Ensure-Dir $tmuxExtractRoot
   foreach ($pkg in $tmuxPackages) {
     $pkgArchive = Join-Path $tempDir ("tmux-pkg-" + [Guid]::NewGuid().ToString("N") + ".pkg.tar.zst")
-    Download-File -Url "$msys2Base/$($pkg.File)" -OutFile $pkgArchive
+    $pkgUrls = $msys2Bases | ForEach-Object { "$_/$($pkg.File)" }
+    Download-File -Url $pkgUrls -OutFile $pkgArchive
     $pkgSha = Get-RequiredSha256 -Versions $versions -Key $pkg.ShaKey
     Assert-FileSha256 -Path $pkgArchive -Expected $pkgSha -Label $pkg.File
     & $tarExe -xf $pkgArchive -C $tmuxExtractRoot
