@@ -22,6 +22,8 @@ import {
   initialActivityFromRecentEvents,
 } from '../types';
 
+const utf8Bytes = (value: string) => Array.from(new TextEncoder().encode(value));
+
 describe('Activity Row Formatting', () => {
   describe('test_activity_row_thinking_event_format', () => {
     it('should format thinking event as "Thoughts: {text}"', () => {
@@ -42,6 +44,59 @@ describe('Activity Row Formatting', () => {
 
       const formatted = formatActivityRow(result.rows[0]!);
       expect(formatted).toEqual(['Thoughts: I need to analyze the code structure']);
+    });
+  });
+
+  describe('test_activity_row_legacy_byte_array_orchestration_format', () => {
+    it('should decode byte-array orchestration fields before rendering live activity', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'orchestration',
+        kind: utf8Bytes('session_metadata'),
+        targetSessionId: utf8Bytes('session-1'),
+        description: utf8Bytes('Agent Harbor foreground session metadata'),
+        payload: utf8Bytes('{"workspace_path":"/tmp/agent-harbor"}'),
+        timestamp: 1781906544,
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toEqual<ActivityRow[]>([
+        {
+          type: 'thinking',
+          text: 'Orchestration session_metadata: Agent Harbor foreground session metadata',
+        },
+      ]);
+      expect(formatActivityRow(result.rows[0]!)).toEqual([
+        'Thoughts: Orchestration session_metadata: Agent Harbor foreground session metadata',
+      ]);
+      expect(formatActivityRow(result.rows[0]!)[0]).not.toContain('115,101,115');
+    });
+  });
+
+  describe('test_activity_row_legacy_byte_array_context_files_format', () => {
+    it('should count context files from legacy JSON byte arrays', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'context_files',
+        kind: utf8Bytes('snapshot'),
+        files: utf8Bytes(
+          '[{"path":"specs/Public/Packaging.md","contentHash":"abc","reason":"selected"}]',
+        ),
+        totalCount: 1,
+        timestamp: 1781906545,
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toEqual<ActivityRow[]>([
+        {
+          type: 'thinking',
+          text: 'Context files snapshot: 1 file(s), 1 total',
+        },
+      ]);
     });
   });
 

@@ -11,6 +11,131 @@ use std::collections::HashMap;
 use url::Url;
 use validator::Validate;
 
+mod session_event_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    fn legacy_byte_array(value: &Value) -> Option<Vec<u8>> {
+        let Value::Array(items) = value else {
+            return None;
+        };
+
+        let mut bytes = Vec::with_capacity(items.len());
+        for item in items {
+            let byte = item.as_u64()?;
+            let byte = u8::try_from(byte).ok()?;
+            bytes.push(byte);
+        }
+        Some(bytes)
+    }
+
+    fn value_to_text_bytes(value: Value) -> Result<Vec<u8>, serde_json::Error> {
+        match value {
+            Value::String(value) => Ok(value.into_bytes()),
+            value => {
+                if let Some(bytes) = legacy_byte_array(&value) {
+                    Ok(bytes)
+                } else {
+                    serde_json::to_vec(&value)
+                }
+            }
+        }
+    }
+
+    fn value_to_json_bytes(value: Value) -> Result<Vec<u8>, serde_json::Error> {
+        match value {
+            Value::String(value) => Ok(value.into_bytes()),
+            value => {
+                if let Some(bytes) = legacy_byte_array(&value) {
+                    Ok(bytes)
+                } else {
+                    serde_json::to_vec(&value)
+                }
+            }
+        }
+    }
+
+    pub fn serialize_utf8<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&String::from_utf8_lossy(bytes))
+    }
+
+    pub fn deserialize_utf8<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        value_to_text_bytes(value).map_err(serde::de::Error::custom)
+    }
+
+    pub fn serialize_option_utf8<S>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match bytes {
+            Some(bytes) => serializer.serialize_some(String::from_utf8_lossy(bytes).as_ref()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize_option_utf8<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Option::<Value>::deserialize(deserializer)?;
+        value.map(value_to_text_bytes).transpose().map_err(serde::de::Error::custom)
+    }
+
+    pub fn serialize_json_bytes<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) => value.serialize(serializer),
+            Err(_) => serializer.serialize_str(&String::from_utf8_lossy(bytes)),
+        }
+    }
+
+    pub fn deserialize_json_bytes<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        value_to_json_bytes(value).map_err(serde::de::Error::custom)
+    }
+
+    pub fn serialize_option_json_bytes<S>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match bytes {
+            Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
+                Ok(value) => serializer.serialize_some(&value),
+                Err(_) => serializer.serialize_some(String::from_utf8_lossy(bytes).as_ref()),
+            },
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize_option_json_bytes<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Option::<Value>::deserialize(deserializer)?;
+        value.map(value_to_json_bytes).transpose().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Session status - SSZ-compatible version of TaskExecutionStatus for IPC communication
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -1461,9 +1586,18 @@ pub struct SessionSubAgentEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionDelegationEvent {
     /// Kind: "started", "step", "completed"
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub kind: Vec<u8>,
     /// Description of the delegation action
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub description: Option<Vec<u8>>,
     /// Number of active sub-agents
     #[serde(rename = "activeSubAgents")]
@@ -1472,7 +1606,12 @@ pub struct SessionDelegationEvent {
     #[serde(rename = "totalSubAgents")]
     pub total_sub_agents: u32,
     /// Structured payload (JSON-encoded)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
     pub payload: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -1656,10 +1795,18 @@ impl Default for TokenUsage {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionLlmRequestEvent {
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub model: Vec<u8>,
     #[serde(rename = "messageCount")]
     pub message_count: u32,
-    #[serde(rename = "responseSummary")]
+    #[serde(
+        rename = "responseSummary",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub response_summary: Vec<u8>,
     #[serde(rename = "hasToolCalls")]
     pub has_tool_calls: bool,
@@ -1677,8 +1824,16 @@ pub struct SessionLlmRequestEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionContextFilesEvent {
     /// Event kind: "added" (new files), "removed" (dropped), "snapshot" (full list)
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub kind: Vec<u8>,
     /// Files affected by this event (JSON-encoded array of {path, contentHash, reason})
+    #[serde(
+        serialize_with = "session_event_json::serialize_json_bytes",
+        deserialize_with = "session_event_json::deserialize_json_bytes"
+    )]
     pub files: Vec<u8>,
     /// Total count of files currently in context
     #[serde(rename = "totalCount")]
@@ -1694,15 +1849,35 @@ pub struct SessionContextFilesEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionOrchestrationEvent {
     /// Kind: "milestone_updated", "session_orchestrated", "review_requested"
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
     pub kind: Vec<u8>,
     /// Orchestrated session ID (if applicable)
-    #[serde(rename = "targetSessionId", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "targetSessionId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub target_session_id: Option<Vec<u8>>,
     /// Description
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
     pub description: Option<Vec<u8>>,
     /// Structured payload (JSON-encoded)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
     pub payload: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
@@ -6121,6 +6296,11 @@ mod tests {
             value.get("type").and_then(|v| v.as_str()),
             Some("delegation")
         );
+        assert_eq!(value.get("kind").and_then(|v| v.as_str()), Some("started"));
+        assert_eq!(
+            value.get("description").and_then(|v| v.as_str()),
+            Some("Delegating to 3 sub-agents")
+        );
         assert_eq!(
             value.get("activeSubAgents").and_then(|v| v.as_u64()),
             Some(2)
@@ -6152,7 +6332,68 @@ mod tests {
             value.get("type").and_then(|v| v.as_str()),
             Some("orchestration")
         );
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("milestone_updated")
+        );
+        assert_eq!(
+            value.get("targetSessionId").and_then(|v| v.as_str()),
+            Some("sess-42")
+        );
+        assert_eq!(
+            value.get("description").and_then(|v| v.as_str()),
+            Some("M1 completed")
+        );
+        assert_eq!(
+            value.get("payload").and_then(|v| v.get("milestone")).and_then(|v| v.as_str()),
+            Some("M1")
+        );
         assert_eq!(event.timestamp(), 1700000000002);
+    }
+
+    /// Regression: session events written by older recorders encoded UTF-8
+    /// fields as JSON byte arrays. The REST contract must continue accepting
+    /// those recordings while emitting string/object values for clients.
+    #[test]
+    fn orchestration_event_accepts_legacy_byte_array_json() {
+        let json = r#"{
+            "type":"orchestration",
+            "kind":[115,101,115,115,105,111,110,95,109,101,116,97,100,97,116,97],
+            "targetSessionId":[115,101,115,115,45,52,50],
+            "description":[65,103,101,110,116,32,72,97,114,98,111,114],
+            "payload":[123,34,119,111,114,107,115,112,97,99,101,34,58,34,47,116,109,112,34,125],
+            "timestamp":1700000000002
+        }"#;
+
+        let event: SessionEvent = serde_json::from_str(json).expect("deserialize legacy event");
+        let SessionEvent::Orchestration(orchestration) = &event else {
+            panic!("expected orchestration event");
+        };
+        assert_eq!(orchestration.kind, b"session_metadata".to_vec());
+        assert_eq!(orchestration.target_session_id, Some(b"sess-42".to_vec()));
+        assert_eq!(orchestration.description, Some(b"Agent Harbor".to_vec()));
+        assert_eq!(
+            orchestration.payload,
+            Some(br#"{"workspace":"/tmp"}"#.to_vec())
+        );
+
+        let value = serde_json::to_value(&event).expect("serialize normalized event");
+        assert_eq!(
+            value.get("kind").and_then(|v| v.as_str()),
+            Some("session_metadata")
+        );
+        assert_eq!(
+            value.get("targetSessionId").and_then(|v| v.as_str()),
+            Some("sess-42")
+        );
+        assert_eq!(
+            value.get("description").and_then(|v| v.as_str()),
+            Some("Agent Harbor")
+        );
+        assert_eq!(
+            value.get("payload").and_then(|v| v.get("workspace")).and_then(|v| v.as_str()),
+            Some("/tmp")
+        );
     }
 
     /// Round-trip test for ContextFiles event: serialize to JSON and deserialize back.
@@ -6167,12 +6408,35 @@ mod tests {
 
         let json = serde_json::to_string(&event).expect("serialize");
         let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(event, deserialized);
+        let SessionEvent::ContextFiles(deserialized_event) = &deserialized else {
+            panic!("expected context files event");
+        };
+        assert_eq!(deserialized_event.kind, b"added".to_vec());
+        assert_eq!(deserialized_event.total_count, 5);
+        assert_eq!(deserialized_event.timestamp, 1700000000004);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&deserialized_event.files)
+                .expect("deserialized files JSON"),
+            serde_json::from_slice::<serde_json::Value>(
+                br#"[{"path":"src/main.rs","contentHash":"abc123","reason":"tool_read"}]"#,
+            )
+            .expect("expected files JSON")
+        );
 
         let value: serde_json::Value = serde_json::from_str(&json).expect("parse JSON");
         assert_eq!(
             value.get("type").and_then(|v| v.as_str()),
             Some("context_files")
+        );
+        assert_eq!(value.get("kind").and_then(|v| v.as_str()), Some("added"));
+        assert_eq!(
+            value
+                .get("files")
+                .and_then(|v| v.as_array())
+                .and_then(|items| items.first())
+                .and_then(|v| v.get("path"))
+                .and_then(|v| v.as_str()),
+            Some("src/main.rs")
         );
         assert_eq!(value.get("totalCount").and_then(|v| v.as_u64()), Some(5));
         assert_eq!(event.timestamp(), 1700000000004);

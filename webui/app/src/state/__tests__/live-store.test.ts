@@ -35,6 +35,8 @@ function emitSSEEvent(sessionId: string, event: SessionEvent) {
   }
 }
 
+const utf8Bytes = (value: string) => Array.from(new TextEncoder().encode(value));
+
 describe('LiveStore', () => {
   describe('test_live_store_initialization', () => {
     it('should initialize with sessions and drafts', async () => {
@@ -180,6 +182,44 @@ describe('LiveStore', () => {
 
       const lines = store.getLiveActivityLines('session-1');
       expect(lines.some(line => line.includes('Thoughts: Analyzing the problem'))).toBe(true);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_apply_legacy_byte_array_orchestration_event', () => {
+    it('should show decoded orchestration text for legacy byte-array SSE events', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as unknown as Session;
+
+      store.initialize({ sessions: [session] });
+
+      const unsubscribe = store.subscribeSessionLive('session-1');
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      emitSSEEvent('session-1', {
+        type: 'orchestration',
+        kind: utf8Bytes('session_metadata'),
+        targetSessionId: utf8Bytes('session-1'),
+        description: utf8Bytes('Agent Harbor foreground session metadata'),
+        payload: utf8Bytes('{"workspace_path":"/tmp/agent-harbor"}'),
+        timestamp: 1781906544,
+      } as any);
+
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines).toContain(
+        'Thoughts: Orchestration session_metadata: Agent Harbor foreground session metadata',
+      );
+      expect(lines.join('\n')).not.toContain('115,101,115');
 
       unsubscribe();
     });

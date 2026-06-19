@@ -69,14 +69,52 @@ export const ACTIVE_SESSION_STATUSES: Session['status'][] = [
 export const isActiveStatus = (status: Session['status']) =>
   ACTIVE_SESSION_STATUSES.includes(status);
 
+const textDecoder = new TextDecoder();
+
+const isByteArray = (value: unknown): value is number[] =>
+  Array.isArray(value) && value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+
+const decodeTextField = (value: unknown): string => {
+  if (typeof value === 'string') return value;
+  if (isByteArray(value)) return textDecoder.decode(new Uint8Array(value));
+  if (value === null || value === undefined) return '';
+  return String(value);
+};
+
+const decodeOptionalTextField = (value: unknown): string | undefined => {
+  if (value === null || value === undefined) return undefined;
+  return decodeTextField(value);
+};
+
+const decodeJsonField = (value: unknown): unknown => {
+  if (isByteArray(value)) {
+    const text = decodeTextField(value);
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      return text;
+    }
+  }
+
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      return value;
+    }
+  }
+
+  return value;
+};
+
 export const convertEventToActivityRow = (event: any): ActivityRow | null => {
   if (event.thought) {
-    return { type: 'thinking', text: event.thought };
+    return { type: 'thinking', text: decodeTextField(event.thought) };
   }
   if (event.file_path) {
     return {
       type: 'file',
-      path: event.file_path,
+      path: decodeTextField(event.file_path),
       linesAdded: event.lines_added || 0,
       linesRemoved: event.lines_removed || 0,
     };
@@ -85,12 +123,12 @@ export const convertEventToActivityRow = (event: any): ActivityRow | null => {
     if (event.tool_output) {
       return {
         type: 'tool',
-        name: event.tool_name,
-        output: event.tool_output,
+        name: decodeTextField(event.tool_name),
+        output: decodeTextField(event.tool_output),
         status: event.tool_status,
       };
     }
-    return { type: 'tool', name: event.tool_name };
+    return { type: 'tool', name: decodeTextField(event.tool_name) };
   }
   return null;
 };
@@ -150,7 +188,7 @@ export const applyEventToActivity = (
     // Thinking event: add new row and scroll (keep last 3)
     next.rows = [
       ...current.rows,
-      { type: 'thinking' as const, text: (event as any).thought as string },
+      { type: 'thinking' as const, text: decodeTextField((event as any).thought) },
     ].slice(-3);
   } else if (
     event.type === 'tool_execution' &&
@@ -160,15 +198,15 @@ export const applyEventToActivity = (
     // Tool start: add new row and scroll (keep last 3)
     next.rows = [
       ...current.rows,
-      { type: 'tool' as const, name: (event as any).tool_name as string },
+      { type: 'tool' as const, name: decodeTextField((event as any).tool_name) },
     ].slice(-3);
-    next.currentTool = (event as any).tool_name;
+    next.currentTool = decodeTextField((event as any).tool_name);
   } else if (event.type === 'tool_execution') {
-    const lastLine = (event as any).last_line as string | undefined;
-    const toolOutput = (event as any).tool_output as string | undefined;
-    const toolStatus = (event as any).tool_status as string | undefined;
+    const lastLine = decodeOptionalTextField((event as any).last_line);
+    const toolOutput = decodeOptionalTextField((event as any).tool_output);
+    const toolStatus = decodeOptionalTextField((event as any).tool_status);
 
-    if (typeof lastLine === 'string') {
+    if (lastLine !== undefined) {
       // last_line: update tool row in place (no scrolling)
       // Only update if we have a current tool being tracked
       if (current.currentTool) {
@@ -177,7 +215,7 @@ export const applyEventToActivity = (
         );
       }
       // If no current tool, ignore the last_line event
-    } else if (typeof toolOutput === 'string') {
+    } else if (toolOutput !== undefined) {
       // tool_output: update tool row in place with output (no scrolling)
       if (current.currentTool) {
         next.rows = current.rows.map(row =>
@@ -199,7 +237,7 @@ export const applyEventToActivity = (
       ...current.rows,
       {
         type: 'file' as const,
-        path: (event as any).file_path as string,
+        path: decodeTextField((event as any).file_path),
         linesAdded: ((event as any).lines_added as number) || 0,
         linesRemoved: ((event as any).lines_removed as number) || 0,
       },
@@ -208,22 +246,28 @@ export const applyEventToActivity = (
     // Sub-agent lifecycle event: display inner event type with sub-agent context
     const e = event as SubAgentEvent;
     const innerType = e.innerEvent?.type ?? 'unknown';
-    const label = `[Sub-agent ${e.subAgentId}] ${innerType}`;
+    const label = `[Sub-agent ${decodeTextField(e.subAgentId)}] ${innerType}`;
     next.rows = [...current.rows, { type: 'tool' as const, name: label }].slice(-3);
   } else if (event.type === 'delegation') {
     // Delegation lifecycle event: display as thinking row
     const e = event as DelegationEvent;
-    const label = `Delegation ${e.kind}: ${e.description ?? `${e.activeSubAgents}/${e.totalSubAgents} agents`}`;
+    const kind = decodeTextField(e.kind);
+    const description = decodeOptionalTextField(e.description);
+    const label = `Delegation ${kind}: ${description ?? `${e.activeSubAgents}/${e.totalSubAgents} agents`}`;
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   } else if (event.type === 'orchestration') {
     // Orchestration event: display as thinking row
     const e = event as OrchestrationEvent;
-    const label = `Orchestration ${e.kind}: ${e.description ?? ''}`;
+    const kind = decodeTextField(e.kind);
+    const description = decodeOptionalTextField(e.description);
+    const label = `Orchestration ${kind}: ${description ?? ''}`;
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   } else if (event.type === 'context_files') {
     // Context files event: display as thinking row summarizing the change
     const e = event as ContextFilesEvent;
-    const label = `Context files ${e.kind}: ${e.files.length} file(s), ${e.totalCount} total`;
+    const files = decodeJsonField(e.files);
+    const changedFileCount = Array.isArray(files) ? files.length : 0;
+    const label = `Context files ${decodeTextField(e.kind)}: ${changedFileCount} file(s), ${e.totalCount} total`;
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   }
 
