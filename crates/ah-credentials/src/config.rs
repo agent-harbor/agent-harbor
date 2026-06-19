@@ -101,6 +101,10 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub auto_verify: AutoVerifyConfig,
 
+    /// Usage-limit refresh settings for browser-backed provider telemetry
+    #[serde(default)]
+    pub usage_refresh: UsageRefreshConfig,
+
     /// Cryptography tunables (Argon2 + cache TTL)
     #[serde(default)]
     pub crypto: CryptoTunables,
@@ -137,6 +141,34 @@ pub struct AutoVerifyConfig {
     /// Interval for background verification (in seconds)
     /// None means no background verification
     pub interval: Option<u64>,
+}
+
+/// Browser-backed usage telemetry refresh configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct UsageRefreshConfig {
+    /// Whether unattended browser usage refresh is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Refresh interval in seconds. Defaults to 30 minutes.
+    #[serde(default = "UsageRefreshConfig::default_interval_seconds")]
+    pub interval_seconds: u64,
+}
+
+impl Default for UsageRefreshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: Self::default_interval_seconds(),
+        }
+    }
+}
+
+impl UsageRefreshConfig {
+    pub const fn default_interval_seconds() -> u64 {
+        30 * 60
+    }
 }
 
 /// Cryptography tuning options surfaced via config
@@ -298,6 +330,7 @@ mod tests {
             storage_path: Some("/custom/path".into()),
             default_accounts: HashMap::new(),
             auto_verify: Default::default(),
+            usage_refresh: Default::default(),
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
@@ -329,6 +362,7 @@ mod tests {
             storage_path: None,
             default_accounts,
             auto_verify: Default::default(),
+            usage_refresh: Default::default(),
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
@@ -353,6 +387,17 @@ mod tests {
         let config = AutoVerifyConfig::default();
         assert!(!config.on_start);
         assert!(config.interval.is_none());
+    }
+
+    #[test]
+    fn test_usage_refresh_config_defaults_to_opt_out() {
+        let config = UsageRefreshConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.interval_seconds, 30 * 60);
+
+        let parsed: CredentialsConfig = toml::from_str("").unwrap();
+        assert!(!parsed.usage_refresh.enabled);
+        assert_eq!(parsed.usage_refresh.interval_seconds, 30 * 60);
     }
 
     // =========================================================================
@@ -406,10 +451,16 @@ mod tests {
         let toml_config = r#"
 selection-strategy = "round-robin"
 proxy-auto-switch = true
+
+[usage-refresh]
+enabled = true
+interval-seconds = 900
 "#;
         let parsed: CredentialsConfig = toml::from_str(toml_config).unwrap();
         assert_eq!(parsed.selection_strategy, SelectionStrategy::RoundRobin);
         assert!(parsed.proxy_auto_switch);
+        assert!(parsed.usage_refresh.enabled);
+        assert_eq!(parsed.usage_refresh.interval_seconds, 900);
     }
 
     /// Verifies rotation_state_file returns correct path.

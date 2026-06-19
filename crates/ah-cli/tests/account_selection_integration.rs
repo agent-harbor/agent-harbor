@@ -56,6 +56,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         storage_path: Some(home.path().join("credentials")),
         default_accounts: Default::default(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: SelectionStrategy::Default,
         proxy_auto_switch: false,
@@ -69,6 +70,7 @@ fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> Credenti
         storage_path: Some(home.path().join("credentials")),
         default_accounts: Default::default(),
         auto_verify: Default::default(),
+        usage_refresh: Default::default(),
         crypto: Default::default(),
         selection_strategy: strategy,
         proxy_auto_switch: false,
@@ -739,6 +741,7 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
             requests_remaining: Some(100),
             reset_at: None,
             usage_percent: Some(90),
+            ..RateLimitInfo::default()
         });
 
         let mut high_quota = Account::new("high-quota".to_string(), AgentSoftware::Codex);
@@ -747,6 +750,7 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
             requests_remaining: Some(900),
             reset_at: None,
             usage_percent: Some(10),
+            ..RateLimitInfo::default()
         });
 
         let mut mid_quota = Account::new("mid-quota".to_string(), AgentSoftware::Codex);
@@ -755,6 +759,7 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
             requests_remaining: Some(500),
             reset_at: None,
             usage_percent: Some(50),
+            ..RateLimitInfo::default()
         });
 
         let accounts = vec![low_quota, high_quota, mid_quota];
@@ -803,6 +808,7 @@ fn highest_limit_tie_breaks_by_lru() -> Result<(), Box<dyn std::error::Error>> {
             requests_remaining: Some(500),
             reset_at: None,
             usage_percent: None,
+            ..RateLimitInfo::default()
         });
         recently_used.last_used = Utc::now();
         recently_used.created = recently_used.last_used - chrono::Duration::hours(1);
@@ -813,6 +819,7 @@ fn highest_limit_tie_breaks_by_lru() -> Result<(), Box<dyn std::error::Error>> {
             requests_remaining: Some(500), // Same quota
             reset_at: None,
             usage_percent: None,
+            ..RateLimitInfo::default()
         });
         older_used.last_used = Utc::now() - chrono::Duration::days(1);
         older_used.created = older_used.last_used - chrono::Duration::hours(1);

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M6 — persist M5 UsageRecord data into credential health telemetry and wire SelectionStrategy::Auto to real provider usage signals.
+  :next_steps: Run live authenticated Claude/Gemini usage refresh in an operator environment before enabling unattended production refresh.
   :last_updated: 2026-06-19
   :current_milestone: M6
-  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge. M4 migrates `ah desktop session` and implicit desktop targeting onto the shared Automation-Session-Lifecycle registry, including attach/shell/info, AH_DESKTOP_SESSION resolution, idle reaping, and agent-owned no-reap sessions. M5 adds Claude/Gemini usage-limit adapters, a shared UsageRecord schema mirrored in Rust, fixture-backed adapter/CLI regression coverage, and typed usage-drift failures; live-auth provider verification remains an M6 readiness task when authenticated profiles are available.
+  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge. M4 migrates `ah desktop session` and implicit desktop targeting onto the shared Automation-Session-Lifecycle registry, including attach/shell/info, AH_DESKTOP_SESSION resolution, idle reaping, and agent-owned no-reap sessions. M5 adds Claude/Gemini usage-limit adapters, a shared UsageRecord schema mirrored in Rust, fixture-backed adapter/CLI regression coverage, and typed usage-drift failures. M6 persists UsageRecord observations into credential HealthTelemetry, adds opt-in browser-backed refresh, surfaces latest usage through credentials verify JSON, and makes review codebase default to Auto fan-out using explicit window pressure.
   :END:
 
 * Introduction
@@ -563,7 +563,7 @@
 
 ** M6: Wire telemetry into HealthTelemetry; activate SelectionStrategy::Auto
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :END:
 
@@ -579,28 +579,92 @@
    Gaps entry that has been blocking real-world Auto activation.
 
 *** Deliverables
-    - [ ] =RateLimitInfo= gains =window_seconds: Option<u32>= and =observed_at: DateTime<Utc>= fields.
-    - [ ] Background usage-refresher: a small worker that runs the M5 adapters on a schedule per account (default every 30 min), gated behind a config flag so users opt in.
-    - [ ] =ah credentials verify --json= surfaces the latest observation alongside existing telemetry.
-    - [ ] =score_account()= consumes =window_seconds= for =weekly_pressure_score= and =new_window_bonus_score=; the existing telemetry-optional fallback is preserved when =window_seconds= is None.
-    - [ ] =SelectionStrategy::Auto= becomes the default for at least one entry point (likely =ah review codebase=) once the policy is observed to behave well in practice.
+    - [X] =RateLimitInfo= gains =window_seconds: Option<u32>= and =observed_at: DateTime<Utc>= fields, with serde defaults so older =accounts.toml= telemetry deserializes.
+    - [X] Background usage-refresher: =ah credentials refresh-usage= runs M5 adapters per account on a configurable schedule (default every 30 min), gated behind =credentials.usage-refresh.enabled= so users opt in.
+    - [X] =ah credentials verify --json= surfaces the latest observation alongside existing telemetry.
+    - [X] =score_account()= consumes =window_seconds= for =weekly_pressure_score= and =new_window_bonus_score=; the existing telemetry-optional fallback is preserved when =window_seconds= is None.
+    - [X] =SelectionStrategy::Auto= becomes the default for =ah review codebase= when no explicit =--account= or =--accounts-strategy= is supplied.
 
 *** Verification
     - test_name: test_rate_limit_info_window_seconds_serde
-      description: RateLimitInfo with and without window_seconds round-trips through serde without breaking older accounts.toml.
-      status: pending
+      description: RateLimitInfo with and without window_seconds/observed_at round-trips through serde without breaking older accounts.toml; UsageRecord conversion persists used/remaining/limit/window/observed fields.
+      status: passing
 
     - test_name: test_select_via_policy_consumes_window_pressure
-      description: Two candidate accounts with different window_seconds + remaining-quota; verifies the higher-pressure account scores lower and is deprioritised.
-      status: pending
+      description: Two candidate accounts with the same remaining quota but different reset positions inside the same window; verifies the account closer to reset scores higher and is selected first so expiring quota is consumed before reset.
+      status: passing
 
     - test_name: e2e_credentials_verify_shows_latest_usage
       description: After the refresher writes an observation, ah credentials verify --json includes window_seconds, messages_used, messages_limit, and observed_at for the relevant accounts.
-      status: pending
+      status: passing
 
     - test_name: e2e_review_codebase_default_strategy_auto
       description: ah review codebase with no --accounts-strategy flag and Auto-as-default produces a multi-account fan-out that respects observed window pressure.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    M6 extends =RateLimitInfo= with persisted =requests_used=,
+    =window_seconds: Option<u32>=, and =observed_at: DateTime<Utc>=. New
+    fields use serde defaults, and missing =observed_at= defaults to the Unix
+    epoch so legacy telemetry remains loadable. =RateLimitInfo::requests_used()=
+    preserves compatibility with older records by deriving used quota from
+    =requests_limit - requests_remaining= when the explicit field is absent.
+
+    =RateLimitInfo::from_usage_record()= and
+    =HealthTelemetry::record_usage_observation()= convert M5 =UsageRecord=
+    observations into credential telemetry. The mapping treats provider
+    =messages_used/messages_limit= as provider-neutral
+    =requests_used/requests_limit=, computes remaining quota and usage percent
+    defensively, persists the adapter's reset/window/observation timestamps, and
+    copies the provider tier into =plan_tier= when present.
+
+    Browser-backed refresh is intentionally opt-in. The new
+    =credentials.usage-refresh= config section defaults to
+    =enabled = false= and =interval-seconds = 1800=. The production refresh path
+    runs =ah browser run-script --profile <browser-profile> --service claude|gemini=
+    with the packaged M5 usage helper and records one observation per active
+    account. Accounts can persist an explicit =browser_profile= binding from
+    web re-authentication; refresh falls back to the account name only for
+    legacy accounts that intentionally use that naming convention. Unsupported
+    agents and inactive accounts are skipped. The hidden =--fixture-json= path
+    exercises the same persistence and CLI surfaces in deterministic tests
+    without requiring live provider sessions.
+
+    =ah credentials verify --json= now includes a nullable =usage= object with
+    =messages_used=, =messages_limit=, =window_seconds=, =window_reset_at=,
+    =observed_at=, =requests_used=, =requests_remaining=, =requests_limit=, and
+    =usage_percent=. Users without usage telemetry still receive =usage: null=.
+
+    =score_account()= now consumes explicit =window_seconds= when =reset_at= is
+    available, so the weekly-pressure/new-window components are no longer
+    neutral once adapters have supplied real window lengths. =ah review codebase=
+    narrowly defaults =SelectionStrategy::Auto= when account selection is not
+    otherwise specified; other review entry points keep their previous defaults.
+
+*** Key Source Files
+    - crates/ah-credentials/src/types.rs — =RateLimitInfo= fields, account =browser_profile= binding, legacy serde defaults, =UsageRecord= conversion, telemetry persistence tests.
+    - crates/ah-credentials/src/selection.rs — Auto scoring consumes explicit =window_seconds= and policy regression coverage.
+    - crates/ah-credentials/src/config.rs — opt-out =usage-refresh= config with 30-minute default interval.
+    - crates/ah-cli/src/credentials/usage_refresh.rs — opt-in refresh worker/loop, production browser runner with explicit profile binding, deterministic fixture runner.
+    - crates/ah-cli/src/credentials/commands.rs — =refresh-usage= command and =verify --json= usage payload.
+    - crates/ah-cli/src/review.rs — =review codebase= Auto default and dry-run fan-out display.
+    - crates/ah-cli/tests/credentials_commands.rs and review_codebase_concurrency.rs — required CLI e2e coverage.
+
+*** Verification Notes
+    - =just test-rust-single test_rate_limit_info_window_seconds_serde= passes.
+    - =just test-rust-single test_select_via_policy_consumes_window_pressure= passes.
+    - =just test-rust-single e2e_credentials_verify_shows_latest_usage= passes.
+    - =just test-rust-single e2e_review_codebase_default_strategy_auto= passes.
+    - =just test-rust-single credentials= passes, covering 75 existing credential/acquisition/storage tests.
+    - =just test-rust-single selection_= passes, covering 59 existing selection-related tests including round-robin and highest-limit account selection.
+    - =cargo fmt --all -- --check= passes.
+    - =cargo check -p ah-cli -p ah-credentials= passes.
+    - =just lint-rust= passes.
+    - =prek run= passes on the staged M6 candidate; unrelated unstaged =yarn.lock= and =crates/agentfs-core/bin/= state was stashed/restored by the hook runner.
+    - =just test-rust= was run on the final code tree and failed outside M6: 13,842 passed, 7 failed, 69 skipped. Reported failures were =test_workspace_zfs_snapshot= (privileged ZFS daemon not running), =test_overlay_isolation_via_rest_api= (overlay working-copy mode unavailable), =verify_complete_rest_coverage_matrix= and =verify_complete_rest_coverage_matrix_green= (pre-existing GET /api/v1/messages coverage gap), =scenario_emacs_open_new_instance_tmux= (tmux socket path-length error), =session_file_agreement_codex= (Codex session-file agreement timeout), and =e2e_neovim_sandboxed_retarget= (missing AH_JSON_END marker in Neovim harness output).
+
+*** Outstanding Tasks
+    - [ ] Run the Claude/Gemini usage adapters against live authenticated browser profiles before enabling unattended refresh in a user environment with valid provider sessions.
 
 * References
 

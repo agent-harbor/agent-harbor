@@ -202,6 +202,28 @@ Secondary: 100% used (resets in 16h 30m)
 Credits: 500.00 remaining
 ```
 
+`ah credentials verify --json` includes the latest browser-backed usage observation when one has
+been recorded in account telemetry. The nullable `usage` object includes message/request counts,
+the explicit window length, reset time, observation time, and usage percentage.
+
+### `ah credentials refresh-usage [account-name]`
+
+Refresh browser-backed Claude and Gemini usage telemetry into `accounts.toml`:
+
+```bash
+# Run one pass for every supported active account
+ah credentials refresh-usage --once
+
+# Run one pass for a single account and emit the refresh report as JSON
+ah credentials refresh-usage claude-work --once --json
+```
+
+Unattended refresh is opt-in through `credentials.usage-refresh.enabled`, with a default interval
+of 30 minutes. Production refresh uses the account's persisted `browser_profile` binding when one
+exists, falling back to the account name only for legacy accounts whose browser profile intentionally
+shares the account name. Web re-authentication records this binding when run with
+`--method web --browser-profile <profile>`.
+
 ### `ah credentials reauth <account-name>`
 
 Re-acquire credentials for an existing account:
@@ -530,19 +552,15 @@ dispatch and is unaffected by `Auto`.
 
 ### Known Gaps (work in progress)
 
-- **Window-length inference**: `RateLimitInfo` does not yet carry the window length explicitly.
-  Until a `window_seconds` (or equivalent) field lands, both `weekly_pressure` and
-  `new_window_bonus` contribute zero. The framework is in place; the policy stays neutral until
-  adapters supply real data.
+- **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries
+  `window_seconds` and `observed_at`, and `SelectionStrategy::Auto` consumes the explicit window
+  length for `weekly_pressure` and `new_window_bonus`. Legacy accounts without `window_seconds`
+  still deserialize and keep those score components neutral.
 
-- **Usage-limit collector**: production wiring for the `weekly_pressure` and
-  `new_window_bonus` inputs is staged on the [`ah browser`](Browser-Automation/Browser-Command.md)
-  surface. Per-service scripts under
-  `electron-app/src/main/browser-automation/adapters/<service>/usage.ts` will scrape the
-  provider usage pages (Claude `/settings/usage`, Gemini `v1internal:retrieveUserQuota`, …) and
-  populate `HealthTelemetry::rate_limits`. Until those adapters ship, operators can already
-  inspect the same pages with `ah browser run-script` / `ah browser eval` against the matching
-  browser profile.
+- **Usage-limit collector (shipped in AH-Browser M5/M6)**: Claude and Gemini browser adapters
+  populate `UsageRecord`, and `ah credentials refresh-usage` persists those observations into
+  `HealthTelemetry::rate_limits`. The refresh worker is intentionally opt-in because it depends on
+  authenticated browser profiles that may require human maintenance outside CI.
 
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
   daemon visibility into which session is using which account. Today `concurrent_sessions` is
@@ -566,11 +584,10 @@ dispatch and is unaffected by `Auto`.
   → 2-2-2). Failures loading the registry are non-fatal and degrade
   gracefully back to the per-launcher single-account resolver.
 
-- **`SelectionStrategy::Auto` activation defaults**: today no command
-  defaults to `Auto` — users opt in via the new `--accounts-strategy
-auto` flag or `accounts.toml`. The plan is to switch defaults per
-  command as we gain confidence in the policy against each provider;
-  `RoundRobin` and `HighestLimit` remain selectable indefinitely.
+- **`SelectionStrategy::Auto` activation defaults (partly shipped)**: `ah review codebase`
+  defaults to `Auto` when no explicit `--account` or `--accounts-strategy` is supplied. Other
+  commands still require `--accounts-strategy auto` or `accounts.toml` opt-in; `RoundRobin` and
+  `HighestLimit` remain selectable indefinitely.
 
 ## Runtime Credential Switching
 

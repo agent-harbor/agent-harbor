@@ -7,23 +7,90 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::time::UNIX_EPOCH;
 
 // Re-export AgentSoftware as the canonical agent type for credentials
 pub use ah_domain_types::AgentSoftware;
 
 /// Rate limit information collected from provider API responses
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RateLimitInfo {
+    /// Requests/messages consumed in the current window
+    #[serde(default)]
+    pub requests_used: Option<u64>,
     /// Maximum requests allowed per time window
+    #[serde(default)]
     pub requests_limit: Option<u64>,
     /// Remaining requests in current window
+    #[serde(default)]
     pub requests_remaining: Option<u64>,
     /// When the rate limit window resets (UTC timestamp)
+    #[serde(default)]
     #[schemars(with = "Option<String>")]
     pub reset_at: Option<DateTime<Utc>>,
+    /// Explicit rate-limit window length in seconds, when known
+    #[serde(default)]
+    pub window_seconds: Option<u32>,
+    /// When the rate-limit observation was collected
+    #[serde(default = "default_observed_at")]
+    #[schemars(with = "String")]
+    pub observed_at: DateTime<Utc>,
     /// Usage percentage (0-100) if available from provider
+    #[serde(default)]
     pub usage_percent: Option<u8>,
+}
+
+impl Default for RateLimitInfo {
+    fn default() -> Self {
+        Self {
+            requests_used: None,
+            requests_limit: None,
+            requests_remaining: None,
+            reset_at: None,
+            window_seconds: None,
+            observed_at: default_observed_at(),
+            usage_percent: None,
+        }
+    }
+}
+
+impl RateLimitInfo {
+    /// Convert browser usage-adapter telemetry into provider-neutral limit data.
+    pub fn from_usage_record(record: &UsageRecord) -> Self {
+        let requests_limit = record.messages_limit;
+        let requests_remaining =
+            requests_limit.map(|limit| limit.saturating_sub(record.messages_used));
+        let usage_percent = requests_limit.and_then(|limit| {
+            if limit == 0 {
+                None
+            } else {
+                Some(((record.messages_used.saturating_mul(100) / limit).min(100)) as u8)
+            }
+        });
+
+        Self {
+            requests_used: Some(record.messages_used),
+            requests_limit,
+            requests_remaining,
+            reset_at: record.window_reset_at,
+            window_seconds: u32::try_from(record.window_seconds).ok(),
+            observed_at: record.observed_at,
+            usage_percent,
+        }
+    }
+
+    /// Return used messages/requests even for older telemetry that only stored remaining quota.
+    pub fn requests_used(&self) -> Option<u64> {
+        self.requests_used.or_else(|| {
+            let (limit, remaining) = (self.requests_limit?, self.requests_remaining?);
+            Some(limit.saturating_sub(remaining))
+        })
+    }
+}
+
+fn default_observed_at() -> DateTime<Utc> {
+    DateTime::<Utc>::from(UNIX_EPOCH)
 }
 
 /// Per-model usage-limit details returned by browser usage adapters.
@@ -144,6 +211,14 @@ impl HealthTelemetry {
         self.verify_notes = None;
     }
 
+    /// Record usage telemetry without treating it as a credential verification probe.
+    pub fn record_usage_observation(&mut self, record: &UsageRecord) {
+        self.rate_limits = Some(RateLimitInfo::from_usage_record(record));
+        if let Some(tier) = record.tier.as_ref().filter(|tier| !tier.trim().is_empty()) {
+            self.plan_tier = Some(tier.clone());
+        }
+    }
+
     /// Record a failed verification with backoff calculation
     ///
     /// Uses exponential backoff: base_delay * 2^(failures-1), capped at max_delay
@@ -210,6 +285,10 @@ pub struct Account {
     #[serde(default)]
     pub encrypted: bool,
 
+    /// Agent Browser Profile to use for browser-backed subscription telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<String>,
+
     /// When this account was created (ISO 8601 string)
     #[schemars(with = "String")]
     pub created: DateTime<Utc>,
@@ -235,6 +314,7 @@ impl Account {
             agent,
             aliases: Vec::new(),
             encrypted: false,
+            browser_profile: None,
             created: now,
             last_used: now,
             status: AccountStatus::Active,
@@ -590,6 +670,7 @@ mod tests {
         let mut account = Account::new("test-account".to_string(), AgentSoftware::Codex);
         account.add_alias("alias1".to_string());
         account.encrypted = true;
+        account.browser_profile = Some("work-chatgpt".to_string());
         account.status = AccountStatus::Active;
 
         registry.add_account(account);
@@ -606,6 +687,10 @@ mod tests {
         assert_eq!(deserialized_account.agent, AgentSoftware::Codex);
         assert_eq!(deserialized_account.aliases, vec!["alias1"]);
         assert!(deserialized_account.encrypted);
+        assert_eq!(
+            deserialized_account.browser_profile.as_deref(),
+            Some("work-chatgpt")
+        );
         assert_eq!(deserialized_account.status, AccountStatus::Active);
     }
 
@@ -715,9 +800,12 @@ process.stdout.write(JSON.stringify(record));
         account.telemetry.last_verify_result = Some(VerifyResult::Success);
         account.telemetry.consecutive_failures = 0;
         account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_used: Some(150),
             requests_limit: Some(1000),
             requests_remaining: Some(850),
             reset_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            window_seconds: Some(3600),
+            observed_at: Utc::now(),
             usage_percent: Some(15),
         });
         account.telemetry.expires_at = Some(Utc::now() + chrono::Duration::days(30));
@@ -754,8 +842,11 @@ process.stdout.write(JSON.stringify(record));
         let rate_limits =
             restored_telemetry.rate_limits.as_ref().expect("rate_limits should persist");
         assert_eq!(rate_limits.requests_limit, Some(1000));
+        assert_eq!(rate_limits.requests_used(), Some(150));
         assert_eq!(rate_limits.requests_remaining, Some(850));
         assert!(rate_limits.reset_at.is_some());
+        assert_eq!(rate_limits.window_seconds, Some(3600));
+        assert_ne!(rate_limits.observed_at, default_observed_at());
         assert_eq!(rate_limits.usage_percent, Some(15));
 
         // Verify other telemetry fields
@@ -856,6 +947,90 @@ status = "active"
         );
     }
 
+    #[test]
+    fn test_rate_limit_info_window_seconds_serde() {
+        let observed_at: DateTime<Utc> =
+            DateTime::parse_from_rfc3339("2026-06-19T08:30:00Z").unwrap().into();
+        let reset_at: DateTime<Utc> =
+            DateTime::parse_from_rfc3339("2026-06-19T13:30:00Z").unwrap().into();
+        let info = RateLimitInfo {
+            requests_used: Some(12),
+            requests_limit: Some(45),
+            requests_remaining: Some(33),
+            reset_at: Some(reset_at),
+            window_seconds: Some(18_000),
+            observed_at,
+            usage_percent: Some(26),
+        };
+
+        let toml = toml::to_string_pretty(&info).expect("serialize rate limit info");
+        assert!(
+            toml.contains("window-seconds = 18000"),
+            "new telemetry should persist explicit window length: {toml}"
+        );
+        assert!(
+            toml.contains("observed-at = \"2026-06-19T08:30:00Z\""),
+            "new telemetry should persist observation time: {toml}"
+        );
+        let restored: RateLimitInfo = toml::from_str(&toml).expect("deserialize rate limit info");
+        assert_eq!(restored, info);
+
+        let older_info_toml = r#"
+requests-limit = 45
+requests-remaining = 33
+reset-at = "2026-06-19T13:30:00Z"
+usage-percent = 26
+"#;
+        let older: RateLimitInfo =
+            toml::from_str(older_info_toml).expect("old RateLimitInfo deserializes");
+        assert_eq!(older.requests_used(), Some(12));
+        assert_eq!(older.window_seconds, None);
+        assert_eq!(older.observed_at, default_observed_at());
+
+        let older_registry_toml = r#"
+[[accounts]]
+name = "legacy-window"
+agent = "Claude"
+aliases = []
+encrypted = false
+created = "2026-06-18T00:00:00Z"
+last_used = "2026-06-18T00:00:00Z"
+status = "active"
+
+[accounts.telemetry.rate-limits]
+requests-limit = 100
+requests-remaining = 90
+reset-at = "2026-06-20T00:00:00Z"
+usage-percent = 10
+"#;
+        let registry: AccountRegistry =
+            toml::from_str(older_registry_toml).expect("old accounts.toml deserializes");
+        let account = registry.find_account("legacy-window").expect("legacy account");
+        let limits = account.telemetry.rate_limits.as_ref().expect("rate limits");
+        assert_eq!(limits.requests_used(), Some(10));
+        assert_eq!(limits.window_seconds, None);
+        assert_eq!(limits.observed_at, default_observed_at());
+
+        let record = UsageRecord {
+            messages_used: 12,
+            messages_limit: Some(45),
+            window_seconds: 18_000,
+            window_reset_at: Some(reset_at),
+            model_breakdown: Vec::new(),
+            provider: Some("claude".to_string()),
+            tier: Some("pro".to_string()),
+            observed_at,
+            metadata: BTreeMap::new(),
+        };
+        let converted = RateLimitInfo::from_usage_record(&record);
+        assert_eq!(converted.requests_used, Some(12));
+        assert_eq!(converted.requests_limit, Some(45));
+        assert_eq!(converted.requests_remaining, Some(33));
+        assert_eq!(converted.window_seconds, Some(18_000));
+        assert_eq!(converted.observed_at, observed_at);
+        assert_eq!(converted.usage_percent, Some(26));
+    }
+
     /// Test: All VerifyResult variants serialize correctly.
     #[test]
     fn test_verify_result_serialization() {
@@ -894,9 +1069,12 @@ status = "active"
         // Test record_success
         telemetry.record_success(
             Some(RateLimitInfo {
+                requests_used: Some(50),
                 requests_limit: Some(100),
                 requests_remaining: Some(50),
                 reset_at: None,
+                window_seconds: None,
+                observed_at: Utc::now(),
                 usage_percent: Some(50),
             }),
             Some("enterprise".to_string()),

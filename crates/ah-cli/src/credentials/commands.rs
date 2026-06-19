@@ -24,6 +24,7 @@ use crossterm::style::Stylize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Args)]
 pub struct CredentialsArgs {
@@ -83,6 +84,9 @@ pub enum CredentialCommands {
         /// Passphrase for encrypted accounts
         #[arg(long)]
         passphrase: Option<String>,
+        /// Emit JSON instead of human output
+        #[arg(long)]
+        json: bool,
         /// Verification workflow to use
         #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
         method: ReauthMethod,
@@ -92,6 +96,21 @@ pub enum CredentialCommands {
         /// Maximum time to wait for the web verification flow
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
+    },
+    /// Refresh browser-backed usage telemetry for stored accounts
+    #[command(name = "refresh-usage")]
+    RefreshUsage {
+        /// Optional account name or alias to refresh
+        account: Option<String>,
+        /// Run one refresh pass and exit
+        #[arg(long)]
+        once: bool,
+        /// UsageRecord fixture JSON for deterministic tests
+        #[arg(long, hide = true)]
+        fixture_json: Option<PathBuf>,
+        /// Emit JSON instead of human output
+        #[arg(long)]
+        json: bool,
     },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
@@ -198,6 +217,7 @@ impl CredentialsArgs {
             CredentialCommands::Verify {
                 account,
                 passphrase,
+                json,
                 method,
                 browser_profile,
                 timeout_seconds,
@@ -209,7 +229,22 @@ impl CredentialsArgs {
                     method,
                     &browser_profile,
                     timeout_seconds,
-                    self.json,
+                    self.json || json,
+                )
+                .await
+            }
+            CredentialCommands::RefreshUsage {
+                account,
+                once,
+                fixture_json,
+                json,
+            } => {
+                crate::credentials::usage_refresh::run_refresh_usage_command(
+                    &credentials_config,
+                    account.as_deref(),
+                    once,
+                    fixture_json.as_deref(),
+                    self.json || json,
                 )
                 .await
             }
@@ -646,7 +681,8 @@ async fn verify_account(
                     "account": account.name,
                     "status": "active",
                     "method": format!("{:?}", method),
-                    "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None }
+                    "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None },
+                    "usage": usage_observation_json(&account)
                 }))?
             );
         } else {
@@ -751,6 +787,9 @@ async fn reauth_account(
         AccountStatus::Active
     };
     updated.last_used = Utc::now();
+    if method == ReauthMethod::Web {
+        updated.browser_profile = Some(browser_profile.to_string());
+    }
 
     registry.remove_account(&existing.name).await?;
     registry.add_account(updated.clone()).await?;
@@ -980,6 +1019,23 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
             }
         }
     }
+}
+
+fn usage_observation_json(account: &ah_credentials::Account) -> serde_json::Value {
+    let Some(rate_limits) = account.telemetry.rate_limits.as_ref() else {
+        return serde_json::Value::Null;
+    };
+    json!({
+        "messages_used": rate_limits.requests_used(),
+        "messages_limit": rate_limits.requests_limit,
+        "requests_used": rate_limits.requests_used(),
+        "requests_remaining": rate_limits.requests_remaining,
+        "requests_limit": rate_limits.requests_limit,
+        "window_seconds": rate_limits.window_seconds,
+        "window_reset_at": rate_limits.reset_at.map(|value| value.to_rfc3339()),
+        "observed_at": rate_limits.observed_at.to_rfc3339(),
+        "usage_percent": rate_limits.usage_percent,
+    })
 }
 
 fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, imported: bool) {
