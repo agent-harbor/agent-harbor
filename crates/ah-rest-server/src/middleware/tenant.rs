@@ -314,10 +314,7 @@ async fn resolve_tenant_context(
 ) -> Result<TenantContext, TenantError> {
     match deployment_mode {
         DeploymentMode::SingleUser => {
-            // In single-user mode, no JWT is required.
-            // Safety guardrail: Always use the default tenant (tenant zero).
-            // This ensures unauthenticated access is strictly limited to tenant zero.
-            Ok(TenantContext::default())
+            resolve_single_user_tenant_context(credentials.auth_header, auth_config, sdk_tokens)
         }
         DeploymentMode::MultiTenant => {
             // In multi-tenant mode, JWT is required with tenant_id claim.
@@ -333,6 +330,58 @@ async fn resolve_tenant_context(
             .await
         }
     }
+}
+
+fn resolve_single_user_tenant_context(
+    auth_header: Option<String>,
+    auth_config: AuthConfig,
+    sdk_tokens: Option<Arc<SdkTokenIssuer>>,
+) -> Result<TenantContext, TenantError> {
+    if !auth_config.requires_auth() {
+        // In unauthenticated single-user mode, all requests use tenant zero.
+        return Ok(TenantContext::default());
+    }
+
+    match auth_header.as_deref() {
+        Some(auth) if auth.starts_with("ApiKey ") => {
+            let api_key = auth.trim_start_matches("ApiKey ").trim();
+            auth_config
+                .validate_api_key(api_key)
+                .map_err(|_| TenantError::Unauthorized("Invalid API key".to_string()))?;
+        }
+        Some(auth) if auth.starts_with("Bearer ") => {
+            let token = auth.trim_start_matches("Bearer ").trim();
+            auth_config
+                .validate_jwt(token)
+                .map_err(|err| TenantError::Unauthorized(format!("Invalid JWT token: {err}")))?;
+        }
+        Some(auth) if auth.starts_with("AhSdkToken ") => {
+            validate_single_user_sdk_token(auth, sdk_tokens)?;
+        }
+        _ => {
+            return Err(TenantError::Unauthorized(
+                "Missing or invalid Authorization header. Single-user mode has REST authentication configured.".to_string(),
+            ));
+        }
+    }
+
+    Ok(TenantContext::default())
+}
+
+fn validate_single_user_sdk_token(
+    auth: &str,
+    sdk_tokens: Option<Arc<SdkTokenIssuer>>,
+) -> Result<(), TenantError> {
+    let token = auth.trim_start_matches("AhSdkToken ").trim();
+    let Some(issuer) = sdk_tokens else {
+        return Err(TenantError::Unauthorized(
+            "AhSdkToken authentication is not configured".to_string(),
+        ));
+    };
+    issuer
+        .validate(token)
+        .map(|_| ())
+        .map_err(|err| TenantError::Unauthorized(format!("Invalid SDK token: {err}")))
 }
 
 struct TenantRequestCredentials {
@@ -672,14 +721,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_user_preserves_api_key_and_sdk_default_tenant_behavior() {
+        let issuer = Arc::new(SdkTokenIssuer::with_secret(
+            b"single-user-sdk-secret".to_vec(),
+        ));
+        let sdk_token = issuer.mint_manager_token("task-1").expect("mint SDK token");
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
             hosted_platform: None,
-            sdk_tokens: None,
+            sdk_tokens: Some(issuer),
         };
 
-        for auth in ["ApiKey secret-api-key", "AhSdkToken token"] {
+        for auth in [
+            "ApiKey secret-api-key".to_string(),
+            format!("AhSdkToken {sdk_token}"),
+        ] {
             let req = HttpRequest::builder()
                 .uri("/api/v1/tasks")
                 .header(header::AUTHORIZATION, auth)

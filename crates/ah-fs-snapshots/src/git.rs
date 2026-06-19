@@ -136,6 +136,46 @@ impl GitProvider {
         self.worktree_dir.join(format!("{}_{}", session_id, branch_id))
     }
 
+    fn managed_worktree_path_from_token(&self, token: &str, token_kind: &str) -> Result<PathBuf> {
+        let (session_id, branch_name) = Self::parse_managed_worktree_token(token, token_kind)?;
+        Ok(self.worktree_path(session_id, branch_name))
+    }
+
+    fn parse_managed_worktree_token<'a>(
+        token: &'a str,
+        token_kind: &str,
+    ) -> Result<(&'a str, &'a str)> {
+        let parts: Vec<&str> = token.split(':').collect();
+        if parts.len() != 4 || parts[0] != "git" || parts[1] != token_kind {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Invalid Git cleanup token: {}",
+                token
+            )));
+        }
+
+        let session_id = parts[2];
+        let branch_name = parts[3];
+        Self::validate_cleanup_token_component(token, "session_id", session_id)?;
+        Self::validate_cleanup_token_component(token, "branch_name", branch_name)?;
+        Ok((session_id, branch_name))
+    }
+
+    fn validate_cleanup_token_component(token: &str, label: &str, value: &str) -> Result<()> {
+        let is_safe = !value.is_empty()
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+        if is_safe {
+            return Ok(());
+        }
+
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "Invalid Git cleanup token: unsafe {label} component in {token}"
+        )))
+    }
+
     fn repo_lock(&self, repo: &Path) -> Arc<Mutex<()>> {
         let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
         let mut locks = self.repo_locks.lock().unwrap();
@@ -1016,92 +1056,82 @@ impl FsSnapshotProvider for GitProvider {
             self.cleanup_readonly_mounts()
         } else if token.starts_with("git:worktree:") {
             // Format: git:worktree:session_id:branch_name
-            let parts: Vec<&str> = token.split(':').collect();
-            if parts.len() >= 4 {
-                let session_id = parts[2];
-                let branch_name = parts[3];
-                let worktree_path = self.worktree_path(session_id, branch_name);
+            let worktree_path = self.managed_worktree_path_from_token(token, "worktree")?;
 
-                // Read the .git file to find the parent repo for pruning later
-                let parent_repo = Self::parent_repo_from_worktree(&worktree_path);
-                let repo_lock = parent_repo.as_ref().map(|repo| self.repo_lock(repo));
-                let _guard = match (&repo_lock, &parent_repo) {
-                    (Some(lock), Some(repo)) => {
-                        Some(lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?)
-                    }
-                    _ => None,
-                };
+            // Read the .git file to find the parent repo for pruning later
+            let parent_repo = Self::parent_repo_from_worktree(&worktree_path);
+            let repo_lock = parent_repo.as_ref().map(|repo| self.repo_lock(repo));
+            let _guard = match (&repo_lock, &parent_repo) {
+                (Some(lock), Some(repo)) => {
+                    Some(lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?)
+                }
+                _ => None,
+            };
 
-                // Try to remove worktree using git command (this also cleans up the entry)
-                let mut remove_cmd = Self::git_command();
-                remove_cmd
-                    .args(["worktree", "remove", "--force"])
-                    .arg(&worktree_path)
+            // Try to remove worktree using git command (this also cleans up the entry)
+            let mut remove_cmd = Self::git_command();
+            remove_cmd
+                .args(["worktree", "remove", "--force"])
+                .arg(&worktree_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(parent) = &parent_repo {
+                remove_cmd.current_dir(parent);
+            }
+            let _ = remove_cmd.status();
+
+            // Remove worktree directory if it still exists
+            let _ = std::fs::remove_dir_all(&worktree_path);
+
+            // Prune the parent repo to remove any stale worktree entries
+            if let Some(parent) = parent_repo {
+                let _ = Self::git_command()
+                    .args(["-C"])
+                    .arg(&parent)
+                    .args(["worktree", "prune"])
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(parent) = &parent_repo {
-                    remove_cmd.current_dir(parent);
-                }
-                let _ = remove_cmd.status();
-
-                // Remove worktree directory if it still exists
-                let _ = std::fs::remove_dir_all(&worktree_path);
-
-                // Prune the parent repo to remove any stale worktree entries
-                if let Some(parent) = parent_repo {
-                    let _ = Self::git_command()
-                        .args(["-C"])
-                        .arg(&parent)
-                        .args(["worktree", "prune"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                    .stderr(Stdio::null())
+                    .status();
             }
             self.cleanup_readonly_mounts()
         } else if token.starts_with("git:branch:") {
             // Format: git:branch:session_id:branch_name
-            let parts: Vec<&str> = token.split(':').collect();
-            if parts.len() >= 4 {
-                let session_id = parts[2];
-                let branch_name = parts[3];
-                let worktree_path = self.worktree_path(session_id, branch_name);
+            let worktree_path = self.managed_worktree_path_from_token(token, "branch")?;
 
-                // Read the .git file to find the parent repo for pruning later
-                let parent_repo = Self::parent_repo_from_worktree(&worktree_path);
-                let repo_lock = parent_repo.as_ref().map(|repo| self.repo_lock(repo));
-                let _guard = match (&repo_lock, &parent_repo) {
-                    (Some(lock), Some(repo)) => {
-                        Some(lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?)
-                    }
-                    _ => None,
-                };
+            // Read the .git file to find the parent repo for pruning later
+            let parent_repo = Self::parent_repo_from_worktree(&worktree_path);
+            let repo_lock = parent_repo.as_ref().map(|repo| self.repo_lock(repo));
+            let _guard = match (&repo_lock, &parent_repo) {
+                (Some(lock), Some(repo)) => {
+                    Some(lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?)
+                }
+                _ => None,
+            };
 
-                // Remove worktree
-                let mut remove_cmd = Self::git_command();
-                remove_cmd
-                    .args(["worktree", "remove", "--force"])
-                    .arg(&worktree_path)
+            // Remove worktree
+            let mut remove_cmd = Self::git_command();
+            remove_cmd
+                .args(["worktree", "remove", "--force"])
+                .arg(&worktree_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(parent) = &parent_repo {
+                remove_cmd.current_dir(parent);
+            }
+            let _ = remove_cmd.status();
+
+            // Remove worktree directory if it still exists
+            let _ = std::fs::remove_dir_all(&worktree_path);
+
+            // Prune the parent repo to remove any stale worktree entries
+            if let Some(parent) = parent_repo {
+                let _ = Self::git_command()
+                    .args(["-C"])
+                    .arg(&parent)
+                    .args(["worktree", "prune"])
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(parent) = &parent_repo {
-                    remove_cmd.current_dir(parent);
-                }
-                let _ = remove_cmd.status();
-
-                // Remove worktree directory if it still exists
-                let _ = std::fs::remove_dir_all(&worktree_path);
-
-                // Prune the parent repo to remove any stale worktree entries
-                if let Some(parent) = parent_repo {
-                    let _ = Self::git_command()
-                        .args(["-C"])
-                        .arg(&parent)
-                        .args(["worktree", "prune"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                    .stderr(Stdio::null())
+                    .status();
             }
             self.cleanup_readonly_mounts()
         } else if token.starts_with("git:reuse:") {
@@ -1232,6 +1262,32 @@ mod tests {
 
         // Should succeed (no-op)
         assert!(result.is_ok());
+    }
+
+    /// Regression: forged cleanup tokens must not escape the managed
+    /// worktree cache and remove arbitrary directories.
+    #[test]
+    fn test_cleanup_rejects_path_traversal_worktree_token() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let worktree_dir = temp.path().join("cache").join("git-worktrees");
+        let shadow_dir = temp.path().join("cache").join("git-shadows");
+        let victim = temp.path().join("victim_main");
+        std::fs::create_dir_all(&worktree_dir).expect("worktree dir");
+        std::fs::create_dir_all(&shadow_dir).expect("shadow dir");
+        std::fs::create_dir_all(&victim).expect("victim dir");
+        std::fs::write(victim.join("keep.txt"), "do not delete").expect("victim file");
+
+        let provider = GitProvider::with_config(shadow_dir, worktree_dir, false);
+        let result = provider.cleanup("git:worktree:../victim:main");
+
+        assert!(
+            result.is_err(),
+            "cleanup must reject traversal-bearing git worktree tokens"
+        );
+        assert!(
+            victim.join("keep.txt").exists(),
+            "cleanup must not delete directories outside the managed worktree cache"
+        );
     }
 
     /// Verifies that generated unique IDs are distinct and contain process ID.

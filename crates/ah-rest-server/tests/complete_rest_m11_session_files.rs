@@ -193,6 +193,80 @@ async fn create_m11_server(temp: &Path) -> anyhow::Result<RunningServer> {
     start_server(state).await
 }
 
+fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let output = std::process::Command::new("git").args(args).current_dir(workspace).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_git_worktree_session_file_content_rejects_symlink_escape() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let mut log = TestLog::new("git-worktree-symlink-escape");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("tracked.txt"), "base\n")?;
+    run_git(&workspace, &["init", "-q"])?;
+    run_git(&workspace, &["config", "user.email", "test@example.com"])?;
+    run_git(&workspace, &["config", "user.name", "Test User"])?;
+    run_git(&workspace, &["add", "tracked.txt"])?;
+    run_git(&workspace, &["commit", "-qm", "base"])?;
+
+    let outside_secret = temp.path().join("outside-secret.txt");
+    fs::write(&outside_secret, "outside secret must not be exposed\n")?;
+    symlink(&outside_secret, workspace.join("leak.txt"))?;
+
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(
+            &workspace,
+            "git worktree symlink escape regression",
+        ))
+        .await?;
+    let session_id = task.session_ids.first().expect("session id").clone();
+    log.record(format!(
+        "session {} workspace {} outside {}",
+        session_id,
+        workspace.display(),
+        outside_secret.display()
+    ));
+
+    let http = reqwest::Client::new();
+    let response = http
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/leak.txt",
+            server.base_url, session_id
+        ))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.bytes().await?;
+
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "symlink session file reads must be rejected before following the link"
+    );
+    assert!(
+        !body.windows(b"outside secret".len()).any(|window| window == b"outside secret"),
+        "rejection body must not include bytes from the symlink target"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_session_file_browsing_range_and_path_safety() -> anyhow::Result<()> {
     let mut log = TestLog::new("session-file-browsing");

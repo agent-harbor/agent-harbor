@@ -42,6 +42,7 @@ use ah_rest_server::{
     mock_dependencies::RealAgentDependencies,
     models::InternalSession,
     state::AppState,
+    tray_metrics::TokenRateAggregator,
 };
 use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex, SqliteSemanticIndex};
 use ah_starting_point::{InMemoryStartingPointProvider, StartingPointProvider};
@@ -63,6 +64,17 @@ struct Claims {
     tenant_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrayActivityFrame {
+    active_agents: u32,
+    tokens_per_sec: f64,
+    #[serde(default)]
+    idle_since_ms: Option<u64>,
+    #[serde(default)]
+    rate_history: Option<Vec<f64>>,
 }
 
 /// Test secret for JWT signing (must match server config)
@@ -139,6 +151,29 @@ async fn spawn_server_with_state(config: ServerConfig) -> (String, JoinHandle<()
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let state = deps.into_state();
+    let server = Server::with_state(config, state.clone()).await.expect("server");
+    let bound = server.bind().await.expect("server bind");
+    let addr = bound.local_addr();
+    let bind = format!("http://{}", addr);
+
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server serve");
+    });
+
+    wait_for_health(&bind).await;
+    (bind, handle, state)
+}
+
+async fn spawn_server_with_tray_metrics(
+    config: ServerConfig,
+    tray_metrics: Arc<TokenRateAggregator>,
+) -> (String, JoinHandle<()>, AppState) {
+    let mut config = config;
+    config.bind_addr = "127.0.0.1:0".parse().expect("bind addr");
+
+    let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.tray_metrics = Some(tray_metrics);
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("server bind");
     let addr = bound.local_addr();
@@ -244,6 +279,33 @@ async fn wait_for_health(base_url: &str) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn read_first_sse_frame(
+    response: reqwest::Response,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    use futures::StreamExt;
+
+    let mut stream = response.bytes_stream();
+    let mut buf = String::new();
+    let result = tokio::time::timeout(timeout, async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            if let Some(idx) = buf.find("\n\n") {
+                let frame = buf[..idx].to_string();
+                if let Some(rest) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
+                    return Ok::<String, anyhow::Error>(rest.to_string());
+                }
+                buf = buf[idx + 2..].to_string();
+            }
+        }
+        anyhow::bail!("SSE stream ended before first data frame")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for SSE frame"))??;
+    Ok(result)
 }
 
 fn create_jwt_token(tenant_id: Option<&str>) -> String {
@@ -611,6 +673,88 @@ async fn insert_poisoned_task_session_with_branch(
 // =============================================================================
 // M4 Integration Tests
 // =============================================================================
+
+#[tokio::test]
+async fn test_token_metrics_stream_is_scoped_to_authenticated_tenant() {
+    let mut log = TestLog::new("token-metrics-tenant-isolation");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let tray_metrics = Arc::new(TokenRateAggregator::new(0.0));
+    for ts in 0..3u64 {
+        tray_metrics.record_event_for_tenant(
+            tenant_a,
+            "tenant-a-session",
+            &SessionEvent::turn_complete("end_turn", 50, 50, ts),
+        );
+    }
+    log.record("seeded tenant A token activity before tenant B metrics request");
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle, _state) = spawn_server_with_tray_metrics(config, tray_metrics).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+    let metrics_url = format!("{}/api/v1/metrics/tokens", base_url);
+
+    let tenant_b_response = client
+        .get(&metrics_url)
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("tenant B metrics request");
+    assert_eq!(
+        tenant_b_response.status().as_u16(),
+        200,
+        "authenticated tenant B should reach metrics stream"
+    );
+    let tenant_b_frame = read_first_sse_frame(tenant_b_response, Duration::from_secs(3))
+        .await
+        .expect("tenant B first metrics frame");
+    let tenant_b_activity: TrayActivityFrame =
+        serde_json::from_str(&tenant_b_frame).expect("tenant B TrayActivity JSON");
+    assert_eq!(
+        tenant_b_activity.active_agents, 0,
+        "tenant B must not see tenant A active agent count"
+    );
+    assert_eq!(
+        tenant_b_activity.tokens_per_sec, 0.0,
+        "tenant B must not see tenant A token rate"
+    );
+    assert!(
+        tenant_b_activity.idle_since_ms.is_some(),
+        "tenant B with no own events should be idle"
+    );
+    let tenant_b_history = tenant_b_activity.rate_history.expect("tenant B rate history");
+    assert!(
+        tenant_b_history.iter().all(|rate| *rate == 0.0),
+        "tenant B rate history must not include tenant A activity: {tenant_b_history:?}"
+    );
+
+    let tenant_a_response = client
+        .get(&metrics_url)
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("tenant A metrics request");
+    assert_eq!(tenant_a_response.status().as_u16(), 200);
+    let tenant_a_frame = read_first_sse_frame(tenant_a_response, Duration::from_secs(3))
+        .await
+        .expect("tenant A first metrics frame");
+    let tenant_a_activity: TrayActivityFrame =
+        serde_json::from_str(&tenant_a_frame).expect("tenant A TrayActivity JSON");
+    assert_eq!(tenant_a_activity.active_agents, 1);
+    assert!(
+        tenant_a_activity.tokens_per_sec > 0.0,
+        "tenant A should still see its own token rate"
+    );
+
+    handle.abort();
+}
 
 #[tokio::test]
 async fn test_semantic_search_workspace_path_is_scoped_to_authenticated_tenant() {
@@ -1437,6 +1581,76 @@ async fn test_single_user_mode_uses_default_tenant() {
     assert!(
         body.get("items").is_some() || body.is_array(),
         "Response should be a valid session list"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_single_user_configured_api_key_requires_authorization() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        api_key: Some("rest-secret-key".to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let sessions_url = format!("{}/api/v1/sessions", base_url);
+
+    let unauthenticated = client.get(&sessions_url).send().await.expect("request");
+    let unauthenticated_status = unauthenticated.status();
+    let unauthenticated_body: serde_json::Value =
+        unauthenticated.json().await.expect("unauthenticated json");
+    assert_eq!(
+        unauthenticated_status.as_u16(),
+        401,
+        "configured API key must deny unauthenticated protected REST requests"
+    );
+    assert_eq!(
+        unauthenticated_body.get("error").and_then(|v| v.as_str()),
+        Some("unauthorized"),
+        "denial response must not expose a protected sessions payload"
+    );
+    assert!(
+        unauthenticated_body.get("items").is_none(),
+        "unauthenticated denial must not include session list data"
+    );
+
+    let wrong_key = client
+        .get(&sessions_url)
+        .header("Authorization", "ApiKey wrong-key")
+        .send()
+        .await
+        .expect("wrong-key request");
+    let wrong_key_status = wrong_key.status();
+    let wrong_key_body: serde_json::Value = wrong_key.json().await.expect("wrong-key json");
+    assert_eq!(
+        wrong_key_status.as_u16(),
+        401,
+        "configured API key must deny wrong-key protected REST requests"
+    );
+    assert!(
+        wrong_key_body.get("items").is_none(),
+        "wrong-key denial must not include session list data"
+    );
+
+    let authorized = client
+        .get(&sessions_url)
+        .header("Authorization", "ApiKey rest-secret-key")
+        .send()
+        .await
+        .expect("authorized request");
+    assert_eq!(
+        authorized.status().as_u16(),
+        200,
+        "configured API key should authorize protected REST requests in single-user mode"
+    );
+    let authorized_body: serde_json::Value = authorized.json().await.expect("authorized json");
+    assert!(
+        authorized_body.get("items").is_some() || authorized_body.is_array(),
+        "authorized response should be the protected session list payload"
     );
 
     handle.abort();
