@@ -61,6 +61,8 @@ struct SessionTokenState {
     is_active: bool,
 }
 
+type SessionMetricKey = (Option<String>, String);
+
 /// Per-session token-rate + activity aggregator. Cheap to clone.
 #[derive(Clone)]
 pub struct TokenRateAggregator {
@@ -68,8 +70,9 @@ pub struct TokenRateAggregator {
 }
 
 struct Inner {
-    per_session: Mutex<HashMap<String, SessionTokenState>>,
+    per_session: Mutex<HashMap<SessionMetricKey, SessionTokenState>>,
     last_idle_transition_ms: Mutex<Option<u64>>,
+    tenant_idle_transition_ms: Mutex<HashMap<String, u64>>,
     active_threshold: Duration,
     target_tokens_per_sec: f64,
 }
@@ -86,6 +89,7 @@ impl TokenRateAggregator {
             inner: Arc::new(Inner {
                 per_session: Mutex::new(HashMap::new()),
                 last_idle_transition_ms: Mutex::new(None),
+                tenant_idle_transition_ms: Mutex::new(HashMap::new()),
                 active_threshold,
                 target_tokens_per_sec,
             }),
@@ -100,16 +104,34 @@ impl TokenRateAggregator {
         self.inner.active_threshold
     }
 
-    /// Feed a `SessionEvent` into the aggregator. The variant determines
-    /// whether token deltas and/or activity timestamps update.
+    /// Feed an unscoped `SessionEvent` into the aggregator. This is used by
+    /// the single-user daemon path, where process-wide tray metrics are the
+    /// intended contract.
     pub fn record_event(&self, session_id: &str, event: &SessionEvent) {
+        self.record_event_inner(None, session_id, event);
+    }
+
+    /// Feed a tenant-scoped `SessionEvent` into the aggregator. Multi-tenant
+    /// REST surfaces must use tenant snapshots so one tenant cannot observe
+    /// another tenant's token activity.
+    pub fn record_event_for_tenant(
+        &self,
+        tenant_id: impl AsRef<str>,
+        session_id: &str,
+        event: &SessionEvent,
+    ) {
+        self.record_event_inner(Some(tenant_id.as_ref()), session_id, event);
+    }
+
+    fn record_event_inner(&self, tenant_id: Option<&str>, session_id: &str, event: &SessionEvent) {
         let now_ms = current_unix_ms();
         let (delta, is_activity) = classify(event);
         if delta == 0 && !is_activity {
             return;
         }
         let mut guard = self.inner.per_session.lock().expect("per_session mutex");
-        let state = guard.entry(session_id.to_string()).or_insert_with(|| SessionTokenState {
+        let key = (tenant_id.map(str::to_owned), session_id.to_string());
+        let state = guard.entry(key).or_insert_with(|| SessionTokenState {
             samples: VecDeque::new(),
             last_activity_ms: 0,
             is_active: false,
@@ -143,6 +165,17 @@ impl TokenRateAggregator {
     /// Build a fresh [`TrayActivity`] snapshot reflecting the current
     /// per-session state.
     pub fn snapshot(&self) -> TrayActivity {
+        self.snapshot_inner(None)
+    }
+
+    /// Build a fresh [`TrayActivity`] snapshot for one tenant. Unscoped
+    /// single-user samples are intentionally excluded from tenant-scoped
+    /// snapshots.
+    pub fn snapshot_for_tenant(&self, tenant_id: &str) -> TrayActivity {
+        self.snapshot_inner(Some(tenant_id))
+    }
+
+    fn snapshot_inner(&self, tenant_id: Option<&str>) -> TrayActivity {
         let now_ms = current_unix_ms();
         let mut guard = self.inner.per_session.lock().expect("per_session mutex");
 
@@ -157,7 +190,12 @@ impl TokenRateAggregator {
         let history_span_ms = bucket_ms * RATE_HISTORY_LEN as u64;
         let history_start_ms = now_ms.saturating_sub(history_span_ms);
 
-        for state in guard.values_mut() {
+        for ((state_tenant_id, _session_id), state) in guard.iter_mut() {
+            if let Some(tenant_id) = tenant_id {
+                if state_tenant_id.as_deref() != Some(tenant_id) {
+                    continue;
+                }
+            }
             prune(state, now_ms);
             state.is_active = (now_ms.saturating_sub(state.last_activity_ms)) < active_threshold_ms;
             if state.is_active {
@@ -180,28 +218,10 @@ impl TokenRateAggregator {
         let tokens_per_sec =
             total_tokens_in_window as f64 / TOKEN_RATE_WINDOW.as_secs_f64().max(1.0);
 
-        let mut transition_guard =
-            self.inner.last_idle_transition_ms.lock().expect("last_idle_transition mutex");
-        let idle_since_ms = if active_agents == 0 {
-            // First snapshot after going idle locks in the timestamp;
-            // subsequent idle snapshots reuse it. The fallback to
-            // `max_last_activity_ms` covers the case where the very
-            // first snapshot already shows zero active agents (e.g.,
-            // no sessions ever registered).
-            if transition_guard.is_none() {
-                let stamp = if max_last_activity_ms == 0 {
-                    now_ms
-                } else {
-                    max_last_activity_ms
-                };
-                *transition_guard = Some(stamp);
-            }
-            *transition_guard
-        } else {
-            *transition_guard = None;
-            None
-        };
-        drop(transition_guard);
+        drop(guard);
+
+        let idle_since_ms =
+            self.idle_since_for_scope(tenant_id, active_agents, max_last_activity_ms, now_ms);
 
         let secs_per_bucket = RATE_HISTORY_BUCKET.as_secs_f64();
         let rate_history: Vec<f64> =
@@ -216,10 +236,60 @@ impl TokenRateAggregator {
         }
     }
 
+    fn idle_since_for_scope(
+        &self,
+        tenant_id: Option<&str>,
+        active_agents: u32,
+        max_last_activity_ms: u64,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let stamp = if max_last_activity_ms == 0 {
+            now_ms
+        } else {
+            max_last_activity_ms
+        };
+
+        if let Some(tenant_id) = tenant_id {
+            let mut guard = self
+                .inner
+                .tenant_idle_transition_ms
+                .lock()
+                .expect("tenant_idle_transition mutex");
+            if active_agents == 0 {
+                Some(*guard.entry(tenant_id.to_string()).or_insert(stamp))
+            } else {
+                guard.remove(tenant_id);
+                None
+            }
+        } else {
+            let mut guard =
+                self.inner.last_idle_transition_ms.lock().expect("last_idle_transition mutex");
+            if active_agents == 0 {
+                // First snapshot after going idle locks in the timestamp;
+                // subsequent idle snapshots reuse it. The fallback to
+                // `max_last_activity_ms` covers the case where the very
+                // first snapshot already shows zero active agents (e.g.,
+                // no sessions ever registered).
+                if guard.is_none() {
+                    *guard = Some(stamp);
+                }
+                *guard
+            } else {
+                *guard = None;
+                None
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn clear_for_tests(&self) {
         self.inner.per_session.lock().expect("per_session mutex").clear();
         *self.inner.last_idle_transition_ms.lock().expect("last_idle_transition mutex") = None;
+        self.inner
+            .tenant_idle_transition_ms
+            .lock()
+            .expect("tenant_idle_transition mutex")
+            .clear();
     }
 }
 
@@ -324,6 +394,65 @@ mod tests {
             (snap.tokens_per_sec - 20.0).abs() < 1.0,
             "expected ~20 t/s, got {}",
             snap.tokens_per_sec
+        );
+    }
+
+    #[test]
+    fn tenant_snapshots_exclude_other_tenant_activity() {
+        let agg = TokenRateAggregator::new(0.0);
+        for ts in 0..3u64 {
+            agg.record_event_for_tenant(
+                "tenant-a",
+                "s1",
+                &SessionEvent::turn_complete("end_turn", 50, 50, ts),
+            );
+            agg.record_event_for_tenant(
+                "tenant-b",
+                "s2",
+                &SessionEvent::turn_complete("end_turn", 10, 10, ts),
+            );
+        }
+
+        let tenant_a = agg.snapshot_for_tenant("tenant-a");
+        assert_eq!(tenant_a.active_agents, 1);
+        assert!(
+            (tenant_a.tokens_per_sec - 10.0).abs() < 1.0,
+            "tenant A should see only its own 300-token window, got {}",
+            tenant_a.tokens_per_sec
+        );
+        assert!(tenant_a.idle_since_ms.is_none());
+
+        let tenant_b = agg.snapshot_for_tenant("tenant-b");
+        assert_eq!(tenant_b.active_agents, 1);
+        assert!(
+            (tenant_b.tokens_per_sec - 2.0).abs() < 1.0,
+            "tenant B should see only its own 60-token window, got {}",
+            tenant_b.tokens_per_sec
+        );
+
+        let tenant_c = agg.snapshot_for_tenant("tenant-c");
+        assert_eq!(tenant_c.active_agents, 0);
+        assert_eq!(tenant_c.tokens_per_sec, 0.0);
+        assert!(tenant_c.idle_since_ms.is_some());
+    }
+
+    #[test]
+    fn tenant_snapshots_do_not_include_unscoped_single_user_samples() {
+        let agg = TokenRateAggregator::new(0.0);
+        agg.record_event(
+            "single-user-session",
+            &SessionEvent::turn_complete("end_turn", 50, 50, 1),
+        );
+
+        let tenant = agg.snapshot_for_tenant("tenant-a");
+        assert_eq!(tenant.active_agents, 0);
+        assert_eq!(tenant.tokens_per_sec, 0.0);
+
+        let global = agg.snapshot();
+        assert_eq!(global.active_agents, 1);
+        assert!(
+            global.tokens_per_sec > 0.0,
+            "global single-user snapshot should preserve unscoped samples"
         );
     }
 
