@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 use crate::config::{CommandSpec, DevcontainerConfig, MountEntry};
+use crate::diagnostics::command_summary_for_diagnostics;
 
 /// Default port for the Agent Harbor REST access point inside containers.
 ///
@@ -287,9 +288,10 @@ impl DevcontainerManager {
             .ok_or_else(|| anyhow::anyhow!("no devcontainer is running"))?;
 
         let bin = self.runtime_binary();
+        let command_summary = command_summary_for_diagnostics(cmd);
         debug!(
             container = %id.0,
-            cmd = ?cmd,
+            command = %command_summary,
             runtime = bin,
             "executing command in devcontainer"
         );
@@ -300,10 +302,12 @@ impl DevcontainerManager {
             process.arg(arg);
         }
 
-        let output = process
-            .output()
-            .await
-            .with_context(|| format!("failed to exec `{bin} exec {} {}`", id.0, cmd.join(" ")))?;
+        let output = process.output().await.with_context(|| {
+            format!(
+                "failed to exec `{bin} exec {}` for {}",
+                id.0, command_summary
+            )
+        })?;
 
         let exec_output = ExecOutput {
             exit_code: output.status.code().unwrap_or(-1),

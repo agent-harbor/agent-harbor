@@ -29,4 +29,5 @@
 
 pub mod bootstrap;
 pub mod config;
+mod diagnostics;
 pub mod manager;
