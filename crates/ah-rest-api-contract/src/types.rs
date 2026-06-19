@@ -3281,6 +3281,13 @@ pub struct TaskSessionInfo {
     /// The prompt/instruction for this session
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Task labels carried by this session (e.g. `agentHarborTaskTitle`).
+    ///
+    /// Clients use these to render a stable per-task display title without
+    /// depending on the (bounded) global session list, which may not contain
+    /// an older session for a task that has accumulated many rows.
+    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    pub labels: HashMap<String, String>,
 }
 
 // Type alias for backwards compatibility

@@ -303,6 +303,35 @@ impl<'a> TaskStore<'a> {
         session_store.list_by_task(task_id).await
     }
 
+    /// Count sessions grouped by task for the current tenant in a single query.
+    ///
+    /// Returns a map from `task_id` to its session count. The task-list endpoint
+    /// uses this to avoid an N+1 `get_sessions` query per task, which made
+    /// `GET /api/v1/tasks` scale linearly in DB round-trips with the number of
+    /// tasks (the AgentHarbor loop driver registers a task per phase/iteration,
+    /// so a single user task can accumulate hundreds of rows).
+    pub async fn session_counts(&self) -> crate::Result<std::collections::HashMap<String, i64>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT task_id, COUNT(*) AS session_count
+            FROM sessions
+            WHERE tenant_id = ? AND task_id IS NOT NULL
+            GROUP BY task_id
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut counts = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let task_id: String = row.try_get(0)?;
+            let count: i64 = row.try_get(1)?;
+            counts.insert(task_id, count);
+        }
+        Ok(counts)
+    }
+
     /// Helper function to map a database row to a TaskRecord.
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<TaskRecord> {
         Ok(TaskRecord {

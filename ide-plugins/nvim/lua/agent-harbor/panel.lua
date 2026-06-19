@@ -149,7 +149,14 @@ end
 local function task_title(task)
   local id = task_id(task)
   local sessions = id and task_sessions_for(id) or {}
-  local labels = sessions[1] and labels_from_full_session(session_id(sessions[1])) or nil
+  -- Prefer labels from the full session list, but fall back to the per-task
+  -- session summary's own labels. The full session list is bounded by the
+  -- daemon, so a task that has accumulated many rows may have its
+  -- title-bearing session paged out of it; the per-task `/sessions` summary
+  -- is unbounded and carries the same labels.
+  local labels = (sessions[1] and labels_from_full_session(session_id(sessions[1])))
+    or (sessions[1] and get(sessions[1], "labels"))
+    or nil
   return sanitize_single_line(
     label(labels, "agentHarbor.taskTitle")
       or label(labels, "agentHarborTaskTitle")
