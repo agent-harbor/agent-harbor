@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ah_cli::daemon::{DaemonPidFile, ServeArgs};
+use ah_cli::daemon::{DaemonPidFile, RestEndpoint, ServeArgs};
 use ah_cli::webui::{WebuiArgs, run_thin};
 use ah_core::task_manager_wire::{RegisterSessionPayload, TaskManagerMessage};
 use ah_daemon::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
@@ -27,6 +27,7 @@ use ah_daemon::pidfile::WebuiPidShim;
 use ah_local_db::{DEFAULT_TENANT_ID, Database, test_insert_minimal_session_row};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use anyhow::{Context, Result, bail};
+use axum::{Json, Router, http::StatusCode, routing::get};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
@@ -223,6 +224,52 @@ async fn rest_session_list(rest: &ah_cli::daemon::RestEndpoint, status: &str) ->
     serde_json::from_str(&body).with_context(|| format!("parse session list JSON from {url}"))
 }
 
+async fn spawn_unhealthy_sessions_rest() -> Result<(RestEndpoint, tokio::task::JoinHandle<()>)> {
+    async fn unhealthy_sessions() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "title": "Internal Server Error",
+                "detail": "Database error: no such table: sessions"
+            })),
+        )
+    }
+
+    let app = Router::new()
+        .route("/api/v1/healthz", get(|| async { "ok" }))
+        .route("/api/v1/sessions", get(unhealthy_sessions));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind unhealthy REST server")?;
+    let addr = listener.local_addr().context("unhealthy REST local_addr")?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((
+        RestEndpoint {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+        handle,
+    ))
+}
+
+async fn spawn_fake_control_socket(path: &std::path::Path) -> Result<tokio::task::JoinHandle<()>> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create fake control socket parent {}", parent.display()))?;
+    }
+    let _ = tokio::fs::remove_file(path).await;
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("bind fake control socket {}", path.display()))?;
+    Ok(tokio::spawn(async move {
+        while let Ok((stream, _addr)) = listener.accept().await {
+            drop(stream);
+        }
+    }))
+}
+
 async fn seed_running_session_row(env: &TestEnv, session_id: &str) -> Result<()> {
     let db_url = format!("sqlite:{}", env._db.path().display());
     let db = Database::open(&db_url, &Default::default()).await?;
@@ -240,6 +287,32 @@ fn session_list_command(ah_home: &std::path::Path, pid_file: &std::path::Path) -
         // If the command accidentally takes an auto-spawn path, this env var
         // makes the production helper fail instead of fork-spawning a daemon.
         .env("AH_DAEMON_INPROC", "1")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_KEY")
+        .env_remove("AH_JWT")
+        .env_remove("AH_BEARER")
+        .env_remove("AH_REST_TOKEN")
+        .env_remove("AH_REST_BEARER");
+    cmd
+}
+
+fn session_list_command_with_autostart(
+    ah_home: &std::path::Path,
+    pid_file: &std::path::Path,
+    control_sock: &std::path::Path,
+    webui_pid_file: &std::path::Path,
+    db_path: &std::path::Path,
+) -> Command {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("ah"));
+    cmd.args(["--json", "session", "list"])
+        .env("AH_HOME", ah_home)
+        .env("HOME", ah_home)
+        .env("AH_DAEMON_PID_FILE", pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", control_sock)
+        .env("AH_WEBUI_PID_FILE", webui_pid_file)
+        .env("AH_DAEMON_DB_PATH", db_path)
+        .env_remove("AH_DAEMON_INPROC")
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env_remove("AH_API_KEY")
@@ -929,6 +1002,115 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
     let _ = std::fs::remove_file(&pid_file);
     let _ = std::fs::remove_file(&control_sock);
     let _ = std::fs::remove_file(&webui_pid_file);
+    Ok(())
+}
+
+/// `ah session list` must not keep using a live but stale local daemon whose
+/// session REST surface is broken. It should restart that local daemon once,
+/// then list sessions through the current binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home-stale-daemon");
+    let runtime_dir = env._tmp.path().join("runtime-stale-daemon");
+    std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(&runtime_dir)?;
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+
+    let stale_rest = spawn_unhealthy_sessions_rest().await?;
+    let stale_rest_endpoint = stale_rest.0;
+    let stale_rest_handle = stale_rest.1;
+    scopeguard::defer! {
+        stale_rest_handle.abort();
+    }
+
+    let stale_control_handle = spawn_fake_control_socket(&control_sock).await?;
+    scopeguard::defer! {
+        stale_control_handle.abort();
+    }
+
+    struct ChildCleanup(std::process::Child);
+    impl Drop for ChildCleanup {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut stale_owner = ChildCleanup(
+        Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .context("spawn stale daemon PID owner")?,
+    );
+    let stale_pid = stale_owner.0.id();
+    ah_cli::daemon::write_pid_file_atomic(
+        &pid_file,
+        &DaemonPidFile {
+            pid: stale_pid,
+            version: "stale-test".to_string(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            control_sock: control_sock.clone(),
+            rest: Some(stale_rest_endpoint),
+            acp_sock: None,
+            task_manager_sock: None,
+        },
+    )
+    .context("write stale daemon PID file")?;
+
+    let pid_file_cleanup = pid_file.clone();
+    let control_sock_cleanup = control_sock.clone();
+    let webui_pid_file_cleanup = webui_pid_file.clone();
+    scopeguard::defer! {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_cleanup) {
+            if let Ok(pid) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                let _ = Command::new("kill").arg(pid.pid.to_string()).status();
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file_cleanup);
+        let _ = std::fs::remove_file(&control_sock_cleanup);
+        let _ = std::fs::remove_file(&webui_pid_file_cleanup);
+    }
+
+    let output = session_list_command_with_autostart(
+        &ah_home,
+        &pid_file,
+        &control_sock,
+        &webui_pid_file,
+        env._db.path(),
+    )
+    .output()
+    .context("run ah session list against stale local daemon")?;
+
+    assert!(
+        output.status.success(),
+        "ah session list should restart stale local daemon and succeed, got status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse session list JSON\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    assert!(
+        json["items"].as_array().is_some(),
+        "session list should return JSON from the restarted daemon: {json}"
+    );
+
+    let stale_status = stale_owner.0.try_wait().context("check stale daemon owner status")?;
+    assert!(
+        stale_status.is_some(),
+        "stale daemon PID owner should have been terminated before respawn"
+    );
+
+    terminate_daemon_from_pid_file(&pid_file).await;
     Ok(())
 }
 

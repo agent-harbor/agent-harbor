@@ -11,9 +11,16 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::time::Instant;
+use tracing::warn;
 use url::Url;
 
 use crate::config::Config;
+
+const LOCAL_DAEMON_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
+const LOCAL_DAEMON_RESTART_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Common target/authentication flags for REST-backed CLI commands.
 #[derive(Debug, Clone, Default, Args)]
@@ -85,13 +92,14 @@ impl RestTarget {
         config: &Config,
     ) -> Result<Self> {
         validate_auth_args(args)?;
+        let auth = resolve_auth(args);
 
         let base_url = if let Some(base) = configured_base_url(args, config) {
             validate_http_base_url(base)?
         } else {
-            ensure_local_daemon_rest_base_url().await?
+            ensure_local_daemon_rest_base_url(&auth).await?
         };
-        Self::from_base_url(&base_url, resolve_auth(args))
+        Self::from_base_url(&base_url, auth)
     }
 
     fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
@@ -311,7 +319,7 @@ fn discover_local_daemon_rest_base_url() -> Result<String> {
     local_daemon_rest_base_url_from_pid_file(&pid_file_path)
 }
 
-async fn ensure_local_daemon_rest_base_url() -> Result<String> {
+async fn ensure_local_daemon_rest_base_url(auth: &AuthConfig) -> Result<String> {
     let opts = local_daemon_ensure_options()?;
     let stream = ah_daemon::ensure_daemon_running(opts)
         .await
@@ -319,7 +327,129 @@ async fn ensure_local_daemon_rest_base_url() -> Result<String> {
     drop(stream);
 
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    local_daemon_rest_base_url_from_pid_file(&pid_file_path)
+    let base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
+    match probe_local_daemon_sessions_ready(&base_url, auth).await {
+        Ok(()) => Ok(base_url),
+        Err(first_error) => {
+            warn!(
+                error = %first_error,
+                pid_file = %pid_file_path.display(),
+                "local daemon REST session readiness probe failed; restarting local daemon once"
+            );
+            restart_local_daemon_from_pid_file(&pid_file_path)
+                .await
+                .context("restarting unhealthy local daemon")?;
+
+            let opts = local_daemon_ensure_options()?;
+            let stream = ah_daemon::ensure_daemon_running(opts)
+                .await
+                .context("ensuring restarted local daemon REST endpoint is available")?;
+            drop(stream);
+
+            let restarted_base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
+            probe_local_daemon_sessions_ready(&restarted_base_url, auth)
+                .await
+                .with_context(|| {
+                    format!(
+                        "local daemon REST remained unhealthy after restart; first failure: {first_error:#}"
+                    )
+                })?;
+            Ok(restarted_base_url)
+        }
+    }
+}
+
+async fn probe_local_daemon_sessions_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
+    let base =
+        Url::parse(base_url).with_context(|| format!("invalid local daemon URL: {base_url}"))?;
+    let url = base
+        .join("/api/v1/sessions?perPage=1")
+        .context("building local daemon session readiness URL")?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LOCAL_DAEMON_SESSION_PROBE_TIMEOUT)
+        .build()
+        .context("building local daemon readiness HTTP client")?;
+    let response = client
+        .get(url.clone())
+        .headers(auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
+        .send()
+        .await
+        .with_context(|| format!("probing local daemon session readiness at {url}"))?;
+    let status = response.status();
+    if status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+    {
+        return Ok(());
+    }
+
+    let body = response.text().await.unwrap_or_default();
+    bail!("local daemon session readiness probe failed with HTTP {status}: {body}");
+}
+
+async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> {
+    let pid_file = crate::daemon::read_pid_file_opt(pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?;
+
+    if let Some(pid_file) = pid_file {
+        if crate::daemon::is_pid_alive(pid_file.pid) {
+            if pid_file.pid == std::process::id() {
+                bail!(
+                    "refusing to restart local daemon recorded in {} because it points at the current process",
+                    pid_file_path.display()
+                );
+            }
+            terminate_local_daemon_process(pid_file.pid)
+                .with_context(|| format!("sending SIGTERM to local daemon pid {}", pid_file.pid))?;
+            wait_for_local_daemon_to_exit(pid_file.pid).await;
+        }
+        let _ = tokio::fs::remove_file(&pid_file.control_sock).await;
+    }
+
+    let _ = tokio::fs::remove_file(pid_file_path).await;
+    Ok(())
+}
+
+fn terminate_local_daemon_process(pid: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        Err(err).context("kill(SIGTERM) failed")
+    }
+
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .context("launching taskkill")?;
+        if status.success() {
+            Ok(())
+        } else {
+            bail!("taskkill failed with status {status}");
+        }
+    }
+}
+
+async fn wait_for_local_daemon_to_exit(pid: u32) {
+    let deadline = Instant::now() + LOCAL_DAEMON_RESTART_GRACE;
+    while Instant::now() < deadline {
+        if !crate::daemon::is_pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(LOCAL_DAEMON_RESTART_POLL_INTERVAL).await;
+    }
+    warn!(
+        pid,
+        grace = ?LOCAL_DAEMON_RESTART_GRACE,
+        "local daemon still appears alive after SIGTERM; continuing restart and letting socket bind fail if it retained resources"
+    );
 }
 
 fn local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOptions> {
@@ -457,6 +587,47 @@ mod tests {
 
     fn empty_config() -> Config {
         serde_json::from_value(serde_json::json!({})).expect("empty CLI config should deserialize")
+    }
+
+    async fn spawn_session_probe_server(status: axum::http::StatusCode) -> String {
+        let app = axum::Router::new().route(
+            "/api/v1/sessions",
+            axum::routing::get(move || async move {
+                (status, axum::Json(serde_json::json!({ "items": [] })))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind session probe test server");
+        let addr = listener.local_addr().expect("probe server local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn local_daemon_session_probe_accepts_auth_denial_as_reachable() {
+        let base_url = spawn_session_probe_server(axum::http::StatusCode::UNAUTHORIZED).await;
+
+        probe_local_daemon_sessions_ready(&base_url, &AuthConfig::default())
+            .await
+            .expect("401 means the local daemon is reachable and schema probe is auth-gated");
+    }
+
+    #[tokio::test]
+    async fn local_daemon_session_probe_reports_server_error() {
+        let base_url =
+            spawn_session_probe_server(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+
+        let err = probe_local_daemon_sessions_ready(&base_url, &AuthConfig::default())
+            .await
+            .expect_err("500 must mark the local daemon unhealthy");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("HTTP 500"),
+            "probe failure should include the server status: {msg}"
+        );
     }
 
     #[test]
