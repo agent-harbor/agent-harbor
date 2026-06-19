@@ -46,7 +46,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -827,6 +827,8 @@ impl LocalServices for InVmLocalServices {
         branch_id: &str,
         path: &str,
     ) -> Result<BranchFilePayload, PullRpcError> {
+        let rel = safe_in_vm_workspace_relative_path(path)?;
+        let path_for_git = relative_path_for_git(&rel);
         let cwd = self.resolve_branch_cwd(branch_id).await?;
         let head = run_git_rev_parse(&cwd, branch_id).await.map_err(|err| {
             PullRpcError::not_found(format!(
@@ -834,9 +836,9 @@ impl LocalServices for InVmLocalServices {
                 cwd.display()
             ))
         })?;
-        let bytes = run_git_show(&cwd, &head, path).await.map_err(|err| {
+        let bytes = run_git_show(&cwd, &head, &path_for_git).await.map_err(|err| {
             PullRpcError::not_found(format!(
-                "in-VM read_branch_file: `git show {head}:{path}` failed in {}: {err}",
+                "in-VM read_branch_file: `git show {head}:{path_for_git}` failed in {}: {err}",
                 cwd.display()
             ))
         })?;
@@ -844,7 +846,7 @@ impl LocalServices for InVmLocalServices {
         let bytes_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(BranchFilePayload {
             branch_id: branch_id.to_string(),
-            path: path.to_string(),
+            path: path_for_git,
             snapshot_id: head,
             content_type: "application/octet-stream".to_string(),
             size_bytes,
@@ -867,6 +869,8 @@ impl LocalServices for InVmLocalServices {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+        let rel = safe_in_vm_workspace_relative_path(path)?;
+        let path_for_git = relative_path_for_git(&rel);
         let cwd = self.resolve_branch_cwd(branch_id).await?;
         run_git_checkout(&cwd, branch_id).await.map_err(|err| {
             PullRpcError::internal(format!(
@@ -875,34 +879,12 @@ impl LocalServices for InVmLocalServices {
             ))
         })?;
 
-        // Defensive path normalization: refuse absolute paths so we
-        // never write outside the workspace tree.
-        let rel = std::path::Path::new(path);
-        if rel.is_absolute() {
-            return Err(PullRpcError::bad_request(format!(
-                "in-VM write_branch_file: path '{path}' must be relative to the workspace"
-            )));
-        }
-        let abs = cwd.join(rel);
-        if let Some(parent) = abs.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                return Err(PullRpcError::internal(format!(
-                    "create parent directory for {}: {err}",
-                    abs.display()
-                )));
-            }
-        }
         let bytes_written = bytes.len() as u64;
-        if let Err(err) = std::fs::write(&abs, &bytes) {
-            return Err(PullRpcError::internal(format!(
-                "write file {}: {err}",
-                abs.display()
-            )));
-        }
+        write_in_vm_branch_file_bytes(&cwd, &rel, &bytes)?;
 
-        run_git_command(&cwd, &["add", "--", path]).await.map_err(|err| {
+        run_git_command(&cwd, &["add", "--", &path_for_git]).await.map_err(|err| {
             PullRpcError::internal(format!(
-                "in-VM write_branch_file: `git add {path}` failed in {}: {err}",
+                "in-VM write_branch_file: `git add {path_for_git}` failed in {}: {err}",
                 cwd.display()
             ))
         })?;
@@ -916,7 +898,7 @@ impl LocalServices for InVmLocalServices {
                 "commit",
                 "-q",
                 "-m",
-                &format!("SC21 write_branch_file: {}", path),
+                &format!("SC21 write_branch_file: {}", path_for_git),
                 "--allow-empty",
             ],
         )
@@ -935,7 +917,7 @@ impl LocalServices for InVmLocalServices {
         })?;
         Ok(BranchFileWrittenPayload {
             branch_id: branch_id.to_string(),
-            path: path.to_string(),
+            path: path_for_git,
             head_snapshot_id,
             bytes_written,
         })
@@ -1078,10 +1060,14 @@ impl LocalServices for InVmLocalServices {
                  session_id={session_id}"
             ))
         })?;
-        let diff = run_git_command(&cwd, &["diff", "HEAD", "--", path]).await.unwrap_or_default();
+        let rel = safe_in_vm_workspace_relative_path(path)?;
+        let path_for_git = relative_path_for_git(&rel);
+        let diff = run_git_command(&cwd, &["diff", "HEAD", "--", &path_for_git])
+            .await
+            .unwrap_or_default();
         Ok(SessionDiffPathPayload {
             session_id: session_id.to_string(),
-            path: path.to_string(),
+            path: path_for_git,
             diff,
         })
     }
@@ -2192,6 +2178,278 @@ fn spawn_cmdtrace_server_with_trigger(
     Some((shutdown_tx, handle))
 }
 
+/// Normalize a file path accepted by the in-VM file service.
+///
+/// These paths cross the host/executor Pull RPC boundary before they reach
+/// this process. The host REST handlers also validate BranchFS paths, but the
+/// executor service is the filesystem enforcement boundary and must reject
+/// traversal even when called directly by a future dispatcher path.
+fn safe_in_vm_workspace_relative_path(path: &str) -> Result<PathBuf, PullRpcError> {
+    if path.is_empty() {
+        return Err(PullRpcError::bad_request(
+            "in-VM workspace file path must not be empty",
+        ));
+    }
+    if path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return Err(PullRpcError::bad_request(format!(
+            "in-VM workspace file path '{path}' must be a relative POSIX path"
+        )));
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PullRpcError::bad_request(format!(
+                    "in-VM workspace file path '{path}' must not traverse outside the workspace"
+                )));
+            }
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        return Err(PullRpcError::bad_request(
+            "in-VM workspace file path must name a file",
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn relative_path_for_git(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(not(unix))]
+fn safe_in_vm_branch_write_target(cwd: &Path, rel: &Path) -> Result<PathBuf, PullRpcError> {
+    let mut current = cwd.to_path_buf();
+    let component_count = rel.components().count();
+    for (idx, component) in rel.components().enumerate() {
+        let Component::Normal(part) = component else {
+            return Err(PullRpcError::bad_request(format!(
+                "in-VM write_branch_file: path '{}' must be normalized before writing",
+                rel.display()
+            )));
+        };
+        current.push(part);
+        let is_final = idx + 1 == component_count;
+
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                let file_type = metadata.file_type();
+                if file_type.is_symlink() {
+                    return Err(PullRpcError::bad_request(format!(
+                        "in-VM write_branch_file: path '{}' must not traverse symlinks",
+                        rel.display()
+                    )));
+                }
+                if is_final {
+                    if metadata.is_dir() {
+                        return Err(PullRpcError::bad_request(format!(
+                            "in-VM write_branch_file: path '{}' names a directory",
+                            rel.display()
+                        )));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(PullRpcError::bad_request(format!(
+                        "in-VM write_branch_file: parent '{}' is not a directory",
+                        current.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !is_final {
+                    match std::fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(err) => {
+                            return Err(PullRpcError::internal(format!(
+                                "create parent directory {}: {err}",
+                                current.display()
+                            )));
+                        }
+                    }
+                    let metadata = std::fs::symlink_metadata(&current).map_err(|err| {
+                        PullRpcError::internal(format!(
+                            "inspect created parent directory {}: {err}",
+                            current.display()
+                        ))
+                    })?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(PullRpcError::bad_request(format!(
+                            "in-VM write_branch_file: parent '{}' is not a safe directory",
+                            current.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(PullRpcError::internal(format!(
+                    "inspect branch write target {}: {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+
+    Ok(current)
+}
+
+fn write_in_vm_branch_file_bytes(cwd: &Path, rel: &Path, bytes: &[u8]) -> Result<(), PullRpcError> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Write as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        fn cstring_component(component: &std::ffi::OsStr) -> Result<CString, PullRpcError> {
+            CString::new(component.as_bytes()).map_err(|_| {
+                PullRpcError::bad_request(
+                    "in-VM write_branch_file: path component contains NUL byte",
+                )
+            })
+        }
+
+        fn open_workspace_dir(path: &Path) -> Result<std::fs::File, PullRpcError> {
+            let raw = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                PullRpcError::bad_request(
+                    "in-VM write_branch_file: workspace path contains NUL byte",
+                )
+            })?;
+            let fd = unsafe {
+                libc::open(
+                    raw.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(PullRpcError::internal(format!(
+                    "open workspace directory {}: {err}",
+                    path.display()
+                )));
+            }
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+
+        fn open_child_dir(
+            parent: &std::fs::File,
+            name: &CString,
+            display: &Path,
+        ) -> Result<std::fs::File, PullRpcError> {
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                )
+            };
+            if fd >= 0 {
+                return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
+            }
+
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(PullRpcError::bad_request(format!(
+                    "in-VM write_branch_file: parent '{}' is not a safe directory",
+                    display.display()
+                )));
+            }
+
+            let mkdir_status = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) };
+            if mkdir_status < 0 {
+                let mkdir_err = std::io::Error::last_os_error();
+                if mkdir_err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(PullRpcError::internal(format!(
+                        "create parent directory {}: {mkdir_err}",
+                        display.display()
+                    )));
+                }
+            }
+
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(PullRpcError::bad_request(format!(
+                    "in-VM write_branch_file: parent '{}' is not a safe directory: {err}",
+                    display.display()
+                )));
+            }
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+
+        let components = rel
+            .components()
+            .map(|component| match component {
+                Component::Normal(part) => Ok(part.to_owned()),
+                _ => Err(PullRpcError::bad_request(format!(
+                    "in-VM write_branch_file: path '{}' must be normalized before writing",
+                    rel.display()
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some((file_name, parent_components)) = components.split_last() else {
+            return Err(PullRpcError::bad_request(
+                "in-VM write_branch_file: path must name a file",
+            ));
+        };
+
+        let mut dir = open_workspace_dir(cwd)?;
+        let mut display = cwd.to_path_buf();
+        for component in parent_components {
+            display.push(component);
+            dir = open_child_dir(&dir, &cstring_component(component)?, &display)?;
+        }
+
+        let file_name = cstring_component(file_name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                file_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o644,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(code) if code == libc::ELOOP || code == libc::EISDIR || code == libc::ENOTDIR
+            ) {
+                return Err(PullRpcError::bad_request(format!(
+                    "in-VM write_branch_file: target '{}' is not a safe file",
+                    rel.display()
+                )));
+            }
+            return Err(PullRpcError::internal(format!(
+                "write file {}: {err}",
+                cwd.join(rel).display()
+            )));
+        }
+
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.write_all(bytes).map_err(|err| {
+            PullRpcError::internal(format!("write file {}: {err}", cwd.join(rel).display()))
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let path = safe_in_vm_branch_write_target(cwd, rel)?;
+        std::fs::write(&path, bytes)
+            .map_err(|err| PullRpcError::internal(format!("write file {}: {err}", path.display())))
+    }
+}
+
 /// SC21 D3: capture stdout of an arbitrary `git -C <cwd> <args>`
 /// invocation. Returns the trimmed-as-utf8 stdout on success, or a
 /// detailed error string on non-zero exit / spawn failure.
@@ -2912,6 +3170,49 @@ diff --git a/y b/y
         );
         let status = services.branch_status("agent/work").await.expect("status");
         assert!(!status.dirty, "branch should be clean after commit");
+    }
+
+    #[tokio::test]
+    async fn sc21_write_branch_file_rejects_parent_traversal_without_writing() {
+        let Some((keep, cwd)) = make_repo() else {
+            return;
+        };
+        let outside_path = keep.path().join("escaped.txt");
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let err = services
+            .write_branch_file("main", "../escaped.txt", b"pwned\n".to_vec())
+            .await
+            .expect_err("parent traversal must be rejected");
+
+        assert!(
+            !outside_path.exists(),
+            "branch write must not create files outside the workspace"
+        );
+        assert_eq!(err.code, "bad_request");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sc21_write_branch_file_rejects_symlink_parent_without_writing_outside() {
+        let Some((keep, cwd)) = make_repo() else {
+            return;
+        };
+        let outside_dir = keep.path().join("outside");
+        std::fs::create_dir(&outside_dir).expect("outside dir");
+        std::os::unix::fs::symlink(&outside_dir, cwd.join("link")).expect("symlink");
+
+        let outside_path = outside_dir.join("escaped.txt");
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let err = services
+            .write_branch_file("main", "link/escaped.txt", b"pwned\n".to_vec())
+            .await
+            .expect_err("symlink parent traversal must be rejected");
+
+        assert!(
+            !outside_path.exists(),
+            "branch write must not follow symlink parents outside the workspace"
+        );
+        assert_eq!(err.code, "bad_request");
     }
 
     #[tokio::test]
