@@ -767,7 +767,10 @@ mod tests {
 
         // Top-level labels (sanitized).
         let labels = vm_body["metadata"]["labels"].as_object().expect("labels");
-        assert_eq!(labels.get("ah-lease-id").and_then(|v| v.as_str()), Some("lease-abc123"));
+        assert_eq!(
+            labels.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123")
+        );
         assert_eq!(
             labels.get("ah-owner").and_then(|v| v.as_str()),
             Some("deploy_xyz"),
@@ -775,7 +778,10 @@ mod tests {
         );
         // Top-level annotations (raw).
         let ann = vm_body["metadata"]["annotations"].as_object().expect("annotations");
-        assert_eq!(ann.get("ah.dev/ah-lease-id").and_then(|v| v.as_str()), Some("lease-abc123"));
+        assert_eq!(
+            ann.get("ah.dev/ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123")
+        );
         assert_eq!(
             ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()),
             Some("deploy:xyz="),
@@ -783,13 +789,20 @@ mod tests {
         );
         // Template metadata mirrors the labels + annotations so the VMI the
         // VM spawns also carries the lease tags.
-        let tmpl_labels =
-            vm_body["spec"]["template"]["metadata"]["labels"].as_object().expect("tmpl labels");
-        assert_eq!(tmpl_labels.get("ah-lease-id").and_then(|v| v.as_str()), Some("lease-abc123"));
+        let tmpl_labels = vm_body["spec"]["template"]["metadata"]["labels"]
+            .as_object()
+            .expect("tmpl labels");
+        assert_eq!(
+            tmpl_labels.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123")
+        );
         let tmpl_ann = vm_body["spec"]["template"]["metadata"]["annotations"]
             .as_object()
             .expect("tmpl annotations");
-        assert_eq!(tmpl_ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()), Some("deploy:xyz="));
+        assert_eq!(
+            tmpl_ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()),
+            Some("deploy:xyz=")
+        );
     }
 
     #[test]

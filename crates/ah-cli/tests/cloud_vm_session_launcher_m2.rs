@@ -65,7 +65,8 @@ struct MockCloudOrchestrator {
     tags_at_create: Mutex<Option<std::collections::BTreeMap<String, String>>>,
     /// I2: per-vm tag map, modelling the substrate stamping the tags onto
     /// the created resource (so the resource "carries" the tags).
-    resource_tags: Mutex<std::collections::HashMap<VmId, std::collections::BTreeMap<String, String>>>,
+    resource_tags:
+        Mutex<std::collections::HashMap<VmId, std::collections::BTreeMap<String, String>>>,
 }
 
 impl MockCloudOrchestrator {
@@ -417,8 +418,14 @@ async fn cloud_launcher_create_carries_lease_and_owner_tags() {
     // And the created resource actually carries those tags (the mock
     // models the substrate stamping them, exactly as a real adapter does).
     let stamped = mock.resource_tags(&handle.vm_id).expect("resource carries tags");
-    assert_eq!(stamped.get("ah-lease-id").map(String::as_str), Some(lease_id.as_str()));
-    assert_eq!(stamped.get("ah-owner").map(String::as_str), Some("deploy-test"));
+    assert_eq!(
+        stamped.get("ah-lease-id").map(String::as_str),
+        Some(lease_id.as_str())
+    );
+    assert_eq!(
+        stamped.get("ah-owner").map(String::as_str),
+        Some("deploy-test")
+    );
 }
 
 /// M2 (Fix 2): the PRODUCTION handler/session-driver path drives the full
@@ -452,7 +459,11 @@ async fn handler_path_drives_lease_creating_to_terminated() {
     // --- Step (2) in the handler: launch() (intend `creating` + create). ---
     router.launch(&launch_spec).await.expect("handler launch");
     let lease = store.get(&lease_id).await.unwrap().expect("lease exists after launch");
-    assert_eq!(lease.state, LeaseState::Creating, "launch commits `creating`");
+    assert_eq!(
+        lease.state,
+        LeaseState::Creating,
+        "launch commits `creating`"
+    );
     let vm_id = lease.vm_id.clone().expect("vm_id recorded after create");
     assert!(
         mock.list_vms().unwrap().iter().any(|v| v.id == vm_id),
@@ -461,16 +472,27 @@ async fn handler_path_drives_lease_creating_to_terminated() {
 
     // --- Step (3) in the handler: on_enrolled() after the presence
     //     registry reports the executor enrolled → lease `running`. ---
-    router.on_enrolled(&launch_spec, Some("exec-handler")).await.expect("handler on_enrolled");
+    router
+        .on_enrolled(&launch_spec, Some("exec-handler"))
+        .await
+        .expect("handler on_enrolled");
     let lease = store.get(&lease_id).await.unwrap().unwrap();
-    assert_eq!(lease.state, LeaseState::Running, "on_enrolled advances to `running`");
+    assert_eq!(
+        lease.state,
+        LeaseState::Running,
+        "on_enrolled advances to `running`"
+    );
     assert_eq!(lease.executor_id.as_deref(), Some("exec-handler"));
 
     // --- Steps (4)+(5) in the handler: teardown() after the agent run →
     //     desired_terminated → delete_vm → confirm gone → terminated. ---
     router.teardown(&launch_spec).await.expect("handler teardown");
     let lease = store.get(&lease_id).await.unwrap().unwrap();
-    assert_eq!(lease.desired.as_str(), "terminated", "teardown flips desired (step 4)");
+    assert_eq!(
+        lease.desired.as_str(),
+        "terminated",
+        "teardown flips desired (step 4)"
+    );
     assert_eq!(
         lease.state,
         LeaseState::Terminated,
@@ -479,8 +501,14 @@ async fn handler_path_drives_lease_creating_to_terminated() {
 
     // The substrate resource was deleted + confirmed absent.
     let calls = mock.calls();
-    assert!(calls.iter().any(|c| c == "delete_vm"), "delete_vm ran: {calls:?}");
-    assert!(calls.iter().any(|c| c == "list_vms"), "list confirmed gone: {calls:?}");
+    assert!(
+        calls.iter().any(|c| c == "delete_vm"),
+        "delete_vm ran: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "list_vms"),
+        "list confirmed gone: {calls:?}"
+    );
     assert!(
         !mock.list_vms().unwrap().iter().any(|v| v.id == vm_id),
         "resource is gone after teardown"
@@ -526,8 +554,15 @@ async fn teardown_with_no_vm_id_flips_desired_terminated() {
         .expect("intend lease without vm_id");
 
     let lease = store.get(&lease_id).await.unwrap().expect("lease exists");
-    assert!(lease.vm_id.is_none(), "precondition: lease has no recorded vm_id");
-    assert_ne!(lease.desired.as_str(), "terminated", "precondition: goal not yet terminated");
+    assert!(
+        lease.vm_id.is_none(),
+        "precondition: lease has no recorded vm_id"
+    );
+    assert_ne!(
+        lease.desired.as_str(),
+        "terminated",
+        "precondition: goal not yet terminated"
+    );
 
     // Trait-level teardown (the handler path) on a lease with no vm_id.
     cloud.teardown(&spec("aws-ec2", jti)).await.expect("teardown no-vm_id");
@@ -593,7 +628,11 @@ async fn routing_launcher_dispatches_cloud_ids() {
     assert_eq!(cloud.seen(), cloud_ids.to_vec());
     assert_eq!(
         devcontainer.seen(),
-        vec!["devcontainer".to_string(), "docker".to_string(), "podman".to_string()]
+        vec![
+            "devcontainer".to_string(),
+            "docker".to_string(),
+            "podman".to_string()
+        ]
     );
     // Local VM launcher saw none of the cloud / container ids.
     assert!(

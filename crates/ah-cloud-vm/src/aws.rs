@@ -609,11 +609,23 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             ("MinCount".to_string(), "1".to_string()),
             ("MaxCount".to_string(), "1".to_string()),
             ("UserData".to_string(), user_data_b64.clone()),
-            ("TagSpecification.1.ResourceType".to_string(), "instance".to_string()),
-            ("TagSpecification.1.Tag.1.Key".to_string(), "Name".to_string()),
+            (
+                "TagSpecification.1.ResourceType".to_string(),
+                "instance".to_string(),
+            ),
+            (
+                "TagSpecification.1.Tag.1.Key".to_string(),
+                "Name".to_string(),
+            ),
             ("TagSpecification.1.Tag.1.Value".to_string(), name.clone()),
-            ("TagSpecification.1.Tag.2.Key".to_string(), "ah-vm-id".to_string()),
-            ("TagSpecification.1.Tag.2.Value".to_string(), bootstrap.vm_id.clone()),
+            (
+                "TagSpecification.1.Tag.2.Key".to_string(),
+                "ah-vm-id".to_string(),
+            ),
+            (
+                "TagSpecification.1.Tag.2.Value".to_string(),
+                bootstrap.vm_id.clone(),
+            ),
         ];
         // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease
         // tag map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`)

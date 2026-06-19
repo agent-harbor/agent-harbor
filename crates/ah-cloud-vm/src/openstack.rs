@@ -556,8 +556,7 @@ mod tests {
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
 
-        let body: serde_json::Value =
-            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&server.captured()[0].body).unwrap();
         let meta = body["server"]["metadata"].as_object().expect("metadata object");
         assert_eq!(
             meta.get("ah-lease-id").and_then(|v| v.as_str()),

@@ -105,7 +105,9 @@ fn kube_pod_wire_shape_matches_sc14_bi1_contract() {
         cloud_init: None,
     };
     let payload = sample_payload("sc14-vm1");
-    let id = orch.create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new()).unwrap();
+    let id = orch
+        .create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new())
+        .unwrap();
     assert_eq!(id, "sc14-vm1");
 
     let captured = server.captured();
@@ -158,7 +160,9 @@ fn kubevirt_wire_shape_matches_sc14_bi1_contract() {
         cloud_init: None,
     };
     let payload = sample_payload("sc14-kv-1");
-    let id = orch.create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new()).unwrap();
+    let id = orch
+        .create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new())
+        .unwrap();
     assert_eq!(id, "sc14-kv-1");
 
     let captured = server.captured();
@@ -207,7 +211,9 @@ fn nomad_job_wire_shape_matches_sc14_bi1_contract() {
         cloud_init: None,
     };
     let payload = sample_payload("sc14-nomad-1");
-    let id = orch.create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new()).unwrap();
+    let id = orch
+        .create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new())
+        .unwrap();
     assert_eq!(id, "sc14-nomad-1");
 
     let captured = server.captured();

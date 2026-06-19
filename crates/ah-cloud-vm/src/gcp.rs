@@ -591,10 +591,8 @@ mod tests {
 
         // Metadata items: raw verbatim copy for exact matching.
         let items = body["metadata"]["items"].as_array().expect("items");
-        let raw_owner = items
-            .iter()
-            .find(|i| i["key"] == "ah-owner")
-            .and_then(|i| i["value"].as_str());
+        let raw_owner =
+            items.iter().find(|i| i["key"] == "ah-owner").and_then(|i| i["value"].as_str());
         assert_eq!(
             raw_owner,
             Some("Deploy:XYZ"),

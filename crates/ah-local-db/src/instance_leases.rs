@@ -342,11 +342,7 @@ impl<'a> LeaseStore<'a> {
     /// twin: `running` is only entered after health is confirmed). Optionally
     /// links the enrolled `executor_id`. Idempotent: a lease already in a
     /// terminal state is not regressed.
-    pub async fn mark_running(
-        &self,
-        lease_id: &str,
-        executor_id: Option<&str>,
-    ) -> LeaseResult<()> {
+    pub async fn mark_running(&self, lease_id: &str, executor_id: Option<&str>) -> LeaseResult<()> {
         let now = now_iso8601();
         let affected = sqlx::query(
             r#"
@@ -496,10 +492,7 @@ impl<'a> LeaseStore<'a> {
 
     /// Read a single lease by id.
     pub async fn get(&self, lease_id: &str) -> LeaseResult<Option<InstanceLease>> {
-        let row = sqlx::query(SELECT_COLUMNS)
-            .bind(lease_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let row = sqlx::query(SELECT_COLUMNS).bind(lease_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(row_to_lease(&row)?)),
@@ -652,17 +645,27 @@ mod tests {
                 .unwrap();
         });
         let joined = crash.await;
-        assert!(joined.is_err(), "the simulated crash must have unwound the task");
+        assert!(
+            joined.is_err(),
+            "the simulated crash must have unwound the task"
+        );
 
         // A fresh process/pool reopens the same DB: the committed `creating`
         // row survives the crash.
         let db = Database::open(&url, &crate::PoolConfig::default()).await.unwrap();
         let store = LeaseStore::new(db.pool());
         let lease = store.get(lease_id).await.unwrap().expect("creating row survives the crash");
-        assert_eq!(lease.state, LeaseState::Creating, "row is durably `creating`");
+        assert_eq!(
+            lease.state,
+            LeaseState::Creating,
+            "row is durably `creating`"
+        );
         assert_eq!(lease.desired, DesiredState::Running);
         // The substrate id was never recorded because create never ran.
-        assert!(lease.vm_id.is_none(), "create never ran, so no vm_id was recorded");
+        assert!(
+            lease.vm_id.is_none(),
+            "create never ran, so no vm_id was recorded"
+        );
     }
 
     /// I3: `mark_terminated()` refuses (and rolls back / mutates nothing)
@@ -673,7 +676,10 @@ mod tests {
         let store = LeaseStore::new(db.pool());
         let lease_id = "lease-i3";
 
-        store.intend(&intend_params(lease_id, LeaseKind::SessionInstance)).await.unwrap();
+        store
+            .intend(&intend_params(lease_id, LeaseKind::SessionInstance))
+            .await
+            .unwrap();
         store.mark_running(lease_id, Some("exec-1")).await.unwrap();
         store.mark_desired_terminated(lease_id).await.unwrap();
 
@@ -690,12 +696,20 @@ mod tests {
             LeaseState::Terminated,
             "state must NOT be terminal while the resource is unconfirmed"
         );
-        assert_eq!(lease.state, LeaseState::Running, "state is untouched by the refused call");
+        assert_eq!(
+            lease.state,
+            LeaseState::Running,
+            "state is untouched by the refused call"
+        );
 
         // Now the substrate confirms gone -> the transition is allowed.
         store.mark_terminated(lease_id, true).await.unwrap();
         let lease = store.get(lease_id).await.unwrap().unwrap();
-        assert_eq!(lease.state, LeaseState::Terminated, "terminal only after confirmed gone");
+        assert_eq!(
+            lease.state,
+            LeaseState::Terminated,
+            "terminal only after confirmed gone"
+        );
     }
 
     /// Idempotency: repeating intend()/mark_* with the same lease_id is a
@@ -710,20 +724,36 @@ mod tests {
         // intend() twice -> exactly one row.
         store.intend(&params).await.unwrap();
         store.intend(&params).await.unwrap();
-        assert_eq!(store.count(lease_id).await.unwrap(), 1, "intend is idempotent (one row)");
+        assert_eq!(
+            store.count(lease_id).await.unwrap(),
+            1,
+            "intend is idempotent (one row)"
+        );
         let after_first = store.get(lease_id).await.unwrap().unwrap();
         assert_eq!(after_first.state, LeaseState::Creating);
 
         // record_substrate_id twice -> same identity, still one row.
-        store.record_substrate_id(lease_id, Some("vm-1"), Some("arn:vm-1")).await.unwrap();
-        store.record_substrate_id(lease_id, Some("vm-1"), Some("arn:vm-1")).await.unwrap();
+        store
+            .record_substrate_id(lease_id, Some("vm-1"), Some("arn:vm-1"))
+            .await
+            .unwrap();
+        store
+            .record_substrate_id(lease_id, Some("vm-1"), Some("arn:vm-1"))
+            .await
+            .unwrap();
         assert_eq!(store.count(lease_id).await.unwrap(), 1);
-        assert_eq!(store.get(lease_id).await.unwrap().unwrap().vm_id.as_deref(), Some("vm-1"));
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().vm_id.as_deref(),
+            Some("vm-1")
+        );
 
         // mark_running twice -> still running, one row.
         store.mark_running(lease_id, Some("exec-1")).await.unwrap();
         store.mark_running(lease_id, Some("exec-1")).await.unwrap();
-        assert_eq!(store.get(lease_id).await.unwrap().unwrap().state, LeaseState::Running);
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().state,
+            LeaseState::Running
+        );
 
         // mark_desired_terminated twice -> idempotent.
         store.mark_desired_terminated(lease_id).await.unwrap();
@@ -736,8 +766,15 @@ mod tests {
         // mark_terminated (confirmed) twice -> idempotent terminal, one row.
         store.mark_terminated(lease_id, true).await.unwrap();
         store.mark_terminated(lease_id, true).await.unwrap();
-        assert_eq!(store.count(lease_id).await.unwrap(), 1, "no duplicate after repeated terminal");
-        assert_eq!(store.get(lease_id).await.unwrap().unwrap().state, LeaseState::Terminated);
+        assert_eq!(
+            store.count(lease_id).await.unwrap(),
+            1,
+            "no duplicate after repeated terminal"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().state,
+            LeaseState::Terminated
+        );
     }
 
     /// §2: the store rejects `desired=stopped` for a `session_instance` lease;
@@ -756,13 +793,22 @@ mod tests {
             .expect_err("session_instance must reject desired=stopped");
         assert!(matches!(err, LeaseError::StopNotSupported { .. }));
         // Untouched.
-        assert_eq!(store.get(sess).await.unwrap().unwrap().desired, DesiredState::Running);
+        assert_eq!(
+            store.get(sess).await.unwrap().unwrap().desired,
+            DesiredState::Running
+        );
 
         // managed_executor_host: stop is allowed.
         let host = "lease-host";
-        store.intend(&intend_params(host, LeaseKind::ManagedExecutorHost)).await.unwrap();
+        store
+            .intend(&intend_params(host, LeaseKind::ManagedExecutorHost))
+            .await
+            .unwrap();
         store.mark_desired_stopped(host).await.expect("host accepts desired=stopped");
-        assert_eq!(store.get(host).await.unwrap().unwrap().desired, DesiredState::Stopped);
+        assert_eq!(
+            store.get(host).await.unwrap().unwrap().desired,
+            DesiredState::Stopped
+        );
     }
 
     /// I2: the shared tag-stamping helper produces the lease_id +
@@ -775,12 +821,21 @@ mod tests {
             "lease-abc",
             [("custom".to_string(), "v".to_string())],
         );
-        assert_eq!(tags.get(AH_OWNER_TAG).map(String::as_str), Some("deploy-xyz"));
-        assert_eq!(tags.get(AH_LEASE_TAG).map(String::as_str), Some("lease-abc"));
+        assert_eq!(
+            tags.get(AH_OWNER_TAG).map(String::as_str),
+            Some("deploy-xyz")
+        );
+        assert_eq!(
+            tags.get(AH_LEASE_TAG).map(String::as_str),
+            Some("lease-abc")
+        );
         assert_eq!(tags.get("custom").map(String::as_str), Some("v"));
 
         let owner = owner_tags("deploy-xyz");
         assert_eq!(owner.len(), 1);
-        assert_eq!(owner.get(AH_OWNER_TAG).map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            owner.get(AH_OWNER_TAG).map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 }

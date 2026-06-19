@@ -58,7 +58,9 @@
 
 use std::sync::Arc;
 
-use ah_cloud_bootstrap::{BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod};
+use ah_cloud_bootstrap::{
+    BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
+};
 use ah_cloud_vm::CloudOrchestrator;
 use ah_local_db::{AnyPool, IntendParams, LeaseKind, LeaseStore, lease_tags};
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
@@ -343,17 +345,18 @@ impl CloudVmSessionLauncher {
         // blocking thread, matching the create path above.
         let orchestrator = self.orchestrator.clone();
         let vm_id = handle.vm_id.clone();
-        let confirmed_gone = tokio::task::spawn_blocking(move || -> Result<bool, ah_vm::VmError> {
-            orchestrator.delete_vm(&vm_id, true)?;
-            // I3: only a fresh inventory that no longer shows the resource
-            // is proof it is gone. We never optimistically trust delete's
-            // return value.
-            let listed = orchestrator.list_vms()?;
-            Ok(!listed.iter().any(|v| v.id == vm_id))
-        })
-        .await
-        .map_err(|e| CloudLaunchError::Substrate(ah_vm::VmError::Other(format!("join: {e}"))))?
-        .map_err(CloudLaunchError::Substrate)?;
+        let confirmed_gone =
+            tokio::task::spawn_blocking(move || -> Result<bool, ah_vm::VmError> {
+                orchestrator.delete_vm(&vm_id, true)?;
+                // I3: only a fresh inventory that no longer shows the resource
+                // is proof it is gone. We never optimistically trust delete's
+                // return value.
+                let listed = orchestrator.list_vms()?;
+                Ok(!listed.iter().any(|v| v.id == vm_id))
+            })
+            .await
+            .map_err(|e| CloudLaunchError::Substrate(ah_vm::VmError::Other(format!("join: {e}"))))?
+            .map_err(CloudLaunchError::Substrate)?;
         if !confirmed_gone {
             return Err(CloudLaunchError::StillPresent {
                 vm_id: handle.vm_id.clone(),
@@ -389,9 +392,7 @@ pub struct CloudLaunchHandle {
 /// This is the same env-var contract `ah agent start --vm-orchestrator
 /// <cloud-id>` uses, lifted here so the daemon can resolve the right
 /// adapter per launch without dragging the full `Args` struct in.
-pub fn resolve_cloud_orchestrator(
-    id: &str,
-) -> anyhow::Result<Arc<dyn CloudOrchestrator>> {
+pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrchestrator>> {
     use std::env::var;
     let orch: Arc<dyn CloudOrchestrator> = match id {
         "aws-ec2" => {
@@ -407,10 +408,11 @@ pub fn resolve_cloud_orchestrator(
         }
         "gcp-compute" => {
             use ah_cloud_vm::gcp::{GcpComputeConfig, GcpComputeOrchestrator};
-            let project = var("GOOGLE_CLOUD_PROJECT")
-                .or_else(|_| var("GCP_PROJECT"))
-                .map_err(|_| {
-                    anyhow::anyhow!("GCP Compute orchestrator requires GOOGLE_CLOUD_PROJECT or GCP_PROJECT")
+            let project =
+                var("GOOGLE_CLOUD_PROJECT").or_else(|_| var("GCP_PROJECT")).map_err(|_| {
+                    anyhow::anyhow!(
+                        "GCP Compute orchestrator requires GOOGLE_CLOUD_PROJECT or GCP_PROJECT"
+                    )
                 })?;
             let zone = var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
             let mut cfg = GcpComputeConfig::new(project, zone);
@@ -422,8 +424,9 @@ pub fn resolve_cloud_orchestrator(
         }
         "azure-vm" => {
             use ah_cloud_vm::azure::{AzureVmConfig, AzureVmOrchestrator};
-            let sub = var("AZURE_SUBSCRIPTION_ID")
-                .map_err(|_| anyhow::anyhow!("Azure VM orchestrator requires AZURE_SUBSCRIPTION_ID"))?;
+            let sub = var("AZURE_SUBSCRIPTION_ID").map_err(|_| {
+                anyhow::anyhow!("Azure VM orchestrator requires AZURE_SUBSCRIPTION_ID")
+            })?;
             let rg = var("AZURE_RESOURCE_GROUP").unwrap_or_else(|_| "ah-rg".to_string());
             let loc = var("AZURE_LOCATION").unwrap_or_else(|_| "eastus".to_string());
             let mut cfg = AzureVmConfig::new(sub, rg, loc);
@@ -464,7 +467,9 @@ pub fn resolve_cloud_orchestrator(
             })?;
             let region = var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
             let o = match var("DO_ENDPOINT") {
-                Ok(ep) if !ep.is_empty() => DigitalOceanOrchestrator::with_endpoint(tok, region, ep),
+                Ok(ep) if !ep.is_empty() => {
+                    DigitalOceanOrchestrator::with_endpoint(tok, region, ep)
+                }
                 _ => DigitalOceanOrchestrator::new(tok, region),
             };
             Arc::new(o)
@@ -481,9 +486,9 @@ pub fn resolve_cloud_orchestrator(
                 .map_err(|_| anyhow::anyhow!("OVH orchestrator requires OVH_PROJECT_ID"))?;
             let region = var("OVH_REGION").unwrap_or_else(|_| "GRA".to_string());
             let o = match var("OVH_ENDPOINT") {
-                Ok(ep) if !ep.is_empty() => {
-                    OvhCloudOrchestrator::with_endpoint(appkey, appsecret, consumer, project, region, ep)
-                }
+                Ok(ep) if !ep.is_empty() => OvhCloudOrchestrator::with_endpoint(
+                    appkey, appsecret, consumer, project, region, ep,
+                ),
                 _ => OvhCloudOrchestrator::new(appkey, appsecret, consumer, project, region),
             };
             Arc::new(o)
@@ -576,8 +581,12 @@ impl DaemonCloudVmSessionLauncher {
                 spec.vm_orchestrator
             ));
         }
-        let orchestrator = resolve_cloud_orchestrator(&spec.vm_orchestrator)
-            .map_err(|e| format!("resolving cloud orchestrator '{}': {e}", spec.vm_orchestrator))?;
+        let orchestrator = resolve_cloud_orchestrator(&spec.vm_orchestrator).map_err(|e| {
+            format!(
+                "resolving cloud orchestrator '{}': {e}",
+                spec.vm_orchestrator
+            )
+        })?;
         Ok(CloudVmSessionLauncher::new(
             orchestrator,
             self.pool.clone(),

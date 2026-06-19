@@ -419,11 +419,16 @@ mod tests {
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
 
-        let body: serde_json::Value =
-            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&server.captured()[0].body).unwrap();
         // No tag-bearing field exists on the OVH create surface.
-        assert!(body.get("tags").is_none(), "OVH create has no tags field; got: {body}");
-        assert!(body.get("labels").is_none(), "OVH create has no labels field; got: {body}");
+        assert!(
+            body.get("tags").is_none(),
+            "OVH create has no tags field; got: {body}"
+        );
+        assert!(
+            body.get("labels").is_none(),
+            "OVH create has no labels field; got: {body}"
+        );
         assert!(
             body.get("metadata").is_none(),
             "OVH create has no metadata field; got: {body}"
