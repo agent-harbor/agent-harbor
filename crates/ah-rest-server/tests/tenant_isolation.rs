@@ -1442,6 +1442,76 @@ async fn test_single_user_mode_uses_default_tenant() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn test_single_user_configured_api_key_requires_authorization() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        api_key: Some("rest-secret-key".to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let sessions_url = format!("{}/api/v1/sessions", base_url);
+
+    let unauthenticated = client.get(&sessions_url).send().await.expect("request");
+    let unauthenticated_status = unauthenticated.status();
+    let unauthenticated_body: serde_json::Value =
+        unauthenticated.json().await.expect("unauthenticated json");
+    assert_eq!(
+        unauthenticated_status.as_u16(),
+        401,
+        "configured API key must deny unauthenticated protected REST requests"
+    );
+    assert_eq!(
+        unauthenticated_body.get("error").and_then(|v| v.as_str()),
+        Some("unauthorized"),
+        "denial response must not expose a protected sessions payload"
+    );
+    assert!(
+        unauthenticated_body.get("items").is_none(),
+        "unauthenticated denial must not include session list data"
+    );
+
+    let wrong_key = client
+        .get(&sessions_url)
+        .header("Authorization", "ApiKey wrong-key")
+        .send()
+        .await
+        .expect("wrong-key request");
+    let wrong_key_status = wrong_key.status();
+    let wrong_key_body: serde_json::Value = wrong_key.json().await.expect("wrong-key json");
+    assert_eq!(
+        wrong_key_status.as_u16(),
+        401,
+        "configured API key must deny wrong-key protected REST requests"
+    );
+    assert!(
+        wrong_key_body.get("items").is_none(),
+        "wrong-key denial must not include session list data"
+    );
+
+    let authorized = client
+        .get(&sessions_url)
+        .header("Authorization", "ApiKey rest-secret-key")
+        .send()
+        .await
+        .expect("authorized request");
+    assert_eq!(
+        authorized.status().as_u16(),
+        200,
+        "configured API key should authorize protected REST requests in single-user mode"
+    );
+    let authorized_body: serde_json::Value = authorized.json().await.expect("authorized json");
+    assert!(
+        authorized_body.get("items").is_some() || authorized_body.is_array(),
+        "authorized response should be the protected session list payload"
+    );
+
+    handle.abort();
+}
+
 /// M4-T2: test_multi_tenant_requires_jwt
 ///
 /// Verifies that in multi-tenant mode, requests without JWT are rejected
