@@ -3047,6 +3047,24 @@
               "null"
             ]
           },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1-based page number for bounded session listings.",
+            "minimum": 0
+          },
+          "perPage": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Number of sessions per page. `0` requests the full unbounded list.",
+            "minimum": 0
+          },
           "project_id": {
             "type": [
               "string",
@@ -8720,6 +8738,16 @@
             ],
             "format": "int32",
             "description": "Iteration number when this session was created"
+          },
+          "labels": {
+            "type": "object",
+            "description": "Task labels carried by this session (e.g. `agentHarborTaskTitle`).\n\nClients use these to render a stable per-task display title without\ndepending on the (bounded) global session list, which may not contain\nan older session for a task that has accumulated many rows.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "parentSessionIds": {
             "type": "array",

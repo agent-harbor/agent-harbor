@@ -337,6 +337,7 @@ pub async fn spawn_sub_session(
             base_snapshot: None,
             head_snapshot: None,
             prompt: Some(prompt),
+            labels: session.task.labels,
         }),
     ))
 }

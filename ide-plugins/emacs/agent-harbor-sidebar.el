@@ -213,9 +213,19 @@ to the first line to keep the buffer write well-formed."
   "Return display title for TASK."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
          (sessions (agent-harbor-sidebar--task-sessions-for task-id))
-         (labels (and sessions
-                      (agent-harbor-sidebar--labels-from-full-session
-                       (agent-harbor-sidebar--session-id (car sessions))))))
+         (first-session-id (and sessions
+                                (agent-harbor-sidebar--session-id (car sessions))))
+         ;; Prefer labels from the full session list, but fall back to the
+         ;; per-task session summary's own labels.  The full session list is
+         ;; bounded by the daemon, so a task that has accumulated many rows may
+         ;; have its title-bearing session paged out of it; the per-task
+         ;; `/sessions' summary is unbounded and carries the same labels.
+         (labels (or (and first-session-id
+                          (agent-harbor-sidebar--labels-from-full-session
+                           first-session-id))
+                     (and sessions
+                          (agent-harbor-sidebar--alist
+                           (agent-harbor-sidebar--get "labels" (car sessions)))))))
     (agent-harbor-sidebar--sanitize-single-line
      (or (and labels (agent-harbor-sidebar--label labels "agentHarbor.taskTitle"))
          (and labels (agent-harbor-sidebar--label labels "agentHarborTaskTitle"))

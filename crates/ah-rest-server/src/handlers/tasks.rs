@@ -1595,6 +1595,7 @@ pub async fn get_task_sessions(
             base_snapshot: s.base_snapshot,
             head_snapshot: s.head_snapshot,
             prompt: Some(s.task.prompt),
+            labels: s.task.labels,
         })
         .collect();
 
