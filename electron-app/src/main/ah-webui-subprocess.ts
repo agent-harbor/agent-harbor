@@ -44,6 +44,27 @@ interface PidFileContents {
 }
 
 /**
+ * The Electron shell attaches a privileged preload to the WebUI window, so a
+ * reused PID file must never point at an arbitrary network origin. The `ah
+ * webui` subprocess is spawned on 127.0.0.1, and existing reusable servers are
+ * only trusted when they report an equivalent loopback host.
+ */
+function isAllowedWebuiHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
+}
+
+function isAllowedWebuiPort(port: number): boolean {
+  return Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+function webuiBaseUrl(host: string, port: number): string {
+  const trimmed = host.trim();
+  const hostForUrl = trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+  return `http://${hostForUrl}:${port}`;
+}
+
+/**
  * Get the platform-specific path for the PID file.
  * Must match the path used by `ah webui` in Rust.
  */
@@ -89,6 +110,16 @@ async function readPidFile(): Promise<PidFileContents | null> {
       return null;
     }
 
+    if (!isAllowedWebuiPort(parsed.port)) {
+      console.warn('[ah-webui] PID file has invalid port, ignoring');
+      return null;
+    }
+
+    if (!isAllowedWebuiHost(parsed.host)) {
+      console.warn('[ah-webui] PID file host is not loopback, ignoring');
+      return null;
+    }
+
     return parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -123,8 +154,12 @@ function isProcessRunning(pid: number): boolean {
  * Check if the server at the given host:port is responding to health checks.
  */
 async function checkServerHealth(host: string, port: number): Promise<boolean> {
+  if (!isAllowedWebuiHost(host) || !isAllowedWebuiPort(port)) {
+    return false;
+  }
+
   try {
-    const response = await fetch(`http://${host}:${port}/api/v1/healthz`);
+    const response = await fetch(`${webuiBaseUrl(host, port)}/api/v1/healthz`);
     return response.ok;
   } catch {
     return false;
@@ -365,7 +400,7 @@ async function findExistingServer(): Promise<{ port: number; host: string } | nu
 export async function startAhWebui(isRestart: boolean = false): Promise<string> {
   // If already running/connected, return existing URL
   if (webuiPort) {
-    return `http://${webuiHost}:${webuiPort}`;
+    return webuiBaseUrl(webuiHost, webuiPort);
   }
 
   // Clear intentional stop flag when explicitly starting
@@ -383,7 +418,7 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
     weSpawnedProcess = false;
     ahProcess = null;
 
-    const url = `http://${webuiHost}:${webuiPort}`;
+    const url = webuiBaseUrl(webuiHost, webuiPort);
     console.log(`[ah-webui] Reusing existing server at ${url}`);
 
     resetRestartState();
@@ -460,7 +495,7 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
   webuiPort = pidFile.port;
   webuiHost = pidFile.host;
 
-  const url = `http://${webuiHost}:${webuiPort}`;
+  const url = webuiBaseUrl(webuiHost, webuiPort);
   console.log(`[ah-webui] Server ready at ${url}`);
 
   resetRestartState();

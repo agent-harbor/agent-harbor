@@ -15,6 +15,11 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { build } from 'esbuild';
+import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { pathToFileURL } from 'url';
 
 // Note: The actual ah-webui-subprocess module imports from 'electron' and cannot be
 // directly imported in unit tests. Instead, we test the restart logic via a test harness
@@ -26,6 +31,106 @@ import { test, expect } from '@playwright/test';
 // ============================================================================
 // Test Harness - Simulates the restart logic without Electron dependencies
 // ============================================================================
+
+interface WebuiSubprocessModule {
+  __testUtils: {
+    resetAllState: () => void;
+    getPidFilePath: () => string;
+    readPidFile: () => Promise<unknown | null>;
+    findExistingServer: () => Promise<{ port: number; host: string } | null>;
+  };
+}
+
+async function withWebuiSubprocessModule<T>(
+  run: (module: WebuiSubprocessModule) => Promise<T>,
+): Promise<T> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'ah-webui-subprocess-test-'));
+  const electronMockPath = join(tempDir, 'electron-mock.mjs');
+  const configMockPath = join(tempDir, 'config-mock.mjs');
+  const bundlePath = join(tempDir, 'ah-webui-subprocess.bundle.mjs');
+
+  await writeFile(
+    electronMockPath,
+    `
+export const app = {
+  isPackaged: false,
+};
+`,
+  );
+  await writeFile(
+    configMockPath,
+    `
+export const DEFAULT_WEBUI_CONFIG = {
+  maxRestartAttempts: 3,
+  restartOnCrash: true,
+  startupTimeout: 15000,
+};
+export function getWebuiConfig() {
+  return DEFAULT_WEBUI_CONFIG;
+}
+`,
+  );
+
+  await build({
+    entryPoints: [join(process.cwd(), 'src/main/ah-webui-subprocess.ts')],
+    outfile: bundlePath,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+    logLevel: 'silent',
+    plugins: [
+      {
+        name: 'ah-webui-subprocess-test-mocks',
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^electron$/ }, () => ({ path: electronMockPath }));
+          buildApi.onResolve({ filter: /^\.\/config$/ }, () => ({ path: configMockPath }));
+        },
+      },
+    ],
+  });
+
+  try {
+    const module = (await import(
+      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
+    )) as WebuiSubprocessModule;
+    return await run(module);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function withPidFileEnv<T>(
+  module: WebuiSubprocessModule,
+  run: (pidFilePath: string) => Promise<T>,
+): Promise<T> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'ah-webui-pid-env-'));
+  const oldXdgDataHome = process.env.XDG_DATA_HOME;
+  const oldHome = process.env.HOME;
+
+  try {
+    process.env.XDG_DATA_HOME = join(tempDir, 'xdg-data');
+    process.env.HOME = join(tempDir, 'home');
+    module.__testUtils.resetAllState();
+
+    const pidFilePath = module.__testUtils.getPidFilePath();
+    await mkdir(dirname(pidFilePath), { recursive: true });
+    return await run(pidFilePath);
+  } finally {
+    module.__testUtils.resetAllState();
+    if (oldXdgDataHome === undefined) {
+      delete process.env.XDG_DATA_HOME;
+    } else {
+      process.env.XDG_DATA_HOME = oldXdgDataHome;
+    }
+    if (oldHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = oldHome;
+    }
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
 
 /**
  * Simplified implementation of the restart logic for testing.
@@ -556,6 +661,72 @@ test.describe('WebUI Auto-Restart Logic', () => {
       expect(RestartLogicTestHarness.STABILITY_THRESHOLD_MS).toBe(10000); // 10 seconds
       expect(RestartLogicTestHarness.MAX_RESTART_ATTEMPTS).toBe(3);
       expect(RestartLogicTestHarness.INITIAL_BACKOFF_MS).toBe(1000); // 1 second
+    });
+  });
+});
+
+test.describe('WebUI PID file trust boundary', () => {
+  test('ignores forged PID files that point at non-loopback hosts before health checks', async () => {
+    await withWebuiSubprocessModule(async module => {
+      await withPidFileEnv(module, async pidFilePath => {
+        await writeFile(
+          pidFilePath,
+          JSON.stringify({
+            pid: process.pid,
+            port: 31337,
+            host: 'attacker.example',
+            started_at: new Date().toISOString(),
+          }),
+        );
+
+        const originalFetch = globalThis.fetch;
+        const fetchedUrls: string[] = [];
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0]) => {
+          fetchedUrls.push(String(url));
+          return { ok: true } as Response;
+        }) as typeof fetch;
+
+        try {
+          await expect(module.__testUtils.readPidFile()).resolves.toBeNull();
+          await expect(module.__testUtils.findExistingServer()).resolves.toBeNull();
+          expect(fetchedUrls).toEqual([]);
+        } finally {
+          globalThis.fetch = originalFetch;
+        }
+      });
+    });
+  });
+
+  test('accepts healthy loopback PID file servers', async () => {
+    await withWebuiSubprocessModule(async module => {
+      await withPidFileEnv(module, async pidFilePath => {
+        await writeFile(
+          pidFilePath,
+          JSON.stringify({
+            pid: process.pid,
+            port: 31337,
+            host: '127.0.0.1',
+            started_at: new Date().toISOString(),
+          }),
+        );
+
+        const originalFetch = globalThis.fetch;
+        const fetchedUrls: string[] = [];
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0]) => {
+          fetchedUrls.push(String(url));
+          return { ok: true } as Response;
+        }) as typeof fetch;
+
+        try {
+          await expect(module.__testUtils.findExistingServer()).resolves.toEqual({
+            port: 31337,
+            host: '127.0.0.1',
+          });
+          expect(fetchedUrls).toEqual(['http://127.0.0.1:31337/api/v1/healthz']);
+        } finally {
+          globalThis.fetch = originalFetch;
+        }
+      });
     });
   });
 });
