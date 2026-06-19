@@ -88,7 +88,9 @@ pub struct BootstrapConfig {
     ///
     /// These are passed to the `ah webui` command via `--env` or the
     /// container's environment. Useful for setting `AH_LOG_LEVEL`,
-    /// database paths, etc.
+    /// database paths, etc. Variable names must be ASCII shell identifiers
+    /// (`[A-Za-z_][A-Za-z0-9_]*`) because bootstrap paths render them into
+    /// POSIX shell assignment/export syntax.
     pub env: HashMap<String, String>,
 }
 
@@ -121,8 +123,31 @@ impl BootstrapConfig {
                 self.startup_timeout
             );
         }
+        validate_env_var_names(&self.env)?;
         Ok(())
     }
+}
+
+fn validate_env_var_names(env: &HashMap<String, String>) -> Result<()> {
+    for name in env.keys() {
+        if !is_valid_shell_env_name(name) {
+            bail!("environment variable name {name:?} is invalid; expected [A-Za-z_][A-Za-z0-9_]*");
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_shell_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+
+    if !matches!(first, b'_' | b'a'..=b'z' | b'A'..=b'Z') {
+        return false;
+    }
+
+    bytes.all(|byte| matches!(byte, b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'))
 }
 
 /// Result of a bootstrap attempt.
@@ -282,6 +307,8 @@ async fn start_access_point(
     port: u16,
     env: &HashMap<String, String>,
 ) -> Result<()> {
+    validate_env_var_names(env).context("invalid access point environment")?;
+
     // Build the command string. We use `nohup ... &` via `sh -c` to run
     // the access point as a background daemon inside the container.
     let mut env_prefix = String::new();
@@ -491,6 +518,13 @@ pub fn generate_entrypoint_script(config: &BootstrapConfig) -> String {
     // Build environment variable export lines.
     let mut env_exports = String::new();
     for (key, value) in &config.env {
+        if !is_valid_shell_env_name(key) {
+            env_exports.push_str(
+                "echo 'ERROR: invalid environment variable name in Agent Harbor bootstrap config' >&2\nexit 2\n",
+            );
+            break;
+        }
+
         // Shell-escape the value by replacing single quotes.
         let escaped = value.replace('\'', "'\\''");
         env_exports.push_str(&format!("export {key}='{escaped}'\n"));
@@ -695,6 +729,64 @@ mod tests {
         assert!(
             script.contains("it'\\''s a test"),
             "single quotes in env values must be escaped"
+        );
+    }
+
+    /// Regression guard for the shell boundary in the generated entrypoint.
+    /// Environment variable names are interpolated as shell assignment/export
+    /// identifiers, so a malicious name must never be accepted as syntax.
+    #[test]
+    fn test_bootstrap_config_rejects_shell_metacharacter_env_key() {
+        let mut env = HashMap::new();
+        env.insert(
+            "BAD; touch /tmp/ah-devcontainer-env-pwned; #".to_string(),
+            "value".to_string(),
+        );
+
+        let config = BootstrapConfig {
+            env,
+            ..Default::default()
+        };
+
+        let err = config
+            .validate()
+            .expect_err("invalid env keys must be rejected before shell rendering");
+        assert!(
+            err.to_string().contains("environment variable name"),
+            "error should name the rejected env key boundary: {err}"
+        );
+    }
+
+    /// Verify direct entrypoint generation fails closed for invalid env names.
+    #[test]
+    fn test_generate_entrypoint_script_invalid_env_key_fails_closed() {
+        let mut env = HashMap::new();
+        env.insert(
+            "BAD; touch /tmp/ah-devcontainer-env-pwned; #".to_string(),
+            "value".to_string(),
+        );
+
+        let config = BootstrapConfig {
+            env,
+            ..Default::default()
+        };
+        let script = generate_entrypoint_script(&config);
+
+        assert!(
+            script.contains("invalid environment variable name"),
+            "script should fail closed with a clear bootstrap error"
+        );
+        assert!(
+            script.contains("exit 2"),
+            "script should stop before the access point command"
+        );
+        assert!(
+            !script.contains("export BAD;"),
+            "invalid env names must not be rendered as shell export syntax"
+        );
+        assert!(
+            !script.contains("touch /tmp/ah-devcontainer-env-pwned"),
+            "attacker-controlled shell payload must not be copied into the script"
         );
     }
 
