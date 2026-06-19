@@ -27,8 +27,8 @@ use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TaskStore, TenantContext,
+    FsSnapshotRecord, FsSnapshotStore, SessionRecord, SessionStore as DbSessionStore, TaskId,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::*;
 use axum::{
@@ -168,8 +168,13 @@ fn timeline_metadata_keyed_by_ref(
     metadata
 }
 
-fn datetime_from_millis(timestamp: u64) -> Option<DateTime<Utc>> {
-    DateTime::<Utc>::from_timestamp_millis(timestamp as i64)
+fn session_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+    let timestamp = timestamp as i64;
+    if timestamp < 10_000_000_000 {
+        DateTime::<Utc>::from_timestamp(timestamp, 0)
+    } else {
+        DateTime::<Utc>::from_timestamp_millis(timestamp)
+    }
 }
 
 fn relative_seconds(base_time: DateTime<Utc>, time: DateTime<Utc>) -> f64 {
@@ -186,9 +191,7 @@ fn choose_base_time(
     if let Some(started_at) = session.session.started_at {
         candidates.push(started_at);
     }
-    if let Some(first_event_time) =
-        events.iter().filter_map(|event| datetime_from_millis(event.timestamp())).min()
-    {
+    if let Some(first_event_time) = events.iter().filter_map(session_event_datetime).min() {
         candidates.push(first_event_time);
     }
     if let Some(first_snapshot_time) = snapshots.iter().map(|snapshot| snapshot.created_at).min() {
@@ -644,12 +647,7 @@ fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
 }
 
 fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
-    let timestamp = timestamp as i64;
-    if timestamp < 10_000_000_000 {
-        DateTime::<Utc>::from_timestamp(timestamp, 0)
-    } else {
-        DateTime::<Utc>::from_timestamp_millis(timestamp)
-    }
+    session_timestamp_to_datetime(timestamp)
 }
 
 fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<HeaderValue> {
@@ -703,9 +701,11 @@ async fn persist_timeline_snapshot_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
+    session: &InternalSession,
     snapshot: &SnapshotMetadata,
     metadata: TimelineSnapshotMetadata,
 ) -> ServerResult<()> {
+    ensure_session_row_for_timeline_snapshot(state, tenant_ctx, session).await?;
     let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
     let record = FsSnapshotRecord {
         id: 0,
@@ -725,11 +725,87 @@ async fn persist_timeline_snapshot_record(
     Ok(())
 }
 
+async fn ensure_session_row_for_timeline_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session: &InternalSession,
+) -> ServerResult<()> {
+    let store = DbSessionStore::new(state.db.pool(), tenant_ctx);
+    if store
+        .get(&session.session.id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to load session row: {err}")))?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let record = timeline_session_record(session);
+    store
+        .insert(&record)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to persist session row: {err}")))?;
+    Ok(())
+}
+
+fn timeline_session_record(session: &InternalSession) -> SessionRecord {
+    let status = session.session.status.to_string().to_lowercase();
+    SessionRecord {
+        id: session.session.id.clone(),
+        task_id: None,
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status,
+        log_path: None,
+        workspace_path: Some(session.session.workspace.mount_path.clone()),
+        started_at: session.session.started_at.unwrap_or(session.created_at).to_rfc3339(),
+        ended_at: session.session.ended_at.map(|ended_at| ended_at.to_rfc3339()),
+        agent_config: serde_json::to_string(&session.session.agent).ok(),
+        runtime_config: serde_json::to_string(&session.session.runtime).ok(),
+        parent_session_ids: serde_json::to_string(&session.session.parent_session_ids).ok(),
+        continues_from: session.session.continues_from.clone(),
+        forked_from_session_id: session
+            .session
+            .forked_from
+            .as_ref()
+            .map(|fork| fork.parent_session_id.clone()),
+        forked_from_moment_id: session
+            .session
+            .forked_from
+            .as_ref()
+            .and_then(|fork| fork.moment_id.clone()),
+        forked_from_snapshot_id: session
+            .session
+            .forked_from
+            .as_ref()
+            .map(|fork| fork.snapshot.id.clone()),
+        agentfs_branch_id: session.session.agentfs_branch_id.clone(),
+        base_snapshot_id: session
+            .session
+            .base_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.id.clone()),
+        head_snapshot_id: session
+            .session
+            .head_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.id.clone()),
+    }
+}
+
 fn nearest_snapshot_for_event(
     event_timestamp: u64,
     snapshots: &[SnapshotMetadata],
 ) -> Option<&SnapshotMetadata> {
-    let event_time = datetime_from_millis(event_timestamp)?;
+    let event_time = event_timestamp_to_datetime(event_timestamp)?;
     snapshots
         .iter()
         .filter(|snapshot| snapshot.created_at <= event_time)
@@ -838,7 +914,7 @@ async fn build_timeline_data(
     let mut moment_ids = HashSet::new();
     for (idx, event) in events.iter().enumerate() {
         let timestamp = event.timestamp();
-        let event_time = datetime_from_millis(timestamp).unwrap_or(base_time);
+        let event_time = event_timestamp_to_datetime(timestamp).unwrap_or(base_time);
         let snapshot = nearest_snapshot_for_event(timestamp, &snapshots);
         let id = format!("event-{idx}");
         moment_ids.insert(id.clone());
@@ -1765,6 +1841,7 @@ pub async fn create_session_fs_snapshot(
     Json(request): Json<CreateSessionFsSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    ensure_session_row_for_timeline_snapshot(&state, &tenant_ctx, &internal_session).await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -1781,6 +1858,7 @@ pub async fn create_session_fs_snapshot(
         &state,
         &tenant_ctx,
         &session_id,
+        &internal_session,
         &snapshot,
         TimelineSnapshotMetadata {
             kind: Some("snapshot".to_string()),
@@ -1818,6 +1896,7 @@ pub async fn create_session_moment(
     Json(request): Json<CreateSessionMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    ensure_session_row_for_timeline_snapshot(&state, &tenant_ctx, &internal_session).await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -1839,6 +1918,7 @@ pub async fn create_session_moment(
         &state,
         &tenant_ctx,
         &session_id,
+        &internal_session,
         &snapshot,
         TimelineSnapshotMetadata {
             kind: Some("moment".to_string()),
@@ -1872,6 +1952,7 @@ pub async fn create_session_checkpoint(
     Json(request): Json<CreateSessionCheckpointRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    ensure_session_row_for_timeline_snapshot(&state, &tenant_ctx, &internal_session).await?;
     let message = request
         .message
         .map(|message| message.trim().to_string())
@@ -1918,6 +1999,7 @@ pub async fn create_session_checkpoint(
         &state,
         &tenant_ctx,
         &session_id,
+        &internal_session,
         &snapshot,
         TimelineSnapshotMetadata {
             kind: Some("checkpoint".to_string()),
@@ -2166,7 +2248,7 @@ pub async fn download_session_recording(
         .events
         .iter()
         .map(|event| {
-            let event_ts = datetime_from_millis(event.timestamp()).unwrap_or(data.base_time);
+            let event_ts = event_timestamp_to_datetime(event.timestamp()).unwrap_or(data.base_time);
             SessionRecordingEvent {
                 ts: relative_seconds(data.base_time, event_ts),
                 stream: event_kind(event).to_string(),
@@ -3802,6 +3884,38 @@ mod session_logs_tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].message, "latest warn");
+    }
+
+    #[test]
+    fn timeline_base_time_treats_legacy_seconds_timestamps_as_seconds() {
+        let tenant = TenantContext::default();
+        let event = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "legacy-seconds-session",
+            std::slice::from_ref(&event),
+        );
+        let snapshot = SnapshotMetadata {
+            id: "snapshot-1".to_string(),
+            content_id: "ah1s:b3:test".to_string(),
+            algorithm: "b3".to_string(),
+            root_hash: "test".to_string(),
+            size_bytes: 0,
+            workspace_path: "/tmp/workspace".to_string(),
+            session_id: Some("legacy-seconds-session".to_string()),
+            branch_id: None,
+            name: Some("after-event".to_string()),
+            created_at: DateTime::<Utc>::from_timestamp(1_700_000_010, 0).unwrap(),
+        };
+
+        let base_time = choose_base_time(&session, &[event], std::slice::from_ref(&snapshot));
+
+        assert_eq!(
+            base_time.timestamp(),
+            1_700_000_000,
+            "legacy launcher events store Unix seconds and must not be interpreted as milliseconds"
+        );
+        assert_eq!(relative_seconds(base_time, snapshot.created_at), 10.0);
     }
 
     /// Bug A regression (2026-05-30 platform security campaign):

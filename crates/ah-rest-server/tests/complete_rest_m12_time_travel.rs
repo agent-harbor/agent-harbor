@@ -9,12 +9,14 @@ use std::{
     time::Duration,
 };
 
+use ah_core::EventStoragePolicy;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, CreateTaskRequest, OutputConfig,
     RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionBranchFromMomentRequest,
-    SessionBranchRequest, SessionFileQuery, SessionRecordingQuery, SessionRecordingResponse,
-    SessionSeekRequest, SessionSummarizeRequest,
+    SessionBranchRequest, SessionEvent, SessionFileQuery, SessionOrchestrationEvent,
+    SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionStatus,
+    SessionSummarizeRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -210,6 +212,75 @@ async fn create_session_with_three_moments(
         .await?;
 
     Ok((session_id, base.id, moment.id, head.id))
+}
+
+#[tokio::test]
+async fn test_legacy_launcher_session_can_create_manual_snapshot() -> anyhow::Result<()> {
+    let mut log = TestLog::new("legacy-launcher-manual-snapshot");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("launcher-workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("README.md"), "legacy launcher session\n")?;
+
+    let server = create_m12_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let session_id = format!("legacy-launcher-{}", Uuid::new_v4());
+    let recordings_dir = temp.path().join("recordings");
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings_dir,
+        EventStoragePolicy::AhrOnly,
+    );
+    let payload = serde_json::json!({
+        "agent": AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "default".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        },
+        "workspace_path": workspace.to_string_lossy(),
+    });
+    let metadata = SessionEvent::Orchestration(SessionOrchestrationEvent {
+        kind: b"session_metadata".to_vec(),
+        target_session_id: Some(session_id.as_bytes().to_vec()),
+        description: None,
+        payload: Some(serde_json::to_vec(&payload)?),
+        timestamp: 1_700_000_000,
+    });
+    registry.write_event(&session_id, &metadata, 0)?;
+    registry.write_event(
+        &session_id,
+        &SessionEvent::status(SessionStatus::Running, 1_700_000_001),
+        1,
+    )?;
+    registry.flush_session(&session_id);
+
+    let snapshot = client
+        .create_session_fs_snapshot(
+            &session_id,
+            &CreateSessionFsSnapshotRequest {
+                label: Some("manual probe".to_string()),
+                description: Some("created for an AHR-only launcher session".to_string()),
+            },
+        )
+        .await?;
+    let snapshots = client.list_session_fs_snapshots(&session_id, None).await?;
+
+    log.record(format!(
+        "legacy session {session_id} snapshot {}",
+        snapshot.id
+    ));
+    assert!(
+        snapshots.snapshots.iter().any(|candidate| candidate.id == snapshot.id),
+        "manual snapshot for AHR-only launcher session must be durable and listable"
+    );
+
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]
