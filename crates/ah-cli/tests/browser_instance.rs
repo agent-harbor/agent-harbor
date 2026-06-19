@@ -91,6 +91,7 @@ impl TestEnv {
         cmd.env("AGENT_BROWSER_PROFILES_DIR", &self.profiles_dir)
             .env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
             .env("AH_BROWSER_DOCTOR_CANARY_MODE", "local")
+            .env("AH_BROWSER_SCRIPT_BACKEND", "local")
             .env_remove("AH_BROWSER_INSTANCE");
         cmd
     }
@@ -101,6 +102,40 @@ impl TestEnv {
             .args(args)
             .output()
             .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
+        self.log_output(label, args, &output);
+        output
+    }
+
+    fn output_with_stdin(&self, label: &str, args: &[&str], stdin: &str) -> Output {
+        self.output_with_stdin_env(label, args, stdin, &[])
+    }
+
+    fn output_with_stdin_env(
+        &self,
+        label: &str,
+        args: &[&str],
+        stdin: &str,
+        envs: &[(&str, &str)],
+    ) -> Output {
+        let mut command = self.command();
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command
+            .spawn()
+            .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin pipe")
+            .write_all(stdin.as_bytes())
+            .expect("write stdin");
+        let output = child.wait_with_output().expect("wait ah");
         self.log_output(label, args, &output);
         output
     }
@@ -483,6 +518,328 @@ fn e2e_browser_instance_attach_handoff() {
     env.assert_success("kill second", &kill_second);
 }
 
+#[test]
+fn e2e_browser_run_script_inline_returns_value() {
+    let env = TestEnv::new("e2e_browser_run_script_inline_returns_value");
+    env.create_profile("default", &["https://example.test".to_string()]);
+
+    let output = env.output_with_stdin(
+        "run-script-inline",
+        &["browser", "run-script", "--profile", "default", "--json"],
+        r#"return { answer: 42, profile: browser.profile.name };"#,
+    );
+    env.assert_success("run-script inline", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["status"], "ok");
+    assert_eq!(envelope["command"], "run-script");
+    assert_eq!(envelope["result"]["payload"]["answer"], 42);
+    assert_eq!(envelope["result"]["payload"]["profile"], "default");
+    assert!(envelope["instance_id"].as_str().unwrap().starts_with("b-"));
+}
+
+#[test]
+fn e2e_browser_run_script_artifact_manifest() {
+    let env = TestEnv::new("e2e_browser_run_script_artifact_manifest");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let output_dir = env._tmp.path().join("artifacts");
+    let page = data_url(
+        "<!doctype html><title>Artifacts</title><body data-ah-page-height=\"1200\"><main>ok</main></body>",
+    );
+
+    let script = format!(
+        r#"
+await browser.artifact("note.txt", "hello", "text/plain");
+await browser.artifact("data.json", JSON.stringify({{ ok: true }}), "application/json");
+await browser.goto({page});
+await browser.screenshot("shot.png", {{ fullPage: true }});
+return "done";
+"#,
+        page = serde_json::to_string(&page).unwrap()
+    );
+    let output = env.output_with_stdin(
+        "run-script-artifacts",
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            "default",
+            "--output-dir",
+            output_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &script,
+    );
+    env.assert_success("run-script artifacts", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["payload"], "done");
+    let artifacts = envelope["artifacts"].as_array().expect("artifacts");
+    assert_eq!(artifacts.len(), 3, "artifact manifest: {artifacts:?}");
+    assert_artifact(&output_dir, artifacts, "note.txt", "text/plain");
+    assert_artifact(&output_dir, artifacts, "data.json", "application/json");
+    assert_artifact(&output_dir, artifacts, "shot.png", "image/png");
+}
+
+#[test]
+fn e2e_browser_run_script_console_events_teed() {
+    let env = TestEnv::new("e2e_browser_run_script_console_events_teed");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let page = data_url(
+        r#"<!doctype html><title>Events</title><script>throw new Error("page exploded")</script>"#,
+    );
+    let script = format!(
+        r#"
+console.warn("first warning");
+await browser.goto({page});
+return "ok";
+"#,
+        page = serde_json::to_string(&page).unwrap()
+    );
+    let output = env.output_with_stdin(
+        "run-script-events",
+        &["browser", "run-script", "--profile", "default", "--json"],
+        &script,
+    );
+    env.assert_success("run-script events", &output);
+    let envelope = env.parse_json_stdout(&output);
+    let events = envelope["events"].as_array().expect("events");
+    assert!(
+        events.len() >= 2,
+        "expected console and pageerror events: {events:?}"
+    );
+    assert_eq!(events[0]["type"], "console");
+    assert_eq!(events[0]["level"], "warn");
+    assert_eq!(events[0]["text"], "first warning");
+    assert_eq!(events[1]["type"], "pageerror");
+    assert!(
+        events[1]["text"].as_str().unwrap().contains("page exploded"),
+        "pageerror event should preserve message: {}",
+        events[1]
+    );
+}
+
+#[test]
+fn e2e_browser_screenshot_full_page() {
+    let env = TestEnv::new("e2e_browser_screenshot_full_page");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let output_file = env._tmp.path().join("full-page.png");
+    let page = data_url(
+        r#"<!doctype html><title>Full Page</title><body data-ah-page-height="1800"><main style="height:1800px">tall</main></body>"#,
+    );
+
+    let output = env.output(
+        "screenshot-full-page",
+        &[
+            "browser",
+            "screenshot",
+            "--profile",
+            "default",
+            "--url",
+            &page,
+            "--output",
+            output_file.to_str().unwrap(),
+            "--full-page",
+            "--json",
+        ],
+    );
+    env.assert_success("screenshot full page", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["full_page"], true);
+    assert!(
+        envelope["result"]["height"].as_u64().unwrap() > 900,
+        "full-page screenshot should exceed viewport height: {envelope}"
+    );
+    let (_, height) = png_dimensions(&fs::read(&output_file).expect("screenshot png"));
+    assert!(height > 900, "PNG height should exceed viewport");
+}
+
+#[test]
+fn e2e_browser_dom_accessibility_snapshot() {
+    let env = TestEnv::new("e2e_browser_dom_accessibility_snapshot");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let page = data_url(
+        r#"<!doctype html><title>AX</title><body><header aria-label="Top Bar"></header><main aria-label="Usage Main"><h1>Usage</h1><button>Refresh</button></main></body>"#,
+    );
+
+    let output = env.output(
+        "dom-accessibility",
+        &[
+            "browser",
+            "dom",
+            "--profile",
+            "default",
+            "--url",
+            &page,
+            "--accessibility",
+            "--json",
+        ],
+    );
+    env.assert_success("dom accessibility", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["kind"], "accessibility");
+    let tree = &envelope["result"]["value"];
+    assert_eq!(tree["role"], "WebArea");
+    assert!(
+        contains_accessibility_node(tree, "main", "Usage Main"),
+        "accessibility tree should include named main landmark: {tree}"
+    );
+}
+
+#[test]
+fn e2e_browser_eval_returns_serialised_value() {
+    let env = TestEnv::new("e2e_browser_eval_returns_serialised_value");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let page = data_url(r#"<!doctype html><title>Eval Title</title><body><h1>Quota</h1></body>"#);
+
+    let output = env.output(
+        "eval-json",
+        &[
+            "browser",
+            "eval",
+            "--profile",
+            "default",
+            "--url",
+            &page,
+            "--js",
+            r#"({ title: document.title, heading: document.querySelector("h1").textContent })"#,
+            "--json",
+        ],
+    );
+    env.assert_success("eval json", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["kind"], "json");
+    assert_eq!(envelope["result"]["value"]["title"], "Eval Title");
+    assert_eq!(envelope["result"]["payload"]["value"]["heading"], "Quota");
+}
+
+#[test]
+fn e2e_browser_run_script_dom_selector_error_is_typed() {
+    let env = TestEnv::new("e2e_browser_run_script_dom_selector_error_is_typed");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let page =
+        data_url(r#"<!doctype html><title>Selector</title><body><main>Present</main></body>"#);
+    let script = format!(
+        r##"
+await browser.goto({page});
+await browser.dom({{ html: true, selector: "#missing" }});
+"##,
+        page = serde_json::to_string(&page).unwrap()
+    );
+
+    let output = env.output_with_stdin(
+        "run-script-selector-error",
+        &["browser", "run-script", "--profile", "default", "--json"],
+        &script,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "missing selector should fail with typed script error"
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["error"]["code"], "SELECTOR_NOT_FOUND");
+    assert!(
+        envelope["error"]["message"].as_str().unwrap().contains("#missing"),
+        "selector error should include selector: {}",
+        envelope["error"]
+    );
+}
+
+#[test]
+fn e2e_browser_network_capture_with_filter() {
+    let env = TestEnv::new("e2e_browser_network_capture_with_filter");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let server = NetworkFixtureServer::start();
+
+    let output = env.output(
+        "network-filter",
+        &[
+            "browser",
+            "network",
+            "--profile",
+            "default",
+            "--url",
+            &server.url("/"),
+            "--filter",
+            "keep",
+            "--duration",
+            "0",
+            "--json",
+        ],
+    );
+    env.assert_success("network filter", &output);
+    let envelope = env.parse_json_stdout(&output);
+    let entries = envelope["result"]["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "filtered entries: {entries:?}");
+    assert!(
+        entries[0]["url"].as_str().unwrap().contains("keep"),
+        "only matching request should remain: {}",
+        entries[0]
+    );
+}
+
+#[test]
+fn e2e_browser_run_script_artifact_cap_enforced() {
+    let env = TestEnv::new("e2e_browser_run_script_artifact_cap_enforced");
+    env.create_profile("default", &["https://example.test".to_string()]);
+
+    let output = env.output_with_stdin(
+        "artifact-cap",
+        &["browser", "run-script", "--profile", "default", "--json"],
+        r#"await browser.artifact("too-big.bin", Buffer.alloc(5 * 1024 * 1024 + 1), "application/octet-stream");"#,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "artifact cap should fail with typed script error"
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["error"]["code"], "INTERNAL");
+    assert!(
+        envelope["error"]["message"].as_str().unwrap().contains("5 MiB cap"),
+        "cap error should be explicit: {}",
+        envelope["error"]
+    );
+}
+
+#[test]
+fn e2e_browser_run_script_memory_cap_enforced() {
+    let env = TestEnv::new("e2e_browser_run_script_memory_cap_enforced");
+    env.create_profile("default", &["https://example.test".to_string()]);
+
+    let output = env.output_with_stdin_env(
+        "memory-cap",
+        &["browser", "run-script", "--profile", "default", "--json"],
+        r#"
+const chunks = [];
+for (let i = 0; i < 160; i += 1) {
+  const bytes = new Uint8Array(1024 * 1024);
+  for (let j = 0; j < bytes.length; j += 4096) {
+    bytes[j] = i;
+  }
+  chunks.push(bytes);
+}
+globalThis.__ahMemoryCapChunks = chunks;
+return chunks.length;
+"#,
+        &[("AH_BROWSER_MEMORY_CAP_BYTES", "134217728")],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "memory cap should fail with typed script error"
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["error"]["code"], "INTERNAL");
+    assert!(
+        envelope["error"]["message"].as_str().unwrap().contains("RSS cap"),
+        "memory cap error should be explicit: {}",
+        envelope["error"]
+    );
+}
+
 fn assert_check_passed(report: &Value, name: &str) {
     assert_check_status(report, name, "pass");
 }
@@ -497,6 +854,51 @@ fn assert_check_status(report: &Value, name: &str, status: &str) {
         check["status"], status,
         "check {name} should be {status}: {check}"
     );
+}
+
+fn assert_artifact(output_dir: &std::path::Path, artifacts: &[Value], path: &str, mime: &str) {
+    let artifact = artifacts
+        .iter()
+        .find(|artifact| artifact["path"] == path)
+        .unwrap_or_else(|| panic!("missing artifact {path}: {artifacts:?}"));
+    assert_eq!(artifact["mime"], mime);
+    assert!(
+        output_dir.join(path).exists(),
+        "artifact file should exist: {}",
+        output_dir.join(path).display()
+    );
+}
+
+fn data_url(html: &str) -> String {
+    let mut encoded = String::new();
+    for byte in html.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            b' ' => encoded.push_str("%20"),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("data:text/html,{encoded}")
+}
+
+fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+    assert!(bytes.len() >= 24, "PNG too small");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width, height)
+}
+
+fn contains_accessibility_node(node: &Value, role: &str, name: &str) -> bool {
+    if node["role"] == role && node["name"] == name {
+        return true;
+    }
+    node["children"]
+        .as_array()
+        .map(|children| children.iter().any(|child| contains_accessibility_node(child, role, name)))
+        .unwrap_or(false)
 }
 
 struct LocalHttpServer {
@@ -524,5 +926,54 @@ impl LocalHttpServer {
         Self {
             url: format!("http://{addr}"),
         }
+    }
+}
+
+struct NetworkFixtureServer {
+    base_url: String,
+}
+
+impl NetworkFixtureServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind network fixture");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut request_buf = [0_u8; 2048];
+                let read = stream.read(&mut request_buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request_buf[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (content_type, body) = match path {
+                    "/" => (
+                        "text/html",
+                        r#"<!doctype html><title>Network</title><body><img src="/asset-keep.png"><img src="/asset-drop.png"></body>"#,
+                    ),
+                    "/asset-keep.png" => ("text/plain", "keep"),
+                    "/asset-drop.png" => ("text/plain", "drop"),
+                    _ => ("text/plain", "missing"),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
     }
 }

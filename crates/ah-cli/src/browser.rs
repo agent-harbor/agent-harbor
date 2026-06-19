@@ -19,11 +19,14 @@ use ah_automation_sessions::{
     Entity, EntityKind, NewEntity, ProcessRef, Registry, read_process_info,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
+use url::Url;
+use wait_timeout::ChildExt;
 
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
@@ -31,6 +34,11 @@ const PROFILE_LOCK_FILE: &str = ".ah-browser.lock";
 const EXIT_UNAVAILABLE: i32 = 69;
 const EXIT_TEMPFAIL: i32 = 75;
 const EXIT_DOCTOR_FAILED: i32 = 2;
+const EXIT_TIMEOUT: i32 = 124;
+const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
+const MIN_COMMAND_TIMEOUT_SECS: u64 = 5;
+const MAX_NETWORK_DURATION_SECS: u64 = 120;
+const LOCAL_SCRIPT_RUNTIME: &str = include_str!("browser_local_runtime.js");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DoctorCanaryMode {
@@ -67,6 +75,22 @@ pub enum BrowserCommands {
     /// Run browser automation health checks
     Doctor(DoctorArgs),
 
+    /// Run a JavaScript/TypeScript browser automation script
+    #[command(name = "run-script")]
+    RunScript(RunScriptArgs),
+
+    /// Capture a page screenshot
+    Screenshot(ScreenshotArgs),
+
+    /// Dump a page DOM or accessibility snapshot
+    Dom(DomArgs),
+
+    /// Evaluate JavaScript in a page
+    Eval(EvalArgs),
+
+    /// Capture page network activity
+    Network(NetworkArgs),
+
     /// Hidden lifecycle host process used by `instance new`.
     #[command(name = "internal-host", hide = true)]
     Host(HostArgs),
@@ -99,6 +123,11 @@ impl BrowserArgs {
                 }
                 Ok(())
             }
+            BrowserCommands::RunScript(args) => args.run().await,
+            BrowserCommands::Screenshot(args) => args.run().await,
+            BrowserCommands::Dom(args) => args.run().await,
+            BrowserCommands::Eval(args) => args.run().await,
+            BrowserCommands::Network(args) => args.run().await,
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::ElectronProbe => Ok(()),
             BrowserCommands::CanaryProbe { profile_root } => {
@@ -235,6 +264,228 @@ pub struct DoctorArgs {
     /// Overall timeout in seconds
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RunScriptArgs {
+    /// Script path. Reads stdin when omitted.
+    pub script_path: Option<PathBuf>,
+
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the script
+    #[arg(long)]
+    pub new: bool,
+
+    /// Directory where script artifacts are materialized
+    #[arg(long)]
+    pub output_dir: Option<PathBuf>,
+
+    /// Request a headed browser window when a fresh instance is created
+    #[arg(long)]
+    pub headed: bool,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScreenshotArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to capture
+    #[arg(long)]
+    pub url: String,
+
+    /// Output PNG file
+    #[arg(long)]
+    pub output: PathBuf,
+
+    /// Request a headed browser window when a fresh instance is created
+    #[arg(long)]
+    pub headed: bool,
+
+    /// Capture the full scroll extent
+    #[arg(long)]
+    pub full_page: bool,
+
+    /// Wait for a selector before capturing
+    #[arg(long)]
+    pub wait_for: Option<String>,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DomArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to inspect
+    #[arg(long)]
+    pub url: String,
+
+    /// Return an accessibility snapshot
+    #[arg(long)]
+    pub accessibility: bool,
+
+    /// Return rendered HTML
+    #[arg(long)]
+    pub html: bool,
+
+    /// Scope DOM output to a selector
+    #[arg(long)]
+    pub selector: Option<String>,
+
+    /// Wait for a selector before dumping DOM
+    #[arg(long)]
+    pub wait_for: Option<String>,
+
+    /// Optional output file
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EvalArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to evaluate against
+    #[arg(long)]
+    pub url: String,
+
+    /// JavaScript expression or async arrow function
+    #[arg(long)]
+    pub js: String,
+
+    /// Wait for a selector before evaluating
+    #[arg(long)]
+    pub wait_for: Option<String>,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Emit JSON envelope
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NetworkArgs {
+    /// Profile name used when resolving or auto-creating an instance
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Existing instance ID or friendly name
+    #[arg(long)]
+    pub instance: Option<String>,
+
+    /// Create a fresh lifecycle instance before running the command
+    #[arg(long)]
+    pub new: bool,
+
+    /// Optional service shortcut used for profile discovery
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// URL to navigate to
+    #[arg(long)]
+    pub url: String,
+
+    /// Regex used to filter captured request URLs
+    #[arg(long)]
+    pub filter: Option<String>,
+
+    /// Include base64 request/response bodies where supported
+    #[arg(long)]
+    pub include_body: bool,
+
+    /// Capture duration in seconds
+    #[arg(long, default_value_t = 10)]
+    pub duration: u64,
+
+    /// Per-command timeout in seconds
+    #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Optional output file
+    #[arg(long)]
+    pub output: Option<PathBuf>,
 
     /// Emit JSON
     #[arg(long)]
@@ -554,6 +805,259 @@ impl DoctorArgs {
     }
 }
 
+impl RunScriptArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        let script = read_user_script(self.script_path.as_deref())?;
+        let output_dir = self.output_dir.clone().unwrap_or_else(default_artifact_output_dir);
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "run-script",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: self.headed,
+            timeout,
+        })
+        .await?;
+
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
+        let result = json!({ "payload": execution.result.clone().unwrap_or(Value::Null) });
+        run.finish(
+            self.json,
+            result,
+            artifacts,
+            execution.events,
+            execution.error,
+            vec![format!("artifacts_dir={}", output_dir.display())],
+        )
+    }
+}
+
+impl ScreenshotArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        ensure_output_can_be_created(&self.output)?;
+        let output_dir = output_parent_dir(&self.output)?;
+        let artifact_name = output_file_name(&self.output)?;
+        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let script = format!(
+            r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+const shot = await browser.screenshot({artifact_name}, {{ fullPage: {full_page} }});
+return {{ path: shot.path, full_page: {full_page} }};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            wait = wait,
+            artifact_name = js_string(&artifact_name)?,
+            full_page = self.full_page,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "screenshot",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: self.headed,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
+        let (width, height) = png_dimensions(&self.output).unwrap_or((0, 0));
+        let payload = json!({
+            "path": self.output.display().to_string(),
+            "width": width,
+            "height": height,
+            "full_page": self.full_page,
+        });
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            artifacts,
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl DomArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        if self.accessibility && self.html {
+            bail!("--accessibility and --html are mutually exclusive");
+        }
+        if let Some(output) = self.output.as_ref() {
+            ensure_output_can_be_created(output)?;
+        }
+        let kind = if self.html { "html" } else { "accessibility" };
+        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let selector = option_js_string(self.selector.as_deref())?;
+        let script = format!(
+            r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+const value = await browser.dom({{ html: {html}, accessibility: {accessibility}, selector: {selector} }});
+return {{
+  kind: {kind},
+  value,
+  bytes: Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8")
+}};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            wait = wait,
+            html = self.html,
+            accessibility = !self.html,
+            selector = selector,
+            kind = js_string(kind)?,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "dom",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: false,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let mut payload = execution.result.clone().unwrap_or(Value::Null);
+        if let (None, Some(output)) = (execution.error.as_ref(), self.output.as_ref()) {
+            write_dom_output(output, &payload)?;
+            if let Value::Object(map) = &mut payload {
+                map.insert(
+                    "path".to_string(),
+                    Value::String(output.display().to_string()),
+                );
+            }
+        }
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            Vec::new(),
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl EvalArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        let wait = packaged_wait_for(self.wait_for.as_deref())?;
+        let js = eval_expression_script(&self.js)?;
+        let script = format!(
+            r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+const value = await browser.evaluate({js});
+return {{ value, kind: "json" }};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            wait = wait,
+            js = js,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "eval",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: false,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error);
+        let payload = execution.result.clone().unwrap_or(Value::Null);
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            Vec::new(),
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
+impl NetworkArgs {
+    async fn run(self) -> Result<()> {
+        let timeout = validate_command_timeout(self.timeout)?;
+        if self.duration > MAX_NETWORK_DURATION_SECS {
+            bail!("--duration must be <= {MAX_NETWORK_DURATION_SECS} seconds");
+        }
+        if let Some(output) = self.output.as_ref() {
+            ensure_output_can_be_created(output)?;
+        }
+        let filter = option_js_string(self.filter.as_deref())?;
+        let script = format!(
+            r#"
+browser.clearNetwork();
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+if ({duration_ms} > 0) {{
+  await new Promise(resolve => setTimeout(resolve, {duration_ms}));
+}}
+const matcher = {filter} === null ? null : new RegExp({filter});
+const entries = (await browser.network()).filter(entry => !matcher || matcher.test(entry.url));
+return {{ entries, duration_ms: {duration_ms}, truncated: false }};
+"#,
+            url = js_string(&self.url)?,
+            timeout_ms = timeout.as_millis(),
+            duration_ms = self.duration * 1000,
+            filter = filter,
+        );
+        let mut run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "network",
+            profile: self.profile,
+            service: self.service,
+            instance: self.instance,
+            new_instance: self.new,
+            headed: false,
+            timeout,
+        })
+        .await?;
+        let execution = execute_browser_script(
+            &run,
+            &script,
+            BrowserScriptOptions {
+                include_body: self.include_body,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(BrowserScriptExecution::from_error);
+        let payload = execution.result.clone().unwrap_or(Value::Null);
+        if let (None, Some(output)) = (execution.error.as_ref(), self.output.as_ref()) {
+            fs::write(output, serde_json::to_vec_pretty(&payload)?)
+                .with_context(|| format!("writing {}", output.display()))?;
+        }
+        run.finish(
+            self.json,
+            with_payload_fields(payload),
+            Vec::new(),
+            execution.events,
+            execution.error,
+            Vec::new(),
+        )
+    }
+}
+
 impl HostArgs {
     async fn run(self) -> Result<()> {
         let registry = Registry::open(EntityKind::Browser)?;
@@ -583,6 +1087,574 @@ impl HostArgs {
         remove_lock_if_matches(&lock_path, &self.id);
         Ok(())
     }
+}
+
+struct CommandRunOptions {
+    command: &'static str,
+    profile: Option<String>,
+    service: Option<String>,
+    instance: Option<String>,
+    new_instance: bool,
+    headed: bool,
+    timeout: Duration,
+}
+
+struct BrowserCommandRun {
+    command: &'static str,
+    profile: agent_browser_profiles::DiscoveredProfile,
+    service: Option<String>,
+    instance: Entity,
+    instance_created: bool,
+    timeout: Duration,
+    started_at: chrono::DateTime<Utc>,
+    started_instant: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct BrowserScriptOptions {
+    include_body: bool,
+    memory_cap_bytes: u64,
+}
+
+impl Default for BrowserScriptOptions {
+    fn default() -> Self {
+        Self {
+            include_body: false,
+            memory_cap_bytes: std::env::var("AH_BROWSER_MEMORY_CAP_BYTES")
+                .ok()
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(256 * 1024 * 1024),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct BrowserRpcArtifact {
+    name: String,
+    path: String,
+    mime: String,
+    bytes: u64,
+    #[serde(default, skip_serializing)]
+    body_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct BrowserScriptError {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct BrowserScriptExecution {
+    result: Option<Value>,
+    artifacts: Vec<BrowserRpcArtifact>,
+    events: Vec<Value>,
+    error: Option<BrowserScriptError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalRuntimeResponse {
+    ok: bool,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    artifacts: Vec<BrowserRpcArtifact>,
+    #[serde(default)]
+    events: Vec<Value>,
+    #[serde(default)]
+    error: Option<BrowserScriptError>,
+}
+
+impl BrowserCommandRun {
+    async fn prepare(options: CommandRunOptions) -> Result<Self> {
+        let registry = Registry::open(EntityKind::Browser)?;
+        let profile_seed =
+            resolve_profile_seed(options.profile.as_deref(), options.service.as_deref())?;
+        let (instance, instance_created) = if options.new_instance {
+            let entity = create_instance(CreateInstanceOptions {
+                profile: profile_seed.clone(),
+                name: None,
+                idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+                headed: options.headed,
+            })
+            .await?;
+            eprintln!("Created browser instance: {}", entity.id);
+            (entity, true)
+        } else {
+            match resolve_target_instance(
+                &registry,
+                options.instance.as_deref(),
+                Some(&profile_seed),
+            )? {
+                Some(entity) => (entity, false),
+                None => {
+                    let entity = create_instance(CreateInstanceOptions {
+                        profile: profile_seed.clone(),
+                        name: None,
+                        idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+                        headed: options.headed,
+                    })
+                    .await?;
+                    (entity, true)
+                }
+            }
+        };
+
+        let _ = registry.touch(&instance.id);
+        let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&instance.profile))
+            .with_context(|| format!("resolving browser profile '{}'", instance.profile))?;
+        let profile = validate_profile(&instance.profile, &profile_dir)?;
+
+        Ok(Self {
+            command: options.command,
+            profile,
+            service: options.service,
+            instance,
+            instance_created,
+            timeout: options.timeout,
+            started_at: Utc::now(),
+            started_instant: Instant::now(),
+        })
+    }
+
+    fn finish(
+        &mut self,
+        json_output: bool,
+        result: Value,
+        artifacts: Vec<BrowserRpcArtifact>,
+        events: Vec<Value>,
+        error: Option<BrowserScriptError>,
+        warnings: Vec<String>,
+    ) -> Result<()> {
+        let finished_at = Utc::now();
+        let wall_ms = self.started_instant.elapsed().as_millis() as u64;
+        let (status, exit_code) = match error.as_ref().map(|err| err.code.as_str()) {
+            None => ("ok", 0),
+            Some("TIMEOUT") => ("error", EXIT_TIMEOUT),
+            Some(_) => ("error", 1),
+        };
+        let envelope = json!({
+            "command": self.command,
+            "profile": self.profile.name,
+            "service": self.service,
+            "instance_id": self.instance.id,
+            "instance_created": self.instance_created,
+            "status": status,
+            "exit_code": exit_code,
+            "started_at": self.started_at.to_rfc3339(),
+            "finished_at": finished_at.to_rfc3339(),
+            "wall_ms": wall_ms,
+            "timing": {
+                "started_at": self.started_at.to_rfc3339(),
+                "finished_at": finished_at.to_rfc3339(),
+                "wall_ms": wall_ms,
+            },
+            "result": result,
+            "artifacts": artifacts,
+            "events": events,
+            "warnings": warnings,
+            "error": error,
+        });
+
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
+        } else if exit_code == 0 {
+            print_human_browser_result(self.command, &envelope)?;
+        } else if let Some(error) = envelope.get("error") {
+            eprintln!("{}", serde_json::to_string_pretty(error)?);
+        }
+
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        Ok(())
+    }
+}
+
+impl BrowserScriptExecution {
+    fn from_error(error: anyhow::Error) -> Self {
+        Self {
+            result: None,
+            artifacts: Vec::new(),
+            events: Vec::new(),
+            error: Some(BrowserScriptError {
+                code: "INTERNAL".to_string(),
+                message: error.to_string(),
+            }),
+        }
+    }
+}
+
+async fn execute_browser_script(
+    run: &BrowserCommandRun,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    if std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() == Ok("local") {
+        return execute_browser_script_local(run, script, options);
+    }
+    execute_browser_script_electron(run, script, options).await
+}
+
+fn execute_browser_script_local(
+    run: &BrowserCommandRun,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    let node = std::env::var("AH_BROWSER_LOCAL_NODE").unwrap_or_else(|_| "node".to_string());
+    let mut child = Command::new(&node)
+        .arg("-e")
+        .arg(LOCAL_SCRIPT_RUNTIME)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning local browser script runtime via {node}"))?;
+
+    let request = json!({
+        "method": "sessionEvalScript",
+        "instance_id": run.instance.id,
+        "profile": {
+            "name": run.profile.name,
+            "root": run.profile.path,
+        },
+        "script": script,
+        "options": {
+            "timeoutMs": run.timeout.as_millis() as u64,
+            "includeBody": options.include_body,
+            "memoryCapBytes": options.memory_cap_bytes,
+        }
+    });
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("local browser script runtime stdin unavailable"))?;
+        serde_json::to_writer(&mut *stdin, &request)?;
+        stdin.flush()?;
+    }
+    drop(child.stdin.take());
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("local browser script runtime stdout unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("local browser script runtime stderr unavailable"))?;
+    let stdout_reader = std::thread::spawn(move || -> Result<String> {
+        let mut stdout = stdout;
+        let mut body = String::new();
+        stdout.read_to_string(&mut body)?;
+        Ok(body)
+    });
+    let stderr_reader = std::thread::spawn(move || -> Result<String> {
+        let mut stderr = stderr;
+        let mut body = String::new();
+        stderr.read_to_string(&mut body)?;
+        Ok(body)
+    });
+
+    let status = match child.wait_timeout(run.timeout)? {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(BrowserScriptExecution {
+                result: None,
+                artifacts: Vec::new(),
+                events: Vec::new(),
+                error: Some(BrowserScriptError {
+                    code: "TIMEOUT".to_string(),
+                    message: format!("browser script exceeded {}s timeout", run.timeout.as_secs()),
+                }),
+            });
+        }
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow!("local browser script stdout reader panicked"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("local browser script stderr reader panicked"))??;
+    if !status.success() && stdout.trim().is_empty() {
+        bail!("local browser script runtime exited with {status}: {stderr}");
+    }
+    let response: LocalRuntimeResponse = serde_json::from_str(stdout.trim())
+        .with_context(|| format!("parsing local browser runtime response: {stdout}"))?;
+    Ok(BrowserScriptExecution {
+        result: response.result,
+        artifacts: response.artifacts,
+        events: response.events,
+        error: if response.ok { None } else { response.error },
+    })
+}
+
+async fn execute_browser_script_electron(
+    run: &BrowserCommandRun,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    let electron_config = ah_core::nodejs_interpreter::find_electron_for_automation()
+        .context("finding Electron automation host")?;
+    let display_session = crate::display_session::DisplaySession::ensure()
+        .context("ensuring display session for Electron")?;
+    let mut client = crate::cloud_coding::ElectronRpcClient::spawn(
+        &electron_config,
+        &run.profile.path,
+        &display_session,
+    )?;
+    client.wait_for_ready(Duration::from_secs(30))?;
+    let result = client.call_session_eval_script(
+        &run.profile.path,
+        json!({
+            "headless": true,
+            "startUrl": "about:blank",
+            "timeout": run.timeout.as_millis() as u64,
+            "width": 1280,
+            "height": 900,
+        }),
+        json!({
+            "script": script,
+            "profile": {
+                "name": run.profile.name,
+                "root": run.profile.path,
+            },
+            "options": {
+                "timeoutMs": run.timeout.as_millis() as u64,
+                "includeBody": options.include_body,
+                "memoryCapBytes": options.memory_cap_bytes,
+            }
+        }),
+        run.timeout,
+    );
+    let shutdown_result = client.shutdown();
+    if let Err(err) = shutdown_result {
+        tracing::debug!(error = %err, "Electron shutdown after browser script failed");
+    }
+    let value = result?;
+    Ok(BrowserScriptExecution {
+        result: value.get("result").cloned(),
+        artifacts: serde_json::from_value(
+            value.get("artifacts").cloned().unwrap_or(Value::Array(Vec::new())),
+        )?,
+        events: value.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
+        error: value.get("error").cloned().map(serde_json::from_value).transpose()?,
+    })
+}
+
+fn read_user_script(path: Option<&Path>) -> Result<String> {
+    let mut script = String::new();
+    match path {
+        Some(path) => {
+            fs::File::open(path)
+                .with_context(|| format!("opening script {}", path.display()))?
+                .read_to_string(&mut script)
+                .with_context(|| format!("reading script {}", path.display()))?;
+        }
+        None => {
+            std::io::stdin()
+                .read_to_string(&mut script)
+                .context("reading browser script from stdin")?;
+        }
+    }
+    Ok(script)
+}
+
+fn validate_command_timeout(value: u64) -> Result<Duration> {
+    if value < MIN_COMMAND_TIMEOUT_SECS {
+        bail!("--timeout must be >= {MIN_COMMAND_TIMEOUT_SECS} seconds");
+    }
+    Ok(Duration::from_secs(value))
+}
+
+fn default_artifact_output_dir() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "ah-browser-artifacts-{}",
+        uuid::Uuid::now_v7().simple()
+    ))
+}
+
+fn output_parent_dir(path: &Path) -> Result<PathBuf> {
+    Ok(match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::env::current_dir().context("resolving current directory")?,
+    })
+}
+
+fn output_file_name(path: &Path) -> Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            anyhow!(
+                "output path must include a UTF-8 file name: {}",
+                path.display()
+            )
+        })
+}
+
+fn ensure_output_can_be_created(path: &Path) -> Result<()> {
+    if path.exists() {
+        bail!(
+            "refusing to overwrite existing output file: {}",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn materialize_artifacts(
+    artifacts: &[BrowserRpcArtifact],
+    output_dir: &Path,
+) -> Result<Vec<BrowserRpcArtifact>> {
+    fs::create_dir_all(output_dir).with_context(|| format!("creating {}", output_dir.display()))?;
+    let mut manifest = Vec::new();
+    for artifact in artifacts {
+        let relative = safe_relative_artifact_path(&artifact.path)?;
+        let target = output_dir.join(&relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let body = artifact
+            .body_base64
+            .as_ref()
+            .ok_or_else(|| anyhow!("artifact {} did not include a body", artifact.path))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .with_context(|| format!("decoding artifact {}", artifact.path))?;
+        fs::write(&target, &bytes).with_context(|| format!("writing {}", target.display()))?;
+        let mut entry = artifact.clone();
+        entry.body_base64 = None;
+        entry.bytes = bytes.len() as u64;
+        entry.path = relative.display().to_string();
+        manifest.push(entry);
+    }
+    Ok(manifest)
+}
+
+fn safe_relative_artifact_path(path: &str) -> Result<PathBuf> {
+    let candidate = PathBuf::from(path);
+    if candidate.is_absolute() {
+        bail!("artifact path must be relative: {path}");
+    }
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("artifact path must not contain '..': {path}");
+    }
+    Ok(candidate)
+}
+
+fn write_dom_output(output: &Path, payload: &Value) -> Result<()> {
+    let value = payload.get("value").cloned().unwrap_or(Value::Null);
+    match value {
+        Value::String(text) => {
+            fs::write(output, text).with_context(|| format!("writing {}", output.display()))?;
+        }
+        other => {
+            fs::write(output, serde_json::to_vec_pretty(&other)?)
+                .with_context(|| format!("writing {}", output.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn with_payload_fields(payload: Value) -> Value {
+    match payload {
+        Value::Object(mut map) => {
+            map.insert("payload".to_string(), Value::Object(map.clone()));
+            Value::Object(map)
+        }
+        other => json!({ "payload": other }),
+    }
+}
+
+fn packaged_wait_for(selector: Option<&str>) -> Result<String> {
+    Ok(match selector {
+        Some(selector) => format!("await browser.waitFor({});", js_string(selector)?),
+        None => String::new(),
+    })
+}
+
+fn eval_expression_script(js: &str) -> Result<String> {
+    let trimmed = js.trim();
+    if trimmed.starts_with("async ") || trimmed.starts_with("function") || trimmed.contains("=>") {
+        return Ok(trimmed.to_string());
+    }
+    js_string(trimmed)
+}
+
+fn js_string(value: &str) -> Result<String> {
+    serde_json::to_string(value).context("serializing JavaScript string")
+}
+
+fn option_js_string(value: Option<&str>) -> Result<String> {
+    value
+        .map(js_string)
+        .transpose()
+        .map(|value| value.unwrap_or_else(|| "null".to_string()))
+}
+
+fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        bail!("not a PNG: {}", path.display());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Ok((width, height))
+}
+
+fn resolve_profile_seed(profile: Option<&str>, service: Option<&str>) -> Result<String> {
+    if let Some(profile) = profile {
+        return Ok(agent_browser_profiles::resolve_profile_name(Some(profile))?);
+    }
+    if let Some(service) = service {
+        let url = service_entry_url(service)?;
+        let origin = Url::parse(&url).with_context(|| format!("parsing service URL {url}"))?;
+        let profiles = agent_browser_profiles::discover_profiles(&origin, None)?;
+        return match profiles.as_slice() {
+            [profile] => Ok(profile.name.clone()),
+            [] => Ok(agent_browser_profiles::resolve_profile_name(None)?),
+            many => {
+                let names =
+                    many.iter().map(|profile| profile.name.as_str()).collect::<Vec<_>>().join(", ");
+                bail!("multiple browser profiles match service '{service}': {names}");
+            }
+        };
+    }
+    Ok(agent_browser_profiles::resolve_profile_name(None)?)
+}
+
+fn print_human_browser_result(command: &str, envelope: &Value) -> Result<()> {
+    match command {
+        "run-script" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&envelope["result"]["payload"])?
+            );
+        }
+        "screenshot" => {
+            println!(
+                "{}",
+                envelope["result"]["path"].as_str().unwrap_or("screenshot written")
+            );
+        }
+        "dom" | "eval" | "network" => {
+            println!("{}", serde_json::to_string_pretty(&envelope["result"])?);
+        }
+        _ => println!("{}", serde_json::to_string_pretty(envelope)?),
+    }
+    Ok(())
 }
 
 struct CreateInstanceOptions {

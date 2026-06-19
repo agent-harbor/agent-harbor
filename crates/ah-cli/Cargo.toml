@@ -204,6 +204,7 @@ ah-workflows = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
+base64 = { workspace = true }
 browser-credentials-migration = { workspace = true }
 
 # Time handling

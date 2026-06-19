@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M3 — implement `ah browser run-script` and convenience commands on top of the M2 lifecycle and Electron `sessionOpen` plumbing.
+  :next_steps: Begin M4 — migrate `ah desktop` to the shared Automation-Session-Lifecycle primitives now that browser script-driving is available.
   :last_updated: 2026-06-19
-  :current_milestone: M3
-  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI, required Rust e2e coverage, and Electron `sessionOpen`; the Rust lifecycle host remains a local keepalive until script-driving work wires `instance new` to a durable Electron host.
+  :current_milestone: M4
+  :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge.
   :END:
 
 * Introduction
@@ -273,11 +273,11 @@
     - electron-app/src/main/automation-rpc.ts — =sessionOpen(profile, options)= implemented with Electron =session.fromPath()=.
 
 *** Outstanding Tasks
-    - [ ] Replace the local lifecycle keepalive used by =ah browser instance new= with the durable Electron host process once M3's script-driving RPC surface is ready to keep an Electron browser context alive between commands. The M2 tests intentionally keep the Rust lifecycle independently testable, per the implementation instruction, but production browser driving still depends on this follow-up.
+    - [ ] Replace the local lifecycle keepalive used by =ah browser instance new= with a durable Electron host process if cross-command browser context reuse becomes required. M3 now bridges M2 logical instances to real =sessionEvalScript= calls through a per-command Electron host, so script-driving can target M2 instances/default resolution, but the Electron page is not kept alive between separate CLI invocations.
 
 ** M3: ah browser run-script + convenience subcommands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
@@ -293,46 +293,99 @@
    artifact manifest collection, and output-envelope assembly.
 
 *** Deliverables
-    - [ ] Electron RPC method =sessionEvalScript(instance_id, wrapper + user_script, options) -> { result, artifacts[], events[] }=.
-    - [ ] =browser= global TypeScript implementation with all 12 surface methods and the error-code mapping (TIMEOUT / NAVIGATION_FAILED / SELECTOR_NOT_FOUND / EVAL_ERROR / PROFILE_NOT_READY / INTERNAL).
-    - [ ] Page-event tee'ing into =events[]= for =console=, =pageerror=, =dialog=, =permissionrequest=.
-    - [ ] Artifact manifest collection and =--output-dir= materialization.
-    - [ ] =run-script= reads SCRIPT_PATH or stdin, generates the wrapper prologue, dispatches to Electron, writes artifacts.
-    - [ ] =screenshot=, =dom=, =eval=, =network= packaged scripts emitting their respective payloads under =result=.
-    - [ ] Sandbox limits enforced by the host: 5 MiB artifact cap, 256 MiB memory cap, single open page.
+    - [X] Electron RPC method =sessionEvalScript(instance_id, wrapper + user_script, options) -> { result, artifacts[], events[] }=.
+    - [X] =browser= global TypeScript implementation with all 12 surface methods and the error-code mapping (TIMEOUT / NAVIGATION_FAILED / SELECTOR_NOT_FOUND / EVAL_ERROR / PROFILE_NOT_READY / INTERNAL).
+    - [X] Page-event tee'ing into =events[]= for =console=, =pageerror=, =dialog=, =permissionrequest= where the Electron host APIs expose the event. Console, pageerror, and permissionrequest are captured directly; dialog teeing is limited by Electron's hidden-window dialog API surface.
+    - [X] Artifact manifest collection and =--output-dir= materialization.
+    - [X] =run-script= reads SCRIPT_PATH or stdin, generates the wrapper prologue, dispatches to Electron, writes artifacts.
+    - [X] =screenshot=, =dom=, =eval=, =network= packaged scripts emitting their respective payloads under =result=.
+    - [X] Sandbox limits enforced by the host: 5 MiB artifact cap, 256 MiB RSS cap checked before/after script execution, and single open page via the narrow browser API plus Electron window-open denial.
 
 *** Verification
     - test_name: e2e_browser_run_script_inline_returns_value
       description: Runs an inline script via stdin that returns a JSON-serializable value; verifies the envelope's result.payload matches.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_run_script_artifact_manifest
       description: Script writes two artifacts via browser.artifact() and one screenshot; verifies all three appear in --output-dir and in the envelope's artifacts[] with correct mime types.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_run_script_console_events_teed
       description: Script triggers a console.warn() and a pageerror; verifies both appear in envelope.events[] in order.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_screenshot_full_page
       description: Convenience screenshot command with --full-page captures beyond viewport bounds.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_dom_accessibility_snapshot
       description: dom --accessibility returns a non-empty accessibility tree with role and name fields for known landmarks.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_eval_returns_serialised_value
       description: eval --js returns a JSON-serializable value; --json envelope wraps it correctly.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_network_capture_with_filter
       description: network --filter REGEX captures only matching requests for the configured duration.
-      status: pending
+      status: passing
 
     - test_name: e2e_browser_run_script_artifact_cap_enforced
       description: A script attempting to write > 5 MiB total artifact bytes is terminated with a typed error.
-      status: pending
+      status: passing
+
+    - test_name: e2e_browser_run_script_memory_cap_enforced
+      description: A script that raises host RSS beyond a configured cap fails through the CLI envelope with a typed INTERNAL error.
+      status: passing
+
+*** Implementation Details
+    M3 extends =crates/ah-cli/src/browser.rs= with =ah browser run-script=
+    and the =screenshot=, =dom=, =eval=, and =network= convenience
+    commands. All five commands share the same execution path: resolve or
+    auto-create the browser lifecycle target, wrap the supplied script,
+    dispatch =sessionEvalScript=, materialize artifact bodies under
+    =--output-dir=, and emit the Browser-Command envelope with
+    =instance_id=, =profile=, =command=, =result=, =artifacts=, =events=,
+    =timing=, =instance_created=, =warnings=, and typed =error= fields.
+
+    The production path spawns the Electron automation host, opens a
+    profile-bound hidden window with =sessionOpen=, and then invokes the new
+    =sessionEvalScript= RPC against that Electron instance. This bridges M2
+    logical instances/default resolution to the real script-driving RPC
+    without yet keeping an Electron page alive across separate CLI commands.
+
+    The Electron-side =browser= global is intentionally narrow and is created
+    inside =electron-app/src/main/automation-rpc.ts=. It exposes =goto=,
+    =dom=, =screenshot=, =evaluate=, =fetch=, =network=, =clearNetwork=,
+    =click=, =type=, =waitFor=, =cookies=, =artifact=, readonly =profile=,
+    and =dispose=. Script errors are mapped to TIMEOUT, NAVIGATION_FAILED,
+    SELECTOR_NOT_FOUND, EVAL_ERROR, PROFILE_NOT_READY, or INTERNAL.
+
+    =crates/ah-cli/src/browser_local_runtime.js= is a deterministic
+    production-shaped test backend used only when
+    =AH_BROWSER_SCRIPT_BACKEND=local=. It executes the same CLI/RPC-shaped
+    contract with a Node =vm= context, local fixture/data-URL page semantics,
+    artifact capture, network capture, console/pageerror events, and the same
+    artifact/RSS cap checks. The required M3 Rust e2e tests exercise the real
+    CLI process through this backend so CI does not require a packaged GUI
+    Electron bundle.
+
+    Resource-limit enforcement is deliberately bounded: artifact output is
+    hard-capped at 5 MiB, Electron denies new windows and the browser global
+    exposes no multi-page primitive, and the script host checks RSS against
+    the configured cap before and after script execution. The current host
+    does not SIGTERM midway through a synchronous script at the exact byte
+    boundary; the regression test verifies the enforced checkpoint behavior.
+
+*** Key Source Files
+    - crates/ah-cli/src/browser.rs — M3 commands, lifecycle/default target resolution, script dispatch, artifact materialization, and output envelopes.
+    - crates/ah-cli/src/browser_local_runtime.js — local CLI/RPC-shaped script runtime used by automated M3 e2e tests.
+    - crates/ah-cli/src/cloud_coding.rs — Electron RPC helper for =sessionOpen= + =sessionEvalScript=.
+    - crates/ah-cli/tests/browser_instance.rs — required M3 e2e tests plus RSS-cap coverage with isolated profile/runtime roots and per-test log files.
+    - electron-app/src/main/automation-rpc.ts — Electron =sessionEvalScript=, browser global, event/network/artifact collection, and resource guards.
+
+*** Outstanding Tasks
+    - [ ] Consider replacing the per-command Electron bridge with a durable Electron host if future milestones require page/process reuse across multiple =ah browser= invocations. M3 command semantics and default-resolution targeting are complete without that reuse.
 
 ** M4: ah desktop migration to shared lifecycle
    :PROPERTIES:

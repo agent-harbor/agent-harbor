@@ -857,6 +857,7 @@ dependencies = [
  "async-trait",
  "atty",
  "axum 0.7.9",
+ "base64 0.22.1",
  "browser-credentials-migration",
  "bytes",
  "chrono",

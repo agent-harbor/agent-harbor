@@ -1215,6 +1215,135 @@ impl ElectronRpcClient {
         anyhow::bail!("Electron process exited before sessionOpen response")
     }
 
+    /// Open a profile-bound browser session and evaluate an AH Browser script.
+    ///
+    /// This combined helper keeps ownership of Electron stdout for the whole
+    /// two-request sequence. The older one-shot helpers take stdout while
+    /// waiting for their response, so reusing them back-to-back would make the
+    /// second request unable to read from the child process.
+    pub(crate) fn call_session_eval_script(
+        &mut self,
+        profile_path: &std::path::Path,
+        open_options: serde_json::Value,
+        eval_options: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let open_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let eval_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let open_request = JsonRpcRequest::new(
+            "sessionOpen",
+            serde_json::json!({
+                "profile": profile_path.to_string_lossy(),
+                "options": open_options,
+            }),
+            open_id,
+        );
+
+        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
+        let mut reader = BufReader::new(stdout);
+
+        let request_json = serde_json::to_string(&open_request)?;
+        {
+            let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+            trace!(request = %request_json, "Sending sessionOpen RPC request");
+            writeln!(stdin, "{request_json}")?;
+            stdin.flush()?;
+        }
+
+        let started = std::time::Instant::now();
+        let instance_id = loop {
+            if started.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for sessionOpen response");
+            }
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("Electron process exited before sessionOpen response");
+            }
+            trace!(line = %line.trim_end(), "Received from Electron");
+            let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
+                continue;
+            };
+            if response.id != Some(open_id) {
+                continue;
+            }
+            if let Some(error) = response.error {
+                anyhow::bail!(
+                    "RPC error (code {}): {}{}",
+                    error.code,
+                    error.message,
+                    error.data.as_ref().map(|data| format!(" data={data}")).unwrap_or_default()
+                );
+            }
+            let result =
+                response.result.ok_or_else(|| anyhow!("sessionOpen response missing result"))?;
+            if let Some(instance_id) = result.as_str() {
+                break instance_id.to_string();
+            }
+            if let Some(instance_id) = result.get("instance_id").and_then(serde_json::Value::as_str)
+            {
+                break instance_id.to_string();
+            }
+            anyhow::bail!("sessionOpen response did not contain an instance id: {result}");
+        };
+
+        let eval_request = JsonRpcRequest::new(
+            "sessionEvalScript",
+            serde_json::json!({
+                "instance_id": instance_id,
+                "script": eval_options
+                    .get("script")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                "profile": eval_options.get("profile").cloned().unwrap_or(serde_json::Value::Null),
+                "options": eval_options.get("options").cloned().unwrap_or(serde_json::Value::Null),
+            }),
+            eval_id,
+        );
+        let request_json = serde_json::to_string(&eval_request)?;
+        {
+            let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+            trace!(request = %request_json, "Sending sessionEvalScript RPC request");
+            writeln!(stdin, "{request_json}")?;
+            stdin.flush()?;
+        }
+
+        loop {
+            if started.elapsed() > timeout {
+                anyhow::bail!("Timeout waiting for sessionEvalScript response");
+            }
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("Electron process exited before sessionEvalScript response");
+            }
+            trace!(line = %line.trim_end(), "Received from Electron");
+            let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
+                continue;
+            };
+            if response.id != Some(eval_id) {
+                continue;
+            }
+            if let Some(error) = response.error {
+                return Ok(serde_json::json!({
+                    "result": null,
+                    "artifacts": [],
+                    "events": [],
+                    "error": {
+                        "code": error
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.get("code"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("INTERNAL"),
+                        "message": error.message,
+                    }
+                }));
+            }
+            return response
+                .result
+                .ok_or_else(|| anyhow!("sessionEvalScript response missing result"));
+        }
+    }
+
     /// Handle a single streaming event with appropriate formatting.
     ///
     /// This method processes each `ChatStreamEventJson` variant and outputs

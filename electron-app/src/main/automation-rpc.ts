@@ -17,6 +17,7 @@ import { app, BrowserWindow, session as electronSession, type Session } from 'el
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
 import { join } from 'path';
+import vm from 'node:vm';
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
 import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
 import {
@@ -209,6 +210,65 @@ export interface SessionOpenRequest {
   };
 }
 
+export interface SessionEvalScriptRequest {
+  instance_id?: string;
+  instanceId?: string;
+  script: string;
+  profile?: {
+    name?: string;
+    root?: string;
+  };
+  options?: {
+    timeoutMs?: number;
+    includeBody?: boolean;
+    memoryCapBytes?: number;
+  };
+}
+
+interface BrowserRunArtifact {
+  name: string;
+  path: string;
+  mime: string;
+  bytes: number;
+  body_base64: string;
+}
+
+interface BrowserRunEvent {
+  type: string;
+  ts_ms: number;
+  level?: string;
+  text?: string;
+  url?: string;
+}
+
+interface BrowserNetworkEntry {
+  url: string;
+  method: string;
+  status?: number;
+  requestHeaders: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  timing: { startedMs: number; durationMs: number };
+  body?: string;
+}
+
+interface SessionEvalScriptResponse {
+  result: unknown;
+  artifacts: BrowserRunArtifact[];
+  events: BrowserRunEvent[];
+  error?: {
+    code: BrowserErrorCode;
+    message: string;
+  };
+}
+
+type BrowserErrorCode =
+  | 'TIMEOUT'
+  | 'NAVIGATION_FAILED'
+  | 'SELECTOR_NOT_FOUND'
+  | 'EVAL_ERROR'
+  | 'PROFILE_NOT_READY'
+  | 'INTERNAL';
+
 /**
  * State of an automation session.
  */
@@ -346,6 +406,9 @@ interface BrowserAutomationInstance {
   startedAt: Date;
   timeout: number;
   timeoutHandle?: ReturnType<typeof setTimeout>;
+  network: BrowserNetworkEntry[];
+  networkStartedAt: number;
+  pendingRequests: Map<string, { url: string; method: string; startedAt: number }>;
 }
 
 // ============================================================================
@@ -394,6 +457,7 @@ export class AutomationRpcServer {
       ['listSessions', this.handleListSessions.bind(this)],
       ['shutdown', this.handleShutdown.bind(this)],
       ['sessionOpen', this.handleSessionOpen.bind(this)],
+      ['sessionEvalScript', this.handleSessionEvalScript.bind(this)],
       ['submitResearchBrief', this.handleSubmitResearchBrief.bind(this)],
       ['continueResearchBrief', this.handleContinueResearchBrief.bind(this)],
     ]);
@@ -703,6 +767,7 @@ export class AutomationRpcServer {
         sandbox: true,
       },
     });
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
     const instance: BrowserAutomationInstance = {
       id: instanceId,
@@ -712,9 +777,13 @@ export class AutomationRpcServer {
       window,
       startedAt: new Date(),
       timeout,
+      network: [],
+      networkStartedAt: Date.now(),
+      pendingRequests: new Map(),
     };
 
     this.browserInstances.set(instanceId, instance);
+    this.attachBrowserInstanceObservers(instance);
     instance.timeoutHandle = setTimeout(() => {
       this.closeBrowserInstanceById(instanceId).catch((error: unknown) => {
         console.error(`[AutomationRpcServer] Error closing timed-out browser instance:`, error);
@@ -769,6 +838,377 @@ export class AutomationRpcServer {
     }
 
     return params as SessionOpenRequest;
+  }
+
+  private async handleSessionEvalScript(params: unknown): Promise<SessionEvalScriptResponse> {
+    const request = this.validateSessionEvalScriptRequest(params);
+    const instanceId = request.instance_id ?? request.instanceId;
+    const instance = this.browserInstances.get(instanceId);
+    if (!instance || instance.window.isDestroyed()) {
+      return {
+        result: null,
+        artifacts: [],
+        events: [],
+        error: {
+          code: 'PROFILE_NOT_READY',
+          message: `Browser instance not ready: ${instanceId}`,
+        },
+      };
+    }
+
+    const startedAt = Date.now();
+    const events: BrowserRunEvent[] = [];
+    const artifacts: BrowserRunArtifact[] = [];
+    let artifactBytes = 0;
+    const timeoutMs = request.options?.timeoutMs ?? 60000;
+    const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
+      events.push({ ...event, ts_ms: Date.now() - startedAt });
+    };
+
+    const recordArtifact = (name: string, body: Buffer, mimeType?: string): { path: string } => {
+      const path = sanitizeArtifactName(name);
+      if (artifactBytes + body.length > 5 * 1024 * 1024) {
+        throw browserError(
+          'INTERNAL',
+          `artifact output exceeds 5 MiB cap (${artifactBytes + body.length} bytes)`,
+        );
+      }
+      artifactBytes += body.length;
+      artifacts.push({
+        name: path.replace(/\.[^.]+$/, '') || path,
+        path,
+        mime: inferArtifactMime(path, mimeType),
+        bytes: body.length,
+        body_base64: body.toString('base64'),
+      });
+      return { path };
+    };
+
+    try {
+      enforceMemoryCap(request.options?.memoryCapBytes);
+      await this.installBrowserPageEventBridge(instance);
+      const browser = this.createBrowserGlobal(
+        instance,
+        request.profile,
+        recordArtifact,
+        request.options?.includeBody === true,
+        pushEvent,
+      );
+      const runConsole = createRunConsole(pushEvent);
+      const context = vm.createContext({
+        browser,
+        console: runConsole,
+        Buffer,
+        TextEncoder,
+        TextDecoder,
+        URL,
+        setTimeout,
+        clearTimeout,
+      });
+      const source = `"use strict"; (async () => { ${request.script}\n })()`;
+      const result = await Promise.race([
+        vm.runInContext(source, context, {
+          timeout: Math.min(timeoutMs, 5000),
+        }) as Promise<unknown>,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(browserError('TIMEOUT', 'browser script timed out')), timeoutMs);
+        }),
+      ]);
+      enforceMemoryCap(request.options?.memoryCapBytes);
+      return { result: result ?? null, artifacts, events };
+    } catch (error) {
+      const mapped = mapBrowserError(error);
+      return {
+        result: null,
+        artifacts,
+        events,
+        error: mapped,
+      };
+    }
+  }
+
+  private validateSessionEvalScriptRequest(params: unknown): Required<SessionEvalScriptRequest> {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+    const instanceId = obj.instance_id ?? obj.instanceId;
+    if (typeof instanceId !== 'string' || instanceId.trim() === '') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'instance_id must be a non-empty string');
+    }
+    if (typeof obj.script !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'script must be a string');
+    }
+    if (obj.profile !== undefined && (typeof obj.profile !== 'object' || obj.profile === null)) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profile must be an object');
+    }
+    if (obj.options !== undefined && (typeof obj.options !== 'object' || obj.options === null)) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options must be an object');
+    }
+
+    const options = (obj.options ?? {}) as Record<string, unknown>;
+    if (options.timeoutMs !== undefined && typeof options.timeoutMs !== 'number') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeoutMs must be a number');
+    }
+    if (options.includeBody !== undefined && typeof options.includeBody !== 'boolean') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.includeBody must be a boolean');
+    }
+    if (options.memoryCapBytes !== undefined && typeof options.memoryCapBytes !== 'number') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.memoryCapBytes must be a number');
+    }
+
+    return {
+      instance_id: instanceId,
+      instanceId,
+      script: obj.script,
+      profile: (obj.profile ?? {}) as { name?: string; root?: string },
+      options: {
+        timeoutMs: (options.timeoutMs as number | undefined) ?? 60000,
+        includeBody: (options.includeBody as boolean | undefined) ?? false,
+        memoryCapBytes: (options.memoryCapBytes as number | undefined) ?? 256 * 1024 * 1024,
+      },
+    };
+  }
+
+  private attachBrowserInstanceObservers(instance: BrowserAutomationInstance): void {
+    instance.window.webContents.on('console-message', (_event, level, message) => {
+      const normalized = typeof level === 'string' ? level : String(level);
+      if (message.startsWith('__AH_BROWSER_PAGEERROR__:')) {
+        instance.networkStartedAt = instance.networkStartedAt || Date.now();
+        return;
+      }
+      // Console messages are copied during a run by installBrowserPageEventBridge;
+      // this listener keeps the webContents alive for host-level diagnostics.
+      console.debug(`[ah browser console:${normalized}] ${message}`);
+    });
+
+    instance.electronSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      console.debug(`[ah browser permissionrequest] ${permission}`);
+      callback(false);
+    });
+
+    const filter = { urls: ['http://*/*', 'https://*/*'] };
+    instance.electronSession.webRequest.onBeforeRequest(filter, (details, callback) => {
+      instance.pendingRequests.set(details.id.toString(), {
+        url: details.url,
+        method: details.method,
+        startedAt: Date.now(),
+      });
+      callback({});
+    });
+    instance.electronSession.webRequest.onCompleted(filter, details => {
+      const started = instance.pendingRequests.get(details.id.toString());
+      instance.pendingRequests.delete(details.id.toString());
+      instance.network.push({
+        url: details.url,
+        method: started?.method ?? details.method,
+        status: details.statusCode,
+        requestHeaders: {},
+        responseHeaders: normalizeHeaders(details.responseHeaders),
+        timing: {
+          startedMs: (started?.startedAt ?? Date.now()) - instance.networkStartedAt,
+          durationMs: Date.now() - (started?.startedAt ?? Date.now()),
+        },
+      });
+    });
+    instance.electronSession.webRequest.onErrorOccurred(filter, details => {
+      const started = instance.pendingRequests.get(details.id.toString());
+      instance.pendingRequests.delete(details.id.toString());
+      instance.network.push({
+        url: details.url,
+        method: started?.method ?? details.method,
+        requestHeaders: {},
+        timing: {
+          startedMs: (started?.startedAt ?? Date.now()) - instance.networkStartedAt,
+          durationMs: Date.now() - (started?.startedAt ?? Date.now()),
+        },
+      });
+    });
+  }
+
+  private async installBrowserPageEventBridge(instance: BrowserAutomationInstance): Promise<void> {
+    if (instance.window.isDestroyed()) {
+      throw browserError('PROFILE_NOT_READY', 'browser window is closed');
+    }
+    await instance.window.webContents.executeJavaScript(
+      `
+      (() => {
+        if (window.__ahBrowserEventsInstalled) return;
+        Object.defineProperty(window, "__ahBrowserEventsInstalled", { value: true });
+        window.addEventListener("error", event => {
+          console.error("__AH_BROWSER_PAGEERROR__:" + (event.error?.message || event.message || "page error"));
+        });
+        window.addEventListener("unhandledrejection", event => {
+          console.error("__AH_BROWSER_PAGEERROR__:" + (event.reason?.message || String(event.reason)));
+        });
+      })();
+      `,
+      true,
+    );
+  }
+
+  private createBrowserGlobal(
+    instance: BrowserAutomationInstance,
+    profile: { name?: string; root?: string },
+    recordArtifact: (name: string, body: Buffer, mimeType?: string) => { path: string },
+    includeBody: boolean,
+    pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void,
+  ): Record<string, unknown> {
+    const webContents = instance.window.webContents;
+    const runInPage = async <T>(script: string): Promise<T> => {
+      try {
+        return (await webContents.executeJavaScript(script, true)) as T;
+      } catch (error) {
+        throw browserError(
+          errorCodeFromMessage(error, 'EVAL_ERROR'),
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    };
+
+    webContents.on('console-message', (_event, level, message) => {
+      if (message.startsWith('__AH_BROWSER_PAGEERROR__:')) {
+        pushEvent({ type: 'pageerror', text: message.slice('__AH_BROWSER_PAGEERROR__:'.length) });
+        return;
+      }
+      pushEvent({ type: 'console', level: String(level), text: message });
+    });
+
+    instance.electronSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      pushEvent({ type: 'permissionrequest', text: permission });
+      callback(false);
+    });
+
+    return Object.freeze({
+      goto: async (url: string, opts?: { waitUntil?: string; timeout?: number }) => {
+        try {
+          await Promise.race([
+            instance.window.loadURL(url),
+            timeoutPromise(opts?.timeout ?? 60000, 'navigation timed out'),
+          ]);
+          await this.installBrowserPageEventBridge(instance);
+          return { url: webContents.getURL(), status: 200 };
+        } catch (error) {
+          throw browserError(
+            errorCodeFromMessage(error, 'NAVIGATION_FAILED'),
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      },
+      dom: async (opts?: { accessibility?: boolean; html?: boolean; selector?: string }) => {
+        if (opts?.html) {
+          return runInPage<string>(domHtmlScript(opts.selector));
+        }
+        return runInPage<unknown>(accessibilitySnapshotScript(opts?.selector));
+      },
+      screenshot: async (
+        name: string,
+        opts?: { fullPage?: boolean; selector?: string; type?: string; quality?: number },
+      ) => {
+        const bounds = instance.window.getBounds();
+        if (opts?.fullPage) {
+          const size = await runInPage<{ width: number; height: number }>(
+            `(() => ({
+              width: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0, ${bounds.width}),
+              height: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0, ${bounds.height})
+            }))()`,
+          );
+          instance.window.setSize(
+            Math.max(bounds.width, Math.min(size.width, 4096)),
+            Math.max(bounds.height, Math.min(size.height, 20000)),
+          );
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const image = await webContents.capturePage();
+        if (opts?.fullPage) {
+          instance.window.setBounds(bounds);
+        }
+        return recordArtifact(name, image.toPNG(), 'image/png');
+      },
+      evaluate: async (
+        jsExprOrFn: string | ((...args: unknown[]) => unknown),
+        ...args: unknown[]
+      ) => {
+        const source =
+          typeof jsExprOrFn === 'function'
+            ? `(${jsExprOrFn.toString()})(...${JSON.stringify(args)})`
+            : String(jsExprOrFn);
+        return runInPage<unknown>(`Promise.resolve(${source})`);
+      },
+      fetch: async (url: string, init?: RequestInit) => {
+        const payload = JSON.stringify({ url, init: init ?? {}, includeBody });
+        return runInPage<unknown>(
+          `fetch(${payload}.url, ${payload}.init).then(async response => {
+            const headers = {};
+            response.headers.forEach((value, key) => { headers[key] = value; });
+            return { status: response.status, headers, body: await response.text() };
+          })`,
+        );
+      },
+      network: async () => instance.network.map(entry => ({ ...entry })),
+      clearNetwork: () => {
+        instance.network = [];
+        instance.pendingRequests.clear();
+        instance.networkStartedAt = Date.now();
+      },
+      click: async (selector: string) => {
+        const ok = await runInPage<boolean>(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return false;
+            el.click();
+            return true;
+          })()`,
+        );
+        if (!ok) throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
+      },
+      type: async (selector: string, text: string) => {
+        const ok = await runInPage<boolean>(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return false;
+            el.focus();
+            el.value = ${JSON.stringify(text)};
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            return true;
+          })()`,
+        );
+        if (!ok) throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
+      },
+      waitFor: async (selector: string, opts?: { timeout?: number; state?: string }) => {
+        const deadline = Date.now() + (opts?.timeout ?? 60000);
+        const state = opts?.state ?? 'attached';
+        while (Date.now() < deadline) {
+          const ok = await runInPage<boolean>(
+            `(() => {
+              const el = document.querySelector(${JSON.stringify(selector)});
+              if (${JSON.stringify(state)} === "hidden") return !el;
+              if (!el) return false;
+              if (${JSON.stringify(state)} === "visible") {
+                const style = getComputedStyle(el);
+                return style.visibility !== "hidden" && style.display !== "none";
+              }
+              return true;
+            })()`,
+          );
+          if (ok) return;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw browserError('SELECTOR_NOT_FOUND', `selector not found before timeout: ${selector}`);
+      },
+      cookies: async (domain?: string) => {
+        return instance.electronSession.cookies.get(domain ? { domain } : {});
+      },
+      artifact: async (name: string, body: string | Uint8Array, mimeType?: string) => {
+        return recordArtifact(name, Buffer.isBuffer(body) ? body : Buffer.from(body), mimeType);
+      },
+      profile: Object.freeze({
+        name: profile.name ?? 'default',
+        root: profile.root ?? instance.profile,
+      }),
+      dispose: async () => undefined,
+    });
   }
 
   /**
@@ -1868,6 +2308,147 @@ export class AutomationRpcServer {
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId);
   }
+}
+
+function browserError(code: BrowserErrorCode, message: string): Error & { code: BrowserErrorCode } {
+  const error = new Error(message) as Error & { code: BrowserErrorCode };
+  error.code = code;
+  return error;
+}
+
+function mapBrowserError(error: unknown): { code: BrowserErrorCode; message: string } {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === 'TIMEOUT' ||
+      code === 'NAVIGATION_FAILED' ||
+      code === 'SELECTOR_NOT_FOUND' ||
+      code === 'EVAL_ERROR' ||
+      code === 'PROFILE_NOT_READY' ||
+      code === 'INTERNAL'
+    ) {
+      return {
+        code,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    code: errorCodeFromMessage(error, 'EVAL_ERROR'),
+    message,
+  };
+}
+
+function errorCodeFromMessage(error: unknown, fallback: BrowserErrorCode): BrowserErrorCode {
+  const message =
+    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  if (message.includes('timeout') || message.includes('timed out')) return 'TIMEOUT';
+  if (message.includes('selector')) return 'SELECTOR_NOT_FOUND';
+  if (message.includes('navigation') || message.includes('loadurl')) return 'NAVIGATION_FAILED';
+  return fallback;
+}
+
+function timeoutPromise(timeoutMs: number, message: string): Promise<never> {
+  return new Promise((_, reject) => {
+    setTimeout(() => reject(browserError('TIMEOUT', message)), timeoutMs);
+  });
+}
+
+function enforceMemoryCap(memoryCapBytes = 256 * 1024 * 1024): void {
+  if (process.memoryUsage().rss > memoryCapBytes) {
+    throw browserError('INTERNAL', `browser script host exceeded ${memoryCapBytes} byte RSS cap`);
+  }
+}
+
+function sanitizeArtifactName(name: string): string {
+  const raw = String(name || 'artifact').replaceAll('\\', '/');
+  const leaf = raw.split('/').filter(Boolean).pop() || 'artifact';
+  return leaf.replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+function inferArtifactMime(path: string, fallback?: string): string {
+  if (fallback) return fallback;
+  const lowered = path.toLowerCase();
+  if (lowered.endsWith('.png')) return 'image/png';
+  if (lowered.endsWith('.jpg') || lowered.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowered.endsWith('.json')) return 'application/json';
+  if (lowered.endsWith('.html')) return 'text/html';
+  if (lowered.endsWith('.txt')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function normalizeHeaders(
+  headers: Record<string, string | string[]> | undefined,
+): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    normalized[key] = Array.isArray(value) ? value.join(', ') : value;
+  }
+  return normalized;
+}
+
+function createRunConsole(pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void): Console {
+  const logger =
+    (level: string) =>
+    (...args: unknown[]) => {
+      pushEvent({ type: 'console', level, text: args.map(String).join(' ') });
+    };
+  return {
+    ...console,
+    log: logger('log'),
+    info: logger('info'),
+    warn: logger('warn'),
+    error: logger('error'),
+  };
+}
+
+function domHtmlScript(selector?: string): string {
+  if (!selector) {
+    return 'document.documentElement.outerHTML';
+  }
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) throw new Error("selector not found: ${selector.replaceAll('"', '\\"')}");
+    return el.outerHTML;
+  })()`;
+}
+
+function accessibilitySnapshotScript(selector?: string): string {
+  return `(() => {
+    const root = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.body || document.documentElement'};
+    if (!root) throw new Error("selector not found: ${selector ?? 'document'}");
+    const roleFor = element => {
+      if (element.getAttribute("role")) return element.getAttribute("role");
+      const tag = element.tagName.toLowerCase();
+      if (tag === "header") return "banner";
+      if (tag === "nav") return "navigation";
+      if (tag === "main") return "main";
+      if (tag === "footer") return "contentinfo";
+      if (tag === "button") return "button";
+      if (tag === "a" && element.hasAttribute("href")) return "link";
+      if (/^h[1-6]$/.test(tag)) return "heading";
+      return null;
+    };
+    const nameFor = element =>
+      element.getAttribute("aria-label") ||
+      element.getAttribute("title") ||
+      (element.innerText || element.textContent || "").trim().replace(/\\s+/g, " ").slice(0, 120);
+    const visit = element => {
+      const children = Array.from(element.children).map(visit).filter(Boolean);
+      const role = roleFor(element);
+      if (!role) return children.length ? { role: "group", name: "", children } : null;
+      const node = { role, name: nameFor(element) };
+      if (children.length) node.children = children;
+      return node;
+    };
+    return {
+      role: "WebArea",
+      name: document.title || "",
+      children: Array.from(root.children).map(visit).filter(Boolean),
+    };
+  })()`;
 }
 
 // ============================================================================
