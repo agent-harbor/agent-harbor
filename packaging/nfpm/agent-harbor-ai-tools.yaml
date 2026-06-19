@@ -50,6 +50,13 @@ license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'
 
+# Hard dependencies. codex shells out to ripgrep (rg) and sandboxes with
+# bubblewrap (bwrap) — the Nix build provided these via the wrapper's PATH prefix;
+# the portable repackaging relies on the system packages instead.
+depends:
+  - ripgrep
+  - bubblewrap
+
 # Recommended packages (nodejs for claude-code-acp)
 recommends:
   - nodejs
