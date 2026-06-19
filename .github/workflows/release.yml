@@ -218,11 +218,12 @@ jobs:
       - name: Build Nix bundler agent-harbor-fs .rpm package
         run: just bundle-rpm-fs-nix
 
-      - name: Build Nix bundler agent-harbor-cli .deb package
-        run: just bundle-deb-cli-nix
-
-      - name: Build Nix bundler agent-harbor-cli .rpm package
-        run: just bundle-rpm-cli-nix
+      # Note: there is intentionally no Nix-bundler agent-harbor-cli package. The
+      # standalone agent-harbor-cli was merged into the unified `agent-harbor`
+      # package in M2 and is no longer a flake output (see nix/packages.nix), so
+      # `nix bundle .#agent-harbor-cli` no longer resolves. The lightweight nfpm
+      # agent-harbor-cli package (built above from portable binaries) still exists
+      # for CLI-only installs; the Nix-bundler variant is covered by `agent-harbor`.
 
       - name: Build Nix bundler agent-harbor .deb package
         run: just bundle-deb-nix
@@ -350,8 +351,6 @@ jobs:
           # Split packages
           cp -L result-deb-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
           cp -L result-rpm-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
-          cp -L result-deb-agent-harbor-cli-nix/* dist/ 2>/dev/null || true
-          cp -L result-rpm-agent-harbor-cli-nix/* dist/ 2>/dev/null || true
           # Combined packages
           cp -L result-deb-nix/* dist/ 2>/dev/null || true
           cp -L result-rpm-nix/* dist/ 2>/dev/null || true
