@@ -430,6 +430,18 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
         None => vec![],
     };
 
+    if pre_args.is_empty() && is_bare_electron_binary(&binary_path) {
+        return Err(NodejsInterpreterError::NotFound {
+            message: format!(
+                "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app was \
+                 found. Browser automation needs either an installed Agent Harbor GUI application \
+                 or a development checkout with electron-app/dist-electron/index.js. Run the \
+                 Electron app build before using browser automation from a checkout.",
+                binary_path.display()
+            ),
+        });
+    }
+
     tracing::debug!(
         binary = %binary_path.display(),
         dev_app_dir = ?pre_args.first(),
@@ -739,6 +751,16 @@ fn is_electron_binary(path: &Path) -> bool {
     path_str.contains(".app/contents/macos/")
 }
 
+fn is_bare_electron_binary(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            let name = name.to_ascii_lowercase();
+            name == "electron" || name == "electron.exe"
+        })
+        .unwrap_or(false)
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -747,7 +769,51 @@ fn is_electron_binary(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs::{self, File};
+    use std::sync::{Mutex, OnceLock};
     use tempfile::TempDir;
+
+    fn electron_resolution_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    struct EnvCwdGuard {
+        cwd: PathBuf,
+        ah_electron_path: Option<std::ffi::OsString>,
+    }
+
+    impl EnvCwdGuard {
+        fn capture() -> Self {
+            Self {
+                cwd: std::env::current_dir().unwrap(),
+                ah_electron_path: std::env::var_os("AH_ELECTRON_PATH"),
+            }
+        }
+    }
+
+    impl Drop for EnvCwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.cwd);
+            match &self.ah_electron_path {
+                Some(value) => std::env::set_var("AH_ELECTRON_PATH", value),
+                None => std::env::remove_var("AH_ELECTRON_PATH"),
+            }
+        }
+    }
+
+    fn create_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        File::create(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
 
     /// Test that NodejsCommand::new creates a command without env vars.
     #[test]
@@ -1004,6 +1070,71 @@ mod tests {
                 panic!("Unexpected error type: {:?}", e);
             }
         }
+    }
+
+    #[test]
+    fn test_electron_automation_rejects_bare_electron_without_built_app() {
+        let _lock = electron_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp_dir = TempDir::new().unwrap();
+        let electron_app_dir = temp_dir.path().join("electron-app");
+        fs::create_dir_all(&electron_app_dir).unwrap();
+        let electron = temp_dir.path().join("node_modules").join("electron").join("dist").join(
+            if cfg!(target_os = "windows") {
+                "electron.exe"
+            } else {
+                "electron"
+            },
+        );
+        create_executable(&electron);
+
+        std::env::set_current_dir(temp_dir.path()).unwrap();
+        std::env::set_var("AH_ELECTRON_PATH", &electron);
+
+        let err = find_electron_for_automation().unwrap_err();
+        match err {
+            NodejsInterpreterError::NotFound { message } => {
+                assert!(
+                    message.contains("Resolved bare Electron binary"),
+                    "unexpected error: {message}"
+                );
+                assert!(
+                    message.contains("electron-app/dist-electron/index.js"),
+                    "error should point at the missing built app entry: {message}"
+                );
+            }
+            other => panic!("Expected NotFound error, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_electron_automation_passes_built_app_to_bare_electron() {
+        let _lock = electron_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp_dir = TempDir::new().unwrap();
+        let app_entry = temp_dir.path().join("electron-app").join("dist-electron").join("index.js");
+        if let Some(parent) = app_entry.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&app_entry, "// built automation entry\n").unwrap();
+        let electron = temp_dir.path().join("node_modules").join("electron").join("dist").join(
+            if cfg!(target_os = "windows") {
+                "electron.exe"
+            } else {
+                "electron"
+            },
+        );
+        create_executable(&electron);
+
+        std::env::set_current_dir(temp_dir.path()).unwrap();
+        std::env::set_var("AH_ELECTRON_PATH", &electron);
+
+        let config = find_electron_for_automation().unwrap();
+        assert_eq!(config.binary_path, electron);
+        assert_eq!(
+            config.pre_args,
+            vec![temp_dir.path().join("electron-app").to_string_lossy()]
+        );
     }
 
     /// Test explicit Path mode with valid interpreter.

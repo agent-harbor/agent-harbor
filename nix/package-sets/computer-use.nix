@@ -133,9 +133,10 @@
           pkgs.nodejs # Node.js runtime (pinned by nixpkgs)
           pkgs.electron # Electron shell (pinned by nixpkgs)
           appium # Appium 3 automation server (3.3.0, via npx)
-          # Keep the default shell cache-friendly on Darwin. ffmpeg-full pulls
-          # codec libraries that are not consistently substituted there.
-          pkgs.ffmpeg # Video recording / streaming
+          # Keep Darwin cache-friendly, but use ffmpeg-full on Linux so the
+          # x11grab input device required by `ah desktop screenshot` is on the
+          # first ffmpeg found in PATH.
+          (if isLinux then pkgs.ffmpeg-full else pkgs.ffmpeg) # Video recording / streaming
         ]
         ++ pkgs.lib.optionals isLinux [
           pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)

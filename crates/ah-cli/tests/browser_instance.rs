@@ -450,6 +450,61 @@ fn e2e_browser_doctor_passes_for_each_profile() {
 
 #[test]
 #[cfg(unix)]
+fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new("e2e_browser_doctor_reports_missing_built_app_for_bare_electron");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let checkout = env._tmp.path().join("checkout");
+    fs::create_dir_all(checkout.join("electron-app")).expect("electron-app dir");
+    let fake_electron =
+        checkout.join("node_modules").join("electron").join("dist").join("electron");
+    fs::create_dir_all(fake_electron.parent().unwrap()).expect("fake electron parent");
+    fs::write(&fake_electron, "#!/bin/sh\nexit 99\n").expect("fake electron");
+    let mut perms = fs::metadata(&fake_electron).expect("fake electron metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
+
+    let mut command = env.command();
+    command
+        .current_dir(&checkout)
+        .env("AH_BROWSER_DOCTOR_CANARY_MODE", "electron")
+        .env("AH_ELECTRON_PATH", &fake_electron)
+        .args(["browser", "doctor", "--json"]);
+    let output = command.output().expect("run browser doctor");
+    env.log_output(
+        "doctor-missing-built-app",
+        &["browser", "doctor", "--json"],
+        &output,
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "browser doctor should fail without a built Electron app; log={}",
+        env.log_path.display()
+    );
+    let report = env.parse_json_stdout(&output);
+    assert_eq!(report["ok"], false, "doctor report should fail: {report}");
+    assert_check_passed(&report, "profile_metadata");
+    let electron_check = doctor_check(&report, "electron_launcher");
+    assert_eq!(
+        electron_check["status"], "fail",
+        "bare Electron should fail launcher resolution: {electron_check}"
+    );
+    let message = electron_check["message"].as_str().expect("check message");
+    assert!(
+        message.contains("Resolved bare Electron binary"),
+        "launcher failure should explain the bare Electron problem: {message}"
+    );
+    assert!(
+        message.contains("electron-app/dist-electron/index.js"),
+        "launcher failure should identify the missing built app entry: {message}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn e2e_browser_instance_attach_handoff() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1056,15 +1111,19 @@ fn assert_check_passed(report: &Value, name: &str) {
 }
 
 fn assert_check_status(report: &Value, name: &str, status: &str) {
-    let checks = report["checks"].as_array().expect("checks");
-    let check = checks
-        .iter()
-        .find(|check| check["name"] == name)
-        .unwrap_or_else(|| panic!("missing check {name}: {report}"));
+    let check = doctor_check(report, name);
     assert_eq!(
         check["status"], status,
         "check {name} should be {status}: {check}"
     );
+}
+
+fn doctor_check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    let checks = report["checks"].as_array().expect("checks");
+    checks
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("missing check {name}: {report}"))
 }
 
 fn assert_artifact(output_dir: &std::path::Path, artifacts: &[Value], path: &str, mime: &str) {

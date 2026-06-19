@@ -807,6 +807,45 @@ async fn e2e_complete_rest_m2_cancel_kills_running_processes() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test]
+async fn e2e_complete_rest_m2_delete_session_routes_to_force_cancel() -> anyhow::Result<()> {
+    let mut log = TestLog::new("delete-session-cancel");
+    let server = spawn_m2_server().await?;
+    let (_task_id, ids) =
+        create_task_with_sessions(&server.db, &server.store, &[SessionStatus::Running]).await?;
+    let session_id = ids[0].clone();
+    let child = long_running_child()?;
+    let pid = server.harness.register_child(&session_id, child).await;
+    log.record(format!("spawned child {pid} for {session_id}"));
+
+    let response = reqwest::Client::new()
+        .delete(format!("{}/api/v1/sessions/{session_id}", server.base_url))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "delete session should return success after the runtime cancel path succeeds"
+    );
+
+    let calls = server.harness.calls().await;
+    assert_eq!(
+        calls,
+        vec![LifecycleCall::Cancel(session_id.clone())],
+        "DELETE /sessions/:id must route through force-cancel, not graceful stop"
+    );
+    assert!(
+        !process_exists(pid),
+        "force-cancel routed from DELETE should terminate child process {pid}"
+    );
+    assert!(
+        server.store.get_session(&session_id).await?.is_none(),
+        "deleted session should be removed only after runtime cancellation succeeds"
+    );
+
+    Ok(())
+}
+
 fn long_running_child() -> anyhow::Result<Child> {
     #[cfg(unix)]
     {

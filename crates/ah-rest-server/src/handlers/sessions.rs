@@ -3658,9 +3658,15 @@ pub async fn delete_session(
 ) -> ServerResult<()> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    // Stop the task if it's running
+    // Force-cancel the task if it's running. DELETE is the destructive session
+    // control path used by `ah session cancel`; do not silently downgrade it to
+    // graceful stop because recorded local agents depend on cancel_task to
+    // signal the runtime process.
     if let Some(controller) = state.task_controller.as_ref() {
-        let _ = controller.stop_task(&session_id).await;
+        controller
+            .cancel_task(&session_id)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to cancel session: {e}")))?;
     }
 
     // Delete from database

@@ -123,7 +123,7 @@ fn appium_driver_list_has_linux_driver(json: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_linux_desktop_webdriver_runtime() -> bool {
-    has_binary("selenium-webdriver-at-spi-run") || appium_has_linux_driver()
+    appium_has_linux_driver()
 }
 
 #[cfg(target_os = "linux")]
@@ -172,26 +172,22 @@ fn build_linux_report() -> CapabilityReport {
 
     let caps = vec![
         // tree.read — requires AT-SPI + Appium
-        build_entry(
+        build_tree_entry(
             "tree.read",
-            &[
-                ("atspi-2", has_atspi),
-                ("appium", has_appium),
-                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
-                ("appium-server", appium_server_running),
-                ("node", has_node),
-            ],
+            has_atspi,
+            has_appium,
+            has_linux_desktop_webdriver,
+            appium_server_running,
+            has_node,
         ),
         // tree.write — same requirements as tree.read
-        build_entry(
+        build_tree_entry(
             "tree.write",
-            &[
-                ("atspi-2", has_atspi),
-                ("appium", has_appium),
-                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
-                ("appium-server", appium_server_running),
-                ("node", has_node),
-            ],
+            has_atspi,
+            has_appium,
+            has_linux_desktop_webdriver,
+            appium_server_running,
+            has_node,
         ),
         // script — requires compositor + node
         build_entry(
@@ -239,6 +235,27 @@ fn build_linux_report() -> CapabilityReport {
         execution_mode,
         capabilities: caps,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn build_tree_entry(
+    feature: &str,
+    has_atspi: bool,
+    has_appium: bool,
+    has_appium_linux_driver: bool,
+    appium_server_running: bool,
+    has_node: bool,
+) -> CapabilityEntry {
+    build_entry(
+        feature,
+        &[
+            ("atspi-2", has_atspi),
+            ("appium", has_appium),
+            ("appium-linux-driver", has_appium_linux_driver),
+            ("appium-server", appium_server_running),
+            ("node", has_node),
+        ],
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -357,25 +374,28 @@ mod tests {
 
     #[test]
     fn tree_dependencies_report_linux_atspi_runtime_name() {
-        let entry = build_entry(
-            "tree.read",
-            &[
-                ("atspi-2", true),
-                ("appium", true),
-                ("selenium-webdriver-at-spi", false),
-                ("appium-server", false),
-                ("node", true),
-            ],
-        );
+        let entry = build_tree_entry("tree.read", true, true, false, false, true);
 
         assert_eq!(entry.state, CapabilityState::Unavailable);
         assert_eq!(
             entry.details.as_deref(),
-            Some("Missing: selenium-webdriver-at-spi, appium-server")
+            Some("Missing: appium-linux-driver, appium-server")
         );
         assert!(
-            !entry.requires.iter().any(|dep| dep == "appium-linux-driver"),
-            "doctor output should not reference the obsolete npm driver name"
+            !entry.requires.iter().any(|dep| dep == "selenium-webdriver-at-spi"),
+            "doctor output should not treat the standalone AT-SPI runner as an Appium driver"
+        );
+    }
+
+    #[test]
+    fn tree_dependencies_require_appium_linux_driver_even_when_server_runs() {
+        let entry = build_tree_entry("tree.read", true, true, false, true, true);
+
+        assert_eq!(entry.state, CapabilityState::Unavailable);
+        assert_eq!(
+            entry.details.as_deref(),
+            Some("Missing: appium-linux-driver"),
+            "a reachable Appium server is not enough unless the linux automation driver is installed"
         );
     }
 
