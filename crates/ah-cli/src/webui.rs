@@ -141,7 +141,8 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         );
     }
 
-    let url = format!("http://{}:{}/", rest.host, rest.port);
+    let url = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, &rest)?;
+    let url = format!("{url}/");
     info!("Agent Harbor WebUI: {}", url);
 
     writeln!(out, "{}", url).context("writing URL to stdout")?;

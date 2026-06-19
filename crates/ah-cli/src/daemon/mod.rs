@@ -23,9 +23,10 @@
 //! - [`upgrade`] — hot-upgrade rendezvous + successor spawn.
 //! - [`footprint`] — `ah daemon footprint` measurement subcommand.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 
 pub use ah_daemon::pidfile::{
@@ -140,6 +141,57 @@ pub fn resolve_control_socket_path(override_path: Option<&Path>) -> PathBuf {
         return PathBuf::from(p);
     }
     ah_daemon::paths::default_control_socket_path()
+}
+
+/// Build a local daemon REST base URL from a PID-file endpoint.
+///
+/// PID files are local discovery hints, not remote-server configuration. The
+/// daemon writes `rest.host` from an `IpAddr`, so clients reject hostnames and
+/// URL-authority metacharacters here before the value is interpolated into a
+/// URL or opened in a browser.
+pub fn local_rest_base_url_from_pid_endpoint(
+    pid_file_path: &Path,
+    rest: &RestEndpoint,
+) -> Result<String> {
+    if rest.port == 0 {
+        bail!(
+            "local daemon PID file {} advertises an invalid REST endpoint: host='{}' port={}",
+            pid_file_path.display(),
+            rest.host,
+            rest.port
+        );
+    }
+
+    let host = rest.host.as_str();
+    if host.trim() != host || host.is_empty() {
+        bail!(
+            "local daemon PID file {} advertises an invalid REST endpoint host '{}'",
+            pid_file_path.display(),
+            rest.host
+        );
+    }
+
+    let ip: IpAddr = host.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "local daemon PID file {} advertises an invalid REST endpoint host '{}'; expected an IP address",
+            pid_file_path.display(),
+            rest.host
+        )
+    })?;
+
+    if !(ip.is_loopback() || ip.is_unspecified()) {
+        bail!(
+            "local daemon PID file {} advertises non-local REST host '{}'; expected a loopback or unspecified IP address",
+            pid_file_path.display(),
+            rest.host
+        );
+    }
+
+    let host_for_url = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Ok(format!("http://{host_for_url}:{}", rest.port))
 }
 
 /// Convert a relative path to an absolute one, anchored on the current

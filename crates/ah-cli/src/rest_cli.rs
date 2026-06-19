@@ -406,22 +406,7 @@ fn local_daemon_rest_base_url_from_pid_file(pid_file_path: &Path) -> Result<Stri
         );
     };
 
-    if rest.host.trim().is_empty() || rest.port == 0 {
-        bail!(
-            "local daemon PID file {} advertises an invalid REST endpoint: host='{}' port={}",
-            pid_file_path.display(),
-            rest.host,
-            rest.port
-        );
-    }
-
-    let host = rest.host.trim();
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    Ok(format!("http://{host}:{}", rest.port))
+    crate::daemon::local_rest_base_url_from_pid_endpoint(pid_file_path, &rest)
 }
 
 fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
@@ -533,6 +518,92 @@ mod tests {
             local_daemon_control_socket_path(&pid_file, fallback_control_sock),
             recorded_control_sock
         );
+    }
+
+    #[test]
+    fn local_daemon_discovery_rejects_rest_host_authority_confusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("daemon.pid");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: dir.path().join("daemon.sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "127.0.0.1@192.0.2.10".to_string(),
+                    port: 8080,
+                }),
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write pid file");
+
+        let err = local_daemon_rest_base_url_from_pid_file(&pid_file)
+            .expect_err("userinfo-style host confusion must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("expected an IP address"),
+            "error should explain invalid PID-file REST host: {msg}"
+        );
+    }
+
+    #[test]
+    fn local_daemon_discovery_rejects_non_local_rest_host() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("daemon.pid");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: dir.path().join("daemon.sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "169.254.169.254".to_string(),
+                    port: 80,
+                }),
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write pid file");
+
+        let err = local_daemon_rest_base_url_from_pid_file(&pid_file)
+            .expect_err("PID-file local discovery must not target non-local hosts");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("non-local REST host"),
+            "error should explain non-local PID-file REST host: {msg}"
+        );
+    }
+
+    #[test]
+    fn local_daemon_discovery_formats_loopback_ipv6_rest_host() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("daemon.pid");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: dir.path().join("daemon.sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "::1".to_string(),
+                    port: 4317,
+                }),
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write pid file");
+
+        let url = local_daemon_rest_base_url_from_pid_file(&pid_file)
+            .expect("loopback IPv6 endpoint should be accepted");
+        assert_eq!(url, "http://[::1]:4317");
     }
 
     #[tokio::test]
