@@ -48,10 +48,24 @@ async fn scenario_neovim_renders_single_task() -> Result<()> {
         SINGLE_TASK_TITLE,
     )
     .await?;
-    let state = run_neovim_json(
-        &harness,
-        &format!(
-            r#"
+    // Converge the panel and the daemon history together. After the manager
+    // session flips to "completed" the daemon keeps draining sub-agent fan-out
+    // into the focused session's history for a while, so its total_events is a
+    // moving target. Settle the daemon, drive the Neovim panel to that count,
+    // and if the daemon advanced again, re-settle and re-drive — mirroring the
+    // emacs scenario_emacs_renders_single_task convergence loop. The first pass
+    // runs with `expected_count = nil` to discover the panel's own plateau.
+    let convergence_deadline = Instant::now() + Duration::from_secs(180);
+    let mut expected_count: Option<usize> = None;
+    let (state, daemon) = loop {
+        let daemon = all_task_history(&harness, &posted.task_id).await?;
+        let expected_arg = expected_count
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "nil".to_string());
+        let state = run_neovim_json(
+            &harness,
+            &format!(
+                r#"
 local ah = require("agent-harbor")
 ah.setup({{
   daemon = {{
@@ -80,6 +94,7 @@ local next_refresh_ms = 0
 local last_count = -1
 local last_diff_count = -1
 local stable = 0
+local expected_count = {expected_count}
 local function has_file(files)
   for _, file in ipairs(files or {{}}) do
     if file == expected_file then
@@ -125,22 +140,52 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     stable = 0
     return false
   end
+  -- The panel refreshes asynchronously, so only trust a plateau once the
+  -- in-flight sweep has settled (progress.refreshing == false); a mid-sweep
+  -- snapshot reports a partial timelineEventCount.
+  local idle = not (state.progress and state.progress.refreshing)
   local count = state.timelineEventCount or 0
   local diff_count = #(state.daemonDiffModifiedFiles or {{}})
-  if count == last_count and diff_count == last_diff_count then
+  if expected_count ~= nil then
+    -- Driven pass: the Rust loop has settled the daemon and passed its event
+    -- count; converge the panel up to it. If late sub-agent fan-out advanced
+    -- the daemon again, the Rust loop re-settles and re-drives with a higher
+    -- target.
+    if idle and count >= expected_count and diff_count == last_diff_count then
+      stable = stable + 1
+    else
+      stable = 0
+    end
+    if idle then
+      last_diff_count = diff_count
+    end
+    return stable >= 2
+  end
+  -- Discovery pass: settle on the panel's own plateau so the Rust loop can
+  -- learn a count to drive toward.
+  if idle and count == last_count and diff_count == last_diff_count then
     stable = stable + 1
   else
     stable = 0
   end
-  last_count = count
-  last_diff_count = diff_count
+  if idle then
+    last_count = count
+    last_diff_count = diff_count
+  end
   return stable >= 5
 end, 100)
 if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim side panel state: " .. vim.json.encode(state or {{}}))
 end
 
+-- Final settle: kick a refresh and wait for the async sweep to finish before
+-- sampling, so the asserted snapshot is the fully-loaded panel and not a
+-- partial one captured between request dispatch and response.
 panel.refresh()
+vim.wait(5000, function()
+  state = test.side_panel_state()
+  return not (state.progress and state.progress.refreshing)
+end, 50)
 state = test.side_panel_state()
 print("AH_JSON_BEGIN")
 print(vim.json.encode(state))
@@ -149,15 +194,24 @@ panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
 os.exit(0)
 "#,
-            task_id_json = serde_json::to_string(&posted.task_id)?,
-            file_json = serde_json::to_string(EXPECTED_FILE)?,
-            panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
-        ),
-        "neovim-single-task.lua",
-    )
-    .await?;
+                task_id_json = serde_json::to_string(&posted.task_id)?,
+                file_json = serde_json::to_string(EXPECTED_FILE)?,
+                panel_convergence_timeout_ms = PANEL_CONVERGENCE_TIMEOUT_MS,
+                expected_count = expected_arg,
+            ),
+            "neovim-single-task.lua",
+        )
+        .await?;
 
-    let daemon = all_task_history(&harness, &posted.task_id).await?;
+        if state["timelineEventCount"].as_u64() == Some(daemon.total_events as u64)
+            || Instant::now() >= convergence_deadline
+        {
+            break (state, daemon);
+        }
+        // Late sub-agent fan-out advanced the daemon after this pass captured the
+        // panel; re-settle the daemon and re-drive the panel to the new count.
+        expected_count = Some(daemon.total_events);
+    };
     let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
     let daemon_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
     let cards = state["timelineCards"].as_array().context("timelineCards should be an array")?;
