@@ -234,7 +234,19 @@ async fn server_activates_executor_on_session_dispatch() {
     let exec_id = executor_id.to_string();
     let hello_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        presence.register(&exec_id, &exec_id, Instant::now()).await;
+        // Model a real executor that comes back online and then KEEPS
+        // heartbeating. A single registration is marked `degraded` after
+        // 300ms and `lost` after 600ms (PresenceConfig::tight_for_tests),
+        // so under parallel CPU starvation the handler's presence poll can
+        // run after the lone registration has already expired — making the
+        // dispatch fail (observed: a ~860ms failure in a full 962-test run,
+        // green in isolation). Re-registering on a tight interval keeps the
+        // executor `Available` through the dispatch regardless of scheduling
+        // jitter, matching production where executors heartbeat continuously.
+        loop {
+            presence.register(&exec_id, &exec_id, Instant::now()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     });
 
     let client = Client::new();
@@ -260,7 +272,7 @@ async fn server_activates_executor_on_session_dispatch() {
     let rpc_calls = harness.pull_client.calls().await;
     assert_eq!(rpc_calls, vec!["get_session_diff".to_string()]);
 
-    let _ = hello_task.await;
+    hello_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
