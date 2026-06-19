@@ -82,7 +82,6 @@ struct Harness {
     db: Arc<Database>,
     recordings_dir: PathBuf,
     handle: JoinHandle<()>,
-    deployment_mode: DeploymentMode,
 }
 
 impl Harness {
@@ -126,7 +125,6 @@ async fn spawn_server(deployment_mode: DeploymentMode, recordings_dir: &Path) ->
         db,
         recordings_dir: recordings_dir.to_path_buf(),
         handle,
-        deployment_mode,
     }
 }
 
@@ -222,9 +220,10 @@ async fn post_append(
         .header("X-AH-Frame-Count", frame_count.to_string())
         .header("X-AH-Last-Event-Seq", last_seq.to_string())
         .body(body);
-    if matches!(harness.deployment_mode, DeploymentMode::MultiTenant) {
-        req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
-    }
+    // The harness configures a jwt_secret, so single-user REST auth is enforced
+    // (security-auth e021d556e). Authenticate in both modes; in single-user the
+    // request still resolves to tenant zero after the credential is validated.
+    req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
     req.send().await.expect("send append")
 }
 
@@ -245,9 +244,10 @@ async fn post_append_no_session_check(
         .header("X-AH-Frame-Count", frame_count.to_string())
         .header("X-AH-Last-Event-Seq", last_seq.to_string())
         .body(body);
-    if matches!(harness.deployment_mode, DeploymentMode::MultiTenant) {
-        req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
-    }
+    // The harness configures a jwt_secret, so single-user REST auth is enforced
+    // (security-auth e021d556e). Authenticate in both modes; in single-user the
+    // request still resolves to tenant zero after the credential is validated.
+    req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
     req.send().await.expect("send append")
 }
 
@@ -263,9 +263,9 @@ async fn post_finalize(
             harness.base_url, session_id
         ))
         .json(&serde_json::json!({ "final_event_seq": final_event_seq }));
-    if matches!(harness.deployment_mode, DeploymentMode::MultiTenant) {
-        req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
-    }
+    // Harness configures jwt_secret -> single-user auth is enforced; authenticate
+    // in both modes (single-user still resolves to tenant zero post-validation).
+    req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
     req.send().await.expect("send finalize")
 }
 

@@ -324,7 +324,7 @@ async fn spawn_sse_client_streaming(
         let client = Client::new();
         let url = format!("{}/api/v1/sessions/{}/events", base_url, session_id);
 
-        let response = match client.get(&url).header("Authorization", "Bearer secret").send().await
+        let response = match client.get(&url).header("Authorization", "ApiKey secret").send().await
         {
             Ok(r) => r,
             Err(e) => {
