@@ -752,7 +752,7 @@ pub async fn start_voice_call(
     });
     let vad = vad_options_from_call_request(&request)?;
     let timeout_policy = voice_call_timeout_policy(&request)?;
-    let (pipeline, vad_backend) = build_voice_call_pipeline()?;
+    let (pipeline, vad_backend) = build_voice_call_pipeline().await?;
     let pipeline_capabilities = pipeline.capabilities();
     let call_id = uuid::Uuid::new_v4().to_string();
     let source_label = voice_call_source_label(&source).to_string();
@@ -920,7 +920,7 @@ pub async fn get_voice_call_context(
 }
 
 pub async fn get_tts_backends() -> ServerResult<Json<VoiceTtsBackendsResponse>> {
-    Ok(Json(tts_backends_response()?))
+    Ok(Json(tts_backends_response().await?))
 }
 
 pub async fn preview_tts(
@@ -1154,7 +1154,7 @@ async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionRe
 
     if let Some(config_path) = std::env::var_os(VOICE_REST_CONFIG_ENV).map(std::path::PathBuf::from)
     {
-        let config_text = std::fs::read_to_string(&config_path).map_err(|err| {
+        let config_text = tokio::fs::read_to_string(&config_path).await.map_err(|err| {
             ServerError::BadRequest(format!("failed to read voice config: {err}"))
         })?;
         let config = ah_voice::VoiceConfig::from_toml_str(&config_text)
@@ -1974,8 +1974,8 @@ fn route_resource_path(route: &str) -> String {
     }
 }
 
-fn tts_backends_response() -> ServerResult<VoiceTtsBackendsResponse> {
-    let (config, config_source) = load_tts_voice_config()?;
+async fn tts_backends_response() -> ServerResult<VoiceTtsBackendsResponse> {
+    let (config, config_source) = load_tts_voice_config().await?;
     let registry = VoiceBackendRegistry::tts_from_config(&config)
         .map_err(|err| ServerError::NotImplemented(err.to_string()))?;
     let mut engines = Vec::new();
@@ -2049,7 +2049,7 @@ async fn tts_preview_response(
     } else {
         text.clone()
     };
-    let (config, _) = load_tts_voice_config()?;
+    let (config, _) = load_tts_voice_config().await?;
     let registry = VoiceBackendRegistry::tts_from_config(&config)
         .map_err(|err| ServerError::NotImplemented(err.to_string()))?;
     let backend = registry.tts(backend_id).ok_or_else(|| {
@@ -2149,7 +2149,7 @@ fn default_true() -> bool {
     true
 }
 
-fn load_tts_voice_config() -> ServerResult<(ah_voice::VoiceConfig, String)> {
+async fn load_tts_voice_config() -> ServerResult<(ah_voice::VoiceConfig, String)> {
     let Some(config_path) = std::env::var_os(VOICE_REST_CONFIG_ENV).map(std::path::PathBuf::from)
     else {
         return Ok((
@@ -2157,7 +2157,8 @@ fn load_tts_voice_config() -> ServerResult<(ah_voice::VoiceConfig, String)> {
             "fixture-default".to_string(),
         ));
     };
-    let config_text = std::fs::read_to_string(&config_path)
+    let config_text = tokio::fs::read_to_string(&config_path)
+        .await
         .map_err(|err| ServerError::BadRequest(format!("failed to read voice config: {err}")))?;
     let config = ah_voice::VoiceConfig::from_toml_str(&config_text)
         .map_err(|err| ServerError::BadRequest(format!("invalid voice config: {err}")))?;
@@ -2213,7 +2214,7 @@ fn title_label(id: &str) -> String {
         .join(" ")
 }
 
-fn build_voice_call_pipeline() -> ServerResult<(
+async fn build_voice_call_pipeline() -> ServerResult<(
     BackendVoicePipeline,
     std::sync::Arc<dyn ah_voice::VadBackend>,
 )> {
@@ -2223,7 +2224,8 @@ fn build_voice_call_pipeline() -> ServerResult<(
             "persistent voice calls require {VOICE_REST_CONFIG_ENV} with configured ASR, TTS, and VAD backends"
         )));
     };
-    let config_text = std::fs::read_to_string(&config_path)
+    let config_text = tokio::fs::read_to_string(&config_path)
+        .await
         .map_err(|err| ServerError::BadRequest(format!("failed to read voice config: {err}")))?;
     let config = ah_voice::VoiceConfig::from_toml_str(&config_text)
         .map_err(|err| ServerError::BadRequest(format!("invalid voice config: {err}")))?;

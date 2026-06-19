@@ -484,14 +484,21 @@ pub async fn create_task(
                 super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
                     .await;
 
-            // Step 1b: Merge client-provided context_files with semantic results
-            if let Some(ref context_files) = request.context_files {
-                let ws_path = std::path::Path::new(&workspace_path);
-                let merged = merge_context_files(context_files, &semantic_results, ws_path)
-                    .map_err(|e| {
-                        tracing::warn!(error = %e, "context_files validation failed");
-                        ServerError::BadRequest(e)
-                    })?;
+            // Step 1b: Merge client-provided context_files with semantic results.
+            // Reading the client files is blocking fs I/O; run it on a blocking
+            // thread so the async worker is not stalled.
+            if let Some(context_files) = request.context_files.clone() {
+                let ws = workspace_path.clone();
+                let existing = semantic_results.clone();
+                let merged = tokio::task::spawn_blocking(move || {
+                    merge_context_files(&context_files, &existing, std::path::Path::new(&ws))
+                })
+                .await
+                .map_err(|e| ServerError::Internal(format!("context-file merge task failed: {e}")))?
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "context_files validation failed");
+                    ServerError::BadRequest(e)
+                })?;
                 semantic_results = merged;
             }
 
@@ -665,14 +672,21 @@ pub async fn create_task(
                 super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
                     .await;
 
-            // Step 1b: Merge client-provided context_files with semantic results
-            if let Some(ref context_files) = request.context_files {
-                let ws_path = std::path::Path::new(&workspace_path);
-                let merged = merge_context_files(context_files, &semantic_results, ws_path)
-                    .map_err(|e| {
-                        tracing::warn!(error = %e, "context_files validation failed");
-                        ServerError::BadRequest(e)
-                    })?;
+            // Step 1b: Merge client-provided context_files with semantic results.
+            // Reading the client files is blocking fs I/O; run it on a blocking
+            // thread so the async worker is not stalled.
+            if let Some(context_files) = request.context_files.clone() {
+                let ws = workspace_path.clone();
+                let existing = semantic_results.clone();
+                let merged = tokio::task::spawn_blocking(move || {
+                    merge_context_files(&context_files, &existing, std::path::Path::new(&ws))
+                })
+                .await
+                .map_err(|e| ServerError::Internal(format!("context-file merge task failed: {e}")))?
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "context_files validation failed");
+                    ServerError::BadRequest(e)
+                })?;
                 semantic_results = merged;
             }
 
@@ -1117,7 +1131,12 @@ async fn task_response_from_record(
         .await
         .map(|sessions| sessions.len() as i64)
         .unwrap_or(0);
-    task_response_from_parts(task, session_count)
+    // `task_response_from_parts` reads loop-driver metadata from the workspace
+    // via blocking fs I/O. Run it on a blocking thread so the async runtime
+    // worker is not stalled while statting/reading workspace files.
+    tokio::task::spawn_blocking(move || task_response_from_parts(task, session_count))
+        .await
+        .expect("task_response_from_parts must not panic")
 }
 
 /// Build a task response from a record and a precomputed session count.
@@ -1985,9 +2004,12 @@ pub async fn get_features(
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
 
-    // Read feature-catalog.json from the task's workspace
-    let features = if let Some(ref ws_path) = task.workspace_path {
-        read_feature_catalog(ws_path)
+    // Read feature-catalog.json from the task's workspace. The read is blocking
+    // fs I/O, so run it on a blocking thread to keep the async worker free.
+    let features = if let Some(ws_path) = task.workspace_path.clone() {
+        tokio::task::spawn_blocking(move || read_feature_catalog(&ws_path))
+            .await
+            .expect("read_feature_catalog must not panic")
     } else {
         Vec::new()
     };

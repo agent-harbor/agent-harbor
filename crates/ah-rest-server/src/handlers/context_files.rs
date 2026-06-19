@@ -77,29 +77,38 @@ async fn build_listing(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
 
     let registered = state.task_context_files.get(task_id).await.unwrap_or_default();
+    let workspace_path = task.workspace_path.clone();
 
-    // Start with registered entries by name.
-    let mut by_name: BTreeMap<String, ContextFile> = BTreeMap::new();
-    for mut file in registered {
-        file.source = ContextFileSource::Registered;
-        populate_fs_metadata(&mut file);
-        by_name.insert(file.name.clone(), file);
-    }
+    // The merge stats every entry and walks `<workspace>/.ah/` — all blocking
+    // fs I/O. Run it on a blocking thread so the async worker is not stalled.
+    let files = tokio::task::spawn_blocking(move || {
+        // Start with registered entries by name.
+        let mut by_name: BTreeMap<String, ContextFile> = BTreeMap::new();
+        for mut file in registered {
+            file.source = ContextFileSource::Registered;
+            populate_fs_metadata(&mut file);
+            by_name.insert(file.name.clone(), file);
+        }
 
-    // Auto-discover under `<workspace>/.ah/` and merge in anything not
-    // already covered by name (files of the same name registered
-    // explicitly take precedence — that's the contract).
-    if let Some(ref ws_path) = task.workspace_path {
-        for mut auto in auto_discover(ws_path) {
-            if !by_name.contains_key(&auto.name) {
-                auto.source = ContextFileSource::AutoDiscovered;
-                populate_fs_metadata(&mut auto);
-                by_name.insert(auto.name.clone(), auto);
+        // Auto-discover under `<workspace>/.ah/` and merge in anything not
+        // already covered by name (files of the same name registered
+        // explicitly take precedence — that's the contract).
+        if let Some(ref ws_path) = workspace_path {
+            for mut auto in auto_discover(ws_path) {
+                if !by_name.contains_key(&auto.name) {
+                    auto.source = ContextFileSource::AutoDiscovered;
+                    populate_fs_metadata(&mut auto);
+                    by_name.insert(auto.name.clone(), auto);
+                }
             }
         }
-    }
 
-    Ok(by_name.into_values().collect())
+        by_name.into_values().collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("context-file listing task failed: {e}")))?;
+
+    Ok(files)
 }
 
 /// Stat the file at `file.path` and populate `last_modified`, `size`,
@@ -277,13 +286,29 @@ pub async fn get_context_file(
 ) -> ServerResult<Response> {
     let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
-    let bytes = std::fs::read(&entry.path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            ServerError::NotFound(format!("context file '{}' not yet created on disk", name))
-        } else {
-            ServerError::Internal(format!("Failed to read context file: {e}"))
-        }
-    })?;
+    // Read the file and re-stat for Last-Modified on a blocking thread so the
+    // async worker is not stalled while serving the content.
+    let read_path = entry.path.clone();
+    let read_name = name.clone();
+    let (bytes, last_modified) = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&read_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ServerError::NotFound(format!(
+                    "context file '{}' not yet created on disk",
+                    read_name
+                ))
+            } else {
+                ServerError::Internal(format!("Failed to read context file: {e}"))
+            }
+        })?;
+        let last_modified = std::fs::metadata(&read_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .map(format_http_date);
+        Ok::<_, ServerError>((bytes, last_modified))
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("context-file read task failed: {e}")))??;
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -295,11 +320,9 @@ pub async fn get_context_file(
             headers.insert(header::ETAG, v);
         }
     }
-    if let Ok(meta) = std::fs::metadata(&entry.path) {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(v) = HeaderValue::from_str(&format_http_date(modified)) {
-                headers.insert(header::LAST_MODIFIED, v);
-            }
+    if let Some(modified) = last_modified {
+        if let Ok(v) = HeaderValue::from_str(&modified) {
+            headers.insert(header::LAST_MODIFIED, v);
         }
     }
 
@@ -347,29 +370,50 @@ pub async fn put_context_file(
             )));
         }
     }
-    if let Some(if_unmod) = headers.get(header::IF_UNMODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
-        if let Ok(parsed) = httpdate::parse_http_date(if_unmod) {
-            if let Ok(meta) = std::fs::metadata(&entry.path) {
+    // Parse the optional If-Unmodified-Since precondition; the actual stat is
+    // performed inside the blocking section below.
+    let if_unmodified_since = headers
+        .get(header::IF_UNMODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            httpdate::parse_http_date(raw).ok().map(|parsed| (raw.to_string(), parsed))
+        });
+
+    // Enforce the precondition (a stat), write atomically, and re-stat for the
+    // response — all blocking fs I/O — on a blocking thread.
+    let write_path = entry.path.clone();
+    let write_name = name.clone();
+    let body_bytes = body.into_bytes();
+    let (new_etag, new_modified, new_size) = tokio::task::spawn_blocking(move || {
+        if let Some((raw, parsed)) = if_unmodified_since {
+            if let Ok(meta) = std::fs::metadata(&write_path) {
                 if let Ok(modified) = meta.modified() {
                     if modified > parsed {
                         return Err(ServerError::PreconditionFailed(format!(
                             "context file modified after If-Unmodified-Since: {}",
-                            if_unmod
+                            raw
                         )));
                     }
                 }
             }
         }
-    }
 
-    write_atomic(&entry.path, body.as_bytes()).map_err(|e| {
-        ServerError::Internal(format!("Failed to write context file '{}': {}", name, e))
-    })?;
+        write_atomic(&write_path, &body_bytes).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to write context file '{}': {}",
+                write_name, e
+            ))
+        })?;
 
-    // Re-stat to produce a fresh ETag for the response.
-    let new_meta = std::fs::metadata(&entry.path).ok();
-    let new_etag = new_meta.as_ref().map(|m| compute_etag(&entry.path, m)).unwrap_or_default();
-    let new_modified = new_meta.as_ref().and_then(|m| m.modified().ok()).map(format_http_date);
+        // Re-stat to produce a fresh ETag for the response.
+        let new_meta = std::fs::metadata(&write_path).ok();
+        let new_etag = new_meta.as_ref().map(|m| compute_etag(&write_path, m)).unwrap_or_default();
+        let new_modified = new_meta.as_ref().and_then(|m| m.modified().ok()).map(format_http_date);
+        let new_size = new_meta.map(|m| m.len()).unwrap_or(0);
+        Ok::<_, ServerError>((new_etag, new_modified, new_size))
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("context-file write task failed: {e}")))??;
 
     let mut resp_headers = HeaderMap::new();
     if !new_etag.is_empty() {
@@ -389,7 +433,7 @@ pub async fn put_context_file(
 
     let body = serde_json::json!({
         "name": entry.name,
-        "size": new_meta.map(|m| m.len()).unwrap_or(0),
+        "size": new_size,
         "etag": new_etag,
     });
 
@@ -417,37 +461,51 @@ pub async fn append_context_file(
         )));
     }
 
+    // Create the parent directory, append, and re-stat — all blocking fs I/O —
+    // on a blocking thread so the async worker is not stalled.
     let path: PathBuf = entry.path.clone().into();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+    let etag_path = entry.path.clone();
+    let append_name = name.clone();
+    let text = req.text.clone();
+    let appended_bytes = req.text.len();
+    let (size, etag) = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ServerError::Internal(format!(
+                        "Failed to create parent directory for '{}': {}",
+                        append_name, e
+                    ))
+                })?;
+            }
+        }
+
+        use std::io::Write as _;
+        let mut f =
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| {
                 ServerError::Internal(format!(
-                    "Failed to create parent directory for '{}': {}",
-                    name, e
+                    "Failed to open '{}' for append: {}",
+                    path.display(),
+                    e
                 ))
             })?;
-        }
-    }
+        f.write_all(text.as_bytes()).map_err(|e| {
+            ServerError::Internal(format!("Failed to append to '{}': {}", path.display(), e))
+        })?;
 
-    use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| {
-        ServerError::Internal(format!(
-            "Failed to open '{}' for append: {}",
-            path.display(),
-            e
-        ))
-    })?;
-    f.write_all(req.text.as_bytes()).map_err(|e| {
-        ServerError::Internal(format!("Failed to append to '{}': {}", path.display(), e))
-    })?;
+        let meta = std::fs::metadata(&path).ok();
+        let etag = meta.as_ref().map(|m| compute_etag(&etag_path, m)).unwrap_or_default();
+        let size = meta.map(|m| m.len()).unwrap_or(0);
+        Ok::<_, ServerError>((size, etag))
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("context-file append task failed: {e}")))??;
 
-    let meta = std::fs::metadata(&path).ok();
-    let etag = meta.as_ref().map(|m| compute_etag(&entry.path, m)).unwrap_or_default();
     let body = serde_json::json!({
         "name": entry.name,
-        "size": meta.map(|m| m.len()).unwrap_or(0),
+        "size": size,
         "etag": etag,
-        "appendedBytes": req.text.len(),
+        "appendedBytes": appended_bytes,
     });
     Ok((StatusCode::OK, Json(body)).into_response())
 }

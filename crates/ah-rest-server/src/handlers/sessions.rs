@@ -1381,8 +1381,23 @@ pub async fn list_sessions(
     // mode, also surface daemon-recorded foreground sessions that only have
     // durable events. This keeps direct launcher sessions inspectable while
     // preserving tenant-scoped hosted deployments.
-    let mut filtered_sessions = sessions;
-    append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut filtered_sessions);
+    // Surfacing legacy recordings walks the recordings directory and reads the
+    // durable event files (blocking fs I/O), so run it on a blocking thread to
+    // keep the async worker free.
+    let mut filtered_sessions = {
+        let state = state.clone();
+        let tenant_ctx = tenant_ctx.clone();
+        let filters = filters.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut sessions = sessions;
+            append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut sessions);
+            sessions
+        })
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("legacy recording listing task failed: {err}"))
+        })?
+    };
     filtered_sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
 
     let total = filtered_sessions.len();
@@ -2505,7 +2520,17 @@ pub async fn list_session_files(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            return list_git_worktree_session_files(&internal_session.session, query).map(Json);
+            // The git-worktree fallback runs git subprocesses and reads files
+            // (blocking I/O), so run it on a blocking thread.
+            let session = internal_session.session;
+            return tokio::task::spawn_blocking(move || {
+                list_git_worktree_session_files(&session, query)
+            })
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("git worktree listing task failed: {err}"))
+            })?
+            .map(Json);
         }
         Err(err) => return Err(err),
     };
@@ -2577,10 +2602,16 @@ pub async fn get_session_file_metadata(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            return get_git_worktree_session_file_metadata(
-                &internal_session.session,
-                &requested_path,
-            )
+            // The git-worktree fallback runs git subprocesses and reads files
+            // (blocking I/O), so run it on a blocking thread.
+            let session = internal_session.session;
+            return tokio::task::spawn_blocking(move || {
+                get_git_worktree_session_file_metadata(&session, &requested_path)
+            })
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("git worktree metadata task failed: {err}"))
+            })?
             .map(Json);
         }
         Err(err) => return Err(err),
@@ -2618,11 +2649,16 @@ pub async fn read_session_file_content(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            return read_git_worktree_session_file_content(
-                &internal_session.session,
-                &requested_path,
-                headers,
-            );
+            // The git-worktree fallback runs git subprocesses and reads files
+            // (blocking I/O), so run it on a blocking thread.
+            let session = internal_session.session;
+            return tokio::task::spawn_blocking(move || {
+                read_git_worktree_session_file_content(&session, &requested_path, headers)
+            })
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("git worktree read task failed: {err}"))
+            })?;
         }
         Err(err) => return Err(err),
     };
@@ -2662,11 +2698,14 @@ pub async fn get_session_file_diff(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            return get_git_worktree_session_file_diff(
-                &internal_session.session,
-                &requested_path,
-                query,
-            )
+            // The git-worktree fallback runs git subprocesses and reads files
+            // (blocking I/O), so run it on a blocking thread.
+            let session = internal_session.session;
+            return tokio::task::spawn_blocking(move || {
+                get_git_worktree_session_file_diff(&session, &requested_path, query)
+            })
+            .await
+            .map_err(|err| ServerError::Internal(format!("git worktree diff task failed: {err}")))?
             .map(Json);
         }
         Err(err) => return Err(err),
