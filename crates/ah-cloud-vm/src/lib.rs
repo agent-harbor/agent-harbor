@@ -81,7 +81,7 @@ pub use images::{ImageQuery, ImageRecord, resolve_image_ref};
 use std::sync::Arc;
 
 use ah_cloud_bootstrap::BootstrapPayload;
-use ah_vm::{VmCreateOptions, VmError, VmId, VmOrchestrator};
+use ah_vm::{VmCreateOptions, VmError, VmId, VmOrchestrator, VmState};
 
 // ---------------------------------------------------------------------------
 // CloudOrchestrator trait
@@ -121,6 +121,53 @@ pub struct BuildImageOutcome {
     /// `true` when the id was served from the adapter's local cache
     /// rather than freshly built/imported (idempotent re-build).
     pub cached: bool,
+}
+
+/// One resource returned by the reconciler-facing tagged
+/// [`CloudOrchestrator::list_tagged`] (the in-process equivalent of the
+/// Cloud-VM-Adapter-Protocol §3.4 `list` response item). It carries the
+/// substrate id, its provider-canonical uri, observed state, the full tag
+/// map (so the reconciler can match `ah-lease-id`/`ah-owner`, invariant
+/// I2), and the optional `session_group_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaggedResource {
+    /// Adapter-level id (the value `create_vm_with_bootstrap` returned).
+    pub vm_id: String,
+    /// Provider-canonical id/ARN/self-link, when the adapter exposes it.
+    pub cloud_resource_uri: Option<String>,
+    /// Observed lifecycle state.
+    pub state: VmState,
+    /// The full tag/label map the resource carries (the reconciler matches
+    /// `ah-lease-id` + `ah-owner` here).
+    pub tags: std::collections::BTreeMap<String, String>,
+    /// Batch/fleet grouping (adapter `session_group_id`), when set.
+    pub session_group_id: Option<String>,
+}
+
+/// The durable-lease OWNER tag key (`ah-owner`), stamped by M2 and used as the
+/// primary [`CloudOrchestrator::list_tagged`] inventory filter. Mirrors
+/// `ah_local_db::AH_OWNER_TAG`; defined here so the cloud adapters don't take a
+/// dependency on `ah-local-db` just for the constant.
+pub const LEASE_OWNER_KEY: &str = "ah-owner";
+
+/// The durable-lease id tag key (`ah-lease-id`), stamped by M2 so the
+/// reconciler can match a discovered resource back to its lease (invariant I2).
+/// Mirrors `ah_local_db::AH_LEASE_TAG`.
+pub const LEASE_ID_KEY: &str = "ah-lease-id";
+
+/// The durable-lease OWNER tag key (`ah-owner`). Helper accessor used by the
+/// adapters' `list_tagged` implementations.
+pub fn lease_owner_key() -> &'static str {
+    LEASE_OWNER_KEY
+}
+
+/// AND-combined filter for [`CloudOrchestrator::list_tagged`] — the
+/// reconciler passes `ah-owner=<deployment-id>` to enumerate everything one
+/// AH deployment owns (§3 "inventory once per provider account/region").
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    /// AND-combined tag predicates the returned resources must all match.
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 /// Cloud-specific extension to [`VmOrchestrator`].
@@ -177,6 +224,31 @@ pub trait CloudOrchestrator: VmOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError>;
+
+    /// Reconciler-facing tagged inventory (`specs/Public/Durable-Execution-State-and-HA.md`
+    /// §3; the in-process equivalent of the Cloud-VM-Adapter-Protocol §3.4
+    /// `list`). Enumerate every resource visible to the adapter's auth that
+    /// matches ALL of `filter.tags` (AND-combined), returning each with its
+    /// full tag map so the reconciler can match `ah-lease-id`/`ah-owner`
+    /// (invariant I2) and diff discovered resources against
+    /// `instance_leases`.
+    ///
+    /// The reconciler runs this **once per `(provider, account, region)`**
+    /// filtered by `ah-owner=<deployment-id>`, NOT per lease, to avoid
+    /// provider rate limits.
+    ///
+    /// Default: [`VmError::StateUnknown`] — an adapter that has not wired its
+    /// native tagged list signals "state unknown — reconcile via `list` on
+    /// the next opportunity" (protocol exit `47`), and the reconciler
+    /// **defers destructive action** for that orchestrator rather than
+    /// treating an empty result as "everything is gone". Real adapters
+    /// override this with their provider's tag/label-filtered list.
+    fn list_tagged(&self, _filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        Err(VmError::StateUnknown(format!(
+            "{} adapter has no tagged-list inventory wired; reconcile deferred",
+            self.cloud_id()
+        )))
+    }
 
     /// List regions the credentials grant access to. Default: a
     /// single `"default"` entry.

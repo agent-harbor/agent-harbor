@@ -24,8 +24,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Configuration for the Azure VM orchestrator.
 #[derive(Debug, Clone)]
@@ -416,6 +416,89 @@ impl CloudOrchestrator for AzureVmOrchestrator {
         }
         Ok(out)
     }
+
+    /// Reconciler inventory: list every VM in the resource group and match by
+    /// the `tags` map M2 wrote verbatim. ARM's resource-group VM list
+    /// (`.../virtualMachines`) has no server-side tag predicate, so this is a
+    /// LIST-then-filter-in-process pass: every entry of `filter.tags` must be
+    /// present and equal on the VM's `tags` (AND-combined). The `ah-lease-id`/
+    /// `ah-owner` values are read straight back out of `tags` (Azure stores
+    /// them verbatim).
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let url = format!(
+            "{}/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2024-03-01",
+            self.endpoint, self.config.subscription_id, self.config.resource_group
+        );
+        let resp = self
+            .auth_req(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("azure list vms: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "azure list VMs HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(items) = body.get("value").and_then(|v| v.as_array()) {
+            for vm in items {
+                let Some(name) = vm.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(map) = vm.get("tags").and_then(|v| v.as_object()) {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str() {
+                            tags.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                let power = vm
+                    .get("properties")
+                    .and_then(|p| p.get("instanceView"))
+                    .and_then(|iv| iv.get("statuses"))
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|st| {
+                            st.get("code")
+                                .and_then(|c| c.as_str())
+                                .filter(|c| c.starts_with("PowerState/"))
+                                .map(|c| c.trim_start_matches("PowerState/").to_string())
+                        })
+                    });
+                let state = power
+                    .as_deref()
+                    .map(azure_power_to_vmstate)
+                    .unwrap_or(VmState::Starting);
+                out.push(TaggedResource {
+                    vm_id: name.to_string(),
+                    cloud_resource_uri: vm
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    state,
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map an Azure `PowerState/<x>` code to the adapter's [`VmState`].
+fn azure_power_to_vmstate(power: &str) -> VmState {
+    match power {
+        "running" => VmState::Running,
+        "stopped" | "deallocated" => VmState::Stopped,
+        "starting" => VmState::Starting,
+        _ => VmState::Starting,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +601,55 @@ mod tests {
             Some("deploy-xyz"),
             "I2: ah-owner must be on the VM tags; got: {body}"
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` lists the resource
+    /// group's VMs and filters in-process by the `ah-owner` tag, parsing the
+    /// `ah-lease-id`/`ah-owner` back out of the VM `tags` map. The other-owner
+    /// VM is dropped; only the matching VM comes back with the parsed lease.
+    #[test]
+    fn list_tagged_returns_owner_matching_with_parsed_lease() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/subscriptions/", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "value": [
+                    {
+                        "name": "vm-owned",
+                        "id": "/subscriptions/x/.../vm-owned",
+                        "tags": {
+                            "ah-vm-id": "vm-1",
+                            "ah-owner": "deploy-xyz",
+                            "ah-lease-id": "lease-abc123"
+                        },
+                        "properties": {
+                            "instanceView": {
+                                "statuses": [
+                                    {"code": "ProvisioningState/succeeded"},
+                                    {"code": "PowerState/running"}
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "name": "vm-other",
+                        "id": "/subscriptions/x/.../vm-other",
+                        "tags": {"ah-owner": "other-deploy", "ah-lease-id": "lease-zzz"}
+                    },
+                    {"name": "vm-untagged", "tags": {}}
+                ]
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only the owner-matching VM; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "vm-owned");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
     }
 
     #[test]

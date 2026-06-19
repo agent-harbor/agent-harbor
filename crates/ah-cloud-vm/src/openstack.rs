@@ -29,8 +29,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Configuration for the OpenStack orchestrator.
 #[derive(Debug, Clone)]
@@ -465,6 +465,71 @@ impl CloudOrchestrator for OpenStackOrchestrator {
         );
         Ok(id)
     }
+
+    /// Reconciler inventory: Nova `GET /servers/detail`, then filter in-process
+    /// by the server `metadata` map M2 wrote verbatim. Nova's `/servers/detail`
+    /// does accept `metadata`-key query params, but support is inconsistent
+    /// across deployments, so we list with detail and AND-match every entry of
+    /// `filter.tags` against the server `metadata` in-process. State is mapped
+    /// from the Nova `status`; DELETED/SOFT_DELETED servers are skipped.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let token = self.ensure_token()?;
+        let url = format!("{}/servers/detail", token.nova_endpoint);
+        let resp = self
+            .auth(&token.token, self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("openstack list servers: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "openstack GET /servers/detail HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(arr) = body.get("servers").and_then(|v| v.as_array()) {
+            for srv in arr {
+                let Some(id) = srv.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let nova_status = srv.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if nova_status == "DELETED" || nova_status == "SOFT_DELETED" {
+                    continue;
+                }
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(map) = srv.get("metadata").and_then(|v| v.as_object()) {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str() {
+                            tags.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                out.push(TaggedResource {
+                    vm_id: id.to_string(),
+                    cloud_resource_uri: Some(format!("{}/servers/{id}", token.nova_endpoint)),
+                    state: openstack_status_to_vmstate(nova_status),
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map a Nova server `status` to the adapter's [`VmState`].
+fn openstack_status_to_vmstate(status: &str) -> VmState {
+    match status {
+        "ACTIVE" => VmState::Running,
+        "SHUTOFF" | "STOPPED" | "SUSPENDED" => VmState::Stopped,
+        "BUILD" | "BUILDING" => VmState::Starting,
+        "ERROR" => VmState::Error,
+        _ => VmState::Starting,
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +633,51 @@ mod tests {
             Some("deploy-xyz"),
             "I2: ah-owner metadata; got: {body}"
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` lists `/servers/detail`
+    /// and filters in-process by the `ah-owner` metadata entry, parsing
+    /// `ah-lease-id`/`ah-owner` back out of the server `metadata`. The
+    /// other-owner and DELETED servers are dropped.
+    #[test]
+    fn list_tagged_returns_owner_matching_with_parsed_lease() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/servers/detail", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "servers": [
+                    {
+                        "id": "uuid-owned",
+                        "status": "ACTIVE",
+                        "metadata": {
+                            "ah-vm-id": "vm-1",
+                            "ah-owner": "deploy-xyz",
+                            "ah-lease-id": "lease-abc123"
+                        }
+                    },
+                    {
+                        "id": "uuid-other",
+                        "status": "ACTIVE",
+                        "metadata": {"ah-owner": "other-deploy", "ah-lease-id": "lease-z"}
+                    },
+                    {
+                        "id": "uuid-gone",
+                        "status": "DELETED",
+                        "metadata": {"ah-owner": "deploy-xyz"}
+                    }
+                ]
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "owner match, deleted dropped; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "uuid-owned");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
     }
 
     #[test]

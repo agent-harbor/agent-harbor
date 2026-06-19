@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M1
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -207,28 +207,88 @@
 
 ** M3: Reconciler / reaper (startup + periodic)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
+   The tag-based reconciler/reaper that closes the gap between each lease's
+   `desired` goal and its observed `state` (§3). It inventories ONCE per
+   `(provider, account, region)` via the adapter's tagged `list` (filtered by
+   `ah-owner=<deployment-id>`), diffs against `instance_leases`, applies the
+   per-lease rules, drives the managed-executor-host stop/start lifecycle,
+   and quarantines unknown resources. The startup pass runs before the daemon
+   admits new launches; a periodic loop follows. M3 uses the M1 `LeaseStore`
+   directly (the `operations` outbox + shard epochs are M4).
+
 *** Deliverables
-    - [ ] Reconcile loop: per-orchestrator tagged `list`, diff vs leases,
-      drive `state`→`desired`; honor adapter exit `47`.
-    - [ ] Startup pass runs before admitting new launches.
-    - [ ] Orphan policy: tagged-but-unleased ⇒ adopt-or-terminate;
-      `creating` past TTL ⇒ failed; abandoned `running` ⇒ reap.
-    - [ ] Metrics: leaked-resource count (should trend to 0), reap latency.
+    - [X] Reconcile loop: inventory-once-per-`(provider,account,region)`
+      tagged `list` (filtered by `ah-owner`), diff vs leases, drive
+      `state`→`desired`; honor adapter exit `47` ("state unknown — reconcile
+      via list": the orchestrator is deferred, no destructive action). The
+      tagged-list surface is a new `CloudOrchestrator::list_tagged(filter)`
+      returning `TaggedResource{vm_id, cloud_resource_uri, state, tags,
+      session_group_id}` (`crates/ah-cloud-vm/src/lib.rs`); the default impl
+      returns `VmError::StateUnknown` (exit 47) so an un-wired adapter is
+      deferred, never read as "all gone". Reconciler:
+      `crates/ah-cli/src/agent/reconciler.rs`.
+    - [X] Startup pass runs before admitting new launches — wired into the
+      daemon startup path BEFORE `ah_rest_server::Server::with_state` /
+      `server.run()` (`crates/ah-cli/src/daemon/runtime.rs`, the M3 block that
+      calls `reconciler::spawn_reconciler`), so it executes in production and
+      a periodic loop follows on `AH_RECONCILE_INTERVAL_SECS` (default 60s).
+    - [X] Orphan policy: `creating` lease with a matching tagged resource but
+      no live executor past the create TTL ⇒ reaped (create-then-crash);
+      `creating` past TTL with NO matching resource ⇒ `failed`; `running` with
+      no live executor within the salvage window ⇒ `desired=terminated` then
+      reap. Unknown (tagged-but-unleased) resources are quarantined (never
+      deleted on first sight): recorded durably, require ≥2 distinct inventory
+      scans + a minimum age + an operator alert, skipped while in
+      quarantine-only mode (DB-restore runbook), then deleted
+      (`crates/ah-local-db/src/quarantine.rs`,
+      `crates/ah-local-db/migrations/20260619000001_add_unknown_resource_quarantine.{up,down}.sql`).
+    - [X] managed_executor_host stop/start: a host with `desired=stopped` is
+      driven to observed `stopped` (never terminated/reaped); a later
+      `desired=running` returns it to `running`. The salvage window derives
+      from the canonical presence `reattach_window` (default 120s) and is
+      clamped `>= reattach_window` (§6) via `PresenceLiveness` over the shared
+      `ExecutorPresenceRegistry`.
+    - [X] Metrics: leaked-resource count (trends to 0) + reap latency
+      (sum/max) + failed-create / quarantine counters, exported via
+      `ReconcileMetrics::snapshot` (`crates/ah-cli/src/agent/reconciler.rs`).
+    - [X] LeaseStore query methods added for the reconciler:
+      `list_active_by_orchestrator`, `set_last_seen`, `mark_stopping`,
+      `mark_stopped`, `mark_desired_running`
+      (`crates/ah-local-db/src/instance_leases.rs`); existing M1 tests stay
+      green.
 
 *** Verification
     - test_name: reaper_terminates_orphan_after_crash
       description: simulate create-then-crash (lease `creating`, real resource tagged); reconciler finds it by tag and terminates it.
+      status: passing
+      impl: reaper_terminates_orphan_after_crash in crates/ah-cli/tests/reconciler_m3.rs
     - test_name: reaper_skips_live_session
       description: a running lease with a live executor is renewed, not reaped.
+      status: passing
+      impl: reaper_skips_live_session in crates/ah-cli/tests/reconciler_m3.rs
     - test_name: reaper_marks_failed_create_without_resource
       description: `creating` lease past TTL with no matching resource → `failed`.
+      status: passing
+      impl: reaper_marks_failed_create_without_resource in crates/ah-cli/tests/reconciler_m3.rs
     - test_name: reaper_idempotent_across_restarts
       description: running the startup pass twice yields the same terminal set (no double-delete errors).
+      status: passing
+      impl: reaper_idempotent_across_restarts in crates/ah-cli/tests/reconciler_m3.rs
     - test_name: managed_executor_host_stop_start_reconciles
       description: a managed_executor_host lease with desired=stopped is driven to observed `stopped` (not terminated/reaped); a later start returns it to `running`; the reaper never destroys a deliberately-stopped host. (Go-live gate 9.)
+      status: passing
+      impl: managed_executor_host_stop_start_reconciles in crates/ah-cli/tests/reconciler_m3.rs
+    - test_name: unknown_resource_quarantined_then_deleted_after_threshold
+      description: an ah-owned resource with no matching lease is NOT deleted on first sight; it is recorded, alerted, and deleted ONLY after >= 2 distinct inventory scans + the minimum age (§3 quarantine discipline).
+      status: passing
+      impl: unknown_resource_quarantined_then_deleted_after_threshold in crates/ah-cli/tests/reconciler_m3.rs
+    - test_name: exit_47_defers_destructive_action
+      description: an adapter reporting state-unknown (exit 47) defers destructive reconcile for that orchestrator (no reap, no delete) rather than treating an empty inventory as "everything gone".
+      status: passing
+      impl: exit_47_defers_destructive_action in crates/ah-cli/tests/reconciler_m3.rs
 
 ** M4: DB-claimed session workflows + operations outbox (fenced external effects)
    :PROPERTIES:

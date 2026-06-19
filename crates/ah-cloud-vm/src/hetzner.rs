@@ -26,7 +26,7 @@ use ah_vm::{
 use serde_json::json;
 
 use crate::carrier::{BootstrapCarrier, choose_carrier};
-use crate::{BuildImageOutcome, BuildImageRequest, CloudOrchestrator};
+use crate::{BuildImageOutcome, BuildImageRequest, CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Hetzner Cloud orchestrator.
 pub struct HetznerCloudOrchestrator {
@@ -445,6 +445,100 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
             req.name, req.source_url, req.architecture, req.name
         )))
     }
+
+    /// Reconciler inventory: `GET /servers?label_selector=ah-owner=<value>`.
+    /// Hetzner servers carry the lease tags VERBATIM in `labels` (M2), and the
+    /// servers-list endpoint supports a SERVER-SIDE `label_selector`
+    /// (AND-joined `k=v,k2=v2`). We build the selector from `filter.tags` and
+    /// read each server's `labels` map straight back out. An in-process
+    /// AND-check guards against a mock/endpoint that ignores the selector.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let url = if filter.tags.is_empty() {
+            format!("{}/servers", self.endpoint)
+        } else {
+            let selector = filter
+                .tags
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{}/servers?label_selector={}", self.endpoint, urlencode(&selector))
+        };
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("hetzner list servers: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "hetzner GET /servers HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(arr) = body.get("servers").and_then(|v| v.as_array()) {
+            for srv in arr {
+                let id = srv
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n.to_string())
+                    .or_else(|| srv.get("id").and_then(|v| v.as_str()).map(str::to_string));
+                let Some(id) = id else { continue };
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(map) = srv.get("labels").and_then(|v| v.as_object()) {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str() {
+                            tags.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                let state = srv
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(hetzner_status_to_vmstate)
+                    .unwrap_or(VmState::Starting);
+                out.push(TaggedResource {
+                    vm_id: id.clone(),
+                    cloud_resource_uri: Some(format!("{}/servers/{id}", self.endpoint)),
+                    state,
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map a Hetzner server `status` to the adapter's [`VmState`].
+fn hetzner_status_to_vmstate(status: &str) -> VmState {
+    match status {
+        "running" => VmState::Running,
+        "off" | "stopping" => VmState::Stopped,
+        "starting" | "initializing" => VmState::Starting,
+        _ => VmState::Starting,
+    }
+}
+
+/// Minimal percent-encoding for a Hetzner `label_selector` query value.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -537,6 +631,68 @@ mod tests {
             Some("deploy-xyz"),
             "I2: ah-owner label; got: {body}"
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` issues a server-side
+    /// `label_selector=ah-owner=<value>` list and parses the verbatim
+    /// `ah-lease-id`/`ah-owner` back out of each server's `labels`. Only the
+    /// owner-matching server (returned by the selector) comes back.
+    #[test]
+    fn list_tagged_returns_owner_matching_with_parsed_lease() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/servers", |req| {
+            assert!(
+                req.uri.contains("label_selector=") && req.uri.contains("ah-owner%3Ddeploy-xyz"),
+                "list must use label_selector=ah-owner=deploy-xyz; got uri: {}",
+                req.uri
+            );
+            CannedResponse::ok_json(serde_json::json!({
+                "servers": [{
+                    "id": 12345,
+                    "status": "running",
+                    "labels": {
+                        "ah-vm-id": "vm-1",
+                        "ah-owner": "deploy-xyz",
+                        "ah-lease-id": "lease-abc123"
+                    }
+                }]
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only the owner-matching server; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "12345");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+    }
+
+    /// The in-process AND filter drops a server whose owner label differs,
+    /// proving the parse+match is real.
+    #[test]
+    fn list_tagged_drops_other_owner() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/servers", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "servers": [
+                    {"id": 1, "status": "running",
+                     "labels": {"ah-owner": "deploy-xyz", "ah-lease-id": "lease-1"}},
+                    {"id": 2, "status": "running",
+                     "labels": {"ah-owner": "other", "ah-lease-id": "lease-2"}}
+                ]
+            }))
+        });
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only server 1; got: {found:?}");
+        assert_eq!(found[0].vm_id, "1");
+        assert_eq!(found[0].tags.get("ah-lease-id").map(String::as_str), Some("lease-1"));
     }
 
     #[test]

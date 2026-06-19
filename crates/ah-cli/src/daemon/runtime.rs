@@ -568,6 +568,52 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 cloud_launcher,
             );
 
+        // Durable-Execution-State-and-HA M3: run the reconciler/reaper
+        // STARTUP PASS before the REST server begins admitting new launches,
+        // then spawn the periodic loop. The startup pass re-establishes the
+        // durable lease state after a crash/restart/upgrade: it inventories
+        // each configured cloud orchestrator ONCE (filtered by
+        // `ah-owner=<deployment-id>`), diffs against `instance_leases`, reaps
+        // abandoned/orphaned resources, marks failed creates, drives managed
+        // executor host stop/start, and quarantines unknown resources. The
+        // liveness source is the SAME `ExecutorPresenceRegistry` the REST
+        // stack uses, so the salvage window (>= reattach_window) is honoured.
+        {
+            let presence = state.executor_presence.clone();
+            match ah_local_db::Database::open(
+                &format!("sqlite:{lease_db_path}"),
+                &Default::default(),
+            )
+            .await
+            {
+                Ok(db) => {
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let interval_secs = std::env::var("AH_RECONCILE_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(60);
+                    let _metrics = crate::agent::reconciler::spawn_reconciler(
+                        db.pool().clone(),
+                        deployment_id,
+                        presence,
+                        Duration::from_secs(interval_secs.max(1)),
+                    )
+                    .await;
+                    tracing::info!(
+                        interval_secs,
+                        "M3: reconciler startup pass complete; periodic reaper running"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M3: could not open the lease DB; reconciler/reaper not started"
+                    );
+                }
+            }
+        }
+
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;

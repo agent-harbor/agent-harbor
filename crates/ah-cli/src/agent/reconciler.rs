@@ -1,0 +1,858 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable-Execution-State-and-HA M3: the tag-based reconciler / reaper.
+//!
+//! A control loop that closes the gap between each instance lease's
+//! `desired` goal and its observed `state`
+//! (`specs/Public/Durable-Execution-State-and-HA.md` §3). It runs:
+//!
+//! - on **startup** (cold start, crash restart, post-upgrade), BEFORE the
+//!   server admits new launches, so the fleet's durable state is
+//!   re-established; and
+//! - on a **periodic** interval (and on adapter exit `47` "state unknown").
+//!
+//! # Inventory once per (provider, account, region)
+//!
+//! For every orchestrator the deployment uses, the reconciler runs the
+//! adapter's tagged [`CloudOrchestrator::list_tagged`] **once**, filtered by
+//! `ah-owner=<deployment-id>` — NOT per lease — so it never hammers a
+//! provider's list API. It then diffs the discovered resources (matched
+//! back to a lease by the `ah-lease-id` tag, invariant I2) against the
+//! durable [`LeaseStore`] and drives each lease toward its goal.
+//!
+//! # Per-lease rules (§3)
+//!
+//! - **lease present, resource present, session alive** → renew
+//!   `last_seen_at`; ensure `state=running`.
+//! - **lease `desired=terminated`** → delete the resource, then mark
+//!   `terminated` only once a later inventory confirms it is gone (I3).
+//! - **lease `creating` past TTL, no matching resource** → `failed`.
+//! - **lease `running`, session gone/abandoned** (no live executor within
+//!   the salvage window §6) → `desired=terminated`; reap.
+//! - **`managed_executor_host` with `desired=stopped`** → drive to observed
+//!   `stopped` (NEVER terminated/reaped); a later `desired=running` (start)
+//!   returns it to `running`.
+//!
+//! # Unknown-resource quarantine (§3)
+//!
+//! A tagged resource with our `ah-owner` tag but no matching lease is NEVER
+//! deleted on first sight (it can be a DB-restore artifact, eventual
+//! consistency, a partial tag write, an in-progress migration, or a
+//! deliberate recovery). It is recorded in the durable
+//! [`QuarantineStore`], must persist across **>= 2 successful inventory
+//! scans** AND meet a **minimum age**, must have no restore/migration
+//! marker set, and must have had an operator **alert** emitted, before the
+//! reconciler deletes it.
+//!
+//! # Salvage window / liveness
+//!
+//! "Session alive" is decided by the [`SessionLiveness`] policy. Production
+//! wraps the one canonical executor-liveness policy
+//! ([`ExecutorPresenceRegistry`]); the reconciler's `salvage_window` is
+//! constrained to be **>= `reattach_window`** (§6) so the reaper can never
+//! destroy an executor the presence subsystem still considers reattachable.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
+use ah_local_db::{
+    AH_LEASE_TAG, AH_OWNER_TAG, AnyPool, DesiredState, InstanceLease, LeaseKind, LeaseState,
+    LeaseStore, ObservedUnknown, QuarantineStore, owner_tags,
+};
+use ah_vm::{VmError, VmState};
+use async_trait::async_trait;
+use tracing::{info, warn};
+
+/// Liveness policy the reconciler consults to decide whether a `running`
+/// lease's executor is still alive (within the salvage window §6). This is
+/// the one canonical executor-liveness signal — production wraps
+/// `ExecutorPresenceRegistry`; tests provide a deterministic stub.
+#[async_trait]
+pub trait SessionLiveness: Send + Sync {
+    /// Returns `true` when the lease's session/executor is still considered
+    /// alive (reachable / re-heartbeating within the salvage window), so the
+    /// lease must be renewed rather than reaped.
+    async fn is_live(&self, lease: &InstanceLease) -> bool;
+}
+
+/// Configuration thresholds for one reconcile pass (§3 / §6).
+#[derive(Debug, Clone)]
+pub struct ReconcileConfig {
+    /// Deployment id stamped as `ah-owner` (I2); the inventory filter.
+    pub deployment_id: String,
+    /// A `creating` lease older than this with no matching resource is
+    /// marked `failed` (§3). Measured against `created_at`.
+    pub creating_ttl: Duration,
+    /// Salvage window (§6): a `running` lease whose executor re-heartbeats
+    /// within this window is NOT reaped. MUST be >= the presence
+    /// `reattach_window`; [`ReconcileConfig::new`] clamps it up.
+    pub salvage_window: Duration,
+    /// Minimum age before an unknown resource may be deleted (§3 step 2).
+    pub quarantine_min_age: Duration,
+    /// Distinct successful inventory scans an unknown resource must persist
+    /// across before deletion (§3 step 2; spec minimum is 2).
+    pub quarantine_min_scans: i64,
+    /// When set, destructive reconciliation is disabled (quarantine-only
+    /// mode) — the DB-restore runbook (§3) brings the server up like this.
+    pub quarantine_only: bool,
+}
+
+impl ReconcileConfig {
+    /// Build a config, clamping `salvage_window` up to `reattach_window`
+    /// (§6: the reaper must never destroy a still-reattachable executor).
+    pub fn new(deployment_id: impl Into<String>, reattach_window: Duration) -> Self {
+        let salvage_window = reattach_window;
+        Self {
+            deployment_id: deployment_id.into(),
+            creating_ttl: Duration::from_secs(600),
+            salvage_window,
+            quarantine_min_age: Duration::from_secs(3600),
+            quarantine_min_scans: 2,
+            quarantine_only: false,
+        }
+    }
+
+    /// Set the salvage window, clamped up to `reattach_window` so it can
+    /// never be shorter than the presence subsystem's reattach grace.
+    pub fn with_salvage_window(mut self, want: Duration, reattach_window: Duration) -> Self {
+        self.salvage_window = want.max(reattach_window);
+        self
+    }
+}
+
+/// Counters/gauges the reconciler exports via the existing metrics facility.
+/// Plain atomics + a [`ReconcileMetrics::snapshot`] read, matching the
+/// `tray_metrics` style (no external prometheus dependency in this tree).
+#[derive(Debug, Default)]
+pub struct ReconcileMetrics {
+    /// Resources discovered with our owner tag but no live, reconciled lease
+    /// (orphans + quarantined unknowns) at the end of the last pass. Trends
+    /// to 0 as the reaper cleans up.
+    leaked_resources: AtomicU64,
+    /// Total resources reaped (orphan-after-crash + abandoned `running`).
+    reaps_total: AtomicU64,
+    /// Sum of reap latencies in milliseconds (paired with `reaps_total` for
+    /// a mean; `reap_latency_max_ms` gives the tail).
+    reap_latency_ms_sum: AtomicU64,
+    /// Maximum observed reap latency in milliseconds.
+    reap_latency_max_ms: AtomicU64,
+    /// `creating` leases past TTL marked `failed`.
+    failed_creates: AtomicU64,
+    /// Unknown resources currently held in quarantine (not yet deleted).
+    quarantined: AtomicU64,
+    /// Unknown resources deleted after the quarantine threshold elapsed.
+    quarantine_deletes: AtomicU64,
+}
+
+/// Immutable view of [`ReconcileMetrics`] for export/inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileMetricsSnapshot {
+    pub leaked_resources: u64,
+    pub reaps_total: u64,
+    pub reap_latency_ms_sum: u64,
+    pub reap_latency_max_ms: u64,
+    pub failed_creates: u64,
+    pub quarantined: u64,
+    pub quarantine_deletes: u64,
+}
+
+impl ReconcileMetrics {
+    fn record_reap(&self, latency: Duration) {
+        let ms = latency.as_millis() as u64;
+        self.reaps_total.fetch_add(1, Ordering::Relaxed);
+        self.reap_latency_ms_sum.fetch_add(ms, Ordering::Relaxed);
+        self.reap_latency_max_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn set_leaked(&self, n: u64) {
+        self.leaked_resources.store(n, Ordering::Relaxed);
+    }
+    fn set_quarantined(&self, n: u64) {
+        self.quarantined.store(n, Ordering::Relaxed);
+    }
+    fn inc_failed_create(&self) {
+        self.failed_creates.fetch_add(1, Ordering::Relaxed);
+    }
+    fn inc_quarantine_delete(&self) {
+        self.quarantine_deletes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Read every counter/gauge.
+    pub fn snapshot(&self) -> ReconcileMetricsSnapshot {
+        ReconcileMetricsSnapshot {
+            leaked_resources: self.leaked_resources.load(Ordering::Relaxed),
+            reaps_total: self.reaps_total.load(Ordering::Relaxed),
+            reap_latency_ms_sum: self.reap_latency_ms_sum.load(Ordering::Relaxed),
+            reap_latency_max_ms: self.reap_latency_max_ms.load(Ordering::Relaxed),
+            failed_creates: self.failed_creates.load(Ordering::Relaxed),
+            quarantined: self.quarantined.load(Ordering::Relaxed),
+            quarantine_deletes: self.quarantine_deletes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Summary of one reconcile pass (for logs/tests).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Orchestrators whose inventory returned "state unknown" (exit `47`):
+    /// destructive action was deferred for them.
+    pub deferred_orchestrators: Vec<String>,
+    /// Leases reaped (orphan-after-crash + abandoned `running`).
+    pub reaped: Vec<String>,
+    /// Leases renewed (resource present + session live).
+    pub renewed: Vec<String>,
+    /// `creating` leases marked `failed`.
+    pub failed: Vec<String>,
+    /// Hosts driven to observed `stopped`.
+    pub stopped_hosts: Vec<String>,
+    /// Hosts (re)driven to `running` after a start.
+    pub started_hosts: Vec<String>,
+    /// Unknown resources recorded in quarantine this pass (not deleted).
+    pub quarantined: Vec<String>,
+    /// Unknown resources deleted after the quarantine threshold.
+    pub quarantine_deleted: Vec<String>,
+}
+
+/// The reconciler. One per deployment; holds the lease pool, the set of
+/// `(orchestrator, adapter)` to inventory, the liveness policy, the config,
+/// and the metrics handle.
+pub struct Reconciler {
+    pool: AnyPool,
+    orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
+    liveness: Arc<dyn SessionLiveness>,
+    config: ReconcileConfig,
+    metrics: Arc<ReconcileMetrics>,
+}
+
+impl Reconciler {
+    /// Construct a reconciler.
+    pub fn new(
+        pool: AnyPool,
+        orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
+        liveness: Arc<dyn SessionLiveness>,
+        config: ReconcileConfig,
+    ) -> Self {
+        Self {
+            pool,
+            orchestrators,
+            liveness,
+            config,
+            metrics: Arc::new(ReconcileMetrics::default()),
+        }
+    }
+
+    /// Shared metrics handle (exported via the existing metrics facility).
+    pub fn metrics(&self) -> Arc<ReconcileMetrics> {
+        self.metrics.clone()
+    }
+
+    /// The startup pass: a single reconcile run the server invokes BEFORE
+    /// admitting new launches. Identical mechanism to the periodic pass.
+    pub async fn run_startup_pass(&self) -> ReconcileReport {
+        info!("M3: running reconciler startup pass before admitting new launches");
+        self.reconcile_once().await
+    }
+
+    /// Run one full reconcile pass over every orchestrator.
+    pub async fn reconcile_once(&self) -> ReconcileReport {
+        let mut report = ReconcileReport::default();
+        // A monotonic per-pass token so the quarantine store counts this as
+        // exactly one distinct scan even across paginated/duplicate sightings.
+        let scan_id = ah_local_db::instance_leases::now_iso8601_pub();
+        let mut total_leaked: u64 = 0;
+        let mut total_quarantined: u64 = 0;
+
+        for (orchestrator_id, adapter) in &self.orchestrators {
+            // --- Inventory ONCE per (provider, account, region), filtered by
+            //     ah-owner (§3). ---
+            let filter = ListFilter {
+                tags: owner_tags(&self.config.deployment_id).into_iter().collect(),
+            };
+            let discovered = match adapter.list_tagged(&filter) {
+                Ok(v) => v,
+                Err(VmError::StateUnknown(msg)) => {
+                    // Adapter exit 47: treat as unknown, reconcile next time —
+                    // do NOT take destructive action for this orchestrator.
+                    warn!(
+                        orchestrator = %orchestrator_id,
+                        reason = %msg,
+                        "M3: inventory state unknown (exit 47); deferring destructive reconcile for this orchestrator"
+                    );
+                    report.deferred_orchestrators.push(orchestrator_id.clone());
+                    // Still surface live leases as not-yet-confirmed-leaked.
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        orchestrator = %orchestrator_id,
+                        error = %e,
+                        "M3: inventory list failed; deferring this orchestrator's reconcile"
+                    );
+                    report.deferred_orchestrators.push(orchestrator_id.clone());
+                    continue;
+                }
+            };
+
+            // Index discovered resources by their ah-lease-id tag (I2) and by
+            // vm_id, so per-lease rules are O(1) lookups. The vm_id index is the
+            // fallback for tagless providers (OVH has no instance-tag surface,
+            // so its `list_tagged` returns resources WITHOUT an `ah-lease-id`
+            // tag; those are matched to a lease by the lease's recorded `vm_id`
+            // — the OVH instance id the create returned — instead).
+            let mut by_lease: HashMap<String, &TaggedResource> = HashMap::new();
+            let mut by_vm_id: HashMap<String, &TaggedResource> = HashMap::new();
+            for r in &discovered {
+                if let Some(lid) = r.tags.get(AH_LEASE_TAG) {
+                    by_lease.insert(lid.clone(), r);
+                }
+                by_vm_id.insert(r.vm_id.clone(), r);
+            }
+
+            let store = LeaseStore::new(&self.pool);
+            let leases = match store.list_active_by_orchestrator(orchestrator_id).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(orchestrator = %orchestrator_id, error = %e, "M3: lease list failed");
+                    report.deferred_orchestrators.push(orchestrator_id.clone());
+                    continue;
+                }
+            };
+
+            let mut matched_lease_ids: Vec<String> = Vec::new();
+            // Track which discovered resources got matched to a lease (by tag or
+            // by the vm_id fallback) so the unknown-resource sweep below doesn't
+            // re-quarantine a tagless resource we already reconciled by vm_id.
+            let mut matched_vm_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for lease in &leases {
+                matched_lease_ids.push(lease.lease_id.clone());
+                // Prefer the I2 tag match; fall back to the recorded vm_id for
+                // tagless providers (OVH).
+                let resource = by_lease.get(lease.lease_id.as_str()).copied().or_else(|| {
+                    lease
+                        .vm_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                        .and_then(|id| by_vm_id.get(id).copied())
+                });
+                if let Some(r) = resource {
+                    matched_vm_ids.insert(r.vm_id.clone());
+                }
+                self.reconcile_lease(adapter, lease, resource, &mut report, &mut total_leaked)
+                    .await;
+            }
+
+            // --- Unknown resources: tagged with our owner but no matching
+            //     lease → quarantine (NEVER delete on first sight, §3). ---
+            for r in &discovered {
+                let lease_tag = r.tags.get(AH_LEASE_TAG).cloned();
+                let is_known = lease_tag
+                    .as_ref()
+                    .map(|lid| matched_lease_ids.iter().any(|m| m == lid))
+                    .unwrap_or(false)
+                    // A tagless resource (OVH) already matched to a lease by its
+                    // recorded vm_id is known too, and must not be quarantined.
+                    || matched_vm_ids.contains(&r.vm_id);
+                if is_known {
+                    continue;
+                }
+                self.handle_unknown(
+                    adapter,
+                    orchestrator_id,
+                    r,
+                    &scan_id,
+                    &mut report,
+                    &mut total_quarantined,
+                )
+                .await;
+            }
+        }
+
+        self.metrics.set_leaked(total_leaked + total_quarantined);
+        self.metrics.set_quarantined(total_quarantined);
+        info!(
+            reaped = report.reaped.len(),
+            renewed = report.renewed.len(),
+            failed = report.failed.len(),
+            stopped = report.stopped_hosts.len(),
+            started = report.started_hosts.len(),
+            quarantined = report.quarantined.len(),
+            quarantine_deleted = report.quarantine_deleted.len(),
+            deferred = report.deferred_orchestrators.len(),
+            "M3: reconcile pass complete"
+        );
+        report
+    }
+
+    /// Apply the §3 per-lease rules to a single lease given the resource (if
+    /// any) the inventory matched to it by tag.
+    async fn reconcile_lease(
+        &self,
+        adapter: &Arc<dyn CloudOrchestrator>,
+        lease: &InstanceLease,
+        resource: Option<&TaggedResource>,
+        report: &mut ReconcileReport,
+        total_leaked: &mut u64,
+    ) {
+        let store = LeaseStore::new(&self.pool);
+        let vm_id = lease.vm_id.as_deref().unwrap_or("");
+
+        // --- managed_executor_host stop/start lifecycle (§2/§3): a host is
+        //     NEVER reaped; it is driven between running and stopped. ---
+        if lease.lease_kind == LeaseKind::ManagedExecutorHost {
+            match lease.desired {
+                DesiredState::Stopped => {
+                    if let Some(r) = resource {
+                        if matches!(r.state, VmState::Stopped) {
+                            // Already stopped at the substrate → record observed stopped.
+                            if lease.state != LeaseState::Stopped
+                                && store.mark_stopped(&lease.lease_id).await.is_ok()
+                            {
+                                report.stopped_hosts.push(lease.lease_id.clone());
+                            }
+                        } else if !self.config.quarantine_only {
+                            // Issue the stop and record observed `stopping`,
+                            // then `stopped` once the substrate reports stopped.
+                            let _ = mark_stopping_if_needed(&store, lease, report).await;
+                            if stop_resource(adapter, vm_id).await
+                                && store.mark_stopped(&lease.lease_id).await.is_ok()
+                            {
+                                report.stopped_hosts.push(lease.lease_id.clone());
+                            }
+                        }
+                    }
+                    return;
+                }
+                DesiredState::Running => {
+                    // Start a stopped host back up (§3): desired=running on a
+                    // host that is stopped/stopping → bring it to running.
+                    if let Some(r) = resource {
+                        if matches!(lease.state, LeaseState::Stopped | LeaseState::Stopping)
+                            || matches!(r.state, VmState::Stopped)
+                        {
+                            if !self.config.quarantine_only
+                                && start_resource(adapter, vm_id).await
+                                && store.mark_running(&lease.lease_id, None).await.is_ok()
+                            {
+                                report.started_hosts.push(lease.lease_id.clone());
+                            }
+                            return;
+                        }
+                    }
+                    // else fall through to the generic running rules below.
+                }
+                DesiredState::Terminated => { /* fall through to terminate rules */ }
+            }
+        }
+
+        match (lease.state, lease.desired, resource) {
+            // desired=terminated → delete + confirm gone (I3).
+            (_, DesiredState::Terminated, _) => {
+                if self.config.quarantine_only {
+                    return;
+                }
+                let start = Instant::now();
+                if reap_resource(adapter, vm_id).await {
+                    if store.mark_terminated(&lease.lease_id, true).await.is_ok() {
+                        self.metrics.record_reap(start.elapsed());
+                        report.reaped.push(lease.lease_id.clone());
+                    }
+                } else {
+                    // Could not confirm gone → leave non-terminal, count as a
+                    // still-tracked-but-leaked resource for this pass.
+                    *total_leaked += 1;
+                }
+            }
+
+            // creating past TTL, no matching resource → failed (§3).
+            // (Within TTL: leave it; the next inventory may adopt it by tag.)
+            (LeaseState::Creating | LeaseState::Intended, _, None) => {
+                if self.is_past_creating_ttl(lease)
+                    && store.mark_failed(&lease.lease_id).await.is_ok()
+                {
+                    self.metrics.inc_failed_create();
+                    report.failed.push(lease.lease_id.clone());
+                }
+            }
+
+            // creating WITH a matching resource. Two sub-cases (§3):
+            //   * session alive  → the create succeeded and the executor is
+            //     reachable: ADOPT it by tag and advance to `running`.
+            //   * session dead/abandoned (no live executor) past the create
+            //     TTL → this is the create-then-CRASH orphan: the resource
+            //     came up but nothing is driving it. REAP the leaked resource.
+            (LeaseState::Creating | LeaseState::Intended, desired, Some(_)) => {
+                if desired == DesiredState::Terminated {
+                    // Teardown was requested before enrollment completed.
+                    if !self.config.quarantine_only {
+                        let start = Instant::now();
+                        if reap_resource(adapter, vm_id).await
+                            && store.mark_terminated(&lease.lease_id, true).await.is_ok()
+                        {
+                            self.metrics.record_reap(start.elapsed());
+                            report.reaped.push(lease.lease_id.clone());
+                        } else {
+                            *total_leaked += 1;
+                        }
+                    }
+                } else if self.liveness.is_live(lease).await {
+                    // Adopt the freshly-created resource.
+                    let _ =
+                        store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
+                    report.renewed.push(lease.lease_id.clone());
+                } else if self.is_past_creating_ttl(lease) && !self.config.quarantine_only {
+                    // create-then-crash orphan: reap the leaked resource.
+                    let start = Instant::now();
+                    let _ = store.mark_desired_terminated(&lease.lease_id).await;
+                    if reap_resource(adapter, vm_id).await
+                        && store.mark_terminated(&lease.lease_id, true).await.is_ok()
+                    {
+                        self.metrics.record_reap(start.elapsed());
+                        report.reaped.push(lease.lease_id.clone());
+                    } else {
+                        *total_leaked += 1;
+                    }
+                } else {
+                    // Within TTL and not yet live: leave it for the next pass
+                    // (enrollment may still complete).
+                    *total_leaked += 1;
+                }
+            }
+
+            // running with a resource → renew if alive; else reap (§3, §6).
+            (LeaseState::Running | LeaseState::Stopping | LeaseState::Stopped, _, Some(_)) => {
+                if self.liveness.is_live(lease).await {
+                    if store.set_last_seen(&lease.lease_id).await.is_ok() {
+                        let _ = store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
+                        report.renewed.push(lease.lease_id.clone());
+                    }
+                } else if !self.config.quarantine_only {
+                    // Abandoned: no live executor within the salvage window →
+                    // desired=terminated, then reap.
+                    let start = Instant::now();
+                    let _ = store.mark_desired_terminated(&lease.lease_id).await;
+                    if reap_resource(adapter, vm_id).await
+                        && store.mark_terminated(&lease.lease_id, true).await.is_ok()
+                    {
+                        self.metrics.record_reap(start.elapsed());
+                        report.reaped.push(lease.lease_id.clone());
+                    } else {
+                        *total_leaked += 1;
+                    }
+                }
+            }
+
+            // running but the resource is gone from inventory → the lease is
+            // stale; mark terminated (the resource is confirmed absent, I3).
+            (LeaseState::Running | LeaseState::Stopping | LeaseState::Stopped, _, None) => {
+                // Only when the executor is also not live — a live executor
+                // whose resource didn't show this scan (eventual consistency)
+                // must NOT be reaped within the salvage window.
+                if self.liveness.is_live(lease).await {
+                    let _ = store.set_last_seen(&lease.lease_id).await;
+                    report.renewed.push(lease.lease_id.clone());
+                } else if !self.config.quarantine_only {
+                    let start = Instant::now();
+                    let _ = store.mark_desired_terminated(&lease.lease_id).await;
+                    if store.mark_terminated(&lease.lease_id, true).await.is_ok() {
+                        self.metrics.record_reap(start.elapsed());
+                        report.reaped.push(lease.lease_id.clone());
+                    }
+                }
+            }
+
+            // draining/terminating with a resource still present → finish the
+            // delete + confirm.
+            (LeaseState::Draining | LeaseState::Terminating, _, _) => {
+                if self.config.quarantine_only {
+                    return;
+                }
+                let start = Instant::now();
+                if reap_resource(adapter, vm_id).await
+                    && store.mark_terminated(&lease.lease_id, true).await.is_ok()
+                {
+                    self.metrics.record_reap(start.elapsed());
+                    report.reaped.push(lease.lease_id.clone());
+                } else {
+                    *total_leaked += 1;
+                }
+            }
+
+            // terminal states are filtered out by list_active_by_orchestrator.
+            (LeaseState::Terminated | LeaseState::Failed, _, _) => {}
+        }
+    }
+
+    /// §3 unknown-resource quarantine discipline. Records (or re-confirms)
+    /// the resource, then deletes ONLY after the threshold (>= N distinct
+    /// scans + min-age + alerted) and never in quarantine-only mode.
+    async fn handle_unknown(
+        &self,
+        adapter: &Arc<dyn CloudOrchestrator>,
+        orchestrator_id: &str,
+        resource: &TaggedResource,
+        scan_id: &str,
+        report: &mut ReconcileReport,
+        total_quarantined: &mut u64,
+    ) {
+        let q = QuarantineStore::new(&self.pool);
+        let obs = ObservedUnknown {
+            orchestrator: orchestrator_id.to_string(),
+            vm_id: resource.vm_id.clone(),
+            owner: resource
+                .tags
+                .get(AH_OWNER_TAG)
+                .cloned()
+                .unwrap_or_else(|| self.config.deployment_id.clone()),
+            lease_id: resource.tags.get(AH_LEASE_TAG).cloned(),
+            cloud_resource_uri: resource.cloud_resource_uri.clone(),
+            session_group_id: resource.session_group_id.clone(),
+        };
+        let record = match q.record_seen(&obs, scan_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(orchestrator = %orchestrator_id, vm_id = %resource.vm_id, error = %e, "M3: quarantine record failed");
+                return;
+            }
+        };
+        if record.deleted_at.is_some() {
+            // Already deleted in a prior pass and re-appeared as eventual
+            // consistency; do not re-count or re-delete this pass.
+            return;
+        }
+
+        // §3 step 4: alert the operator before any delete.
+        if record.alerted_at.is_none() {
+            warn!(
+                orchestrator = %orchestrator_id,
+                vm_id = %resource.vm_id,
+                owner = %obs.owner,
+                lease_id = ?obs.lease_id,
+                scan_count = record.scan_count,
+                "M3 ALERT: unknown ah-owned resource quarantined (no matching lease); will delete after threshold"
+            );
+            let _ = q.mark_alerted(orchestrator_id, &resource.vm_id).await;
+        }
+
+        // §3 steps 2,3,5: delete ONLY after >= N distinct scans AND min-age,
+        // not in quarantine-only mode (the DB-restore runbook keeps that on).
+        let age = age_since(&record.first_seen_at);
+        let eligible = record.scan_count >= self.config.quarantine_min_scans
+            && age.map(|a| a >= self.config.quarantine_min_age).unwrap_or(false)
+            && !self.config.quarantine_only;
+
+        if eligible {
+            if reap_resource(adapter, &resource.vm_id).await {
+                let _ = q.mark_deleted(orchestrator_id, &resource.vm_id).await;
+                self.metrics.inc_quarantine_delete();
+                report.quarantine_deleted.push(resource.vm_id.clone());
+            } else {
+                *total_quarantined += 1;
+                report.quarantined.push(resource.vm_id.clone());
+            }
+        } else {
+            *total_quarantined += 1;
+            report.quarantined.push(resource.vm_id.clone());
+        }
+    }
+
+    fn is_past_creating_ttl(&self, lease: &InstanceLease) -> bool {
+        match age_since(&lease.created_at) {
+            Some(age) => age >= self.config.creating_ttl,
+            None => false,
+        }
+    }
+}
+
+/// Parse an ISO-8601 timestamp and return the age from now (UTC).
+fn age_since(iso: &str) -> Option<Duration> {
+    let then = chrono::DateTime::parse_from_rfc3339(iso)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.fZ")
+                .ok()
+                .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+        })?;
+    let now = chrono::Utc::now();
+    (now - then).to_std().ok()
+}
+
+/// Delete a substrate resource then CONFIRM it is gone via a fresh tagged
+/// inventory match by id (I3). Returns `true` only when the resource is
+/// confirmed absent. A `StateUnknown` from either call defers (returns
+/// `false`, no terminal). Runs the blocking adapter calls on a blocking
+/// thread.
+async fn reap_resource(adapter: &Arc<dyn CloudOrchestrator>, vm_id: &str) -> bool {
+    if vm_id.is_empty() {
+        // No substrate id to delete; the orphan (if any) is matched by tag
+        // elsewhere. Treat as "nothing live to confirm gone" → confirmed.
+        return true;
+    }
+    let adapter = adapter.clone();
+    let vm_id = vm_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        // Idempotent: a NotFound delete means it is already gone.
+        match adapter.delete_vm(&vm_id, true) {
+            Ok(()) | Err(VmError::NotFound(_)) => {}
+            Err(VmError::StateUnknown(_)) => return false,
+            Err(_) => { /* fall through to the confirming list */ }
+        }
+        // I3: confirm gone via a fresh listing rather than trusting delete.
+        match adapter.list_vms() {
+            Ok(listed) => !listed.iter().any(|v| v.id == vm_id),
+            Err(_) => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Stop a substrate resource (managed-executor-host stop). Returns `true`
+/// on success.
+async fn stop_resource(adapter: &Arc<dyn CloudOrchestrator>, vm_id: &str) -> bool {
+    if vm_id.is_empty() {
+        return false;
+    }
+    let adapter = adapter.clone();
+    let vm_id = vm_id.to_string();
+    tokio::task::spawn_blocking(move || adapter.stop_vm(&vm_id, false).is_ok())
+        .await
+        .unwrap_or(false)
+}
+
+/// Start a substrate resource (managed-executor-host start). Returns `true`
+/// on success.
+async fn start_resource(adapter: &Arc<dyn CloudOrchestrator>, vm_id: &str) -> bool {
+    if vm_id.is_empty() {
+        return false;
+    }
+    let adapter = adapter.clone();
+    let vm_id = vm_id.to_string();
+    tokio::task::spawn_blocking(move || adapter.start_vm(&vm_id).is_ok())
+        .await
+        .unwrap_or(false)
+}
+
+/// Record observed `stopping` on a host lease before the substrate confirms
+/// `stopped` (best-effort; the caller proceeds to drive `stopped`).
+async fn mark_stopping_if_needed(
+    store: &LeaseStore<'_>,
+    lease: &InstanceLease,
+    _report: &mut ReconcileReport,
+) -> bool {
+    if lease.state != LeaseState::Stopping {
+        return store.mark_stopping(&lease.lease_id).await.is_ok();
+    }
+    true
+}
+
+/// Production [`SessionLiveness`] backed by the one canonical
+/// executor-liveness policy ([`ExecutorPresenceRegistry`]). A lease's
+/// session is "alive" when its enrolled executor is present and NOT past the
+/// reattach/salvage window — i.e. the presence FSM reports `Available`,
+/// `Degraded`, or `Lost` (still within its reattach window). A `Reaped` or
+/// absent executor is dead. A lease with no `executor_id` (create never
+/// enrolled) is not live.
+pub struct PresenceLiveness {
+    registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+}
+
+impl PresenceLiveness {
+    /// Wrap the shared presence registry.
+    pub fn new(
+        registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    ) -> Arc<Self> {
+        Arc::new(Self { registry })
+    }
+}
+
+#[async_trait]
+impl SessionLiveness for PresenceLiveness {
+    async fn is_live(&self, lease: &InstanceLease) -> bool {
+        use ah_rest_server::executor_presence::ExecutorPresence;
+        let Some(executor_id) = lease.executor_id.as_deref() else {
+            return false;
+        };
+        match self.registry.snapshot(executor_id).await {
+            Some(record) => !matches!(record.state.presence, ExecutorPresence::Reaped),
+            None => false,
+        }
+    }
+}
+
+/// Build the production reconciler from the daemon environment: resolve
+/// every cloud orchestrator whose credentials are configured (the same env
+/// contract the launcher uses), wrap the shared presence registry as the
+/// liveness source, run the **startup pass synchronously** (BEFORE the
+/// caller admits new launches), and then spawn the **periodic** loop on
+/// `interval`. Returns the metrics handle so the daemon can export it.
+///
+/// Orchestrators without configured credentials are simply not inventoried;
+/// any resolved adapter that has no tagged-list wired returns `StateUnknown`
+/// (exit 47) and is deferred — never treated as "everything is gone".
+pub async fn spawn_reconciler(
+    pool: AnyPool,
+    deployment_id: String,
+    presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    interval: Duration,
+) -> Arc<ReconcileMetrics> {
+    let reattach_window = presence.cfg().reattach_window;
+    let config = ReconcileConfig::new(deployment_id, reattach_window);
+
+    let mut orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>> = HashMap::new();
+    for id in crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS {
+        match crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(id) {
+            Ok(orch) => {
+                orchestrators.insert((*id).to_string(), orch);
+            }
+            Err(e) => {
+                // Credentials for this cloud are not configured on this
+                // deployment; nothing to inventory for it.
+                tracing::debug!(orchestrator = %id, reason = %e, "M3: orchestrator not configured; skipping in reconciler");
+            }
+        }
+    }
+
+    let liveness = PresenceLiveness::new(presence) as Arc<dyn SessionLiveness>;
+    let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
+    let metrics = reconciler.metrics();
+
+    // --- Startup pass: runs BEFORE the daemon admits new launches. ---
+    let _ = reconciler.run_startup_pass().await;
+
+    // --- Periodic pass. ---
+    let periodic = reconciler.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate first tick (the startup pass already ran).
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let _ = periodic.reconcile_once().await;
+        }
+    });
+
+    metrics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `age_since` parses the schema's ISO-8601 millisecond timestamps and
+    /// returns a small elapsed duration for a just-minted stamp. The full
+    /// reconcile/reaper behaviour is covered by the M3 verification suite in
+    /// `crates/ah-cli/tests/reconciler_m3.rs`.
+    #[test]
+    fn age_since_parses_schema_timestamps() {
+        let now = ah_local_db::instance_leases::now_iso8601_pub();
+        let age = age_since(&now).expect("parse");
+        assert!(age < Duration::from_secs(5));
+    }
+}

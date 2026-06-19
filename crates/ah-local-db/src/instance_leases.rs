@@ -490,6 +490,103 @@ impl<'a> LeaseStore<'a> {
         Ok(())
     }
 
+    /// Move a `managed_executor_host` lease to observed `stopping` (the
+    /// reconciler issued the substrate stop; it is not yet confirmed
+    /// stopped). Rejects the transition for a `session_instance` lease (§2)
+    /// without mutating anything. Idempotent; never regresses a terminal
+    /// lease.
+    pub async fn mark_stopping(&self, lease_id: &str) -> LeaseResult<()> {
+        self.set_host_state(lease_id, "stopping").await
+    }
+
+    /// Move a `managed_executor_host` lease to observed `stopped` (the
+    /// substrate confirmed the host is stopped). The host is NOT terminated
+    /// and MUST NOT be reaped — a later `desired=running` returns it to
+    /// `running` (§2/§3). Rejects the transition for a `session_instance`
+    /// lease without mutating anything. Idempotent.
+    pub async fn mark_stopped(&self, lease_id: &str) -> LeaseResult<()> {
+        self.set_host_state(lease_id, "stopped").await
+    }
+
+    /// Shared body for [`mark_stopping`]/[`mark_stopped`]: the stop lifecycle
+    /// applies ONLY to `managed_executor_host` leases.
+    async fn set_host_state(&self, lease_id: &str, state: &str) -> LeaseResult<()> {
+        let lease = self
+            .get(lease_id)
+            .await?
+            .ok_or_else(|| LeaseError::NotFound(lease_id.to_string()))?;
+        if !lease.lease_kind.supports_stop() {
+            return Err(LeaseError::StopNotSupported {
+                lease_id: lease_id.to_string(),
+            });
+        }
+        let now = now_iso8601();
+        sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET state = ?,
+                   updated_at = ?
+             WHERE lease_id = ?
+               AND state NOT IN ('terminated', 'failed')
+            "#,
+        )
+        .bind(state)
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Set `desired=running` (start a `managed_executor_host` back up, or
+    /// (re)assert the goal for a `session_instance`). Idempotent; does not
+    /// touch the observed `state` — the reconciler drives `state→running`.
+    pub async fn mark_desired_running(&self, lease_id: &str) -> LeaseResult<()> {
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET desired = 'running',
+                   updated_at = ?
+             WHERE lease_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(LeaseError::NotFound(lease_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Renew the reconciler's "last confirmed alive" timestamp for a lease
+    /// (the resource is present and its session/executor is live, §3). Does
+    /// not change `state`/`desired`. Idempotent.
+    pub async fn set_last_seen(&self, lease_id: &str) -> LeaseResult<()> {
+        let now = now_iso8601();
+        let affected = sqlx::query(
+            r#"
+            UPDATE instance_leases
+               SET last_seen_at = ?,
+                   updated_at = ?
+             WHERE lease_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(lease_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(LeaseError::NotFound(lease_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Read a single lease by id.
     pub async fn get(&self, lease_id: &str) -> LeaseResult<Option<InstanceLease>> {
         let row = sqlx::query(SELECT_COLUMNS).bind(lease_id).fetch_optional(self.pool).await?;
@@ -497,6 +594,25 @@ impl<'a> LeaseStore<'a> {
             None => Ok(None),
             Some(row) => Ok(Some(row_to_lease(&row)?)),
         }
+    }
+
+    /// List every lease for one orchestrator that is NOT in a terminal
+    /// state (`terminated`/`failed`). This is the reconciler's working set
+    /// for a `(provider, account, region)` inventory pass: it diffs these
+    /// against the tagged `list` of live substrate resources (§3). Ordered
+    /// by `lease_id` for deterministic, restart-stable iteration.
+    pub async fn list_active_by_orchestrator(
+        &self,
+        orchestrator: &str,
+    ) -> LeaseResult<Vec<InstanceLease>> {
+        let rows = sqlx::query(&format!(
+            "{SELECT_LIST_COLUMNS} WHERE orchestrator = ? \
+             AND state NOT IN ('terminated', 'failed') ORDER BY lease_id"
+        ))
+        .bind(orchestrator)
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(row_to_lease).collect()
     }
 
     /// Count rows for a lease id (used by tests to prove idempotency — a
@@ -517,6 +633,17 @@ impl<'a> LeaseStore<'a> {
         Ok(())
     }
 }
+
+/// The full lease column list + `FROM`, without any `WHERE` clause, so it
+/// can back both the single-row [`LeaseStore::get`] and the reconciler's
+/// list queries.
+const SELECT_LIST_COLUMNS: &str = r#"
+    SELECT lease_id, tenant_id, session_id, session_group_id, orchestrator,
+           lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
+           region, team_id, shard_id, last_seen_at, attributes,
+           created_at, updated_at
+      FROM instance_leases
+"#;
 
 const SELECT_COLUMNS: &str = r#"
     SELECT lease_id, tenant_id, session_id, session_group_id, orchestrator,
@@ -572,6 +699,13 @@ fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
 /// across the schema (`strftime('%Y-%m-%dT%H:%M:%fZ','now')`).
 fn now_iso8601() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Public accessor for the shared ISO-8601 timestamp helper, used by the
+/// sibling [`crate::quarantine`] store so quarantine and lease rows carry
+/// byte-identical timestamps.
+pub fn now_iso8601_pub() -> String {
+    now_iso8601()
 }
 
 #[cfg(test)]

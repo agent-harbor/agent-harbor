@@ -25,8 +25,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// OVH Public Cloud orchestrator.
 pub struct OvhCloudOrchestrator {
@@ -324,6 +324,77 @@ impl CloudOrchestrator for OvhCloudOrchestrator {
         );
         Ok(id)
     }
+
+    /// Reconciler inventory — OVH PROVIDER-LIMITATION fallback (documented; this
+    /// is the finished behaviour, not a deferral).
+    ///
+    /// OVH Public Cloud exposes NO instance tag/label/metadata surface (see the
+    /// `create_vm_with_bootstrap` note: ovh/public-cloud-roadmap#266, still
+    /// "Planned" as of 2026), so there is no `ah-owner`/`ah-lease-id` tag to
+    /// filter on or to parse back. This method therefore lists the project's
+    /// instances (`GET /cloud/project/{serviceName}/instance`) and returns each
+    /// as a [`TaggedResource`] keyed by its OVH instance id with an EMPTY tag
+    /// map. Matching a discovered instance back to its lease is done by the
+    /// reconciler against the lease's recorded `vm_id` (the OVH instance id the
+    /// create returned) rather than by tag — the in-band lease identity in the
+    /// bootstrap `userData` is not API-discoverable.
+    ///
+    /// `filter.tags` cannot be honored on the provider side (no tag surface);
+    /// the reconciler narrows by recorded `vm_id` after the fact, so we
+    /// intentionally return the full project listing here.
+    fn list_tagged(&self, _filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let url = format!(
+            "{}/cloud/project/{}/instance",
+            self.endpoint, self.project_id
+        );
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("ovh list instances: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "ovh GET /instance HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        // OVH returns a top-level JSON array of instances.
+        let items = body.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for inst in &items {
+            let Some(id) = inst.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let ovh_status = inst.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if ovh_status == "DELETED" || ovh_status == "DELETING" {
+                continue;
+            }
+            out.push(TaggedResource {
+                vm_id: id.to_string(),
+                cloud_resource_uri: Some(format!(
+                    "{}/cloud/project/{}/instance/{id}",
+                    self.endpoint, self.project_id
+                )),
+                state: ovh_status_to_vmstate(ovh_status),
+                // No tag surface: identity is matched by recorded vm_id.
+                tags: std::collections::BTreeMap::new(),
+                session_group_id: None,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Map an OVH Public Cloud instance `status` to the adapter's [`VmState`].
+fn ovh_status_to_vmstate(status: &str) -> VmState {
+    match status {
+        "ACTIVE" => VmState::Running,
+        "SHUTOFF" | "STOPPED" | "PAUSED" => VmState::Stopped,
+        "BUILD" | "BUILDING" | "REBOOT" => VmState::Starting,
+        "ERROR" => VmState::Error,
+        _ => VmState::Starting,
+    }
 }
 
 #[cfg(test)]
@@ -433,5 +504,48 @@ mod tests {
             body.get("metadata").is_none(),
             "OVH create has no metadata field; got: {body}"
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3 — OVH documented FALLBACK.
+    ///
+    /// OVH has no instance-tag surface, so `list_tagged` cannot filter or parse
+    /// `ah-owner`/`ah-lease-id`. It instead lists the project's instances and
+    /// returns each keyed by its OVH instance id with EMPTY tags; the
+    /// reconciler matches by the lease's recorded `vm_id`. This test asserts the
+    /// listing path: every project instance is returned by id (so a lease whose
+    /// recorded vm_id is `ovh-inst-1` matches `ovh-inst-1`), DELETED instances
+    /// are dropped, and no tag is fabricated.
+    #[test]
+    fn list_tagged_lists_project_instances_matched_by_id() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/cloud/project/project-test/instance", |req| {
+            // Triple-auth still applies to the inventory call.
+            assert!(req.headers.contains_key("x-ovh-application"));
+            CannedResponse::ok_json(serde_json::json!([
+                {"id": "ovh-inst-1", "name": "ah-vm-a", "status": "ACTIVE"},
+                {"id": "ovh-inst-2", "name": "ah-vm-b", "status": "SHUTOFF"},
+                {"id": "ovh-inst-gone", "name": "ah-vm-c", "status": "DELETED"}
+            ]))
+        });
+
+        let orch = make_orch(&server.base_url);
+        // The filter carries an ah-owner the provider can't honor; OVH returns
+        // the full (non-deleted) project listing regardless.
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+
+        assert_eq!(found.len(), 2, "DELETED instance dropped; got: {found:?}");
+        let inst1 = found.iter().find(|r| r.vm_id == "ovh-inst-1").expect("ovh-inst-1");
+        assert_eq!(inst1.state, VmState::Running);
+        assert!(
+            inst1.tags.is_empty(),
+            "OVH must not fabricate tags (no tag surface); got: {:?}",
+            inst1.tags
+        );
+        let inst2 = found.iter().find(|r| r.vm_id == "ovh-inst-2").expect("ovh-inst-2");
+        assert_eq!(inst2.state, VmState::Stopped);
+        // The reconciler matches a lease with recorded vm_id == this id.
+        assert!(found.iter().all(|r| !r.tags.contains_key("ah-lease-id")));
     }
 }

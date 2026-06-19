@@ -15,6 +15,7 @@ pub mod migrations;
 pub mod models;
 pub mod pending_drafts;
 pub mod placement;
+pub mod quarantine;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod tenant;
@@ -109,6 +110,8 @@ pub use instance_leases::{
     AH_LEASE_TAG, AH_OWNER_TAG, DesiredState, InstanceLease, IntendParams, LeaseError, LeaseKind,
     LeaseResult, LeaseState, LeaseStore, lease_tags, owner_tags,
 };
+
+pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 
 /// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{

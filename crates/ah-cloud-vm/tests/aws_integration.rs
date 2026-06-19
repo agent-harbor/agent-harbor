@@ -18,10 +18,10 @@
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
-use ah_cloud_vm::CloudOrchestrator;
 use ah_cloud_vm::aws::{AwsCredentials, AwsEc2Config, AwsEc2Orchestrator};
 use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
-use ah_vm::{VmCreateOptions, VmError, VmOrchestrator};
+use ah_cloud_vm::{CloudOrchestrator, ListFilter};
+use ah_vm::{VmCreateOptions, VmError, VmOrchestrator, VmState};
 
 fn test_creds() -> AwsCredentials {
     AwsCredentials {
@@ -175,6 +175,138 @@ fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
         body.contains("TagSpecification.1.ResourceType=instance"),
         "tags must be stamped on the instance ResourceType; got: {body}"
     );
+}
+
+/// Durable-Execution-State-and-HA M3: `list_tagged` issues a
+/// `DescribeInstances` with a server-side `tag:ah-owner=<deployment>` filter
+/// and parses the `ah-lease-id`/`ah-owner` tags back out of each instance's
+/// `<tagSet>`. The mock applies the server-side filter (as real EC2 does) so
+/// only the owner-matching instance is returned; the test asserts the parsed
+/// result carries the correct lease id and that the other-owner / untagged
+/// instances do not appear.
+#[test]
+fn list_tagged_returns_only_owner_matching_with_parsed_lease() {
+    let server = MockServer::start();
+    server.route(Method::Post, "/", |req| {
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(body.contains("Action=DescribeInstances"), "got: {body}");
+        // The adapter must send the server-side owner filter.
+        assert!(
+            body.contains("tag%3Aah-owner") || body.contains("tag:ah-owner"),
+            "DescribeInstances must carry tag:ah-owner filter; got: {body}"
+        );
+        // Real EC2 applies the filter server-side: return ONLY the
+        // owner-matching instance. (The other-owner + untagged instances are
+        // modeled by their absence from the filtered response.)
+        CannedResponse::ok_xml(
+            r#"<?xml version="1.0"?>
+            <DescribeInstancesResponse>
+              <reservationSet>
+                <item>
+                  <instancesSet>
+                    <item>
+                      <instanceId>i-owned-1</instanceId>
+                      <instanceState><code>16</code><name>running</name></instanceState>
+                      <tagSet>
+                        <item><key>Name</key><value>ah-vm-a</value></item>
+                        <item><key>ah-owner</key><value>deploy-xyz</value></item>
+                        <item><key>ah-lease-id</key><value>lease-abc123</value></item>
+                      </tagSet>
+                    </item>
+                  </instancesSet>
+                </item>
+              </reservationSet>
+            </DescribeInstancesResponse>"#,
+        )
+    });
+
+    let cfg = AwsEc2Config {
+        endpoint_override: Some(server.base_url.clone()),
+        ..AwsEc2Config::default()
+    };
+    let orch = AwsEc2Orchestrator::new(test_creds(), cfg).unwrap();
+
+    let mut tags = std::collections::BTreeMap::new();
+    tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+    let filter = ListFilter { tags };
+
+    let found = orch.list_tagged(&filter).expect("list_tagged");
+    assert_eq!(found.len(), 1, "only the owner-matching instance, got: {found:?}");
+    let r = &found[0];
+    assert_eq!(r.vm_id, "i-owned-1");
+    assert_eq!(r.state, VmState::Running);
+    assert_eq!(
+        r.tags.get("ah-lease-id").map(String::as_str),
+        Some("lease-abc123"),
+        "the ah-lease-id tag must be parsed back out of the tagSet"
+    );
+    assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+}
+
+/// The XML parser must isolate each instance's tags: a second, different-owner
+/// instance present in the response (e.g. a mock that does NOT apply the
+/// server-side filter) must NOT contribute its tags to the first, and the
+/// reconciler-side owner match (done on the parsed `ah-owner` tag) selects only
+/// the right one. This guards the per-instance tag bounding directly.
+#[test]
+fn list_tagged_isolates_tags_per_instance() {
+    let server = MockServer::start();
+    server.route(Method::Post, "/", |_req| {
+        CannedResponse::ok_xml(
+            r#"<?xml version="1.0"?>
+            <DescribeInstancesResponse>
+              <reservationSet>
+                <item>
+                  <instancesSet>
+                    <item>
+                      <instanceId>i-owned-1</instanceId>
+                      <instanceState><name>running</name></instanceState>
+                      <tagSet>
+                        <item><key>ah-owner</key><value>deploy-xyz</value></item>
+                        <item><key>ah-lease-id</key><value>lease-abc123</value></item>
+                      </tagSet>
+                    </item>
+                    <item>
+                      <instanceId>i-other-2</instanceId>
+                      <instanceState><name>running</name></instanceState>
+                      <tagSet>
+                        <item><key>ah-owner</key><value>some-other-deploy</value></item>
+                        <item><key>ah-lease-id</key><value>lease-zzz999</value></item>
+                      </tagSet>
+                    </item>
+                    <item>
+                      <instanceId>i-terminated-3</instanceId>
+                      <instanceState><name>terminated</name></instanceState>
+                      <tagSet>
+                        <item><key>ah-owner</key><value>deploy-xyz</value></item>
+                      </tagSet>
+                    </item>
+                  </instancesSet>
+                </item>
+              </reservationSet>
+            </DescribeInstancesResponse>"#,
+        )
+    });
+
+    let cfg = AwsEc2Config {
+        endpoint_override: Some(server.base_url.clone()),
+        ..AwsEc2Config::default()
+    };
+    let orch = AwsEc2Orchestrator::new(test_creds(), cfg).unwrap();
+    let found = orch.list_tagged(&ListFilter::default()).expect("list_tagged");
+
+    // Terminated instance dropped; the two live ones parsed with their OWN tags.
+    assert_eq!(found.len(), 2, "terminated dropped, got: {found:?}");
+    let owned = found.iter().find(|r| r.vm_id == "i-owned-1").expect("i-owned-1");
+    assert_eq!(owned.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+    assert_eq!(owned.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+    let other = found.iter().find(|r| r.vm_id == "i-other-2").expect("i-other-2");
+    assert_eq!(
+        other.tags.get("ah-owner").map(String::as_str),
+        Some("some-other-deploy"),
+        "second instance must keep its own owner, not leak the first's"
+    );
+    assert_eq!(other.tags.get("ah-lease-id").map(String::as_str), Some("lease-zzz999"));
 }
 
 #[test]

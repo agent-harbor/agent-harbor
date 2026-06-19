@@ -26,8 +26,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// DigitalOcean orchestrator.
 pub struct DigitalOceanOrchestrator {
@@ -335,6 +335,108 @@ impl CloudOrchestrator for DigitalOceanOrchestrator {
         }
         Ok(out)
     }
+
+    /// Reconciler inventory: `GET /droplets?tag_name=<ah-owner-encoded>`.
+    /// DigitalOcean's droplet-list supports a SERVER-SIDE `tag_name` filter
+    /// that takes a single tag string. M2 encoded the durable-lease tags as
+    /// flat `key:value` strings in the droplet `tags` array (DO tags have no
+    /// separate value field), so the owner tag is `ah-owner:<deployment-id>`;
+    /// we pass exactly that as `tag_name`. Each returned droplet's `tags`
+    /// array is parsed back into a key→value map by splitting on the FIRST
+    /// `:` (so a value that itself contains `:` is preserved), reversing the
+    /// M2 encoding. If `filter.tags` carries no `ah-owner` we list unfiltered
+    /// and post-filter in-process against every requested tag.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let owner = filter.tags.get(crate::lease_owner_key());
+        let url = match owner {
+            Some(v) => format!(
+                "{}/droplets?tag_name={}",
+                self.endpoint,
+                urlencode(&format!("{}:{}", crate::lease_owner_key(), v))
+            ),
+            None => format!("{}/droplets", self.endpoint),
+        };
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("do list droplets: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "do GET /droplets HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(arr) = body.get("droplets").and_then(|v| v.as_array()) {
+            for d in arr {
+                let id = d
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n.to_string())
+                    .or_else(|| d.get("id").and_then(|v| v.as_str()).map(str::to_string));
+                let Some(id) = id else { continue };
+                // Parse the flat `key:value` tag strings back into a map.
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(ts) = d.get("tags").and_then(|v| v.as_array()) {
+                    for t in ts {
+                        if let Some(s) = t.as_str() {
+                            if let Some((k, v)) = s.split_once(':') {
+                                tags.insert(k.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                }
+                // AND-combined in-process safety net: every requested tag must
+                // match (server-side filter already narrows by owner).
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                let state = d
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(do_status_to_vmstate)
+                    .unwrap_or(VmState::Starting);
+                out.push(TaggedResource {
+                    vm_id: id.clone(),
+                    cloud_resource_uri: Some(format!("{}/droplets/{id}", self.endpoint)),
+                    state,
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map a DigitalOcean droplet `status` to the adapter's [`VmState`].
+fn do_status_to_vmstate(status: &str) -> VmState {
+    match status {
+        "active" => VmState::Running,
+        "off" => VmState::Stopped,
+        "new" => VmState::Starting,
+        _ => VmState::Starting,
+    }
+}
+
+/// Minimal percent-encoding for a query-string value (DO `tag_name` may
+/// contain `:`). Encodes everything outside the unreserved set.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -379,6 +481,73 @@ mod tests {
         assert_eq!(body["region"], "nyc3");
         assert_eq!(body["size"], "s-4vcpu-8gb");
         assert!(body["user_data"].as_str().unwrap().starts_with("#cloud-config"));
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` filters droplets by the
+    /// `ah-owner:<deployment>` tag (server-side `tag_name`) and parses the flat
+    /// `key:value` droplet tags back into a map. Only the owner-matching droplet
+    /// is returned, with its `ah-lease-id` recovered.
+    #[test]
+    fn list_tagged_returns_owner_matching_with_parsed_lease() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/droplets", |req| {
+            // The adapter must request the server-side owner tag filter.
+            assert!(
+                req.uri.contains("tag_name=ah-owner") && req.uri.contains("deploy-xyz"),
+                "list must filter by tag_name=ah-owner:deploy-xyz; got uri: {}",
+                req.uri
+            );
+            // Simulate server-side filtering: return ONLY the matching droplet
+            // (the other-owner droplet is excluded by the tag_name filter).
+            CannedResponse::ok_json(serde_json::json!({
+                "droplets": [{
+                    "id": 7777,
+                    "status": "active",
+                    "tags": [
+                        "ah-vm-id:vm-1",
+                        "ah-owner:deploy-xyz",
+                        "ah-lease-id:lease-abc123"
+                    ],
+                }]
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only the owner-matching droplet; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "7777");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+    }
+
+    /// The in-process AND filter drops a droplet whose owner does not match
+    /// (e.g. when the mock returns extra droplets), proving the parse+match is
+    /// real and not a trivial pass-through.
+    #[test]
+    fn list_tagged_in_process_filter_drops_other_owner() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/droplets", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "droplets": [
+                    {"id": 1, "status": "active",
+                     "tags": ["ah-owner:deploy-xyz", "ah-lease-id:lease-1"]},
+                    {"id": 2, "status": "active",
+                     "tags": ["ah-owner:other-deploy", "ah-lease-id:lease-2"]},
+                    {"id": 3, "status": "off", "tags": ["no-owner-tag"]}
+                ]
+            }))
+        });
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only droplet 1 matches owner; got: {found:?}");
+        assert_eq!(found[0].vm_id, "1");
+        assert_eq!(found[0].tags.get("ah-lease-id").map(String::as_str), Some("lease-1"));
     }
 
     #[test]

@@ -58,8 +58,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Sanitize a string for use as a Kubernetes label VALUE.
 ///
@@ -582,6 +582,115 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
         );
         Ok(vmi_name)
     }
+
+    /// Reconciler inventory. Lists the resource kind this orchestrator manages
+    /// (a `VirtualMachine` in [`KubeVirtCreateMode::VirtualMachine`], otherwise
+    /// a bare `VirtualMachineInstance`) so the reconciler's reap-by-id (which
+    /// `delete_vm` routes by the same mode) addresses the right resource. As
+    /// with the `kube-pod` adapter, M2 stamped a SANITIZED copy of the lease
+    /// tags in `metadata.labels` and the RAW value in `metadata.annotations`
+    /// under `ah.dev/<key>`. This:
+    ///
+    /// 1. issues a SERVER-SIDE `labelSelector` from the SANITIZED tags; then
+    /// 2. recovers the EXACT `ah-lease-id`/`ah-owner` from the `ah.dev/<key>`
+    ///    annotations and matches in-process against the raw `filter.tags`.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let mut selector_parts: Vec<String> = Vec::new();
+        for (k, v) in &filter.tags {
+            selector_parts.push(format!("{}={}", k, sanitize_k8s_label_value(v)));
+        }
+        let base = match self.config.create_mode {
+            KubeVirtCreateMode::Vmi => self.vmis_url(None),
+            KubeVirtCreateMode::VirtualMachine => self.virtualmachines_url(None),
+        };
+        let url = if selector_parts.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}?labelSelector={}", urlencode(&selector_parts.join(",")))
+        };
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("kubevirt list: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "kubevirt GET list HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                let meta = item.get("metadata");
+                let Some(name) = meta.and_then(|m| m.get("name")).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(ann) =
+                    meta.and_then(|m| m.get("annotations")).and_then(|v| v.as_object())
+                {
+                    for (k, v) in ann {
+                        if let Some(stripped) = k.strip_prefix("ah.dev/") {
+                            if let Some(s) = v.as_str() {
+                                tags.insert(stripped.to_string(), s.to_string());
+                            }
+                        }
+                    }
+                }
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                // KubeVirt VMI/VM phase lives in status.phase
+                // (VMI: Running/Scheduled/...) or status.printableStatus (VM).
+                let phase = item
+                    .get("status")
+                    .and_then(|s| {
+                        s.get("phase")
+                            .or_else(|| s.get("printableStatus"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                out.push(TaggedResource {
+                    vm_id: name.to_string(),
+                    cloud_resource_uri: Some(format!("{base}/{name}")),
+                    state: kubevirt_phase_to_vmstate(phase),
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map a KubeVirt VMI/VM phase to the adapter's [`VmState`].
+fn kubevirt_phase_to_vmstate(phase: &str) -> VmState {
+    match phase {
+        "Running" => VmState::Running,
+        "Stopped" | "Halted" => VmState::Stopped,
+        "Scheduling" | "Scheduled" | "Pending" | "Starting" | "Provisioning" => VmState::Starting,
+        "Failed" => VmState::Error,
+        _ => VmState::Starting,
+    }
+}
+
+/// Minimal percent-encoding for a `labelSelector` query value.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -803,6 +912,68 @@ mod tests {
             tmpl_ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()),
             Some("deploy:xyz=")
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` (VirtualMachine mode)
+    /// issues a server-side `labelSelector=ah-owner=<sanitized>` list against
+    /// the `virtualmachines` collection and recovers the EXACT
+    /// `ah-owner`/`ah-lease-id` from each VM's `ah.dev/<key>` annotations. Uses
+    /// an owner with chars the k8s label sanitizer mangles to prove the
+    /// selector is sanitized while the matched value is the raw annotation.
+    #[test]
+    fn list_tagged_vm_mode_filters_by_label_and_parses_raw_annotations() {
+        let server = MockServer::start();
+        server.route(
+            Method::Get,
+            "/apis/kubevirt.io/v1/namespaces/ah-test/virtualmachines",
+            |req| {
+                assert!(
+                    req.uri.contains("labelSelector=") && req.uri.contains("ah-owner%3Ddeploy_xyz"),
+                    "list must use a sanitized label selector; got uri: {}",
+                    req.uri
+                );
+                CannedResponse::ok_json(serde_json::json!({
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": "vm-owned",
+                                "labels": {"ah-owner": "deploy_xyz", "ah-lease-id": "lease-abc123"},
+                                "annotations": {
+                                    "ah.dev/ah-owner": "deploy:xyz=",
+                                    "ah.dev/ah-lease-id": "lease-abc123"
+                                }
+                            },
+                            "status": {"printableStatus": "Running"}
+                        },
+                        {
+                            "metadata": {
+                                "name": "vm-other",
+                                "annotations": {
+                                    "ah.dev/ah-owner": "other",
+                                    "ah.dev/ah-lease-id": "lease-z"
+                                }
+                            },
+                            "status": {"printableStatus": "Running"}
+                        }
+                    ]
+                }))
+            },
+        );
+
+        let orch = make_vm_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy:xyz=".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only the owner-matching VM; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "vm-owned");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy:xyz="),
+            "raw owner must come from the ah.dev annotation"
+        );
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
     }
 
     #[test]

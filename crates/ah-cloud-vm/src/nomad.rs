@@ -26,8 +26,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::choose_carrier;
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Configuration for the Nomad orchestrator.
 #[derive(Debug, Clone)]
@@ -368,6 +368,74 @@ impl CloudOrchestrator for NomadOrchestrator {
         );
         Ok(name)
     }
+
+    /// Reconciler inventory: `GET /v1/jobs?meta=true` then filter in-process by
+    /// the job `Meta` map. M2 stamped the lease tags VERBATIM into the job's
+    /// `Meta` (a free-form string→string map). Nomad's job-list endpoint has no
+    /// server-side meta predicate, so this lists jobs (requesting `meta=true`
+    /// so the stubs include `Meta`) and AND-matches every entry of
+    /// `filter.tags` against `Job.Meta`. Dead/garbage-collected jobs are
+    /// skipped so confirm-gone (I3) sees them absent.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let url = format!("{}?meta=true", self.jobs_url(None));
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("nomad list jobs: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "nomad GET /v1/jobs HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let jobs = body.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for job in &jobs {
+            let id = job
+                .get("ID")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let job_status = job.get("Status").and_then(|v| v.as_str()).unwrap_or("");
+            if job_status == "dead" {
+                continue;
+            }
+            let mut tags = std::collections::BTreeMap::new();
+            if let Some(map) = job.get("Meta").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        tags.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                continue;
+            }
+            out.push(TaggedResource {
+                vm_id: id.clone(),
+                cloud_resource_uri: Some(self.job_url(&id)),
+                state: nomad_status_to_vmstate(job_status),
+                tags,
+                session_group_id: None,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Map a Nomad job `Status` to the adapter's [`VmState`].
+fn nomad_status_to_vmstate(status: &str) -> VmState {
+    match status {
+        "running" => VmState::Running,
+        "dead" => VmState::Stopped,
+        "pending" => VmState::Starting,
+        _ => VmState::Starting,
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +539,49 @@ mod tests {
             Some("deploy-xyz"),
             "I2: ah-owner must be in Job.Meta; got: {body}"
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` lists jobs and filters
+    /// in-process by the `ah-owner` Meta entry, parsing `ah-lease-id`/`ah-owner`
+    /// back out of `Job.Meta`. The other-owner and `dead` jobs are dropped.
+    #[test]
+    fn list_tagged_returns_owner_matching_with_parsed_lease() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/v1/jobs", |req| {
+            assert!(req.uri.contains("meta=true"), "list must request meta=true; got: {}", req.uri);
+            CannedResponse::ok_json(serde_json::json!([
+                {
+                    "ID": "ah-vm-owned",
+                    "Status": "running",
+                    "Meta": {
+                        "ah-vm-id": "vm-1",
+                        "ah-owner": "deploy-xyz",
+                        "ah-lease-id": "lease-abc123"
+                    }
+                },
+                {
+                    "ID": "ah-vm-other",
+                    "Status": "running",
+                    "Meta": {"ah-owner": "other-deploy", "ah-lease-id": "lease-z"}
+                },
+                {
+                    "ID": "ah-vm-dead",
+                    "Status": "dead",
+                    "Meta": {"ah-owner": "deploy-xyz"}
+                }
+            ]))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "owner match, dead dropped; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "ah-vm-owned");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
     }
 
     #[test]

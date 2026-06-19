@@ -96,6 +96,10 @@ fn map_vm_error(err: VmError, op: &str) -> AdapterError {
         VmError::SshFailed(_) => (ErrorCode::Transient, false),
         VmError::Timeout => (ErrorCode::Transient, false),
         VmError::Io(_) => (ErrorCode::InternalError, false),
+        // Durable-HA M3: "state unknown" (adapter exit 47) is transient and
+        // NOT permanent — the reconciler defers destructive action and retries
+        // on the next inventory rather than treating it as a terminal failure.
+        VmError::StateUnknown(_) => (ErrorCode::Transient, false),
         VmError::Other(_) => (ErrorCode::InternalError, false),
     };
     AdapterError {

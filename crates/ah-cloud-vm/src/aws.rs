@@ -53,8 +53,8 @@ use ah_vm::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 use crate::creds::{
     CloudCredentials, CredentialSource, CredentialsError, home_dir, read_ini_section,
 };
@@ -686,6 +686,123 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             }
         }
         Ok(out)
+    }
+
+    /// Reconciler inventory: `DescribeInstances` with EC2 SERVER-SIDE
+    /// `tag:<key>` filters for each entry of `filter.tags` (e.g.
+    /// `tag:ah-owner=<deployment-id>`), so only the deployment's own instances
+    /// come back. M2 stamped `ah-lease-id`/`ah-owner` verbatim onto the
+    /// RunInstances `TagSpecifications`; here we read them back verbatim out of
+    /// each instance's `<tagSet>`. Terminated instances are skipped (EC2 keeps
+    /// them visible briefly after termination) so the reconciler's confirm-gone
+    /// (I3) sees them as absent.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        // Build the server-side tag filters: Filter.N.Name=tag:<key>,
+        // Filter.N.Value.1=<value>.
+        let mut params: Vec<(String, String)> = Vec::new();
+        for (i, (k, v)) in filter.tags.iter().enumerate() {
+            let n = i + 1;
+            params.push((format!("Filter.{n}.Name"), format!("tag:{k}")));
+            params.push((format!("Filter.{n}.Value.1"), v.clone()));
+        }
+        let body = self.call_owned("DescribeInstances", params)?;
+        Ok(parse_describe_instances(&body))
+    }
+}
+
+/// Parse a `DescribeInstances` XML response into [`TaggedResource`]s.
+///
+/// Walks each `<instancesSet>` `<item>` (one per instance), extracting the
+/// `<instanceId>`, the `<instanceState><name>` (mapped to [`VmState`]), and the
+/// full `<tagSet>` key/value pairs. Terminated instances are dropped. The
+/// parser is deliberately shallow string-scanning (matching the rest of this
+/// adapter's MVP XML handling) but bounded to a single instance item at a time
+/// so tags never leak across instances.
+fn parse_describe_instances(body: &str) -> Vec<TaggedResource> {
+    let mut out = Vec::new();
+    // Each instance is an <item> inside <instancesSet>. We scan per
+    // instanceId and bound the tag/state search to the slice up to the next
+    // instanceId so one instance's tags never bleed into the next.
+    let mut ids: Vec<(usize, String)> = Vec::new();
+    let mut scan = body;
+    let mut offset = 0usize;
+    while let Some(start) = scan.find("<instanceId>") {
+        let after = &scan[start + "<instanceId>".len()..];
+        if let Some(end) = after.find("</instanceId>") {
+            let id = after[..end].to_string();
+            ids.push((offset + start, id));
+            let consumed = start + "<instanceId>".len() + end + "</instanceId>".len();
+            offset += consumed;
+            scan = &scan[consumed..];
+        } else {
+            break;
+        }
+    }
+    for (idx, (pos, id)) in ids.iter().enumerate() {
+        // Bound this instance's fields to [pos, next instance's pos).
+        let end_pos = ids.get(idx + 1).map(|(p, _)| *p).unwrap_or(body.len());
+        let slice = &body[*pos..end_pos];
+
+        // State: <instanceState>...<name>running</name>...
+        let state = extract_between(slice, "<name>", "</name>")
+            .map(|s| ec2_state_to_vmstate(&s))
+            .unwrap_or(VmState::Starting);
+        if extract_between(slice, "<name>", "</name>")
+            .map(|s| s == "terminated" || s == "shutting-down")
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        // Tags: each <item><key>K</key><value>V</value></item> inside <tagSet>.
+        let mut tags = std::collections::BTreeMap::new();
+        if let Some(tagset_start) = slice.find("<tagSet>") {
+            let tagset = extract_between(&slice[tagset_start..], "<tagSet>", "</tagSet>")
+                .unwrap_or_default();
+            let mut tcur = tagset.as_str();
+            while let Some(ks) = tcur.find("<key>") {
+                let krest = &tcur[ks..];
+                let key = match extract_between(krest, "<key>", "</key>") {
+                    Some(k) => k,
+                    None => break,
+                };
+                let value = extract_between(krest, "<value>", "</value>").unwrap_or_default();
+                tags.insert(key, value);
+                // advance past this value to avoid re-matching
+                if let Some(vend) = krest.find("</value>") {
+                    tcur = &krest[vend + "</value>".len()..];
+                } else {
+                    break;
+                }
+            }
+        }
+
+        out.push(TaggedResource {
+            vm_id: id.clone(),
+            cloud_resource_uri: Some(id.clone()),
+            state,
+            tags,
+            session_group_id: None,
+        });
+    }
+    out
+}
+
+/// Extract the text between the first `open` and the following `close` marker.
+fn extract_between(s: &str, open: &str, close: &str) -> Option<String> {
+    let start = s.find(open)? + open.len();
+    let rest = &s[start..];
+    let end = rest.find(close)?;
+    Some(rest[..end].to_string())
+}
+
+/// Map an EC2 instance-state name to the adapter's [`VmState`].
+fn ec2_state_to_vmstate(name: &str) -> VmState {
+    match name {
+        "running" => VmState::Running,
+        "stopped" | "stopping" => VmState::Stopped,
+        "pending" => VmState::Starting,
+        _ => VmState::Starting,
     }
 }
 

@@ -32,8 +32,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Sanitize a string for use as a GCP Compute label key or value.
 ///
@@ -461,6 +461,115 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
         }
         Ok(out)
     }
+
+    /// Reconciler inventory. M2 stamped the lease tags on TWO surfaces: a
+    /// SANITIZED copy in instance `labels` (charset-restricted) and the RAW
+    /// verbatim value in instance `metadata` items. This `list_tagged`:
+    ///
+    /// 1. issues a SERVER-SIDE `filter=labels.<key>=<sanitized-value>` list
+    ///    (reproducing the M2 sanitizer so the query matches the stored label),
+    ///    which narrows the candidate set with one API call; then
+    /// 2. recovers the EXACT, unsanitized `ah-lease-id`/`ah-owner` values from
+    ///    each instance's `metadata.items` (the authoritative copy) and matches
+    ///    in-process against the raw `filter.tags` so a label-collision after
+    ///    sanitization can never produce a false match.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        // 1. Build the server-side label filter from the SANITIZED tags.
+        let mut clauses: Vec<String> = Vec::new();
+        for (k, v) in &filter.tags {
+            clauses.push(format!(
+                "labels.{}={}",
+                sanitize_gcp_label(k),
+                sanitize_gcp_label(v)
+            ));
+        }
+        let url = if clauses.is_empty() {
+            self.instances_url("")
+        } else {
+            // GCE list filter AND-joins space-separated clauses.
+            format!("{}?filter={}", self.instances_url(""), urlencode(&clauses.join(" ")))
+        };
+        let body = self.get_json(&url)?;
+        let mut out = Vec::new();
+        if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
+            for inst in items {
+                let Some(name) = inst.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                // Recover the RAW lease tags from metadata.items (verbatim).
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(meta_items) = inst
+                    .get("metadata")
+                    .and_then(|m| m.get("items"))
+                    .and_then(|v| v.as_array())
+                {
+                    for item in meta_items {
+                        let key = item.get("key").and_then(|v| v.as_str());
+                        let val = item.get("value").and_then(|v| v.as_str());
+                        if let (Some(k), Some(v)) = (key, val) {
+                            // The M2 raw lease-tag metadata items are exactly the
+                            // tag keys (e.g. `ah-lease-id`, `ah-owner`); skip the
+                            // bootstrap user-data blob.
+                            if k == "user-data" {
+                                continue;
+                            }
+                            tags.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                }
+                // In-process exact match against the RAW requested tags.
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                let state = inst
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(gcp_status_to_vmstate)
+                    .unwrap_or(VmState::Starting);
+                // Address the instance by NAME: GCE lifecycle ops
+                // (`delete_vm`/`stop_vm`) target `instances/<name>`, so the
+                // reconciler's reap-by-id must use the name, not the numeric id.
+                out.push(TaggedResource {
+                    vm_id: name.to_string(),
+                    cloud_resource_uri: inst
+                        .get("selfLink")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    state,
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map a GCE instance `status` to the adapter's [`VmState`].
+fn gcp_status_to_vmstate(status: &str) -> VmState {
+    match status {
+        "RUNNING" => VmState::Running,
+        "TERMINATED" | "STOPPED" | "STOPPING" | "SUSPENDED" => VmState::Stopped,
+        "PROVISIONING" | "STAGING" => VmState::Starting,
+        _ => VmState::Starting,
+    }
+}
+
+/// Minimal percent-encoding for a GCE list `filter` query value.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -603,6 +712,96 @@ mod tests {
             .find(|i| i["key"] == "ah-lease-id")
             .and_then(|i| i["value"].as_str());
         assert_eq!(raw_lease, Some("lease-abc123"), "got: {body}");
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` issues a server-side
+    /// `filter=labels.ah-owner=<sanitized>` list and then recovers the EXACT
+    /// `ah-owner`/`ah-lease-id` from each instance's `metadata.items` (the raw
+    /// copy). Uses an owner value with chars the GCP label sanitizer mangles
+    /// (`Deploy:XYZ`) to prove the filter is sanitized while the matched value
+    /// is the raw metadata value. The other-owner instance is dropped.
+    #[test]
+    fn list_tagged_filters_by_label_and_parses_raw_metadata() {
+        let server = MockServer::start();
+        server.route(
+            Method::Get,
+            "/projects/ah-test/zones/us-central1-a/instances",
+            |req| {
+                // The server-side label filter must use the SANITIZED owner
+                // (lowercase, colon -> `_`): `labels.ah-owner=deploy_xyz`.
+                assert!(
+                    req.uri.contains("filter=") && req.uri.contains("labels.ah-owner%3Ddeploy_xyz"),
+                    "list must filter by sanitized label; got uri: {}",
+                    req.uri
+                );
+                CannedResponse::ok_json(serde_json::json!({
+                    "items": [
+                        {
+                            "name": "gcp-owned",
+                            "id": "555",
+                            "status": "RUNNING",
+                            "selfLink": "https://.../instances/gcp-owned",
+                            "labels": {"ah-owner": "deploy_xyz", "ah-lease-id": "lease-abc123"},
+                            "metadata": {"items": [
+                                {"key": "user-data", "value": "#cloud-config\n"},
+                                {"key": "ah-owner", "value": "Deploy:XYZ"},
+                                {"key": "ah-lease-id", "value": "lease-abc123"}
+                            ]}
+                        }
+                    ]
+                }))
+            },
+        );
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        // The reconciler filters by the RAW owner value.
+        tags.insert("ah-owner".to_string(), "Deploy:XYZ".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only the owner-matching instance; got: {found:?}");
+        let r = &found[0];
+        // vm_id is the instance NAME (lifecycle ops address by name).
+        assert_eq!(r.vm_id, "gcp-owned");
+        assert_eq!(r.state, VmState::Running);
+        // The RAW (unsanitized) values are recovered from metadata.
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("Deploy:XYZ"),
+            "raw owner must be recovered from metadata, not the sanitized label"
+        );
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+    }
+
+    /// When the mock returns a non-matching instance too, the in-process exact
+    /// match on the RAW metadata drops it — proving the match is real.
+    #[test]
+    fn list_tagged_drops_non_matching_raw_owner() {
+        let server = MockServer::start();
+        server.route(
+            Method::Get,
+            "/projects/ah-test/zones/us-central1-a/instances",
+            |_| {
+                CannedResponse::ok_json(serde_json::json!({
+                    "items": [
+                        {"name": "a", "id": "1", "status": "RUNNING",
+                         "metadata": {"items": [
+                             {"key": "ah-owner", "value": "Deploy:XYZ"},
+                             {"key": "ah-lease-id", "value": "lease-1"}]}},
+                        {"name": "b", "id": "2", "status": "RUNNING",
+                         "metadata": {"items": [
+                             {"key": "ah-owner", "value": "other"},
+                             {"key": "ah-lease-id", "value": "lease-2"}]}}
+                    ]
+                }))
+            },
+        );
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "Deploy:XYZ".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "only instance a matches; got: {found:?}");
+        assert_eq!(found[0].vm_id, "a");
+        assert_eq!(found[0].tags.get("ah-lease-id").map(String::as_str), Some("lease-1"));
     }
 
     #[test]

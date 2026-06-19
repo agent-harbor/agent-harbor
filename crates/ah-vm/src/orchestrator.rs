@@ -308,6 +308,15 @@ pub enum VmError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The substrate adapter could not determine the operation's outcome
+    /// and the daemon must treat the state as **unknown** and reconcile via
+    /// the tagged `list` on the next opportunity. This mirrors the
+    /// Cloud-VM-Adapter-Protocol exit code `47` ("state unknown — reconcile
+    /// via `list`"): a reconciler that sees this from a per-lease probe does
+    /// NOT take a destructive action; it defers to the next inventory pass.
+    #[error("state unknown — reconcile via list: {0}")]
+    StateUnknown(String),
+
     /// A catch-all for errors that don't fit other variants.
     #[error("other: {0}")]
     Other(String),

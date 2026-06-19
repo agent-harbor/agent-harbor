@@ -34,8 +34,8 @@ use ah_vm::{
 };
 use serde_json::json;
 
-use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// Sanitize a string for use as a Kubernetes label VALUE.
 ///
@@ -441,6 +441,115 @@ impl CloudOrchestrator for KubernetesOrchestrator {
         let _ = uid;
         Ok(pod_name)
     }
+
+    /// Reconciler inventory: `GET .../pods?labelSelector=ah-owner=<sanitized>`.
+    /// M2 stamped the lease tags on TWO surfaces — a SANITIZED copy in
+    /// `metadata.labels` and the RAW verbatim value in `metadata.annotations`
+    /// under `ah.dev/<key>`. This:
+    ///
+    /// 1. issues a SERVER-SIDE `labelSelector` built from the SANITIZED tags
+    ///    (reproducing the M2 sanitizer so the selector matches the stored
+    ///    labels) — one API call narrows the candidate set; then
+    /// 2. recovers the EXACT, unsanitized `ah-lease-id`/`ah-owner` from each
+    ///    pod's `ah.dev/<key>` annotations (the authoritative copy) and matches
+    ///    in-process against the raw `filter.tags` so a post-sanitization label
+    ///    collision can never produce a false match.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        let mut selector_parts: Vec<String> = Vec::new();
+        for (k, v) in &filter.tags {
+            selector_parts.push(format!("{}={}", k, sanitize_k8s_label_value(v)));
+        }
+        let url = if selector_parts.is_empty() {
+            self.pods_url(None)
+        } else {
+            format!(
+                "{}?labelSelector={}",
+                self.pods_url(None),
+                urlencode(&selector_parts.join(","))
+            )
+        };
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("k8s list pods: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "k8s GET pods HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value =
+            resp.json().map_err(|e| VmError::OperationFailed(format!("decode: {e}")))?;
+        let mut out = Vec::new();
+        if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
+            for pod in items {
+                let meta = pod.get("metadata");
+                let Some(name) = meta.and_then(|m| m.get("name")).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                // Recover the RAW lease tags from the ah.dev/<key> annotations.
+                let mut tags = std::collections::BTreeMap::new();
+                if let Some(ann) =
+                    meta.and_then(|m| m.get("annotations")).and_then(|v| v.as_object())
+                {
+                    for (k, v) in ann {
+                        if let Some(stripped) = k.strip_prefix("ah.dev/") {
+                            if let Some(s) = v.as_str() {
+                                tags.insert(stripped.to_string(), s.to_string());
+                            }
+                        }
+                    }
+                }
+                if !filter.tags.iter().all(|(k, v)| tags.get(k) == Some(v)) {
+                    continue;
+                }
+                let phase = pod
+                    .get("status")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if phase == "Succeeded" || phase == "Failed" {
+                    // Terminated pod: treat as gone for confirm-gone (I3).
+                    continue;
+                }
+                out.push(TaggedResource {
+                    vm_id: name.to_string(),
+                    cloud_resource_uri: Some(self.pods_url(Some(name))),
+                    state: k8s_phase_to_vmstate(phase),
+                    tags,
+                    session_group_id: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Map a Kubernetes pod `status.phase` to the adapter's [`VmState`].
+fn k8s_phase_to_vmstate(phase: &str) -> VmState {
+    match phase {
+        "Running" => VmState::Running,
+        "Pending" => VmState::Starting,
+        "Failed" => VmState::Error,
+        _ => VmState::Starting,
+    }
+}
+
+/// Minimal percent-encoding for a `labelSelector` query value.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -579,6 +688,61 @@ mod tests {
             Some("deploy:xyz="),
             "I2: ah-owner annotation must keep the raw value; got: {pod_body}"
         );
+    }
+
+    /// Durable-Execution-State-and-HA M3: `list_tagged` issues a server-side
+    /// `labelSelector=ah-owner=<sanitized>` list and recovers the EXACT
+    /// `ah-owner`/`ah-lease-id` from each pod's `ah.dev/<key>` annotations (the
+    /// raw copy). Uses an owner with chars the k8s label sanitizer mangles
+    /// (`deploy:xyz=`) to prove the selector is sanitized while the matched
+    /// value is the raw annotation.
+    #[test]
+    fn list_tagged_filters_by_label_and_parses_raw_annotations() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/api/v1/namespaces/ah-test/pods", |req| {
+            assert!(
+                req.uri.contains("labelSelector=") && req.uri.contains("ah-owner%3Ddeploy_xyz"),
+                "list must use a sanitized label selector; got uri: {}",
+                req.uri
+            );
+            CannedResponse::ok_json(serde_json::json!({
+                "items": [
+                    {
+                        "metadata": {
+                            "name": "pod-owned",
+                            "labels": {"ah-owner": "deploy_xyz", "ah-lease-id": "lease-abc123"},
+                            "annotations": {
+                                "ah.dev/ah-owner": "deploy:xyz=",
+                                "ah.dev/ah-lease-id": "lease-abc123"
+                            }
+                        },
+                        "status": {"phase": "Running"}
+                    },
+                    {
+                        "metadata": {
+                            "name": "pod-done",
+                            "annotations": {"ah.dev/ah-owner": "deploy:xyz="}
+                        },
+                        "status": {"phase": "Succeeded"}
+                    }
+                ]
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-owner".to_string(), "deploy:xyz=".to_string());
+        let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
+        assert_eq!(found.len(), 1, "owner match, Succeeded dropped; got: {found:?}");
+        let r = &found[0];
+        assert_eq!(r.vm_id, "pod-owned");
+        assert_eq!(r.state, VmState::Running);
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy:xyz="),
+            "raw owner must come from the ah.dev annotation, not the sanitized label"
+        );
+        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
     }
 
     #[test]
