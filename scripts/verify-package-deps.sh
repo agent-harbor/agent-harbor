@@ -352,39 +352,54 @@ check_binary() {
 
   TOTAL_CHECKED=$((TOTAL_CHECKED + 1))
 
-  # Run ldd and capture output
-  # Note: ldd may return non-zero for static binaries, so we capture output regardless
-  local ldd_output
-  ldd_output=$(ldd "$binary" 2>&1) || true
+  # Portability is determined by what is BAKED INTO the ELF, not by `ldd`.
+  #
+  # `ldd` resolves a binary's NEEDED libraries against the *current* environment
+  # (LD_LIBRARY_PATH + the host's ld.so cache). When this check runs inside the
+  # Nix build shell — or on any NixOS host — the system libraries themselves live
+  # under /nix/store, so `ldd` reports /nix/store for *every* dynamically-linked
+  # binary, even ones that are perfectly portable (system ELF interpreter, no Nix
+  # RPATH). That produced false positives for the Electron runtime (which is the
+  # upstream prebuilt: interpreter /lib64/ld-linux-x86-64.so.2, no Nix RPATH).
+  #
+  # The env-independent test for "will this run on a stock Debian/RPM box" is:
+  #   1. the ELF interpreter is NOT under /nix/store (must be /lib64/ld-linux… or
+  #      a musl loader), and
+  #   2. DT_RPATH / DT_RUNPATH contains no /nix/store entry.
+  # NEEDED libs themselves are satisfied at runtime by the package's declared
+  # Depends on the target system, so we do not (cannot reliably) judge them here.
+  local nix_refs=""
 
-  # Check if binary is statically linked
+  # 1. ELF interpreter (executables only; .so files and scripts have none).
+  local interp
+  interp=$(patchelf --print-interpreter "$binary" 2>/dev/null || true)
+  if [[ "$interp" == /nix/store/* ]]; then
+    nix_refs+="        interpreter: ${interp}"$'\n'
+  fi
+  # No ELF interpreter ⇒ statically linked, a shared object, or a script.
   local is_static=false
-  if echo "$ldd_output" | grep -qi "statically linked\|not a dynamic executable"; then
+  if [[ -n "$interp" ]]; then
+    TOTAL_DYNAMIC=$((TOTAL_DYNAMIC + 1))
+  else
     is_static=true
     TOTAL_STATIC=$((TOTAL_STATIC + 1))
-  else
-    TOTAL_DYNAMIC=$((TOTAL_DYNAMIC + 1))
   fi
 
-  # Check for /nix/store references
-  local has_nix_deps=false
-  if echo "$ldd_output" | grep -q "/nix/store"; then
-    has_nix_deps=true
+  # 2. DT_RPATH / DT_RUNPATH must not reference /nix/store (applies to exe + .so).
+  local rpath
+  rpath=$(patchelf --print-rpath "$binary" 2>/dev/null || true)
+  if echo "$rpath" | grep -q "/nix/store"; then
+    while IFS= read -r entry; do
+      [[ "$entry" == *"/nix/store"* ]] && nix_refs+="        rpath: ${entry}"$'\n'
+    done < <(echo "$rpath" | tr ':' '\n')
+  fi
+
+  if [[ -n "$nix_refs" ]]; then
     TOTAL_FAILED=$((TOTAL_FAILED + 1))
     FAILED_BINARIES+=("$rel_path")
-
-    error "$rel_path references /nix/store:"
-    echo "$ldd_output" | grep "/nix/store" | sed 's/^/        /'
+    error "$rel_path has baked-in /nix/store references:"
+    printf '%s' "$nix_refs" >&2
     return 1
-  fi
-
-  # Check for missing libraries
-  if echo "$ldd_output" | grep -q "not found"; then
-    # Only warn about missing libraries if we're not statically linked
-    if ! $is_static; then
-      warn "$rel_path has missing library dependencies:"
-      echo "$ldd_output" | grep "not found" | sed 's/^/        /'
-    fi
   fi
 
   # If --check-static is set and binary name suggests musl, verify it's static
@@ -404,17 +419,13 @@ check_binary() {
 
   TOTAL_PASSED=$((TOTAL_PASSED + 1))
 
-  if $VERBOSE; then
-    if $is_static; then
-      success "$rel_path (statically linked)"
-    else
-      success "$rel_path"
-      echo "        Dependencies:"
-      echo "$ldd_output" | sed 's/^/          /'
-    fi
+  if $is_static; then
+    $VERBOSE && success "$rel_path (statically linked / no ELF interpreter)" || success "$rel_path (static)"
   else
-    if $is_static; then
-      success "$rel_path (static)"
+    if $VERBOSE; then
+      success "$rel_path"
+      echo "        interpreter: ${interp}"
+      [[ -n "$rpath" ]] && echo "        rpath: ${rpath}"
     else
       success "$rel_path"
     fi
