@@ -147,6 +147,15 @@ pub fn unconfigured_launcher() -> Arc<dyn VmSessionLauncher> {
 // Test stub
 // =============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubVmSessionLaunchCall {
+    pub vm_name: String,
+    pub bootstrap_jwt: String,
+    pub bootstrap_jti: String,
+    pub tenant_id: String,
+    pub project_id: Option<String>,
+}
+
 /// Test launcher that records every `launch()` invocation and registers
 /// the VM with a pre-supplied [`ExecutorPresenceRegistry`] so the
 /// handler's enrollment-await loop completes synthetically.
@@ -159,8 +168,8 @@ pub struct StubVmSessionLauncher {
     /// once `launch()` is called. The handler's await-enrollment loop
     /// polls THIS same registry (it's the live `AppState` registry).
     presence: Arc<ExecutorPresenceRegistry>,
-    /// Recorded `(vm_name, jwt_jti)` per `launch()` call.
-    pub calls: tokio::sync::Mutex<Vec<(String, String)>>,
+    /// Recorded launch details per `launch()` call.
+    pub calls: tokio::sync::Mutex<Vec<StubVmSessionLaunchCall>>,
     /// When `true`, the launcher returns `Err(...)` instead of
     /// registering — tests use this to exercise the boot-error path.
     pub fail_boot: tokio::sync::Mutex<bool>,
@@ -188,6 +197,15 @@ impl StubVmSessionLauncher {
     }
 
     pub async fn recorded_calls(&self) -> Vec<(String, String)> {
+        self.calls
+            .lock()
+            .await
+            .iter()
+            .map(|call| (call.vm_name.clone(), call.bootstrap_jti.clone()))
+            .collect()
+    }
+
+    pub async fn recorded_launch_calls(&self) -> Vec<StubVmSessionLaunchCall> {
         self.calls.lock().await.clone()
     }
 }
@@ -195,7 +213,13 @@ impl StubVmSessionLauncher {
 #[async_trait]
 impl VmSessionLauncher for StubVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        self.calls.lock().await.push((spec.vm_name.clone(), spec.bootstrap_jti.clone()));
+        self.calls.lock().await.push(StubVmSessionLaunchCall {
+            vm_name: spec.vm_name.clone(),
+            bootstrap_jwt: spec.bootstrap_jwt.clone(),
+            bootstrap_jti: spec.bootstrap_jti.clone(),
+            tenant_id: spec.tenant_id.clone(),
+            project_id: spec.project_id.clone(),
+        });
         if *self.fail_boot.lock().await {
             return Err(format!(
                 "stub launcher: forced failure for '{}'",

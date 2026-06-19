@@ -28,10 +28,14 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::fs::File;
+use std::io::Write;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_local_db::DEFAULT_TENANT_ID;
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::BootstrapTokenIssuer;
 use ah_rest_server::enrollment::{DEFAULT_SVID_TTL_SECS, EnrollmentService};
@@ -40,11 +44,60 @@ use ah_rest_server::vm_session_launcher::StubVmSessionLauncher;
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
 };
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 const TEST_ISSUER_SECRET: &[u8] = b"lr3-vm-session-launch-test-secret";
+const TEST_REST_JWT_SECRET: &str = "vm-session-launch-rest-jwt-test-secret";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    exp: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aud: Option<String>,
+    tenant_id: Option<String>,
+    project_id: Option<String>,
+    roles: Vec<String>,
+}
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-rest-vm-session-launch-{name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create vm session launch test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write vm session launch test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 struct Harness {
     base_url: String,
@@ -54,16 +107,20 @@ struct Harness {
 }
 
 async fn spawn_server(register_delay: Duration) -> Harness {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("read addr");
-    drop(listener);
-
     let config = ServerConfig {
-        bind_addr: addr,
         deployment_mode: DeploymentMode::SingleUser,
         enable_cors: true,
         ..Default::default()
     };
+    spawn_server_with_config(register_delay, config).await
+}
+
+async fn spawn_server_with_config(register_delay: Duration, mut config: ServerConfig) -> Harness {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("read addr");
+    drop(listener);
+
+    config.bind_addr = addr;
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let mut state = deps.into_state();
@@ -122,6 +179,25 @@ async fn spawn_server(register_delay: Duration) -> Harness {
         issuer: token_issuer,
         launcher,
     }
+}
+
+fn create_jwt_token(tenant_id: &str) -> String {
+    let claims = Claims {
+        sub: "vm-session-launch-test-user".to_string(),
+        exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
+        iss: None,
+        aud: None,
+        tenant_id: Some(tenant_id.to_string()),
+        project_id: None,
+        roles: vec!["user".to_string()],
+    };
+
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(TEST_REST_JWT_SECRET.as_bytes()),
+    )
+    .expect("encode REST JWT")
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -233,7 +309,7 @@ async fn rest_endpoint_launches_vm_session() {
     //     minted token against the same Arc must validate.
     let probe_scope = ah_rest_server::enrollment::tokens::BootstrapTokenScope {
         vm_id: vm_name.to_string(),
-        tenant_id: "lr3-test-tenant".to_string(),
+        tenant_id: DEFAULT_TENANT_ID.to_string(),
         project_id: Some("lr3-test-project".to_string()),
         feature_set_hint: vec![],
         expires_at: None,
@@ -244,8 +320,94 @@ async fn rest_endpoint_launches_vm_session() {
     // server's issuer is the same object the test holds.
     let claims = harness.issuer.validate(&probe.token).expect("validate probe");
     assert_eq!(claims.vm_id, vm_name);
-    assert_eq!(claims.tenant_id, "lr3-test-tenant");
+    assert_eq!(claims.tenant_id, DEFAULT_TENANT_ID);
     assert_eq!(claims.project_id.as_deref(), Some("lr3-test-project"));
+
+    harness.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_tenant_launch_derives_tenant_from_jwt_not_request_body() {
+    let mut log = TestLog::new("tenant-derived-from-jwt");
+    let tenant_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let tenant_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let token_a = create_jwt_token(tenant_a);
+
+    let harness = spawn_server_with_config(
+        Duration::from_millis(0),
+        ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            jwt_secret: Some(TEST_REST_JWT_SECRET.to_string()),
+            enable_cors: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let vm_name = "lr3-launch-tenant-spoof";
+    let body = json!({
+        "vm_orchestrator": "tart",
+        "vm_name": vm_name,
+        "agent": "claude",
+        "prompt": "echo tenant isolation",
+        "server_url": "https://127.0.0.1:9443",
+        "server_ca_pin_sha256": "0123456789abcdef",
+        "tenant_id": tenant_b,
+        "project_id": "victim-project",
+        "enrollment_timeout_ms": 5_000,
+    });
+
+    let client = Client::new();
+    let response = client
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&body)
+        .send()
+        .await
+        .expect("post launch as tenant A");
+
+    log.record(format!("tenant A launch response: {}", response.status()));
+    assert_eq!(response.status(), 200, "tenant A launch should be accepted");
+    let payload: Value = response.json().await.expect("launch json");
+    log.record(format!("launch payload: {payload}"));
+    let session_id = payload["session_id"].as_str().expect("session_id present");
+    assert_eq!(session_id, format!("vm-session-{vm_name}"));
+    assert_eq!(
+        payload["status"].as_str(),
+        Some("error"),
+        "stub launcher should reach the post-enrollment dispatch path"
+    );
+
+    let calls = harness.launcher.recorded_launch_calls().await;
+    assert_eq!(calls.len(), 1, "launcher should be called once");
+    assert_eq!(calls[0].vm_name, vm_name);
+    assert_eq!(
+        calls[0].tenant_id, tenant_a,
+        "launcher scope must come from the authenticated JWT tenant, not request JSON"
+    );
+    assert_ne!(
+        calls[0].tenant_id, tenant_b,
+        "request JSON must not be able to assign a launch to another tenant"
+    );
+
+    let claims = harness
+        .issuer
+        .validate(&calls[0].bootstrap_jwt)
+        .expect("validate staged bootstrap JWT");
+    assert_eq!(
+        claims.jti, calls[0].bootstrap_jti,
+        "recorded launch JTI must match the staged bootstrap JWT"
+    );
+    assert_eq!(claims.vm_id, vm_name);
+    assert_eq!(
+        claims.tenant_id, tenant_a,
+        "bootstrap JWT tenant must come from the authenticated caller"
+    );
+    assert_ne!(
+        claims.tenant_id, tenant_b,
+        "request JSON must not be able to mint a bootstrap JWT for another tenant"
+    );
+    assert_eq!(claims.project_id.as_deref(), Some("victim-project"));
 
     harness.handle.abort();
 }

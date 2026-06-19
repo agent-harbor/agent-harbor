@@ -29,7 +29,8 @@
 
 use std::time::{Duration, Instant};
 
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use ah_local_db::TenantContext;
+use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -49,10 +50,6 @@ const DEFAULT_ENROLLMENT_TIMEOUT_MS: u64 = 60_000;
 
 /// How often the await-enrollment loop polls the presence registry.
 const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Default tenant id stamped onto a minted bootstrap token when the
-/// request body doesn't pin one.
-const DEFAULT_TENANT_ID: &str = "ah-local";
 
 /// Default project id stamped onto a minted bootstrap token.
 const DEFAULT_PROJECT_ID: &str = "ah-local-default";
@@ -106,8 +103,9 @@ pub struct VmSessionLaunchRequest {
     /// (dev only).
     #[serde(default)]
     pub server_ca_pin_sha256: String,
-    /// Tenant id stamped into the JWT scope. Falls back to
-    /// `"ah-local"` when absent.
+    /// Legacy tenant hint from older local launchers. The server ignores
+    /// this field and derives tenant scope from the authenticated
+    /// request context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     /// Project id stamped into the JWT scope. Falls back to
@@ -187,6 +185,7 @@ fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::respo
 /// surface in the OpenAPI doc covers. A typed `ToSchema` pass lands
 /// alongside the broader OpenAPI refactor in a follow-up.
 pub async fn launch(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(req): Json<VmSessionLaunchRequest>,
 ) -> axum::response::Response {
@@ -214,7 +213,7 @@ pub async fn launch(
     };
 
     // (1) Mint the per-VM bootstrap JWT against the live token issuer.
-    let tenant_id = req.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string());
+    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
         vm_id: req.vm_name.clone(),
