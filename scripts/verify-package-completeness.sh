@@ -105,6 +105,7 @@ OPTIONAL_BINARIES=(
   "agentfs-fuse"
   "ah-fs-snapshots-daemon"
   "llm-api-proxy"
+  "appium"
 )
 
 # Hard dependencies expected in .deb Depends field
@@ -113,6 +114,7 @@ EXPECTED_DEB_DEPENDS=(
   "sway"
   "at-spi2-core"
   "ffmpeg"
+  "grim"
   "tesseract-ocr"
   "nodejs"
 )

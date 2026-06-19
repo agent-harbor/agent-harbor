@@ -22,6 +22,8 @@
 #   /usr/bin/agentfs-fuse              - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
 #                                        Versioned package-source binaries
+#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/appium/
+#                                        Bundled Appium Node.js payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/
 #                                        Standard library (review agents, skills, prompts)
 #   /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
@@ -61,7 +63,8 @@ priority: 'optional'
 
 # Runtime dependencies
 # M2: Electron is now a hard dependency (browser-use and computer-use require it)
-# M3: Computer-use hard dependencies added (sway, at-spi2, ffmpeg, tesseract, nodejs)
+# M3: Computer-use hard dependencies added (sway, at-spi2, ffmpeg, grim, tesseract, nodejs)
+# M3.b: Appium is bundled as versioned Node.js package data; grim is a system dep.
 # M20: agent-harbor-ai-tools provides AI coding assistants
 # M21: tmux is required for session management
 depends:
@@ -73,6 +76,7 @@ depends:
   - sway
   - at-spi2-core
   - ffmpeg
+  - grim
   - tesseract-ocr
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
@@ -137,6 +141,17 @@ contents:
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
     file_info:
       mode: 0755
+
+  - src: ${BINDIR}/appium
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/appium
+    file_info:
+      mode: 0755
+
+  # Appium is JavaScript package data and uses the target system's nodejs
+  # dependency through the relative wrapper above.
+  - src: ${LIBDIR}/appium/
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/appium/
+    type: tree
 
   # systemd service unit for ah-fs-snapshots-daemon (M21)
   - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.service

@@ -50,6 +50,16 @@ if [ -f "$nfpm_file" ]; then
   else
     fail "nfpm config missing nodejs dependency"
   fi
+  if grep -q 'grim' "$nfpm_file"; then
+    pass "nfpm config declares grim dependency"
+  else
+    fail "nfpm config missing grim dependency"
+  fi
+  if grep -q 'LIBDIR}/appium' "$nfpm_file"; then
+    pass "nfpm config bundles Appium package data"
+  else
+    fail "nfpm config missing Appium package data"
+  fi
 else
   fail "nfpm config not found: $nfpm_file"
 fi
@@ -90,6 +100,21 @@ if [ -f "$nix_file" ]; then
     pass "nix packages.nix references ah-lib"
   else
     fail "nix packages.nix missing ah-lib reference"
+  fi
+  if grep -q 'config.legacyPackages.appium' "$nix_file"; then
+    pass "nix packages.nix includes Appium in full package runtime dependencies"
+  else
+    fail "nix packages.nix missing Appium runtime dependency"
+  fi
+  if grep -q 'config.legacyPackages.seleniumWebdriverAtSpi' "$nix_file"; then
+    pass "nix packages.nix includes selenium-webdriver-at-spi in full package runtime dependencies"
+  else
+    fail "nix packages.nix missing selenium-webdriver-at-spi runtime dependency"
+  fi
+  if grep -q 'pkgs.grim' "$nix_file"; then
+    pass "nix packages.nix includes grim in full package runtime dependencies"
+  else
+    fail "nix packages.nix missing grim runtime dependency"
   fi
 else
   fail "nix packages.nix not found: $nix_file"

@@ -439,7 +439,7 @@ test_ai_tools_package() {
 }
 
 # Test agent-harbor (combined) package
-# Verifies: both agentfs-fuse and ah work, ah webui, AI tools, clean uninstall
+# Verifies: agentfs-fuse, ah, ah webui, AI tools, Appium, clean uninstall
 test_combined_package() {
   local apk_path="$1"
   local apk_abs
@@ -453,18 +453,18 @@ test_combined_package() {
     sh -c '
       set -eu
 
-      echo "[1/10] Updating package database and installing dependencies..."
+      echo "[1/11] Updating package database and installing dependencies..."
       apk update >/dev/null 2>&1
       apk add --quiet fuse3 curl bash
       echo "      Dependencies installed."
       echo ""
 
-      echo "[2/10] Installing agent-harbor.apk..."
+      echo "[2/11] Installing agent-harbor.apk..."
       apk add --allow-untrusted /pkg/agent-harbor.apk
       echo "      Package installed successfully."
       echo ""
 
-      echo "[3/10] Testing agentfs-fuse --version..."
+      echo "[3/11] Testing agentfs-fuse --version..."
       if ! command -v agentfs-fuse >/dev/null 2>&1; then
         echo "ERROR: agentfs-fuse not found in PATH" >&2
         exit 1
@@ -478,7 +478,7 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --version works."
       echo ""
 
-      echo "[4/10] Testing ah --version..."
+      echo "[4/11] Testing ah --version..."
       if ! command -v ah >/dev/null 2>&1; then
         echo "ERROR: ah not found in PATH" >&2
         exit 1
@@ -492,7 +492,7 @@ test_combined_package() {
       echo "      PASSED: ah --version works."
       echo ""
 
-      echo "[5/10] Testing ah-fs-snapshots-daemon --help..."
+      echo "[5/11] Testing ah-fs-snapshots-daemon --help..."
       if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
         HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
         if [ -z "${HELP_OUTPUT}" ]; then
@@ -506,7 +506,7 @@ test_combined_package() {
       echo ""
 
       # Test AI coding tools (codex, codex-acp, claude-code-acp)
-      echo "[6/10] Testing AI coding tools..."
+      echo "[6/11] Testing AI coding tools..."
       AI_TOOLS_PASSED=0
       AI_TOOLS_TOTAL=3
 
@@ -549,7 +549,21 @@ test_combined_package() {
       echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
       echo ""
 
-      echo "[7/10] Testing ah webui smoke test..."
+      echo "[7/11] Testing Appium desktop automation launcher..."
+      if ! command -v appium >/dev/null 2>&1; then
+        echo "ERROR: appium not found in PATH" >&2
+        exit 1
+      fi
+      APPIUM_OUTPUT=$(appium --version 2>&1 || true)
+      if [ -z "${APPIUM_OUTPUT}" ]; then
+        echo "ERROR: appium --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      ${APPIUM_OUTPUT}"
+      echo "      PASSED: appium --version works."
+      echo ""
+
+      echo "[8/11] Testing ah webui smoke test..."
       ah webui --port 18080 --host 127.0.0.1 &
       WEBUI_PID=$!
       sleep 3
@@ -579,7 +593,7 @@ test_combined_package() {
       fi
       echo ""
 
-      echo "[8/10] Testing agentfs-fuse --help..."
+      echo "[9/11] Testing agentfs-fuse --help..."
       HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
       if [ -z "${HELP_OUTPUT}" ]; then
         echo "ERROR: agentfs-fuse --help returned empty output" >&2
@@ -588,7 +602,7 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --help works."
       echo ""
 
-      echo "[9/10] Verifying AI tool binaries are present..."
+      echo "[10/11] Verifying AI tool binaries are present..."
       echo "      Installed AI tools:"
       for tool in codex codex-acp claude-code-acp; do
         if command -v "${tool}" >/dev/null 2>&1; then
@@ -598,7 +612,7 @@ test_combined_package() {
       done
       echo ""
 
-      echo "[10/10] Testing clean uninstall..."
+      echo "[11/11] Testing clean uninstall..."
       PKG_NAME="agent-harbor"
       apk info -L "${PKG_NAME}" 2>/dev/null | tail -n +2 > /tmp/installed-files.txt || true
       apk del "${PKG_NAME}" >/dev/null 2>&1
@@ -616,6 +630,12 @@ test_combined_package() {
         exit 1
       fi
       echo "      PASSED: agentfs-fuse binary removed."
+
+      if command -v appium >/dev/null 2>&1; then
+        echo "ERROR: appium command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: appium binary removed."
 
       ORPHANS=""
       while IFS= read -r file; do

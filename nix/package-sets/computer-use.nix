@@ -21,16 +21,112 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
+      seleniumWebdriverAtSpiPython = pkgs.python313.withPackages (
+        ps: with ps; [
+          flask
+          lxml
+          numpy
+          pyatspi
+          pygobject3
+        ]
+      );
+
       # Appium 3 — cross-platform desktop/mobile automation server.
-      # Not available in nixpkgs.  We pin the npm version and use npx
-      # to fetch and cache the package on first invocation, consistent
-      # with the jscpd pattern in tools.nix.
-      appium = pkgs.writeShellScriptBin "appium" ''
-        exec ${pkgs.nodejs}/bin/npx --yes appium@3.3.0 "$@"
-      '';
+      # The lockfile under nix/npm/appium keeps the runtime offline and
+      # reproducible instead of asking npx to resolve packages at runtime.
+      appium = pkgs.buildNpmPackage rec {
+        pname = "appium";
+        version = "3.3.0";
+
+        src = ../npm/appium;
+        npmDepsHash = "sha256-PKVsBoBk8l8/Nia0pwPWM2t8k7BS/u3cY6WqS+6YjSE=";
+
+        dontNpmBuild = true;
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/lib/appium" "$out/bin"
+          cp -R node_modules package.json package-lock.json "$out/lib/appium/"
+          ln -s "$out/lib/appium/node_modules/.bin/appium" "$out/bin/appium"
+          runHook postInstall
+        '';
+      };
+
+      # KDE's Linux AT-SPI WebDriver runtime. This exposes a WebDriver/Appium-
+      # compatible endpoint backed by AT-SPI and helper binaries for input,
+      # screenshot, app discovery, and recording.
+      seleniumWebdriverAtSpi = pkgs.stdenv.mkDerivation rec {
+        pname = "selenium-webdriver-at-spi";
+        version = "unstable-2026-06-19";
+
+        src = pkgs.fetchFromGitHub {
+          owner = "KDE";
+          repo = "selenium-webdriver-at-spi";
+          rev = "6e64f164819284007a1aae9e0f9dc31da91d5f9d";
+          hash = "sha256-kPEFm1r6OGDCGPfeB66fyBdxJ3k3Zhg4LQ5yJiPkqH4=";
+        };
+
+        nativeBuildInputs = [
+          pkgs.cmake
+          pkgs.kdePackages.extra-cmake-modules
+          pkgs.makeWrapper
+          pkgs.pkg-config
+          pkgs.qt6.wrapQtAppsHook
+          seleniumWebdriverAtSpiPython
+        ];
+
+        buildInputs = [
+          pkgs.gobject-introspection
+          pkgs.gtk3
+          pkgs.kdePackages.kcoreaddons
+          pkgs.kdePackages.kpipewire
+          pkgs.kdePackages.kwayland
+          pkgs.kdePackages.kwindowsystem
+          pkgs.kdePackages.plasma-wayland-protocols
+          pkgs.libxkbcommon
+          pkgs.qt6.qtbase
+          pkgs.qt6.qtwayland
+          pkgs.wayland
+        ];
+
+        postPatch = ''
+          substituteInPlace run.rb \
+            --replace-fail "@atspi_paths ||= [" "@atspi_paths ||= ENV.fetch('PATH', %q{}).split(':') + ["
+        '';
+
+        postInstall = ''
+          rm -f "$out/share/selenium-webdriver-at-spi/requirements.txt"
+          wrapProgram "$out/bin/selenium-webdriver-at-spi-run" \
+            --prefix PATH : "$out/bin:${
+              pkgs.lib.makeBinPath [
+                seleniumWebdriverAtSpiPython
+                pkgs.at-spi2-core
+                pkgs.coreutils
+                pkgs.dbus
+                pkgs.pipewire
+                pkgs.procps
+                pkgs.ruby
+                pkgs.systemd
+                pkgs.wireplumber
+              ]
+            }" \
+            --prefix GI_TYPELIB_PATH : "${
+              pkgs.lib.makeSearchPath "lib/girepository-1.0" [
+                pkgs.at-spi2-core
+                pkgs.gdk-pixbuf
+                pkgs.gobject-introspection
+                pkgs.gtk3
+                pkgs.harfbuzz
+                pkgs.pango.out
+              ]
+            }"
+        '';
+      };
     in
     {
       legacyPackages = {
+        inherit appium seleniumWebdriverAtSpi;
+
         # Computer-use pinned runtimes
         # All version pins live here so the Nix flake is the single source of truth.
         computerUseRuntimes = [
@@ -45,15 +141,9 @@
           pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
           pkgs.at-spi2-core # AT-SPI2 accessibility bus (Linux)
           pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
+          pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr
+          seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime (Linux)
           pkgs.tesseract # OCR engine (Linux)
-
-          # KDE selenium-webdriver-at-spi — the Appium Linux driver
-          # that bridges WebDriver to AT-SPI2.
-          # Not yet packaged in nixpkgs (C++/Qt project from KDE).
-          # Upstream: https://invent.kde.org/nicofee/selenium-webdriver-at-spi
-          # TODO(M2.a1): Package or overlay selenium-webdriver-at-spi.
-          #   For now the driver is installed via `appium driver install
-          #   --source=npm appium-linux-driver` at runtime.
         ];
       };
     };

@@ -24,6 +24,7 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
+      isAarch64Linux = pkgs.stdenv.hostPlatform.system == "aarch64-linux";
 
       # Import the unified VM images module from nixos-modules
       # This provides all VM building functionality: fetchers, linux/darwin/windows builders
@@ -380,13 +381,17 @@
       };
 
       # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
-      # This VM extends ubuntu-2404-vm-with-nix with the ah-followerd binary
-      # deployed to /usr/local/bin/ah-followerd during cloud-init.
+      # This VM extends ubuntu-2404-vm-with-nix with a regenerated cloud-init
+      # seed that deploys the ah-followerd binary to /usr/local/bin/ah-followerd.
+      # Keep the binary embedding in the build script rather than Nix evaluation:
+      # the upstream helper's ahFollowerdPath option currently uses builtins.readFile
+      # on a derivation output, which breaks `nix flake check --no-build` unless the
+      # generated base64 file happens to already exist in the local store.
       # The binary is installed with correct permissions (755) and ownership (root:root).
       # User: agent (key-based auth only)
       # Boot time: <90 seconds (includes Nix installation + binary deployment)
-      ubuntu-2404-vm-with-followerd = vmImages.linux.makeLinuxVM {
-        name = "ubuntu-2404-vm-with-followerd";
+      ubuntu-2404-vm-with-followerd-base = vmImages.linux.makeLinuxVM {
+        name = "ubuntu-2404-vm-with-followerd-base";
         cloudImage = ubuntu-cloud-image-2404;
         hostname = "ubuntu-follower";
         username = "agent";
@@ -395,8 +400,131 @@
         cpus = 2;
         diskSize = "20G";
         installNix = true;
-        ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
       };
+
+      ubuntu-2404-vm-with-followerd =
+        pkgs.runCommand "ubuntu-2404-vm-with-followerd"
+          {
+            nativeBuildInputs = [
+              pkgs.cloud-utils
+              pkgs.coreutils
+            ];
+            meta = {
+              description = "ubuntu-2404-vm-with-followerd - Linux VM for multi-OS testing";
+              platforms = [
+                "x86_64-linux"
+                "aarch64-linux"
+              ];
+            };
+          }
+          ''
+            mkdir -p "$out/bin" "$out/ssh-key" "$TMPDIR/cloud-init"
+
+            cp ${ubuntu-2404-vm-with-followerd-base}/disk.qcow2 "$out/disk.qcow2"
+            chmod 644 "$out/disk.qcow2"
+
+            cp ${ubuntu-2404-vm-with-followerd-base}/ssh-key/id_ed25519 "$out/ssh-key/id_ed25519"
+            cp ${ubuntu-2404-vm-with-followerd-base}/ssh-key/id_ed25519.pub "$out/ssh-key/id_ed25519.pub"
+            chmod 600 "$out/ssh-key/id_ed25519"
+            chmod 644 "$out/ssh-key/id_ed25519.pub"
+
+            cp ${ubuntu-2404-vm-with-followerd-base}/bin/run-vm "$out/bin/run-vm"
+            chmod +x "$out/bin/run-vm"
+
+            ssh_public_key="$(cat "$out/ssh-key/id_ed25519.pub")"
+            user_data="$TMPDIR/cloud-init/user-data"
+            meta_data="$TMPDIR/cloud-init/meta-data"
+
+            cat > "$user_data" <<EOF
+            #cloud-config
+
+            hostname: ubuntu-follower
+
+            users:
+              - name: agent
+                sudo: ALL=(ALL) NOPASSWD:ALL
+                groups: [sudo, docker, users]
+                lock_passwd: true
+                ssh_authorized_keys:
+                  - $ssh_public_key
+                shell: /bin/bash
+
+            ssh_pwauth: false
+            disable_root: true
+
+            package_update: true
+            package_upgrade: false
+
+            write_files:
+              - path: /usr/local/bin/ah-followerd
+                permissions: '0755'
+                owner: root:root
+                encoding: b64
+            EOF
+            printf '                content: ' >> "$user_data"
+            base64 -w 0 ${config.legacyPackages.ah-followerd}/bin/ah-followerd >> "$user_data"
+            cat >> "$user_data" <<'EOF'
+
+            packages:
+              - curl
+              - xz-utils
+
+            runcmd:
+              - |
+                echo "Installing Nix package manager..."
+                export HOME=/root
+
+                curl -L https://nixos.org/nix/install | sh -s -- --daemon --yes
+
+                if [ ! -d /nix/store ]; then
+                  echo "ERROR: Nix installation failed - /nix/store does not exist" >&2
+                  exit 1
+                fi
+
+                if ! systemctl is-active --quiet nix-daemon; then
+                  echo "ERROR: Nix daemon is not running" >&2
+                  exit 1
+                fi
+
+                if [ ! -f /etc/profile.d/nix.sh ]; then
+                  echo "WARNING: /etc/profile.d/nix.sh not found after installation" >&2
+                fi
+
+                echo "Nix installation complete"
+
+            final_message: "Cloud-init configuration complete. Nix and ah-followerd are ready."
+            EOF
+
+            cat > "$meta_data" <<'EOF'
+            instance-id: ubuntu-follower
+            local-hostname: ubuntu-follower
+            EOF
+
+            cloud-localds "$out/seed.iso" "$user_data" "$meta_data"
+            chmod 644 "$out/seed.iso"
+
+            cat > "$out/README.txt" <<'EOF'
+            ubuntu-2404-vm-with-followerd - Ubuntu VM for Multi-OS Testing
+            ==============================================================
+
+            This package contains a pre-configured Ubuntu VM with cloud-init setup.
+            Nix package manager is installed via cloud-init.
+            ah-followerd is deployed to /usr/local/bin/ah-followerd.
+
+            Quick Start:
+            -----------
+            ./bin/run-vm
+            ./bin/run-vm -daemonize &
+
+            SSH Access:
+            ----------
+            ssh -p 2224 -i ssh-key/id_ed25519 agent@localhost
+
+            Verify ah-followerd:
+            --------------------
+            ssh -p 2224 -i ssh-key/id_ed25519 agent@localhost '/usr/local/bin/ah-followerd --version'
+            EOF
+          '';
 
       # ==========================================================================
       # AH test-suite guest (M34, Path C)
@@ -445,8 +573,10 @@
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd
           virtio-win-drivers
-          ah-test-guest
           ;
+      }
+      // lib.optionalAttrs isAarch64Linux {
+        inherit ah-test-guest;
       };
     };
 }

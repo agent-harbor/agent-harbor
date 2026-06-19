@@ -580,8 +580,9 @@
       # - at-spi2-core, at-spi2-atk — accessibility bus (desktop automation)
       # - rustdesk — remote desktop intervention (--allow-desktop-sharing)
       # - ffmpeg-full — video recording (session recording in desktop mode)
+      # - grim — Wayland screenshots for desktop inspection/OCR
       # - tesseract — OCR (ah desktop ocr)
-      # - appium wrapper — automation server (desktop automation)
+      # - Appium and selenium-webdriver-at-spi — WebDriver/AT-SPI desktop tree automation
       #
       # For lightweight installations, use agent-harbor-fs (FUSE only)
       # or agent-harbor-ai-tools (AI agents only).
@@ -641,7 +642,10 @@
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2
             pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
             pkgs.ffmpeg-full # Video recording / streaming
+            pkgs.grim # Wayland-native screenshots for desktop inspection/OCR
             pkgs.tesseract # OCR engine
+            config.legacyPackages.appium # WebDriver/Appium server CLI
+            config.legacyPackages.seleniumWebdriverAtSpi # AT-SPI-backed WebDriver runtime
           ];
         in
         pkgs.runCommand "agent-harbor"

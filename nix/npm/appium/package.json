@@ -1,0 +1,10 @@
+{
+  "name": "agent-harbor-appium-runtime",
+  "version": "3.3.0",
+  "private": true,
+  "description": "Nix-managed Appium runtime for Agent Harbor desktop automation",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "appium": "3.3.0"
+  }
+}

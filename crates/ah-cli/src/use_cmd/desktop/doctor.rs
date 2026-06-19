@@ -122,6 +122,11 @@ fn appium_driver_list_has_linux_driver(json: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn has_linux_desktop_webdriver_runtime() -> bool {
+    has_binary("selenium-webdriver-at-spi-run") || appium_has_linux_driver()
+}
+
+#[cfg(target_os = "linux")]
 fn appium_default_endpoint_reachable() -> bool {
     let Ok(addr) = "127.0.0.1:4723".parse() else {
         return false;
@@ -151,7 +156,7 @@ fn build_linux_report() -> CapabilityReport {
         .unwrap_or(false);
     let has_node = has_binary("node");
     let has_appium = has_binary("appium");
-    let has_appium_linux_driver = has_appium && appium_has_linux_driver();
+    let has_linux_desktop_webdriver = has_linux_desktop_webdriver_runtime();
     let appium_server_running = appium_default_endpoint_reachable();
     let has_ffmpeg = has_binary("ffmpeg");
     let has_grim = has_binary("grim");
@@ -172,7 +177,7 @@ fn build_linux_report() -> CapabilityReport {
             &[
                 ("atspi-2", has_atspi),
                 ("appium", has_appium),
-                ("appium-linux-driver", has_appium_linux_driver),
+                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
                 ("appium-server", appium_server_running),
                 ("node", has_node),
             ],
@@ -183,7 +188,7 @@ fn build_linux_report() -> CapabilityReport {
             &[
                 ("atspi-2", has_atspi),
                 ("appium", has_appium),
-                ("appium-linux-driver", has_appium_linux_driver),
+                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
                 ("appium-server", appium_server_running),
                 ("node", has_node),
             ],
@@ -348,6 +353,30 @@ mod tests {
             "an installed Appium binary without the Linux driver is not usable for tree commands"
         );
         assert!(!appium_driver_list_has_linux_driver("not json"));
+    }
+
+    #[test]
+    fn tree_dependencies_report_linux_atspi_runtime_name() {
+        let entry = build_entry(
+            "tree.read",
+            &[
+                ("atspi-2", true),
+                ("appium", true),
+                ("selenium-webdriver-at-spi", false),
+                ("appium-server", false),
+                ("node", true),
+            ],
+        );
+
+        assert_eq!(entry.state, CapabilityState::Unavailable);
+        assert_eq!(
+            entry.details.as_deref(),
+            Some("Missing: selenium-webdriver-at-spi, appium-server")
+        );
+        assert!(
+            !entry.requires.iter().any(|dep| dep == "appium-linux-driver"),
+            "doctor output should not reference the obsolete npm driver name"
+        );
     }
 
     #[test]

@@ -439,22 +439,31 @@ perform core workflows.
 
 The `agent-harbor` package declares both hard and soft dependencies on system packages:
 
-| Dependency     | Type | Purpose                                                             |
-| -------------- | ---- | ------------------------------------------------------------------- |
-| `fuse3`        | Hard | FUSE filesystem support                                             |
-| `tmux`         | Hard | Terminal multiplexer — required for `ah` session management         |
-| `sway`         | Hard | Headless Wayland compositor for desktop automation sessions (Linux) |
-| `appium`       | Hard | Desktop/mobile automation server for computer-use (bundled via npx) |
-| `at-spi2-core` | Hard | Accessibility bus for desktop automation (Linux)                    |
-| `ffmpeg`       | Hard | Video recording for desktop sessions                                |
-| `nodejs`       | Hard | Runtime for Electron, claude-code-acp, and MCP servers              |
-| `electron`     | Hard | Browser automation host and desktop GUI                             |
-| `zellij`       | Soft | Alternative multiplexer — used when available                       |
-| `screen`       | Soft | Alternative multiplexer — used when available                       |
-| GUI test tools | Soft | Xvfb, mesa, wf-recorder, wl-screenrec — for test recording          |
+| Dependency     | Type | Purpose                                                                                                                                               |
+| -------------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fuse3`        | Hard | FUSE filesystem support                                                                                                                               |
+| `tmux`         | Hard | Terminal multiplexer — required for `ah` session management                                                                                           |
+| `sway`         | Hard | Headless Wayland compositor for desktop automation sessions (Linux)                                                                                   |
+| `appium`       | Hard | Desktop/mobile automation server for computer-use; Nix bundles the pinned npm payload, lightweight native packages stage it as versioned package data |
+| `at-spi2-core` | Hard | Accessibility bus for desktop automation (Linux)                                                                                                      |
+| `ffmpeg`       | Hard | Video recording for desktop sessions                                                                                                                  |
+| `grim`         | Hard | Wayland screenshots for desktop inspection and OCR                                                                                                    |
+| `nodejs`       | Hard | Runtime for Electron, claude-code-acp, and MCP servers                                                                                                |
+| `electron`     | Hard | Browser automation host and desktop GUI                                                                                                               |
+| `zellij`       | Soft | Alternative multiplexer — used when available                                                                                                         |
+| `screen`       | Soft | Alternative multiplexer — used when available                                                                                                         |
+| GUI test tools | Soft | Xvfb, mesa, wf-recorder, wl-screenrec — for test recording                                                                                            |
 
 See the [Dependency Model](#dependency-model) section above for how hard and soft
 dependencies map to package metadata across formats.
+
+The KDE `selenium-webdriver-at-spi` runtime is also required for Linux accessibility-tree
+automation. Nix and self-contained Nix-bundled packages include the pinned runtime and
+its Python/GTK/Qt closure directly. Lightweight native packages must not copy the Nix
+closure into `/usr/lib/agent-harbor`, because the wrapped binaries contain absolute
+`/nix/store` references; they instead ship Appium and declare the distro-provided desktop
+dependencies while the native `selenium-webdriver-at-spi` package remains a follow-up
+artifact.
 
 **`ah-fs-snapshots-daemon`:** This daemon is **required on all platforms** for sandbox
 functionality. It runs as a privileged service (root) and handles chroot-based isolation,

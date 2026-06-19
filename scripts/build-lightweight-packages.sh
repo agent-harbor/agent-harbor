@@ -159,6 +159,13 @@ collect_binaries() {
   local ai_tools_portable
   ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link)
 
+  # Appium desktop automation server. This is a Node.js payload, not an ELF
+  # binary, so stage it as versioned package data and use the target system's
+  # nodejs dependency at runtime.
+  local nix_system appium_package
+  nix_system=$(nix eval --raw --impure --expr 'builtins.currentSystem')
+  appium_package=$(nix build ".#legacyPackages.${nix_system}.appium" --print-out-paths --no-link)
+
   # Copy binaries
   cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
   cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
@@ -174,6 +181,28 @@ collect_binaries() {
   cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
   mkdir -p "${staging_dir}/lib/claude-code-acp"
   cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
+
+  # Copy Appium and rewrite its Nix-patched shebang to use the distro nodejs
+  # dependency. The wrapper is relative to the versioned package root so it
+  # continues to work after postinstall activation copies.
+  mkdir -p "${staging_dir}/lib/appium"
+  cp -r "${appium_package}/lib/appium/"* "${staging_dir}/lib/appium/"
+  chmod -R u+w "${staging_dir}/lib/appium"
+  sed -i '1s|^#!.*node$|#!/usr/bin/env node|' \
+    "${staging_dir}/lib/appium/node_modules/appium/index.js"
+  cat >"${staging_dir}/bin/appium" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+
+case "$0" in
+/*) self="$0" ;;
+*) self="$(command -v -- "$0")" ;;
+esac
+
+bin_dir="$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)"
+exec node "$bin_dir/../lib/appium/node_modules/appium/index.js" "$@"
+EOF
+  chmod 0755 "${staging_dir}/bin/appium"
 
   # Note: No bundled libraries needed - musl static binaries are self-contained
 

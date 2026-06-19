@@ -169,21 +169,7 @@ pub(crate) mod appium_client {
         /// AT-SPI driver attaches to that application.
         pub async fn create_session(&self, app: Option<&str>) -> Result<String> {
             let url = format!("{}/session", self.base_url);
-
-            let mut always_match = serde_json::json!({
-                "platformName": "linux",
-                "appium:automationName": "linux",
-            });
-
-            if let Some(app_name) = app {
-                always_match["appium:app"] = serde_json::Value::String(app_name.to_string());
-            }
-
-            let body = serde_json::json!({
-                "capabilities": {
-                    "alwaysMatch": always_match,
-                }
-            });
+            let body = create_session_payload(app);
 
             let resp = self
                 .http
@@ -383,6 +369,18 @@ pub(crate) mod appium_client {
 
             Ok(())
         }
+    }
+
+    pub(super) fn create_session_payload(app: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "capabilities": {
+                "alwaysMatch": {
+                    "platformName": "linux",
+                    "appium:automationName": "linux",
+                    "appium:app": app.unwrap_or("Root"),
+                },
+            },
+        })
     }
 }
 
@@ -733,5 +731,20 @@ mod tests {
         assert_eq!(xml_unescape("a &amp; b"), "a & b");
         assert_eq!(xml_unescape("&lt;tag&gt;"), "<tag>");
         assert_eq!(xml_unescape("&quot;hi&apos;"), "\"hi'");
+    }
+
+    #[test]
+    fn create_session_payload_defaults_to_desktop_root() {
+        let payload = appium_client::create_session_payload(None);
+        assert_eq!(
+            payload["capabilities"]["alwaysMatch"]["appium:app"].as_str(),
+            Some("Root")
+        );
+
+        let payload = appium_client::create_session_payload(Some("org.example.App.desktop"));
+        assert_eq!(
+            payload["capabilities"]["alwaysMatch"]["appium:app"].as_str(),
+            Some("org.example.App.desktop")
+        );
     }
 }
