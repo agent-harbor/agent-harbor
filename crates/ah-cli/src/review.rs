@@ -448,7 +448,7 @@ impl ReviewInvocation {
         let reviewers = resolve_reviewers(&self.common);
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
-        validate_review_completion_policy(&self.common, execution)?;
+        validate_review_configuration(&self.common, execution)?;
         if !self.common.dry_run {
             validate_live_review_launch(&self.common, execution).await?;
         }
@@ -1380,6 +1380,17 @@ fn resolve_review_execution(
     })
 }
 
+fn validate_review_configuration(
+    common: &ReviewCommonArgs,
+    execution: ReviewExecution,
+) -> anyhow::Result<()> {
+    validate_review_completion_policy(common, execution)?;
+    if execution.concurrent_sessions > 1 {
+        reject_unsupported_review_multiplexer_selection(common.multiplexer.as_ref())?;
+    }
+    Ok(())
+}
+
 fn validate_review_completion_policy(
     common: &ReviewCommonArgs,
     execution: ReviewExecution,
@@ -1415,14 +1426,21 @@ async fn validate_live_review_launch(
 fn validate_review_multiplexer_for_live_launch(
     multiplexer: Option<&crate::tui::TerminalMultiplexer>,
 ) -> anyhow::Result<()> {
+    reject_unsupported_review_multiplexer_selection(multiplexer)?;
+    if multiplexer.is_some() {
+        let _ = build_review_multiplexer(multiplexer)?;
+    }
+    Ok(())
+}
+
+fn reject_unsupported_review_multiplexer_selection(
+    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
+) -> anyhow::Result<()> {
     if matches!(multiplexer, Some(crate::tui::TerminalMultiplexer::Ah)) {
         anyhow::bail!(
             "`ah review --multiplexer ah` is not supported by the external review-pane launcher yet; \
              use --multiplexer tmux, --multiplexer zellij, or --multiplexer screen"
         );
-    }
-    if multiplexer.is_some() {
-        let _ = build_review_multiplexer(multiplexer)?;
     }
     Ok(())
 }
@@ -5282,6 +5300,24 @@ mod tests {
         assert!(
             message.contains("--multiplexer tmux"),
             "error should point at supported alternatives: {message}"
+        );
+    }
+
+    #[test]
+    fn ah_native_multiplexer_is_rejected_during_review_configuration_validation() {
+        let mut args = common_args();
+        args.multiplexer = Some(crate::tui::TerminalMultiplexer::Ah);
+        let execution = ReviewExecution {
+            working_copy: WorkingCopyMode::Worktree,
+            concurrent_sessions: 2,
+        };
+
+        let err = validate_review_configuration(&args, execution)
+            .expect_err("dry-run and live review configuration must reject ah-native panes");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("`ah review --multiplexer ah` is not supported"),
+            "error should name the unsupported review flag: {message}"
         );
     }
 

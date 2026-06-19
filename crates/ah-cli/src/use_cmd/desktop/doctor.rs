@@ -78,6 +78,57 @@ fn has_binary(name: &str) -> bool {
     which::which(name).is_ok()
 }
 
+#[cfg(target_os = "linux")]
+fn ffmpeg_supports_input_format(format: &str) -> bool {
+    let output = match Command::new("ffmpeg").args(["-hide_banner", "-formats"]).output() {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    let mut formats = String::from_utf8_lossy(&output.stdout).into_owned();
+    formats.push_str(&String::from_utf8_lossy(&output.stderr));
+    ffmpeg_formats_contain_input(&formats, format)
+}
+
+#[cfg(target_os = "linux")]
+fn ffmpeg_formats_contain_input(formats: &str, format: &str) -> bool {
+    formats.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some(flags) = fields.next() else {
+            return false;
+        };
+        flags.contains('D') && fields.any(|field| field == format)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn appium_has_linux_driver() -> bool {
+    let output = match Command::new("appium")
+        .args(["driver", "list", "--installed", "--json"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    appium_driver_list_has_linux_driver(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn appium_driver_list_has_linux_driver(json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    value.as_object().is_some_and(|drivers| drivers.contains_key("linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn appium_default_endpoint_reachable() -> bool {
+    let Ok(addr) = "127.0.0.1:4723".parse() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
+}
+
 // ---------------------------------------------------------------------------
 // Report builder
 // ---------------------------------------------------------------------------
@@ -100,9 +151,15 @@ fn build_linux_report() -> CapabilityReport {
         .unwrap_or(false);
     let has_node = has_binary("node");
     let has_appium = has_binary("appium");
+    let has_appium_linux_driver = has_appium && appium_has_linux_driver();
+    let appium_server_running = appium_default_endpoint_reachable();
     let has_ffmpeg = has_binary("ffmpeg");
+    let has_grim = has_binary("grim");
+    let has_screenshot_capture =
+        has_grim || (has_ffmpeg && ffmpeg_supports_input_format("x11grab"));
     let has_tesseract = has_binary("tesseract");
     let has_rustdesk = has_binary("rustdesk");
+    let has_wf_recorder = has_binary("wf-recorder");
 
     let compositor_ok = has_sway
         || std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -115,6 +172,8 @@ fn build_linux_report() -> CapabilityReport {
             &[
                 ("atspi-2", has_atspi),
                 ("appium", has_appium),
+                ("appium-linux-driver", has_appium_linux_driver),
+                ("appium-server", appium_server_running),
                 ("node", has_node),
             ],
         ),
@@ -124,6 +183,8 @@ fn build_linux_report() -> CapabilityReport {
             &[
                 ("atspi-2", has_atspi),
                 ("appium", has_appium),
+                ("appium-linux-driver", has_appium_linux_driver),
+                ("appium-server", appium_server_running),
                 ("node", has_node),
             ],
         ),
@@ -132,15 +193,31 @@ fn build_linux_report() -> CapabilityReport {
             "script",
             &[("compositor", compositor_ok), ("node", has_node)],
         ),
-        // screenshot — requires compositor
-        build_entry("screenshot", &[("compositor", compositor_ok)]),
-        // recording — requires compositor + ffmpeg
+        // screenshot — requires compositor plus a capture backend implemented
+        // by `ah desktop screenshot`.
+        build_entry(
+            "screenshot",
+            &[
+                ("compositor", compositor_ok),
+                ("grim-or-ffmpeg-x11grab", has_screenshot_capture),
+            ],
+        ),
+        // recording — implemented through wf-recorder.
         build_entry(
             "recording",
-            &[("compositor", compositor_ok), ("ffmpeg", has_ffmpeg)],
+            &[
+                ("compositor", compositor_ok),
+                ("wf-recorder", has_wf_recorder),
+            ],
         ),
-        // ocr — requires tesseract
-        build_entry("ocr", &[("tesseract", has_tesseract)]),
+        // ocr — captures a screenshot first, then runs tesseract.
+        build_entry(
+            "ocr",
+            &[
+                ("tesseract", has_tesseract),
+                ("grim-or-ffmpeg-x11grab", has_screenshot_capture),
+            ],
+        ),
         // screen_reader — requires AT-SPI
         build_entry("screen_reader", &[("atspi-2", has_atspi)]),
         // remote_view — requires rustdesk
@@ -235,5 +312,56 @@ impl DoctorArgs {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffmpeg_formats_parser_requires_input_demuxer_token() {
+        let formats = "\
+ D  x11grab         X11 screen capture\n\
+ E  image2          image2 sequence\n\
+ D  kmsgrab         KMS screen capture\n";
+
+        assert!(ffmpeg_formats_contain_input(formats, "x11grab"));
+        assert!(ffmpeg_formats_contain_input(formats, "kmsgrab"));
+        assert!(
+            !ffmpeg_formats_contain_input(formats, "image2"),
+            "encoders alone cannot satisfy screenshot capture"
+        );
+        assert!(
+            !ffmpeg_formats_contain_input(formats, "grab"),
+            "format matching must use exact tokens, not substrings"
+        );
+    }
+
+    #[test]
+    fn appium_driver_parser_requires_linux_driver_key() {
+        assert!(appium_driver_list_has_linux_driver(
+            r#"{"linux":{"pkgName":"selenium-webdriver-at-spi"}}"#
+        ));
+        assert!(
+            !appium_driver_list_has_linux_driver("{}"),
+            "an installed Appium binary without the Linux driver is not usable for tree commands"
+        );
+        assert!(!appium_driver_list_has_linux_driver("not json"));
+    }
+
+    #[test]
+    fn build_entry_reports_all_missing_dependencies() {
+        let entry = build_entry(
+            "screenshot",
+            &[("compositor", true), ("grim-or-ffmpeg-x11grab", false)],
+        );
+
+        assert_eq!(entry.state, CapabilityState::Unavailable);
+        assert_eq!(entry.reason_code.as_deref(), Some("missing_dependency"));
+        assert_eq!(
+            entry.details.as_deref(),
+            Some("Missing: grim-or-ffmpeg-x11grab")
+        );
     }
 }
