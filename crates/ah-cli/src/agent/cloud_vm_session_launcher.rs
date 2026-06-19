@@ -35,10 +35,30 @@
 //!    gone before [`LeaseStore::mark_terminated`] moves `state` terminal
 //!    (**I3**).
 //!
-//! M2 implements the lease **write-through only**. The `operations`
-//! outbox + provider idempotency tokens + shard epochs referenced by §5
-//! are a LATER milestone (M4); this launcher uses the M1 [`LeaseStore`]
-//! directly.
+//! # M4: the production path is the operations outbox, NOT an inline create
+//!
+//! As of M4 the production `launch()` does **not** call the provider
+//! inline. Instead it commits, **in one transaction**, the `creating`
+//! lease intent (I1) **and** an `operations` row (`op_type=create`,
+//! carrying the canonical tuple `{cell_id, shard_id, shard_epoch,
+//! operation_id}` and a `provider_idempotency_key` derived from
+//! `operation_id`) — see [`CloudVmSessionLauncher::launch_via_outbox`].
+//! The **operations worker** ([`crate::agent::operations_worker`]) is
+//! what later claims that op — only while the shard epoch is still
+//! current — calls [`ah_cloud_vm::CloudOrchestrator::create_vm_with_idempotency`]
+//! with the stable token (so a stale-owner retry is a provider no-op),
+//! records the substrate id, and drives the lease toward `running`. The
+//! REST handler continues to await enrollment via the presence registry
+//! (the VM enrolls after the worker creates it).
+//!
+//! Teardown is symmetric: [`CloudVmSessionLauncher::teardown`] flips the
+//! lease goal to `terminated` and enqueues a `delete` op; the worker
+//! performs the delete, confirms the resource is gone via inventory, and
+//! only then marks the lease terminal (**I3**).
+//!
+//! The legacy inline [`CloudVmSessionLauncher::intend_and_create`] path
+//! is retained **only** for callers/tests that deliberately do not run an
+//! operations worker; production never reaches it.
 //!
 //! # Relationship to the `VmSessionLauncher` trait
 //!
@@ -46,15 +66,13 @@
 //! [`ah_rest_server::vm_session_launcher::VmSessionLauncher`] hook has a
 //! single `launch()` method whose contract is "stage + boot, then
 //! return — the handler polls the presence registry for enrollment".
-//! Accordingly `launch()` here performs the *boot* half of the §5 flow
-//! (steps 1–2: intend → create-with-tags → record `vm_id`). The
+//! Accordingly `launch()` here performs the *enqueue* half of the §5 flow
+//! (the outbox commit); the worker performs the create. The
 //! enrollment-driven `running` transition (step 3) and the teardown
 //! tail (steps 4–5) are exposed as the [`CloudVmSessionLauncher::mark_enrolled`]
 //! and [`CloudVmSessionLauncher::teardown`] methods the session driver
 //! calls once the handler observes enrollment and once the agent run
-//! completes. Splitting it this way keeps the boot path compatible with
-//! the existing handler-driven enrollment-await while still threading
-//! every lease transition through the durable store.
+//! completes.
 
 use std::sync::Arc;
 
@@ -62,7 +80,10 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_cloud_vm::CloudOrchestrator;
-use ah_local_db::{AnyPool, IntendParams, LeaseKind, LeaseStore, lease_tags};
+use ah_local_db::{
+    AnyPool, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, EnqueueOp, IdentityTuple,
+    IntendParams, LeaseKind, LeaseStore, OperationsStore, ShardStore, lease_tags, shard_id_for,
+};
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use ah_vm::VmCreateOptions;
 use async_trait::async_trait;
@@ -116,6 +137,9 @@ pub enum CloudLaunchError {
     /// A lease-store invariant operation failed.
     #[error("lease store: {0}")]
     Lease(#[from] ah_local_db::LeaseError),
+    /// A shard-coordinator operation failed (ensure / epoch read).
+    #[error("shard store: {0}")]
+    Shard(#[from] ah_local_db::ShardError),
     /// The substrate (cloud orchestrator) rejected an operation.
     #[error("substrate: {0}")]
     Substrate(#[from] ah_vm::VmError),
@@ -166,6 +190,43 @@ impl CloudVmSessionLauncher {
     /// lease id (and thus the `ah-lease-id` tag) from it.
     fn lease_id_for(spec: &VmLaunchSpec) -> String {
         format!("lease-{}", spec.bootstrap_jti)
+    }
+
+    /// Build the **stable** `operation_id` for a launch's create op. Derived
+    /// from the bootstrap JTI so a re-submitted launch (same JTI) maps to the
+    /// SAME operation_id → the SAME `provider_idempotency_key` → a provider
+    /// no-op rather than a second VM (§4/§5). The outbox row is idempotent on
+    /// `operation_id`, so a duplicate launch never enqueues two create ops.
+    fn create_operation_id_for(spec: &VmLaunchSpec) -> String {
+        format!("op-create-{}", spec.bootstrap_jti)
+    }
+
+    /// Resolve the canonical fencing identity for a launch (§4). In the
+    /// first-release single-node model every org starts at one partition
+    /// (`shard_id = org_id:session:0`) in the default cell. The shard row is
+    /// ensured to exist and its **current** epoch is read so the op is stamped
+    /// with the live epoch — the operations worker fences the op only if that
+    /// epoch later changes (a split/cutover or failover), exactly as §4
+    /// requires. `operation_id` is the caller-chosen stable value.
+    async fn fencing_identity(
+        &self,
+        operation_id: String,
+    ) -> Result<IdentityTuple, CloudLaunchError> {
+        let shard_id =
+            shard_id_for(&self.identity.team_id, DEFAULT_SHARD_KIND, DEFAULT_PARTITION_ID);
+        let shards = ShardStore::new(&self.pool);
+        shards
+            .ensure(DEFAULT_CELL_ID, &shard_id, &self.identity.team_id, DEFAULT_PARTITION_ID)
+            .await?;
+        let epoch =
+            shards.current_epoch(DEFAULT_CELL_ID, &shard_id).await?.unwrap_or(0);
+        Ok(IdentityTuple::new(
+            DEFAULT_CELL_ID,
+            self.identity.team_id.clone(),
+            shard_id,
+            epoch,
+            operation_id,
+        ))
     }
 
     /// Build the BI1 [`BootstrapPayload`] from the launch spec — the same
@@ -281,6 +342,127 @@ impl CloudVmSessionLauncher {
         store.record_substrate_id(&lease_id, Some(&vm_id), None).await?;
 
         Ok(CloudLaunchHandle { lease_id, vm_id })
+    }
+
+    /// **§5 / M4 outbox create path.** Record the `creating` lease intent
+    /// (I1) **and** an `operations` row (`op_type=create`, carrying the
+    /// canonical identity tuple + the provider idempotency token derived from
+    /// the `operation_id`) **in ONE transaction**, then commit. The
+    /// [`crate::agent::operations_worker`] later claims that op — only while
+    /// the shard epoch is still current — and runs the substrate create with
+    /// the stable token, so a stale-owner retry is a provider no-op.
+    ///
+    /// This is the fenced-external-effects path of §5: intent + outbox commit
+    /// atomically, the external effect is fenced through the operations ledger.
+    /// (The M2 [`Self::intend_and_create`] inline path remains for callers that
+    /// do not run an operations worker.)
+    ///
+    /// Returns the `operation_id` enqueued so the caller can await/inspect it.
+    pub async fn intend_via_outbox(
+        &self,
+        spec: &VmLaunchSpec,
+        identity: &IdentityTuple,
+    ) -> Result<String, CloudLaunchError> {
+        let lease_id = Self::lease_id_for(spec);
+        let params = IntendParams {
+            lease_id: lease_id.clone(),
+            tenant_id: self.identity.tenant_id.clone(),
+            team_id: self.identity.team_id.clone(),
+            orchestrator: self.cloud_id().to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            session_id: Some(spec.vm_name.clone()),
+            session_group_id: None,
+            shard_id: Some(identity.shard_id.clone()),
+            region: self.identity.region.clone(),
+            attributes: None,
+        };
+        // Serialize the REAL BI1 bootstrap payload into the op so the worker
+        // creates the VM with the same enrollment carrier (server_url, fleet
+        // url, JWT + JTI, CA pin) the handler minted — without this the
+        // worker-created VM could not enroll. The payload commits atomically
+        // with the lease intent in the same row.
+        let payload = Self::build_bootstrap_payload(spec);
+        let payload_json = serde_json::to_string(&payload).map_err(|e| {
+            CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
+                "serialize bootstrap payload: {e}"
+            )))
+        })?;
+        // The operations outbox row carries the canonical identity tuple and a
+        // provider idempotency token derived from `operation_id`. It commits in
+        // the SAME transaction as the `creating` lease intent (§5 I1).
+        let op = EnqueueOp {
+            identity: identity.clone(),
+            lease_id: Some(lease_id.clone()),
+            op_type: "create".to_string(),
+            payload: Some(payload_json),
+        };
+        let ops = OperationsStore::new(&self.pool);
+        ops.intend_lease_and_enqueue(&params, &op).await.map_err(|e| match e {
+            ah_local_db::OpError::Db(e) => {
+                CloudLaunchError::Lease(ah_local_db::LeaseError::Db(e))
+            }
+            other => CloudLaunchError::Substrate(ah_vm::VmError::Other(other.to_string())),
+        })?;
+        info!(
+            lease_id = %lease_id,
+            operation_id = %identity.operation_id,
+            "M4: committed `creating` lease + create op in one txn (§5 fenced-effect path)"
+        );
+        Ok(identity.operation_id.clone())
+    }
+
+    /// **Production launch path (§5 / M4).** Resolve the launch's canonical
+    /// fencing identity (ensures the shard row, reads its current epoch, mints a
+    /// stable `operation_id` from the bootstrap JTI), then commit the `creating`
+    /// lease intent + the create `operations` row in ONE transaction via
+    /// [`Self::intend_via_outbox`] and **return**. The provider create is NOT
+    /// done here — the [`crate::agent::operations_worker`] performs it when it
+    /// claims the op (only while the shard epoch is still current), with the
+    /// stable provider idempotency token. The REST handler awaits enrollment via
+    /// the presence registry; the VM enrolls after the worker creates it.
+    pub async fn launch_via_outbox(&self, spec: &VmLaunchSpec) -> Result<String, CloudLaunchError> {
+        let op_id = Self::create_operation_id_for(spec);
+        let identity = self.fencing_identity(op_id).await?;
+        self.intend_via_outbox(spec, &identity).await
+    }
+
+    /// **Production teardown path (§5 step 5 / M4).** Flip the lease goal to
+    /// `terminated` (step 4) and enqueue a `delete` `operations` row carrying
+    /// the canonical identity tuple. The operations worker performs the provider
+    /// delete, confirms the resource is gone via a fresh inventory `list`, and
+    /// only then marks the lease terminal (**I3**) — so a stale-owner delete is
+    /// fenced and the terminal transition never happens before the resource is
+    /// confirmed gone.
+    pub async fn teardown_via_outbox(
+        &self,
+        handle: &CloudLaunchHandle,
+    ) -> Result<String, CloudLaunchError> {
+        // (4) flip the goal to terminated FIRST, so the durable record reflects
+        //     the teardown intent before the external delete is attempted.
+        let store = LeaseStore::new(&self.pool);
+        store.mark_desired_terminated(&handle.lease_id).await?;
+
+        // (5) enqueue the delete op; the worker performs delete → confirm-gone
+        //     → mark_terminated (I3).
+        let op_id = format!("op-delete-{}", handle.lease_id);
+        let identity = self.fencing_identity(op_id.clone()).await?;
+        let op = EnqueueOp {
+            identity,
+            lease_id: Some(handle.lease_id.clone()),
+            op_type: "delete".to_string(),
+            payload: None,
+        };
+        let ops = OperationsStore::new(&self.pool);
+        ops.enqueue(&op).await.map_err(|e| match e {
+            ah_local_db::OpError::Db(e) => CloudLaunchError::Lease(ah_local_db::LeaseError::Db(e)),
+            other => CloudLaunchError::Substrate(ah_vm::VmError::Other(other.to_string())),
+        })?;
+        info!(
+            lease_id = %handle.lease_id,
+            operation_id = %op_id,
+            "M4: enqueued delete op; worker will delete → confirm-gone → mark terminal (I3)"
+        );
+        Ok(op_id)
     }
 
     /// §5 step 3: enrollment observed — advance the lease to `running`
@@ -618,10 +800,13 @@ impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
 
 #[async_trait]
 impl VmSessionLauncher for CloudVmSessionLauncher {
-    /// The `VmSessionLauncher` hook performs the boot half of §5 (steps
-    /// 1–2): intend the lease (I1), create with the lease/owner tags
-    /// (I2), and persist the `vm_id`. The handler polls the presence
-    /// registry for enrollment, exactly as for the Tart launcher.
+    /// The `VmSessionLauncher` hook performs the **enqueue** half of §5
+    /// (M4): it commits the `creating` lease intent + the create
+    /// `operations` row in one transaction and returns. The operations
+    /// worker — not this method — performs the provider create (with the
+    /// stable idempotency token, only while the shard epoch is current).
+    /// The handler polls the presence registry for enrollment, exactly as
+    /// for the Tart launcher; the VM enrolls after the worker creates it.
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
         if !is_cloud_orchestrator(&spec.vm_orchestrator) {
             return Err(format!(
@@ -630,7 +815,7 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
                 spec.vm_orchestrator
             ));
         }
-        self.intend_and_create(spec).await.map(|_| ()).map_err(|e| {
+        self.launch_via_outbox(spec).await.map(|_| ()).map_err(|e| {
             format!(
                 "cloud launch for orchestrator '{}' (vm '{}'): {e}",
                 spec.vm_orchestrator, spec.vm_name
@@ -655,34 +840,23 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
             .map_err(|e| format!("cloud on_enrolled (vm '{}'): {e}", spec.vm_name))
     }
 
-    /// §5 steps 4–5: drive the teardown tail (mark_desired_terminated →
-    /// delete_vm → confirm gone → mark_terminated, I3). Reconstructs the
-    /// handle from the durable store.
+    /// §5 steps 4–5 (M4 outbox): flip the lease goal to `terminated` and
+    /// enqueue a `delete` operations row. The operations worker performs
+    /// the provider delete, confirms the resource is gone via inventory,
+    /// and only then marks the lease terminal (**I3**). Reconstructs the
+    /// handle from the durable store; a launch that never intended a lease
+    /// is a no-op.
     async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
         let handle = match self.handle_for_spec(spec).await {
-            Ok(Some(h)) if !h.vm_id.is_empty() => h,
-            // A lease exists but has no recorded vm_id (create was intended
-            // but never returned/persisted an id): there is nothing to delete
-            // on the substrate, but we MUST still flip the goal to terminated
-            // so the durable record reflects the teardown intent and the
-            // reconciler can resolve (and clean up any orphaned resource by
-            // its `ah-lease-id`/`ah-owner` tags) rather than leaving the lease
-            // stuck with a `running` goal.
-            Ok(Some(h)) => {
-                let store = LeaseStore::new(&self.pool);
-                store
-                    .mark_desired_terminated(&h.lease_id)
-                    .await
-                    .map_err(|e| format!("cloud teardown (vm '{}'): {e}", spec.vm_name))?;
-                return Ok(());
-            }
+            Ok(Some(h)) => h,
             // No lease row at all (the launch never reached `intend()`):
             // nothing to record or delete.
             Ok(None) => return Ok(()),
             Err(e) => return Err(format!("cloud teardown (vm '{}'): {e}", spec.vm_name)),
         };
-        self.teardown(&handle)
+        self.teardown_via_outbox(&handle)
             .await
+            .map(|_| ())
             .map_err(|e| format!("cloud teardown (vm '{}'): {e}", spec.vm_name))
     }
 }

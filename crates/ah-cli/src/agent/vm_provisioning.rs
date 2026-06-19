@@ -687,6 +687,13 @@ pub fn validate_minted_token(
 /// daemon completes its handshake.
 pub struct QuicExecuteAgentDispatcher {
     conn: quinn::Connection,
+    /// M4 §4: the canonical fencing tuple `{cell_id, shard_id, shard_epoch,
+    /// operation_id}` of the session's owning shard. When `Some`, the
+    /// `ExecuteAgent` RPC is sent as a [`FencedPullRpcRequest`] so the executor
+    /// rejects it if it is from a stale shard owner (epoch below the highest it
+    /// has accepted for that `(cell_id, shard_id)`). When `None`, the legacy
+    /// unfenced path is used (the executor's dispatcher tolerates both).
+    fencing: Option<ah_executor_control_proto::RpcFencing>,
 }
 
 impl QuicExecuteAgentDispatcher {
@@ -695,7 +702,24 @@ impl QuicExecuteAgentDispatcher {
     /// after [`run_session_via_enrolled_vm`]'s await loop confirms the
     /// VM enrolled successfully.
     pub fn new(conn: quinn::Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            fencing: None,
+        }
+    }
+
+    /// M4 §4: wrap the connection AND carry the session's fencing tuple so the
+    /// `ExecuteAgent` RPC rides the real envelope with its
+    /// `{cell_id, shard_id, shard_epoch, operation_id}` — the production fenced
+    /// dispatch path. A stale-owner RPC is then rejected at the executor.
+    pub fn with_fencing(
+        conn: quinn::Connection,
+        fencing: ah_executor_control_proto::RpcFencing,
+    ) -> Self {
+        Self {
+            conn,
+            fencing: Some(fencing),
+        }
     }
 
     /// Forward the in-VM dispatcher's captured stdout/stderr to the
@@ -740,9 +764,14 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             agent = ?agent,
             "dispatching ExecuteAgent pull-RPC over QUIC enrollment channel"
         );
-        let response = unary_call(&self.conn, &request)
-            .await
-            .map_err(|e| anyhow!("ExecuteAgent unary_call for vm '{vm_id}': {e}"))?;
+        let response = match &self.fencing {
+            Some(fencing) => {
+                ah_executor_control_proto::unary_call_fenced(&self.conn, fencing.clone(), &request)
+                    .await
+            }
+            None => unary_call(&self.conn, &request).await,
+        }
+        .map_err(|e| anyhow!("ExecuteAgent unary_call for vm '{vm_id}': {e}"))?;
         match response {
             PullRpcResponse::AgentExited(payload) => {
                 Self::forward_streams(&payload);

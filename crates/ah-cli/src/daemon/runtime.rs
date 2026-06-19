@@ -631,6 +631,78 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        // Durable-Execution-State-and-HA M4: register this replica in
+        // `server_nodes` and spawn the operations-outbox worker. The worker
+        // drains `operations` rows (the §5 fenced create/delete effects),
+        // running each only while its shard epoch is current, with the stable
+        // provider idempotency token — so a stale-owner retry is a provider
+        // no-op. The shard coordinator (leaderless claim + DB-time renewal)
+        // and the worker are leaderless: any replica may run them.
+        {
+            match ah_local_db::Database::open(
+                &format!("sqlite:{lease_db_path}"),
+                &Default::default(),
+            )
+            .await
+            {
+                Ok(db) => {
+                    let pool = db.pool().clone();
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                        format!(
+                            "{}-{}",
+                            gethostname::gethostname().to_string_lossy(),
+                            std::process::id()
+                        )
+                    });
+                    // Register the replica (DB-time heartbeat).
+                    let node_store = ah_local_db::ServerNodeStore::new(&pool);
+                    if let Err(e) = node_store
+                        .register(&node_id, env!("CARGO_PKG_VERSION"), "internal")
+                        .await
+                    {
+                        tracing::warn!(error = %e, "M4: server_nodes registration failed");
+                    }
+
+                    // Resolve the configured cloud orchestrators (same env
+                    // contract the launcher + reconciler use) for the worker.
+                    let mut orchestrators: std::collections::BTreeMap<
+                        String,
+                        std::sync::Arc<dyn ah_cloud_vm::CloudOrchestrator>,
+                    > = std::collections::BTreeMap::new();
+                    for id in crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS {
+                        if let Ok(orch) =
+                            crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(id)
+                        {
+                            orchestrators.insert((*id).to_string(), orch);
+                        }
+                    }
+                    let interval_secs = std::env::var("AH_OPERATIONS_WORKER_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(5);
+                    crate::agent::operations_worker::spawn_operations_worker(
+                        pool,
+                        orchestrators,
+                        node_id,
+                        deployment_id,
+                        Duration::from_secs(interval_secs.max(1)),
+                    );
+                    tracing::info!(
+                        interval_secs,
+                        "M4: operations-outbox worker running (fenced external effects via provider idempotency tokens)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M4: could not open the lease DB; operations worker not started"
+                    );
+                }
+            }
+        }
+
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;

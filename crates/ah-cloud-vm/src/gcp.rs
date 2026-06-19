@@ -342,6 +342,27 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
+        // No idempotency token (the non-outbox caller path): empty token ⇒ no
+        // `requestId` query param.
+        self.create_vm_with_idempotency(opts, bootstrap, tags, "")
+    }
+
+    fn idempotency_capability(&self, _op: crate::OpKind) -> crate::IdempotencyCapability {
+        // GCP requestId is honoured for ~24 hours.
+        crate::IdempotencyCapability::native(std::time::Duration::from_secs(24 * 3600))
+    }
+
+    /// M4 §4/§5: GCP Compute `instances.insert` accepts a `requestId` query
+    /// param (a caller-supplied idempotency token, honoured for ~24h). A retry
+    /// with the SAME token is a provider no-op — so a duplicate create from a
+    /// stale shard owner does not launch a second instance.
+    fn create_vm_with_idempotency(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
         // 1. Render BI1 carrier for GCP (utf-8 user-data).
         let cp = choose_carrier(Platform::Gcp, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
@@ -432,7 +453,12 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
             },
         });
 
-        let url = self.instances_url("");
+        // M4 §4/§5: thread the stable idempotency token through `requestId`.
+        let url = if idempotency_token.is_empty() {
+            self.instances_url("")
+        } else {
+            self.instances_url(&format!("?requestId={idempotency_token}"))
+        };
         let resp = self.post_json(&url, &body)?;
         let instance_id =
             resp.get("targetId").and_then(|v| v.as_str()).unwrap_or(&name).to_string();

@@ -1,0 +1,334 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable-Execution-State-and-HA M4: the operations-outbox worker.
+//!
+//! The worker drains the `operations` table written by the §5 launcher (and
+//! any other producer of fenced external effects). For each claimed op it:
+//!
+//! 1. **fences on the shard epoch** — runs the substrate call ONLY while the
+//!    op's carried `shard_epoch` still equals the live `shards.epoch` for its
+//!    `(cell_id, shard_id)`. A stale-owner op (epoch below current) is failed
+//!    without touching the provider — exactly the fencing of external side
+//!    effects §4 requires (a paused ex-owner that resumes after losing the
+//!    shard cannot provision).
+//! 2. runs the op with the **stable** provider idempotency token
+//!    ([`ah_local_db::provider_idempotency_key`]) so a duplicate call (e.g.
+//!    from a different replica that also claimed a same-token op) is a provider
+//!    no-op, not a second resource.
+//! 3. on success records the provider handle on the op AND on the lease
+//!    (`vm_id`), advancing the lease toward `running`.
+//! 4. on an **ambiguous timeout** marks the op `uncertain` — the M3
+//!    reconciler then adopts the existing resource by tag (never a blind
+//!    re-create).
+//!
+//! The worker is leaderless: any replica may run one. Claiming uses
+//! `FOR UPDATE SKIP LOCKED` on PostgreSQL and an atomic conditional `UPDATE`
+//! on SQLite, so multiple workers never run the same op concurrently. Even if
+//! two workers somehow run the same `operation_id`, the stable provider token
+//! makes the second provider call a no-op.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_cloud_bootstrap::{
+    BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
+};
+use ah_cloud_vm::CloudOrchestrator;
+use ah_local_db::{
+    AnyPool, ClaimedOp, LeaseStore, OperationsStore, ShardStore, lease_tags,
+};
+use ah_vm::{VmCreateOptions, VmError};
+use tracing::{info, warn};
+
+/// How a substrate create resolved.
+enum CreateOutcome {
+    /// The provider returned a resource id.
+    Created(String),
+    /// An ambiguous timeout — the call may or may not have taken effect.
+    /// Resolved by the reconciler (adopt-by-tag), never a blind re-create.
+    Uncertain(String),
+    /// A terminal failure.
+    Failed(String),
+}
+
+/// Run a single drain pass: claim and process every currently-due queued op.
+/// Returns the number of ops processed (for tests/metrics). One worker node id
+/// is used for the claim bookkeeping.
+pub async fn drain_once(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    worker_node: &str,
+    deployment_id: &str,
+) -> usize {
+    let ops = OperationsStore::new(pool);
+    let mut processed = 0usize;
+    // Bound the per-pass work so a flood can't starve the loop; the periodic
+    // tick picks up the rest.
+    for _ in 0..256 {
+        let claimed = match ops.claim_next(worker_node, 300).await {
+            Ok(Some(op)) => op,
+            Ok(None) => break,
+            Err(e) => {
+                warn!(error = %e, "M4: operations worker claim failed");
+                break;
+            }
+        };
+        process_op(pool, orchestrators, &claimed, deployment_id).await;
+        processed += 1;
+    }
+    processed
+}
+
+/// Process one claimed op: fence on the shard epoch, then run it with the
+/// stable provider idempotency token.
+async fn process_op(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    op: &ClaimedOp,
+    deployment_id: &str,
+) {
+    let ops = OperationsStore::new(pool);
+    let shards = ShardStore::new(pool);
+
+    // ---- (1) Shard-epoch fence (§4). Run ONLY while the carried epoch is
+    //          still current for this (cell_id, shard_id). A stale-owner op is
+    //          failed WITHOUT touching the provider. ----
+    match shards.current_epoch(&op.cell_id, &op.shard_id).await {
+        Ok(Some(current)) if current != op.shard_epoch => {
+            warn!(
+                operation_id = %op.operation_id,
+                cell_id = %op.cell_id,
+                shard_id = %op.shard_id,
+                op_epoch = op.shard_epoch,
+                current_epoch = current,
+                "M4: fencing stale-owner operation (op epoch != current shard epoch); not touching provider"
+            );
+            let _ = ops
+                .mark_failed(
+                    &op.operation_id,
+                    Some(r#"{"fenced":"stale shard epoch"}"#),
+                )
+                .await;
+            return;
+        }
+        Ok(_) => { /* current (or no shard row → unfenced single-node) */ }
+        Err(e) => {
+            warn!(operation_id = %op.operation_id, error = %e, "M4: shard epoch lookup failed; requeueing op");
+            let _ = ops.requeue(&op.operation_id, 5).await;
+            return;
+        }
+    }
+
+    match op.op_type.as_str() {
+        "create" => process_create(pool, orchestrators, op, deployment_id).await,
+        "delete" => process_delete(pool, orchestrators, op).await,
+        other => {
+            warn!(operation_id = %op.operation_id, op_type = %other, "M4: unsupported op_type; failing op");
+            let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"unsupported op_type"}"#)).await;
+        }
+    }
+}
+
+async fn process_create(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    op: &ClaimedOp,
+    deployment_id: &str,
+) {
+    let ops = OperationsStore::new(pool);
+    let store = LeaseStore::new(pool);
+
+    let Some(lease_id) = op.lease_id.clone() else {
+        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"create op has no lease_id"}"#)).await;
+        return;
+    };
+    let Ok(Some(lease)) = store.get(&lease_id).await else {
+        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"lease not found"}"#)).await;
+        return;
+    };
+    let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
+        warn!(operation_id = %op.operation_id, orchestrator = %lease.orchestrator, "M4: no adapter for orchestrator; requeueing");
+        let _ = ops.requeue(&op.operation_id, 30).await;
+        return;
+    };
+
+    // The I2 tag map (ah-lease-id + ah-owner) the adapter stamps onto the
+    // resource, so the reconciler can adopt-by-tag.
+    let tags = lease_tags(deployment_id, &lease_id, []);
+    // The STABLE provider idempotency token derived from operation_id — a retry
+    // (even from another replica) is a provider no-op.
+    let token = op.provider_idempotency_key.clone();
+    let vm_name = lease.session_id.clone().unwrap_or_else(|| lease_id.clone());
+    // Prefer the REAL BI1 bootstrap payload the launcher committed into the op
+    // (server_url, fleet url, JWT + JTI, CA pin) so the worker-created VM can
+    // actually enroll. Fall back to a minimal payload only if the op carried
+    // none (e.g. an op enqueued by a non-launcher producer).
+    let payload = op
+        .payload
+        .as_deref()
+        .and_then(|p| serde_json::from_str::<BootstrapPayload>(p).ok())
+        .unwrap_or_else(|| build_bootstrap_payload(&vm_name, &lease.tenant_id));
+
+    let adapter_for_blocking = adapter.clone();
+    let token_for_blocking = token.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let opts = VmCreateOptions {
+            name: Some(vm_name.as_str()),
+            image: vm_name.as_str(),
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: Vec::new(),
+            cloud_init: None,
+        };
+        match adapter_for_blocking.create_vm_with_idempotency(
+            &opts,
+            &payload,
+            &tags,
+            &token_for_blocking,
+        ) {
+            Ok(vm_id) => CreateOutcome::Created(vm_id),
+            // An ambiguous timeout: the provider may have created the resource
+            // but we never saw the response. Mark uncertain → reconcile adopts.
+            Err(VmError::StateUnknown(msg)) => CreateOutcome::Uncertain(msg),
+            Err(e) => CreateOutcome::Failed(e.to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| CreateOutcome::Failed(format!("join: {e}")));
+
+    match outcome {
+        CreateOutcome::Created(vm_id) => {
+            let _ = store.record_substrate_id(&lease_id, Some(&vm_id), None).await;
+            let _ = ops.mark_succeeded(&op.operation_id, Some(&vm_id), None).await;
+            info!(
+                operation_id = %op.operation_id,
+                lease_id = %lease_id,
+                vm_id = %vm_id,
+                "M4: create op succeeded; vm_id recorded on lease (provider idempotency token used)"
+            );
+        }
+        CreateOutcome::Uncertain(msg) => {
+            warn!(
+                operation_id = %op.operation_id,
+                lease_id = %lease_id,
+                reason = %msg,
+                "M4: create op ambiguous (state unknown) → uncertain; reconciler will adopt-by-tag, never blind re-create"
+            );
+            let _ = ops.mark_uncertain(&op.operation_id, Some(r#"{"reason":"ambiguous create timeout"}"#)).await;
+        }
+        CreateOutcome::Failed(msg) => {
+            warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %msg, "M4: create op failed");
+            let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"create failed"}"#)).await;
+            let _ = store.mark_failed(&lease_id).await;
+        }
+    }
+}
+
+async fn process_delete(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    op: &ClaimedOp,
+) {
+    let ops = OperationsStore::new(pool);
+    let store = LeaseStore::new(pool);
+    let Some(lease_id) = op.lease_id.clone() else {
+        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"delete op has no lease_id"}"#)).await;
+        return;
+    };
+    let Ok(Some(lease)) = store.get(&lease_id).await else {
+        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"lease not found"}"#)).await;
+        return;
+    };
+    let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
+        let _ = ops.requeue(&op.operation_id, 30).await;
+        return;
+    };
+    let vm_id = lease.vm_id.clone().unwrap_or_default();
+    if vm_id.is_empty() {
+        // Nothing to delete on the substrate; the reconciler resolves by tag.
+        let _ = ops.mark_succeeded(&op.operation_id, None, None).await;
+        return;
+    }
+    let adapter_for_blocking = adapter.clone();
+    let vm_for_blocking = vm_id.clone();
+    let confirmed = tokio::task::spawn_blocking(move || -> Result<bool, VmError> {
+        match adapter_for_blocking.delete_vm(&vm_for_blocking, true) {
+            Ok(()) | Err(VmError::NotFound(_)) => {}
+            Err(VmError::StateUnknown(m)) => return Err(VmError::StateUnknown(m)),
+            Err(e) => return Err(e),
+        }
+        let listed = adapter_for_blocking.list_vms()?;
+        Ok(!listed.iter().any(|v| v.id == vm_for_blocking))
+    })
+    .await
+    .unwrap_or(Ok(false));
+
+    match confirmed {
+        Ok(true) => {
+            let _ = store.mark_terminated(&lease_id, true).await;
+            let _ = ops.mark_succeeded(&op.operation_id, Some(&vm_id), None).await;
+        }
+        Ok(false) => {
+            // Not confirmed gone — leave the lease non-terminal, requeue.
+            let _ = ops.requeue(&op.operation_id, 15).await;
+        }
+        Err(VmError::StateUnknown(_)) => {
+            let _ = ops.mark_uncertain(&op.operation_id, Some(r#"{"reason":"ambiguous delete timeout"}"#)).await;
+        }
+        Err(_) => {
+            let _ = ops.requeue(&op.operation_id, 15).await;
+        }
+    }
+}
+
+/// Build the BI1 bootstrap payload the operations worker passes to the adapter
+/// create. Mirrors the launcher's payload shape so the in-guest executor can
+/// enroll. (The launcher records the real enrollment proof on the lease; here
+/// we keep a minimal valid payload so the substrate create has a carrier.)
+fn build_bootstrap_payload(vm_name: &str, tenant_id: &str) -> BootstrapPayload {
+    let creator = CreatorCredential {
+        ssh_authorized_key: String::new(),
+        ssh_from_cidrs: vec![],
+        ssh_user: "agent".to_string(),
+        purpose: "M4 operations-worker create".to_string(),
+    };
+    let enrollment = EnrollmentDetails {
+        server_url: String::new(),
+        fleet_url: None,
+        server_spiffe_id: format!("spiffe://ah.local/ah/serve/{vm_name}"),
+        server_tls_pin_sha256: String::new(),
+        method: EnrollmentMethod::JwtToken,
+        token: None,
+        token_jti: None,
+        token_expires_at: None,
+        iid_attestor: None,
+        feature_set_hint: vec![],
+    };
+    BootstrapPayload::new(vm_name, tenant_id, "ah-local-default", creator, enrollment)
+}
+
+/// Spawn the periodic operations worker loop. Any replica may run one; the
+/// claim is leaderless. Returns immediately; the loop runs until the process
+/// exits.
+pub fn spawn_operations_worker(
+    pool: AnyPool,
+    orchestrators: BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    worker_node: String,
+    deployment_id: String,
+    interval: Duration,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let n = drain_once(&pool, &orchestrators, &worker_node, &deployment_id).await;
+            if n > 0 {
+                info!(processed = n, "M4: operations worker drained a batch");
+            }
+        }
+    });
+}

@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -292,7 +292,7 @@
 
 ** M4: DB-claimed session workflows + operations outbox (fenced external effects)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Fencing of *external* side effects — a shard epoch checked inside a DB txn
@@ -301,66 +301,130 @@
    not long-lived team-actor ownership (that is deferred to M11).
 
 *** Deliverables
-    - [ ] **Canonical identity tuple everywhere**: `cell_id`, `org_id`,
+    - [X] **Canonical identity tuple everywhere**: `cell_id`, `org_id`,
       `shard_id` (= `org_id:shard_kind:partition_id`), `shard_epoch`,
-      `operation_id`/`command_id` ride on every lease, operation, command,
-      executor RPC, dedupe entry, and audit row. `(cell_id, shard_id)` is the
-      fencing key; `shard_epoch` is compared ONLY within the same
-      `(cell_id, shard_id)`. `org_id` is scoping, never fencing.
-    - [ ] **First-release model = DB-claimed workflows + optimistic
-      concurrency**: any API replica may transactionally mutate a session
-      workflow; conflicting transitions are prevented by compare-and-swap on
-      a row `version`/`shard_epoch` (no long-lived owner lease); workers claim
-      `operations`/`commands` via `FOR UPDATE SKIP LOCKED`. Only executor
-      connections have gateway ownership (M5).
-    - [ ] `server_nodes` registry; `shards` table keyed by the **splittable**
-      `cell_id` + `org_id:shard_kind:partition_id` (not raw team id) +
-      leaderless claim via `SELECT … FOR UPDATE SKIP LOCKED` (bump `epoch`,
-      set owner, renew deadline); failover reclaims a dead owner's shards.
-      Every org starts at one partition; routing/schema never assume
-      one-partition-per-org. (Used when actor ownership lands in M11; the
-      table exists from M4 so the key is stable.)
-    - [ ] **Lease deadlines in database time** (`transaction_timestamp()`),
-      compared on the DB; renewal is a conditional update fenced on
-      `owner_node` + `epoch`. No host-clock comparisons.
-    - [ ] `operations` outbox: every substrate mutation is written in the
-      same txn as its lease/state change with the shard epoch + a
-      provider-native idempotency token derived from `operation_id`.
-    - [ ] Operations worker runs an op only while its shard epoch is
-      current; uses the stable provider token (AWS ClientToken / GCP
-      requestId / …); ambiguous timeout → `uncertain`, resolved by
-      reconcile, never a blind re-create.
-    - [ ] **Adapter idempotency-capability descriptor**: each adapter
-      advertises native-token support + retention, deterministic naming,
-      lookup-by-tag, and safe-retry-after-timeout; weak/absent native
-      idempotency forces deterministic-name + durable-tag + inventory +
-      quarantine instead of blind retry.
-    - [ ] Executor-side epoch rejection: RPCs carry `{cell_id, shard_id,
-      shard_epoch, operation_id}`; the executor rejects a `shard_epoch` below
-      the highest accepted **for that `(cell_id, shard_id)`** (persisted by
-      that key, not by team and not as one global value).
+      `operation_id`/`command_id`. The `IdentityTuple` type rides on every
+      operation row, the executor-RPC fencing envelope, the launcher outbox
+      intent, and the executor accepted-epoch key
+      (`crates/ah-local-db/src/operations.rs` `IdentityTuple`;
+      `crates/ah-executor-control-proto/src/lib.rs` `RpcFencing`).
+      `(cell_id, shard_id)` is the fencing key; `shard_epoch` is compared ONLY
+      within the same `(cell_id, shard_id)` (the operations worker's
+      `current_epoch` fence + the executor's per-key accepted-epoch store);
+      `org_id` is scoping only.
+    - [X] **First-release model = DB-claimed workflows + optimistic
+      concurrency**: a compare-and-swap on the row `version`/`shard_epoch`
+      (`ShardStore::cas_bump_epoch`, `crates/ah-local-db/src/shards.rs`) lets
+      exactly one concurrent transition win — no long-lived owner lease. The
+      operations worker claims `operations` rows via `FOR UPDATE SKIP LOCKED`
+      on PostgreSQL / an atomic conditional `UPDATE` on SQLite
+      (`OperationsStore::claim_next`).
+    - [X] `server_nodes` registry (`ServerNodeStore`) + `shards` table keyed
+      by the **splittable** `cell_id` + `org_id:shard_kind:partition_id`
+      (`shard_id_for`) + leaderless claim (`ShardStore::claim`, the portable
+      conditional-UPDATE form of `SELECT … FOR UPDATE SKIP LOCKED`: bump
+      `epoch`, set owner, renew deadline); a dead owner's expired shards are
+      reclaimed by a peer (`crates/ah-local-db/src/shards.rs`). Every org
+      starts at one partition; the key is splittable from day one.
+    - [X] **Lease deadlines in database time** (`transaction_timestamp()` on
+      PostgreSQL / `strftime('now')` on SQLite, both DB-evaluated), compared
+      on the DB; renewal (`ShardStore::renew`) is a conditional update fenced
+      on `owner_node` + `epoch`. No host-clock comparisons
+      (`crates/ah-local-db/src/db_time.rs`).
+    - [X] `operations` outbox on the PRODUCTION launch path: the
+      `VmSessionLauncher::launch` trait impl
+      (`CloudVmSessionLauncher::launch` → `launch_via_outbox` →
+      `intend_via_outbox`, `crates/ah-cli/src/agent/cloud_vm_session_launcher.rs`)
+      writes the create op in the SAME txn as the `creating` lease intent
+      (`OperationsStore::intend_lease_and_enqueue`) and RETURNS — it does NOT
+      create inline. The op is stamped with the shard epoch (read from the
+      ensured `shards` row) + a provider idempotency token derived from
+      `operation_id` (`provider_idempotency_key`); the stable `operation_id` is
+      derived from the bootstrap JTI so a re-launch dedupes. Teardown is
+      symmetric (`teardown` → `teardown_via_outbox`: flip the goal + enqueue a
+      `delete` op the worker performs). The legacy inline `intend_and_create` is
+      retired from the trait path (kept only for worker-less callers/tests).
+      Migration:
+      `crates/ah-local-db/migrations/20260619000002_add_operations_outbox.{up,down}.sql`
+      (+ `migrations/postgres/` copy).
+    - [X] Operations worker is what calls the provider: it claims the op
+      (`FOR UPDATE SKIP LOCKED` / conditional UPDATE), runs the substrate create
+      (`create_vm_with_idempotency`) ONLY while its shard epoch is current
+      (fences a stale-owner op without touching the provider), uses the stable
+      provider token, records the substrate id + drives the lease toward
+      `running`; the delete op performs delete → confirm-gone via `list` →
+      `mark_terminated` (I3). An ambiguous timeout → `uncertain`, resolved by
+      the M3 reconciler (adopt-by-tag), never a blind re-create
+      (`crates/ah-cli/src/agent/operations_worker.rs`). The worker is spawned
+      in production from `crates/ah-cli/src/daemon/runtime.rs` (the M4 block).
+    - [X] **Adapter idempotency-capability descriptor**:
+      `CloudOrchestrator::idempotency_capability(op) -> IdempotencyCapability`
+      (`crates/ah-cloud-vm/src/lib.rs`). AWS advertises a native `ClientToken`
+      (24h retention) injected on RunInstances; GCP advertises a native
+      `requestId` injected on instances.insert; the remaining non-native
+      adapters use the **real** deterministic-name + adopt-by-tag fallback: the
+      shared default `create_vm_with_idempotency` derives a stable resource name
+      from the token (`deterministic_vm_name`) and adopts an existing resource by
+      its `ah-lease-id` tag (`list_tagged`) BEFORE creating, so a retry never
+      blind-creates a second resource (`crates/ah-cloud-vm/src/lib.rs`). OVH —
+      the documented no-tag-surface exception — overrides this with a truthful
+      `lookup_by_tag=false, safe_retry_after_timeout=false` capability +
+      deterministic-name-only create (`crates/ah-cloud-vm/src/ovh.rs`).
+    - [X] Executor-side epoch rejection on the REAL serving path: the executor
+      RPC envelope carries `{cell_id, shard_id, shard_epoch, operation_id}`
+      (`RpcFencing` / `FencedPullRpcRequest`, sent by `unary_call_fenced`); the
+      production serving call site
+      (`crates/ah-cli/src/server/enrollment_pool.rs` `drive_connection`) routes
+      the inbound QUIC connection through `serve_connection_fenced` backed by a
+      DB-backed `ExecutorEpochFence` (`build_executor_epoch_fence` opens the
+      durable executor-local DB). The executor rejects a `shard_epoch` below the
+      highest accepted **for that `(cell_id, shard_id)`**, persisted by that key
+      in the `executor_accepted_epochs` table so it survives a process restart
+      (`crates/ah-local-db/src/executor_epoch.rs`,
+      `ExecutorEpochFence`/`dispatch_fenced`/`serve_connection_fenced` in
+      `crates/ah-cli/src/server/pull_rpc_dispatcher.rs`).
 
 *** Verification
     - test_name: shard_claimed_leaderlessly
       description: two replicas race to claim a shard; exactly one wins, epoch bumps once.
+      status: passing
+      impl: shard_claimed_leaderlessly in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: stale_owner_create_is_provider_noop
       description: owner validates epoch, pauses, loses the shard to a peer, then resumes and issues create — the provider idempotency token makes it a no-op; exactly one VM exists.
+      status: passing
+      impl: stale_owner_create_is_provider_noop in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: lost_provider_response_no_double_create
       description: provider create succeeds but the HTTP response is lost; the op goes `uncertain` and reconcile adopts the existing resource by tag (no second create).
+      status: passing
+      impl: lost_provider_response_no_double_create in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: executor_rejects_stale_epoch_rpc
       description: a buffered RPC from an old owner is rejected at the executor on epoch check.
+      status: passing
+      impl: executor_rejects_stale_epoch_rpc in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: dead_owner_shards_reclaimed
       description: a stopped owner's shards become claimable; a peer reconciles that team's leases.
+      status: passing
+      impl: dead_owner_shards_reclaimed in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: epoch_is_compared_per_shard_not_globally
       description: epoch 12 of shard A and epoch 7 of shard B coexist; an RPC for shard B at epoch 7 is accepted while a stale shard-A RPC is rejected — proving the executor keys accepted-epoch by (cell_id, shard_id), not a single global/team value.
+      status: passing
+      impl: epoch_is_compared_per_shard_not_globally in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: db_claimed_workflow_optimistic_cas_rejects_conflict
       description: two replicas concurrently transition the same session workflow; the compare-and-swap on row version/epoch lets exactly one win, with no long-lived owner lease involved.
+      status: passing
+      impl: db_claimed_workflow_optimistic_cas_rejects_conflict in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: shard_split_cutover_fences_old_epoch
       description: splitting a hot org's shard quiesces the old owner at epoch e and starts partition owners at e+1; an operation carrying epoch ≤ e is fenced as a stale-owner op.
+      status: passing
+      impl: shard_split_cutover_fences_old_epoch in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: lease_expiry_uses_db_time_not_host_clock
       description: skewing a replica's host clock does not cause premature failover or split ownership; expiry is decided by transaction_timestamp().
+      status: passing
+      impl: lease_expiry_uses_db_time_not_host_clock in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: weak_idempotency_adapter_uses_deterministic_name
       description: an adapter advertising no native idempotency token provisions via deterministic name + tag + inventory lookup, and a retry adopts the existing resource rather than creating a second.
+      status: passing
+      impl: weak_idempotency_adapter_uses_deterministic_name in crates/ah-cli/tests/durable_execution_m4.rs
 
 ** M5: Executor gateways + durable command queue (multi-team executors)
    :PROPERTIES:

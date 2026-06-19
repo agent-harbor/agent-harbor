@@ -228,6 +228,52 @@ impl CloudOrchestrator for OvhCloudOrchestrator {
         "ovh-cloud"
     }
 
+    /// M4 §4: OVH is the documented I2 exception — its instance-create API has
+    /// **no tag/label/metadata surface**, so the lease identity cannot be
+    /// stamped where a `list` could later enumerate it. Therefore OVH:
+    ///
+    /// - derives a **deterministic resource name** from the stable token, so a
+    ///   retried create targets the SAME name (the only idempotency lever the
+    ///   API offers);
+    /// - advertises `lookup_by_tag = false` (no tag surface to adopt by) and
+    ///   `safe_retry_after_timeout = false` — OVH does not enforce name
+    ///   uniqueness, so an ambiguous timeout must NOT be blindly retried; the
+    ///   operations worker marks the op `uncertain` and reconciliation resolves
+    ///   it by the server-recorded instance id (never a blind re-create).
+    fn idempotency_capability(&self, _op: crate::OpKind) -> crate::IdempotencyCapability {
+        crate::IdempotencyCapability {
+            native_token: false,
+            token_retention: None,
+            deterministic_naming: true,
+            lookup_by_tag: false,
+            safe_retry_after_timeout: false,
+        }
+    }
+
+    /// M4 §4: derive the deterministic name from the stable token and forward
+    /// to [`Self::create_vm_with_bootstrap`]. OVH has no tag surface, so the
+    /// generic adopt-by-tag fallback is deliberately NOT used here (it could
+    /// adopt an arbitrary project instance); idempotency is the deterministic
+    /// name plus server-recorded-id reconciliation.
+    fn create_vm_with_idempotency(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        let det_name = if idempotency_token.is_empty() {
+            opts.name.map(|s| s.to_string())
+        } else {
+            Some(crate::deterministic_vm_name(idempotency_token))
+        };
+        let opts_det = VmCreateOptions {
+            name: det_name.as_deref(),
+            ..opts.clone()
+        };
+        self.create_vm_with_bootstrap(&opts_det, bootstrap, tags)
+    }
+
     fn create_vm_with_bootstrap(
         &self,
         opts: &VmCreateOptions,

@@ -20,11 +20,75 @@ use std::sync::Arc;
 
 use ah_executor_control_proto::{
     AgentExitPayload, BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload,
-    BranchStatusPayload, BranchesPayload, PullRpcError, PullRpcRequest, PullRpcResponse,
-    SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload, read_message, write_message,
+    BranchStatusPayload, BranchesPayload, FencedPullRpcRequest, PullRpcError, PullRpcRequest,
+    PullRpcResponse, RpcFencing, SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload,
+    read_frame_bytes, read_message, write_message,
 };
+use ah_local_db::{AnyPool, EpochCheck, ExecutorEpochStore};
 use async_trait::async_trait;
 use tracing::{debug, warn};
+
+/// Executor-side epoch fence (Durable-Execution-State-and-HA M4 §4). Persists
+/// the highest accepted `shard_epoch` per `(cell_id, shard_id)` in the
+/// executor-local database ([`ExecutorEpochStore`]) so the gate survives a
+/// process restart, and rejects any RPC whose epoch is below the stored value
+/// for that exact key (never a global value, never keyed by team).
+#[derive(Clone)]
+pub struct ExecutorEpochFence {
+    pool: AnyPool,
+}
+
+impl ExecutorEpochFence {
+    /// Wrap the executor-local connection pool.
+    pub fn new(pool: AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Check-and-record an RPC's fencing tuple. `Ok(())` when accepted (and the
+    /// per-key high-water mark advanced if higher); `Err(envelope)` with the
+    /// `stale_shard_epoch` code when the RPC is from an old owner.
+    pub async fn check(&self, fencing: &RpcFencing) -> Result<(), PullRpcError> {
+        let store = ExecutorEpochStore::new(&self.pool);
+        match store
+            .check_and_record(&fencing.cell_id, &fencing.shard_id, fencing.shard_epoch)
+            .await
+        {
+            Ok(EpochCheck::Accepted) => Ok(()),
+            Ok(EpochCheck::Rejected { highest_accepted }) => {
+                warn!(
+                    component = "pull-rpc-dispatcher",
+                    cell_id = %fencing.cell_id,
+                    shard_id = %fencing.shard_id,
+                    rpc_epoch = fencing.shard_epoch,
+                    highest_accepted,
+                    operation_id = %fencing.operation_id,
+                    "M4: rejecting stale-owner RPC (shard_epoch below highest accepted for this (cell_id, shard_id))"
+                );
+                Err(PullRpcError::stale_epoch(format!(
+                    "shard_epoch {} is below the highest accepted ({}) for ({}, {})",
+                    fencing.shard_epoch, highest_accepted, fencing.cell_id, fencing.shard_id
+                )))
+            }
+            Err(e) => Err(PullRpcError::internal(format!("epoch fence error: {e}"))),
+        }
+    }
+}
+
+/// Fence-then-dispatch (Durable-Execution-State-and-HA M4 §4). Checks the
+/// fencing tuple against the executor's durable accepted-epoch state FIRST; a
+/// stale-owner RPC is rejected with `stale_shard_epoch` and the underlying
+/// [`LocalServices`] method is **never** invoked. An accepted RPC proceeds to
+/// the normal [`dispatch`].
+pub async fn dispatch_fenced(
+    services: &dyn LocalServices,
+    fence: &ExecutorEpochFence,
+    fenced: FencedPullRpcRequest,
+) -> PullRpcResponse {
+    if let Err(envelope) = fence.check(&fenced.fencing).await {
+        return PullRpcResponse::Error(envelope);
+    }
+    dispatch(services, fenced.request).await
+}
 
 /// Side-effecting trait the dispatcher calls into. Production wires this
 /// to the in-VM AgentFS branch service + recorder; tests inject mocks.
@@ -296,6 +360,98 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             match services.execute_agent(req).await {
                 Ok(p) => PullRpcResponse::AgentExited(p),
                 Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+    }
+}
+
+/// Accept and serve one inbound bidi stream carrying a
+/// [`FencedPullRpcRequest`] (Durable-Execution-State-and-HA M4 §4). Decodes the
+/// request, runs the **epoch fence first** (a stale-owner RPC is rejected
+/// before any [`LocalServices`] method runs), then encodes the response.
+async fn serve_one_fenced_stream(
+    services: Arc<dyn LocalServices>,
+    fence: ExecutorEpochFence,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+) {
+    // Read the raw frame once, then prefer the fenced envelope. A legacy
+    // sender that still writes a bare `PullRpcRequest` (e.g. the Hello
+    // handshake path or an older client) is dispatched UNFENCED so the
+    // serving side is always fenced-capable without breaking existing peers.
+    let bytes = match read_frame_bytes(recv).await {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(
+                component = "pull-rpc-dispatcher",
+                error = %err,
+                "failed to read inbound pull-RPC frame; dropping stream"
+            );
+            return;
+        }
+    };
+    let response = match serde_json::from_slice::<FencedPullRpcRequest>(&bytes) {
+        Ok(fenced) => {
+            debug!(
+                component = "pull-rpc-dispatcher",
+                method = fenced.request.method_name(),
+                cell_id = %fenced.fencing.cell_id,
+                shard_id = %fenced.fencing.shard_id,
+                shard_epoch = fenced.fencing.shard_epoch,
+                "dispatching fenced pull-RPC"
+            );
+            dispatch_fenced(services.as_ref(), &fence, fenced).await
+        }
+        Err(_) => match serde_json::from_slice::<PullRpcRequest>(&bytes) {
+            Ok(request) => {
+                debug!(
+                    component = "pull-rpc-dispatcher",
+                    method = request.method_name(),
+                    "dispatching legacy unfenced pull-RPC (no fencing tuple on the wire)"
+                );
+                dispatch(services.as_ref(), request).await
+            }
+            Err(err) => {
+                warn!(
+                    component = "pull-rpc-dispatcher",
+                    error = %err,
+                    "inbound frame is neither a fenced nor a bare pull-RPC request; dropping stream"
+                );
+                return;
+            }
+        },
+    };
+    if let Err(err) = write_message(send, &response).await {
+        warn!(component = "pull-rpc-dispatcher", error = %err, "failed to write fenced pull-RPC response");
+        return;
+    }
+    if let Err(err) = send.finish() {
+        debug!(component = "pull-rpc-dispatcher", error = %err, "send.finish() error (often benign)");
+    }
+}
+
+/// Drive an inbound QUIC connection whose streams carry
+/// [`FencedPullRpcRequest`]s (Durable-Execution-State-and-HA M4 §4): every RPC
+/// is epoch-fenced against the executor's durable accepted-epoch state before
+/// it runs. This is the production executor RPC path once the canonical
+/// identity tuple is threaded onto RPCs.
+pub async fn serve_connection_fenced(
+    conn: quinn::Connection,
+    services: Arc<dyn LocalServices>,
+    fence: ExecutorEpochFence,
+) {
+    loop {
+        match conn.accept_bi().await {
+            Ok((mut send, mut recv)) => {
+                let services = services.clone();
+                let fence = fence.clone();
+                tokio::spawn(async move {
+                    serve_one_fenced_stream(services, fence, &mut send, &mut recv).await;
+                });
+            }
+            Err(err) => {
+                debug!(component = "pull-rpc-dispatcher", error = %err, "QUIC connection closed; fenced dispatcher exiting");
+                return;
             }
         }
     }

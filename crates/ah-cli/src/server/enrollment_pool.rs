@@ -873,6 +873,45 @@ async fn run_enrollment_task(
 /// so the LR1 idle-shutdown trigger can fire after the window). The
 /// dispatch sites (pull-RPC, session-launch, AHR recording stream)
 /// are the only writers to `activity.last_activity`.
+/// M4 §4: open the executor-local durable DB and build the
+/// [`ExecutorEpochFence`](crate::server::pull_rpc_dispatcher::ExecutorEpochFence)
+/// that backs the production fenced serving path. The accepted-epoch state lives
+/// in the `executor_accepted_epochs` table (created by the M4 migration), keyed
+/// by `(cell_id, shard_id)`, so the highest accepted epoch survives an executor
+/// process restart. Returns `None` (with a warning) when the DB cannot be
+/// opened, so the caller can fall back to the unfenced serving path rather than
+/// dropping all RPCs.
+async fn build_executor_epoch_fence(
+) -> Option<crate::server::pull_rpc_dispatcher::ExecutorEpochFence> {
+    let db_path = ah_daemon::recorder::default_daemon_db_path();
+    if let Some(parent) = db_path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            warn!(
+                component = "ah-enrollment-pool",
+                ?parent,
+                error = %err,
+                "M4: could not ensure executor epoch-store directory; serving unfenced"
+            );
+            return None;
+        }
+    }
+    let url = format!("sqlite:{}", db_path.to_string_lossy());
+    match ah_local_db::Database::open(&url, &Default::default()).await {
+        Ok(db) => Some(crate::server::pull_rpc_dispatcher::ExecutorEpochFence::new(
+            db.pool().clone(),
+        )),
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                url = %url,
+                error = %err,
+                "M4: could not open executor epoch store; serving unfenced (stale-epoch RPCs not rejected)"
+            );
+            None
+        }
+    }
+}
+
 async fn drive_connection(
     name: &str,
     entry: &EnrollmentEntry,
@@ -937,9 +976,36 @@ async fn drive_connection(
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
         Arc::new(in_vm_services);
     let dispatcher_conn = conn.clone();
+
+    // M4 §4: build the executor-side epoch fence over a DURABLE executor-local
+    // DB so a stale-epoch RPC is rejected in production AND the highest-accepted
+    // epoch per (cell_id, shard_id) survives a process restart. We route the
+    // serving path through `serve_connection_fenced`: every inbound RPC that
+    // carries the `RpcFencing` tuple is checked against the durable
+    // accepted-epoch state before any LocalServices method runs; a legacy
+    // unfenced frame still dispatches (the dispatcher tolerates both).
+    let executor_epoch_fence = build_executor_epoch_fence().await;
     let dispatcher_task = tokio::spawn(async move {
-        crate::server::pull_rpc_dispatcher::serve_connection(dispatcher_conn, dispatcher_services)
-            .await;
+        match executor_epoch_fence {
+            Some(fence) => {
+                crate::server::pull_rpc_dispatcher::serve_connection_fenced(
+                    dispatcher_conn,
+                    dispatcher_services,
+                    fence,
+                )
+                .await;
+            }
+            None => {
+                // The durable epoch store could not be opened; fall back to the
+                // unfenced serving path so the executor still serves RPCs rather
+                // than going dark. This is logged at build time.
+                crate::server::pull_rpc_dispatcher::serve_connection(
+                    dispatcher_conn,
+                    dispatcher_services,
+                )
+                .await;
+            }
+        }
     });
 
     let mut ticker = tokio::time::interval(heartbeat.interval);

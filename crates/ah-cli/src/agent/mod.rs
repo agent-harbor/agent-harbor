@@ -14,6 +14,7 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod models;
+pub mod operations_worker;
 pub mod reconciler;
 pub mod start;
 pub mod status;

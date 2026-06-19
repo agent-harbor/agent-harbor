@@ -7,11 +7,15 @@
 //! and other local state using SQLite as the backing database.
 
 pub mod connection;
+pub mod db_time;
 pub mod delegated_agents;
 pub mod enrollment;
+pub mod executor_epoch;
 pub mod executor_features;
 pub mod instance_leases;
 pub mod migrations;
+pub mod operations;
+pub mod shards;
 pub mod models;
 pub mod pending_drafts;
 pub mod placement;
@@ -112,6 +116,32 @@ pub use instance_leases::{
 };
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
+
+/// Database-time helpers (Durable-Execution-State-and-HA M4 §4): lease
+/// deadlines + expiry are computed/compared in DB time, never host clocks.
+pub use db_time::{db_now, db_now_plus};
+
+/// Operations outbox (Durable-Execution-State-and-HA M4 §4/§5): the durable
+/// at-least-once / effectively-once substrate-mutation ledger, the canonical
+/// identity tuple, and the provider-idempotency-token seed.
+pub use operations::{
+    ClaimedOp, EnqueueOp, IdentityTuple, OpError, OpResult, OpState, OperationsStore,
+    provider_idempotency_key,
+};
+
+/// Shard ownership coordinator (Durable-Execution-State-and-HA M4 §4):
+/// leaderless claim + DB-time lease renewal + the shard-split state machine
+/// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
+/// constructor.
+pub use shards::{
+    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, ServerNodeStore,
+    Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+};
+
+/// Executor-side accepted-epoch store (Durable-Execution-State-and-HA M4 §4):
+/// the executor's durable, per-`(cell_id, shard_id)` highest-accepted epoch
+/// used to reject stale-owner RPCs across process restarts.
+pub use executor_epoch::{EpochCheck, ExecutorEpochError, ExecutorEpochResult, ExecutorEpochStore};
 
 /// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{

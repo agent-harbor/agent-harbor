@@ -154,6 +154,47 @@ pub enum PullRpcRequest {
     },
 }
 
+/// **Canonical identity tuple carried on every executor RPC**
+/// (Durable-Execution-State-and-HA M4 §4): `{cell_id, shard_id, shard_epoch,
+/// operation_id}`. The executor **rejects any `shard_epoch` lower than the
+/// highest it has accepted for that exact `(cell_id, shard_id)`** — so a
+/// buffered command from an old shard owner cannot execute, while another
+/// shard's independent epoch is unaffected. `org_id` is carried for scoping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcFencing {
+    pub cell_id: String,
+    pub org_id: String,
+    pub shard_id: String,
+    pub shard_epoch: i64,
+    pub operation_id: String,
+}
+
+/// A [`PullRpcRequest`] wrapped with its [`RpcFencing`] tuple
+/// (Durable-Execution-State-and-HA M4 §4). The server-side caller stamps the
+/// fencing of the shard that owns the target session; the executor checks it
+/// against its durable per-`(cell_id, shard_id)` highest-accepted epoch before
+/// running the request, rejecting a stale-owner RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FencedPullRpcRequest {
+    pub fencing: RpcFencing,
+    pub request: PullRpcRequest,
+}
+
+/// The error code an executor returns when it rejects an RPC whose
+/// `shard_epoch` is below the highest it has accepted for the `(cell_id,
+/// shard_id)` key — a stale-owner RPC (Durable-Execution-State-and-HA M4 §4).
+pub const STALE_EPOCH_CODE: &str = "stale_shard_epoch";
+
+impl PullRpcError {
+    /// Build the stale-epoch rejection envelope.
+    pub fn stale_epoch(detail: impl Into<String>) -> Self {
+        Self {
+            code: STALE_EPOCH_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+}
+
 impl PullRpcRequest {
     /// Stable string used for tracing/log lines. Mirrors the variant name
     /// in lowercase snake_case.
@@ -425,6 +466,37 @@ where
     Ok(serde_json::from_slice(&buf)?)
 }
 
+/// Read one length-prefixed frame and return its raw JSON bytes (without
+/// deserializing). Used by the executor-side fenced dispatcher, which tries to
+/// decode the bytes as a [`FencedPullRpcRequest`] first and falls back to a bare
+/// [`PullRpcRequest`] for legacy unfenced senders.
+pub async fn read_frame_bytes<R>(reader: &mut R) -> Result<Vec<u8>, CodecError>
+where
+    R: AsyncReadExt + Unpin + ?Sized,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(CodecError::Truncated);
+        }
+        Err(err) => return Err(CodecError::Io(err)),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        return Err(CodecError::TooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(|err| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            CodecError::Truncated
+        } else {
+            CodecError::Io(err)
+        }
+    })?;
+    Ok(buf)
+}
+
 // =============================================================================
 // QUIC convenience helpers
 // =============================================================================
@@ -441,6 +513,30 @@ pub async fn unary_call(
         .await
         .map_err(|err| CodecError::Io(io::Error::new(io::ErrorKind::BrokenPipe, err)))?;
     write_message(&mut send, request).await?;
+    send.finish().map_err(|err| CodecError::Io(io::Error::other(err)))?;
+    let response: PullRpcResponse = read_message(&mut recv).await?;
+    Ok(response)
+}
+
+/// Like [`unary_call`] but wraps the request in a [`FencedPullRpcRequest`]
+/// carrying the canonical [`RpcFencing`] tuple (Durable-Execution-State-and-HA
+/// M4 §4) — the production executor RPC path. The executor checks the tuple
+/// against its durable per-`(cell_id, shard_id)` highest-accepted epoch and
+/// rejects a stale-owner RPC before running the request.
+pub async fn unary_call_fenced(
+    conn: &quinn::Connection,
+    fencing: RpcFencing,
+    request: &PullRpcRequest,
+) -> Result<PullRpcResponse, CodecError> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| CodecError::Io(io::Error::new(io::ErrorKind::BrokenPipe, err)))?;
+    let fenced = FencedPullRpcRequest {
+        fencing,
+        request: request.clone(),
+    };
+    write_message(&mut send, &fenced).await?;
     send.finish().map_err(|err| CodecError::Io(io::Error::other(err)))?;
     let response: PullRpcResponse = read_message(&mut recv).await?;
     Ok(response)

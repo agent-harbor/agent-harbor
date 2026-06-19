@@ -428,15 +428,25 @@ async fn cloud_launcher_create_carries_lease_and_owner_tags() {
     );
 }
 
-/// M2 (Fix 2): the PRODUCTION handler/session-driver path drives the full
-/// §5 lease lifecycle. This test exercises the exact trait calls the REST
-/// handler (`crates/ah-rest-server/src/handlers/vm_sessions.rs`) makes, in
-/// the same order — `launch()` → `on_enrolled()` (post-enrollment) →
-/// `teardown()` (post agent-run) — against the SAME production object the
-/// daemon installs on `AppState` (the `RoutingVmSessionLauncher`), NOT via
-/// bespoke launcher methods. It asserts the lease progresses
-/// `creating → running → desired_terminated → terminated` and the resource
-/// is deleted + confirmed gone.
+/// M2/M4: the PRODUCTION handler/session-driver path drives the full §5
+/// lease lifecycle THROUGH THE OPERATIONS OUTBOX. This test exercises the
+/// exact trait calls the REST handler
+/// (`crates/ah-rest-server/src/handlers/vm_sessions.rs`) makes, in the same
+/// order — `launch()` → (worker creates) → `on_enrolled()` (post-enrollment)
+/// → `teardown()` (post agent-run) → (worker deletes) — against the SAME
+/// production object the daemon installs on `AppState` (the
+/// `RoutingVmSessionLauncher`).
+///
+/// As of M4 `launch()`/`teardown()` no longer touch the provider INLINE:
+/// `launch()` commits the `creating` lease + a create `operations` row in one
+/// txn, and the **operations worker** performs the provider create (with the
+/// stable idempotency token, only while the shard epoch is current). Teardown
+/// flips the goal + enqueues a delete op the worker performs (delete → confirm
+/// gone → terminal, I3). This test drives the worker between the trait calls,
+/// proving the same invariants the inline path proved — now via the outbox:
+/// intent-before-create ordering (I1), tags reach create (I2), terminal only
+/// after delete+confirm (I3) — and the lease progresses
+/// `creating → running → desired_terminated → terminated`.
 #[tokio::test]
 async fn handler_path_drives_lease_creating_to_terminated() {
     let db = Database::open_in_memory().await.expect("in-memory db");
@@ -456,7 +466,14 @@ async fn handler_path_drives_lease_creating_to_terminated() {
     let store = LeaseStore::new(&pool);
     let launch_spec = spec("aws-ec2", jti);
 
-    // --- Step (2) in the handler: launch() (intend `creating` + create). ---
+    // The worker's orchestrator registry (the daemon resolves these from env;
+    // here we inject the same mock the launcher uses, keyed by cloud id).
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+
+    // --- Step (2) in the handler: launch() commits `creating` + create OP.
+    //     The provider is NOT touched yet (the worker does that). ---
     router.launch(&launch_spec).await.expect("handler launch");
     let lease = store.get(&lease_id).await.unwrap().expect("lease exists after launch");
     assert_eq!(
@@ -464,11 +481,36 @@ async fn handler_path_drives_lease_creating_to_terminated() {
         LeaseState::Creating,
         "launch commits `creating`"
     );
-    let vm_id = lease.vm_id.clone().expect("vm_id recorded after create");
+    assert!(
+        lease.vm_id.is_none(),
+        "launch does NOT create inline; vm_id is only set once the worker runs"
+    );
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"),
+        "the provider was NOT called inline by launch()"
+    );
+
+    // --- The OPERATIONS WORKER claims the create op and performs the provider
+    //     create (with the stable token), recording vm_id on the lease. ---
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+
+    // I1: the `creating` lease row existed BEFORE the substrate create ran
+    // (the worker observed `creating` at create time — intent-before-create).
+    assert_eq!(
+        mock.lease_state_at_create(),
+        Some(Some(LeaseState::Creating)),
+        "the worker-driven create saw the `creating` lease already committed (I1)"
+    );
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
+    let vm_id = lease.vm_id.clone().expect("vm_id recorded after worker-driven create");
     assert!(
         mock.list_vms().unwrap().iter().any(|v| v.id == vm_id),
-        "the resource exists after create"
+        "the resource exists after the worker create"
     );
+    // I2: the durable tags reached the create call the worker issued.
+    let at_create = mock.tags_at_create().expect("worker create recorded tags");
+    assert_eq!(at_create.get("ah-lease-id").map(String::as_str), Some(lease_id.as_str()));
+    assert_eq!(at_create.get("ah-owner").map(String::as_str), Some("deploy-test"));
 
     // --- Step (3) in the handler: on_enrolled() after the presence
     //     registry reports the executor enrolled → lease `running`. ---
@@ -484,8 +526,8 @@ async fn handler_path_drives_lease_creating_to_terminated() {
     );
     assert_eq!(lease.executor_id.as_deref(), Some("exec-handler"));
 
-    // --- Steps (4)+(5) in the handler: teardown() after the agent run →
-    //     desired_terminated → delete_vm → confirm gone → terminated. ---
+    // --- Steps (4)+(5) in the handler: teardown() flips desired + enqueues a
+    //     delete op; the worker performs delete → confirm gone → terminal. ---
     router.teardown(&launch_spec).await.expect("handler teardown");
     let lease = store.get(&lease_id).await.unwrap().unwrap();
     assert_eq!(
@@ -493,6 +535,15 @@ async fn handler_path_drives_lease_creating_to_terminated() {
         "terminated",
         "teardown flips desired (step 4)"
     );
+    assert_ne!(
+        lease.state,
+        LeaseState::Terminated,
+        "teardown alone does NOT mark terminal; the worker does after confirm-gone (I3)"
+    );
+
+    // The worker drains the delete op: delete → list-confirm-gone → terminal.
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
     assert_eq!(
         lease.state,
         LeaseState::Terminated,

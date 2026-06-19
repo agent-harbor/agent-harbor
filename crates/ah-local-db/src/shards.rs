@@ -1,0 +1,570 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Shard ownership coordinator — Durable-Execution-State-and-HA M4 (§4).
+//!
+//! The [`ShardStore`] is the leaderless ownership coordinator over the
+//! `shards` table (created in M1). It implements axis-1 (team/session)
+//! ownership for the active-active fleet:
+//!
+//! - **Leaderless claim.** Any replica claims an unowned/expired shard with a
+//!   single atomic conditional `UPDATE` (the portable equivalent of
+//!   `SELECT … FOR UPDATE SKIP LOCKED` — on PostgreSQL the row lock makes the
+//!   loser skip; on SQLite the single-writer serialization plus the
+//!   claimability predicate in the `WHERE` makes exactly one updater win).
+//!   The claim bumps `epoch`, sets `owner_node`, and renews the deadline.
+//! - **DB-time lease deadlines (§4).** Deadlines are computed and compared in
+//!   **database time** ([`crate::db_time::db_now`]), never on application-host
+//!   clocks — a skewed replica clock can therefore neither cause premature
+//!   failover nor split ownership. Renewal is a conditional update fenced on
+//!   `owner_node` + `epoch`.
+//! - **Shard split state machine (§4).** Splitting a hot org's shard quiesces
+//!   the old owner at epoch *e* and starts the new partition owners at *e+1*;
+//!   an operation carrying epoch ≤ *e* is fenced exactly like a stale-owner
+//!   op (see [`crate::operations`]). `split_state` + `split_cutover_epoch`
+//!   carry the cutover.
+//!
+//! The `shard_epoch` of a shard is meaningful **only** within the same
+//! `(cell_id, shard_id)`; comparing epochs across shards is never done here.
+
+use sqlx::{AnyPool, Row};
+
+use crate::db_time::db_now;
+
+/// The default cell id for single-cell deployments (§4: `cell_id` rides on
+/// every fencing tuple so the move to a cell-based topology — M9 — needs no
+/// API change).
+pub const DEFAULT_CELL_ID: &str = "default";
+
+/// The default `shard_kind` segment of a `shard_id`. Every org starts at one
+/// partition; the routing/schema never assume one-partition-per-org.
+pub const DEFAULT_SHARD_KIND: &str = "session";
+
+/// The default `partition_id` for an org that has not been split.
+pub const DEFAULT_PARTITION_ID: &str = "0";
+
+/// Split lifecycle marker stored in `shards.split_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitState {
+    /// The old owner is quiescing at the cutover epoch; operations carrying an
+    /// epoch ≤ `split_cutover_epoch` are fenced.
+    Quiescing,
+    /// The split has cut over; the new partition owners run at
+    /// `split_cutover_epoch + 1`.
+    CutOver,
+}
+
+impl SplitState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SplitState::Quiescing => "quiescing",
+            SplitState::CutOver => "cut_over",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "quiescing" => SplitState::Quiescing,
+            "cut_over" => SplitState::CutOver,
+            _ => return None,
+        })
+    }
+}
+
+/// Build the canonical `shard_id = org_id : shard_kind : partition_id` (§4).
+pub fn shard_id_for(org_id: &str, shard_kind: &str, partition_id: &str) -> String {
+    format!("{org_id}:{shard_kind}:{partition_id}")
+}
+
+/// A `shards` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shard {
+    pub cell_id: String,
+    pub shard_id: String,
+    pub org_id: String,
+    pub partition_id: String,
+    pub owner_node: Option<String>,
+    pub epoch: i64,
+    pub lease_deadline: Option<String>,
+    pub split_state: Option<SplitState>,
+    pub split_cutover_epoch: Option<i64>,
+}
+
+/// Errors specific to the shard coordinator.
+#[derive(Debug, thiserror::Error)]
+pub enum ShardError {
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("no shard with id {0:?}")]
+    NotFound(String),
+}
+
+/// Result alias for shard-coordinator operations.
+pub type ShardResult<T> = std::result::Result<T, ShardError>;
+
+/// Outcome of a [`ShardStore::claim`] attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimOutcome {
+    /// `true` when this node won the claim (the row was unowned/expired and
+    /// this call bumped the epoch + took ownership).
+    pub claimed: bool,
+    /// The epoch AFTER the attempt (the bumped epoch on a win, or the current
+    /// owner's epoch when the claim was skipped because someone else owns it).
+    pub epoch: i64,
+    /// The owning node AFTER the attempt.
+    pub owner_node: Option<String>,
+}
+
+/// The server-node registry over the `server_nodes` table (§4).
+pub struct ServerNodeStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> ServerNodeStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Register (or refresh) this replica's row. Idempotent on `node_id`.
+    pub async fn register(
+        &self,
+        node_id: &str,
+        version: &str,
+        endpoint: &str,
+    ) -> ShardResult<()> {
+        let now = db_now(self.pool).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO server_nodes (node_id, version, endpoint, started_at, heartbeat_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                version = excluded.version,
+                endpoint = excluded.endpoint,
+                heartbeat_at = excluded.heartbeat_at
+            "#,
+        )
+        .bind(node_id)
+        .bind(version)
+        .bind(endpoint)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
+    pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
+        let now = db_now(self.pool).await?;
+        sqlx::query("UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?")
+            .bind(&now)
+            .bind(node_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Leaderless shard ownership coordinator over the `shards` table.
+pub struct ShardStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> ShardStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Ensure a `shards` row exists for `(cell_id, shard_id)`, unowned and at
+    /// epoch 0. Idempotent; never resets an existing row.
+    pub async fn ensure(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        org_id: &str,
+        partition_id: &str,
+    ) -> ShardResult<()> {
+        let now = db_now(self.pool).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO shards
+                (cell_id, shard_id, org_id, partition_id, owner_node, epoch, lease_deadline)
+            VALUES (?, ?, ?, ?, NULL, 0, ?)
+            ON CONFLICT(shard_id) DO NOTHING
+            "#,
+        )
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(org_id)
+        .bind(partition_id)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// **Leaderless claim (§4).** Claim `shard_id` for `node_id` if it is
+    /// unowned, already owned by this node, or its lease has expired in
+    /// **database time**. A win bumps `epoch`, sets `owner_node = node_id`,
+    /// and renews `lease_deadline = db_now + ttl`.
+    ///
+    /// The claim is a single atomic conditional `UPDATE` whose `WHERE` carries
+    /// the claimability predicate (the portable form of `SELECT … FOR UPDATE
+    /// SKIP LOCKED` + bump): on PostgreSQL concurrent claimers contend on the
+    /// row write-lock and exactly one's predicate still holds after it commits;
+    /// on SQLite the single-writer serialization gives the same "exactly one
+    /// winner, epoch bumps once" guarantee. Expiry is decided by
+    /// `lease_deadline < db_now` evaluated **on the database**, never against a
+    /// host clock.
+    pub async fn claim(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        node_id: &str,
+        ttl_secs: i64,
+    ) -> ShardResult<ClaimOutcome> {
+        let now = db_now(self.pool).await?;
+        let deadline = db_now_plus(self.pool, ttl_secs).await?;
+
+        // Atomic claim+bump: claimable iff unowned, owned-by-us, or expired in
+        // DB time. `epoch = epoch + 1` so a successful claim bumps exactly
+        // once. A re-claim by the SAME owner that still holds the lease does
+        // NOT bump (it is a renewal — see `renew`), so we only bump when the
+        // shard is genuinely (re)claimed: unowned/expired/owned-by-someone-else
+        // -that-expired. Owned-by-us-and-live is handled by `renew`.
+        let affected = sqlx::query(
+            r#"
+            UPDATE shards
+               SET owner_node = ?,
+                   epoch = epoch + 1,
+                   lease_deadline = ?
+             WHERE cell_id = ? AND shard_id = ?
+               AND ( owner_node IS NULL
+                     OR lease_deadline IS NULL
+                     OR lease_deadline < ? )
+            "#,
+        )
+        .bind(node_id)
+        .bind(&deadline)
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(&now)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+
+        let shard = self
+            .get(cell_id, shard_id)
+            .await?
+            .ok_or_else(|| ShardError::NotFound(shard_id.to_string()))?;
+        Ok(ClaimOutcome {
+            claimed: affected > 0,
+            epoch: shard.epoch,
+            owner_node: shard.owner_node,
+        })
+    }
+
+    /// **DB-time lease renewal (§4).** Conditional update fenced on
+    /// `owner_node` + `epoch`; the new deadline is computed in database time.
+    /// Returns `true` when the renewal applied (this node still owns the shard
+    /// at the given epoch), `false` when the fence rejected it (a peer
+    /// reclaimed it / the epoch moved on). No host-clock comparison anywhere.
+    pub async fn renew(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        node_id: &str,
+        epoch: i64,
+        ttl_secs: i64,
+    ) -> ShardResult<bool> {
+        let deadline = db_now_plus(self.pool, ttl_secs).await?;
+        let affected = sqlx::query(
+            r#"
+            UPDATE shards
+               SET lease_deadline = ?
+             WHERE cell_id = ? AND shard_id = ?
+               AND owner_node = ? AND epoch = ?
+            "#,
+        )
+        .bind(&deadline)
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(node_id)
+        .bind(epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Release ownership of a shard this node owns (graceful drain): clear
+    /// `owner_node` and the deadline so a peer can claim immediately. Fenced
+    /// on `owner_node` + `epoch`. Returns `true` when it applied.
+    pub async fn release(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> ShardResult<bool> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE shards
+               SET owner_node = NULL, lease_deadline = NULL
+             WHERE cell_id = ? AND shard_id = ?
+               AND owner_node = ? AND epoch = ?
+            "#,
+        )
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(node_id)
+        .bind(epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Begin a **shard split** (§4): the current owner quiesces at the cutover
+    /// epoch *e* (its current epoch). Operations carrying epoch ≤ *e* are then
+    /// fenced as stale-owner ops. Fenced on `owner_node` + `epoch`. Returns the
+    /// cutover epoch on success.
+    pub async fn begin_split(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> ShardResult<bool> {
+        let now = db_now(self.pool).await?;
+        let affected = sqlx::query(
+            r#"
+            UPDATE shards
+               SET split_state = ?, split_cutover_epoch = ?, lease_deadline = ?
+             WHERE cell_id = ? AND shard_id = ?
+               AND owner_node = ? AND epoch = ?
+            "#,
+        )
+        .bind(SplitState::Quiescing.as_str())
+        .bind(epoch)
+        .bind(&now)
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(node_id)
+        .bind(epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Complete a split cutover: bump the epoch to *e+1* (the new partition
+    /// owners' starting epoch) and mark `split_state = cut_over`. Any op still
+    /// carrying epoch ≤ *e* is now stale. Fenced on `owner_node` + the cutover
+    /// epoch. Returns the new (post-cutover) epoch on success.
+    pub async fn complete_split_cutover(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        node_id: &str,
+        cutover_epoch: i64,
+        ttl_secs: i64,
+    ) -> ShardResult<Option<i64>> {
+        let deadline = db_now_plus(self.pool, ttl_secs).await?;
+        let affected = sqlx::query(
+            r#"
+            UPDATE shards
+               SET epoch = ? , split_state = ?, lease_deadline = ?
+             WHERE cell_id = ? AND shard_id = ?
+               AND owner_node = ? AND epoch = ? AND split_cutover_epoch = ?
+            "#,
+        )
+        .bind(cutover_epoch + 1)
+        .bind(SplitState::CutOver.as_str())
+        .bind(&deadline)
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(node_id)
+        .bind(cutover_epoch)
+        .bind(cutover_epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected > 0 {
+            Ok(Some(cutover_epoch + 1))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// **Optimistic-concurrency CAS on the shard epoch (§4).** Any replica may
+    /// attempt to transition the shard by compare-and-swapping its `epoch`:
+    /// the update applies (and bumps `epoch` to `expected_epoch + 1`) ONLY when
+    /// the row's epoch still equals `expected_epoch`. Returns `true` for the
+    /// single winner of a concurrent race, `false` for the loser whose expected
+    /// epoch is stale. No long-lived owner lease is involved — the spec notes
+    /// that under the first-release DB-claimed model "the epoch is simply the
+    /// CAS version". This is the building block the session-workflow optimistic
+    /// transition uses.
+    pub async fn cas_bump_epoch(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        expected_epoch: i64,
+    ) -> ShardResult<bool> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE shards SET epoch = epoch + 1
+             WHERE cell_id = ? AND shard_id = ? AND epoch = ?
+            "#,
+        )
+        .bind(cell_id)
+        .bind(shard_id)
+        .bind(expected_epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Test-support: force the shard's `lease_deadline` to a DB-time value
+    /// `offset_secs` from `db_now` (negative = in the past), so a test can model
+    /// a dead/expired owner without sleeping. The deadline is still computed in
+    /// DB time, preserving the §4 discipline.
+    pub async fn set_deadline_for_test(
+        &self,
+        cell_id: &str,
+        shard_id: &str,
+        offset_secs: i64,
+    ) -> ShardResult<()> {
+        let deadline = db_now_plus(self.pool, offset_secs).await?;
+        sqlx::query("UPDATE shards SET lease_deadline = ? WHERE cell_id = ? AND shard_id = ?")
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(shard_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Read a shard row by `(cell_id, shard_id)`.
+    pub async fn get(&self, cell_id: &str, shard_id: &str) -> ShardResult<Option<Shard>> {
+        let row = sqlx::query(
+            r#"
+            SELECT cell_id, shard_id, org_id, partition_id, owner_node, epoch,
+                   lease_deadline, split_state, split_cutover_epoch
+              FROM shards
+             WHERE cell_id = ? AND shard_id = ?
+            "#,
+        )
+        .bind(cell_id)
+        .bind(shard_id)
+        .fetch_optional(self.pool)
+        .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row_to_shard(&row)?)),
+        }
+    }
+
+    /// The current epoch for `(cell_id, shard_id)`, or `None` if no row. The
+    /// fencing key check the operations worker + executor use.
+    pub async fn current_epoch(&self, cell_id: &str, shard_id: &str) -> ShardResult<Option<i64>> {
+        Ok(self.get(cell_id, shard_id).await?.map(|s| s.epoch))
+    }
+
+    /// List shards owned by `node_id`. Used by a peer reclaiming a dead
+    /// owner's shards.
+    pub async fn list_owned_by(&self, node_id: &str) -> ShardResult<Vec<Shard>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT cell_id, shard_id, org_id, partition_id, owner_node, epoch,
+                   lease_deadline, split_state, split_cutover_epoch
+              FROM shards
+             WHERE owner_node = ?
+             ORDER BY shard_id
+            "#,
+        )
+        .bind(node_id)
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(row_to_shard).collect()
+    }
+}
+
+/// `db_now + ttl_secs` rendered as the same ISO-8601 string the table stores,
+/// computed in **database time** (never on a host clock).
+async fn db_now_plus(pool: &AnyPool, ttl_secs: i64) -> ShardResult<String> {
+    crate::db_time::db_now_plus(pool, ttl_secs).await.map_err(ShardError::from)
+}
+
+fn row_to_shard(row: &sqlx::any::AnyRow) -> ShardResult<Shard> {
+    let split_state: Option<String> = row.try_get("split_state")?;
+    Ok(Shard {
+        cell_id: row.try_get("cell_id")?,
+        shard_id: row.try_get("shard_id")?,
+        org_id: row.try_get("org_id")?,
+        partition_id: row.try_get("partition_id")?,
+        owner_node: row.try_get("owner_node")?,
+        epoch: row.try_get("epoch")?,
+        lease_deadline: row.try_get("lease_deadline")?,
+        split_state: split_state.as_deref().and_then(SplitState::from_str),
+        split_cutover_epoch: row.try_get("split_cutover_epoch")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+
+    #[tokio::test]
+    async fn leaderless_claim_then_renew_and_release() {
+        let db = Database::open_in_memory().await.unwrap();
+        let nodes = ServerNodeStore::new(db.pool());
+        nodes.register("n1", "v", "e").await.unwrap();
+        nodes.register("n2", "v", "e").await.unwrap();
+        let shards = ShardStore::new(db.pool());
+        let sid = shard_id_for("org", "session", "0");
+        shards.ensure("c", &sid, "org", "0").await.unwrap();
+
+        let claim = shards.claim("c", &sid, "n1", 300).await.unwrap();
+        assert!(claim.claimed);
+        assert_eq!(claim.epoch, 1);
+
+        // A live lease is not stealable.
+        let other = shards.claim("c", &sid, "n2", 300).await.unwrap();
+        assert!(!other.claimed);
+
+        // Renew is fenced on owner+epoch.
+        assert!(shards.renew("c", &sid, "n1", 1, 300).await.unwrap());
+        assert!(!shards.renew("c", &sid, "n1", 99, 300).await.unwrap());
+
+        // Release makes it claimable again.
+        assert!(shards.release("c", &sid, "n1", 1).await.unwrap());
+        let reclaim = shards.claim("c", &sid, "n2", 300).await.unwrap();
+        assert!(reclaim.claimed);
+        assert_eq!(reclaim.epoch, 2);
+    }
+
+    #[tokio::test]
+    async fn split_cutover_bumps_epoch() {
+        let db = Database::open_in_memory().await.unwrap();
+        ServerNodeStore::new(db.pool()).register("n1", "v", "e").await.unwrap();
+        let shards = ShardStore::new(db.pool());
+        let sid = shard_id_for("org", "session", "0");
+        shards.ensure("c", &sid, "org", "0").await.unwrap();
+        let e = shards.claim("c", &sid, "n1", 300).await.unwrap().epoch;
+        assert!(shards.begin_split("c", &sid, "n1", e).await.unwrap());
+        let new = shards
+            .complete_split_cutover("c", &sid, "n1", e, 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new, e + 1);
+        let shard = shards.get("c", &sid).await.unwrap().unwrap();
+        assert_eq!(shard.split_state, Some(SplitState::CutOver));
+        assert_eq!(shard.epoch, e + 1);
+    }
+}

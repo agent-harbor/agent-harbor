@@ -161,6 +161,36 @@ pub fn lease_owner_key() -> &'static str {
     LEASE_OWNER_KEY
 }
 
+/// Derive a **deterministic, provider-safe resource name** from a stable
+/// idempotency token (Durable-Execution-State-and-HA M4 §4). The non-native
+/// adapters use this so a retried create with the SAME token targets the SAME
+/// resource name — a name-collision is then the provider's idempotency, and the
+/// reconciler / adopt-by-tag path finds the existing resource instead of
+/// creating a second.
+///
+/// The output is lower-cased, restricted to `[a-z0-9-]`, and length-bounded so
+/// it is accepted by the strictest of the supported providers (e.g. GCP/RFC1035
+/// labels: <=63 chars, must start with a letter). It is stable: the same token
+/// always yields the same name.
+pub fn deterministic_vm_name(idempotency_token: &str) -> String {
+    let mut sanitized: String = idempotency_token
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // Must start with a letter (RFC1035); the `ah-` prefix guarantees that and
+    // namespaces every AH-managed resource.
+    sanitized = sanitized.trim_matches('-').to_string();
+    let name = format!("ah-{sanitized}");
+    name.chars().take(63).collect::<String>().trim_end_matches('-').to_string()
+}
+
 /// AND-combined filter for [`CloudOrchestrator::list_tagged`] — the
 /// reconciler passes `ah-owner=<deployment-id>` to enumerate everything one
 /// AH deployment owns (§3 "inventory once per provider account/region").
@@ -168,6 +198,88 @@ pub fn lease_owner_key() -> &'static str {
 pub struct ListFilter {
     /// AND-combined tag predicates the returned resources must all match.
     pub tags: std::collections::BTreeMap<String, String>,
+}
+
+/// One substrate operation kind the idempotency descriptor is queried for
+/// (Durable-Execution-State-and-HA M4 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpKind {
+    /// Provision a new resource (the create path the §5 launcher drives).
+    Create,
+    /// Delete an existing resource.
+    Delete,
+    /// Stop a managed host.
+    Stop,
+    /// Start a managed host.
+    Start,
+}
+
+/// **Adapter idempotency-capability descriptor** (Durable-Execution-State-and-HA
+/// M4 §4). Provider idempotency windows and features differ, so each cloud
+/// adapter declares, per [`OpKind`], whether the operation:
+///
+/// - supports a **native idempotency token** (AWS `ClientToken`, GCP
+///   `requestId`, …) and that token's **retention window**;
+/// - uses **deterministic resource naming** (so a retry targets the same
+///   name, and a name-collision is the provider's idempotency);
+/// - can be **looked up by an operation/resource tag** (the I2
+///   `ah-lease-id`/`ah-owner` tags, so the reconciler can adopt by tag);
+/// - is **safe to retry after an ambiguous timeout** without risking a
+///   duplicate (true only when one of the above makes a second call a no-op
+///   or an adopt rather than a second resource).
+///
+/// Where native idempotency is weak or absent, the operation MUST fall back to
+/// deterministic naming + the durable I2 tag + inventory lookup + operator
+/// quarantine instead of a blind retry; [`IdempotencyCapability::native_token`]
+/// is then `false` and the operations worker / reconciler use the
+/// deterministic-name + adopt-by-tag path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyCapability {
+    /// `true` when the provider accepts a caller-supplied idempotency token on
+    /// this op so a duplicate call with the SAME token is a provider no-op.
+    pub native_token: bool,
+    /// How long the provider honours a previously-seen token (`None` when not
+    /// applicable / unbounded). Outside this window a re-presented token may be
+    /// treated as a fresh request, so the worker must instead adopt-by-tag.
+    pub token_retention: Option<std::time::Duration>,
+    /// `true` when the adapter names the resource deterministically from the
+    /// operation/lease id, so a retry collides on the name (the fallback when
+    /// `native_token` is false).
+    pub deterministic_naming: bool,
+    /// `true` when the adapter can find the resource by the I2 durable tags
+    /// (so the reconciler can adopt it rather than re-create).
+    pub lookup_by_tag: bool,
+    /// `true` when a retry after an ambiguous timeout cannot create a second
+    /// resource (because one of the mechanisms above makes it a no-op/adopt).
+    pub safe_retry_after_timeout: bool,
+}
+
+impl IdempotencyCapability {
+    /// A descriptor for a provider with a real native idempotency token
+    /// (`retention` = the documented window). Tags + safe-retry implied.
+    pub fn native(retention: std::time::Duration) -> Self {
+        Self {
+            native_token: true,
+            token_retention: Some(retention),
+            deterministic_naming: true,
+            lookup_by_tag: true,
+            safe_retry_after_timeout: true,
+        }
+    }
+
+    /// A descriptor for a provider with **no** native token: it relies on
+    /// deterministic naming + durable tags + inventory adopt. A retry is safe
+    /// because the deterministic name collides / the resource is adopted by
+    /// tag rather than re-created.
+    pub fn deterministic_name_only() -> Self {
+        Self {
+            native_token: false,
+            token_retention: None,
+            deterministic_naming: true,
+            lookup_by_tag: true,
+            safe_retry_after_timeout: true,
+        }
+    }
 }
 
 /// Cloud-specific extension to [`VmOrchestrator`].
@@ -224,6 +336,104 @@ pub trait CloudOrchestrator: VmOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError>;
+
+    /// **Create with a provider idempotency token** (Durable-Execution-State-and-HA
+    /// M4 §4/§5). The operations worker calls this with a **stable** token
+    /// derived from the `operation_id` ([`ah_local_db::provider_idempotency_key`])
+    /// so a duplicate call from a stale shard owner is a provider **no-op**
+    /// (exactly one resource), not a second VM.
+    ///
+    /// Each real adapter overrides this to inject the token into its
+    /// provider-native idempotency mechanism (AWS `ClientToken` on
+    /// RunInstances, GCP `requestId`, OpenStack/Nomad request id, …) **or**,
+    /// where the provider has no native token, to derive a **deterministic
+    /// resource name** from the token so a retry collides on the name (the
+    /// reconciler then adopts the existing resource by the I2 tags rather than
+    /// re-creating). [`Self::idempotency_capability`] advertises which path the
+    /// adapter took.
+    ///
+    /// The **default** is the deterministic-name + adopt-by-tag fallback used by
+    /// every adapter without a provider-native idempotency token (azure,
+    /// hetzner, digitalocean, oci, openstack, ovh, kube-pod, kubevirt, nomad).
+    /// It guarantees a retried create with the SAME token does not produce a
+    /// second resource, even though the provider has no native token:
+    ///
+    /// 1. **Deterministic name.** When `idempotency_token` is non-empty, derive
+    ///    a stable resource name from it ([`deterministic_vm_name`]) and force
+    ///    it onto `opts.name`, so a retry of the SAME op targets the SAME name
+    ///    (no `ah-vm-{random-uuid}`).
+    /// 2. **Adopt-by-tag BEFORE creating.** Look the resource up by its durable
+    ///    `ah-lease-id` tag via [`Self::list_tagged`]; if it already exists,
+    ///    **adopt** it (return its id) rather than creating a second. This
+    ///    covers the lost-response / stale-owner-retry case where the first
+    ///    create already provisioned the resource.
+    /// 3. Only when no existing resource is found does it call
+    ///    [`Self::create_vm_with_bootstrap`] with the deterministic name.
+    ///
+    /// Adapters with a native token (AWS `ClientToken`, GCP `requestId`)
+    /// override this to inject the token into the provider call instead.
+    fn create_vm_with_idempotency(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        // (1) Deterministic name derived from the stable token (when present),
+        //     so a retry of the SAME op collides on the SAME name.
+        let det_name = if idempotency_token.is_empty() {
+            opts.name.map(|s| s.to_string())
+        } else {
+            Some(deterministic_vm_name(idempotency_token))
+        };
+
+        // (2) Adopt-by-tag: if the durable `ah-lease-id` tag is present and a
+        //     resource already carries it, return that resource (no re-create).
+        if let Some(lease_id) = tags.get(LEASE_ID_KEY) {
+            let mut filter_tags = std::collections::BTreeMap::new();
+            filter_tags.insert(LEASE_ID_KEY.to_string(), lease_id.clone());
+            match self.list_tagged(&ListFilter { tags: filter_tags }) {
+                Ok(found) => {
+                    // Adopt ONLY a resource that genuinely carries the matching
+                    // `ah-lease-id` tag. Adapters whose `list_tagged` cannot
+                    // honour the tag filter (no tag surface, e.g. OVH) return
+                    // resources with empty tags; we must NOT adopt an arbitrary
+                    // instance off such a listing — those adapters override this
+                    // method, but the guard keeps the shared default safe.
+                    if let Some(existing) = found
+                        .into_iter()
+                        .find(|r| r.tags.get(LEASE_ID_KEY) == Some(lease_id))
+                    {
+                        return Ok(existing.vm_id);
+                    }
+                }
+                // `StateUnknown` ⇒ this adapter has no tagged-list inventory
+                // wired; fall through and rely on the deterministic name +
+                // the provider's own name-collision handling. Other errors are
+                // surfaced so a real failure is not masked.
+                Err(VmError::StateUnknown(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        // (3) No existing resource: create with the deterministic name.
+        let opts_det = VmCreateOptions {
+            name: det_name.as_deref(),
+            ..opts.clone()
+        };
+        self.create_vm_with_bootstrap(&opts_det, bootstrap, tags)
+    }
+
+    /// Advertise this adapter's idempotency capability for `op`
+    /// (Durable-Execution-State-and-HA M4 §4). Populated truthfully per adapter
+    /// so the operations worker knows whether a retry can use a native token or
+    /// must fall back to deterministic-name + adopt-by-tag. The default is the
+    /// **deterministic-name** fallback (the safe default for an adapter that has
+    /// not declared a native token).
+    fn idempotency_capability(&self, op: OpKind) -> IdempotencyCapability {
+        let _ = op;
+        IdempotencyCapability::deterministic_name_only()
+    }
 
     /// Reconciler-facing tagged inventory (`specs/Public/Durable-Execution-State-and-HA.md`
     /// §3; the in-process equivalent of the Cloud-VM-Adapter-Protocol §3.4

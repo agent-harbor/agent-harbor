@@ -557,6 +557,80 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
+        self.create_inner(opts, bootstrap, tags, None)
+    }
+
+    /// M4 §4/§5: RunInstances accepts a caller-supplied `ClientToken` that
+    /// makes a retried create with the SAME token a provider no-op (AWS holds
+    /// the token for ~24h). The operations worker passes the stable
+    /// operation-derived token here, so a duplicate create from a stale shard
+    /// owner returns the FIRST instance instead of launching a second.
+    fn create_vm_with_idempotency(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        self.create_inner(opts, bootstrap, tags, Some(idempotency_token))
+    }
+
+    fn idempotency_capability(&self, _op: crate::OpKind) -> crate::IdempotencyCapability {
+        // AWS RunInstances ClientToken is honoured for ~24 hours.
+        crate::IdempotencyCapability::native(std::time::Duration::from_secs(24 * 3600))
+    }
+    fn list_regions(&self) -> Result<Vec<String>, VmError> {
+        let body = self.call("DescribeRegions", &[])?;
+        let mut out = Vec::new();
+        let mut cur = body.as_str();
+        while let Some(start) = cur.find("<regionName>") {
+            let after = &cur[start + "<regionName>".len()..];
+            if let Some(end) = after.find("</regionName>") {
+                out.push(after[..end].to_string());
+                cur = &after[end + "</regionName>".len()..];
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reconciler inventory: `DescribeInstances` with EC2 SERVER-SIDE
+    /// `tag:<key>` filters for each entry of `filter.tags` (e.g.
+    /// `tag:ah-owner=<deployment-id>`), so only the deployment's own instances
+    /// come back. M2 stamped `ah-lease-id`/`ah-owner` verbatim onto the
+    /// RunInstances `TagSpecifications`; here we read them back verbatim out of
+    /// each instance's `<tagSet>`. Terminated instances are skipped (EC2 keeps
+    /// them visible briefly after termination) so the reconciler's confirm-gone
+    /// (I3) sees them as absent.
+    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
+        // Build the server-side tag filters: Filter.N.Name=tag:<key>,
+        // Filter.N.Value.1=<value>.
+        let mut params: Vec<(String, String)> = Vec::new();
+        for (i, (k, v)) in filter.tags.iter().enumerate() {
+            let n = i + 1;
+            params.push((format!("Filter.{n}.Name"), format!("tag:{k}")));
+            params.push((format!("Filter.{n}.Value.1"), v.clone()));
+        }
+        let body = self.call_owned("DescribeInstances", params)?;
+        Ok(parse_describe_instances(&body))
+    }
+}
+
+impl AwsEc2Orchestrator {
+    /// Shared create body for [`CloudOrchestrator::create_vm_with_bootstrap`]
+    /// and [`CloudOrchestrator::create_vm_with_idempotency`]. When
+    /// `idempotency_token` is `Some`, it is sent as the RunInstances
+    /// `ClientToken` (AWS's native idempotency mechanism — a retried create
+    /// with the same token returns the first instance instead of launching a
+    /// second).
+    fn create_inner(
+        &self,
+        opts: &VmCreateOptions,
+        bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: Option<&str>,
+    ) -> Result<VmId, VmError> {
         // 1. Render the BI1 carrier for AWS (UserData, base64).
         let cp = choose_carrier(Platform::Aws, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
@@ -639,6 +713,13 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             params.push((format!("TagSpecification.1.Tag.{n}.Key"), k.clone()));
             params.push((format!("TagSpecification.1.Tag.{n}.Value"), v.clone()));
         }
+        // M4 §4/§5: AWS's native idempotency. A non-empty ClientToken makes a
+        // retried RunInstances with the SAME token a provider no-op (AWS holds
+        // it ~24h) — so a duplicate create from a stale shard owner returns the
+        // FIRST instance instead of launching a second VM.
+        if let Some(token) = idempotency_token.filter(|t| !t.is_empty()) {
+            params.push(("ClientToken".to_string(), token.to_string()));
+        }
         let body = self.call_owned("RunInstances", params)?;
 
         // 4. Extract instance id from the response.
@@ -670,43 +751,6 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             },
         );
         Ok(instance_id)
-    }
-
-    fn list_regions(&self) -> Result<Vec<String>, VmError> {
-        let body = self.call("DescribeRegions", &[])?;
-        let mut out = Vec::new();
-        let mut cur = body.as_str();
-        while let Some(start) = cur.find("<regionName>") {
-            let after = &cur[start + "<regionName>".len()..];
-            if let Some(end) = after.find("</regionName>") {
-                out.push(after[..end].to_string());
-                cur = &after[end + "</regionName>".len()..];
-            } else {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Reconciler inventory: `DescribeInstances` with EC2 SERVER-SIDE
-    /// `tag:<key>` filters for each entry of `filter.tags` (e.g.
-    /// `tag:ah-owner=<deployment-id>`), so only the deployment's own instances
-    /// come back. M2 stamped `ah-lease-id`/`ah-owner` verbatim onto the
-    /// RunInstances `TagSpecifications`; here we read them back verbatim out of
-    /// each instance's `<tagSet>`. Terminated instances are skipped (EC2 keeps
-    /// them visible briefly after termination) so the reconciler's confirm-gone
-    /// (I3) sees them as absent.
-    fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
-        // Build the server-side tag filters: Filter.N.Name=tag:<key>,
-        // Filter.N.Value.1=<value>.
-        let mut params: Vec<(String, String)> = Vec::new();
-        for (i, (k, v)) in filter.tags.iter().enumerate() {
-            let n = i + 1;
-            params.push((format!("Filter.{n}.Name"), format!("tag:{k}")));
-            params.push((format!("Filter.{n}.Value.1"), v.clone()));
-        }
-        let body = self.call_owned("DescribeInstances", params)?;
-        Ok(parse_describe_instances(&body))
     }
 }
 
