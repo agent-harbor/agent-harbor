@@ -295,6 +295,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
         let database_path = daemon_db_path.to_string_lossy().into_owned();
+        // M2: keep a copy for the cloud VM lease-store launcher install
+        // below — `database_path` itself is moved into the ServerConfig.
+        let lease_db_path = database_path.clone();
 
         if reconcile_stale_sessions_on_startup {
             let db_url = format!("sqlite:{database_path}");
@@ -506,10 +509,64 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
+        // Durable-Execution-State-and-HA M2: install the cloud VM session
+        // launcher so cloud orchestrator ids (aws-ec2/gcp-compute/azure-vm/
+        // oci-compute/hetzner-cloud/digitalocean/ovh-cloud/openstack/
+        // kube-pod/kubevirt/nomad-job) write through the durable lease layer
+        // and stop falling through to UnconfiguredVmSessionLauncher. The
+        // launcher resolves the per-cloud adapter from env credentials only
+        // when a launch for that cloud actually arrives. Installed on every
+        // platform (on macOS it sits ALONGSIDE the Tart launcher; on Linux
+        // it closes the non-container VM gap).
+        let cloud_launcher: Option<
+            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+        > = {
+            match ah_local_db::Database::open(
+                &format!("sqlite:{lease_db_path}"),
+                &Default::default(),
+            )
+            .await
+            {
+                Ok(db) => {
+                    let identity =
+                        crate::agent::cloud_vm_session_launcher::LeaseIdentity {
+                            deployment_id: std::env::var("AH_DEPLOYMENT_ID")
+                                .unwrap_or_else(|_| "ah-local".to_string()),
+                            tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                            team_id: "default".to_string(),
+                            region: std::env::var("AH_CLOUD_REGION").ok(),
+                        };
+                    let l =
+                        crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
+                            db.pool().clone(),
+                            identity,
+                        );
+                    tracing::info!(
+                        "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
+                         cloud orchestrator ids through the durable lease layer"
+                    );
+                    Some(
+                        l as std::sync::Arc<
+                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                        >,
+                    )
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M2: could not open the lease DB; cloud VM launches will surface a \
+                         clear error instead of writing through leases"
+                    );
+                    None
+                }
+            }
+        };
+
         state.vm_session_launcher =
-            crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::new(
+            crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::with_cloud(
                 vm_launcher,
                 dc_launcher,
+                cloud_launcher,
             );
 
         let server = ah_rest_server::Server::with_state(server_config, state)

@@ -86,6 +86,40 @@ pub trait VmSessionLauncher: Send + Sync {
     /// itself after this method returns so the timing is consistent
     /// across launcher implementations.
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String>;
+
+    /// Durable-Execution-State-and-HA M2 (§5 step 3): the handler invokes
+    /// this **after** it observes the in-VM executor enroll in the
+    /// presence registry. The cloud launcher advances its durable lease
+    /// from `creating` → `running` and links the `executor_id` here, so a
+    /// real cloud session's lease is no longer stuck in `creating`.
+    ///
+    /// Default: a no-op. Non-cloud launchers (Tart / devcontainer /
+    /// unconfigured) hold no lease, so they need no lifecycle work.
+    /// Returning `Err` is non-fatal to the session — the handler logs it
+    /// and the reconciler resolves the lease — so the agent run still
+    /// proceeds.
+    async fn on_enrolled(
+        &self,
+        spec: &VmLaunchSpec,
+        executor_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _ = (spec, executor_id);
+        Ok(())
+    }
+
+    /// Durable-Execution-State-and-HA M2 (§5 steps 4–5): the handler
+    /// invokes this once the session is finished (the agent run completed
+    /// or the launch/await failed after a resource was created). The
+    /// cloud launcher drives `mark_desired_terminated` → `delete_vm` →
+    /// confirm-gone-via-tagged-`list` → `mark_terminated` (I3) so the
+    /// substrate resource is reaped and the lease reaches a terminal
+    /// state instead of leaking.
+    ///
+    /// Default: a no-op for launchers that hold no lease.
+    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        let _ = spec;
+        Ok(())
+    }
 }
 
 /// Default launcher used in default-state builds. Returns a clear

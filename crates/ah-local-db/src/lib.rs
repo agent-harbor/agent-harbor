@@ -61,6 +61,12 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
 };
 
+/// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
+/// other stores) operate over, so downstream crates can name the pool
+/// type the lease write-through threads through without depending on
+/// `sqlx` directly.
+pub use sqlx::AnyPool;
+
 /// Delegated Agent persistence (Phase F.1 + F.4 + F.12).
 pub use delegated_agents::{
     AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,

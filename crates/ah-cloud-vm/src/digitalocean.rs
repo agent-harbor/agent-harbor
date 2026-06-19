@@ -121,7 +121,7 @@ impl VmOrchestrator for DigitalOceanOrchestrator {
     }
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         let payload = crate::aws::stub_bootstrap(opts);
-        self.create_vm_with_bootstrap(opts, &payload)
+        self.create_vm_with_bootstrap(opts, &payload, &std::collections::BTreeMap::new())
     }
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
         // DO uses POST /droplets/<id>/actions { type: "power_on" }.
@@ -230,6 +230,7 @@ impl CloudOrchestrator for DigitalOceanOrchestrator {
         &self,
         opts: &VmCreateOptions,
         bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
         let cp = choose_carrier(Platform::DigitalOcean, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
@@ -261,15 +262,23 @@ impl CloudOrchestrator for DigitalOceanOrchestrator {
         } else {
             "s-2vcpu-4gb"
         };
+        // I2 (Durable-Execution-State-and-HA §2): DigitalOcean droplet tags
+        // are flat strings, so the durable-lease tag map (`ah-lease-id` +
+        // `ah-owner`, from `ah_local_db::lease_tags`) is encoded `key:value`
+        // alongside the existing `ah-vm-id` tag. The reconciler matches a
+        // discovered droplet back to its lease via the `ah-lease-id:<...>`
+        // tag and enumerates the deployment's droplets via `ah-owner:<...>`.
+        let mut do_tags: Vec<String> = vec![format!("ah-vm-id:{}", bootstrap.vm_id)];
+        for (k, v) in tags {
+            do_tags.push(format!("{k}:{v}"));
+        }
         let body = json!({
             "name": name,
             "region": self.region,
             "size": size,
             "image": opts.image,
             "user_data": user_data,
-            "tags": [
-                format!("ah-vm-id:{}", bootstrap.vm_id)
-            ],
+            "tags": do_tags,
         });
         let url = format!("{}/droplets", self.endpoint);
         let resp = self

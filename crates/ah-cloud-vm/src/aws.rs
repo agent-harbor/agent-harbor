@@ -318,13 +318,21 @@ impl AwsEc2Orchestrator {
     /// parse XML in this MVP; tests inspect the captured query
     /// parameters via the mock server.
     fn call(&self, action: &str, params: &[(&str, String)]) -> Result<String, VmError> {
+        let owned: Vec<(String, String)> =
+            params.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
+        self.call_owned(action, owned)
+    }
+
+    /// Like [`Self::call`] but takes already-owned `(key, value)` params,
+    /// so callers that build dynamic key names (e.g. numbered
+    /// `TagSpecification.1.Tag.N.Key` entries for the I2 lease tags) don't
+    /// need `'static` string keys.
+    fn call_owned(&self, action: &str, params: Vec<(String, String)>) -> Result<String, VmError> {
         let mut form: Vec<(String, String)> = vec![
             ("Action".to_string(), action.to_string()),
             ("Version".to_string(), "2016-11-15".to_string()),
         ];
-        for (k, v) in params {
-            form.push((k.to_string(), v.clone()));
-        }
+        form.extend(params);
         let url = self.endpoint();
         let mut req = self.http.post(&url).form(&form);
         // SigV4 signing is required for live AWS but optional for the
@@ -407,7 +415,7 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         // Default bootstrap when none is supplied: a stub payload so
         // the VM still boots with the BI1 path engaged.
         let payload = stub_bootstrap(opts);
-        self.create_vm_with_bootstrap(opts, &payload)
+        self.create_vm_with_bootstrap(opts, &payload, &std::collections::BTreeMap::new())
     }
 
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
@@ -547,6 +555,7 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         &self,
         opts: &VmCreateOptions,
         bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
         // 1. Render the BI1 carrier for AWS (UserData, base64).
         let cp = choose_carrier(Platform::Aws, bootstrap, &RenderContext::default())
@@ -594,21 +603,31 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             self.config.default_instance_type.clone()
         };
 
-        let body = self.call(
-            "RunInstances",
-            &[
-                ("ImageId", image_id.clone()),
-                ("InstanceType", instance_type.clone()),
-                ("MinCount", "1".to_string()),
-                ("MaxCount", "1".to_string()),
-                ("UserData", user_data_b64.clone()),
-                ("TagSpecification.1.ResourceType", "instance".to_string()),
-                ("TagSpecification.1.Tag.1.Key", "Name".to_string()),
-                ("TagSpecification.1.Tag.1.Value", name.clone()),
-                ("TagSpecification.1.Tag.2.Key", "ah-vm-id".to_string()),
-                ("TagSpecification.1.Tag.2.Value", bootstrap.vm_id.clone()),
-            ],
-        )?;
+        let mut params: Vec<(String, String)> = vec![
+            ("ImageId".to_string(), image_id.clone()),
+            ("InstanceType".to_string(), instance_type.clone()),
+            ("MinCount".to_string(), "1".to_string()),
+            ("MaxCount".to_string(), "1".to_string()),
+            ("UserData".to_string(), user_data_b64.clone()),
+            ("TagSpecification.1.ResourceType".to_string(), "instance".to_string()),
+            ("TagSpecification.1.Tag.1.Key".to_string(), "Name".to_string()),
+            ("TagSpecification.1.Tag.1.Value".to_string(), name.clone()),
+            ("TagSpecification.1.Tag.2.Key".to_string(), "ah-vm-id".to_string()),
+            ("TagSpecification.1.Tag.2.Value".to_string(), bootstrap.vm_id.clone()),
+        ];
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease
+        // tag map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`)
+        // onto the RunInstances TagSpecifications so the reconciler can match
+        // this instance back to its lease by tag. These continue the same
+        // `TagSpecification.1` instance ResourceType, numbered after the two
+        // built-in tags above. BTreeMap iterates in stable key order, so the
+        // wire form is deterministic (testable).
+        for (i, (k, v)) in tags.iter().enumerate() {
+            let n = i + 3;
+            params.push((format!("TagSpecification.1.Tag.{n}.Key"), k.clone()));
+            params.push((format!("TagSpecification.1.Tag.{n}.Value"), v.clone()));
+        }
+        let body = self.call_owned("RunInstances", params)?;
 
         // 4. Extract instance id from the response.
         let instance_id = if let Some(start) = body.find("<instanceId>") {

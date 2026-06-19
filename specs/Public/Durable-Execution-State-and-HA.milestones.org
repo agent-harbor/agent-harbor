@@ -86,28 +86,72 @@
 
 ** M2: CloudVmSessionLauncher (write-through) + routing/install
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    The first writer of the lease layer; closes the gap where Linux
    non-container VM requests fall through to `UnconfiguredVmSessionLauncher`.
 
+   M2 is the lease WRITE-THROUGH only. The `operations` outbox + provider
+   idempotency tokens + shard epochs that §5 references are M4's concern;
+   M2 uses the M1 `LeaseStore` directly (intend → record → running →
+   desired_terminated → terminated).
+
 *** Deliverables
-    - [ ] `CloudVmSessionLauncher` implementing `VmSessionLauncher`:
-      intend → `create_vm_with_bootstrap` (with lease/owner tags) →
-      `wait_for_enrollment` → run agent → `delete_vm` → confirm → terminal.
-    - [ ] `RoutingVmSessionLauncher` routes cloud orchestrator ids
+    - [X] `CloudVmSessionLauncher` implementing `VmSessionLauncher`:
+      intend (I1) → `create_vm_with_bootstrap` (with `lease_tags()` lease+owner
+      tags threaded through a new `tags` argument and stamped onto the created
+      resource, I2) → record `vm_id` → `wait_for_enrollment`/`mark_running`
+      → run agent → `mark_desired_terminated` → `delete_vm` → confirm gone via
+      `list_vms` → `mark_terminated` (I3). The trait's `launch()` hook performs
+      the boot half (intend → create-with-tags → record `vm_id`); the
+      `VmSessionLauncher` trait gained `on_enrolled()` / `teardown()` hooks
+      (safe default no-ops for non-cloud launchers) that the REST handler
+      invokes after enrollment and after the agent run, so the lease lifecycle
+      tail runs on the production path. `CloudOrchestrator::create_vm_with_bootstrap`
+      gained a `tags: &BTreeMap<String,String>` argument; the AWS adapter
+      (RunInstances `TagSpecifications`) and DigitalOcean adapter (droplet tags)
+      stamp it onto the resource. Remaining cloud adapters accept the argument
+      and carry a `TODO(M2-tags)` to stamp it onto their native tag surface.
+      (`crates/ah-cli/src/agent/cloud_vm_session_launcher.rs`,
+      `crates/ah-cloud-vm/src/lib.rs`, `crates/ah-cloud-vm/src/aws.rs`,
+      `crates/ah-rest-server/src/handlers/vm_sessions.rs`.)
+    - [X] `RoutingVmSessionLauncher` routes cloud orchestrator ids
       (aws-ec2/gcp-compute/azure-vm/oci-compute/hetzner-cloud/digitalocean/
-      ovh-cloud/openstack/kube-pod/kubevirt/nomad-job) to it.
-    - [ ] Daemon runtime installs it on Linux (and macOS alongside Tart).
+      ovh-cloud/openstack/kube-pod/kubevirt/nomad-job) to the cloud
+      launcher, and containers (devcontainer/docker/podman) to the
+      devcontainer launcher. (`RoutingVmSessionLauncher::with_cloud` in
+      `crates/ah-cli/src/agent/devcontainer_session_launcher.rs`.)
+    - [X] Daemon runtime installs the cloud launcher on every platform —
+      on macOS alongside the Tart launcher, on Linux closing the
+      non-container VM gap. (`DaemonCloudVmSessionLauncher` install in
+      `crates/ah-cli/src/daemon/runtime.rs`.)
 
 *** Verification
     - test_name: cloud_launcher_records_lease_then_creates
       description: launching a cloud session writes a `creating` lease before the adapter create call (mock adapter).
+      status: passing
+      impl: cloud_launcher_records_lease_then_creates in crates/ah-cli/tests/cloud_vm_session_launcher_m2.rs
     - test_name: cloud_launcher_terminal_after_delete_confirmed
       description: lease reaches `terminated` only after delete_vm + list confirms absence.
+      status: passing
+      impl: cloud_launcher_terminal_after_delete_confirmed in crates/ah-cli/tests/cloud_vm_session_launcher_m2.rs
     - test_name: routing_launcher_dispatches_cloud_ids
       description: RoutingVmSessionLauncher sends each cloud orchestrator id to the cloud launcher, containers to devcontainer.
+      status: passing
+      impl: routing_launcher_dispatches_cloud_ids in crates/ah-cli/tests/cloud_vm_session_launcher_m2.rs
+    - test_name: cloud_launcher_create_carries_lease_and_owner_tags
+      description: the lease+owner tags (`ah-lease-id`/`ah-owner`) reach create_vm_with_bootstrap and are stamped onto the created resource (I2); the mock orchestrator inspects the passed tags, it does not ignore them.
+      status: passing
+      impl: cloud_launcher_create_carries_lease_and_owner_tags in crates/ah-cli/tests/cloud_vm_session_launcher_m2.rs
+    - test_name: create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: AWS proof — the lease+owner tags reach the EC2 RunInstances TagSpecifications on the wire (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/tests/aws_integration.rs
+    - test_name: handler_path_drives_lease_creating_to_terminated
+      description: the production handler/session-driver path (launch → on_enrolled → teardown via the installed RoutingVmSessionLauncher) progresses the lease creating → running → desired_terminated → terminated and deletes + confirms the resource gone (I3).
+      status: passing
+      impl: handler_path_drives_lease_creating_to_terminated in crates/ah-cli/tests/cloud_vm_session_launcher_m2.rs
 
 ** M3: Reconciler / reaper (startup + periodic)
    :PROPERTIES:

@@ -1,0 +1,538 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable-Execution-State-and-HA M2 verification tests.
+//!
+//! These drive the [`CloudVmSessionLauncher`] write-through against a
+//! MOCK cloud adapter (a `CloudOrchestrator` backed by an in-memory VM
+//! table) so the §5 lease sequence is exercised with real assertions and
+//! no network / cloud bill.
+//!
+//! Covered (exact M2 verification names):
+//! - `cloud_launcher_records_lease_then_creates`
+//! - `cloud_launcher_terminal_after_delete_confirmed`
+//! - `routing_launcher_dispatches_cloud_ids`
+
+use std::sync::{Arc, Mutex};
+
+use ah_cli::agent::cloud_vm_session_launcher::{CloudVmSessionLauncher, LeaseIdentity};
+use ah_cli::agent::devcontainer_session_launcher::RoutingVmSessionLauncher;
+use ah_cloud_bootstrap::BootstrapPayload;
+use ah_cloud_vm::CloudOrchestrator;
+use ah_local_db::{AnyPool, Database, LeaseState, LeaseStore};
+use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
+use ah_vm::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
+};
+
+// ---------------------------------------------------------------------------
+// Mock cloud orchestrator
+// ---------------------------------------------------------------------------
+
+/// A `CloudOrchestrator` whose `create_vm_with_bootstrap` records, at the
+/// moment it runs, whether the durable `creating` lease row already
+/// existed — so a test can prove the launcher committed `intend()`
+/// BEFORE calling the substrate (§5 step 1 → step 2 ordering, I1).
+///
+/// It also tracks the in-memory VM table so `delete_vm` + `list_vms`
+/// model the I3 "confirm gone" inventory.
+struct MockCloudOrchestrator {
+    cloud_id: &'static str,
+    /// The pool the launcher writes leases through; the mock reads it
+    /// inside `create_vm_with_bootstrap` to observe lease state.
+    pool: AnyPool,
+    /// The lease id the launcher will use, so the mock can look it up.
+    expected_lease_id: String,
+    /// Runtime handle captured at construction so the synchronous
+    /// `create_vm_with_bootstrap` (which runs on a `spawn_blocking`
+    /// thread) can drive an async lease read without nesting runtimes.
+    rt: tokio::runtime::Handle,
+    /// Observed lease state at the instant `create_vm_with_bootstrap`
+    /// ran. `Some(Some(state))` = row existed in that state;
+    /// `Some(None)` = no row yet; `None` = create never ran.
+    lease_state_at_create: Mutex<Option<Option<LeaseState>>>,
+    /// In-memory VM table: ids currently "live" in the cloud.
+    vms: Mutex<Vec<VmId>>,
+    /// Ordered log of substrate method names the launcher invoked.
+    calls: Mutex<Vec<String>>,
+    /// Monotonic id source.
+    next_id: Mutex<u64>,
+    /// I2: the tag map the launcher passed to
+    /// `create_vm_with_bootstrap`, recorded so a test can prove the
+    /// `ah-lease-id` / `ah-owner` tags actually reached the create call
+    /// and were stamped onto the (modelled) created resource.
+    tags_at_create: Mutex<Option<std::collections::BTreeMap<String, String>>>,
+    /// I2: per-vm tag map, modelling the substrate stamping the tags onto
+    /// the created resource (so the resource "carries" the tags).
+    resource_tags: Mutex<std::collections::HashMap<VmId, std::collections::BTreeMap<String, String>>>,
+}
+
+impl MockCloudOrchestrator {
+    fn new(cloud_id: &'static str, pool: AnyPool, expected_lease_id: String) -> Arc<Self> {
+        Arc::new(Self {
+            cloud_id,
+            pool,
+            expected_lease_id,
+            rt: tokio::runtime::Handle::current(),
+            lease_state_at_create: Mutex::new(None),
+            vms: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+            next_id: Mutex::new(1),
+            tags_at_create: Mutex::new(None),
+            resource_tags: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn record(&self, m: &str) {
+        self.calls.lock().unwrap().push(m.to_string());
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn lease_state_at_create(&self) -> Option<Option<LeaseState>> {
+        *self.lease_state_at_create.lock().unwrap()
+    }
+
+    /// The tag map observed at create time (I2 proof).
+    fn tags_at_create(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.tags_at_create.lock().unwrap().clone()
+    }
+
+    /// The tag map stamped onto a created resource (I2 proof).
+    fn resource_tags(&self, vm_id: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        self.resource_tags.lock().unwrap().get(vm_id).cloned()
+    }
+}
+
+impl VmOrchestrator for MockCloudOrchestrator {
+    fn id(&self) -> &'static str {
+        self.cloud_id
+    }
+    fn name(&self) -> &'static str {
+        "Mock Cloud Orchestrator"
+    }
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        &["linux", "macos", "windows"]
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        Ok(vec![])
+    }
+    fn create_vm(&self, _opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        Err(VmError::NotAvailable(self.cloud_id))
+    }
+    fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn stop_vm(&self, _vm: &VmId, _force: bool) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
+        self.record("delete_vm");
+        let mut vms = self.vms.lock().unwrap();
+        if let Some(pos) = vms.iter().position(|v| v == vm) {
+            vms.remove(pos);
+            Ok(())
+        } else {
+            Err(VmError::NotFound(vm.clone()))
+        }
+    }
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        let vms = self.vms.lock().unwrap();
+        if vms.iter().any(|v| v == vm) {
+            Ok(vm_info(vm))
+        } else {
+            Err(VmError::NotFound(vm.clone()))
+        }
+    }
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        self.record("list_vms");
+        Ok(self.vms.lock().unwrap().iter().map(|v| vm_info(v)).collect())
+    }
+    fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        Ok(ExecResult {
+            exit_code: 0,
+            stdout: vec![],
+            stderr: vec![],
+        })
+    }
+    fn copy_to_vm(&self, _vm: &VmId, _h: &std::path::Path, _g: &str) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn copy_from_vm(&self, _vm: &VmId, _g: &str, _h: &std::path::Path) -> Result<(), VmError> {
+        Ok(())
+    }
+    fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
+        Err(VmError::NotAvailable(self.cloud_id))
+    }
+}
+
+impl CloudOrchestrator for MockCloudOrchestrator {
+    fn cloud_id(&self) -> &'static str {
+        self.cloud_id
+    }
+
+    fn create_vm_with_bootstrap(
+        &self,
+        _opts: &VmCreateOptions,
+        _bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
+    ) -> Result<VmId, VmError> {
+        self.record("create_vm_with_bootstrap");
+
+        // ---- I2 ASSERTION POINT ----
+        // Record the tag map the launcher passed so a test can prove the
+        // `ah-lease-id` / `ah-owner` tags reached the create call (not
+        // dropped). A real adapter stamps these onto the substrate; we
+        // model that by attaching them to the created resource below.
+        *self.tags_at_create.lock().unwrap() = Some(tags.clone());
+
+        // ---- ORDERING ASSERTION POINT (I1) ----
+        // Observe the durable lease state at the exact moment the
+        // substrate create runs. If the launcher honoured "intend before
+        // action", the `creating` row is already committed here.
+        let observed = self.rt.block_on(async {
+            let store = LeaseStore::new(&self.pool);
+            store.get(&self.expected_lease_id).await.unwrap().map(|l| l.state)
+        });
+        *self.lease_state_at_create.lock().unwrap() = Some(observed);
+
+        let mut next = self.next_id.lock().unwrap();
+        let vm_id = format!("mock-cloud-vm-{}", *next);
+        *next += 1;
+        self.vms.lock().unwrap().push(vm_id.clone());
+        // Model the substrate stamping the tags onto the created resource.
+        self.resource_tags.lock().unwrap().insert(vm_id.clone(), tags.clone());
+        Ok(vm_id)
+    }
+}
+
+fn vm_info(id: &str) -> VmInfo {
+    VmInfo {
+        id: id.to_string(),
+        name: id.to_string(),
+        state: VmState::Running,
+        arch: Some("x86_64".to_string()),
+        os: Some("linux".to_string()),
+        ssh_endpoint: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording stub for the routing test
+// ---------------------------------------------------------------------------
+
+/// A trivial `VmSessionLauncher` that records the orchestrator id of
+/// every `launch()` it receives. Used to prove the router dispatched a
+/// given id to a given substrate.
+struct RecordingLauncher {
+    label: &'static str,
+    seen: Mutex<Vec<String>>,
+}
+
+impl RecordingLauncher {
+    fn new(label: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            label,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl VmSessionLauncher for RecordingLauncher {
+    async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        self.seen.lock().unwrap().push(spec.vm_orchestrator.clone());
+        let _ = self.label;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
+    VmLaunchSpec {
+        vm_orchestrator: orchestrator.to_string(),
+        vm_name: "session-vm".to_string(),
+        bootstrap_jwt: "jwt".to_string(),
+        bootstrap_jti: jti.to_string(),
+        server_url: "https://127.0.0.1:4111".to_string(),
+        fleet_url: Some("https://127.0.0.1:4433".to_string()),
+        server_ca_pin_sha256: String::new(),
+        tenant_id: "tenant-1".to_string(),
+        project_id: Some("proj-1".to_string()),
+    }
+}
+
+fn identity() -> LeaseIdentity {
+    LeaseIdentity {
+        deployment_id: "deploy-test".to_string(),
+        tenant_id: "tenant-1".to_string(),
+        team_id: "org-1".to_string(),
+        region: Some("us-east-1".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// M2: launching a cloud session writes a `creating` lease BEFORE the
+/// adapter create call. We assert ordering directly: the mock adapter
+/// records the lease state observed AT THE INSTANT
+/// `create_vm_with_bootstrap` runs, and it must already be `creating`.
+#[tokio::test]
+async fn cloud_launcher_records_lease_then_creates() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "ordering-jti";
+    let lease_id = format!("lease-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let launcher = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity());
+
+    // Before launch: no lease row exists.
+    let store = LeaseStore::new(&pool);
+    assert!(
+        store.get(&lease_id).await.unwrap().is_none(),
+        "no lease should exist before launch"
+    );
+
+    let handle = launcher.intend_and_create(&spec("aws-ec2", jti)).await.expect("launch");
+
+    // The mock observed the `creating` row AT create time → intend() was
+    // committed strictly before the substrate create (I1).
+    assert_eq!(
+        mock.lease_state_at_create(),
+        Some(Some(LeaseState::Creating)),
+        "the `creating` lease row must exist before create_vm_with_bootstrap runs"
+    );
+
+    // And the substrate create did run (it returned a vm id recorded on
+    // the lease).
+    assert!(mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"));
+    let lease = store.get(&lease_id).await.unwrap().expect("lease row");
+    assert_eq!(lease.state, LeaseState::Creating);
+    assert_eq!(lease.vm_id.as_deref(), Some(handle.vm_id.as_str()));
+    assert_eq!(lease.orchestrator, "aws-ec2");
+}
+
+/// M2: the lease reaches `terminated` only after `delete_vm` + a `list`
+/// confirms absence (I3). We assert: (a) before delete, the resource is
+/// listed and the lease is NOT terminal; (b) after teardown, `delete_vm`
+/// AND `list_vms` were both invoked and the lease is terminal.
+#[tokio::test]
+async fn cloud_launcher_terminal_after_delete_confirmed() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "teardown-jti";
+    let lease_id = format!("lease-{jti}");
+
+    let mock = MockCloudOrchestrator::new("hetzner-cloud", pool.clone(), lease_id.clone());
+    let launcher = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity());
+    let store = LeaseStore::new(&pool);
+
+    let handle = launcher.intend_and_create(&spec("hetzner-cloud", jti)).await.expect("launch");
+    launcher.mark_enrolled(&handle, Some("exec-1")).await.expect("enroll");
+
+    // Running, and the resource is present in the cloud inventory.
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
+    assert_eq!(lease.state, LeaseState::Running);
+    assert!(
+        mock.list_vms().unwrap().iter().any(|v| v.id == handle.vm_id),
+        "the resource is present before teardown"
+    );
+    assert_ne!(lease.state, LeaseState::Terminated);
+
+    // Teardown: delete + confirm-gone → terminal.
+    launcher.teardown(&handle).await.expect("teardown");
+
+    // Both delete AND a confirming list ran, in that order.
+    let calls = mock.calls();
+    let del = calls.iter().position(|c| c == "delete_vm").expect("delete_vm called");
+    let lst = calls
+        .iter()
+        .enumerate()
+        .skip(del + 1)
+        .find(|(_, c)| *c == "list_vms")
+        .map(|(i, _)| i)
+        .expect("list_vms called after delete_vm");
+    assert!(lst > del, "list must confirm absence AFTER delete");
+
+    // The resource is gone, and the lease is terminal.
+    assert!(
+        !mock.list_vms().unwrap().iter().any(|v| v.id == handle.vm_id),
+        "resource must be absent after delete"
+    );
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        lease.state,
+        LeaseState::Terminated,
+        "lease terminal only after delete + list confirmed absence (I3)"
+    );
+    assert_eq!(lease.desired.as_str(), "terminated");
+}
+
+/// M2 / I2: the lease+owner tags actually reach the created cloud
+/// resource. The mock adapter inspects the tag map passed to
+/// `create_vm_with_bootstrap` (it does NOT ignore it) and records the
+/// tags it stamps onto the created resource; we assert both
+/// `ah-lease-id=<lease_id>` and `ah-owner=<deployment-id>` are present —
+/// the reconciler-by-tag invariant (I2) for the wired path.
+#[tokio::test]
+async fn cloud_launcher_create_carries_lease_and_owner_tags() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "tags-jti";
+    let lease_id = format!("lease-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let launcher = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity());
+
+    let handle = launcher.intend_and_create(&spec("aws-ec2", jti)).await.expect("launch");
+
+    // The tags reached the create call (not dropped).
+    let at_create = mock.tags_at_create().expect("create ran and recorded tags");
+    assert_eq!(
+        at_create.get("ah-lease-id").map(String::as_str),
+        Some(lease_id.as_str()),
+        "ah-lease-id tag must reach create_vm_with_bootstrap (I2); got {at_create:?}"
+    );
+    assert_eq!(
+        at_create.get("ah-owner").map(String::as_str),
+        Some("deploy-test"),
+        "ah-owner tag must reach create_vm_with_bootstrap (I2); got {at_create:?}"
+    );
+
+    // And the created resource actually carries those tags (the mock
+    // models the substrate stamping them, exactly as a real adapter does).
+    let stamped = mock.resource_tags(&handle.vm_id).expect("resource carries tags");
+    assert_eq!(stamped.get("ah-lease-id").map(String::as_str), Some(lease_id.as_str()));
+    assert_eq!(stamped.get("ah-owner").map(String::as_str), Some("deploy-test"));
+}
+
+/// M2 (Fix 2): the PRODUCTION handler/session-driver path drives the full
+/// §5 lease lifecycle. This test exercises the exact trait calls the REST
+/// handler (`crates/ah-rest-server/src/handlers/vm_sessions.rs`) makes, in
+/// the same order — `launch()` → `on_enrolled()` (post-enrollment) →
+/// `teardown()` (post agent-run) — against the SAME production object the
+/// daemon installs on `AppState` (the `RoutingVmSessionLauncher`), NOT via
+/// bespoke launcher methods. It asserts the lease progresses
+/// `creating → running → desired_terminated → terminated` and the resource
+/// is deleted + confirmed gone.
+#[tokio::test]
+async fn handler_path_drives_lease_creating_to_terminated() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "handler-path-jti";
+    let lease_id = format!("lease-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    // The production object: a RoutingVmSessionLauncher with the cloud
+    // launcher wired in (exactly what the daemon installs on AppState).
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let local_vm = RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>;
+    let router: Arc<dyn VmSessionLauncher> =
+        RoutingVmSessionLauncher::with_cloud(local_vm, None, Some(cloud));
+
+    let store = LeaseStore::new(&pool);
+    let launch_spec = spec("aws-ec2", jti);
+
+    // --- Step (2) in the handler: launch() (intend `creating` + create). ---
+    router.launch(&launch_spec).await.expect("handler launch");
+    let lease = store.get(&lease_id).await.unwrap().expect("lease exists after launch");
+    assert_eq!(lease.state, LeaseState::Creating, "launch commits `creating`");
+    let vm_id = lease.vm_id.clone().expect("vm_id recorded after create");
+    assert!(
+        mock.list_vms().unwrap().iter().any(|v| v.id == vm_id),
+        "the resource exists after create"
+    );
+
+    // --- Step (3) in the handler: on_enrolled() after the presence
+    //     registry reports the executor enrolled → lease `running`. ---
+    router.on_enrolled(&launch_spec, Some("exec-handler")).await.expect("handler on_enrolled");
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
+    assert_eq!(lease.state, LeaseState::Running, "on_enrolled advances to `running`");
+    assert_eq!(lease.executor_id.as_deref(), Some("exec-handler"));
+
+    // --- Steps (4)+(5) in the handler: teardown() after the agent run →
+    //     desired_terminated → delete_vm → confirm gone → terminated. ---
+    router.teardown(&launch_spec).await.expect("handler teardown");
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
+    assert_eq!(lease.desired.as_str(), "terminated", "teardown flips desired (step 4)");
+    assert_eq!(
+        lease.state,
+        LeaseState::Terminated,
+        "lease terminal only after delete + confirm gone (I3, step 5)"
+    );
+
+    // The substrate resource was deleted + confirmed absent.
+    let calls = mock.calls();
+    assert!(calls.iter().any(|c| c == "delete_vm"), "delete_vm ran: {calls:?}");
+    assert!(calls.iter().any(|c| c == "list_vms"), "list confirmed gone: {calls:?}");
+    assert!(
+        !mock.list_vms().unwrap().iter().any(|v| v.id == vm_id),
+        "resource is gone after teardown"
+    );
+}
+
+/// M2: the routing launcher sends each cloud orchestrator id to the
+/// cloud launcher, and container ids to the devcontainer launcher.
+#[tokio::test]
+async fn routing_launcher_dispatches_cloud_ids() {
+    let cloud = RecordingLauncher::new("cloud");
+    let devcontainer = RecordingLauncher::new("devcontainer");
+    let local_vm = RecordingLauncher::new("vm");
+
+    let router = RoutingVmSessionLauncher::with_cloud(
+        local_vm.clone() as Arc<dyn VmSessionLauncher>,
+        Some(devcontainer.clone() as Arc<dyn VmSessionLauncher>),
+        Some(cloud.clone() as Arc<dyn VmSessionLauncher>),
+    );
+
+    let cloud_ids = [
+        "aws-ec2",
+        "gcp-compute",
+        "azure-vm",
+        "oci-compute",
+        "hetzner-cloud",
+        "digitalocean",
+        "ovh-cloud",
+        "openstack",
+        "kube-pod",
+        "kubevirt",
+        "nomad-job",
+    ];
+    for (i, id) in cloud_ids.iter().enumerate() {
+        router.launch(&spec(id, &format!("jti-{i}"))).await.expect("route cloud id");
+    }
+
+    // Containers route to the devcontainer launcher.
+    for (i, id) in ["devcontainer", "docker", "podman"].iter().enumerate() {
+        router.launch(&spec(id, &format!("dc-{i}"))).await.expect("route container id");
+    }
+
+    // Every cloud id reached the cloud launcher (and nothing else did).
+    assert_eq!(cloud.seen(), cloud_ids.to_vec());
+    assert_eq!(
+        devcontainer.seen(),
+        vec!["devcontainer".to_string(), "docker".to_string(), "podman".to_string()]
+    );
+    // Local VM launcher saw none of the cloud / container ids.
+    assert!(
+        local_vm.seen().is_empty(),
+        "no cloud/container id should reach the local VM launcher; saw {:?}",
+        local_vm.seen()
+    );
+}

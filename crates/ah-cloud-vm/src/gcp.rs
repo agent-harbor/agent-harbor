@@ -185,7 +185,7 @@ impl VmOrchestrator for GcpComputeOrchestrator {
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         let payload = crate::aws::stub_bootstrap(opts);
-        self.create_vm_with_bootstrap(opts, &payload)
+        self.create_vm_with_bootstrap(opts, &payload, &std::collections::BTreeMap::new())
     }
 
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
@@ -309,7 +309,14 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
         &self,
         opts: &VmCreateOptions,
         bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
+        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
+        // stamped onto this provider's native tag/label/metadata surface.
+        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
+        // the M2 proof; extending the rest is mechanical follow-up work and
+        // does not change this call site's signature.
+        let _ = tags;
         // 1. Render BI1 carrier for GCP (utf-8 user-data).
         let cp = choose_carrier(Platform::Gcp, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;

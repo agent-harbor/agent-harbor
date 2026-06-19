@@ -92,7 +92,9 @@ fn create_vm_with_bootstrap_attaches_base64_user_data() {
         cloud_init: None,
     };
     let payload = sample_bootstrap("ah-int-01");
-    let id = orch.create_vm_with_bootstrap(&opts, &payload).unwrap();
+    let id = orch
+        .create_vm_with_bootstrap(&opts, &payload, &std::collections::BTreeMap::new())
+        .unwrap();
     assert_eq!(id, "i-bootstrap");
 
     let captured = server.captured();
@@ -115,6 +117,64 @@ fn create_vm_with_bootstrap_attaches_base64_user_data() {
     // The embedded JSON must contain the vm_id and the IidAws method.
     assert!(yaml.contains("ah-int-01"));
     assert!(yaml.contains("iid_aws") || yaml.contains("IidAws"));
+}
+
+/// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map the
+/// AH server passes to `create_vm_with_bootstrap` is stamped onto the
+/// RunInstances request's `TagSpecifications`, so the reconciler can match
+/// the created instance back to its lease by tag and enumerate everything
+/// the deployment owns. This is the AWS proof case for invariant I2.
+#[test]
+fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+    let server = MockServer::start();
+    server.route(Method::Post, "/", |_req| run_instances_response("i-tagged"));
+
+    let cfg = AwsEc2Config {
+        endpoint_override: Some(server.base_url.clone()),
+        ..AwsEc2Config::default()
+    };
+    let orch = AwsEc2Orchestrator::new(test_creds(), cfg).unwrap();
+
+    let opts = VmCreateOptions {
+        name: Some("tagged"),
+        image: "ami-test",
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        mounts: vec![],
+        cloud_init: None,
+    };
+    let payload = sample_bootstrap("ah-int-tags");
+
+    // The exact tag map the M1 `lease_tags()` helper produces:
+    // `ah-lease-id=<lease>` + `ah-owner=<deployment>`.
+    let mut tags = std::collections::BTreeMap::new();
+    tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+    tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+
+    let id = orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+    assert_eq!(id, "i-tagged");
+
+    let captured = server.captured();
+    let body = String::from_utf8_lossy(&captured[0].body).to_string();
+    // RunInstances form-encodes `&`-separated key=value pairs; both the
+    // tag key and the tag value must be present on the same numbered
+    // TagSpecification entry. We assert the key/value pairs appear (the
+    // exact numbering — 3 and 4 — follows the two built-in tags).
+    assert!(body.contains("Action=RunInstances"), "got: {body}");
+    assert!(
+        body.contains("ah-lease-id") && body.contains("lease-abc123"),
+        "RunInstances must carry the ah-lease-id tag (I2); got: {body}"
+    );
+    assert!(
+        body.contains("ah-owner") && body.contains("deploy-xyz"),
+        "RunInstances must carry the ah-owner tag (I2); got: {body}"
+    );
+    // Both must ride on the instance TagSpecification (ResourceType=instance).
+    assert!(
+        body.contains("TagSpecification.1.ResourceType=instance"),
+        "tags must be stamped on the instance ResourceType; got: {body}"
+    );
 }
 
 #[test]

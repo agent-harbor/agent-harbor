@@ -282,6 +282,17 @@ pub async fn launch(
 
     let response = match await_result {
         Ok(()) => {
+            // Durable-Execution-State-and-HA M2 (§5 step 3): enrollment
+            // observed → drive the launcher's durable lease to `running`
+            // and link the executor id. For non-cloud launchers this is a
+            // default no-op; for the cloud launcher it advances the lease
+            // that `launch()` committed as `creating`. A failure here is
+            // non-fatal (the reconciler resolves the lease) so the agent
+            // run still proceeds.
+            if let Err(e) = state.vm_session_launcher.on_enrolled(&spec, Some(&vm_id)).await {
+                warn!(error = %e, vm_id = %vm_id, "M2: on_enrolled lease transition failed");
+            }
+
             // SC8: register the session id in the host's local DB so the
             // in-VM recorder's AHR uploads to
             // `POST /api/v1/sessions/{id}/recording/append` find an
@@ -310,18 +321,39 @@ pub async fn launch(
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
-            dispatch_execute_agent(&state, &vm_id, &req, &minted.jti).await
+            let dispatch_response = dispatch_execute_agent(&state, &vm_id, &req, &minted.jti).await;
+
+            // Durable-Execution-State-and-HA M2 (§5 steps 4–5): the agent
+            // run is finished, so drive the launcher's teardown tail:
+            // mark_desired_terminated → delete_vm → confirm gone via
+            // tagged `list` → mark_terminated (I3). For non-cloud
+            // launchers this is a default no-op; for the cloud launcher it
+            // reaps the substrate resource so it does not leak and moves
+            // the lease to a terminal state.
+            if let Err(e) = state.vm_session_launcher.teardown(&spec).await {
+                warn!(error = %e, vm_id = %vm_id, "M2: teardown lease/resource reap failed");
+            }
+            dispatch_response
         }
-        Err(detail) => VmSessionLaunchResponse {
-            session_id: format!("vm-session-{}", vm_id),
-            executor_id: vm_id.clone(),
-            status: "timeout".to_string(),
-            bootstrap_jti: minted.jti,
-            detail,
-            exit_code: None,
-            stdout: None,
-            stderr: None,
-        },
+        Err(detail) => {
+            // The VM never enrolled, but `launch()` may already have
+            // created the substrate resource (the cloud launcher commits
+            // `creating` + creates before returning). Drive teardown so a
+            // timed-out launch reaps its resource instead of leaking it.
+            if let Err(e) = state.vm_session_launcher.teardown(&spec).await {
+                warn!(error = %e, vm_id = %vm_id, "M2: teardown after enrollment timeout failed");
+            }
+            VmSessionLaunchResponse {
+                session_id: format!("vm-session-{}", vm_id),
+                executor_id: vm_id.clone(),
+                status: "timeout".to_string(),
+                bootstrap_jti: minted.jti,
+                detail,
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+            }
+        }
     };
     debug!(
         vm_id = %vm_id,

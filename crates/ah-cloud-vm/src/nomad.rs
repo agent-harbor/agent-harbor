@@ -138,7 +138,7 @@ impl VmOrchestrator for NomadOrchestrator {
     }
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         let payload = crate::aws::stub_bootstrap(opts);
-        self.create_vm_with_bootstrap(opts, &payload)
+        self.create_vm_with_bootstrap(opts, &payload, &std::collections::BTreeMap::new())
     }
     fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
         // Jobs auto-start at registration time.
@@ -233,7 +233,14 @@ impl CloudOrchestrator for NomadOrchestrator {
         &self,
         opts: &VmCreateOptions,
         bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
+        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
+        // stamped onto this provider's native tag/label/metadata surface.
+        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
+        // the M2 proof; extending the rest is mechanical follow-up work and
+        // does not change this call site's signature.
+        let _ = tags;
         // For the docker / raw_exec drivers, ship the BI1 SharedFolder
         // carrier — but since Nomad doesn't have a shared-folder
         // primitive at the API level, we encode the payload directly

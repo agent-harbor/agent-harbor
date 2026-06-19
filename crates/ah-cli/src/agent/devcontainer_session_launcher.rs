@@ -241,53 +241,106 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
     }
 }
 
-/// SC10 routing launcher: dispatches incoming `launch()` calls to the
-/// VM-backed or container-backed launcher based on
-/// [`VmLaunchSpec::vm_orchestrator`]. This lets the daemon install
-/// ONE `dyn VmSessionLauncher` on `AppState` while still supporting
-/// both substrates from the same `/api/v1/vm-sessions/launch`
+/// SC10 / Durable-Execution-State-and-HA M2 routing launcher: dispatches
+/// incoming `launch()` calls to the local-VM, container, or cloud-VM
+/// launcher based on [`VmLaunchSpec::vm_orchestrator`]. This lets the
+/// daemon install ONE `dyn VmSessionLauncher` on `AppState` while still
+/// supporting every substrate from the same `/api/v1/vm-sessions/launch`
 /// endpoint.
 ///
 /// Routing table:
 ///
 /// - `"devcontainer"`, `"docker"`, `"podman"` → the container
 ///   launcher (when present; otherwise an error).
-/// - Anything else → the VM launcher (today: Tart on macOS;
-///   `UnconfiguredVmSessionLauncher` elsewhere).
+/// - the cloud orchestrator ids
+///   (`aws-ec2`/`gcp-compute`/`azure-vm`/`oci-compute`/`hetzner-cloud`/
+///   `digitalocean`/`ovh-cloud`/`openstack`/`kube-pod`/`kubevirt`/
+///   `nomad-job`) → the M2 [`crate::agent::cloud_vm_session_launcher::CloudVmSessionLauncher`]
+///   (when present; otherwise an error).
+/// - Anything else (`tart`/`auto`/…) → the local VM launcher (today:
+///   Tart on macOS; `UnconfiguredVmSessionLauncher` elsewhere).
 pub struct RoutingVmSessionLauncher {
     vm: Arc<dyn VmSessionLauncher>,
     devcontainer: Option<Arc<dyn VmSessionLauncher>>,
+    cloud: Option<Arc<dyn VmSessionLauncher>>,
 }
 
 impl RoutingVmSessionLauncher {
-    /// Construct a router around the provided per-substrate launchers.
+    /// Construct a router around the local-VM + container launchers.
+    /// Equivalent to [`Self::with_cloud`] with no cloud launcher; kept
+    /// for callers that don't wire the cloud substrate.
     pub fn new(
         vm: Arc<dyn VmSessionLauncher>,
         devcontainer: Option<Arc<dyn VmSessionLauncher>>,
     ) -> Arc<Self> {
-        Arc::new(Self { vm, devcontainer })
+        Self::with_cloud(vm, devcontainer, None)
+    }
+
+    /// Construct a router around the local-VM, container, and cloud-VM
+    /// launchers. The M2 daemon runtime calls this so cloud orchestrator
+    /// ids reach the [`crate::agent::cloud_vm_session_launcher::CloudVmSessionLauncher`].
+    pub fn with_cloud(
+        vm: Arc<dyn VmSessionLauncher>,
+        devcontainer: Option<Arc<dyn VmSessionLauncher>>,
+        cloud: Option<Arc<dyn VmSessionLauncher>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            vm,
+            devcontainer,
+            cloud,
+        })
+    }
+}
+
+impl RoutingVmSessionLauncher {
+    /// Resolve which inner launcher a spec routes to, mirroring the
+    /// dispatch in [`VmSessionLauncher::launch`]. Shared so the lifecycle
+    /// hooks (`on_enrolled` / `teardown`) reach the SAME launcher the
+    /// `launch()` call did — the cloud launcher for cloud ids, the
+    /// container launcher for containers, the local VM launcher otherwise.
+    fn route(&self, spec: &VmLaunchSpec) -> Result<&Arc<dyn VmSessionLauncher>, String> {
+        let is_container = matches!(
+            spec.vm_orchestrator.as_str(),
+            "devcontainer" | "docker" | "podman"
+        );
+        if is_container {
+            return self.devcontainer.as_ref().ok_or_else(|| {
+                format!(
+                    "SC10: vm_orchestrator='{}' requested but no devcontainer \
+                     launcher is configured (Docker/Podman not on PATH?)",
+                    spec.vm_orchestrator
+                )
+            });
+        }
+        if crate::agent::cloud_vm_session_launcher::is_cloud_orchestrator(&spec.vm_orchestrator) {
+            return self.cloud.as_ref().ok_or_else(|| {
+                format!(
+                    "M2: vm_orchestrator='{}' is a cloud orchestrator but no cloud \
+                     launcher is configured on this deployment",
+                    spec.vm_orchestrator
+                )
+            });
+        }
+        Ok(&self.vm)
     }
 }
 
 #[async_trait]
 impl VmSessionLauncher for RoutingVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        let is_container = matches!(
-            spec.vm_orchestrator.as_str(),
-            "devcontainer" | "docker" | "podman"
-        );
-        if is_container {
-            match self.devcontainer.as_ref() {
-                Some(dc) => dc.launch(spec).await,
-                None => Err(format!(
-                    "SC10: vm_orchestrator='{}' requested but no devcontainer \
-                     launcher is configured (Docker/Podman not on PATH?)",
-                    spec.vm_orchestrator
-                )),
-            }
-        } else {
-            self.vm.launch(spec).await
-        }
+        self.route(spec)?.launch(spec).await
+    }
+
+    async fn on_enrolled(
+        &self,
+        spec: &VmLaunchSpec,
+        executor_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.route(spec)?.on_enrolled(spec, executor_id).await
+    }
+
+    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        self.route(spec)?.teardown(spec).await
     }
 }
 

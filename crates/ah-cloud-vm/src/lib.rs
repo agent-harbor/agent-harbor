@@ -160,10 +160,22 @@ pub trait CloudOrchestrator: VmOrchestrator {
     /// adapter forwards to this with a `None` bootstrap (i.e. just
     /// boots a vanilla image; useful for `ah vm build` golden-image
     /// publishing where the bootstrap doesn't matter).
+    ///
+    /// `tags` carries the durable-lease tag map the AH server stamps onto
+    /// the created substrate resource — at minimum the M1
+    /// `ah-lease-id=<lease_id>` + `ah-owner=<deployment-id>` pair
+    /// ([`ah_local_db::lease_tags`]) that invariant **I2** of
+    /// `specs/Public/Durable-Execution-State-and-HA.md` §2 requires so the
+    /// reconciler can match a discovered resource back to its lease (and
+    /// enumerate everything the deployment owns) even when the returned id
+    /// was never persisted. Adapters MUST stamp every entry onto the
+    /// provider's native tag/label surface (e.g. EC2 `TagSpecifications`).
+    /// A non-lease caller (golden-image publishing) passes an empty map.
     fn create_vm_with_bootstrap(
         &self,
         opts: &VmCreateOptions,
         bootstrap: &BootstrapPayload,
+        tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError>;
 
     /// List regions the credentials grant access to. Default: a
