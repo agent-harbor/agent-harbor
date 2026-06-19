@@ -16,8 +16,8 @@
 import { app, BrowserWindow, session as electronSession, type Session } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
-import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'fs';
+import { isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
 import { chromium, type Browser, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
@@ -129,13 +129,16 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
   jules: 'https://jules.ai',
 };
 
+const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
+const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{0,62}$/;
+
 /**
  * Request parameters for starting a new automation session.
  */
 export interface StartSessionRequest {
   /** Cloud provider identifier. */
   provider: ProviderType;
-  /** Path to the browser profile directory for session isolation. */
+  /** Absolute path to one Agent Browser Profile root. */
   profilePath: string;
   /** Additional session options. */
   options?: {
@@ -263,7 +266,7 @@ export interface SessionStatus {
 export interface SubmitResearchBriefRequest {
   /** Cloud provider identifier. */
   provider: ProviderType;
-  /** Path to the browser profile directory for session isolation. */
+  /** Absolute path to one Agent Browser Profile root. */
   profilePath: string;
   /** The research question or prompt to submit. */
   researchBrief: string;
@@ -627,6 +630,7 @@ export class AutomationRpcServer {
         `Invalid provider: ${request.provider}. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
       );
     }
+    const profilePath = resolveAgentBrowserProfilePath(request.profilePath);
 
     // Generate session ID
     const sessionId = randomUUID();
@@ -638,7 +642,7 @@ export class AutomationRpcServer {
     const session: AutomationSession = {
       id: sessionId,
       provider: request.provider,
-      profilePath: request.profilePath,
+      profilePath,
       state: 'starting',
       shell: null,
       window: null,
@@ -654,7 +658,7 @@ export class AutomationRpcServer {
     }, session.timeout);
 
     try {
-      const instance = await this.openBrowserAutomationInstance(request.profilePath, {
+      const instance = await this.openBrowserAutomationInstance(profilePath, {
         headless: request.options?.headless,
         startUrl,
         timeout: session.timeout,
@@ -682,6 +686,10 @@ export class AutomationRpcServer {
         clearTimeout(session.timeoutHandle);
       }
 
+      if (error instanceof RpcError) {
+        throw error;
+      }
+
       throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
     }
   }
@@ -706,6 +714,9 @@ export class AutomationRpcServer {
       });
       return instance.id;
     } catch (error) {
+      if (error instanceof RpcError) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : 'Unknown sessionOpen error';
       throw new RpcError(JsonRpcErrorCode.SessionError, message);
     }
@@ -723,7 +734,8 @@ export class AutomationRpcServer {
   ): Promise<BrowserAutomationInstance> {
     const instanceId = randomUUID();
     const timeout = options?.timeout ?? 60000;
-    const chromiumProfilePath = join(profile, 'browsers', 'chromium');
+    const profileRoot = resolveAgentBrowserProfilePath(profile);
+    const chromiumProfilePath = join(profileRoot, 'browsers', 'chromium');
     const profileSession = electronSession.fromPath(chromiumProfilePath);
 
     const window = new BrowserWindow({
@@ -741,7 +753,7 @@ export class AutomationRpcServer {
 
     const instance: BrowserAutomationInstance = {
       id: instanceId,
-      profile,
+      profile: profileRoot,
       chromiumProfilePath,
       electronSession: profileSession,
       window,
@@ -1538,10 +1550,11 @@ export class AutomationRpcServer {
     const adapter = this.createAdapter(request.provider);
 
     // Create session record
+    const profilePath = resolveAgentBrowserProfilePath(request.profilePath);
     const session: AutomationSession = {
       id: sessionId,
       provider: request.provider,
-      profilePath: request.profilePath,
+      profilePath,
       state: 'starting',
       shell: null,
       window: null,
@@ -1569,7 +1582,7 @@ export class AutomationRpcServer {
       // Determine start URL
       const startUrl = PROVIDER_URLS[request.provider];
 
-      const instance = await this.openBrowserAutomationInstance(request.profilePath, {
+      const instance = await this.openBrowserAutomationInstance(profilePath, {
         startUrl,
         timeout: timeoutMs,
         width: request.options?.width,
@@ -2479,6 +2492,100 @@ function getModifiers(event: KeyboardEventData): InputModifier[] {
  */
 function isValidProvider(provider: string): provider is ProviderType {
   return provider in PROVIDER_URLS;
+}
+
+function resolveAgentBrowserProfilePath(profilePath: string): string {
+  if (!isAbsolute(profilePath)) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      'profilePath must be an absolute Agent Browser Profile path',
+    );
+  }
+
+  const baseDir = resolveAgentBrowserProfilesBaseDir();
+  const resolvedProfilePath = resolve(profilePath);
+  const profileName = assertDirectProfileChild(baseDir, resolvedProfilePath);
+  if (!PROFILE_NAME_PATTERN.test(profileName)) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      'profilePath must resolve to a valid Agent Browser Profile name',
+    );
+  }
+
+  if (existsSync(resolvedProfilePath)) {
+    if (lstatSync(resolvedProfilePath).isSymbolicLink()) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        'profilePath must not resolve through a symbolic link',
+      );
+    }
+
+    const realBaseDir = existsSync(baseDir) ? realpathSync(baseDir) : baseDir;
+    const realProfilePath = realpathSync(resolvedProfilePath);
+    assertDirectProfileChild(realBaseDir, realProfilePath);
+  }
+
+  return resolvedProfilePath;
+}
+
+function resolveAgentBrowserProfilesBaseDir(): string {
+  const override = process.env[AGENT_BROWSER_PROFILES_DIR_ENV];
+  if (override !== undefined && override.trim() !== '') {
+    if (!isAbsolute(override)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `${AGENT_BROWSER_PROFILES_DIR_ENV} must be an absolute path`,
+      );
+    }
+    return resolve(override);
+  }
+
+  if (process.platform === 'darwin') {
+    return join(
+      requiredAbsoluteEnv('HOME'),
+      'Library',
+      'Application Support',
+      'agent-browser-profiles',
+    );
+  }
+
+  if (process.platform === 'win32') {
+    return join(requiredAbsoluteEnv('APPDATA'), 'agent-browser-profiles');
+  }
+
+  const xdgDataHome = process.env.XDG_DATA_HOME;
+  if (xdgDataHome !== undefined && xdgDataHome.trim() !== '') {
+    if (!isAbsolute(xdgDataHome)) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'XDG_DATA_HOME must be an absolute path');
+    }
+    return join(resolve(xdgDataHome), 'agent-browser-profiles');
+  }
+
+  return join(requiredAbsoluteEnv('HOME'), '.local', 'share', 'agent-browser-profiles');
+}
+
+function requiredAbsoluteEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value.trim() === '' || !isAbsolute(value)) {
+    throw new RpcError(JsonRpcErrorCode.InvalidParams, `${name} must be set to an absolute path`);
+  }
+  return resolve(value);
+}
+
+function assertDirectProfileChild(baseDir: string, profilePath: string): string {
+  const relativeProfile = relative(baseDir, profilePath);
+  if (
+    relativeProfile === '' ||
+    relativeProfile.startsWith('..') ||
+    isAbsolute(relativeProfile) ||
+    /[\\/]/.test(relativeProfile)
+  ) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      `profilePath must resolve to one profile inside ${AGENT_BROWSER_PROFILES_DIR_ENV}`,
+    );
+  }
+  return relativeProfile;
 }
 
 // ============================================================================

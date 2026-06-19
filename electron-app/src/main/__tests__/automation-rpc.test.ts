@@ -185,6 +185,8 @@ async function withAutomationRpcModule<T>(
   run: (module: AutomationRpcModule, state: AutomationRpcTestState) => Promise<T>,
 ): Promise<T> {
   const tempDir = await mkdtemp(join(tmpdir(), 'automation-rpc-test-'));
+  const previousProfilesDir = process.env.AGENT_BROWSER_PROFILES_DIR;
+  process.env.AGENT_BROWSER_PROFILES_DIR = join(tempDir, 'agent-browser-profiles');
   const electronMockPath = join(tempDir, 'electron-mock.mjs');
   const playwrightMockPath = join(tempDir, 'playwright-mock.mjs');
   const adaptersMockPath = join(tempDir, 'adapters-mock.mjs');
@@ -362,8 +364,19 @@ export const chatStreamEventToJson = event => event;
     return await run(module, state);
   } finally {
     delete globalThis.__automationRpcTestState;
+    if (previousProfilesDir === undefined) {
+      delete process.env.AGENT_BROWSER_PROFILES_DIR;
+    } else {
+      process.env.AGENT_BROWSER_PROFILES_DIR = previousProfilesDir;
+    }
     await rm(tempDir, { recursive: true, force: true });
   }
+}
+
+function testProfilePath(name: string): string {
+  const base = process.env.AGENT_BROWSER_PROFILES_DIR;
+  if (!base) throw new Error('AGENT_BROWSER_PROFILES_DIR is not set for automation RPC test');
+  return join(base, name);
 }
 
 async function captureStdout(run: () => Promise<void>): Promise<unknown[]> {
@@ -448,6 +461,7 @@ test.describe('modern browser automation path', () => {
   test('submitResearchBrief opens the shared Electron session.fromPath browser path', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('ah-profile');
       (
         server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
       ).attachPlaywrightToBrowserInstance = async () => ({
@@ -468,7 +482,7 @@ test.describe('modern browser automation path', () => {
           'submitResearchBrief',
           {
             provider: 'claude',
-            profilePath: '/tmp/ah-profile',
+            profilePath,
             researchBrief: 'Test brief',
             options: {
               timeout: 300,
@@ -489,7 +503,7 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join('/tmp/ah-profile', 'browsers', 'chromium')]);
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
       expect(state.launchPersistentContextCalls).toEqual([]);
@@ -499,6 +513,7 @@ test.describe('modern browser automation path', () => {
   test('startSession opens the shared Electron session.fromPath browser path', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('start-profile');
 
       try {
         const messages = await invokeRpc(
@@ -506,7 +521,7 @@ test.describe('modern browser automation path', () => {
           'startSession',
           {
             provider: 'chatgpt',
-            profilePath: '/tmp/start-profile',
+            profilePath,
             options: {
               startUrl: 'https://example.test/start',
               headless: true,
@@ -524,9 +539,47 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expect(state.fromPathCalls).toEqual([join('/tmp/start-profile', 'browsers', 'chromium')]);
+      expect(state.fromPathCalls).toEqual([join(profilePath, 'browsers', 'chromium')]);
       expect(state.browserWindows).toHaveLength(1);
       expect(state.browserWindows[0].options.webPreferences?.session).toBe(state.sessions[0]);
+      expect(state.launchPersistentContextCalls).toEqual([]);
+    });
+  });
+
+  test('startSession rejects profile paths outside the Agent Browser Profiles root', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const outsideProfile = join(testProfilePath('..'), 'stolen-browser-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'startSession',
+          {
+            provider: 'chatgpt',
+            profilePath: outsideProfile,
+            options: {
+              startUrl: 'https://example.test/start',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          104,
+        );
+
+        const response = rpcResponse(messages, 104);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+        });
+        expect((response.error as { message: string }).message).toContain(
+          'profilePath must resolve to one profile inside AGENT_BROWSER_PROFILES_DIR',
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.fromPathCalls).toEqual([]);
+      expect(state.browserWindows).toHaveLength(0);
       expect(state.launchPersistentContextCalls).toEqual([]);
     });
   });
