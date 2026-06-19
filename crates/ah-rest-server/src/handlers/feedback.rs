@@ -793,12 +793,26 @@ pub async fn list_feedback_content(
 ) -> ServerResult<Response> {
     let (_record, root) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
-    let list = content_list_response(&task_id, &feedback_id, &root)?;
+    let list = content_list_response_blocking(task_id, feedback_id, root).await?;
     let response = Json(list).into_response();
     Ok(response_with_feedback_content_headers(
         response,
         FEEDBACK_CONTENT_CACHE_CONTROL,
     ))
+}
+
+/// Run the blocking directory walk for [`content_list_response`] on a blocking
+/// thread so the async worker is not stalled.
+async fn content_list_response_blocking(
+    task_id: String,
+    feedback_id: String,
+    root: PathBuf,
+) -> ServerResult<FeedbackContentListResponse> {
+    tokio::task::spawn_blocking(move || content_list_response(&task_id, &feedback_id, &root))
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("feedback content listing task failed: {err}"))
+        })?
 }
 
 /// Serve either the custom-form index.html or the JSON file list.
@@ -814,7 +828,7 @@ pub async fn serve_feedback_content_index(
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
     let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok()).unwrap_or_default();
     if accept.contains("application/json") {
-        let list = content_list_response(&task_id, &feedback_id, &root)?;
+        let list = content_list_response_blocking(task_id, feedback_id, root).await?;
         let response = Json(list).into_response();
         return Ok(response_with_feedback_content_headers(
             response,
@@ -822,7 +836,7 @@ pub async fn serve_feedback_content_index(
         ));
     }
 
-    serve_feedback_content_path(&headers, &root, "index.html")
+    serve_feedback_content_path_blocking(headers, root, "index.html".to_string()).await
 }
 
 /// Serve one feedback content file.
@@ -836,7 +850,21 @@ pub async fn serve_feedback_content(
 ) -> ServerResult<Response> {
     let (_record, root) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
-    serve_feedback_content_path(&headers, &root, &path)
+    serve_feedback_content_path_blocking(headers, root, path).await
+}
+
+/// Run the blocking stat + read for [`serve_feedback_content_path`] on a
+/// blocking thread so the async worker is not stalled.
+async fn serve_feedback_content_path_blocking(
+    headers: HeaderMap,
+    root: PathBuf,
+    raw_path: String,
+) -> ServerResult<Response> {
+    tokio::task::spawn_blocking(move || serve_feedback_content_path(&headers, &root, &raw_path))
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("feedback content serve task failed: {err}"))
+        })?
 }
 
 fn serve_feedback_content_path(
@@ -889,45 +917,49 @@ pub async fn put_feedback_content(
         )));
     }
 
-    if let Ok(existing_metadata) = fs::symlink_metadata(&absolute_path) {
-        if existing_metadata.file_type().is_symlink() {
-            return Err(ServerError::Forbidden(
-                "Feedback content may not overwrite symlinks".to_string(),
-            ));
+    // The pre-write symlink checks, total-size walk, directory creation, write,
+    // and re-stat are all blocking fs I/O. Run them on a blocking thread so the
+    // async worker is not stalled.
+    let relative_label = relative_path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let file = tokio::task::spawn_blocking(move || {
+        if let Ok(existing_metadata) = fs::symlink_metadata(&absolute_path) {
+            if existing_metadata.file_type().is_symlink() {
+                return Err(ServerError::Forbidden(
+                    "Feedback content may not overwrite symlinks".to_string(),
+                ));
+            }
+            if !existing_metadata.is_file() {
+                return Err(ServerError::BadRequest(
+                    "Feedback content path must target a file".to_string(),
+                ));
+            }
         }
-        if !existing_metadata.is_file() {
-            return Err(ServerError::BadRequest(
-                "Feedback content path must target a file".to_string(),
-            ));
+
+        let previous_size = fs::symlink_metadata(&absolute_path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        let projected_total = directory_total_size(&root)?
+            .saturating_sub(previous_size)
+            .saturating_add(body_len);
+        if projected_total > FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES {
+            return Err(ServerError::PayloadTooLarge(format!(
+                "Feedback content directory exceeds {} bytes",
+                FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES
+            )));
         }
-    }
 
-    let previous_size = fs::symlink_metadata(&absolute_path)
-        .ok()
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len())
-        .unwrap_or_default();
-    let projected_total = directory_total_size(&root)?
-        .saturating_sub(previous_size)
-        .saturating_add(body_len);
-    if projected_total > FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES {
-        return Err(ServerError::PayloadTooLarge(format!(
-            "Feedback content directory exceeds {} bytes",
-            FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES
-        )));
-    }
-
-    if let Some(parent) = absolute_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| io_to_server_error(err, "create directory for"))?;
-    }
-    fs::write(&absolute_path, &body).map_err(|err| io_to_server_error(err, "write"))?;
-    let metadata = ensure_regular_file(&absolute_path, "stat")?;
-    let file = content_file_metadata(
-        &absolute_path,
-        relative_path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
-        &metadata,
-    )?;
+        if let Some(parent) = absolute_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| io_to_server_error(err, "create directory for"))?;
+        }
+        fs::write(&absolute_path, &body).map_err(|err| io_to_server_error(err, "write"))?;
+        let metadata = ensure_regular_file(&absolute_path, "stat")?;
+        content_file_metadata(&absolute_path, relative_label, &metadata)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("feedback content write task failed: {err}")))??;
 
     Ok(Json(FeedbackContentPutResponse { file }))
 }
@@ -943,8 +975,16 @@ pub async fn delete_feedback_content(
     let (_record, root) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
     let (_relative_path, absolute_path) = content_file_path(&root, &path)?;
-    let _metadata = ensure_regular_file(&absolute_path, "delete")?;
-    fs::remove_file(&absolute_path).map_err(|err| io_to_server_error(err, "delete"))?;
+    // The stat + unlink are blocking fs I/O; run them on a blocking thread so
+    // the async worker is not stalled.
+    tokio::task::spawn_blocking(move || {
+        let _metadata = ensure_regular_file(&absolute_path, "delete")?;
+        fs::remove_file(&absolute_path).map_err(|err| io_to_server_error(err, "delete"))
+    })
+    .await
+    .map_err(|err| {
+        ServerError::Internal(format!("feedback content delete task failed: {err}"))
+    })??;
     Ok(StatusCode::NO_CONTENT)
 }
 

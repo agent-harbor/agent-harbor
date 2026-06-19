@@ -393,6 +393,7 @@ pub async fn write_loop_state(
     let bytes = serde_json::to_vec_pretty(&new_state)
         .map_err(|err| ServerError::BadRequest(format!("invalid loop state JSON: {err}")))?;
     write_atomic(&path, &bytes)
+        .await
         .map_err(|err| ServerError::Internal(format!("failed to write loop-state: {err}")))?;
     let etag = etag_for_bytes(&bytes);
     let mut resp_headers = HeaderMap::new();
@@ -420,15 +421,32 @@ pub async fn append_milestone_entry(
     validate_milestone_entry_type(&request.entry_type)?;
     let task = task_record(&state, &tenant_ctx, &task_id).await?;
     let workspace = task_workspace(&task, &task_id)?;
-    let file = find_milestone_file(&workspace, &request.milestone_id)?;
     let entry = format_milestone_entry(&request)?;
-    insert_milestone_entry(&file, &request.milestone_id, &entry)?;
+    let appended_bytes = entry.len();
+
+    // Discovering the milestone file (a recursive directory walk + reads) and
+    // inserting the entry (read + atomic rewrite) is multi-step blocking fs
+    // I/O. Run it on a blocking thread so the async worker is not stalled.
+    let milestone_id = request.milestone_id.clone();
+    let walk_workspace = workspace.clone();
+    let relative_file = tokio::task::spawn_blocking(move || {
+        let file = find_milestone_file(&walk_workspace, &milestone_id)?;
+        insert_milestone_entry(&file, &milestone_id, &entry)?;
+        Ok::<_, ServerError>(
+            file.strip_prefix(&walk_workspace)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .to_string(),
+        )
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("milestone append task failed: {err}")))??;
 
     Ok(Json(AppendMilestoneEntryResponse {
-        file: file.strip_prefix(&workspace).unwrap_or(&file).to_string_lossy().to_string(),
+        file: relative_file,
         milestone_id: request.milestone_id,
         entry_type: request.entry_type,
-        appended_bytes: entry.len(),
+        appended_bytes,
     }))
 }
 
@@ -467,6 +485,7 @@ pub async fn write_memory(
     let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
     enforce_memory_size(&path, request.content.as_bytes()).await?;
     write_atomic(&path, request.content.as_bytes())
+        .await
         .map_err(|err| ServerError::Internal(format!("failed to write memory file: {err}")))?;
     Ok(Json(MemoryFileResponse {
         filename,
@@ -489,6 +508,7 @@ pub async fn append_memory(
     bytes.extend_from_slice(request.entry.as_bytes());
     enforce_memory_size(&path, &bytes).await?;
     write_atomic(&path, &bytes)
+        .await
         .map_err(|err| ServerError::Internal(format!("failed to append memory file: {err}")))?;
     Ok(Json(MemoryFileResponse {
         filename,
@@ -513,44 +533,51 @@ pub async fn search_memory(
     }
     let memory_dir = memory_dir(&state, &tenant_ctx, &task_id).await?;
     let query = request.query.to_lowercase();
-    let mut results = Vec::new();
+    let query_len = request.query.len();
 
-    let entries = match std::fs::read_dir(&memory_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Json(MemorySearchResponse {
-                results: Vec::new(),
-            }));
-        }
-        Err(err) => {
-            return Err(ServerError::Internal(format!(
-                "failed to read memory directory: {err}"
-            )));
-        }
-    };
+    // Scanning the memory directory and reading every file is multi-step
+    // blocking fs I/O. Run it on a blocking thread so the async worker is not
+    // stalled.
+    let mut results = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        let entries = match std::fs::read_dir(&memory_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(ServerError::Internal(format!(
+                    "failed to read memory directory: {err}"
+                )));
+            }
+        };
 
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            ServerError::Internal(format!("failed to read memory directory entry: {err}"))
-        })?;
-        let path = entry.path();
-        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !path.is_file() || !is_valid_memory_filename(filename) {
-            continue;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                ServerError::Internal(format!("failed to read memory directory entry: {err}"))
+            })?;
+            let path = entry.path();
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !path.is_file() || !is_valid_memory_filename(filename) {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let lower = content.to_lowercase();
+            let Some(idx) = lower.find(&query) else {
+                continue;
+            };
+            results.push(MemorySearchMatch {
+                filename: filename.to_string(),
+                snippet: snippet_around(&content, idx, query_len),
+                score: 1.0,
+            });
         }
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let lower = content.to_lowercase();
-        let Some(idx) = lower.find(&query) else {
-            continue;
-        };
-        results.push(MemorySearchMatch {
-            filename: filename.to_string(),
-            snippet: snippet_around(&content, idx, request.query.len()),
-            score: 1.0,
-        });
-    }
+        Ok::<_, ServerError>(results)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("memory search task failed: {err}")))??;
 
     results.sort_by(|left, right| {
         right
@@ -782,7 +809,17 @@ async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
     Ok((state_json, etag_for_bytes(&bytes)))
 }
 
-fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically replace `path` with `bytes` (temp file + rename). The multi-step
+/// blocking fs work runs on a blocking thread so the async worker is not stalled.
+async fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || write_atomic_blocking(&path, &bytes))
+        .await
+        .map_err(|err| std::io::Error::other(format!("write task failed: {err}")))?
+}
+
+fn write_atomic_blocking(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -911,7 +948,7 @@ fn insert_milestone_entry(file: &FsPath, milestone_id: &str, entry: &str) -> Ser
         output.push_str(entry);
         output
     };
-    write_atomic(file, new_content.as_bytes()).map_err(|err| {
+    write_atomic_blocking(file, new_content.as_bytes()).map_err(|err| {
         ServerError::Internal(format!(
             "failed to append milestone entry to '{}': {err}",
             file.display()
@@ -969,7 +1006,14 @@ async fn enforce_memory_size(path: &FsPath, bytes: &[u8]) -> ServerResult<()> {
     let dir = path.parent().ok_or_else(|| {
         ServerError::Internal(format!("memory path '{}' has no parent", path.display()))
     })?;
-    let total_without_current = memory_tree_size(dir, Some(path))?;
+    // `memory_tree_size` walks the directory (blocking fs I/O); run it on a
+    // blocking thread so the async worker is not stalled.
+    let dir = dir.to_path_buf();
+    let exclude = path.to_path_buf();
+    let total_without_current =
+        tokio::task::spawn_blocking(move || memory_tree_size(&dir, Some(&exclude)))
+            .await
+            .map_err(|err| ServerError::Internal(format!("memory size task failed: {err}")))??;
     if total_without_current + bytes.len() as u64 > MEMORY_WORKSPACE_LIMIT_BYTES {
         return Err(ServerError::PayloadTooLarge(format!(
             "memory workspace exceeds {} bytes",
