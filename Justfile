@@ -5085,6 +5085,16 @@ build-electron-linux-appimage: electron-build-webui build-cli-linux
 #   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
 build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
+    # electron-builder bundles target/x86_64-unknown-linux-gnu/release/{ah,...} into
+    # the app's resources/cli/. Those are raw `cargo build` outputs linked against the
+    # Nix glibc (interpreter under /nix/store) and would fail the unified package's M25
+    # portability gate. Overwrite them with the portable musl-static binaries (the same
+    # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
+    @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
+    cp -f "$(nix build .#ah-portable --no-link --print-out-paths)/bin/ah" target/x86_64-unknown-linux-gnu/release/ah
+    cp -f "$(nix build .#ah-fs-snapshots-daemon-portable --no-link --print-out-paths)/bin/ah-fs-snapshots-daemon" target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
+    cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
+    chmod +w target/x86_64-unknown-linux-gnu/release/ah target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon target/x86_64-unknown-linux-gnu/release/llm-api-proxy
     @echo "Compiling Electron main process and preload scripts..."
     cd electron-app && yarn generate-build-info && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
