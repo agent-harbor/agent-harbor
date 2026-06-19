@@ -220,13 +220,20 @@ build_package() {
   # app plus the nested AppImage/.deb/.rpm installers (~4x the size, and shipping
   # installers inside a package is nonsensical). electron-builder writes to
   # electron-app/release/<app-version>/{linux-unpacked,linux-arm64-unpacked}.
-  local ELECTRON_DIR _electron_unpacked
+  local ELECTRON_DIR="" _electron_unpacked
   case "${arch}" in
   arm64 | aarch64) _electron_unpacked="linux-arm64-unpacked" ;;
   *) _electron_unpacked="linux-unpacked" ;;
   esac
-  ELECTRON_DIR=$(find "${PROJECT_ROOT}/electron-app/release" -mindepth 2 -maxdepth 2 \
-    -type d -name "${_electron_unpacked}" 2>/dev/null | sort | tail -1)
+  # Only the unified agent-harbor package references ${ELECTRON_DIR}; the fs/cli/
+  # ai-tools packages build *before* the Electron app exists. Guard the find with a
+  # dir-existence check (and `|| true`): under this script's `set -euo pipefail`, a
+  # find over a missing electron-app/release/ exits non-zero and would abort the
+  # whole script before nfpm runs — which is what broke the first (fs) package.
+  if [[ -d "${PROJECT_ROOT}/electron-app/release" ]]; then
+    ELECTRON_DIR=$(find "${PROJECT_ROOT}/electron-app/release" -mindepth 2 -maxdepth 2 \
+      -type d -name "${_electron_unpacked}" 2>/dev/null | sort | tail -1 || true)
+  fi
   if [[ -z "${ELECTRON_DIR}" ]]; then
     # Fallback (e.g. electron not built): point at the release root so nfpm emits
     # a clear missing-source error rather than silently expanding to an empty var.
