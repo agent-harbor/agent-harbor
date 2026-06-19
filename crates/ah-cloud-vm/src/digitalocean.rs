@@ -516,12 +516,22 @@ mod tests {
         let mut tags = std::collections::BTreeMap::new();
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
-        assert_eq!(found.len(), 1, "only the owner-matching droplet; got: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "only the owner-matching droplet; got: {found:?}"
+        );
         let r = &found[0];
         assert_eq!(r.vm_id, "7777");
         assert_eq!(r.state, VmState::Running);
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
-        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 
     /// The in-process AND filter drops a droplet whose owner does not match
@@ -545,9 +555,16 @@ mod tests {
         let mut tags = std::collections::BTreeMap::new();
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
-        assert_eq!(found.len(), 1, "only droplet 1 matches owner; got: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "only droplet 1 matches owner; got: {found:?}"
+        );
         assert_eq!(found[0].vm_id, "1");
-        assert_eq!(found[0].tags.get("ah-lease-id").map(String::as_str), Some("lease-1"));
+        assert_eq!(
+            found[0].tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-1")
+        );
     }
 
     #[test]

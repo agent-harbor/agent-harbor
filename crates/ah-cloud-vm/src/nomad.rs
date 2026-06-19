@@ -393,11 +393,7 @@ impl CloudOrchestrator for NomadOrchestrator {
         let jobs = body.as_array().cloned().unwrap_or_default();
         let mut out = Vec::new();
         for job in &jobs {
-            let id = job
-                .get("ID")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_default();
+            let id = job.get("ID").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_default();
             if id.is_empty() {
                 continue;
             }
@@ -548,7 +544,11 @@ mod tests {
     fn list_tagged_returns_owner_matching_with_parsed_lease() {
         let server = MockServer::start();
         server.route(Method::Get, "/v1/jobs", |req| {
-            assert!(req.uri.contains("meta=true"), "list must request meta=true; got: {}", req.uri);
+            assert!(
+                req.uri.contains("meta=true"),
+                "list must request meta=true; got: {}",
+                req.uri
+            );
             CannedResponse::ok_json(serde_json::json!([
                 {
                     "ID": "ah-vm-owned",
@@ -580,8 +580,14 @@ mod tests {
         let r = &found[0];
         assert_eq!(r.vm_id, "ah-vm-owned");
         assert_eq!(r.state, VmState::Running);
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
-        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 
     #[test]

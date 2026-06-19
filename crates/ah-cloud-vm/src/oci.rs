@@ -366,11 +366,9 @@ impl CloudOrchestrator for OciComputeOrchestrator {
         // ListInstances returns a top-level JSON array of instances.
         let items: Vec<serde_json::Value> = match body {
             serde_json::Value::Array(a) => a,
-            serde_json::Value::Object(ref o) => o
-                .get("items")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default(),
+            serde_json::Value::Object(ref o) => {
+                o.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+            }
             _ => Vec::new(),
         };
         let mut out = Vec::new();
@@ -548,12 +546,22 @@ mod tests {
         let mut tags = std::collections::BTreeMap::new();
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
-        assert_eq!(found.len(), 1, "owner match, terminated dropped; got: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "owner match, terminated dropped; got: {found:?}"
+        );
         let r = &found[0];
         assert_eq!(r.vm_id, "ocid1.instance.oc1..owned");
         assert_eq!(r.state, VmState::Running);
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
-        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 
     #[test]

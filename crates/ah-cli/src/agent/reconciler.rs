@@ -272,7 +272,7 @@ impl Reconciler {
             let filter = ListFilter {
                 tags: owner_tags(&self.config.deployment_id).into_iter().collect(),
             };
-            let discovered = match adapter.list_tagged(&filter) {
+            let discovered = match list_tagged_resource_inventory(adapter, filter).await {
                 Ok(v) => v,
                 Err(VmError::StateUnknown(msg)) => {
                     // Adapter exit 47: treat as unknown, reconcile next time —
@@ -501,8 +501,7 @@ impl Reconciler {
                     }
                 } else if self.liveness.is_live(lease).await {
                     // Adopt the freshly-created resource.
-                    let _ =
-                        store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
+                    let _ = store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
                     report.renewed.push(lease.lease_id.clone());
                 } else if self.is_past_creating_ttl(lease) && !self.config.quarantine_only {
                     // create-then-crash orphan: reap the leaked resource.
@@ -527,7 +526,8 @@ impl Reconciler {
             (LeaseState::Running | LeaseState::Stopping | LeaseState::Stopped, _, Some(_)) => {
                 if self.liveness.is_live(lease).await {
                     if store.set_last_seen(&lease.lease_id).await.is_ok() {
-                        let _ = store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
+                        let _ =
+                            store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
                         report.renewed.push(lease.lease_id.clone());
                     }
                 } else if !self.config.quarantine_only {
@@ -676,7 +676,9 @@ fn age_since(iso: &str) -> Option<Duration> {
         .or_else(|| {
             chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.fZ")
                 .ok()
-                .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+                .map(|ndt| {
+                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc)
+                })
         })?;
     let now = chrono::Utc::now();
     (now - then).to_std().ok()
@@ -710,6 +712,25 @@ async fn reap_resource(adapter: &Arc<dyn CloudOrchestrator>, vm_id: &str) -> boo
     })
     .await
     .unwrap_or(false)
+}
+
+/// Inventory adapter resources on a blocking worker.
+///
+/// Cloud adapters expose a synchronous trait and several of them own
+/// `reqwest::blocking` clients. Calling them directly from a Tokio worker can
+/// panic while constructing, using, or dropping their internal runtimes.
+async fn list_tagged_resource_inventory(
+    adapter: &Arc<dyn CloudOrchestrator>,
+    filter: ListFilter,
+) -> Result<Vec<TaggedResource>, VmError> {
+    let adapter = adapter.clone();
+    tokio::task::spawn_blocking(move || adapter.list_tagged(&filter))
+        .await
+        .unwrap_or_else(|err| {
+            Err(VmError::OperationFailed(format!(
+                "tagged inventory task failed: {err}"
+            )))
+        })
 }
 
 /// Stop a substrate resource (managed-executor-host stop). Returns `true`
@@ -804,19 +825,10 @@ pub async fn spawn_reconciler(
     let reattach_window = presence.cfg().reattach_window;
     let config = ReconcileConfig::new(deployment_id, reattach_window);
 
-    let mut orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>> = HashMap::new();
-    for id in crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS {
-        match crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(id) {
-            Ok(orch) => {
-                orchestrators.insert((*id).to_string(), orch);
-            }
-            Err(e) => {
-                // Credentials for this cloud are not configured on this
-                // deployment; nothing to inventory for it.
-                tracing::debug!(orchestrator = %id, reason = %e, "M3: orchestrator not configured; skipping in reconciler");
-            }
-        }
-    }
+    let orchestrators = resolve_reconciler_orchestrators(
+        crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS,
+    )
+    .await;
 
     let liveness = PresenceLiveness::new(presence) as Arc<dyn SessionLiveness>;
     let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
@@ -841,6 +853,41 @@ pub async fn spawn_reconciler(
     metrics
 }
 
+async fn resolve_reconciler_orchestrators(
+    ids: &'static [&'static str],
+) -> HashMap<String, Arc<dyn CloudOrchestrator>> {
+    match tokio::task::spawn_blocking(move || resolve_reconciler_orchestrators_blocking(ids)).await
+    {
+        Ok(orchestrators) => orchestrators,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "M3: orchestrator resolution task failed; reconciler will start with no cloud inventories"
+            );
+            HashMap::new()
+        }
+    }
+}
+
+fn resolve_reconciler_orchestrators_blocking(
+    ids: &[&str],
+) -> HashMap<String, Arc<dyn CloudOrchestrator>> {
+    let mut orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>> = HashMap::new();
+    for id in ids {
+        match crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(id) {
+            Ok(orch) => {
+                orchestrators.insert((*id).to_string(), orch);
+            }
+            Err(e) => {
+                // Credentials for this cloud are not configured on this
+                // deployment; nothing to inventory for it.
+                tracing::debug!(orchestrator = %id, reason = %e, "M3: orchestrator not configured; skipping in reconciler");
+            }
+        }
+    }
+    orchestrators
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,5 +901,17 @@ mod tests {
         let now = ah_local_db::instance_leases::now_iso8601_pub();
         let age = age_since(&now).expect("parse");
         assert!(age < Duration::from_secs(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolves_nomad_orchestrator_from_tokio_runtime() {
+        static IDS: &[&str] = &["nomad-job"];
+
+        let orchestrators = resolve_reconciler_orchestrators(IDS).await;
+
+        let nomad = orchestrators
+            .get("nomad-job")
+            .expect("nomad-job should resolve with its default local address");
+        assert_eq!(nomad.cloud_id(), "nomad-job");
     }
 }

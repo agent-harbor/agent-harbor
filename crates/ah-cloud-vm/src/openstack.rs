@@ -672,12 +672,22 @@ mod tests {
         let mut tags = std::collections::BTreeMap::new();
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
-        assert_eq!(found.len(), 1, "owner match, deleted dropped; got: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "owner match, deleted dropped; got: {found:?}"
+        );
         let r = &found[0];
         assert_eq!(r.vm_id, "uuid-owned");
         assert_eq!(r.state, VmState::Running);
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
-        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 
     #[test]

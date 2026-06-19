@@ -471,16 +471,11 @@ impl CloudOrchestrator for AzureVmOrchestrator {
                                 .map(|c| c.trim_start_matches("PowerState/").to_string())
                         })
                     });
-                let state = power
-                    .as_deref()
-                    .map(azure_power_to_vmstate)
-                    .unwrap_or(VmState::Starting);
+                let state =
+                    power.as_deref().map(azure_power_to_vmstate).unwrap_or(VmState::Starting);
                 out.push(TaggedResource {
                     vm_id: name.to_string(),
-                    cloud_resource_uri: vm
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
+                    cloud_resource_uri: vm.get("id").and_then(|v| v.as_str()).map(str::to_string),
                     state,
                     tags,
                     session_group_id: None,
@@ -648,8 +643,14 @@ mod tests {
         let r = &found[0];
         assert_eq!(r.vm_id, "vm-owned");
         assert_eq!(r.state, VmState::Running);
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
-        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 
     #[test]

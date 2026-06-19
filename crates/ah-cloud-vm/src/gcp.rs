@@ -487,7 +487,11 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
             self.instances_url("")
         } else {
             // GCE list filter AND-joins space-separated clauses.
-            format!("{}?filter={}", self.instances_url(""), urlencode(&clauses.join(" ")))
+            format!(
+                "{}?filter={}",
+                self.instances_url(""),
+                urlencode(&clauses.join(" "))
+            )
         };
         let body = self.get_json(&url)?;
         let mut out = Vec::new();
@@ -498,10 +502,8 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
                 };
                 // Recover the RAW lease tags from metadata.items (verbatim).
                 let mut tags = std::collections::BTreeMap::new();
-                if let Some(meta_items) = inst
-                    .get("metadata")
-                    .and_then(|m| m.get("items"))
-                    .and_then(|v| v.as_array())
+                if let Some(meta_items) =
+                    inst.get("metadata").and_then(|m| m.get("items")).and_then(|v| v.as_array())
                 {
                     for item in meta_items {
                         let key = item.get("key").and_then(|v| v.as_str());
@@ -758,7 +760,11 @@ mod tests {
         // The reconciler filters by the RAW owner value.
         tags.insert("ah-owner".to_string(), "Deploy:XYZ".to_string());
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
-        assert_eq!(found.len(), 1, "only the owner-matching instance; got: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "only the owner-matching instance; got: {found:?}"
+        );
         let r = &found[0];
         // vm_id is the instance NAME (lifecycle ops address by name).
         assert_eq!(r.vm_id, "gcp-owned");
@@ -769,7 +775,10 @@ mod tests {
             Some("Deploy:XYZ"),
             "raw owner must be recovered from metadata, not the sanitized label"
         );
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
     }
 
     /// When the mock returns a non-matching instance too, the in-process exact
@@ -801,7 +810,10 @@ mod tests {
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
         assert_eq!(found.len(), 1, "only instance a matches; got: {found:?}");
         assert_eq!(found[0].vm_id, "a");
-        assert_eq!(found[0].tags.get("ah-lease-id").map(String::as_str), Some("lease-1"));
+        assert_eq!(
+            found[0].tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-1")
+        );
     }
 
     #[test]

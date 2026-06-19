@@ -54,11 +54,11 @@ use ah_vm::{
 use serde::{Deserialize, Serialize};
 
 use crate::carrier::{BootstrapCarrier, choose_carrier};
-use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 use crate::creds::{
     CloudCredentials, CredentialSource, CredentialsError, home_dir, read_ini_section,
 };
 use crate::images::{ImageQuery, ImageRecord, resolve_image_ref};
+use crate::{CloudOrchestrator, ListFilter, TaggedResource};
 
 /// AWS access-key credentials (key id + secret + optional session token).
 #[derive(Debug, Clone)]

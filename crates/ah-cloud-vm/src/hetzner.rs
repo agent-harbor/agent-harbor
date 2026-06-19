@@ -462,7 +462,11 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("{}/servers?label_selector={}", self.endpoint, urlencode(&selector))
+            format!(
+                "{}/servers?label_selector={}",
+                self.endpoint,
+                urlencode(&selector)
+            )
         };
         let resp = self
             .auth(self.http.get(&url))
@@ -663,12 +667,22 @@ mod tests {
         let mut tags = std::collections::BTreeMap::new();
         tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
-        assert_eq!(found.len(), 1, "only the owner-matching server; got: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "only the owner-matching server; got: {found:?}"
+        );
         let r = &found[0];
         assert_eq!(r.vm_id, "12345");
         assert_eq!(r.state, VmState::Running);
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
-        assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
+        assert_eq!(
+            r.tags.get("ah-owner").map(String::as_str),
+            Some("deploy-xyz")
+        );
     }
 
     /// The in-process AND filter drops a server whose owner label differs,
@@ -692,7 +706,10 @@ mod tests {
         let found = orch.list_tagged(&ListFilter { tags }).expect("list_tagged");
         assert_eq!(found.len(), 1, "only server 1; got: {found:?}");
         assert_eq!(found[0].vm_id, "1");
-        assert_eq!(found[0].tags.get("ah-lease-id").map(String::as_str), Some("lease-1"));
+        assert_eq!(
+            found[0].tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-1")
+        );
     }
 
     #[test]

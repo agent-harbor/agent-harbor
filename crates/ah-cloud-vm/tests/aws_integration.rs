@@ -231,7 +231,11 @@ fn list_tagged_returns_only_owner_matching_with_parsed_lease() {
     let filter = ListFilter { tags };
 
     let found = orch.list_tagged(&filter).expect("list_tagged");
-    assert_eq!(found.len(), 1, "only the owner-matching instance, got: {found:?}");
+    assert_eq!(
+        found.len(),
+        1,
+        "only the owner-matching instance, got: {found:?}"
+    );
     let r = &found[0];
     assert_eq!(r.vm_id, "i-owned-1");
     assert_eq!(r.state, VmState::Running);
@@ -240,7 +244,10 @@ fn list_tagged_returns_only_owner_matching_with_parsed_lease() {
         Some("lease-abc123"),
         "the ah-lease-id tag must be parsed back out of the tagSet"
     );
-    assert_eq!(r.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
+    assert_eq!(
+        r.tags.get("ah-owner").map(String::as_str),
+        Some("deploy-xyz")
+    );
 }
 
 /// The XML parser must isolate each instance's tags: a second, different-owner
@@ -298,15 +305,24 @@ fn list_tagged_isolates_tags_per_instance() {
     // Terminated instance dropped; the two live ones parsed with their OWN tags.
     assert_eq!(found.len(), 2, "terminated dropped, got: {found:?}");
     let owned = found.iter().find(|r| r.vm_id == "i-owned-1").expect("i-owned-1");
-    assert_eq!(owned.tags.get("ah-owner").map(String::as_str), Some("deploy-xyz"));
-    assert_eq!(owned.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+    assert_eq!(
+        owned.tags.get("ah-owner").map(String::as_str),
+        Some("deploy-xyz")
+    );
+    assert_eq!(
+        owned.tags.get("ah-lease-id").map(String::as_str),
+        Some("lease-abc123")
+    );
     let other = found.iter().find(|r| r.vm_id == "i-other-2").expect("i-other-2");
     assert_eq!(
         other.tags.get("ah-owner").map(String::as_str),
         Some("some-other-deploy"),
         "second instance must keep its own owner, not leak the first's"
     );
-    assert_eq!(other.tags.get("ah-lease-id").map(String::as_str), Some("lease-zzz999"));
+    assert_eq!(
+        other.tags.get("ah-lease-id").map(String::as_str),
+        Some("lease-zzz999")
+    );
 }
 
 #[test]

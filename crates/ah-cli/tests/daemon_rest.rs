@@ -596,6 +596,82 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
     let _ = std::fs::remove_file(&env.webui_pid_file);
 }
 
+/// `ah webui` must cold-start the production daemon path and print a usable
+/// REST URL. This guards against cloud-reconciler startup regressions in the
+/// real child process spawned by the CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn webui_command_cold_starts_local_daemon() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = env._tmp.path().join("runtime");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = env._tmp.path().join("sockets");
+    let log_file = env._tmp.path().join("webui-cold-start.log");
+    std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(&data_home)?;
+    std::fs::create_dir_all(&socket_dir)?;
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .arg("webui")
+        .env("AH_HOME", &ah_home)
+        .env("HOME", &ah_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_DAEMON_PID_FILE", &env.pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
+        .env("AH_WEBUI_PID_FILE", &env.webui_pid_file)
+        .env("AH_DAEMON_DB_PATH", env._db.path())
+        .env("AH_LOG_FILE", &log_file)
+        // Keep the child hermetic and avoid fixed-port collisions.
+        .env("AH_REST_HOST", "127.0.0.1")
+        .env("AH_REST_PORT", "0")
+        .env_remove("AH_DAEMON_INPROC")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_KEY")
+        .env_remove("AH_JWT")
+        .env_remove("AH_BEARER")
+        .env_remove("AH_REST_TOKEN")
+        .env_remove("AH_REST_BEARER")
+        .output()
+        .context("run ah webui with daemon autostart")?;
+
+    assert!(
+        output.status.success(),
+        "ah webui should auto-start a local daemon, log={}; stdout={}; stderr={}",
+        log_file_ref(&log_file),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).context("webui stdout is UTF-8")?;
+    let url = printed.trim();
+    assert!(
+        url.starts_with("http://127.0.0.1:") && url.ends_with('/'),
+        "webui should print the local REST URL, got {url:?}"
+    );
+
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("webui-started daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+
+    terminate_daemon_from_pid_file(&env.pid_file).await;
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+    Ok(())
+}
+
+fn log_file_ref(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => format!("{} ({} bytes)", path.display(), meta.len()),
+        Err(err) => format!("{} (metadata unavailable: {err})", path.display()),
+    }
+}
+
 /// `ah session` is a read-only observer: without explicit remote config it
 /// discovers a running local daemon's REST endpoint from daemon.pid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

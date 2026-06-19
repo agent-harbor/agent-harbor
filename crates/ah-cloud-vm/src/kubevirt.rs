@@ -606,7 +606,10 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
         let url = if selector_parts.is_empty() {
             base.clone()
         } else {
-            format!("{base}?labelSelector={}", urlencode(&selector_parts.join(",")))
+            format!(
+                "{base}?labelSelector={}",
+                urlencode(&selector_parts.join(","))
+            )
         };
         let resp = self
             .auth(self.http.get(&url))
@@ -647,9 +650,7 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
                 let phase = item
                     .get("status")
                     .and_then(|s| {
-                        s.get("phase")
-                            .or_else(|| s.get("printableStatus"))
-                            .and_then(|v| v.as_str())
+                        s.get("phase").or_else(|| s.get("printableStatus")).and_then(|v| v.as_str())
                     })
                     .unwrap_or("");
                 out.push(TaggedResource {
@@ -973,7 +974,10 @@ mod tests {
             Some("deploy:xyz="),
             "raw owner must come from the ah.dev annotation"
         );
-        assert_eq!(r.tags.get("ah-lease-id").map(String::as_str), Some("lease-abc123"));
+        assert_eq!(
+            r.tags.get("ah-lease-id").map(String::as_str),
+            Some("lease-abc123")
+        );
     }
 
     #[test]

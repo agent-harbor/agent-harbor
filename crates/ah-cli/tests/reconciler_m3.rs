@@ -21,9 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ah_cli::agent::reconciler::{
-    ReconcileConfig, Reconciler, SessionLiveness,
-};
+use ah_cli::agent::reconciler::{ReconcileConfig, Reconciler, SessionLiveness};
 use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_local_db::{
     AnyPool, Database, InstanceLease, IntendParams, LeaseKind, LeaseState, LeaseStore, lease_tags,
@@ -94,7 +92,12 @@ impl MockCloud {
     }
 
     fn state_of(&self, vm_id: &str) -> Option<VmState> {
-        self.resources.lock().unwrap().iter().find(|r| r.vm_id == vm_id).map(|r| r.state)
+        self.resources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.vm_id == vm_id)
+            .map(|r| r.state)
     }
 
     fn calls(&self) -> Vec<String> {
@@ -207,7 +210,9 @@ impl CloudOrchestrator for MockCloud {
     fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
         self.calls.lock().unwrap().push("list_tagged".to_string());
         if *self.unknown.lock().unwrap() {
-            return Err(VmError::StateUnknown("mock: state unknown (exit 47)".to_string()));
+            return Err(VmError::StateUnknown(
+                "mock: state unknown (exit 47)".to_string(),
+            ));
         }
         Ok(self
             .resources
@@ -287,12 +292,7 @@ fn reconciler(
     Reconciler::new(pool, orchestrators, liveness, config)
 }
 
-async fn intend_lease(
-    store: &LeaseStore<'_>,
-    lease_id: &str,
-    kind: LeaseKind,
-    orchestrator: &str,
-) {
+async fn intend_lease(store: &LeaseStore<'_>, lease_id: &str, kind: LeaseKind, orchestrator: &str) {
     store
         .intend(&IntendParams {
             lease_id: lease_id.to_string(),
@@ -352,9 +352,16 @@ async fn reaper_terminates_orphan_after_crash() {
         report.reaped.contains(&lease_id.to_string()),
         "orphan lease must be reaped; report={report:?}"
     );
-    assert!(!cloud.present("vm-orphan"), "the leaked resource must be deleted");
+    assert!(
+        !cloud.present("vm-orphan"),
+        "the leaked resource must be deleted"
+    );
     let lease = store.get(lease_id).await.unwrap().unwrap();
-    assert_eq!(lease.state, LeaseState::Terminated, "lease terminal after confirmed gone (I3)");
+    assert_eq!(
+        lease.state,
+        LeaseState::Terminated,
+        "lease terminal after confirmed gone (I3)"
+    );
     // delete_vm AND a confirming list ran.
     assert!(cloud.calls().iter().any(|c| c == "delete_vm:vm-orphan"));
     // Metrics: a reap was counted.
@@ -386,9 +393,18 @@ async fn reaper_skips_live_session() {
     tokio::time::sleep(Duration::from_millis(3)).await;
     let report = r.reconcile_once().await;
 
-    assert!(report.renewed.contains(&lease_id.to_string()), "live lease must be renewed");
-    assert!(!report.reaped.contains(&lease_id.to_string()), "live lease must NOT be reaped");
-    assert!(cloud.present("vm-live"), "the live resource must NOT be deleted");
+    assert!(
+        report.renewed.contains(&lease_id.to_string()),
+        "live lease must be renewed"
+    );
+    assert!(
+        !report.reaped.contains(&lease_id.to_string()),
+        "live lease must NOT be reaped"
+    );
+    assert!(
+        cloud.present("vm-live"),
+        "the live resource must NOT be deleted"
+    );
     assert!(
         !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
         "no delete should be issued for a live session"
@@ -420,7 +436,10 @@ async fn reaper_marks_failed_create_without_resource() {
     let r = reconciler(pool.clone(), cloud.clone(), liveness, config());
 
     let report = r.reconcile_once().await;
-    assert!(report.failed.contains(&lease_id.to_string()), "creating past TTL → failed");
+    assert!(
+        report.failed.contains(&lease_id.to_string()),
+        "creating past TTL → failed"
+    );
     let lease = store.get(lease_id).await.unwrap().unwrap();
     assert_eq!(lease.state, LeaseState::Failed);
     assert!(
@@ -466,15 +485,27 @@ async fn reaper_idempotent_across_restarts() {
     // double delete (the resource is already gone).
     let r2 = r.run_startup_pass().await;
     let terminal_2 = terminal_set(&store).await;
-    assert_eq!(terminal_1, terminal_2, "terminal set is stable across restarts");
-    assert!(r2.reaped.is_empty(), "nothing new to reap on the second pass; got {r2:?}");
-    assert!(r2.failed.is_empty(), "nothing new to fail on the second pass");
+    assert_eq!(
+        terminal_1, terminal_2,
+        "terminal set is stable across restarts"
+    );
+    assert!(
+        r2.reaped.is_empty(),
+        "nothing new to reap on the second pass; got {r2:?}"
+    );
+    assert!(
+        r2.failed.is_empty(),
+        "nothing new to fail on the second pass"
+    );
     // The live lease is still renewed (not reaped) on the second pass.
     assert!(r2.renewed.contains(&"l-live".to_string()));
 
     // Exactly one delete was ever issued for the orphan.
     let deletes = cloud.calls().iter().filter(|c| c.as_str() == "delete_vm:vm-orphan").count();
-    assert_eq!(deletes, 1, "the orphan must be deleted exactly once across both passes");
+    assert_eq!(
+        deletes, 1,
+        "the orphan must be deleted exactly once across both passes"
+    );
 }
 
 /// M3 (Go-live gate 9): a `managed_executor_host` lease with desired=stopped
@@ -503,11 +534,21 @@ async fn managed_executor_host_stop_start_reconciles() {
     // --- Operator requests stop. ---
     store.mark_desired_stopped(lease_id).await.unwrap();
     let report = r.reconcile_once().await;
-    assert!(report.stopped_hosts.contains(&lease_id.to_string()), "host driven to stopped");
+    assert!(
+        report.stopped_hosts.contains(&lease_id.to_string()),
+        "host driven to stopped"
+    );
     let lease = store.get(lease_id).await.unwrap().unwrap();
     assert_eq!(lease.state, LeaseState::Stopped, "observed stopped");
-    assert_eq!(cloud.state_of("vm-host"), Some(VmState::Stopped), "substrate stopped");
-    assert!(cloud.present("vm-host"), "host resource must NOT be deleted");
+    assert_eq!(
+        cloud.state_of("vm-host"),
+        Some(VmState::Stopped),
+        "substrate stopped"
+    );
+    assert!(
+        cloud.present("vm-host"),
+        "host resource must NOT be deleted"
+    );
     assert!(
         !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
         "a stopped host must NEVER be reaped/deleted"
@@ -516,8 +557,14 @@ async fn managed_executor_host_stop_start_reconciles() {
     // --- Reaper runs again while still stopped: STILL never destroyed. ---
     let report2 = r.reconcile_once().await;
     assert!(!report2.reaped.contains(&lease_id.to_string()));
-    assert!(cloud.present("vm-host"), "stopped host survives repeated reconcile");
-    assert_eq!(store.get(lease_id).await.unwrap().unwrap().state, LeaseState::Stopped);
+    assert!(
+        cloud.present("vm-host"),
+        "stopped host survives repeated reconcile"
+    );
+    assert_eq!(
+        store.get(lease_id).await.unwrap().unwrap().state,
+        LeaseState::Stopped
+    );
     assert!(
         !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
         "still no delete for the stopped host"
@@ -526,11 +573,21 @@ async fn managed_executor_host_stop_start_reconciles() {
     // --- Operator requests start. ---
     store.mark_desired_running(lease_id).await.unwrap();
     let report3 = r.reconcile_once().await;
-    assert!(report3.started_hosts.contains(&lease_id.to_string()), "host (re)started");
+    assert!(
+        report3.started_hosts.contains(&lease_id.to_string()),
+        "host (re)started"
+    );
     let lease = store.get(lease_id).await.unwrap().unwrap();
     assert_eq!(lease.state, LeaseState::Running, "back to running");
-    assert_eq!(cloud.state_of("vm-host"), Some(VmState::Running), "substrate running");
-    assert!(cloud.calls().iter().any(|c| c == "start_vm:vm-host"), "start issued");
+    assert_eq!(
+        cloud.state_of("vm-host"),
+        Some(VmState::Running),
+        "substrate running"
+    );
+    assert!(
+        cloud.calls().iter().any(|c| c == "start_vm:vm-host"),
+        "start issued"
+    );
 }
 
 /// M3 §3 quarantine: a tagged resource that carries our `ah-owner` tag but
@@ -551,9 +608,18 @@ async fn unknown_resource_quarantined_then_deleted_after_threshold() {
 
     // --- First scan: NOT deleted on first sight (scan_count = 1 < 2). ---
     let r1 = r.reconcile_once().await;
-    assert!(r1.quarantined.contains(&"vm-unknown".to_string()), "recorded, not deleted");
-    assert!(r1.quarantine_deleted.is_empty(), "must NOT delete on first sight");
-    assert!(cloud.present("vm-unknown"), "unknown resource survives the first scan");
+    assert!(
+        r1.quarantined.contains(&"vm-unknown".to_string()),
+        "recorded, not deleted"
+    );
+    assert!(
+        r1.quarantine_deleted.is_empty(),
+        "must NOT delete on first sight"
+    );
+    assert!(
+        cloud.present("vm-unknown"),
+        "unknown resource survives the first scan"
+    );
     assert!(
         !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
         "no delete on first sight"
@@ -569,7 +635,10 @@ async fn unknown_resource_quarantined_then_deleted_after_threshold() {
         r2.quarantine_deleted.contains(&"vm-unknown".to_string()),
         "deleted after threshold; report={r2:?}"
     );
-    assert!(!cloud.present("vm-unknown"), "unknown resource deleted after threshold");
+    assert!(
+        !cloud.present("vm-unknown"),
+        "unknown resource deleted after threshold"
+    );
     assert!(cloud.calls().iter().any(|c| c == "delete_vm:vm-unknown"));
     assert_eq!(r.metrics().snapshot().quarantine_deletes, 1);
     // After deletion the leak metric trends to 0.
@@ -605,7 +674,10 @@ async fn exit_47_defers_destructive_action() {
         !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
         "no destructive action on exit 47"
     );
-    assert_eq!(store.get(lease_id).await.unwrap().unwrap().state, LeaseState::Running);
+    assert_eq!(
+        store.get(lease_id).await.unwrap().unwrap().state,
+        LeaseState::Running
+    );
 }
 
 /// Collect the set of (lease_id, state) that are terminal, for stable-set
