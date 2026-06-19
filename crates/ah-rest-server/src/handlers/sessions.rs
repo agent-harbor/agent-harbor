@@ -64,6 +64,7 @@ const MAX_CONTEXT_CHARS: usize = 16_000;
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
 const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
 const MAX_SESSION_LIST_PER_PAGE: u32 = 1_000;
+const MAX_LEGACY_RECORDING_LIST_SCAN: usize = 500;
 
 fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
     SnapshotReference {
@@ -1444,6 +1445,8 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
+    validate_session_list_pagination(&filters)?;
+
     let sessions = state
         .session_store
         .list_sessions_for_tenant(
@@ -1491,19 +1494,11 @@ fn session_list_page_window(
     filters: &FilterQuery,
     total: usize,
 ) -> ServerResult<(usize, usize, Option<String>)> {
+    validate_session_list_pagination(filters)?;
+
     let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
     let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
 
-    if page == 0 {
-        return Err(ServerError::BadRequest(
-            "page must be at least 1".to_string(),
-        ));
-    }
-    if per_page > MAX_SESSION_LIST_PER_PAGE {
-        return Err(ServerError::BadRequest(format!(
-            "perPage must be between 0 and {MAX_SESSION_LIST_PER_PAGE}"
-        )));
-    }
     if per_page == 0 {
         return Ok((0, total, None));
     }
@@ -1545,6 +1540,27 @@ fn session_list_page_window(
     ))
 }
 
+fn validate_session_list_pagination(filters: &FilterQuery) -> ServerResult<()> {
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
+    let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
+
+    if page == 0 {
+        return Err(ServerError::BadRequest(
+            "page must be at least 1".to_string(),
+        ));
+    }
+    if per_page > MAX_SESSION_LIST_PER_PAGE {
+        return Err(ServerError::BadRequest(format!(
+            "perPage must be between 0 and {MAX_SESSION_LIST_PER_PAGE}"
+        )));
+    }
+    if per_page == 0 {
+        return Ok(());
+    }
+
+    Ok(())
+}
+
 fn append_legacy_recording_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -1571,10 +1587,53 @@ fn append_legacy_recording_sessions(
     };
     let mut existing_ids =
         sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
+    let scan_limit = legacy_recording_scan_limit(filters, sessions.len());
+    for session_id in legacy_recording_candidate_ids(recordings_dir, scan_limit) {
+        if existing_ids.contains(&session_id) {
+            continue;
+        }
+        let Some(summary) = legacy_recording_summary(recordings_dir, &session_id) else {
+            continue;
+        };
+        let legacy =
+            legacy_internal_session_from_summary(tenant_ctx, session_id.as_str(), summary).session;
+        if filters
+            .status
+            .as_deref()
+            .is_some_and(|status| !status.eq_ignore_ascii_case(&legacy.status.to_string()))
+        {
+            continue;
+        }
+        existing_ids.insert(session_id);
+        sessions.push(legacy);
+    }
+}
+
+fn legacy_recording_scan_limit(filters: &FilterQuery, existing_sessions: usize) -> usize {
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1) as usize;
+    let per_page = filters
+        .per_page
+        .unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE)
+        .min(MAX_SESSION_LIST_PER_PAGE) as usize;
+    if per_page == 0 {
+        return MAX_LEGACY_RECORDING_LIST_SCAN;
+    }
+    let needed_for_page = page.saturating_mul(per_page);
+    needed_for_page
+        .saturating_add(per_page)
+        .saturating_add(existing_sessions)
+        .min(MAX_LEGACY_RECORDING_LIST_SCAN)
+}
+
+fn legacy_recording_candidate_ids(recordings_dir: &FsPath, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(recordings_dir) else {
-        return;
+        return Vec::new();
     };
 
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -1583,23 +1642,15 @@ fn append_legacy_recording_sessions(
         let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if existing_ids.contains(session_id) {
-            continue;
-        }
-        let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
-            continue;
-        };
-        let legacy = legacy_internal_session_from_summary(tenant_ctx, session_id, summary).session;
-        if filters
-            .status
-            .as_deref()
-            .is_some_and(|status| !status.eq_ignore_ascii_case(&legacy.status.to_string()))
-        {
-            continue;
-        }
-        existing_ids.insert(session_id.to_string());
-        sessions.push(legacy);
+        let modified =
+            entry.metadata().and_then(|metadata| metadata.modified()).unwrap_or(UNIX_EPOCH);
+        candidates.push((modified, session_id.to_string()));
     }
+    candidates.sort_by(|(left_time, left_id), (right_time, right_id)| {
+        right_time.cmp(left_time).then_with(|| right_id.cmp(left_id))
+    });
+    candidates.truncate(limit);
+    candidates.into_iter().map(|(_, session_id)| session_id).collect()
 }
 
 fn legacy_recording_summary(
@@ -4634,6 +4685,16 @@ fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
 mod tests {
     use super::*;
 
+    fn write_test_log(test_name: &str, body: impl AsRef<str>) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("rest-sessions");
+        std::fs::create_dir_all(&dir).expect("create log dir");
+        let path = dir.join(format!("{test_name}-{}.log", std::process::id()));
+        std::fs::write(path, body.as_ref()).expect("write test log");
+    }
+
     #[test]
     fn sse_history_replay_filter_preserves_duplicate_multiplicity() {
         let duplicate_status = SessionEvent::status(SessionStatus::Completed, 1_779_997_177_415);
@@ -4728,5 +4789,58 @@ mod tests {
             session_list_page_window(&per_page_too_large, 5),
             Err(ServerError::BadRequest(message)) if message.contains("perPage")
         ));
+    }
+
+    #[test]
+    fn legacy_recording_scan_limit_is_bounded_by_requested_page() {
+        let filters = FilterQuery::default();
+        let default_limit = legacy_recording_scan_limit(&filters, 0);
+        write_test_log(
+            "legacy_recording_scan_limit_is_bounded_by_requested_page",
+            format!("default_limit={default_limit}\n"),
+        );
+        assert_eq!(
+            default_limit,
+            (DEFAULT_SESSION_LIST_PAGE as usize + 1) * DEFAULT_SESSION_LIST_PER_PAGE as usize
+        );
+
+        let page_two = FilterQuery {
+            page: Some(2),
+            per_page: Some(25),
+            ..FilterQuery::default()
+        };
+        assert_eq!(legacy_recording_scan_limit(&page_two, 5), 80);
+
+        let unbounded = FilterQuery {
+            per_page: Some(0),
+            ..FilterQuery::default()
+        };
+        assert_eq!(
+            legacy_recording_scan_limit(&unbounded, 0),
+            MAX_LEGACY_RECORDING_LIST_SCAN
+        );
+    }
+
+    #[test]
+    fn legacy_recording_candidate_ids_limit_directory_scan_results() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+        std::fs::write(recordings_dir.join("not-a-session"), b"ignored").expect("marker file");
+        for index in 0..10 {
+            std::fs::create_dir(recordings_dir.join(format!("legacy-{index:02}")))
+                .expect("legacy dir");
+        }
+
+        let candidates = legacy_recording_candidate_ids(&recordings_dir, 3);
+        write_test_log(
+            "legacy_recording_candidate_ids_limit_directory_scan_results",
+            format!("candidates={candidates:?}\n"),
+        );
+        assert_eq!(candidates.len(), 3);
+        assert!(
+            candidates.iter().all(|id| id.starts_with("legacy-")),
+            "candidate scan must ignore non-directory entries: {candidates:?}"
+        );
     }
 }

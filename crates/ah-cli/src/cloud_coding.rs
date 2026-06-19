@@ -18,9 +18,10 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
 // =============================================================================
@@ -927,6 +928,92 @@ pub(crate) enum ChatStreamEventJson {
 pub(crate) struct ElectronRpcClient {
     child: Child,
     next_id: AtomicU64,
+    stdout_rx: Receiver<Result<String, String>>,
+}
+
+fn spawn_electron_stdout_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let message = line.map_err(|err| format!("Failed to read from Electron stdout: {err}"));
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn recv_electron_stdout_line(
+    rx: &Receiver<Result<String, String>>,
+    deadline: Instant,
+    timeout_message: &str,
+) -> Result<Option<String>> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        anyhow::bail!("{timeout_message}");
+    };
+    if remaining.is_zero() {
+        anyhow::bail!("{timeout_message}");
+    }
+
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(line)) => Ok(Some(line)),
+        Ok(Err(err)) => Err(anyhow!(err)),
+        Err(RecvTimeoutError::Timeout) => anyhow::bail!("{timeout_message}"),
+        Err(RecvTimeoutError::Disconnected) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod electron_rpc_timeout_tests {
+    use super::*;
+
+    fn test_log_path(test_name: &str) -> std::path::PathBuf {
+        let timestamp = chrono::Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path = std::env::temp_dir().join(format!(
+            "ah-cloud-coding-{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("test={test_name}\n")).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn electron_stdout_receive_times_out_when_process_stays_silent() {
+        let log_path = test_log_path("electron_stdout_receive_times_out_when_process_stays_silent");
+        let (_tx, rx) = mpsc::channel::<Result<String, String>>();
+
+        let started = Instant::now();
+        let err = recv_electron_stdout_line(
+            &rx,
+            started + Duration::from_millis(50),
+            "timed out waiting for test electron",
+        )
+        .expect_err("silent stdout must time out");
+        let elapsed = started.elapsed();
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut file| {
+                writeln!(file, "elapsed_ms={}", elapsed.as_millis())?;
+                writeln!(file, "error={err}")?;
+                Ok(())
+            })
+            .expect("append test log");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout should not wait for a stdout line; log={} elapsed={elapsed:?}",
+            log_path.display()
+        );
+        assert!(
+            err.to_string().contains("timed out waiting for test electron"),
+            "timeout error should preserve caller context; log={} err={err}",
+            log_path.display()
+        );
+    }
 }
 
 impl ElectronRpcClient {
@@ -981,6 +1068,9 @@ impl ElectronRpcClient {
                 )
             })?;
 
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
+        let stdout_rx = spawn_electron_stdout_reader(stdout);
+
         // Drain Electron's stderr in a background thread so noisy
         // Chromium/Electron diagnostics don't clutter the terminal.
         if let Some(stderr) = child.stderr.take() {
@@ -998,21 +1088,22 @@ impl ElectronRpcClient {
         Ok(Self {
             child,
             next_id: AtomicU64::new(1),
+            stdout_rx,
         })
     }
 
     /// Wait for the "ready" notification from the RPC server.
     pub(crate) fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
-        let stdout = self.child.stdout.as_mut().ok_or_else(|| anyhow!("No stdout available"))?;
-        let reader = BufReader::new(stdout);
-
-        let start = std::time::Instant::now();
-        for line in reader.lines() {
-            if start.elapsed() > timeout {
-                anyhow::bail!("Timeout waiting for Electron RPC server to be ready");
-            }
-
-            let line = line.context("Failed to read from Electron stdout")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timeout waiting for Electron RPC server to be ready",
+            )?
+            else {
+                anyhow::bail!("Electron process exited before becoming ready");
+            };
             trace!(line = %line, "Received from Electron");
 
             // Try to parse as notification
@@ -1023,8 +1114,6 @@ impl ElectronRpcClient {
                 }
             }
         }
-
-        anyhow::bail!("Electron process exited before becoming ready")
     }
 
     /// Send a JSON-RPC request and collect the response.
@@ -1061,24 +1150,21 @@ impl ElectronRpcClient {
         writeln!(stdin, "{}", request_json)?;
         stdin.flush()?;
 
-        // Read responses and notifications
-        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
-        let reader = BufReader::new(stdout);
-
-        let start = std::time::Instant::now();
+        let deadline = Instant::now() + timeout;
+        let timeout_message = format!(
+            "Timeout waiting for response from chat service. \
+             The request took longer than {} seconds.",
+            timeout.as_secs()
+        );
         let mut accumulated_content = String::new();
         let mut formatter = StreamFormatter::new();
 
-        for line in reader.lines() {
-            if start.elapsed() > timeout {
-                anyhow::bail!(
-                    "Timeout waiting for response from chat service. \
-                     The request took longer than {} seconds.",
-                    timeout.as_secs()
-                );
-            }
-
-            let line = line.context("Failed to read from Electron stdout")?;
+        loop {
+            let Some(line) =
+                recv_electron_stdout_line(&self.stdout_rx, deadline, &timeout_message)?
+            else {
+                anyhow::bail!("Electron process exited unexpectedly");
+            };
             trace!(line = %line, "Received from Electron");
 
             // First try to parse as a response (has id field)
@@ -1152,8 +1238,6 @@ impl ElectronRpcClient {
                 }
             }
         }
-
-        anyhow::bail!("Electron process exited unexpectedly")
     }
 
     /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
@@ -1179,16 +1263,16 @@ impl ElectronRpcClient {
         writeln!(stdin, "{}", request_json)?;
         stdin.flush()?;
 
-        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
-        let reader = BufReader::new(stdout);
-
-        let start = std::time::Instant::now();
-        for line in reader.lines() {
-            if start.elapsed() > timeout {
-                anyhow::bail!("Timeout waiting for sessionOpen response");
-            }
-
-            let line = line.context("Failed to read from Electron stdout")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timeout waiting for sessionOpen response",
+            )?
+            else {
+                anyhow::bail!("Electron process exited before sessionOpen response");
+            };
             trace!(line = %line, "Received from Electron");
 
             if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
@@ -1221,8 +1305,6 @@ impl ElectronRpcClient {
                 }
             }
         }
-
-        anyhow::bail!("Electron process exited before sessionOpen response")
     }
 
     /// Open a profile-bound browser session and evaluate an AH Browser script.
@@ -1249,9 +1331,6 @@ impl ElectronRpcClient {
             open_id,
         );
 
-        let stdout = self.child.stdout.take().ok_or_else(|| anyhow!("No stdout available"))?;
-        let mut reader = BufReader::new(stdout);
-
         let request_json = serde_json::to_string(&open_request)?;
         {
             let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
@@ -1260,16 +1339,17 @@ impl ElectronRpcClient {
             stdin.flush()?;
         }
 
-        let started = std::time::Instant::now();
+        let deadline = Instant::now() + timeout;
         let instance_id = loop {
-            if started.elapsed() > timeout {
-                anyhow::bail!("Timeout waiting for sessionOpen response");
-            }
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timeout waiting for sessionOpen response",
+            )?
+            else {
                 anyhow::bail!("Electron process exited before sessionOpen response");
-            }
-            trace!(line = %line.trim_end(), "Received from Electron");
+            };
+            trace!(line = %line, "Received from Electron");
             let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
                 continue;
             };
@@ -1318,14 +1398,15 @@ impl ElectronRpcClient {
         }
 
         loop {
-            if started.elapsed() > timeout {
-                anyhow::bail!("Timeout waiting for sessionEvalScript response");
-            }
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timeout waiting for sessionEvalScript response",
+            )?
+            else {
                 anyhow::bail!("Electron process exited before sessionEvalScript response");
-            }
-            trace!(line = %line.trim_end(), "Received from Electron");
+            };
+            trace!(line = %line, "Received from Electron");
             let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
                 continue;
             };
@@ -1713,7 +1794,10 @@ pub(crate) fn query_chat_service(
 
     // Wait for RPC server to be ready
     let ready_timeout = Duration::from_secs(30);
-    client.wait_for_ready(ready_timeout)?;
+    if let Err(err) = client.wait_for_ready(ready_timeout) {
+        let _ = client.shutdown();
+        return Err(err);
+    }
 
     // Prepare RPC request parameters
     let params = SubmitResearchBriefParams {
@@ -2409,10 +2493,13 @@ impl AskExpertArgs {
 
         // Wait for RPC server to be ready
         let ready_timeout = Duration::from_secs(30);
-        client.wait_for_ready(ready_timeout).context(
+        if let Err(err) = client.wait_for_ready(ready_timeout).context(
             "Electron RPC server failed to become ready. \
              Check if the GUI is properly installed.",
-        )?;
+        ) {
+            let _ = client.shutdown();
+            return Err(err);
+        }
 
         // Prepare RPC request parameters
         let params = build_submit_research_brief_params(&resolved, &profile.path, &research_brief);

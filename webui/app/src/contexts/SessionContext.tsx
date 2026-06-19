@@ -64,7 +64,8 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>();
   const [statusFilter, setStatusFilter] = createSignal('');
   const [repoFilter, setRepoFilter] = createSignal('');
-  const [refreshTrigger, setRefreshTrigger] = createSignal(0);
+  const [dataVersion, setDataVersion] = createSignal(0);
+  const bumpDataVersion = () => setDataVersion(prev => prev + 1);
 
   // Initialize LiveStore (client-only).
   //
@@ -104,14 +105,14 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
       // Clear SSR sessions now that store has taken over
       setSsrSessions({ items: [], total: 0 });
       // Trigger reactivity update for sessionsData memo
-      setRefreshTrigger(prev => prev + 1);
+      bumpDataVersion();
     }
   });
 
   // Derive sessions from LiveStore, falling back to SSR-provided sessions
   const sessionsData = createMemo<SessionsResponse>(() => {
     // Trigger recomputation when refresh is requested
-    refreshTrigger();
+    dataVersion();
 
     // If store is not ready, use SSR-provided sessions for initial render
     if (!store()) {
@@ -148,6 +149,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     if (store()) {
       // Store is ready — initialize immediately
       store()!.initialize({ sessions: data.items });
+      bumpDataVersion();
     }
     // Suppress the next refresh to avoid overwriting SSR data with an empty
     // result from a client-side API call that lacks tenant/project params.
@@ -157,7 +159,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   };
 
   const requestSessionsRefresh = () => {
-    setRefreshTrigger(prev => prev + 1);
+    void refetchSessions();
   };
 
   const refetchSessions = async () => {
@@ -177,25 +179,27 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
       // Use LiveStore's refreshSessions method
       await Effect.runPromise(store()!.refreshSessions());
       // Trigger recomputation of derived state
-      setRefreshTrigger(prev => prev + 1);
+      bumpDataVersion();
     } catch (error) {
       console.error('Failed to refresh sessions:', error);
       addToast('error', 'Failed to refresh session list. Please try again.');
     }
   };
 
+  let initialRefreshStarted = false;
   createEffect(() => {
-    refreshTrigger();
-    if (typeof window !== 'undefined') {
-      void refetchSessions();
+    if (!store() || initialRefreshStarted) {
+      return;
     }
+    initialRefreshStarted = true;
+    void refetchSessions();
   });
 
   onMount(() => {
     const clock = getLiveClock();
     const interval = Effect.runSync(
       clock.setInterval(() => {
-        requestSessionsRefresh();
+        void refetchSessions();
       }, 30000),
     );
 
@@ -227,7 +231,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
       const s = await resolveStore();
       await Effect.runPromise(s.stopSession(sessionId));
       // Trigger recomputation of derived state
-      setRefreshTrigger(prev => prev + 1);
+      bumpDataVersion();
     } catch (error) {
       console.error('Failed to stop session:', error);
       addToast('error', 'Failed to stop session. Please try again.');
@@ -243,7 +247,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
             const s = await resolveStore();
             await Effect.runPromise(s.cancelSession(sessionId));
             // Trigger recomputation of derived state
-            setRefreshTrigger(prev => prev + 1);
+            bumpDataVersion();
             addToast('success', 'Session cancelled successfully');
           } catch (error) {
             console.error('Failed to cancel session:', error);

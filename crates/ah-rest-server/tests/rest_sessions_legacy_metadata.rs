@@ -22,9 +22,11 @@
 #![cfg(unix)]
 
 use std::{
+    ffi::CString,
     fs::{File, metadata},
     io::Write,
     net::TcpListener,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -181,6 +183,15 @@ fn write_reviewer_metadata_events(
     registry.flush_session(session_id);
 }
 
+fn create_fifo(path: &Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("fifo parent");
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path");
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo {} failed", path.display());
+}
+
 /// Bugs A + C combined: post a `session_metadata` + Status::Running event
 /// to the recordings dir (the same wire format the launcher emits) and
 /// assert that:
@@ -309,4 +320,59 @@ async fn rest_show_falls_back_when_legacy_metadata_omits_workspace_path() {
         "legacy recording without workspace_path must fall back to placeholder; got {body}"
     );
     assert_eq!(body["status"].as_str(), Some("running"));
+}
+
+/// Regression for the dashboard blank-page hang observed during live review
+/// inspection: `/api/v1/sessions` used to read every legacy recording's
+/// `events.ahr` before returning page 1. An old or hostile recording path can
+/// block on open/read, so listing must bound legacy scanning to recent
+/// candidates before reconstructing summaries.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_list_sessions_ignores_old_blocking_legacy_recordings() {
+    let mut log = TestLog::new("list-ignores-old-blocking-recordings");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+
+    let blocking_session = "00000000-0000-4000-8000-blockingold";
+    create_fifo(&ah_rest_server::ahr_events::events_ahr_path(
+        &recordings_dir,
+        blocking_session,
+    ));
+    log.record(format!("blocking fifo session: {blocking_session}"));
+
+    for index in 0..550 {
+        std::fs::create_dir(recordings_dir.join(format!("recent-empty-{index:03}")))
+            .expect("recent empty recording dir");
+    }
+
+    let session_id = "00000000-0000-4000-8000-000000feed01";
+    write_reviewer_metadata_events(
+        &recordings_dir,
+        session_id,
+        Some("/home/me/.cache/ah/git-worktrees/recent-session"),
+    );
+
+    let server = spawn_server(&recordings_dir).await;
+    let client = Client::new();
+    let list_url = format!("{}/api/v1/sessions?perPage=50", server.base_url);
+    log.record(format!("list url: {list_url}"));
+
+    let response = tokio::time::timeout(Duration::from_secs(5), client.get(&list_url).send())
+        .await
+        .expect("list request must not block on old recording fifo")
+        .expect("list send");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("list json");
+    log.record(format!("list body: {body}"));
+
+    let items = body["items"].as_array().expect("items array");
+    assert!(
+        items.iter().any(|item| item["id"].as_str() == Some(session_id)),
+        "bounded scan should still include the recent real legacy session; got {body}"
+    );
+    assert!(
+        items.iter().all(|item| item["id"].as_str() != Some(blocking_session)),
+        "old blocking recording must not be opened or surfaced in page-1 list; got {body}"
+    );
 }

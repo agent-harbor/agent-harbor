@@ -692,6 +692,84 @@ fn e2e_browser_dom_accessibility_snapshot() {
 }
 
 #[test]
+#[cfg(unix)]
+fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new("e2e_browser_dom_silent_electron_returns_timeout_envelope");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let fake_electron = env._tmp.path().join("silent-electron");
+    fs::write(
+        &fake_electron,
+        "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 60\n",
+    )
+    .expect("write fake electron");
+    let mut perms = fs::metadata(&fake_electron).expect("fake metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
+
+    let started = Instant::now();
+    let mut command = env.command();
+    command
+        .env_remove("AH_BROWSER_SCRIPT_BACKEND")
+        .env("AH_ELECTRON_PATH", &fake_electron)
+        // Avoid launching a real nested compositor; the fake Electron never
+        // talks to the display server.
+        .env("WAYLAND_DISPLAY", "ah-test-wayland")
+        .args([
+            "browser",
+            "dom",
+            "--profile",
+            "default",
+            "--url",
+            "data:text/html,<main>never-read</main>",
+            "--timeout",
+            "5",
+            "--json",
+        ]);
+    let output = command.output().expect("run browser dom with fake electron");
+    env.log_output(
+        "silent-electron-timeout",
+        &[
+            "browser",
+            "dom",
+            "--profile",
+            "default",
+            "--url",
+            "data:text/html,<main>never-read</main>",
+            "--timeout",
+            "5",
+            "--json",
+        ],
+        &output,
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "silent Electron should return a typed error; log={} elapsed={elapsed:?}",
+        env.log_path.display()
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "browser command should respect its own timeout; log={} elapsed={elapsed:?}",
+        env.log_path.display()
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["error"]["code"], "INTERNAL");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Timeout waiting for Electron RPC server to be ready"),
+        "timeout should identify Electron readiness: {envelope}"
+    );
+}
+
+#[test]
 fn e2e_browser_eval_returns_serialised_value() {
     let env = TestEnv::new("e2e_browser_eval_returns_serialised_value");
     env.create_profile("default", &["https://example.test".to_string()]);

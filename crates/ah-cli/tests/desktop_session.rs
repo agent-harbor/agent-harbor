@@ -59,6 +59,14 @@ impl TestEnv {
         cmd
     }
 
+    fn real_desktop_command(&self) -> Command {
+        let mut cmd = Command::new(&self.ah_bin);
+        cmd.env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
+            .env_remove("AH_DESKTOP_SESSION_BACKEND")
+            .env_remove("AH_DESKTOP_SESSION");
+        cmd
+    }
+
     fn output(&self, label: &str, args: &[&str]) -> Output {
         let output = self
             .command()
@@ -312,6 +320,142 @@ fn e2e_desktop_session_ancestor_walk_resolves() {
     env.assert_success("kill other", &kill_other);
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
+    use ah_automation_sessions::{EntityKind, NewEntity, Registry, read_process_info};
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new("e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let capture_log = env._tmp.path().join("capture-tools.log");
+
+    let grim = fake_bin.join("grim");
+    fs::write(
+        &grim,
+        "#!/bin/sh\nset -eu\nprintf 'grim:%s\\n' \"$*\" >> \"$FAKE_CAPTURE_LOG\"\nexit 9\n",
+    )
+    .expect("fake grim");
+    let mut grim_perms = fs::metadata(&grim).expect("grim metadata").permissions();
+    grim_perms.set_mode(0o755);
+    fs::set_permissions(&grim, grim_perms).expect("grim permissions");
+
+    let ffmpeg = fake_bin.join("ffmpeg");
+    fs::write(
+        &ffmpeg,
+        "#!/bin/sh\nset -eu\nprintf 'ffmpeg:%s\\n' \"$*\" >> \"$FAKE_CAPTURE_LOG\"\nout=''\nfor arg in \"$@\"; do out=\"$arg\"; done\nif [ -z \"$out\" ]; then exit 66; fi\nmkdir -p \"$(dirname \"$out\")\"\nprintf 'fake png data' > \"$out\"\n",
+    )
+    .expect("fake ffmpeg");
+    let mut ffmpeg_perms = fs::metadata(&ffmpeg).expect("ffmpeg metadata").permissions();
+    ffmpeg_perms.set_mode(0o755);
+    fs::set_permissions(&ffmpeg, ffmpeg_perms).expect("ffmpeg permissions");
+
+    let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
+    unsafe {
+        std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", &env.runtime_dir);
+    }
+    let mut session_host = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn fake desktop session host");
+    let session_host_pid = session_host.id();
+    let session_host_info = wait_for_process_info(session_host_pid)
+        .expect("fake desktop session host should be visible");
+    let owner_process = read_process_info(std::process::id())
+        .expect("read current process")
+        .expect("current process alive");
+    let registry = Registry::open(EntityKind::Desktop).expect("desktop registry");
+    let session_id = format!("d-fallback-{}", std::process::id());
+    registry
+        .register(NewEntity {
+            id: session_id.clone(),
+            name: None,
+            profile: "local".to_string(),
+            pid: session_host_info.pid,
+            pid_start_time: session_host_info.start_time,
+            owner_pid: owner_process.pid,
+            owner_pid_start_time: owner_process.start_time,
+            rpc_endpoint: Some("appium:http://127.0.0.1:4723".to_string()),
+            idle_timeout: Duration::from_secs(1800),
+        })
+        .expect("register real-mode desktop session");
+    match previous_sessions_dir {
+        Some(value) => unsafe {
+            std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", value);
+        },
+        None => unsafe {
+            std::env::remove_var("AH_AUTOMATION_SESSIONS_DIR");
+        },
+    }
+
+    let output_png = env._tmp.path().join("fallback.png");
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "screenshot",
+            "--session",
+            &session_id,
+            "--json",
+            "--output",
+            output_png.to_str().expect("utf8 output path"),
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+            ),
+        )
+        .env("DISPLAY", ":42")
+        .env("FAKE_CAPTURE_LOG", &capture_log)
+        .output()
+        .expect("run desktop screenshot");
+    env.log_output(
+        "screenshot-fallback",
+        &["desktop", "screenshot", "--session", &session_id, "--json"],
+        &output,
+    );
+    env.assert_success("desktop screenshot fallback", &output);
+
+    assert!(
+        output_png.exists(),
+        "fake ffmpeg should write the requested screenshot file; log={}",
+        env.log_path.display()
+    );
+    let manifest: Value = serde_json::from_slice(&output.stdout).expect("screenshot manifest json");
+    assert_eq!(manifest["sessionId"], session_id);
+    assert_eq!(
+        manifest["artifacts"][0]["path"],
+        output_png.display().to_string()
+    );
+
+    let tools_log = fs::read_to_string(&capture_log).expect("capture log");
+    assert!(
+        tools_log.contains("grim:"),
+        "grim should be attempted first; log={tools_log}"
+    );
+    assert!(
+        tools_log.contains("ffmpeg:"),
+        "ffmpeg fallback should run after grim fails; log={tools_log}"
+    );
+    assert!(
+        tools_log.find("grim:") < tools_log.find("ffmpeg:"),
+        "capture backend order should be grim then ffmpeg; log={tools_log}"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
 #[cfg(target_os = "linux")]
 fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
@@ -322,6 +466,18 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
         thread::sleep(Duration::from_millis(100));
     }
     condition()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_process_info(pid: u32) -> Option<ah_automation_sessions::ProcessInfo> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Some(info)) = ah_automation_sessions::read_process_info(pid) {
+            return Some(info);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    ah_automation_sessions::read_process_info(pid).ok().flatten()
 }
 
 #[cfg(target_os = "linux")]

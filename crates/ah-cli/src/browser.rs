@@ -1409,7 +1409,10 @@ async fn execute_browser_script_electron(
         &run.profile.path,
         &display_session,
     )?;
-    client.wait_for_ready(Duration::from_secs(30))?;
+    if let Err(err) = client.wait_for_ready(run.timeout.min(Duration::from_secs(30))) {
+        let _ = client.shutdown();
+        return Err(err);
+    }
     let result = client.call_session_eval_script(
         &run.profile.path,
         json!({
@@ -2162,7 +2165,10 @@ async fn run_electron_session_open_canary(
         profile_root,
         &display_session,
     )?;
-    client.wait_for_ready(Duration::from_secs(30))?;
+    if let Err(err) = client.wait_for_ready(timeout.min(Duration::from_secs(30))) {
+        let _ = client.shutdown();
+        return Err(err);
+    }
     let result = client.call_session_open(
         profile_root,
         json!({

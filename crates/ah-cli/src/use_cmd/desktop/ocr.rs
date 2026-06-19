@@ -267,17 +267,7 @@ impl OcrArgs {
         let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S");
         let screenshot_path = std::path::PathBuf::from(format!("ocr-screenshot-{ts}.png"));
 
-        // Capture using grim or ffmpeg (reuse the capture helpers).
-        if which::which("grim").is_ok() {
-            screenshot_args.capture_with_grim(&screenshot_path)?;
-        } else if which::which("ffmpeg").is_ok() {
-            screenshot_args.capture_with_ffmpeg(&screenshot_path)?;
-        } else {
-            anyhow::bail!(
-                "Neither grim nor ffmpeg found on PATH. \
-                 Install grim (Wayland) or ffmpeg for screenshot support."
-            );
-        }
+        screenshot_args.capture_with_available_backend(&screenshot_path)?;
 
         // 2. Optionally crop to the requested region.
         let ocr_input = if let Some(ref region) = self.region {

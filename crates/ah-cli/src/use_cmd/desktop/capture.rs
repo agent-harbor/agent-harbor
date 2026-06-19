@@ -11,7 +11,7 @@
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
 use ah_domain_types::desktop_artifacts::{ArtifactEntry, ArtifactManifest, ArtifactType};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 
 // ---------------------------------------------------------------------------
@@ -261,17 +261,10 @@ impl ScreenshotArgs {
             return Ok(());
         }
 
-        // Try grim first (Wayland-native), fall back to ffmpeg.
-        let result = if which::which("grim").is_ok() {
-            self.capture_with_grim(&output_path)
-        } else if which::which("ffmpeg").is_ok() {
-            self.capture_with_ffmpeg(&output_path)
-        } else {
-            anyhow::bail!(
-                "Neither grim nor ffmpeg found on PATH. \
-                 Install grim (Wayland) or ffmpeg for screenshot support."
-            );
-        };
+        // Try grim first (Wayland-native), then fall back to ffmpeg. Some
+        // nested/composited sessions expose WAYLAND_DISPLAY but do not support
+        // the screencopy protocol grim requires.
+        let result = self.capture_with_available_backend(&output_path).map(|_| ());
 
         match result {
             Ok(()) => {
@@ -307,6 +300,19 @@ impl ScreenshotArgs {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn capture_with_available_backend(
+        &self,
+        output: &std::path::Path,
+    ) -> Result<ScreenshotCaptureBackend> {
+        capture_with_backend_fallback(
+            which::which("grim").is_ok(),
+            which::which("ffmpeg").is_ok(),
+            || self.capture_with_grim(output),
+            || self.capture_with_ffmpeg(output),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn capture_with_grim(&self, output: &std::path::Path) -> Result<()> {
         let mut cmd = std::process::Command::new("grim");
         if let Some(ref region) = self.region {
@@ -326,11 +332,17 @@ impl ScreenshotArgs {
         // Use ffmpeg to capture a single frame from the Wayland/X11 display.
         // With pipewire screen capture or x11grab as fallback.
         let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args(["-y", "-f", "x11grab", "-video_size", "1920x1080"]);
-        cmd.args([
-            "-i",
-            &std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into()),
-        ]);
+        cmd.args(["-y", "-f", "x11grab"]);
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+        let input = if let Some(ref region) = self.region {
+            let (x, y, w, h) = parse_region(region)?;
+            cmd.args(["-video_size", &format!("{w}x{h}")]);
+            format!("{display}+{x},{y}")
+        } else {
+            cmd.args(["-video_size", "1920x1080"]);
+            display
+        };
+        cmd.args(["-i", &input]);
         cmd.args(["-frames:v", "1"]);
         cmd.arg(output);
         let status = cmd.status().map_err(|e| anyhow::anyhow!("failed to run ffmpeg: {e}"))?;
@@ -338,6 +350,48 @@ impl ScreenshotArgs {
             anyhow::bail!("ffmpeg exited with status {status}");
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenshotCaptureBackend {
+    Grim,
+    Ffmpeg,
+}
+
+#[cfg(target_os = "linux")]
+fn capture_with_backend_fallback(
+    grim_available: bool,
+    ffmpeg_available: bool,
+    capture_with_grim: impl FnOnce() -> Result<()>,
+    capture_with_ffmpeg: impl FnOnce() -> Result<()>,
+) -> Result<ScreenshotCaptureBackend> {
+    let mut grim_error = None;
+    if grim_available {
+        match capture_with_grim() {
+            Ok(()) => return Ok(ScreenshotCaptureBackend::Grim),
+            Err(err) => grim_error = Some(err),
+        }
+    }
+
+    if ffmpeg_available {
+        return capture_with_ffmpeg().map(|()| ScreenshotCaptureBackend::Ffmpeg).map_err(
+            |ffmpeg_err| match grim_error {
+                Some(grim_err) => ffmpeg_err.context(format!(
+                    "grim screenshot capture failed before ffmpeg fallback: {grim_err}"
+                )),
+                None => ffmpeg_err,
+            },
+        );
+    }
+
+    match grim_error {
+        Some(grim_err) => Err(grim_err.context("ffmpeg screenshot fallback is unavailable")),
+        None => anyhow::bail!(
+            "Neither grim nor ffmpeg found on PATH. \
+             Install grim (Wayland) or ffmpeg for screenshot support."
+        ),
     }
 }
 
@@ -575,6 +629,24 @@ impl RecordStopArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_log_path(test_name: &str) -> std::path::PathBuf {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("desktop-capture");
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        log_dir.join(format!(
+            "{}-{}-{}.log",
+            test_name,
+            std::process::id(),
+            LOG_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
 
     #[test]
     fn test_parse_region_valid() {
@@ -668,5 +740,51 @@ mod tests {
         assert_eq!(manifest.artifacts.len(), 1);
         assert!(!manifest.session_id.is_empty());
         assert!(!manifest.host_id.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_capture_backend_falls_back_to_ffmpeg_when_grim_fails() {
+        let log_path = test_log_path("test_capture_backend_falls_back_to_ffmpeg_when_grim_fails");
+        let calls = RefCell::new(Vec::new());
+
+        let result = capture_with_backend_fallback(
+            true,
+            true,
+            || {
+                calls.borrow_mut().push("grim");
+                Err(anyhow::anyhow!("grim lacks screencopy support"))
+            },
+            || {
+                calls.borrow_mut().push("ffmpeg");
+                Ok(())
+            },
+        );
+
+        std::fs::write(
+            &log_path,
+            format!("result={result:?}\ncalls={:?}\n", calls.borrow().as_slice()),
+        )
+        .expect("write log");
+        assert_eq!(result.unwrap(), ScreenshotCaptureBackend::Ffmpeg);
+        assert_eq!(calls.into_inner(), vec!["grim", "ffmpeg"]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_capture_backend_reports_grim_failure_when_no_fallback_exists() {
+        let log_path =
+            test_log_path("test_capture_backend_reports_grim_failure_when_no_fallback_exists");
+        let result = capture_with_backend_fallback(
+            true,
+            false,
+            || Err(anyhow::anyhow!("grim lacks screencopy support")),
+            || unreachable!("ffmpeg must not be called when unavailable"),
+        );
+
+        let message = format!("{:#}", result.as_ref().unwrap_err());
+        std::fs::write(&log_path, format!("{message}\n")).expect("write log");
+        assert!(message.contains("ffmpeg screenshot fallback is unavailable"));
+        assert!(message.contains("grim lacks screencopy support"));
     }
 }
