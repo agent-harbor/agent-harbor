@@ -585,6 +585,49 @@
       #
       # For lightweight installations, use agent-harbor-fs (FUSE only)
       # or agent-harbor-ai-tools (AI agents only).
+      #
+      # TODO(packaging): Bring the Linux Nix package up to the target contract
+      # in specs/Public/Packaging.md before treating this output as complete.
+      # The relevant sections are:
+      # - "Package Components" and "Dependency Model / Nix Exception": the Nix
+      #   `agent-harbor` output must install all hard and soft dependencies in
+      #   its closure, unlike distro packages where some deps are only declared.
+      # - "Linux Packaging / Package Hierarchy": the full package must contain
+      #   `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentfs-fuse`, the
+      #   Electron app, ah-lib, AI coding agents, desktop/browser automation
+      #   dependencies, shell completions, desktop entries, and URL handlers.
+      # - "Packaged Component Upgrade Stance": Electron resources, ah-lib,
+      #   browser automation payloads, sandbox tools, daemons, and stable
+      #   launchers must preserve the installed-version/runner-pinning model.
+      #
+      # Concrete work remaining:
+      # 1. Add a Nix derivation for the Linux Electron app rather than relying on
+      #    electron-app/release artifacts produced outside the flake. It should
+      #    build the yarn workspace, package the Electron app/resources, and make
+      #    the packaged GUI available under a stable path such as
+      #    $out/opt/agent-harbor/electron or $out/share/agent-harbor/electron.
+      # 2. Add the missing package/runtime closure pieces: pkgs.electron,
+      #    pkgs.nodejs, pkgs.tmux, Playwright/browser automation dependencies,
+      #    Appium if required by the desktop automation entry points, zellij and
+      #    screen soft dependencies, desktop entries, URL-handler metadata, and
+      #    generated shell completions.
+      # 3. Ensure `llm-api-proxy` is present in the Nix-native full package. The
+      #    comment above lists it, but the current symlinked subpackages do not
+      #    install a Nix-native `llm-api-proxy` binary.
+      # 4. Add checks that fail when the full package lacks the Electron app
+      #    executable/resources, the required runtime tools, ah-lib, AI tools,
+      #    launchers, desktop metadata, or expected passthru dependency list.
+      # 5. Validate on Linux with `nix build .#agent-harbor`, relevant
+      #    `nix flake check` checks, and a smoke test that launches the Electron
+      #    app/browser automation surface in a Linux desktop or headless Wayland
+      #    environment.
+      #
+      # Keep `packages.*-darwin.agent-harbor` absent until a separate Nix/darwin
+      # design can build Agent Harbor.app and install it into /Applications via
+      # nix-darwin activation. The macOS FSKit extension must live in an app
+      # bundle in /Applications, so a CLI-only Darwin flake package would be a
+      # misleading and non-functional install path. See "macOS App Bundle
+      # Structure" and "Sandbox Tools Rationale" in Packaging.md.
       agent-harbor =
         let
           ah-lib-path = ../ah-lib;
