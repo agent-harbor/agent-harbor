@@ -99,31 +99,45 @@ echo "[2/3] Testing ah webui smoke test..."
 # Generate a unique container name to avoid conflicts
 CONTAINER_NAME="ah-webui-test-$$"
 
-# Run the webui container with the given docker network args, wait for startup,
-# and curl the given URL. Echoes the resulting HTTP code on stdout; returns
-# non-zero if `docker run` itself fails (e.g. the daemon cannot program a
-# port-publish DNAT rule) or the container dies before it can serve.
+# Run the webui server in a container with the given docker network args, poll the
+# given URL until it serves (or times out), and echo the final HTTP code on stdout.
+# Returns non-zero if `docker run` itself fails (e.g. the daemon cannot program a
+# port-publish DNAT rule), the container dies, or it never serves 200.
+#
+# Command: `ah server start --no-access-point-loop` is the unified REST/webui
+# server in foreground (the exact process `ah webui` spawns under the hood).
+# We do NOT use `ah webui` here: that is a thin launcher that spawns the server
+# in the background and exits, so as a container's PID 1 it would stop the
+# container immediately. `--no-access-point-loop` serves the webui without
+# requiring ACP agents to be configured.
 run_webui_smoke() {
   local net_args="$1"
+  local url="$2"
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086 # net_args is intentionally word-split
   if ! docker run -d --rm --name "${CONTAINER_NAME}" ${net_args} \
-    "${IMAGE}" webui --host 0.0.0.0 --port 3000 >/dev/null 2>"${CONTAINER_NAME}.runerr"; then
+    "${IMAGE}" server start --no-access-point-loop --rest-host 0.0.0.0 --rest-port 3000 \
+    >/dev/null 2>"${CONTAINER_NAME}.runerr"; then
     echo "      docker run failed (${net_args}):" >&2
     sed 's/^/        /' "${CONTAINER_NAME}.runerr" >&2 || true
     rm -f "${CONTAINER_NAME}.runerr"
     return 2
   fi
   rm -f "${CONTAINER_NAME}.runerr"
-  sleep 5
-  if ! docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
-    echo "ERROR: ah webui container died unexpectedly" >&2
-    docker logs "${CONTAINER_NAME}" 2>&1 || true
-    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-    return 1
-  fi
-  local code
-  code=$(curl -s -o /dev/null -w "%{http_code}" "$2" --max-time 10 || echo "000")
+  # Poll for readiness (cold start binds sockets + can take ~10s) rather than a
+  # single fixed sleep.
+  local code="000"
+  for _ in $(seq 1 20); do
+    if ! docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
+      echo "ERROR: webui container exited unexpectedly" >&2
+      docker logs "${CONTAINER_NAME}" 2>&1 | tail -20 >&2 || true
+      docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+      return 1
+    fi
+    code=$(curl -s -o /dev/null -w "%{http_code}" "${url}" --max-time 5 2>/dev/null || echo "000")
+    [[ "${code}" == "200" ]] && break
+    sleep 2
+  done
   docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   echo "${code}"
   [[ "${code}" == "200" ]]
