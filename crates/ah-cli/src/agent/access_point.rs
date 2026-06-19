@@ -1418,6 +1418,19 @@ pub struct AccessPointArgs {
     #[arg(long = "fleet-connect-listen")]
     pub fleet_connect_listen: Option<String>,
 
+    /// Bearer token required by HTTP CONNECT SSH tunnel clients.
+    ///
+    /// Prefer `--fleet-connect-token-file` or `AH_FLEET_CONNECT_TOKEN_FILE`
+    /// so the secret is not exposed through shell history or process lists.
+    #[arg(long = "fleet-connect-token", env = "AH_FLEET_CONNECT_TOKEN")]
+    pub fleet_connect_token: Option<String>,
+
+    /// File containing the bearer token required by HTTP CONNECT clients.
+    ///
+    /// Surrounding whitespace is trimmed before validation.
+    #[arg(long = "fleet-connect-token-file", env = "AH_FLEET_CONNECT_TOKEN_FILE")]
+    pub fleet_connect_token_file: Option<PathBuf>,
+
     /// Server identity configuration (dev/files/spiffe) for fleet QUIC endpoint.
     #[command(flatten)]
     pub fleet_identity: FleetServerIdentityArgs,
@@ -1503,6 +1516,31 @@ impl AccessPointArgs {
     fn executor_peer_policy(&self) -> PeerPolicy {
         let default_uri = self.fleet_identity.default_executor_spiffe_pattern();
         self.executor_policy.build_peer_policy(default_uri)
+    }
+
+    fn resolve_fleet_connect_token(&self) -> Result<String> {
+        if self.fleet_connect_token.is_some() && self.fleet_connect_token_file.is_some() {
+            bail!(
+                "use only one of --fleet-connect-token or --fleet-connect-token-file for HTTP CONNECT authentication"
+            );
+        }
+
+        let token = if let Some(path) = &self.fleet_connect_token_file {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read fleet CONNECT token file {}", path.display()))?
+        } else if let Some(token) = &self.fleet_connect_token {
+            token.clone()
+        } else {
+            bail!(
+                "--fleet-connect-listen requires a bearer token via --fleet-connect-token-file, --fleet-connect-token, AH_FLEET_CONNECT_TOKEN_FILE, or AH_FLEET_CONNECT_TOKEN"
+            );
+        };
+
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            bail!("fleet CONNECT bearer token must not be empty");
+        }
+        Ok(token)
     }
 
     pub async fn run(self) -> Result<()> {
@@ -1710,8 +1748,12 @@ impl AccessPointArgs {
 
             // Optionally start HTTP CONNECT service for SSH tunneling
             if let Some(connect_addr) = &self.fleet_connect_listen {
-                let connect_future =
-                    self.run_http_connect_service(connect_addr.clone(), executor_registry.clone());
+                let connect_auth_token = self.resolve_fleet_connect_token()?;
+                let connect_future = self.run_http_connect_service(
+                    connect_addr.clone(),
+                    executor_registry.clone(),
+                    Arc::<str>::from(connect_auth_token),
+                );
 
                 // Run all four services concurrently
                 tokio::select! {
@@ -2101,6 +2143,7 @@ impl AccessPointArgs {
         &self,
         listen_addr: String,
         executor_registry: ExecutorRegistry,
+        required_auth_token: Arc<str>,
     ) -> Result<()> {
         let parsed_addr: SocketAddr = listen_addr
             .parse()
@@ -2120,9 +2163,12 @@ impl AccessPointArgs {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
                     let registry = executor_registry.clone();
+                    let required_auth_token = required_auth_token.clone();
                     tokio::spawn(async move {
                         debug!(peer = %peer_addr, "accepted HTTP CONNECT client");
-                        if let Err(err) = handle_http_connect(stream, registry).await {
+                        if let Err(err) =
+                            handle_http_connect(stream, registry, required_auth_token).await
+                        {
                             warn!(
                                 peer = %peer_addr,
                                 error = %err,
@@ -2373,11 +2419,7 @@ impl ConnectRequest {
             if name.eq_ignore_ascii_case("proxy-authorization") {
                 // Expected format: "Bearer <token>"
                 let value = value.trim();
-                if let Some(token) = value.strip_prefix("Bearer ") {
-                    Some(token.trim().to_string())
-                } else {
-                    Some(value.to_string())
-                }
+                parse_bearer_token(value)
             } else {
                 None
             }
@@ -2388,6 +2430,20 @@ impl ConnectRequest {
             port,
             auth_token,
         })
+    }
+}
+
+fn parse_bearer_token(value: &str) -> Option<String> {
+    let mut parts = value.trim().splitn(2, char::is_whitespace);
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = parts.next()?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
     }
 }
 
@@ -2432,6 +2488,7 @@ fn parse_authority(authority: &str) -> Result<(String, u16)> {
 async fn handle_http_connect(
     mut stream: tokio::net::TcpStream,
     registry: ExecutorRegistry,
+    required_auth_token: Arc<str>,
 ) -> Result<()> {
     let peer_addr = stream.peer_addr()?;
 
@@ -2441,6 +2498,16 @@ async fn handle_http_connect(
     // Parse the CONNECT request
     let connect_req = ConnectRequest::parse(&request, &headers)?;
 
+    if !connect_request_authorized(&connect_req, &required_auth_token) {
+        debug!(
+            peer = %peer_addr,
+            has_auth = connect_req.auth_token.is_some(),
+            "rejected unauthorized HTTP CONNECT request"
+        );
+        write_proxy_auth_required(&mut stream).await?;
+        bail!("missing or invalid HTTP CONNECT bearer token");
+    }
+
     debug!(
         peer = %peer_addr,
         host = %connect_req.host,
@@ -2448,15 +2515,6 @@ async fn handle_http_connect(
         has_auth = connect_req.auth_token.is_some(),
         "parsed CONNECT request"
     );
-
-    // TODO: Validate auth_token if present (OIDC JWT validation)
-    // For now, we proceed without authentication (development mode)
-    if connect_req.auth_token.is_some() {
-        debug!(
-            peer = %peer_addr,
-            "auth token present but validation not yet implemented"
-        );
-    }
 
     // Look up the executor by hostname/executor_id
     let executor = registry.get(&connect_req.host).await;
@@ -2590,6 +2648,40 @@ async fn handle_http_connect(
     }
 
     Ok(())
+}
+
+fn connect_request_authorized(request: &ConnectRequest, required_token: &str) -> bool {
+    match request.auth_token.as_deref() {
+        Some(token) => constant_time_compare(required_token.as_bytes(), token.as_bytes()),
+        None => false,
+    }
+}
+
+async fn write_proxy_auth_required(stream: &mut tokio::net::TcpStream) -> Result<()> {
+    let body = "Proxy authentication required";
+    let response = format!(
+        "HTTP/1.1 407 Proxy Authentication Required\r\n\
+         Proxy-Authenticate: Bearer realm=\"ah-fleet-connect\"\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        body.len(),
+        body
+    );
+    stream.write_all(response.as_bytes()).await?;
+    Ok(())
+}
+
+fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
+    let mut result = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let a_byte = a.get(i).copied().unwrap_or_default() as usize;
+        let b_byte = b.get(i).copied().unwrap_or_default() as usize;
+        result |= a_byte ^ b_byte;
+    }
+
+    result == 0
 }
 
 /// Read HTTP request line and headers from a TCP stream.
@@ -4061,6 +4153,7 @@ mod tests {
     use super::*;
     use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
     use clap::Parser;
+    use std::path::Path;
 
     /// Test container for parsing AccessPointArgs via clap
     #[derive(Parser, Debug)]
@@ -4194,6 +4287,8 @@ mod tests {
             fleet_config: None,
             db_path: None,
             fleet_connect_listen: None,
+            fleet_connect_token: None,
+            fleet_connect_token_file: None,
             fleet_identity: FleetServerIdentityArgs {
                 mode: FleetServerIdentityMode::Dev,
                 server_cert: None,
@@ -4233,6 +4328,8 @@ mod tests {
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             db_path: None,
             fleet_connect_listen: None,
+            fleet_connect_token: None,
+            fleet_connect_token_file: None,
             fleet_identity: FleetServerIdentityArgs {
                 mode: FleetServerIdentityMode::Dev,
                 server_cert: None,
@@ -4523,8 +4620,100 @@ mod tests {
         )];
 
         let req = ConnectRequest::parse(request_line, &headers).unwrap();
-        // Non-Bearer auth is passed through as-is
-        assert_eq!(req.auth_token, Some("Basic dXNlcjpwYXNz".to_string()));
+        assert!(req.auth_token.is_none());
+    }
+
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("ah-cli-{test_name}-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("starting {test_name}\n"))
+            .expect("test log should be written");
+        path
+    }
+
+    fn write_test_log(path: &Path, response: &str) {
+        std::fs::write(
+            path,
+            format!("captured_response_bytes={}\n\n{}", response.len(), response),
+        )
+        .expect("test log should capture response");
+    }
+
+    async fn http_connect_response(raw_request: &str, required_token: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("test listener should bind");
+        let addr = listener.local_addr().expect("test listener should have addr");
+        let registry = ExecutorRegistry::new();
+        let required_token = Arc::<str>::from(required_token.to_string());
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("test client should connect");
+            let _ = handle_http_connect(stream, registry, required_token).await;
+        });
+
+        let mut client =
+            tokio::net::TcpStream::connect(addr).await.expect("test client should connect");
+        client
+            .write_all(raw_request.as_bytes())
+            .await
+            .expect("test request should be written");
+
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("test response should be readable");
+        server.await.expect("test server task should not panic");
+
+        String::from_utf8(response).expect("HTTP response should be utf8")
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_missing_auth_before_executor_lookup() {
+        let log = create_test_log("http-connect-missing-auth");
+        let response = http_connect_response(
+            "CONNECT victim-executor:22 HTTP/1.1\r\nHost: victim-executor:22\r\n\r\n",
+            "correct-token",
+        )
+        .await;
+        write_test_log(&log, &response);
+
+        assert!(
+            response.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "missing auth must be rejected before CONNECT routing; see {}",
+            log.display()
+        );
+        assert!(
+            response.contains("Proxy-Authenticate: Bearer"),
+            "response must advertise bearer proxy auth; see {}",
+            log.display()
+        );
+        assert!(
+            !response.contains("victim-executor"),
+            "unauthenticated response must not leak requested executor ids; see {}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_wrong_auth_before_executor_lookup() {
+        let log = create_test_log("http-connect-wrong-auth");
+        let response = http_connect_response(
+            "CONNECT victim-executor:22 HTTP/1.1\r\nHost: victim-executor:22\r\nProxy-Authorization: Bearer wrong-token\r\n\r\n",
+            "correct-token",
+        )
+        .await;
+        write_test_log(&log, &response);
+
+        assert!(
+            response.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "wrong auth must be rejected before CONNECT routing; see {}",
+            log.display()
+        );
+        assert!(
+            !response.contains("victim-executor"),
+            "bad-token response must not leak requested executor ids; see {}",
+            log.display()
+        );
     }
 
     #[test]
