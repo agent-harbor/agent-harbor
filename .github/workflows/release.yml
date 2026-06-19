@@ -168,6 +168,11 @@ jobs:
       # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
       # build-lightweight-packages.sh only *references* electron-app/release; it
       # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      #
+      # The electron build (electron-build-webui) needs node_modules populated, so
+      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
+      - name: Install JS dependencies for the Electron build
+        run: yarn install
       - name: Build Electron Linux app (x64) for the unified agent-harbor package
         run: just build-electron-linux-x64
 
