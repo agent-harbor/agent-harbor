@@ -281,6 +281,50 @@ function Ensure-MsvcSdkEnvironment {
   $env:CXX = "clang-cl"
 }
 
+# Download and extract the WinLibs MinGW-w64 zip (gcc + g++ + binutils +
+# MinGW-w64 runtime) into $InstallDir. Idempotent: a second call with
+# gcc.exe already present is a no-op. Used by two call sites:
+#   1) The dendrite (Matrix-Channel fixture) build, which uses gcc to
+#      compile CGO sources.
+#   2) The bench-nim install block, which additionally drops PATH shims
+#      for gcc/g++/ld/ar/mingw32-make so the Nim csources build.bat can
+#      find them by bare name.
+# Returns the path to gcc.exe so callers can derive the bin dir.
+function Ensure-MinGwGcc {
+  param(
+    [hashtable]$Versions,
+    [string]$InstallDir,
+    [string]$Version,
+    [string]$TempDir,
+    [switch]$Force
+  )
+  $zipName = "winlibs-x86_64-posix-seh-gcc-$Version.zip"
+  # Map WinLibs version tag (e.g. "16.1.0posix-14.0.0-ucrt-r2") to the GCC
+  # major.minor.patch prefix used in the asset filename. WinLibs filename
+  # pattern uses "r<N>" not "ucrt-r<N>", so strip the prefix.
+  if ($Version -match "^([0-9]+\.[0-9]+\.[0-9]+)posix-([0-9]+\.[0-9]+\.[0-9]+)-(ucrt-r[0-9]+)$") {
+    $gccVer = $matches[1]
+    $mingwVer = $matches[2]
+    $relSuffix = $matches[3]
+    $zipName = "winlibs-x86_64-posix-seh-gcc-$gccVer-mingw-w64ucrt-$mingwVer-" + ($relSuffix -replace "^ucrt-","") + ".zip"
+  }
+  $url = "https://github.com/brechtsanders/winlibs_mingw/releases/download/$Version/$zipName"
+  $gccExe = Join-Path $InstallDir "mingw64\bin\gcc.exe"
+  if ($Force -or -not (Test-Path $gccExe)) {
+    Ensure-Dir $InstallDir
+    Ensure-Dir $TempDir
+    $archive = Join-Path $TempDir ("mingw-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    Download-File -Url $url -OutFile $archive
+    $sha = Get-RequiredSha256 -Versions $Versions -Key "MINGW_GCC_SHA256_X86_64"
+    Assert-FileSha256 -Path $archive -Expected $sha -Label $zipName
+    Expand-Archive -Path $archive -DestinationPath $InstallDir -Force
+  }
+  if (-not (Test-Path $gccExe)) {
+    throw "gcc.exe not found at $gccExe after MinGW sync."
+  }
+  return $gccExe
+}
+
 $versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
 $rustVersion = $versions["RUST_VERSION"]
 $rustupInitVersion = $versions["RUSTUP_INIT_VERSION"]
@@ -927,14 +971,16 @@ $dendriteNeedsBuild =
   -not (Test-Path $generateConfigExe)
 if ($dendriteNeedsBuild) {
   $mingwBin = $null
-  if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) {
-    $candidate = Join-Path $installRoot "mingw-gcc/$mingwGccVersion/mingw64/bin"
-    if (Test-Path (Join-Path $candidate "gcc.exe")) {
-      $mingwBin = $candidate
-    }
+  if ($mingwGccDir) {
+    # Pull MinGW gcc just-in-time. The standalone install block further
+    # down in this script also calls Ensure-MinGwGcc (idempotent) and
+    # adds PATH shims; here we only need gcc.exe to exist at the
+    # expected location so the CGO build below can use it.
+    $gccExe = Ensure-MinGwGcc -Versions $versions -InstallDir $mingwGccDir -Version $mingwGccVersion -TempDir $tempDir -Force:$Force
+    $mingwBin = Split-Path -Parent $gccExe
   }
   if (-not $mingwBin) {
-    throw "MinGW gcc is required to build dendrite (CGO) but was not found under <install_root>/mingw-gcc/$mingwGccVersion/mingw64/bin. Set DIY_MINGW_GCC_VERSION in toolchain-versions.env and re-sync."
+    throw "MinGW gcc is required to build dendrite (CGO). Set DIY_MINGW_GCC_VERSION in toolchain-versions.env and re-sync."
   }
   $goPath = Join-Path $dendriteDir "_gopath"
   Ensure-Dir $goPath
@@ -1496,29 +1542,7 @@ if ($claudeCodeAcpDir -and (Test-Path $npmCmd)) {
 # archive extracts a single `mingw64/` directory; we put bin/ on PATH
 # via a shim copy in $customToolsBinDir to match the rest of the env.
 if ($mingwGccDir) {
-  $mingwGccZipName = "winlibs-x86_64-posix-seh-gcc-$mingwGccVersion.zip"
-  # Map WinLibs version tag (e.g. "16.1.0posix-14.0.0-ucrt-r2") to the GCC
-  # major.minor.patch prefix used in the asset filename.
-  if ($mingwGccVersion -match "^([0-9]+\.[0-9]+\.[0-9]+)posix-([0-9]+\.[0-9]+\.[0-9]+)-(ucrt-r[0-9]+)$") {
-    $gccVer = $matches[1]
-    $mingwVer = $matches[2]
-    $relSuffix = $matches[3]
-    $mingwGccZipName = "winlibs-x86_64-posix-seh-gcc-$gccVer-mingw-w64ucrt-$mingwVer-$($relSuffix.Substring(5)).zip"
-    # WinLibs filename pattern uses "r<N>" not "ucrt-r<N>", strip the prefix.
-    $mingwGccZipName = "winlibs-x86_64-posix-seh-gcc-$gccVer-mingw-w64ucrt-$mingwVer-" + ($relSuffix -replace "^ucrt-","") + ".zip"
-  }
-  $mingwGccUrl = "https://github.com/brechtsanders/winlibs_mingw/releases/download/$mingwGccVersion/$mingwGccZipName"
-  $mingwGccExe = Join-Path $mingwGccDir "mingw64\bin\gcc.exe"
-  if ($Force -or -not (Test-Path $mingwGccExe)) {
-    $mingwGccArchive = Join-Path $tempDir ("mingw-" + [Guid]::NewGuid().ToString("N") + ".zip")
-    Download-File -Url $mingwGccUrl -OutFile $mingwGccArchive
-    $mingwGccSha = Get-RequiredSha256 -Versions $versions -Key "MINGW_GCC_SHA256_X86_64"
-    Assert-FileSha256 -Path $mingwGccArchive -Expected $mingwGccSha -Label $mingwGccZipName
-    Expand-Archive -Path $mingwGccArchive -DestinationPath $mingwGccDir -Force
-  }
-  if (-not (Test-Path $mingwGccExe)) {
-    throw "gcc.exe not found at $mingwGccExe after MinGW sync."
-  }
+  $mingwGccExe = Ensure-MinGwGcc -Versions $versions -InstallDir $mingwGccDir -Version $mingwGccVersion -TempDir $tempDir -Force:$Force
   $mingwBinDir = Split-Path -Parent $mingwGccExe
   # Drop direct .exe shims under $customToolsBinDir/bin so callers don't
   # need the mingw64/bin directory itself on PATH. We expose just the
