@@ -41,6 +41,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
+use crate::diagnostics::{is_valid_env_name, redacted_shell_env_assignment, shell_env_assignment};
 use crate::manager::DevcontainerManager;
 
 /// Default port for the REST access point inside the container.
@@ -88,7 +89,9 @@ pub struct BootstrapConfig {
     ///
     /// These are passed to the `ah webui` command via `--env` or the
     /// container's environment. Useful for setting `AH_LOG_LEVEL`,
-    /// database paths, etc.
+    /// database paths, etc. Variable names must be ASCII shell identifiers
+    /// (`[A-Za-z_][A-Za-z0-9_]*`) because bootstrap paths render them into
+    /// POSIX shell assignment/export syntax.
     pub env: HashMap<String, String>,
 }
 
@@ -121,8 +124,20 @@ impl BootstrapConfig {
                 self.startup_timeout
             );
         }
+        validate_env_var_names(&self.env)?;
         Ok(())
     }
+}
+
+fn validate_env_var_names(env: &HashMap<String, String>) -> Result<()> {
+    for name in env.keys() {
+        if !is_valid_env_name(name) {
+            bail!(
+                "bootstrap environment variable name {name:?} is not a valid POSIX name; expected [A-Za-z_][A-Za-z0-9_]*"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Result of a bootstrap attempt.
@@ -282,22 +297,16 @@ async fn start_access_point(
     port: u16,
     env: &HashMap<String, String>,
 ) -> Result<()> {
+    validate_env_var_names(env).context("invalid access point environment")?;
+
     // Build the command string. We use `nohup ... &` via `sh -c` to run
     // the access point as a background daemon inside the container.
-    let mut env_prefix = String::new();
-    for (key, value) in env {
-        // Use single-quote escaping for safety. Replace single quotes in
-        // values with the '\'' escape sequence.
-        let escaped_value = value.replace('\'', "'\\''");
-        env_prefix.push_str(&format!("{key}='{escaped_value}' "));
-    }
+    let StartupCommand {
+        cmd,
+        diagnostic_cmd,
+    } = build_startup_command(port, env)?;
 
-    let cmd = format!(
-        "nohup {env_prefix}ah webui --host 0.0.0.0 --port {port} \
-         > /tmp/ah-webui.log 2>&1 &"
-    );
-
-    debug!(cmd = %cmd, "starting REST access point in background");
+    debug!(cmd = %diagnostic_cmd, "starting REST access point in background");
 
     let output = manager
         .exec(&["sh", "-c", &cmd])
@@ -320,6 +329,39 @@ async fn start_access_point(
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     Ok(())
+}
+
+struct StartupCommand {
+    cmd: String,
+    diagnostic_cmd: String,
+}
+
+fn build_startup_command(port: u16, env: &HashMap<String, String>) -> Result<StartupCommand> {
+    let mut env_prefix = String::new();
+    let mut diagnostic_env_prefix = String::new();
+    for (key, value) in env {
+        if !is_valid_env_name(key) {
+            bail!("bootstrap environment variable name {key:?} is not a valid POSIX name");
+        }
+        env_prefix.push_str(&shell_env_assignment(key, value));
+        env_prefix.push(' ');
+        diagnostic_env_prefix.push_str(&redacted_shell_env_assignment(key, value));
+        diagnostic_env_prefix.push(' ');
+    }
+
+    let cmd = format!(
+        "nohup {env_prefix}ah webui --host 0.0.0.0 --port {port} \
+         > /tmp/ah-webui.log 2>&1 &"
+    );
+    let diagnostic_cmd = format!(
+        "nohup {diagnostic_env_prefix}ah webui --host 0.0.0.0 --port {port} \
+         > /tmp/ah-webui.log 2>&1 &"
+    );
+
+    Ok(StartupCommand {
+        cmd,
+        diagnostic_cmd,
+    })
 }
 
 /// Wait for the REST access point to become ready.
@@ -491,9 +533,16 @@ pub fn generate_entrypoint_script(config: &BootstrapConfig) -> String {
     // Build environment variable export lines.
     let mut env_exports = String::new();
     for (key, value) in &config.env {
-        // Shell-escape the value by replacing single quotes.
-        let escaped = value.replace('\'', "'\\''");
-        env_exports.push_str(&format!("export {key}='{escaped}'\n"));
+        if !is_valid_env_name(key) {
+            env_exports.push_str(
+                "echo 'ERROR: invalid environment variable name in Agent Harbor bootstrap config' >&2\nexit 2\n",
+            );
+            break;
+        }
+
+        env_exports.push_str("export ");
+        env_exports.push_str(&shell_env_assignment(key, value));
+        env_exports.push('\n');
     }
 
     format!(
@@ -604,6 +653,65 @@ mod tests {
         config.validate().expect("1-second timeout should be valid");
     }
 
+    /// Verify that invalid environment variable names are rejected before
+    /// they can be interpolated into shell bootstrap syntax.
+    #[test]
+    fn test_bootstrap_config_invalid_env_name_rejected() {
+        let mut env = HashMap::new();
+        env.insert(
+            "OPENAI_API_KEY; touch /tmp/pwned".to_string(),
+            "sk-proj-review-secret-1234567890".to_string(),
+        );
+
+        let config = BootstrapConfig {
+            env,
+            ..Default::default()
+        };
+        let err = config.validate().expect_err("invalid env key should fail validation");
+
+        assert!(
+            err.to_string().contains("valid POSIX name"),
+            "error should mention POSIX env-name validation: {err}"
+        );
+    }
+
+    /// Verify that the real startup command keeps the secret-bearing
+    /// environment while the diagnostic command redacts it.
+    #[test]
+    fn test_startup_command_diagnostics_redact_secret_env_values() {
+        let mut env = HashMap::new();
+        let openai_key = "sk-proj-review-secret-1234567890";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature";
+        env.insert("OPENAI_API_KEY".to_string(), openai_key.to_string());
+        env.insert("CUSTOM_VALUE".to_string(), jwt.to_string());
+        env.insert("AH_LOG_LEVEL".to_string(), "debug".to_string());
+
+        let command = build_startup_command(9080, &env).expect("startup command");
+
+        assert!(
+            command.cmd.contains(openai_key),
+            "real command must still carry the configured API key"
+        );
+        assert!(
+            command.cmd.contains(jwt),
+            "real command must still carry the configured token-shaped value"
+        );
+        assert!(
+            command.diagnostic_cmd.contains("OPENAI_API_KEY='[REDACTED]'"),
+            "diagnostic command should redact the API key"
+        );
+        assert!(
+            command.diagnostic_cmd.contains("CUSTOM_VALUE='[REDACTED]'"),
+            "diagnostic command should redact token-shaped values even under generic keys"
+        );
+        assert!(
+            command.diagnostic_cmd.contains("AH_LOG_LEVEL='debug'"),
+            "diagnostic command may retain benign env values"
+        );
+        assert!(!command.diagnostic_cmd.contains(openai_key));
+        assert!(!command.diagnostic_cmd.contains(jwt));
+    }
+
     /// Verify that the generated entrypoint script contains the expected
     /// command and is syntactically valid POSIX shell.
     #[test]
@@ -698,6 +806,68 @@ mod tests {
         );
     }
 
+    /// Regression guard for the shell boundary in the generated entrypoint.
+    /// Environment variable names are interpolated as shell assignment/export
+    /// identifiers, so a malicious name must never be accepted as syntax.
+    #[test]
+    fn test_bootstrap_config_rejects_shell_metacharacter_env_key() {
+        let mut env = HashMap::new();
+        env.insert(
+            "BAD; touch /tmp/ah-devcontainer-env-pwned; #".to_string(),
+            "value".to_string(),
+        );
+
+        let config = BootstrapConfig {
+            env,
+            ..Default::default()
+        };
+
+        let err = config
+            .validate()
+            .expect_err("invalid env keys must be rejected before shell rendering");
+        assert!(
+            err.to_string().contains("environment variable name"),
+            "error should name the rejected env key boundary: {err}"
+        );
+    }
+
+    /// Verify direct entrypoint generation fails closed for invalid env names.
+    #[test]
+    fn test_generate_entrypoint_script_invalid_env_key_fails_closed() {
+        let mut env = HashMap::new();
+        let secret = "sk-proj-review-secret-1234567890";
+        env.insert(
+            "BAD; touch /tmp/ah-devcontainer-env-pwned; #".to_string(),
+            secret.to_string(),
+        );
+
+        let config = BootstrapConfig {
+            env,
+            ..Default::default()
+        };
+        let script = generate_entrypoint_script(&config);
+
+        assert!(
+            script.contains("invalid environment variable name"),
+            "script should fail closed with a clear bootstrap error"
+        );
+        assert!(
+            script.contains("exit 2"),
+            "script should stop before the access point command"
+        );
+        assert!(
+            !script.contains("export BAD;"),
+            "invalid env names must not be rendered as shell export syntax"
+        );
+        assert!(
+            !script.contains("touch /tmp/ah-devcontainer-env-pwned"),
+            "attacker-controlled shell payload must not be copied into the script"
+        );
+        assert!(
+            !script.contains(secret),
+            "secret env values attached to invalid keys must not be copied into diagnostics"
+        );
+    }
     /// Verify the BootstrapResult struct fields are accessible.
     #[test]
     fn test_bootstrap_result_construction() {

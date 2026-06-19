@@ -234,27 +234,43 @@ pub fn socket_dir() -> std::path::PathBuf {
         std::path::PathBuf::from("/tmp").join("ah")
     };
 
-    // Create directory with proper permissions if it doesn't exist
-    if !base_dir.exists() {
-        if let Err(e) = std::fs::create_dir_all(&base_dir) {
-            tracing::warn!(
-                "Failed to create socket directory {}: {}",
-                base_dir.display(),
-                e
-            );
-        } else {
-            #[cfg(unix)]
-            if let Ok(metadata) = std::fs::metadata(&base_dir) {
-                use std::os::unix::fs::PermissionsExt;
-                // Set permissions to 0700 (owner read/write/execute only).
-                let mut perms = metadata.permissions();
-                perms.set_mode(0o700);
-                let _ = std::fs::set_permissions(&base_dir, perms);
-            }
-        }
-    }
+    ensure_socket_dir(&base_dir);
 
     base_dir
+}
+
+fn ensure_socket_dir(base_dir: &std::path::Path) {
+    if let Err(e) = std::fs::create_dir_all(base_dir) {
+        tracing::warn!(
+            "Failed to create socket directory {}: {}",
+            base_dir.display(),
+            e
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    if let Err(e) = set_owner_only_socket_dir_permissions(base_dir) {
+        tracing::warn!(
+            "Failed to secure socket directory {}: {}",
+            base_dir.display(),
+            e
+        );
+    }
+}
+
+#[cfg(unix)]
+fn set_owner_only_socket_dir_permissions(base_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(base_dir)?;
+    let mut perms = metadata.permissions();
+    let current_mode = perms.mode() & 0o777;
+    if current_mode != 0o700 {
+        perms.set_mode(0o700);
+        std::fs::set_permissions(base_dir, perms)?;
+    }
+    Ok(())
 }
 
 /// Path for the shared task manager socket used by recorder ↔ task manager IPC
@@ -275,10 +291,10 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::{LazyLock, Mutex};
 
-    #[cfg(windows)]
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
@@ -410,6 +426,34 @@ mod tests {
         passthrough_pong.write_to(&mut a).await.expect("write passthrough pong");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read passthrough pong");
         assert_eq!(decoded, passthrough_pong);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_dir_tightens_existing_directory_permissions() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let prior = std::env::var_os("AH_SOCKET_DIR");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket_base = tmp.path().join("preexisting-socket-dir");
+        std::fs::create_dir(&socket_base).expect("create socket dir");
+        std::fs::set_permissions(&socket_base, std::fs::Permissions::from_mode(0o777))
+            .expect("make socket dir insecure");
+
+        std::env::set_var("AH_SOCKET_DIR", &socket_base);
+        let resolved = socket_dir();
+
+        match prior {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+
+        assert_eq!(resolved, socket_base);
+        let mode =
+            std::fs::metadata(&resolved).expect("socket dir metadata").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "existing socket directory must be owner-only, got {mode:o}"
+        );
     }
 
     #[cfg(windows)]

@@ -115,6 +115,10 @@ pub fn build_devcontainer_image(
     output_image_tag: &str,
     opts: &DockerBuildOptions,
 ) -> Result<DockerBuildOutcome, DockerBuildError> {
+    recipe.validate().map_err(|err| DockerBuildError::InvalidRecipe {
+        message: err.to_string(),
+    })?;
+
     if recipe.base.kind != BaseKind::Devcontainer {
         return Err(DockerBuildError::WrongBaseKind);
     }
@@ -877,6 +881,13 @@ fn copy_dir_recursive_deref_symlinks(src: &Path, dst: &Path) -> std::io::Result<
 /// Errors raised by the devcontainer dispatch path.
 #[derive(thiserror::Error, Debug)]
 pub enum DockerBuildError {
+    /// The recipe failed schema validation.
+    #[error("invalid recipe: {message}")]
+    InvalidRecipe {
+        /// Validation error text.
+        message: String,
+    },
+
     /// `build_devcontainer_image` was called against a recipe whose
     /// `base.kind` is not [`BaseKind::Devcontainer`].
     #[error("recipe is not a devcontainer recipe (base.kind != \"devcontainer\")")]
@@ -1070,6 +1081,60 @@ tags = ["latest"]
         assert!(ctx.path().join("Dockerfile").is_file());
         assert!(ctx.path().join("stages").join("install-curl.sh").is_file());
         assert!(outcome.dockerfile.contains("FROM debian:12-slim"));
+    }
+
+    #[test]
+    fn render_only_mode_blocks_traversal_script_before_copying_outside_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recipe");
+        let context_parent = tmp.path().join("contexts");
+        let context_dir = context_parent.join("ctx");
+        std::fs::create_dir_all(&root).unwrap();
+        write_file(
+            &tmp.path().join("outside-secret.sh"),
+            "#!/bin/sh\necho leaked-host-file\n",
+        );
+
+        let malicious = r#"
+[recipe]
+name = "demo-dc"
+description = "demo"
+output_image_pattern = "demo-dc"
+
+[base]
+kind = "devcontainer"
+image = "debian:12-slim"
+family = "linux-debian-12"
+
+[[stage]]
+name = "steal"
+script = "../outside-secret.sh"
+user = "root"
+
+[output]
+tags = ["latest"]
+"#;
+
+        if let Ok(recipe) = Recipe::from_str(malicious) {
+            let _ = build_devcontainer_image(
+                &recipe,
+                &root,
+                "demo-dc:latest",
+                &DockerBuildOptions {
+                    build_context_dir: Some(context_dir),
+                    render_only: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert!(
+            !context_parent.join("outside-secret.sh").exists(),
+            "stage.script traversal must not copy host files outside the generated Docker context"
+        );
+        let err = Recipe::from_str(malicious)
+            .expect_err("stage.script traversal should be rejected at the recipe boundary");
+        assert!(format!("{err}").contains("script"), "got: {err}");
     }
 
     #[test]
