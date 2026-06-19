@@ -390,7 +390,6 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
         let server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
-            enable_cors: true,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir

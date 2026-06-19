@@ -355,6 +355,55 @@ async fn daemon_serves_health_endpoint() {
     let _ = std::fs::remove_file(&env.webui_pid_file);
 }
 
+/// Browser-origin requests from arbitrary websites must not receive CORS
+/// authorization for the unauthenticated local daemon API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn local_daemon_rest_does_not_grant_wildcard_cors_to_untrusted_origins() -> Result<()> {
+    let env = TestEnv::new();
+    let args = env.serve_args_with_rest(60);
+
+    let handle = tokio::spawn(args.run());
+
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("PID file with REST endpoint should appear")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+
+    let url = format!("http://{}:{}/api/v1/sessions", rest.host, rest.port);
+    let response = reqwest::Client::new()
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("Origin", "https://attacker.example")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .with_context(|| format!("send hostile-origin CORS preflight to {url}"))?;
+
+    let allow_origin = response
+        .headers()
+        .get("access-control-allow-origin")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = response.text().await.context("read preflight response body")?;
+    assert!(
+        allow_origin.as_deref() != Some("*")
+            && allow_origin.as_deref() != Some("https://attacker.example"),
+        "local daemon must not authorize arbitrary browser origins; allow_origin={allow_origin:?}, body={body:?}"
+    );
+    assert!(
+        !body.contains("items"),
+        "CORS preflight denial must not expose session payloads: {body}"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&env.pid_file);
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+    Ok(())
+}
+
 /// Regression for live review observability: REST-enabled daemons must not
 /// remove `server.pid` just because the UDS accept loop is idle. Session CLI
 /// discovery talks to REST and may be the only observer traffic while review
@@ -736,8 +785,11 @@ async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Resul
         .output()
         .context("run ah webui with unauthenticated non-loopback daemon bind")?;
 
+    terminate_daemon_from_pid_file(&env.pid_file).await;
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+
     if output.status.success() {
-        terminate_daemon_from_pid_file(&env.pid_file).await;
         bail!(
             "ah webui unexpectedly started unauthenticated non-loopback REST; stdout={}; stderr={}; log={}",
             String::from_utf8_lossy(&output.stdout),
@@ -745,9 +797,20 @@ async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Resul
             log_file_ref(&log_file)
         );
     }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("http://0.0.0.0:"),
+        "rejected non-loopback bind must not publish a capability-bearing WebUI URL: {stdout}"
+    );
     assert!(
         !env.pid_file.exists(),
         "rejected non-loopback startup must not publish daemon.pid"
+    );
+    assert!(
+        wait_for_pid_file_with_rest(&env.pid_file, Duration::from_millis(200))
+            .await
+            .is_none(),
+        "rejected non-loopback bind must not leave a REST endpoint in daemon.pid"
     );
     Ok(())
 }
