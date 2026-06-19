@@ -295,12 +295,6 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
         let cp = choose_carrier(Platform::Hetzner, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
         let user_data = match &cp.carrier {
@@ -331,15 +325,26 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
         } else {
             "cpx21"
         };
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease tag
+        // map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) onto
+        // the Hetzner server `labels` alongside the built-in `ah-vm-id`.
+        // Hetzner label values accept `[A-Za-z0-9_.-]` (<=63 chars), which
+        // comfortably covers the `ah-lease-id`/`ah-owner` keys and the
+        // deployment/lease id values, so they are stored verbatim. The
+        // reconciler matches a discovered server back to its lease via a
+        // label-selector `list` on these labels.
+        let mut labels = serde_json::Map::new();
+        labels.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in tags {
+            labels.insert(k.clone(), json!(v));
+        }
         let body = json!({
             "name": name,
             "server_type": server_type,
             "location": self.location,
             "image": opts.image,
             "user_data": user_data,
-            "labels": {
-                "ah-vm-id": bootstrap.vm_id.clone(),
-            },
+            "labels": serde_json::Value::Object(labels),
         });
         let url = format!("{}/servers", self.endpoint);
         let resp = self
@@ -492,6 +497,47 @@ mod tests {
         assert_eq!(body["image"], "ubuntu-24.04");
         let user_data = body["user_data"].as_str().unwrap();
         assert!(user_data.starts_with("#cloud-config"), "got: {user_data}");
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped onto the Hetzner server `labels` so the reconciler can match
+    /// the created server back to its lease by a label-selector `list`.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/servers", |_| {
+            CannedResponse::ok_json(serde_json::json!({"server": {"id": 12345}}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "ubuntu-24.04",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        let labels = body["labels"].as_object().expect("labels object");
+        assert_eq!(
+            labels.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id label; got: {body}"
+        );
+        assert_eq!(
+            labels.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy-xyz"),
+            "I2: ah-owner label; got: {body}"
+        );
     }
 
     #[test]

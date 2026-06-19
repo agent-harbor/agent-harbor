@@ -252,12 +252,6 @@ impl CloudOrchestrator for OciComputeOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
         let cp = choose_carrier(Platform::Oci, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
         let user_data_b64 = match &cp.carrier {
@@ -288,6 +282,18 @@ impl CloudOrchestrator for OciComputeOrchestrator {
         } else {
             "VM.Standard.E2.1.Micro"
         };
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease tag
+        // map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) onto
+        // the instance `freeformTags` alongside the built-in `ah-vm-id`. OCI
+        // freeform tag keys/values are arbitrary unicode strings (key <=100,
+        // value <=256 chars), so they are stored verbatim; the reconciler
+        // matches a discovered instance back to its lease via a freeform-tag
+        // filtered `ListInstances`.
+        let mut freeform = serde_json::Map::new();
+        freeform.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in tags {
+            freeform.insert(k.clone(), json!(v));
+        }
         let body = json!({
             "displayName": name,
             "compartmentId": self.compartment_ocid,
@@ -300,9 +306,7 @@ impl CloudOrchestrator for OciComputeOrchestrator {
                 "user_data": user_data_b64,
                 "ah_vm_id": bootstrap.vm_id.clone(),
             },
-            "freeformTags": {
-                "ah-vm-id": bootstrap.vm_id.clone(),
-            },
+            "freeformTags": serde_json::Value::Object(freeform),
         });
         let url = format!("{}/instances", self.endpoint);
         let resp = self
@@ -386,6 +390,47 @@ mod tests {
         let decoded = ah_cloud_bootstrap::base64_decode(user_data).unwrap();
         let yaml = String::from_utf8(decoded).unwrap();
         assert!(yaml.starts_with("#cloud-config"));
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped onto the OCI instance `freeformTags` so the reconciler can match
+    /// the created instance back to its lease via a freeform-tag filter.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/instances", |_| {
+            CannedResponse::ok_json(serde_json::json!({"id": "ocid1.instance.oc1..tagged"}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "ocid1.image.oc1..img",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        let ff = body["freeformTags"].as_object().expect("freeformTags object");
+        assert_eq!(
+            ff.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id freeform tag; got: {body}"
+        );
+        assert_eq!(
+            ff.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy-xyz"),
+            "I2: ah-owner freeform tag; got: {body}"
+        );
     }
 
     #[test]

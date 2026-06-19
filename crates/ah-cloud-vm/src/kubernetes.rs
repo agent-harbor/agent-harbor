@@ -37,6 +37,33 @@ use serde_json::json;
 use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 
+/// Sanitize a string for use as a Kubernetes label VALUE.
+///
+/// Label values must be empty or match `[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?`
+/// and be at most 63 characters. We replace every disallowed character with
+/// `_`, clamp to 63 chars, and trim leading/trailing non-alphanumerics so the
+/// result is always a valid selector value. The transform is deterministic so
+/// the reconciler can reproduce it when issuing a label-selector `list`; the
+/// unsanitized value is preserved verbatim in the pod annotation for exact
+/// matching.
+fn sanitize_k8s_label_value(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.len() > 63 {
+        out.truncate(63);
+    }
+    let trimmed = out.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    trimmed.to_string()
+}
+
 /// Configuration for the Kubernetes orchestrator.
 #[derive(Debug, Clone)]
 pub struct KubernetesConfig {
@@ -247,12 +274,25 @@ impl CloudOrchestrator for KubernetesOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
+        // I2 (Durable-Execution-State-and-HA §2): build the durable-lease tag
+        // surface from `tags` (`ah-lease-id` + `ah-owner`, from
+        // `ah_local_db::lease_tags`). Kubernetes label VALUES are restricted to
+        // `[A-Za-z0-9._-]`, <=63 chars, and must start/end alphanumeric, which
+        // would mangle arbitrary deployment/lease ids. We therefore stamp BOTH:
+        //   * pod `metadata.labels` carry a SANITIZED copy so the reconciler's
+        //     tagged `list` can use a label selector (e.g.
+        //     `ah-lease-id=<sanitized>`) for server-side filtering.
+        //   * pod `metadata.annotations` carry the RAW verbatim value (which
+        //     allows arbitrary strings) under `ah.dev/<key>` so the reconciler
+        //     can recover the exact lease/owner id. The annotation is the
+        //     authoritative copy for matching.
+        let mut lease_labels = serde_json::Map::new();
+        let mut lease_annotations = serde_json::Map::new();
+        for (k, v) in tags {
+            lease_labels.insert(k.clone(), json!(sanitize_k8s_label_value(v)));
+            lease_annotations.insert(format!("ah.dev/{k}"), json!(v));
+        }
+
         // 1. Render the BI1 K8s Secret carrier.
         let ctx = RenderContext {
             k8s_namespace: Some(self.config.namespace.clone()),
@@ -311,13 +351,19 @@ impl CloudOrchestrator for KubernetesOrchestrator {
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("ah-vm-{}", uuid::Uuid::new_v4()));
         let image = opts.image.strip_prefix("docker://").unwrap_or(opts.image).to_string();
+        let mut pod_labels = serde_json::Map::new();
+        pod_labels.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in &lease_labels {
+            pod_labels.insert(k.clone(), v.clone());
+        }
         let pod_body = json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {
                 "name": pod_name,
                 "namespace": self.config.namespace,
-                "labels": {"ah-vm-id": bootstrap.vm_id.clone()},
+                "labels": serde_json::Value::Object(pod_labels),
+                "annotations": serde_json::Value::Object(lease_annotations.clone()),
             },
             "spec": {
                 "restartPolicy": "Never",
@@ -466,6 +512,73 @@ mod tests {
                 Some("Bearer TESTTOKEN")
             );
         }
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped onto the Pod — sanitized into `metadata.labels` (for a tagged
+    /// label-selector `list`) and verbatim into `metadata.annotations` under
+    /// `ah.dev/<key>` (for exact matching). Uses a value that is not
+    /// label-safe to prove the sanitizer fires while the annotation stays raw.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/api/v1/namespaces/ah-test/secrets", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "metadata": {"name": "ah-bootstrap-x", "namespace": "ah-test"},
+            }))
+        });
+        server.route(Method::Post, "/api/v1/namespaces/ah-test/pods", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "metadata": {"name": "tagged", "uid": "uid-1"},
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "ghcr.io/agent-harbor/cloud-vm-base-x86_64:stable",
+            cpus: Some(2),
+            memory_mb: Some(1024),
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        // A value that is not a valid label value (`:` and trailing `=`).
+        tags.insert("ah-owner".to_string(), "deploy:xyz=".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let captured = server.captured();
+        let pod_body: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
+        assert_eq!(pod_body["kind"], "Pod");
+
+        // Labels: sanitized copy.
+        let labels = pod_body["metadata"]["labels"].as_object().expect("labels");
+        assert_eq!(
+            labels.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id label; got: {pod_body}"
+        );
+        assert_eq!(
+            labels.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy_xyz"),
+            "I2: ah-owner label must be sanitized; got: {pod_body}"
+        );
+
+        // Annotations: raw verbatim copy for exact matching.
+        let ann = pod_body["metadata"]["annotations"].as_object().expect("annotations");
+        assert_eq!(
+            ann.get("ah.dev/ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id annotation; got: {pod_body}"
+        );
+        assert_eq!(
+            ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()),
+            Some("deploy:xyz="),
+            "I2: ah-owner annotation must keep the raw value; got: {pod_body}"
+        );
     }
 
     #[test]

@@ -109,12 +109,24 @@
       (safe default no-ops for non-cloud launchers) that the REST handler
       invokes after enrollment and after the agent run, so the lease lifecycle
       tail runs on the production path. `CloudOrchestrator::create_vm_with_bootstrap`
-      gained a `tags: &BTreeMap<String,String>` argument; the AWS adapter
-      (RunInstances `TagSpecifications`) and DigitalOcean adapter (droplet tags)
-      stamp it onto the resource. Remaining cloud adapters accept the argument
-      and carry a `TODO(M2-tags)` to stamp it onto their native tag surface.
+      gained a `tags: &BTreeMap<String,String>` argument, and EVERY cloud adapter
+      stamps the lease+owner tags onto its provider-native tag/label/metadata
+      surface (I2): AWS (RunInstances `TagSpecifications`), DigitalOcean (droplet
+      `key:value` tags), Azure (VM `tags`), GCP (instance `labels`, sanitized to
+      the `[a-z0-9_-]` charset, plus verbatim `metadata` for exact reconciler
+      matching), Hetzner (server `labels`), Kubernetes (pod `metadata.labels`,
+      sanitized, plus raw `ah.dev/<key>` annotations), KubeVirt (VirtualMachine
+      `metadata.labels`/annotations, mirrored onto the VMI template), Nomad (job
+      `Meta`), OCI (instance `freeformTags`), and OpenStack (server `metadata`).
+      OVH is the single documented exception: its Public Cloud instance-create
+      endpoint exposes no tag/label/metadata field (ovh/public-cloud-roadmap#266,
+      still "Planned" as of 2026), so the lease identity rides in-band in the
+      bootstrap `userData` and OVH orphan reconciliation falls back to the
+      server-recorded instance id rather than tag matching. No `TODO(M2-tags)`
+      markers remain.
       (`crates/ah-cli/src/agent/cloud_vm_session_launcher.rs`,
       `crates/ah-cloud-vm/src/lib.rs`, `crates/ah-cloud-vm/src/aws.rs`,
+      `crates/ah-cloud-vm/src/{azure,gcp,hetzner,kubernetes,kubevirt,nomad,oci,openstack,ovh}.rs`,
       `crates/ah-rest-server/src/handlers/vm_sessions.rs`.)
     - [X] `RoutingVmSessionLauncher` routes cloud orchestrator ids
       (aws-ec2/gcp-compute/azure-vm/oci-compute/hetzner-cloud/digitalocean/
@@ -148,6 +160,46 @@
       description: AWS proof — the lease+owner tags reach the EC2 RunInstances TagSpecifications on the wire (I2).
       status: passing
       impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/tests/aws_integration.rs
+    - test_name: azure::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: Azure proof — the lease+owner tags reach the VM `tags` map in the create-VM PUT body (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/azure.rs
+    - test_name: gcp::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: GCP proof — the lease+owner tags reach the instance `labels` (sanitized to GCP charset) and verbatim `metadata` items in the create body (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/gcp.rs
+    - test_name: hetzner::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: Hetzner proof — the lease+owner tags reach the server `labels` in the create body (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/hetzner.rs
+    - test_name: kubernetes::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: kube-pod proof — the lease+owner tags reach the pod `metadata.labels` (sanitized) and raw `ah.dev/<key>` annotations (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/kubernetes.rs
+    - test_name: kubevirt::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: KubeVirt proof — the lease+owner tags reach the VirtualMachine `metadata.labels`/annotations and the VMI template metadata (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/kubevirt.rs
+    - test_name: nomad::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: Nomad proof — the lease+owner tags reach the job `Meta` map in the register-job body (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/nomad.rs
+    - test_name: oci::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: OCI proof — the lease+owner tags reach the instance `freeformTags` in the launch body (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/oci.rs
+    - test_name: openstack::tests::create_vm_with_bootstrap_stamps_lease_and_owner_tags
+      description: OpenStack proof — the lease+owner tags reach the Nova server `metadata` in the create body (I2).
+      status: passing
+      impl: create_vm_with_bootstrap_stamps_lease_and_owner_tags in crates/ah-cloud-vm/src/openstack.rs
+    - test_name: ovh::tests::create_vm_with_bootstrap_ovh_has_no_tag_surface
+      description: OVH documented exception — the create body carries no tags/labels/metadata field (OVH has no tag surface; ovh/public-cloud-roadmap#266); lease identity rides in-band in userData.
+      status: passing
+      impl: create_vm_with_bootstrap_ovh_has_no_tag_surface in crates/ah-cloud-vm/src/ovh.rs
+    - test_name: teardown_with_no_vm_id_flips_desired_terminated
+      description: tearing down a lease with no recorded vm_id still flips desired=terminated (records intent for the reconciler) without a substrate delete and without marking the lease terminal.
+      status: passing
+      impl: teardown_with_no_vm_id_flips_desired_terminated in crates/ah-cli/tests/cloud_vm_session_launcher_m2.rs
     - test_name: handler_path_drives_lease_creating_to_terminated
       description: the production handler/session-driver path (launch → on_enrolled → teardown via the installed RoutingVmSessionLauncher) progresses the lease creating → running → desired_terminated → terminated and deletes + confirms the resource gone (I3).
       status: passing

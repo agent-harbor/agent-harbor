@@ -381,12 +381,6 @@ impl CloudOrchestrator for OpenStackOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
         let cp = choose_carrier(Platform::OpenStack, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
         let user_data_b64 = match &cp.carrier {
@@ -419,6 +413,18 @@ impl CloudOrchestrator for OpenStackOrchestrator {
         };
 
         let token = self.ensure_token()?;
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease tag
+        // map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) into
+        // the server `metadata` alongside the built-in `ah-vm-id`. OpenStack
+        // Nova server metadata is a string->string map (values <=255 chars,
+        // arbitrary content), so keys/values are stored verbatim; the
+        // reconciler matches a discovered server back to its lease via the
+        // metadata `ah-lease-id`/`ah-owner` entries.
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in tags {
+            metadata.insert(k.clone(), json!(v));
+        }
         let body = json!({
             "server": {
                 "name": name,
@@ -426,9 +432,7 @@ impl CloudOrchestrator for OpenStackOrchestrator {
                 "flavorRef": flavor,
                 "user_data": user_data_b64,
                 "config_drive": true,
-                "metadata": {
-                    "ah-vm-id": bootstrap.vm_id.clone(),
-                },
+                "metadata": serde_json::Value::Object(metadata),
             }
         });
         let url = format!("{}/servers", token.nova_endpoint);
@@ -523,6 +527,47 @@ mod tests {
         assert_eq!(
             captured[0].headers.get("x-auth-token").map(String::as_str),
             Some("TESTTOKEN")
+        );
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped into the Nova server `metadata` so the reconciler can match the
+    /// created server back to its lease via metadata.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/servers", |_| {
+            CannedResponse::ok_json(serde_json::json!({"server": {"id": "uuid-tagged"}}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "img-1",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        let meta = body["server"]["metadata"].as_object().expect("metadata object");
+        assert_eq!(
+            meta.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id metadata; got: {body}"
+        );
+        assert_eq!(
+            meta.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy-xyz"),
+            "I2: ah-owner metadata; got: {body}"
         );
     }
 

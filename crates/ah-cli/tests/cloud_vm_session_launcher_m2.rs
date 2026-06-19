@@ -19,7 +19,7 @@ use ah_cli::agent::cloud_vm_session_launcher::{CloudVmSessionLauncher, LeaseIden
 use ah_cli::agent::devcontainer_session_launcher::RoutingVmSessionLauncher;
 use ah_cloud_bootstrap::BootstrapPayload;
 use ah_cloud_vm::CloudOrchestrator;
-use ah_local_db::{AnyPool, Database, LeaseState, LeaseStore};
+use ah_local_db::{AnyPool, Database, IntendParams, LeaseKind, LeaseState, LeaseStore};
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -484,6 +484,72 @@ async fn handler_path_drives_lease_creating_to_terminated() {
     assert!(
         !mock.list_vms().unwrap().iter().any(|v| v.id == vm_id),
         "resource is gone after teardown"
+    );
+}
+
+/// M2 / I2: tearing down a lease that has NO recorded `vm_id` (create was
+/// intended but never returned/persisted an id) must still flip the goal to
+/// `terminated`, so the durable record reflects the teardown intent and the
+/// reconciler can resolve + clean up any orphaned resource by its
+/// `ah-lease-id`/`ah-owner` tags. It must NOT attempt a substrate `delete_vm`
+/// (there is no id to delete) and must NOT mark the lease terminal (only the
+/// I3 delete+confirm path may do that).
+#[tokio::test]
+async fn teardown_with_no_vm_id_flips_desired_terminated() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "no-vmid-jti";
+    let lease_id = format!("lease-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+
+    // Intend a `creating` lease directly (NO create call → no vm_id), mirroring
+    // a crash between intend() and create returning an id.
+    let store = LeaseStore::new(&pool);
+    let id = identity();
+    store
+        .intend(&IntendParams {
+            lease_id: lease_id.clone(),
+            tenant_id: id.tenant_id.clone(),
+            team_id: id.team_id.clone(),
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            session_id: Some("no-vmid-session".to_string()),
+            session_group_id: None,
+            shard_id: None,
+            region: id.region.clone(),
+            attributes: None,
+        })
+        .await
+        .expect("intend lease without vm_id");
+
+    let lease = store.get(&lease_id).await.unwrap().expect("lease exists");
+    assert!(lease.vm_id.is_none(), "precondition: lease has no recorded vm_id");
+    assert_ne!(lease.desired.as_str(), "terminated", "precondition: goal not yet terminated");
+
+    // Trait-level teardown (the handler path) on a lease with no vm_id.
+    cloud.teardown(&spec("aws-ec2", jti)).await.expect("teardown no-vm_id");
+
+    // The goal flipped to terminated…
+    let lease = store.get(&lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        lease.desired.as_str(),
+        "terminated",
+        "teardown must flip desired=terminated even with no vm_id (records intent for reconciler)"
+    );
+    // …but the lease is NOT terminal (no delete+confirm happened)…
+    assert_ne!(
+        lease.state,
+        LeaseState::Terminated,
+        "lease must not be marked terminal without an I3 delete+confirm"
+    );
+    // …and no substrate delete was attempted (there was no id to delete).
+    assert!(
+        !mock.calls().iter().any(|c| c == "delete_vm"),
+        "no delete_vm should run when there is no vm_id; calls: {:?}",
+        mock.calls()
     );
 }
 

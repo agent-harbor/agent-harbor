@@ -235,12 +235,6 @@ impl CloudOrchestrator for NomadOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
         // For the docker / raw_exec drivers, ship the BI1 SharedFolder
         // carrier — but since Nomad doesn't have a shared-folder
         // primitive at the API level, we encode the payload directly
@@ -300,12 +294,25 @@ impl CloudOrchestrator for NomadOrchestrator {
             })
         };
 
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease tag
+        // map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) into
+        // the job's `Meta` map alongside the built-in `ah-vm-id`. Nomad `Meta`
+        // is a free-form string->string map with no charset restriction, so the
+        // keys and values are stored verbatim; the reconciler matches a
+        // discovered job back to its lease via `Job.Meta["ah-lease-id"]` and
+        // enumerates the deployment's jobs via `ah-owner`.
+        let mut meta = serde_json::Map::new();
+        meta.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in tags {
+            meta.insert(k.clone(), json!(v));
+        }
         let job_body = json!({
             "Job": {
                 "ID": name,
                 "Name": name,
                 "Type": "service",
                 "Datacenters": [self.config.datacenter.clone()],
+                "Meta": serde_json::Value::Object(meta),
                 "TaskGroups": [{
                     "Name": "ah",
                     "Count": 1,
@@ -424,6 +431,47 @@ mod tests {
         let decoded = ah_cloud_bootstrap::base64_decode(b64).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
         assert_eq!(json["schema_version"], 1);
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped into the Nomad job's `Meta` map so the reconciler can match the
+    /// created job back to its lease via `Job.Meta`.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/v1/jobs", |_| {
+            CannedResponse::ok_json(serde_json::json!({"EvalID": "eval-1"}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "ghcr.io/agent-harbor/cloud-vm-base-x86_64:stable",
+            cpus: Some(2),
+            memory_mb: Some(2048),
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        let meta = body["Job"]["Meta"].as_object().expect("Job.Meta object");
+        assert_eq!(
+            meta.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id must be in Job.Meta; got: {body}"
+        );
+        assert_eq!(
+            meta.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy-xyz"),
+            "I2: ah-owner must be in Job.Meta; got: {body}"
+        );
     }
 
     #[test]

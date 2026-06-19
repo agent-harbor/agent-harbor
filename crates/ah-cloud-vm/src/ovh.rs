@@ -234,11 +234,26 @@ impl CloudOrchestrator for OvhCloudOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
+        // I2 (Durable-Execution-State-and-HA §2) — OVH EXCEPTION, documented.
+        //
+        // OVH Public Cloud's instance-create endpoint
+        // (`POST /cloud/project/{serviceName}/instance`) has NO tag, label, or
+        // metadata field in its request body — the documented schema is limited
+        // to `name`, `region`, `flavorId`, `imageId`, `monthlyBilling`,
+        // `sshKeyId`, `userData`, `networks`, and `groupId`. OVH does not expose
+        // the OpenStack Nova `metadata` map through this façade, and there is no
+        // listable instance-tag surface to filter on. The long-standing feature
+        // request (ovh/public-cloud-roadmap#266, filed 2022) to "attach
+        // tag(s)/label(s) to compute instances via API" is still only "Planned"
+        // as of 2026, so there is genuinely no provider-native surface to stamp
+        // `ah-lease-id`/`ah-owner` onto in a way the reconciler could later
+        // enumerate. This is the single allowed I2 exception.
+        //
+        // The lease/owner identity is still carried in-band via the bootstrap
+        // payload's `userData` (so the booted guest self-identifies its lease
+        // to the AH server), but it is NOT discoverable by an API-side tag
+        // `list`; OVH orphan reconciliation must therefore fall back to the
+        // server-recorded instance id rather than tag matching.
         let _ = tags;
         let cp = choose_carrier(Platform::Ovh, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
@@ -368,5 +383,50 @@ mod tests {
         let decoded = ah_cloud_bootstrap::base64_decode(user_data).unwrap();
         let yaml = String::from_utf8(decoded).unwrap();
         assert!(yaml.starts_with("#cloud-config"));
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2 — OVH documented EXCEPTION.
+    ///
+    /// OVH Public Cloud's `POST /cloud/project/{serviceName}/instance` endpoint
+    /// has no tag/label/metadata field (ovh/public-cloud-roadmap#266 — still
+    /// "Planned" as of 2026), so the lease+owner identity cannot be stamped
+    /// onto a listable provider-native surface. This test pins that contract:
+    /// the create body carries NO `tags`/`metadata`/`labels` field even when a
+    /// tag map is supplied, and the lease identity is instead carried in-band
+    /// in the bootstrap `userData`. If OVH ever ships instance tags, this test
+    /// should be replaced by a positive tag-on-the-wire assertion like the
+    /// other adapters.
+    #[test]
+    fn create_vm_with_bootstrap_ovh_has_no_tag_surface() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/cloud/project/project-test/instance", |_| {
+            CannedResponse::ok_json(serde_json::json!({"id": "ovh-tagged"}))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "ovh-img-1",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&server.captured()[0].body).unwrap();
+        // No tag-bearing field exists on the OVH create surface.
+        assert!(body.get("tags").is_none(), "OVH create has no tags field; got: {body}");
+        assert!(body.get("labels").is_none(), "OVH create has no labels field; got: {body}");
+        assert!(
+            body.get("metadata").is_none(),
+            "OVH create has no metadata field; got: {body}"
+        );
     }
 }

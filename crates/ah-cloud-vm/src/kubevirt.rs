@@ -61,6 +61,31 @@ use serde_json::json;
 use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 
+/// Sanitize a string for use as a Kubernetes label VALUE.
+///
+/// Label values must be empty or match `[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?`
+/// and be at most 63 characters. We replace every disallowed character with
+/// `_`, clamp to 63 chars, and trim leading/trailing non-alphanumerics. The
+/// transform is deterministic so the reconciler can reproduce it for a
+/// label-selector `list`; the unsanitized value is preserved verbatim in the
+/// resource annotation for exact matching.
+fn sanitize_k8s_label_value(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.len() > 63 {
+        out.truncate(63);
+    }
+    out.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()
+}
+
 /// SC29 (AF 2.2): how the orchestrator materializes a guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KubeVirtCreateMode {
@@ -353,12 +378,24 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
+        // I2 (Durable-Execution-State-and-HA §2): build the durable-lease tag
+        // surface from `tags` (`ah-lease-id` + `ah-owner`, from
+        // `ah_local_db::lease_tags`). KubeVirt VirtualMachine `metadata.labels`
+        // are Kubernetes labels, whose VALUES are restricted to `[A-Za-z0-9._-]`
+        // (<=63 chars, alphanumeric ends), so arbitrary deployment/lease ids
+        // would be mangled. We stamp BOTH:
+        //   * `metadata.labels` carry a SANITIZED copy so the reconciler's
+        //     tagged `list` can use a label selector for server-side filtering.
+        //   * `metadata.annotations` carry the RAW verbatim value under
+        //     `ah.dev/<key>` for exact matching (annotations allow arbitrary
+        //     strings). The annotation is the authoritative copy.
+        let mut lease_labels = serde_json::Map::new();
+        let mut lease_annotations = serde_json::Map::new();
+        for (k, v) in tags {
+            lease_labels.insert(k.clone(), json!(sanitize_k8s_label_value(v)));
+            lease_annotations.insert(format!("ah.dev/{k}"), json!(v));
+        }
+
         // 1. Render the BI1 K8s Secret carrier (same as kube-pod).
         let ctx = RenderContext {
             k8s_namespace: Some(self.config.namespace.clone()),
@@ -473,7 +510,13 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
             ],
         });
 
-        let labels = json!({"ah-vm-id": bootstrap.vm_id.clone()});
+        let mut label_map = serde_json::Map::new();
+        label_map.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in &lease_labels {
+            label_map.insert(k.clone(), v.clone());
+        }
+        let labels = serde_json::Value::Object(label_map);
+        let annotations = serde_json::Value::Object(lease_annotations.clone());
         let (url, body, kind) = match self.config.create_mode {
             KubeVirtCreateMode::Vmi => (
                 self.vmis_url(None),
@@ -484,6 +527,7 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
                         "name": vmi_name,
                         "namespace": self.config.namespace,
                         "labels": labels,
+                        "annotations": annotations,
                     },
                     "spec": vmi_spec,
                 }),
@@ -502,11 +546,12 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
                         "name": vmi_name,
                         "namespace": self.config.namespace,
                         "labels": labels,
+                        "annotations": annotations,
                     },
                     "spec": {
                         "running": true,
                         "template": {
-                            "metadata": {"labels": labels},
+                            "metadata": {"labels": labels, "annotations": annotations},
                             "spec": vmi_spec,
                         },
                     },
@@ -676,6 +721,75 @@ mod tests {
         assert_eq!(tspec["domain"]["cpu"]["cores"], 2);
         let vols = tspec["volumes"].as_array().unwrap();
         assert_eq!(vols.len(), 2);
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped onto the VirtualMachine — sanitized into `metadata.labels`
+    /// (and the template's labels) for a label-selector `list`, and verbatim
+    /// into `metadata.annotations` under `ah.dev/<key>` for exact matching.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/api/v1/namespaces/ah-test/secrets", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "metadata": {"name": "ah-bootstrap-x"},
+            }))
+        });
+        server.route(
+            Method::Post,
+            "/apis/kubevirt.io/v1/namespaces/ah-test/virtualmachines",
+            |_| {
+                CannedResponse::ok_json(serde_json::json!({
+                    "metadata": {"name": "tagged", "uid": "uid-1"},
+                }))
+            },
+        );
+
+        let orch = make_vm_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "ghcr.io/agent-harbor/cloud-vm-base-x86_64:stable",
+            cpus: Some(2),
+            memory_mb: Some(2048),
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy:xyz=".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let captured = server.captured();
+        let vm_body: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
+        assert_eq!(vm_body["kind"], "VirtualMachine");
+
+        // Top-level labels (sanitized).
+        let labels = vm_body["metadata"]["labels"].as_object().expect("labels");
+        assert_eq!(labels.get("ah-lease-id").and_then(|v| v.as_str()), Some("lease-abc123"));
+        assert_eq!(
+            labels.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy_xyz"),
+            "I2: ah-owner label must be sanitized; got: {vm_body}"
+        );
+        // Top-level annotations (raw).
+        let ann = vm_body["metadata"]["annotations"].as_object().expect("annotations");
+        assert_eq!(ann.get("ah.dev/ah-lease-id").and_then(|v| v.as_str()), Some("lease-abc123"));
+        assert_eq!(
+            ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()),
+            Some("deploy:xyz="),
+            "I2: ah-owner annotation must keep the raw value; got: {vm_body}"
+        );
+        // Template metadata mirrors the labels + annotations so the VMI the
+        // VM spawns also carries the lease tags.
+        let tmpl_labels =
+            vm_body["spec"]["template"]["metadata"]["labels"].as_object().expect("tmpl labels");
+        assert_eq!(tmpl_labels.get("ah-lease-id").and_then(|v| v.as_str()), Some("lease-abc123"));
+        let tmpl_ann = vm_body["spec"]["template"]["metadata"]["annotations"]
+            .as_object()
+            .expect("tmpl annotations");
+        assert_eq!(tmpl_ann.get("ah.dev/ah-owner").and_then(|v| v.as_str()), Some("deploy:xyz="));
     }
 
     #[test]

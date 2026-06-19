@@ -35,6 +35,37 @@ use serde_json::json;
 use crate::CloudOrchestrator;
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 
+/// Sanitize a string for use as a GCP Compute label key or value.
+///
+/// GCP labels require keys/values to match `[a-z0-9_-]` (lowercase only),
+/// be at most 63 characters, and keys must begin with a lowercase letter.
+/// We lowercase, replace every disallowed character with `_`, prepend `k_`
+/// if the first character is not a lowercase letter (so a leading digit or
+/// `-` becomes a valid key), and clamp to 63 chars. The transform is
+/// deterministic so the reconciler can reproduce it when building a
+/// label-filtered `list` query; the unsanitized value remains available in
+/// instance metadata for exact matching.
+fn sanitize_gcp_label(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            let lc = c.to_ascii_lowercase();
+            if lc.is_ascii_lowercase() || lc.is_ascii_digit() || lc == '-' || lc == '_' {
+                lc
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !out.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        out.insert_str(0, "k_");
+    }
+    if out.len() > 63 {
+        out.truncate(63);
+    }
+    out
+}
+
 /// GCP Compute Engine orchestrator.
 pub struct GcpComputeOrchestrator {
     project: String,
@@ -311,12 +342,6 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
         // 1. Render BI1 carrier for GCP (utf-8 user-data).
         let cp = choose_carrier(Platform::Gcp, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
@@ -360,9 +385,37 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
             format!("projects/{}/global/images/{}", self.project, opts.image)
         };
 
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease tag
+        // map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) onto
+        // the instance so the reconciler can match a discovered instance back
+        // to its lease. GCP `labels` are charset-restricted (keys/values must
+        // match `[a-z0-9_-]`, <=63 chars, key must start with a letter), which
+        // would mangle arbitrary deployment/lease ids. We therefore stamp the
+        // tags on BOTH surfaces, with distinct roles:
+        //   * `labels` carries a SANITIZED copy (lowercased, every disallowed
+        //     char -> `_`, clamped to 63 chars) so the reconciler can do a
+        //     server-side `list` filtered on `labels.ah-lease-id`/`ah-owner`.
+        //   * instance `metadata` carries the RAW verbatim value (metadata
+        //     values accept arbitrary strings), so the reconciler can recover
+        //     the exact lease/owner id after a label-filtered list narrows the
+        //     candidate set. The metadata keys are prefixed `ah-` and are the
+        //     authoritative copy for matching.
+        let mut labels = serde_json::Map::new();
+        let mut metadata_items: Vec<serde_json::Value> = vec![
+            json!({"key": "user-data", "value": user_data}),
+            json!({"key": "ah-vm-id", "value": bootstrap.vm_id.clone()}),
+        ];
+        for (k, v) in tags {
+            let label_key = sanitize_gcp_label(k);
+            let label_val = sanitize_gcp_label(v);
+            labels.insert(label_key, json!(label_val));
+            // Raw, unsanitized value for exact reconciler matching.
+            metadata_items.push(json!({"key": k.clone(), "value": v.clone()}));
+        }
         let body = json!({
             "name": name,
             "machineType": format!("zones/{}/machineTypes/{}", self.zone, machine_type),
+            "labels": serde_json::Value::Object(labels),
             "disks": [{
                 "boot": true,
                 "autoDelete": true,
@@ -375,10 +428,7 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
                 "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}],
             }],
             "metadata": {
-                "items": [
-                    {"key": "user-data", "value": user_data},
-                    {"key": "ah-vm-id", "value": bootstrap.vm_id.clone()},
-                ],
+                "items": metadata_items,
             },
         });
 
@@ -489,6 +539,72 @@ mod tests {
             .and_then(|i| i["value"].as_str())
             .unwrap();
         assert!(user_data.starts_with("#cloud-config"), "got: {user_data}");
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped onto the GCP instance — sanitized into `labels` (so the
+    /// reconciler can label-filter a `list`) and verbatim into `metadata`
+    /// items (so the exact lease/owner id is recoverable). Uses an uppercased
+    /// owner id to prove the label sanitizer fires while metadata stays raw.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(
+            Method::Post,
+            "/projects/ah-test/zones/us-central1-a/instances",
+            |_| CannedResponse::ok_json(serde_json::json!({"targetId": "tagged-1"})),
+        );
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "agent-harbor-base-x86_64",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        // Uppercase + colon are NOT valid GCP label chars → must be sanitized
+        // in labels but kept verbatim in metadata.
+        tags.insert("ah-owner".to_string(), "Deploy:XYZ".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let captured = server.captured();
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+
+        // Labels: sanitized copy for server-side filtering.
+        let labels = body["labels"].as_object().expect("labels object");
+        assert_eq!(
+            labels.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id label; got: {body}"
+        );
+        assert_eq!(
+            labels.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy_xyz"),
+            "I2: ah-owner label must be sanitized (lowercase, no colon); got: {body}"
+        );
+
+        // Metadata items: raw verbatim copy for exact matching.
+        let items = body["metadata"]["items"].as_array().expect("items");
+        let raw_owner = items
+            .iter()
+            .find(|i| i["key"] == "ah-owner")
+            .and_then(|i| i["value"].as_str());
+        assert_eq!(
+            raw_owner,
+            Some("Deploy:XYZ"),
+            "I2: ah-owner metadata must keep the raw value; got: {body}"
+        );
+        let raw_lease = items
+            .iter()
+            .find(|i| i["key"] == "ah-lease-id")
+            .and_then(|i| i["value"].as_str());
+        assert_eq!(raw_lease, Some("lease-abc123"), "got: {body}");
     }
 
     #[test]

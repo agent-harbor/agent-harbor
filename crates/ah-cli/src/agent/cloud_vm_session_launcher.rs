@@ -652,10 +652,24 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
     async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
         let handle = match self.handle_for_spec(spec).await {
             Ok(Some(h)) if !h.vm_id.is_empty() => h,
-            // No lease, or a lease with no recorded vm_id (create never
-            // returned an id): there is nothing to delete on the substrate.
-            // Still flip the goal so the reconciler can resolve the lease.
-            Ok(_) => return Ok(()),
+            // A lease exists but has no recorded vm_id (create was intended
+            // but never returned/persisted an id): there is nothing to delete
+            // on the substrate, but we MUST still flip the goal to terminated
+            // so the durable record reflects the teardown intent and the
+            // reconciler can resolve (and clean up any orphaned resource by
+            // its `ah-lease-id`/`ah-owner` tags) rather than leaving the lease
+            // stuck with a `running` goal.
+            Ok(Some(h)) => {
+                let store = LeaseStore::new(&self.pool);
+                store
+                    .mark_desired_terminated(&h.lease_id)
+                    .await
+                    .map_err(|e| format!("cloud teardown (vm '{}'): {e}", spec.vm_name))?;
+                return Ok(());
+            }
+            // No lease row at all (the launch never reached `intend()`):
+            // nothing to record or delete.
+            Ok(None) => return Ok(()),
             Err(e) => return Err(format!("cloud teardown (vm '{}'): {e}", spec.vm_name)),
         };
         self.teardown(&handle)

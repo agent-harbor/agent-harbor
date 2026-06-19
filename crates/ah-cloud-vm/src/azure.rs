@@ -282,12 +282,6 @@ impl CloudOrchestrator for AzureVmOrchestrator {
         bootstrap: &BootstrapPayload,
         tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<VmId, VmError> {
-        // TODO(M2-tags): I2 lease+owner tags are accepted but not yet
-        // stamped onto this provider's native tag/label/metadata surface.
-        // AWS (TagSpecifications) + DigitalOcean (droplet tags) are wired as
-        // the M2 proof; extending the rest is mechanical follow-up work and
-        // does not change this call site's signature.
-        let _ = tags;
         let cp = choose_carrier(Platform::Azure, bootstrap, &RenderContext::default())
             .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
         let custom_data_b64 = match &cp.carrier {
@@ -333,11 +327,21 @@ impl CloudOrchestrator for AzureVmOrchestrator {
                 )
             })
         };
+        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease tag
+        // map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) onto
+        // the Azure VM `tags` map alongside the built-in `ah-vm-id`. Azure tag
+        // keys/values accept arbitrary strings (key <=512, value <=256 chars),
+        // so the raw `ah-lease-id`/`ah-owner` keys and `<deployment-id>` values
+        // are stored verbatim; the reconciler matches a discovered VM back to
+        // its lease by these tags.
+        let mut tag_map = serde_json::Map::new();
+        tag_map.insert("ah-vm-id".to_string(), json!(bootstrap.vm_id.clone()));
+        for (k, v) in tags {
+            tag_map.insert(k.clone(), json!(v));
+        }
         let body = json!({
             "location": self.config.location,
-            "tags": {
-                "ah-vm-id": bootstrap.vm_id.clone(),
-            },
+            "tags": serde_json::Value::Object(tag_map),
             "properties": {
                 "hardwareProfile": {"vmSize": vm_size},
                 "storageProfile": {
@@ -471,6 +475,49 @@ mod tests {
         let decoded = ah_cloud_bootstrap::base64_decode(custom_data).unwrap();
         let yaml = String::from_utf8(decoded).unwrap();
         assert!(yaml.starts_with("#cloud-config"));
+    }
+
+    /// Durable-Execution-State-and-HA M2 / I2: the lease+owner tag map is
+    /// stamped onto the Azure VM `tags` map so the reconciler can match the
+    /// created VM back to its lease by tag.
+    #[test]
+    fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
+        let server = MockServer::start();
+        server.route(Method::Put, "/subscriptions/", |_| {
+            CannedResponse::ok_json(
+                serde_json::json!({"properties": {"provisioningState": "Creating"}}),
+            )
+        });
+
+        let orch = make_orch(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("tagged"),
+            image: "agent-harbor-base-x86_64",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        };
+        let payload = crate::aws::stub_bootstrap(&opts);
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-lease-id".to_string(), "lease-abc123".to_string());
+        tags.insert("ah-owner".to_string(), "deploy-xyz".to_string());
+        orch.create_vm_with_bootstrap(&opts, &payload, &tags).unwrap();
+
+        let captured = server.captured();
+        let body: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+        let vm_tags = body["tags"].as_object().expect("tags object");
+        assert_eq!(
+            vm_tags.get("ah-lease-id").and_then(|v| v.as_str()),
+            Some("lease-abc123"),
+            "I2: ah-lease-id must be on the VM tags; got: {body}"
+        );
+        assert_eq!(
+            vm_tags.get("ah-owner").and_then(|v| v.as_str()),
+            Some("deploy-xyz"),
+            "I2: ah-owner must be on the VM tags; got: {body}"
+        );
     }
 
     #[test]
