@@ -115,6 +115,16 @@ impl AhWebuiDaemon {
             .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
             .env("AH_WEBUI_PID_FILE", &webui_pid_file)
             .env("AH_HOME", &ah_home)
+            // Isolate the daemon's session-reconciliation SQLite per test. The
+            // daemon's DB resolver only honors AH_DAEMON_DB_PATH (not AH_HOME)
+            // for this database and otherwise falls back to a process-global
+            // ~/.local/state/agent-harbor/daemon.sqlite. Under concurrent
+            // multi-worktree test load, dozens of daemons then contend on that
+            // one file and fail to start (SQLite disk-I/O / lock errors, or a
+            // cross-branch migration mismatch). Point each test's daemon at a
+            // unique path under its runtime dir — the Class-1 per-test resource
+            // isolation the test-concurrency guide prescribes.
+            .env("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"))
             .env("AH_LOG_FILE", &daemon_log)
             .env("AH_SOCKET_DIR", &socket_dir)
             .env("XDG_STATE_HOME", &xdg_state_home)
