@@ -1006,10 +1006,30 @@ pub async fn list_tasks(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tasks: {e}")))?;
 
-    let mut tasks = Vec::with_capacity(records.len());
-    for task in records {
-        tasks.push(task_response_from_record(&task_store, task).await);
-    }
+    // Build the per-task responses without an N+1 query and without blocking the
+    // async runtime. Session counts come from one grouped query instead of a
+    // `get_sessions` call per task, and the per-task loop-state file reads (sync
+    // fs I/O) run on a blocking thread. Together this keeps `GET /api/v1/tasks`
+    // fast even when the AgentHarbor loop driver has registered hundreds of task
+    // rows for a single user task; the previous per-row DB+fs work pushed the
+    // endpoint past the editor clients' request timeout, leaving the sidebar
+    // task list empty.
+    let session_counts = task_store
+        .session_counts()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to count task sessions: {e}")))?;
+
+    let tasks = tokio::task::spawn_blocking(move || {
+        records
+            .into_iter()
+            .map(|task| {
+                let session_count = session_counts.get(task.id.0.as_str()).copied().unwrap_or(0);
+                task_response_from_parts(task, session_count)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("Failed to build task list: {e}")))?;
 
     Ok(Json(LongHorizonTaskListResponse {
         total,
@@ -1092,6 +1112,23 @@ async fn task_response_from_record(
     task_store: &TaskStore<'_>,
     task: ah_local_db::TaskRecord,
 ) -> LongHorizonTaskResponse {
+    let session_count = task_store
+        .get_sessions(&task.id)
+        .await
+        .map(|sessions| sessions.len() as i64)
+        .unwrap_or(0);
+    task_response_from_parts(task, session_count)
+}
+
+/// Build a task response from a record and a precomputed session count.
+///
+/// Reads loop-driver metadata from the workspace via blocking fs I/O, so the
+/// task-list endpoint calls this on a blocking thread for the whole page after
+/// fetching all session counts in one query (see `list_tasks`).
+fn task_response_from_parts(
+    task: ah_local_db::TaskRecord,
+    session_count: i64,
+) -> LongHorizonTaskResponse {
     let task_id = task.id.0.clone();
     let (phase, executive_summary) = task
         .workspace_path
@@ -1102,11 +1139,6 @@ async fn task_response_from_record(
         let elapsed = chrono::Utc::now().signed_duration_since(created);
         elapsed.num_milliseconds().max(0) as u64
     });
-    let session_count = task_store
-        .get_sessions(&task.id)
-        .await
-        .map(|sessions| sessions.len() as i64)
-        .unwrap_or(0);
     let status = task_status_from_record(&task.status);
 
     LongHorizonTaskResponse {

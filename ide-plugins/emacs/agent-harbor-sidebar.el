@@ -620,20 +620,24 @@ the panel responsive on daemons that host many task records."
 (defun agent-harbor-sidebar-refresh ()
   "Refresh Agent Harbor sidebar model from the daemon.
 
-Every task receives a cheap shallow refresh (one session-summary fetch per
-task) so `agent-harbor-sidebar-select-task' can resolve session ids for
-any accordion row — the spec's switch contract (modified-buffer policy +
-sandbox-diff manifest) needs the target task's session ids to drive
-`agent-harbor-workspace-reroot'.  Without that mapping a dirty-buffer
-switch would silently skip the prompt/stash dialog because the
-`(when session-ids ...)' guard fires before the policy code runs.
+Only the currently focused task is refreshed against the daemon: its
+shallow session-summary fetch plus the deep pull (branches / diff /
+feedback / per-session history + SSE).  Non-focused accordion rows render
+from the `list_tasks' header (status, title, session count) alone.
 
-Only the currently focused task is deep-refreshed (branches / diff /
-feedback / per-session history + SSE); non-focused accordion rows render
-from the shallow summary plus the `list_tasks' header (status, title,
-session count).  This matches the PRD contract that the focused task is
-the source of timeline cards and modified files while still letting the
-user switch to any visible row at any time."
+Shallow-refreshing *every* task here was an N+1: one REST round-trip per
+row, which on daemons that host many task records (the AgentHarbor loop
+driver registers a task per phase/iteration, so a single user task can
+accumulate hundreds of rows) blocked the panel for the whole refresh and
+exceeded the editor client's request budget.  `agent-harbor-sidebar-select-task'
+now shallow-refreshes its target on demand instead, so switching to any
+row still resolves the session ids that drive `agent-harbor-workspace-reroot'
+(the spec's modified-buffer-policy + sandbox-diff switch contract) without
+paying that cost for rows the user never visits.
+
+This matches the PRD contract that the focused task is the source of
+timeline cards and modified files while still letting the user switch to
+any visible row at any time."
   (interactive)
   (condition-case err
       (progn
@@ -653,9 +657,6 @@ user switch to any visible row at any time."
                            :test #'equal)
             (setq agent-harbor-sidebar--selected-task-id
                   (agent-harbor-sidebar--task-id (car agent-harbor-sidebar--tasks))))
-          (dolist (task agent-harbor-sidebar--tasks)
-            (agent-harbor-sidebar--shallow-refresh-task
-             (agent-harbor-sidebar--task-id task)))
           (let ((live-session-ids-cell (list nil)))
             (agent-harbor-sidebar--deep-refresh-task
              agent-harbor-sidebar--selected-task-id
@@ -954,6 +955,12 @@ side-panel render."
       (unless task-id
         (setq task-id choice))
       (when (and task-id (not (equal task-id agent-harbor-sidebar--selected-task-id)))
+        ;; `agent-harbor-sidebar-refresh' no longer shallow-refreshes every row
+        ;; (that was an N+1 over all task records), so populate the target's
+        ;; session-id mapping on demand here — the switch contract below needs it
+        ;; to drive `agent-harbor-workspace-reroot'.
+        (unless (gethash task-id agent-harbor-sidebar--task-sessions)
+          (agent-harbor-sidebar--shallow-refresh-task task-id))
         (let ((session-ids (agent-harbor-sidebar--session-ids-for-task task-id))
               (branch-id (agent-harbor-sidebar--branch-id-for-task task-id)))
           (when session-ids
