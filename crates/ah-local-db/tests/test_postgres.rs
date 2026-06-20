@@ -367,6 +367,246 @@ fn test_ssl_mode_parsing() {
     assert_eq!(SslMode::parse(""), None);
 }
 
+/// Open a real-Postgres-backed `Database` for the durable-HA store tests, or
+/// `None` only when `DATABASE_URL` is not configured at all.
+///
+/// **Fail-not-skip:** when a Postgres `DATABASE_URL` *is* provided, an open or
+/// migration failure is a genuine test failure and PANICS. Silently returning
+/// `None` (green) on a migration error would give false assurance — exactly the
+/// class of defect this test guards against (the durable-HA tables not being
+/// created on real Postgres). The only legitimate skip is "no URL configured".
+///
+/// Uses `SslMode::Prefer` / `require_ssl=false` so a throwaway local docker
+/// Postgres (no TLS) works, while a TLS-capable server still negotiates SSL.
+async fn open_durable_ha_pg() -> Option<Database> {
+    let url = get_postgres_url()?;
+    let config = PostgresConfig {
+        pool: PoolConfig {
+            min_connections: 1,
+            max_connections: 5,
+            connect_timeout: 10,
+            ..Default::default()
+        },
+        ssl_mode: SslMode::Prefer,
+        require_ssl: false,
+        ..Default::default()
+    };
+    let db = Database::open_postgres(&url, &config).await.unwrap_or_else(|e| {
+        panic!(
+            "DATABASE_URL is set ({url}) but opening/migrating Postgres failed: {e}. \
+             A configured Postgres URL that cannot be opened/migrated is a test \
+             FAILURE, not a skip."
+        )
+    });
+    assert_eq!(db.backend(), DatabaseBackend::Postgres);
+    Some(db)
+}
+
+/// **Regression guard for the M1/M4/M5 placeholder-dialect defect.**
+///
+/// The durable-HA stores are authored with SQLite-style `?` placeholders. sqlx
+/// 0.8's `Any` driver forwards them verbatim, and PostgreSQL rejects `?` with
+/// `syntax error at or near ","` — so before the `dialect::portable` fix the
+/// very first multi-bind INSERT (e.g. an instance-lease `intend()`) failed on a
+/// real Postgres backend, which is exactly what broke the two-replica failover
+/// VM test at step 1. This test exercises the M1 (lease), M4 (shards / server
+/// nodes / operations outbox / executor epoch) and M5 (executor gateways /
+/// command queue / command journal / session events / team membership) store
+/// happy-paths — **including the multi-bind INSERTs that were failing** —
+/// against a REAL Postgres, so the defect cannot regress silently on the host.
+#[tokio::test]
+async fn durable_ha_stores_roundtrip_on_real_postgres() {
+    use ah_local_db::{
+        CommandJournalStore, CommandState, CommandStore, DeliveryDecision, EnqueueCommand,
+        EnqueueOp, ExecutorEpochStore, ExecutorGatewayStore, IdentityTuple, IntendParams,
+        LeaseState, LeaseStore, OpState, OperationsStore, ServerNodeStore, SessionEventStore,
+        ShardStore, TeamMembershipStore, shard_id_for,
+    };
+
+    skip_if_no_postgres!();
+    let Some(db) = open_durable_ha_pg().await else {
+        return;
+    };
+    let pool = db.pool();
+
+    // Per-run-unique partition identity. `shard_id_for` is deterministic, and
+    // `ShardStore::ensure` upserts on the `shard_id` primary key with
+    // `ON CONFLICT DO NOTHING`, so reusing a fixed (org, partition) across runs
+    // against the SAME Postgres database (the throwaway container is reused by
+    // `cargo test` reruns) would leave a stale `shards` row under a previous
+    // run's `cell_id`; the next run's `ensure` no-ops and its `claim` filters on
+    // the new `cell_id` and finds nothing (`NotFound`). Make the org + partition
+    // unique per run so the shard PK never collides across reruns.
+    let org = format!("org-pg-{}", uniq());
+    let partition = uniq();
+    let sid = shard_id_for(&org, "session", &partition);
+
+    // ---- M1: instance leases — the multi-bind INSERT that was failing. ----
+    let leases = LeaseStore::new(pool);
+    let lease_id = format!("pg-lease-{}", uniq());
+    leases
+        .intend(&IntendParams {
+            lease_id: lease_id.clone(),
+            tenant_id: "tenant-pg".into(),
+            team_id: org.clone(),
+            orchestrator: "aws-ec2".into(),
+            lease_kind: ah_local_db::LeaseKind::SessionInstance,
+            session_id: Some("sess-pg".into()),
+            session_group_id: None,
+            shard_id: Some(sid.clone()),
+            region: Some("us-east-1".into()),
+            attributes: Some(r#"{"instance_type":"m5.large"}"#.into()),
+        })
+        .await
+        .expect("M1 intend() multi-bind INSERT must succeed on Postgres");
+    assert_eq!(leases.count(&lease_id).await.unwrap(), 1);
+    leases.record_substrate_id(&lease_id, Some("vm-pg-1"), Some("arn:vm-pg-1")).await.unwrap();
+    leases.mark_running(&lease_id, Some("exec-pg-1")).await.unwrap();
+    let got = leases.get(&lease_id).await.unwrap().expect("lease row");
+    assert_eq!(got.state, LeaseState::Running);
+    assert_eq!(got.vm_id.as_deref(), Some("vm-pg-1"));
+    assert!(!leases.list_active_by_orchestrator("aws-ec2").await.unwrap().is_empty());
+    leases.mark_desired_terminated(&lease_id).await.unwrap();
+    leases.mark_terminated(&lease_id, true).await.unwrap();
+    assert_eq!(leases.get(&lease_id).await.unwrap().unwrap().state, LeaseState::Terminated);
+
+    // ---- M4: server nodes + shard coordinator (leaderless claim/renew). ----
+    let nodes = ServerNodeStore::new(pool);
+    let node_a = format!("node-{}", uniq());
+    let node_b = format!("node-{}", uniq());
+    nodes.register(&node_a, "v1", "ep-a").await.unwrap();
+    nodes.register(&node_b, "v1", "ep-b").await.unwrap();
+    nodes.heartbeat(&node_a).await.unwrap();
+
+    let shards = ShardStore::new(pool);
+    let cell = format!("cell-{}", uniq());
+    shards.ensure(&cell, &sid, &org, &partition).await.unwrap();
+    let claim = shards.claim(&cell, &sid, &node_a, 300).await.unwrap();
+    assert!(claim.claimed && claim.epoch == 1);
+    assert!(!shards.claim(&cell, &sid, &node_b, 300).await.unwrap().claimed);
+    assert!(shards.renew(&cell, &sid, &node_a, 1, 300).await.unwrap());
+    assert_eq!(shards.current_epoch(&cell, &sid).await.unwrap(), Some(1));
+    assert!(shards.begin_split(&cell, &sid, &node_a, 1).await.unwrap());
+    assert_eq!(
+        shards.complete_split_cutover(&cell, &sid, &node_a, 1, 300).await.unwrap(),
+        Some(2)
+    );
+    assert!(!shards.list_owned_by(&node_a).await.unwrap().is_empty());
+
+    // ---- M4: operations outbox — multi-bind INSERT + claim/terminal. ----
+    let ops = OperationsStore::new(pool);
+    let op_id = format!("op-{}", uniq());
+    ops.enqueue(&EnqueueOp {
+        identity: IdentityTuple::new(&cell, &org, &sid, 2, op_id.clone()),
+        lease_id: Some(lease_id.clone()),
+        op_type: "create".into(),
+        payload: Some(r#"{"spec":1}"#.into()),
+    })
+    .await
+    .expect("M4 operations outbox multi-bind INSERT must succeed on Postgres");
+    assert_eq!(ops.state_of(&op_id).await.unwrap(), Some(OpState::Queued));
+    let claimed_op = ops.claim_next(&node_a, 60).await.unwrap().expect("claim op");
+    assert_eq!(claimed_op.operation_id, op_id);
+    ops.mark_succeeded(&op_id, Some("vm-pg-1"), Some(r#"{"ok":true}"#)).await.unwrap();
+    assert_eq!(ops.state_of(&op_id).await.unwrap(), Some(OpState::Succeeded));
+
+    // ---- M4: executor accepted-epoch (upsert + conditional bump). ----
+    let epochs = ExecutorEpochStore::new(pool);
+    assert!(matches!(
+        epochs.check_and_record(&cell, &sid, 5).await.unwrap(),
+        ah_local_db::EpochCheck::Accepted
+    ));
+    assert!(matches!(
+        epochs.check_and_record(&cell, &sid, 3).await.unwrap(),
+        ah_local_db::EpochCheck::Rejected { highest_accepted: 5 }
+    ));
+
+    // ---- M5: executor gateways (leaderless claim over `?`-IN-free SQL). ----
+    let gateways = ExecutorGatewayStore::new(pool);
+    let exec_id = format!("exec-{}", uniq());
+    let g = gateways.claim(&cell, &exec_id, &node_a, 300).await.unwrap();
+    assert!(g.claimed && g.epoch == 1);
+    assert_eq!(gateways.owner_of(&cell, &exec_id).await.unwrap().as_deref(), Some(&node_a[..]));
+
+    // ---- M5: command queue — multi-bind INSERT + claim-IN-list (PG $n). ----
+    let commands = CommandStore::new(pool);
+    let cmd_id = format!("cmd-{}", uniq());
+    commands
+        .enqueue(&EnqueueCommand {
+            command_id: cmd_id.clone(),
+            executor_id: exec_id.clone(),
+            cell_id: cell.clone(),
+            shard_id: sid.clone(),
+            org_id: org.clone(),
+            shard_epoch: 2,
+            verb: "exec".into(),
+            payload: Some(r#"{"cmd":1}"#.into()),
+            idempotent: true,
+            priority: 0,
+            expires_in_secs: Some(600),
+        })
+        .await
+        .expect("M5 command queue multi-bind INSERT must succeed on Postgres");
+    // claim_next_for builds a Postgres `IN ($n,...)` list — the multi-bind path.
+    let claimed_cmd = commands
+        .claim_next_for(&node_a, std::slice::from_ref(&exec_id), 60)
+        .await
+        .unwrap()
+        .expect("claim command via PG IN-list");
+    assert_eq!(claimed_cmd.command_id, cmd_id);
+    assert!(commands.mark_sent(&cmd_id, &node_a).await.unwrap());
+    commands.mark_succeeded(&cmd_id, Some(r#"{"done":true}"#)).await.unwrap();
+    assert_eq!(commands.state_of(&cmd_id).await.unwrap(), Some(CommandState::Succeeded));
+    assert_eq!(commands.count_in_state(&exec_id, CommandState::Succeeded).await.unwrap(), 1);
+
+    // ---- M5: executor-local command journal. ----
+    let journal = CommandJournalStore::new(pool);
+    let jcmd = format!("jcmd-{}", uniq());
+    assert_eq!(journal.begin_or_dedupe(&jcmd, false).await.unwrap(), DeliveryDecision::Execute);
+    journal.mark_started(&jcmd).await.unwrap();
+    journal.mark_succeeded(&jcmd, Some(r#"{"r":1}"#)).await.unwrap();
+    match journal.begin_or_dedupe(&jcmd, false).await.unwrap() {
+        DeliveryDecision::ReturnStored(_, Some(r)) => assert_eq!(r, r#"{"r":1}"#),
+        other => panic!("expected stored result on PG, got {other:?}"),
+    }
+
+    // ---- M5: durable session-event cursor (tx-allocated monotonic seq). ----
+    let events = SessionEventStore::new(pool);
+    let sess = format!("sess-{}", uniq());
+    assert_eq!(events.append(&sess, "started", None).await.unwrap(), 1);
+    assert_eq!(events.append(&sess, "progress", Some(r#"{"p":1}"#)).await.unwrap(), 2);
+    let tail = events.read_after(&sess, 1).await.unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].seq, 2);
+    events.ack_cursor(&sess, "consumer-a", 2).await.unwrap();
+    assert_eq!(events.cursor_of(&sess, "consumer-a").await.unwrap(), 2);
+
+    // ---- M5: team-membership authority (live DB read; multi-bind upsert). ----
+    let members = TeamMembershipStore::new(pool);
+    let uid = format!("user-{}", uniq());
+    let team = format!("team-{}", uniq());
+    assert!(!members.is_member("tenant-pg", &team, &uid).await.unwrap());
+    members
+        .upsert_member_for_test(&uid, "tenant-pg", &team, &uid)
+        .await
+        .expect("M5 membership multi-bind upsert must succeed on Postgres");
+    assert!(members.is_member("tenant-pg", &team, &uid).await.unwrap());
+    members.revoke_member_for_test(&team, &uid).await.unwrap();
+    assert!(!members.is_member("tenant-pg", &team, &uid).await.unwrap());
+
+    db.close().await;
+}
+
+/// Process-unique suffix so repeated runs against the same Postgres database do
+/// not collide on primary keys (the container is reused across `cargo test`).
+fn uniq() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!("{nanos}-{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Test that connection pool statistics are reported correctly.
 #[tokio::test]
 async fn test_postgres_pool_statistics() {

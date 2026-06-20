@@ -16,6 +16,8 @@
 
 use sqlx::{AnyPool, Row};
 
+use crate::dialect::portable;
+
 /// Errors specific to the membership store.
 #[derive(Debug, thiserror::Error)]
 pub enum MembershipError {
@@ -45,12 +47,15 @@ impl<'a> TeamMembershipStore<'a> {
         team_id: &str,
         member_id: &str,
     ) -> MembershipResult<bool> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT COUNT(*) AS n FROM vault_team_members
              WHERE tenant_id = ? AND team_id = ? AND member_id = ?
             "#,
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(tenant_id)
         .bind(team_id)
         .bind(member_id)
@@ -71,13 +76,16 @@ impl<'a> TeamMembershipStore<'a> {
         member_id: &str,
     ) -> MembershipResult<()> {
         let now = crate::db_time::db_now(self.pool).await?;
-        sqlx::query(
+        let users_sql = portable(
+            self.pool,
             r#"
             INSERT INTO users (id, email, created_at, updated_at)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             "#,
         )
+        .await?;
+        sqlx::query(&users_sql)
         .bind(user_id)
         .bind(format!("{user_id}@example.test"))
         .bind(&now)
@@ -85,7 +93,8 @@ impl<'a> TeamMembershipStore<'a> {
         .execute(self.pool)
         .await?;
         let id = format!("{user_id}:{team_id}:{member_id}");
-        sqlx::query(
+        let members_sql = portable(
+            self.pool,
             r#"
             INSERT INTO vault_team_members
                 (id, user_id, tenant_id, team_id, member_id, x25519_public,
@@ -95,6 +104,8 @@ impl<'a> TeamMembershipStore<'a> {
                 tenant_id = excluded.tenant_id, updated_at = excluded.updated_at
             "#,
         )
+        .await?;
+        sqlx::query(&members_sql)
         .bind(&id)
         .bind(user_id)
         .bind(tenant_id)
@@ -113,7 +124,10 @@ impl<'a> TeamMembershipStore<'a> {
         team_id: &str,
         member_id: &str,
     ) -> MembershipResult<()> {
-        sqlx::query("DELETE FROM vault_team_members WHERE team_id = ? AND member_id = ?")
+        let sql =
+            portable(self.pool, "DELETE FROM vault_team_members WHERE team_id = ? AND member_id = ?")
+                .await?;
+        sqlx::query(&sql)
             .bind(team_id)
             .bind(member_id)
             .execute(self.pool)

@@ -29,6 +29,7 @@
 use sqlx::{AnyPool, Row, Transaction};
 
 use crate::db_time::{backend_is_postgres, db_now, db_now_plus};
+use crate::dialect::{portable, portable_conn};
 
 /// The canonical identity tuple every lease/operation/command/executor-RPC/
 /// dedupe/audit row carries (§4). `(cell_id, shard_id)` is the fencing key;
@@ -172,8 +173,8 @@ impl<'a> OperationsStore<'a> {
         op: &EnqueueOp,
     ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let lease_sql = portable(
+            self.pool,
             r#"
             INSERT INTO instance_leases
                 (lease_id, tenant_id, session_id, session_group_id,
@@ -184,6 +185,9 @@ impl<'a> OperationsStore<'a> {
             ON CONFLICT(lease_id) DO NOTHING
             "#,
         )
+        .await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&lease_sql)
         .bind(&params.lease_id)
         .bind(&params.tenant_id)
         .bind(&params.session_id)
@@ -229,7 +233,8 @@ impl<'a> OperationsStore<'a> {
         now: &str,
     ) -> OpResult<()> {
         let token = provider_idempotency_key(&op.identity.operation_id);
-        sqlx::query(
+        let sql = portable_conn(
+            tx,
             r#"
             INSERT INTO operations
                 (operation_id, cell_id, shard_id, org_id, lease_id, shard_epoch,
@@ -238,7 +243,8 @@ impl<'a> OperationsStore<'a> {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)
             ON CONFLICT(operation_id) DO NOTHING
             "#,
-        )
+        );
+        sqlx::query(&sql)
         .bind(&op.identity.operation_id)
         .bind(&op.identity.cell_id)
         .bind(&op.identity.shard_id)
@@ -407,7 +413,8 @@ impl<'a> OperationsStore<'a> {
     pub async fn requeue(&self, operation_id: &str, backoff_secs: i64) -> OpResult<()> {
         let now = db_now(self.pool).await?;
         let next = db_now_plus(self.pool, backoff_secs).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE operations
                SET state = 'queued', next_attempt_at = ?, claim_owner = NULL,
@@ -415,6 +422,8 @@ impl<'a> OperationsStore<'a> {
              WHERE operation_id = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&next)
         .bind(&now)
         .bind(operation_id)
@@ -435,7 +444,8 @@ impl<'a> OperationsStore<'a> {
         result: Option<&str>,
         now: &str,
     ) -> OpResult<()> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE operations
                SET state = ?,
@@ -446,6 +456,8 @@ impl<'a> OperationsStore<'a> {
              WHERE operation_id = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(state.as_str())
         .bind(provider_handle)
         .bind(result)
@@ -462,10 +474,9 @@ impl<'a> OperationsStore<'a> {
 
     /// Read an op's state.
     pub async fn state_of(&self, operation_id: &str) -> OpResult<Option<OpState>> {
-        let row = sqlx::query("SELECT state FROM operations WHERE operation_id = ?")
-            .bind(operation_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql =
+            portable(self.pool, "SELECT state FROM operations WHERE operation_id = ?").await?;
+        let row = sqlx::query(&sql).bind(operation_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => {
@@ -477,10 +488,10 @@ impl<'a> OperationsStore<'a> {
 
     /// Read an op's provider handle (the recorded resource id).
     pub async fn provider_handle_of(&self, operation_id: &str) -> OpResult<Option<String>> {
-        let row = sqlx::query("SELECT provider_handle FROM operations WHERE operation_id = ?")
-            .bind(operation_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql =
+            portable(self.pool, "SELECT provider_handle FROM operations WHERE operation_id = ?")
+                .await?;
+        let row = sqlx::query(&sql).bind(operation_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(row.try_get::<Option<String>, _>("provider_handle")?),

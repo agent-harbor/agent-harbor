@@ -18,6 +18,7 @@
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::db_now;
+use crate::dialect::portable;
 
 /// Outcome of an executor-side epoch check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +61,13 @@ impl<'a> ExecutorEpochStore<'a> {
         cell_id: &str,
         shard_id: &str,
     ) -> ExecutorEpochResult<Option<i64>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             "SELECT accepted_epoch FROM executor_accepted_epochs \
              WHERE cell_id = ? AND shard_id = ?",
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(cell_id)
         .bind(shard_id)
         .fetch_optional(self.pool)
@@ -95,7 +99,8 @@ impl<'a> ExecutorEpochStore<'a> {
         // Insert the row if absent (first sight of this key); never lowers an
         // existing value. The `WHERE` on the conflict path guarantees the
         // stored value only ever moves up.
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO executor_accepted_epochs (cell_id, shard_id, accepted_epoch, updated_at)
             VALUES (?, ?, ?, ?)
@@ -112,6 +117,8 @@ impl<'a> ExecutorEpochStore<'a> {
                 END
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(cell_id)
         .bind(shard_id)
         .bind(epoch)

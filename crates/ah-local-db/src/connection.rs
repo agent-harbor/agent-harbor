@@ -572,6 +572,36 @@ impl Database {
                 None
             }
         } else {
+            // PostgreSQL: the `sqlx::migrate!` macro does not work against an
+            // `AnyPool`, so run the PostgreSQL-flavoured migration set on a
+            // throwaway `PgPool` first, exactly as `open_postgres` does. The
+            // default `./migrations` set is the SQLite dialect (its
+            // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
+            // PostgreSQL rejects); the durable-HA tables live in the
+            // portable `./migrations/postgres` set.
+            let pg_options = PgConnectOptions::from_str(url)
+                .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
+            let pg_pool = PgPoolOptions::new()
+                .min_connections(1)
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(config.connect_timeout))
+                .connect_with(pg_options)
+                .await
+                .map_err(|e| {
+                    crate::Error::generic(format!(
+                        "Failed to connect PostgreSQL pool for migrations: {}",
+                        e
+                    ))
+                })?;
+
+            sqlx::migrate!("./migrations/postgres")
+                .run(&pg_pool)
+                .await
+                .map_err(|e| {
+                    crate::Error::migration(format!("Failed to run migrations: {}", e))
+                })?;
+
+            pg_pool.close().await;
             None
         };
 
@@ -841,10 +871,19 @@ impl Database {
             })?;
         }
 
-        // Run PostgreSQL migrations
-        // Note: PostgreSQL migrations are stored in migrations/postgres/
-        // For now, we use the standard migrations which are compatible with sqlx::any
-        sqlx::migrate!("./migrations")
+        // Run PostgreSQL migrations.
+        //
+        // The default `./migrations` set is the SQLite dialect: its
+        // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
+        // PostgreSQL rejects (`syntax error at or near "AUTOINCREMENT"`).
+        // The PostgreSQL-flavoured set lives in `./migrations/postgres` and
+        // carries the durable-HA tables (instance_leases, server_nodes,
+        // shards, operations, executor_accepted_epochs, executor_gateways,
+        // commands, executor_command_journal, session_events,
+        // session_event_cursors) plus the vault/device/pkce schema, all in
+        // portable TEXT/INTEGER types so the `Any`-driver stores bind
+        // identically across both backends.
+        sqlx::migrate!("./migrations/postgres")
             .run(&pg_pool)
             .await
             .map_err(|e| crate::Error::migration(format!("Failed to run migrations: {}", e)))?;

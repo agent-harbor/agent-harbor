@@ -35,6 +35,7 @@
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::{db_now, db_now_plus};
+use crate::dialect::portable;
 
 /// A `executor_gateways` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,13 +86,16 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// Idempotent; never resets an existing row.
     pub async fn ensure(&self, cell_id: &str, executor_id: &str) -> GatewayResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch, lease_deadline)
             VALUES (?, ?, NULL, 0, ?)
             ON CONFLICT(executor_id) DO NOTHING
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(cell_id)
         .bind(executor_id)
         .bind(&now)
@@ -123,7 +127,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         let now = db_now(self.pool).await?;
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
 
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE executor_gateways
                SET owner_node = ?,
@@ -135,6 +140,8 @@ impl<'a> ExecutorGatewayStore<'a> {
                      OR lease_deadline < ? )
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(node_id)
         .bind(&deadline)
         .bind(cell_id)
@@ -167,7 +174,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         ttl_secs: i64,
     ) -> GatewayResult<bool> {
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE executor_gateways
                SET lease_deadline = ?
@@ -175,6 +183,8 @@ impl<'a> ExecutorGatewayStore<'a> {
                AND owner_node = ? AND epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&deadline)
         .bind(cell_id)
         .bind(executor_id)
@@ -196,7 +206,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         node_id: &str,
         epoch: i64,
     ) -> GatewayResult<bool> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE executor_gateways
                SET owner_node = NULL, lease_deadline = NULL
@@ -204,6 +215,8 @@ impl<'a> ExecutorGatewayStore<'a> {
                AND owner_node = ? AND epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(cell_id)
         .bind(executor_id)
         .bind(node_id)
@@ -220,13 +233,16 @@ impl<'a> ExecutorGatewayStore<'a> {
         cell_id: &str,
         executor_id: &str,
     ) -> GatewayResult<Option<ExecutorGateway>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT cell_id, executor_id, owner_node, epoch, lease_deadline
               FROM executor_gateways
              WHERE cell_id = ? AND executor_id = ?
             "#,
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(cell_id)
         .bind(executor_id)
         .fetch_optional(self.pool)
@@ -249,7 +265,8 @@ impl<'a> ExecutorGatewayStore<'a> {
 
     /// List the gateway entries owned by `node_id`.
     pub async fn list_owned_by(&self, node_id: &str) -> GatewayResult<Vec<ExecutorGateway>> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT cell_id, executor_id, owner_node, epoch, lease_deadline
               FROM executor_gateways
@@ -257,6 +274,8 @@ impl<'a> ExecutorGatewayStore<'a> {
              ORDER BY executor_id
             "#,
         )
+        .await?;
+        let rows = sqlx::query(&sql)
         .bind(node_id)
         .fetch_all(self.pool)
         .await?;
@@ -273,9 +292,12 @@ impl<'a> ExecutorGatewayStore<'a> {
         offset_secs: i64,
     ) -> GatewayResult<()> {
         let deadline = db_now_plus(self.pool, offset_secs).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             "UPDATE executor_gateways SET lease_deadline = ? WHERE cell_id = ? AND executor_id = ?",
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(&deadline)
         .bind(cell_id)
         .bind(executor_id)

@@ -11,6 +11,7 @@ pub mod commands;
 pub mod connection;
 pub mod db_time;
 pub mod delegated_agents;
+pub mod dialect;
 pub mod enrollment;
 pub mod executor_epoch;
 pub mod executor_features;

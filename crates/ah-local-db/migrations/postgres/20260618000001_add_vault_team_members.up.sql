@@ -7,15 +7,16 @@
 -- membership metadata; it never holds a private key and never decrypts anything.
 --
 -- Public keys are stored hex-encoded as TEXT so the `Any`-driver handlers bind
--- strings identically on SQLite and PostgreSQL. `user_id` is intentionally NOT
--- a foreign key here: the `users` table is provisioned by the platform-side
--- schema (not part of this PostgreSQL migration set), so we avoid a dangling
--- reference and enforce referential integrity at the application layer, exactly
--- as the `vault_devices` / `vault_objects` PostgreSQL migrations do.
+-- strings identically on SQLite and PostgreSQL. `user_id` REFERENCES users(id)
+-- ON DELETE CASCADE, matching the SQLite migration: the `users` table is part
+-- of this PostgreSQL set (see `20260419000001_platform_schema`), so the FK is
+-- restored for full semantic equivalence across both backends. The M5
+-- TeamMembershipStore upserts the `users` row before publishing a membership
+-- precisely so this FK holds on PostgreSQL.
 
 CREATE TABLE IF NOT EXISTS vault_team_members (
     id              TEXT PRIMARY KEY,
-    user_id         TEXT NOT NULL,
+    user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     tenant_id       TEXT,
     team_id         TEXT NOT NULL,
     member_id       TEXT NOT NULL,

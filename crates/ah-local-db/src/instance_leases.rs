@@ -34,6 +34,8 @@ use std::collections::BTreeMap;
 
 use sqlx::{AnyPool, Row};
 
+use crate::dialect::portable;
+
 /// Lease lifecycle state machine (observed `state`), §2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaseState {
@@ -278,7 +280,8 @@ impl<'a> LeaseStore<'a> {
         // statement is its own (committed) transaction, satisfying I1 — there
         // is no later step in this function that could leave the row
         // un-committed.
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO instance_leases
                 (lease_id, tenant_id, session_id, session_group_id,
@@ -289,6 +292,8 @@ impl<'a> LeaseStore<'a> {
             ON CONFLICT(lease_id) DO NOTHING
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(&params.lease_id)
         .bind(&params.tenant_id)
         .bind(&params.session_id)
@@ -316,7 +321,8 @@ impl<'a> LeaseStore<'a> {
         cloud_resource_uri: Option<&str>,
     ) -> LeaseResult<()> {
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET vm_id = ?,
@@ -325,6 +331,8 @@ impl<'a> LeaseStore<'a> {
              WHERE lease_id = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(vm_id)
         .bind(cloud_resource_uri)
         .bind(&now)
@@ -344,7 +352,8 @@ impl<'a> LeaseStore<'a> {
     /// terminal state is not regressed.
     pub async fn mark_running(&self, lease_id: &str, executor_id: Option<&str>) -> LeaseResult<()> {
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET state = 'running',
@@ -355,6 +364,8 @@ impl<'a> LeaseStore<'a> {
                AND state NOT IN ('terminated', 'failed')
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(executor_id)
         .bind(&now)
         .bind(&now)
@@ -377,7 +388,8 @@ impl<'a> LeaseStore<'a> {
     /// Idempotent.
     pub async fn mark_desired_terminated(&self, lease_id: &str) -> LeaseResult<()> {
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET desired = 'terminated',
@@ -385,6 +397,8 @@ impl<'a> LeaseStore<'a> {
              WHERE lease_id = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&now)
         .bind(lease_id)
         .execute(self.pool)
@@ -410,7 +424,8 @@ impl<'a> LeaseStore<'a> {
             });
         }
         let now = now_iso8601();
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET desired = 'stopped',
@@ -418,6 +433,8 @@ impl<'a> LeaseStore<'a> {
              WHERE lease_id = ?
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(&now)
         .bind(lease_id)
         .execute(self.pool)
@@ -444,7 +461,8 @@ impl<'a> LeaseStore<'a> {
             });
         }
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET state = 'terminated',
@@ -453,6 +471,8 @@ impl<'a> LeaseStore<'a> {
                AND state <> 'terminated'
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&now)
         .bind(lease_id)
         .execute(self.pool)
@@ -470,7 +490,8 @@ impl<'a> LeaseStore<'a> {
     /// Idempotent; does not regress an already-`terminated` lease.
     pub async fn mark_failed(&self, lease_id: &str) -> LeaseResult<()> {
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET state = 'failed',
@@ -479,6 +500,8 @@ impl<'a> LeaseStore<'a> {
                AND state NOT IN ('terminated', 'failed')
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&now)
         .bind(lease_id)
         .execute(self.pool)
@@ -521,7 +544,8 @@ impl<'a> LeaseStore<'a> {
             });
         }
         let now = now_iso8601();
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET state = ?,
@@ -530,6 +554,8 @@ impl<'a> LeaseStore<'a> {
                AND state NOT IN ('terminated', 'failed')
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(state)
         .bind(&now)
         .bind(lease_id)
@@ -543,7 +569,8 @@ impl<'a> LeaseStore<'a> {
     /// touch the observed `state` — the reconciler drives `state→running`.
     pub async fn mark_desired_running(&self, lease_id: &str) -> LeaseResult<()> {
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET desired = 'running',
@@ -551,6 +578,8 @@ impl<'a> LeaseStore<'a> {
              WHERE lease_id = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&now)
         .bind(lease_id)
         .execute(self.pool)
@@ -567,7 +596,8 @@ impl<'a> LeaseStore<'a> {
     /// not change `state`/`desired`. Idempotent.
     pub async fn set_last_seen(&self, lease_id: &str) -> LeaseResult<()> {
         let now = now_iso8601();
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE instance_leases
                SET last_seen_at = ?,
@@ -575,6 +605,8 @@ impl<'a> LeaseStore<'a> {
              WHERE lease_id = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&now)
         .bind(&now)
         .bind(lease_id)
@@ -589,7 +621,8 @@ impl<'a> LeaseStore<'a> {
 
     /// Read a single lease by id.
     pub async fn get(&self, lease_id: &str) -> LeaseResult<Option<InstanceLease>> {
-        let row = sqlx::query(SELECT_COLUMNS).bind(lease_id).fetch_optional(self.pool).await?;
+        let sql = portable(self.pool, SELECT_COLUMNS).await?;
+        let row = sqlx::query(&sql).bind(lease_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(row_to_lease(&row)?)),
@@ -605,10 +638,15 @@ impl<'a> LeaseStore<'a> {
         &self,
         orchestrator: &str,
     ) -> LeaseResult<Vec<InstanceLease>> {
-        let rows = sqlx::query(&format!(
-            "{SELECT_LIST_COLUMNS} WHERE orchestrator = ? \
-             AND state NOT IN ('terminated', 'failed') ORDER BY lease_id"
-        ))
+        let sql = portable(
+            self.pool,
+            &format!(
+                "{SELECT_LIST_COLUMNS} WHERE orchestrator = ? \
+                 AND state NOT IN ('terminated', 'failed') ORDER BY lease_id"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
         .bind(orchestrator)
         .fetch_all(self.pool)
         .await?;
@@ -618,10 +656,10 @@ impl<'a> LeaseStore<'a> {
     /// Count rows for a lease id (used by tests to prove idempotency — a
     /// repeated `intend()` must not create a second row).
     pub async fn count(&self, lease_id: &str) -> LeaseResult<i64> {
-        let row = sqlx::query("SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?")
-            .bind(lease_id)
-            .fetch_one(self.pool)
-            .await?;
+        let sql =
+            portable(self.pool, "SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?")
+                .await?;
+        let row = sqlx::query(&sql).bind(lease_id).fetch_one(self.pool).await?;
         Ok(row.try_get::<i64, _>("n")?)
     }
 

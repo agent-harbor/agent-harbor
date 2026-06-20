@@ -30,6 +30,7 @@
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::db_now;
+use crate::dialect::portable;
 
 /// The default cell id for single-cell deployments (§4: `cell_id` rides on
 /// every fencing tuple so the move to a cell-based topology — M9 — needs no
@@ -129,7 +130,8 @@ impl<'a> ServerNodeStore<'a> {
     /// Register (or refresh) this replica's row. Idempotent on `node_id`.
     pub async fn register(&self, node_id: &str, version: &str, endpoint: &str) -> ShardResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO server_nodes (node_id, version, endpoint, started_at, heartbeat_at)
             VALUES (?, ?, ?, ?, ?)
@@ -139,6 +141,8 @@ impl<'a> ServerNodeStore<'a> {
                 heartbeat_at = excluded.heartbeat_at
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(node_id)
         .bind(version)
         .bind(endpoint)
@@ -152,7 +156,10 @@ impl<'a> ServerNodeStore<'a> {
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
     pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query("UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?")
+        let sql =
+            portable(self.pool, "UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?")
+                .await?;
+        sqlx::query(&sql)
             .bind(&now)
             .bind(node_id)
             .execute(self.pool)
@@ -181,7 +188,8 @@ impl<'a> ShardStore<'a> {
         partition_id: &str,
     ) -> ShardResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO shards
                 (cell_id, shard_id, org_id, partition_id, owner_node, epoch, lease_deadline)
@@ -189,6 +197,8 @@ impl<'a> ShardStore<'a> {
             ON CONFLICT(shard_id) DO NOTHING
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(cell_id)
         .bind(shard_id)
         .bind(org_id)
@@ -228,7 +238,8 @@ impl<'a> ShardStore<'a> {
         // NOT bump (it is a renewal — see `renew`), so we only bump when the
         // shard is genuinely (re)claimed: unowned/expired/owned-by-someone-else
         // -that-expired. Owned-by-us-and-live is handled by `renew`.
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE shards
                SET owner_node = ?,
@@ -240,6 +251,8 @@ impl<'a> ShardStore<'a> {
                      OR lease_deadline < ? )
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(node_id)
         .bind(&deadline)
         .bind(cell_id)
@@ -274,7 +287,8 @@ impl<'a> ShardStore<'a> {
         ttl_secs: i64,
     ) -> ShardResult<bool> {
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE shards
                SET lease_deadline = ?
@@ -282,6 +296,8 @@ impl<'a> ShardStore<'a> {
                AND owner_node = ? AND epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&deadline)
         .bind(cell_id)
         .bind(shard_id)
@@ -303,7 +319,8 @@ impl<'a> ShardStore<'a> {
         node_id: &str,
         epoch: i64,
     ) -> ShardResult<bool> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE shards
                SET owner_node = NULL, lease_deadline = NULL
@@ -311,6 +328,8 @@ impl<'a> ShardStore<'a> {
                AND owner_node = ? AND epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(cell_id)
         .bind(shard_id)
         .bind(node_id)
@@ -333,7 +352,8 @@ impl<'a> ShardStore<'a> {
         epoch: i64,
     ) -> ShardResult<bool> {
         let now = db_now(self.pool).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE shards
                SET split_state = ?, split_cutover_epoch = ?, lease_deadline = ?
@@ -341,6 +361,8 @@ impl<'a> ShardStore<'a> {
                AND owner_node = ? AND epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(SplitState::Quiescing.as_str())
         .bind(epoch)
         .bind(&now)
@@ -367,7 +389,8 @@ impl<'a> ShardStore<'a> {
         ttl_secs: i64,
     ) -> ShardResult<Option<i64>> {
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE shards
                SET epoch = ? , split_state = ?, lease_deadline = ?
@@ -375,6 +398,8 @@ impl<'a> ShardStore<'a> {
                AND owner_node = ? AND epoch = ? AND split_cutover_epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(cutover_epoch + 1)
         .bind(SplitState::CutOver.as_str())
         .bind(&deadline)
@@ -408,12 +433,15 @@ impl<'a> ShardStore<'a> {
         shard_id: &str,
         expected_epoch: i64,
     ) -> ShardResult<bool> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE shards SET epoch = epoch + 1
              WHERE cell_id = ? AND shard_id = ? AND epoch = ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(cell_id)
         .bind(shard_id)
         .bind(expected_epoch)
@@ -434,7 +462,12 @@ impl<'a> ShardStore<'a> {
         offset_secs: i64,
     ) -> ShardResult<()> {
         let deadline = db_now_plus(self.pool, offset_secs).await?;
-        sqlx::query("UPDATE shards SET lease_deadline = ? WHERE cell_id = ? AND shard_id = ?")
+        let sql = portable(
+            self.pool,
+            "UPDATE shards SET lease_deadline = ? WHERE cell_id = ? AND shard_id = ?",
+        )
+        .await?;
+        sqlx::query(&sql)
             .bind(&deadline)
             .bind(cell_id)
             .bind(shard_id)
@@ -445,7 +478,8 @@ impl<'a> ShardStore<'a> {
 
     /// Read a shard row by `(cell_id, shard_id)`.
     pub async fn get(&self, cell_id: &str, shard_id: &str) -> ShardResult<Option<Shard>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT cell_id, shard_id, org_id, partition_id, owner_node, epoch,
                    lease_deadline, split_state, split_cutover_epoch
@@ -453,6 +487,8 @@ impl<'a> ShardStore<'a> {
              WHERE cell_id = ? AND shard_id = ?
             "#,
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(cell_id)
         .bind(shard_id)
         .fetch_optional(self.pool)
@@ -472,7 +508,8 @@ impl<'a> ShardStore<'a> {
     /// List shards owned by `node_id`. Used by a peer reclaiming a dead
     /// owner's shards.
     pub async fn list_owned_by(&self, node_id: &str) -> ShardResult<Vec<Shard>> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT cell_id, shard_id, org_id, partition_id, owner_node, epoch,
                    lease_deadline, split_state, split_cutover_epoch
@@ -481,6 +518,8 @@ impl<'a> ShardStore<'a> {
              ORDER BY shard_id
             "#,
         )
+        .await?;
+        let rows = sqlx::query(&sql)
         .bind(node_id)
         .fetch_all(self.pool)
         .await?;

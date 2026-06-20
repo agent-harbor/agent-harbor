@@ -37,6 +37,7 @@
 use sqlx::{AnyPool, Row, Transaction};
 
 use crate::db_time::{backend_is_postgres, db_now, db_now_plus};
+use crate::dialect::{portable, portable_conn};
 
 /// Default retention window for completed/dead-lettered command rows + their
 /// dedupe journal (§4 "Retention"): a late redelivery inside this window still
@@ -214,7 +215,8 @@ impl<'a> CommandStore<'a> {
         let expires_at: Option<String> = cmd
             .expires_in_secs
             .map(|secs| add_secs_iso(now, secs));
-        sqlx::query(
+        let sql = portable_conn(
+            tx,
             r#"
             INSERT INTO commands
                 (command_id, executor_id, cell_id, shard_id, org_id, shard_epoch,
@@ -223,7 +225,8 @@ impl<'a> CommandStore<'a> {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)
             ON CONFLICT(command_id) DO NOTHING
             "#,
-        )
+        );
+        sqlx::query(&sql)
         .bind(&cmd.command_id)
         .bind(&cmd.executor_id)
         .bind(&cmd.cell_id)
@@ -389,12 +392,15 @@ impl<'a> CommandStore<'a> {
     /// Fenced on `claim_owner` so only the holder advances it. Returns `true`
     /// when it applied.
     pub async fn mark_sent(&self, command_id: &str, gateway_node: &str) -> CommandResult<bool> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE commands SET state = 'sent'
              WHERE command_id = ? AND claim_owner = ? AND state = 'claimed'
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(command_id)
         .bind(gateway_node)
         .execute(self.pool)
@@ -437,7 +443,9 @@ impl<'a> CommandStore<'a> {
         result: Option<&str>,
     ) -> CommandResult<CommandState> {
         let now = db_now(self.pool).await?;
-        let attempt: i64 = sqlx::query("SELECT attempt_count FROM commands WHERE command_id = ?")
+        let attempt_sql =
+            portable(self.pool, "SELECT attempt_count FROM commands WHERE command_id = ?").await?;
+        let attempt: i64 = sqlx::query(&attempt_sql)
             .bind(command_id)
             .fetch_optional(self.pool)
             .await?
@@ -459,7 +467,8 @@ impl<'a> CommandStore<'a> {
             Ok(CommandState::DeadLetter)
         } else {
             let next = add_secs_iso(&now, backoff_secs);
-            sqlx::query(
+            let sql = portable(
+                self.pool,
                 r#"
                 UPDATE commands SET
                     state = 'queued', next_attempt_at = ?, claim_owner = NULL,
@@ -467,6 +476,8 @@ impl<'a> CommandStore<'a> {
                  WHERE command_id = ?
                 "#,
             )
+            .await?;
+            sqlx::query(&sql)
             .bind(&next)
             .bind(error_class.as_str())
             .bind(command_id)
@@ -482,13 +493,16 @@ impl<'a> CommandStore<'a> {
     /// (compensating) command instead. Returns `true` when the cancel applied.
     pub async fn cancel(&self, command_id: &str) -> CommandResult<bool> {
         let now = db_now(self.pool).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE commands SET state = 'cancelled', completed_at = ?,
                                 claim_owner = NULL, claim_deadline = NULL
              WHERE command_id = ? AND state IN ('queued', 'claimed')
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&now)
         .bind(command_id)
         .execute(self.pool)
@@ -500,7 +514,8 @@ impl<'a> CommandStore<'a> {
     /// Move every command past its `expires_at` (and still in flight) to
     /// `dead_letter` (§4 "Backpressure" → TTL → dead-letter). Returns the count.
     pub async fn dead_letter_expired(&self, now: &str) -> CommandResult<u64> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE commands SET state = 'dead_letter', error_class = 'expired',
                                 completed_at = ?
@@ -508,6 +523,8 @@ impl<'a> CommandStore<'a> {
                AND expires_at IS NOT NULL AND expires_at <= ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(now)
         .bind(now)
         .execute(self.pool)
@@ -528,7 +545,8 @@ impl<'a> CommandStore<'a> {
     /// re-claim and REDELIVER them. The executor-side dedupe prevents double
     /// execution on redelivery. Returns the count.
     pub async fn reclaim_expired_claims(&self, now: &str) -> CommandResult<u64> {
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE commands SET state = 'queued', claim_owner = NULL,
                                 claim_deadline = NULL
@@ -536,6 +554,8 @@ impl<'a> CommandStore<'a> {
                AND claim_deadline IS NOT NULL AND claim_deadline < ?
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(now)
         .execute(self.pool)
         .await?
@@ -547,13 +567,16 @@ impl<'a> CommandStore<'a> {
     /// than `retention_secs` after `completed_at`. Returns the count deleted.
     pub async fn purge_retained(&self, retention_secs: i64) -> CommandResult<u64> {
         let cutoff = db_now_plus(self.pool, -retention_secs).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             DELETE FROM commands
              WHERE completed_at IS NOT NULL AND completed_at < ?
                AND state IN ('succeeded','failed','outcome_unknown','cancelled','dead_letter')
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&cutoff)
         .execute(self.pool)
         .await?
@@ -575,8 +598,10 @@ impl<'a> CommandStore<'a> {
         } else {
             ""
         };
-        let sql = format!(
-            r#"
+        let sql = portable(
+            self.pool,
+            &format!(
+                r#"
             UPDATE commands
                SET state = ?,
                    result = COALESCE(?, result),
@@ -584,7 +609,9 @@ impl<'a> CommandStore<'a> {
                    completed_at = ?{claim_clause}
              WHERE command_id = ?
             "#
-        );
+            ),
+        )
+        .await?;
         let affected = sqlx::query(&sql)
             .bind(state.as_str())
             .bind(result)
@@ -602,10 +629,8 @@ impl<'a> CommandStore<'a> {
 
     /// Read a command's state.
     pub async fn state_of(&self, command_id: &str) -> CommandResult<Option<CommandState>> {
-        let row = sqlx::query("SELECT state FROM commands WHERE command_id = ?")
-            .bind(command_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql = portable(self.pool, "SELECT state FROM commands WHERE command_id = ?").await?;
+        let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(CommandState::from_str(&row.try_get::<String, _>("state")?)),
@@ -614,10 +639,8 @@ impl<'a> CommandStore<'a> {
 
     /// Read a command's recorded result blob.
     pub async fn result_of(&self, command_id: &str) -> CommandResult<Option<String>> {
-        let row = sqlx::query("SELECT result FROM commands WHERE command_id = ?")
-            .bind(command_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql = portable(self.pool, "SELECT result FROM commands WHERE command_id = ?").await?;
+        let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(row.try_get::<Option<String>, _>("result")?),
@@ -626,10 +649,9 @@ impl<'a> CommandStore<'a> {
 
     /// Read a command's current attempt count (test/metrics support).
     pub async fn attempt_count_of(&self, command_id: &str) -> CommandResult<Option<i64>> {
-        let row = sqlx::query("SELECT attempt_count FROM commands WHERE command_id = ?")
-            .bind(command_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql =
+            portable(self.pool, "SELECT attempt_count FROM commands WHERE command_id = ?").await?;
+        let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(row.try_get::<i64, _>("attempt_count")?)),
@@ -646,7 +668,10 @@ impl<'a> CommandStore<'a> {
         offset_secs: i64,
     ) -> CommandResult<()> {
         let deadline = db_now_plus(self.pool, offset_secs).await?;
-        sqlx::query("UPDATE commands SET claim_deadline = ? WHERE command_id = ?")
+        let sql =
+            portable(self.pool, "UPDATE commands SET claim_deadline = ? WHERE command_id = ?")
+                .await?;
+        sqlx::query(&sql)
             .bind(&deadline)
             .bind(command_id)
             .execute(self.pool)
@@ -660,9 +685,12 @@ impl<'a> CommandStore<'a> {
         executor_id: &str,
         state: CommandState,
     ) -> CommandResult<i64> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             "SELECT COUNT(*) AS n FROM commands WHERE executor_id = ? AND state = ?",
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(executor_id)
         .bind(state.as_str())
         .fetch_one(self.pool)

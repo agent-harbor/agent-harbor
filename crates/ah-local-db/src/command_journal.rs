@@ -32,6 +32,7 @@
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::db_now;
+use crate::dialect::portable;
 
 /// Journal state of a command on the executor (`executor_command_journal.state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,25 +133,31 @@ impl<'a> CommandJournalStore<'a> {
     pub async fn recover_on_restart(&self) -> JournalResult<u64> {
         let now = db_now(self.pool).await?;
         // Non-idempotent started → outcome_unknown (never auto-re-executed).
-        let unknown = sqlx::query(
+        let unknown_sql = portable(
+            self.pool,
             r#"
             UPDATE executor_command_journal
                SET state = 'outcome_unknown', updated_at = ?
              WHERE state = 'started' AND idempotent = 0
             "#,
         )
+        .await?;
+        let unknown = sqlx::query(&unknown_sql)
         .bind(&now)
         .execute(self.pool)
         .await?
         .rows_affected();
         // Idempotent started → received (safe to retry from scratch).
-        sqlx::query(
+        let reset_sql = portable(
+            self.pool,
             r#"
             UPDATE executor_command_journal
                SET state = 'received', updated_at = ?
              WHERE state = 'started' AND idempotent = 1
             "#,
         )
+        .await?;
+        sqlx::query(&reset_sql)
         .bind(&now)
         .execute(self.pool)
         .await?;
@@ -194,7 +201,8 @@ impl<'a> CommandJournalStore<'a> {
         }
         // First sight: record `received` then signal Execute.
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO executor_command_journal
                 (command_id, idempotent, state, result, created_at, updated_at)
@@ -202,6 +210,8 @@ impl<'a> CommandJournalStore<'a> {
             ON CONFLICT(command_id) DO NOTHING
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(command_id)
         .bind(i64::from(idempotent))
         .bind(&now)
@@ -217,9 +227,12 @@ impl<'a> CommandJournalStore<'a> {
     /// into `outcome_unknown` for a non-idempotent command.
     pub async fn mark_started(&self, command_id: &str) -> JournalResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             "UPDATE executor_command_journal SET state = 'started', updated_at = ? WHERE command_id = ?",
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(&now)
         .bind(command_id)
         .execute(self.pool)
@@ -244,9 +257,12 @@ impl<'a> CommandJournalStore<'a> {
         result: Option<&str>,
     ) -> JournalResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             "UPDATE executor_command_journal SET state = ?, result = ?, updated_at = ? WHERE command_id = ?",
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(state.as_str())
         .bind(result)
         .bind(&now)
@@ -258,9 +274,12 @@ impl<'a> CommandJournalStore<'a> {
 
     /// Read a journal entry.
     pub async fn get(&self, command_id: &str) -> JournalResult<Option<JournalEntry>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             "SELECT command_id, idempotent, state, result FROM executor_command_journal WHERE command_id = ?",
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(command_id)
         .fetch_optional(self.pool)
         .await?;
@@ -280,13 +299,16 @@ impl<'a> CommandJournalStore<'a> {
     /// `updated_at` (§4 "Retention" of dedupe records). Returns the count.
     pub async fn purge_retained(&self, retention_secs: i64) -> JournalResult<u64> {
         let cutoff = crate::db_time::db_now_plus(self.pool, -retention_secs).await?;
-        let affected = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             DELETE FROM executor_command_journal
              WHERE updated_at < ?
                AND state IN ('succeeded','failed','outcome_unknown')
             "#,
         )
+        .await?;
+        let affected = sqlx::query(&sql)
         .bind(&cutoff)
         .execute(self.pool)
         .await?

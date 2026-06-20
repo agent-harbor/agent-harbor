@@ -24,6 +24,7 @@
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::db_now;
+use crate::dialect::portable;
 
 /// A durable session event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,23 +70,32 @@ impl<'a> SessionEventStore<'a> {
         payload: Option<&str>,
     ) -> SessionEventResult<i64> {
         let now = db_now(self.pool).await?;
+        // Build dialect-portable query strings once (the backend cannot change
+        // mid-call). Both the seq-allocation SELECT and the INSERT carry `?`
+        // placeholders that PostgreSQL needs rewritten to `$n`.
+        let next_sql = portable(
+            self.pool,
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
+        )
+        .await?;
+        let insert_sql = portable(
+            self.pool,
+            r#"
+                INSERT INTO session_events (session_id, seq, kind, payload, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                "#,
+        )
+        .await?;
         // Bounded retry on a PK collision (two replicas racing the same next seq).
         for _ in 0..16 {
             let mut tx = self.pool.begin().await?;
-            let next: i64 = sqlx::query(
-                "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
-            )
+            let next: i64 = sqlx::query(&next_sql)
             .bind(session_id)
             .fetch_one(&mut *tx)
             .await?
             .try_get("next")?;
 
-            let res = sqlx::query(
-                r#"
-                INSERT INTO session_events (session_id, seq, kind, payload, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                "#,
-            )
+            let res = sqlx::query(&insert_sql)
             .bind(session_id)
             .bind(next)
             .bind(kind)
@@ -107,19 +117,12 @@ impl<'a> SessionEventStore<'a> {
             }
         }
         // Final attempt surfaces the real error.
-        let next: i64 = sqlx::query(
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
-        )
+        let next: i64 = sqlx::query(&next_sql)
         .bind(session_id)
         .fetch_one(self.pool)
         .await?
         .try_get("next")?;
-        sqlx::query(
-            r#"
-            INSERT INTO session_events (session_id, seq, kind, payload, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            "#,
-        )
+        sqlx::query(&insert_sql)
         .bind(session_id)
         .bind(next)
         .bind(kind)
@@ -139,7 +142,8 @@ impl<'a> SessionEventStore<'a> {
         session_id: &str,
         after_seq: i64,
     ) -> SessionEventResult<Vec<SessionEvent>> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT session_id, seq, kind, payload, created_at
               FROM session_events
@@ -147,6 +151,8 @@ impl<'a> SessionEventStore<'a> {
              ORDER BY seq ASC
             "#,
         )
+        .await?;
+        let rows = sqlx::query(&sql)
         .bind(session_id)
         .bind(after_seq)
         .fetch_all(self.pool)
@@ -174,7 +180,8 @@ impl<'a> SessionEventStore<'a> {
         acked_seq: i64,
     ) -> SessionEventResult<()> {
         let now = db_now(self.pool).await?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO session_event_cursors (session_id, consumer_id, acked_seq, updated_at)
             VALUES (?, ?, ?, ?)
@@ -187,6 +194,8 @@ impl<'a> SessionEventStore<'a> {
                 updated_at = excluded.updated_at
             "#,
         )
+        .await?;
+        sqlx::query(&sql)
         .bind(session_id)
         .bind(consumer_id)
         .bind(acked_seq)
@@ -202,9 +211,12 @@ impl<'a> SessionEventStore<'a> {
         session_id: &str,
         consumer_id: &str,
     ) -> SessionEventResult<i64> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             "SELECT acked_seq FROM session_event_cursors WHERE session_id = ? AND consumer_id = ?",
         )
+        .await?;
+        let row = sqlx::query(&sql)
         .bind(session_id)
         .bind(consumer_id)
         .fetch_optional(self.pool)

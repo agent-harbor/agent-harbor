@@ -31,6 +31,14 @@ pub async fn backend_is_postgres(pool: &AnyPool) -> Result<bool, sqlx::Error> {
     Ok(conn.as_mut().backend_name().eq_ignore_ascii_case("PostgreSQL"))
 }
 
+/// Like [`backend_is_postgres`] but reads the backend directly from a live
+/// [`sqlx::AnyConnection`] (e.g. one borrowed from an open transaction), so
+/// queries that run inside a caller's transaction can be made dialect-portable
+/// without acquiring a separate pool connection.
+pub fn conn_is_postgres(conn: &mut sqlx::AnyConnection) -> bool {
+    conn.backend_name().eq_ignore_ascii_case("PostgreSQL")
+}
+
 /// Render the database's current time as an ISO-8601 millisecond UTC string,
 /// evaluated **inside the database** (never on the calling host's clock).
 pub async fn db_now(pool: &AnyPool) -> Result<String, sqlx::Error> {
