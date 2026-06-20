@@ -3235,10 +3235,19 @@ async fn test_manager_context_snapshot_does_not_leak_cross_tenant_task_context_f
     let tenant_a = "11111111-1111-1111-1111-111111111111";
     let tenant_b = "22222222-2222-2222-2222-222222222222";
     let temp = tempfile::tempdir().expect("context file tempdir");
-    let context_path = temp.path().join("tenant-a-context.md");
+    // The task-creation handler confines registered context files to the
+    // workspace's `.ah/` directory (see commit "confine task context files to
+    // workspace ah dir"), so stage the file under `<workspace>/.ah/` and pass
+    // the owning workspace path. The cross-tenant leak assertions below are
+    // unchanged.
+    let workspace = temp.path().join("tenant-a-workspace");
+    let ah_dir = workspace.join(".ah");
+    fs::create_dir_all(&ah_dir).expect("create workspace .ah dir");
+    let context_path = ah_dir.join("tenant-a-context.md");
     fs::write(&context_path, "tenant A private context\n").expect("write tenant A context");
 
     let mut request = sample_task_request(tenant_a, "tenant A context snapshot task");
+    request.workspace_path = Some(workspace.to_string_lossy().to_string());
     request.task_context_files = Some(vec![ContextFile {
         name: "tenant-a-plan".to_string(),
         path: context_path.to_string_lossy().to_string(),
