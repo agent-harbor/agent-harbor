@@ -7,8 +7,7 @@
  * resolution.
  */
 
-const SSR_SERVER_URL =
-  typeof process !== 'undefined' ? process.env?.['SSR_SERVER_URL']?.replace(/\/$/, '') : undefined;
+import { resolveServerApiTarget } from './api-target';
 
 export const API_BASE_URL =
-  typeof window !== 'undefined' ? '/api/v1' : `${SSR_SERVER_URL ?? 'http://localhost:3001'}/api/v1`;
+  typeof window !== 'undefined' ? '/api/v1' : `${resolveServerApiTarget()}/api/v1`;

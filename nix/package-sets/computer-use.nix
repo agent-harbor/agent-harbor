@@ -9,17 +9,20 @@
 # rather than maintaining its own version constants.
 #
 # Package sets defined here:
-# - computerUseRuntimes: Node, Electron, Appium 3, AT-SPI, RustDesk, FFmpeg, Tesseract
+# - computerUseRuntimes: Node, Electron, Appium 3, AT-SPI, RustDesk,
+#   Wayland desktop/session/input tools, FFmpeg, wf-recorder, Tesseract
 
 { ... }:
 {
   perSystem =
     {
+      config,
       pkgs,
       ...
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
+      inherit (config.legacyPackages) wf-recorder-patched;
 
       atSpi2Core = pkgs.at-spi2-core;
 
@@ -120,6 +123,14 @@
             --replace-fail \
               '    if accessible.toolkitName != "Qt" and accessible.toolkitName != "at-spi-registry":' \
               '    if False and accessible.toolkitName != "Qt" and accessible.toolkitName != "at-spi-registry":'
+          substituteInPlace selenium-webdriver-at-spi.py \
+            --replace-fail \
+              '    e.set("name", accessible.name)' \
+              '    e.set("name", accessible.name or "")'
+          substituteInPlace selenium-webdriver-at-spi.py \
+            --replace-fail \
+              '    e.set("description", accessible.description)' \
+              '    e.set("description", accessible.description or "")'
         '';
 
         postInstall = ''
@@ -184,9 +195,14 @@
         ]
         ++ pkgs.lib.optionals isLinux [
           pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
+          pkgs.sway # Headless Wayland compositor for desktop sessions
+          pkgs.cage # Fallback wlroots compositor for desktop sessions
+          pkgs.wayland-utils # wayland-info for diagnostics
+          pkgs.wtype # Wayland virtual keyboard input for managed sway sessions
           atSpi2Core # AT-SPI2 accessibility bus (Linux)
           pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
           pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr
+          wf-recorder-patched # Wayland recording for ah desktop record*
           seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime (Linux)
           pkgs.tesseract # OCR engine (Linux)
         ];

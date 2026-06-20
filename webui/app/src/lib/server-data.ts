@@ -8,6 +8,7 @@
 
 import { cache } from '@solidjs/router';
 import { DraftTask, Session } from './api.js';
+import { resolveServerApiTarget } from './api-target';
 
 // Simple logger that respects quiet mode for testing
 const logger = {
@@ -19,10 +20,9 @@ const logger = {
   },
 };
 
-// API base URL for SSR - uses SSR server's proxy
-// The SSR server proxies /api/v1/* to the access point daemon
-// SSR code calls back to itself (localhost:3002) to leverage the proxy
-const API_BASE_URL = process.env['SSR_SERVER_URL'] || 'http://localhost:3001';
+// API base URL for SSR. In dev, this should match the Vite proxy target so
+// server-rendered data and browser-side /api/v1 requests observe the same API.
+const API_BASE_URL = resolveServerApiTarget();
 
 // Response format matching ah-rest-api-contract SessionListResponse
 export interface SessionsResponse {

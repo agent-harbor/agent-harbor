@@ -59,10 +59,28 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 
   # AT-SPI2 via pkg-config
   check_output "pkg-config atspi-2" "^[0-9]" pkg-config --modversion atspi-2
+
+  webdriver_bin="$(command -v selenium-webdriver-at-spi-run || true)"
+  if [[ -n "$webdriver_bin" ]]; then
+    webdriver_root="$(dirname "$(dirname "$(readlink -f "$webdriver_bin")")")"
+    webdriver_py="$webdriver_root/share/selenium-webdriver-at-spi/selenium-webdriver-at-spi.py"
+    check_output \
+      "selenium-webdriver-at-spi nullable names patch" \
+      'accessible\.name or ""' \
+      grep -E 'accessible\.name or ""' "$webdriver_py"
+    check_output \
+      "selenium-webdriver-at-spi nullable descriptions patch" \
+      'accessible\.description or ""' \
+      grep -E 'accessible\.description or ""' "$webdriver_py"
+  else
+    echo "  FAIL  selenium-webdriver-at-spi patches  (binary not found)"
+    fail=$((fail + 1))
+  fi
 else
   echo "  SKIP  tesseract --version  (not Linux)"
   echo "  SKIP  pkg-config atspi-2   (not Linux)"
-  skip=$((skip + 2))
+  echo "  SKIP  selenium-webdriver-at-spi patches  (not Linux)"
+  skip=$((skip + 4))
 fi
 
 echo ""

@@ -5,7 +5,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 
 // ---------------------------------------------------------------------------
@@ -93,56 +93,15 @@ impl LaunchArgs {
         )
         .await?;
 
-        if !target.is_mock() {
-            let command_line = shell_words::join(
-                std::iter::once(self.command.as_str()).chain(self.args.iter().map(String::as_str)),
-            );
-            let client = super::tree::appium_client::AppiumClient::new(target.endpoint());
-            client.check_status().await?;
-            let created = client.create_session_details(Some(&command_line)).await?;
-
-            if self.json {
-                let dr = DesktopResult {
-                    session_id: target.entity.id.clone(),
-                    command: "desktop_launch".into(),
-                    success: true,
-                    data: Some(serde_json::json!({
-                        "launched": self.command,
-                        "args": self.args,
-                        "command_line": command_line,
-                        "webdriver_session_id": created.session_id,
-                        "app_name": created.app_name,
-                    })),
-                    error: None,
-                };
-                println!("{}", serde_json::to_string_pretty(&dr)?);
-            } else {
-                println!(
-                    "Application '{}' appeared in the tree.",
-                    created.app_name.unwrap_or(command_line)
-                );
-            }
-            return Ok(());
-        }
-
         // 1. Spawn the process (detached).
-        let mut cmd = tokio::process::Command::new(&self.command);
-        cmd.args(&self.args);
-        // Don't inherit stdin so the child doesn't block waiting for input.
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to launch '{}': {}", self.command, e))?;
-
-        let pid = child.id().unwrap_or(0);
+        let launched = spawn_app_for_target(&target, &self.command, &self.args)?;
 
         if !self.json {
             eprintln!(
-                "Launched '{}' (pid {}), waiting up to {}s for it to appear in the tree...",
-                self.command, pid, self.timeout
+                "Launched '{}' ({}), waiting up to {}s for it to appear in the tree...",
+                self.command,
+                launched.pid_label(),
+                self.timeout
             );
         }
 
@@ -150,13 +109,11 @@ impl LaunchArgs {
         //    whose name matches the command (case-insensitive substring).
         let deadline = Instant::now() + Duration::from_secs(self.timeout);
         let poll_interval = Duration::from_millis(500);
-        let search_name = self.command.to_lowercase();
+        let search_name = app_search_name(&self.command);
 
         loop {
             if let Ok(apps) = list_apps_from_target(&target).await {
-                if let Some(found) =
-                    apps.iter().find(|a| a.name.to_lowercase().contains(&search_name))
-                {
+                if let Some(found) = apps.iter().find(|a| app_name_matches(&a.name, &search_name)) {
                     if self.json {
                         let dr = DesktopResult {
                             session_id: target.entity.id.clone(),
@@ -164,7 +121,9 @@ impl LaunchArgs {
                             success: true,
                             data: Some(serde_json::json!({
                                 "launched": self.command,
-                                "pid": pid,
+                                "args": self.args,
+                                "pid": launched.pid,
+                                "launch_method": launched.method,
                                 "app_name": found.name,
                                 "app_role": found.role,
                             })),
@@ -187,10 +146,12 @@ impl LaunchArgs {
                         session_id: target.entity.id.clone(),
                         command: "desktop_launch".into(),
                         success: false,
-                        data: Some(serde_json::json!({
-                            "launched": self.command,
-                            "pid": pid,
-                        })),
+                            data: Some(serde_json::json!({
+                                "launched": self.command,
+                                "args": self.args,
+                                "pid": launched.pid,
+                                "launch_method": launched.method,
+                            })),
                         error: Some(ah_domain_types::desktop_protocol::DesktopError {
                             session_id: target.entity.id.clone(),
                             source: "launch".into(),
@@ -212,10 +173,10 @@ impl LaunchArgs {
                 } else {
                     anyhow::bail!(
                         "Timeout after {}s: '{}' did not appear in the accessibility tree. \
-                         The process was launched (pid {}) but may not expose accessibility.",
+                         The process was launched ({}) but may not expose accessibility.",
                         self.timeout,
                         self.command,
-                        pid,
+                        launched.pid_label(),
                     );
                 }
             }
@@ -277,6 +238,188 @@ impl ListAppsArgs {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
+struct LaunchedApp {
+    pid: Option<u32>,
+    method: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl LaunchedApp {
+    fn pid_label(&self) -> String {
+        self.pid
+            .map(|pid| format!("pid {pid}"))
+            .unwrap_or_else(|| format!("method {}", self.method))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_app_for_target(
+    target: &super::session::DesktopTargetSession,
+    command: &str,
+    args: &[String],
+) -> Result<LaunchedApp> {
+    if !target.is_mock() {
+        if let Some(sway_socket) = super::session::sway_ipc_socket_for_entity(&target.entity) {
+            return spawn_app_via_sway(&sway_socket, target, command, args);
+        }
+    }
+
+    let mut cmd = std::process::Command::new(command);
+    cmd.args(args);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+    apply_target_environment(target, &mut cmd)?;
+    configure_detached_app_process(&mut cmd);
+
+    let child = cmd.spawn().with_context(|| format!("Failed to launch '{command}'"))?;
+    Ok(LaunchedApp {
+        pid: Some(child.id()),
+        method: "direct",
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_app_via_sway(
+    sway_socket: &std::path::Path,
+    target: &super::session::DesktopTargetSession,
+    command: &str,
+    args: &[String],
+) -> Result<LaunchedApp> {
+    let command_line = sway_exec_command_line(target, command, args)?;
+    let output = std::process::Command::new("swaymsg")
+        .env("SWAYSOCK", sway_socket)
+        .arg("exec")
+        .arg(&command_line)
+        .output()
+        .with_context(|| {
+            format!(
+                "launch '{command}' through sway IPC {}",
+                sway_socket.display()
+            )
+        })?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "swaymsg exec failed with {}: {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(LaunchedApp {
+        pid: None,
+        method: "swaymsg",
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sway_exec_command_line(
+    target: &super::session::DesktopTargetSession,
+    command: &str,
+    args: &[String],
+) -> Result<String> {
+    let mut words = vec![
+        "env".to_string(),
+        "-u".to_string(),
+        "DISPLAY".to_string(),
+        "-u".to_string(),
+        "NO_AT_BRIDGE".to_string(),
+        "-u".to_string(),
+        "GTK_A11Y".to_string(),
+    ];
+
+    if let Some(metadata) = super::session::load_metadata(&target.entity.id)? {
+        let display_handle = metadata.display_handle.trim();
+        if !display_handle.is_empty()
+            && display_handle != "unknown-display"
+            && !display_handle.starts_with(':')
+        {
+            words.push(format!("WAYLAND_DISPLAY={display_handle}"));
+            words.push("XDG_SESSION_TYPE=wayland".to_string());
+        }
+
+        let accessibility_handle = metadata.accessibility_handle.trim();
+        if !accessibility_handle.is_empty() && accessibility_handle != "unknown-dbus" {
+            words.push(format!("DBUS_SESSION_BUS_ADDRESS={accessibility_handle}"));
+        }
+    }
+
+    words.push(command.to_string());
+    words.extend(args.iter().cloned());
+    Ok(shell_words::join(words.iter().map(String::as_str)))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_target_environment(
+    target: &super::session::DesktopTargetSession,
+    cmd: &mut std::process::Command,
+) -> Result<()> {
+    if target.is_mock() {
+        return Ok(());
+    }
+
+    let Some(metadata) = super::session::load_metadata(&target.entity.id)? else {
+        return Ok(());
+    };
+
+    let display_handle = metadata.display_handle.trim();
+    if !display_handle.is_empty() && display_handle != "unknown-display" {
+        if display_handle.starts_with(':') {
+            cmd.env("DISPLAY", display_handle);
+        } else {
+            cmd.env("WAYLAND_DISPLAY", display_handle);
+            cmd.env("XDG_SESSION_TYPE", "wayland");
+            cmd.env_remove("DISPLAY");
+        }
+    }
+
+    let accessibility_handle = metadata.accessibility_handle.trim();
+    if !accessibility_handle.is_empty() && accessibility_handle != "unknown-dbus" {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", accessibility_handle);
+    }
+    cmd.env_remove("NO_AT_BRIDGE");
+    cmd.env_remove("GTK_A11Y");
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(unix)]
+fn configure_detached_app_process(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    cmd.process_group(0);
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(not(unix))]
+fn configure_detached_app_process(_cmd: &mut std::process::Command) {}
+
+#[cfg(target_os = "linux")]
+fn app_search_name(command: &str) -> String {
+    std::path::Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+        .to_lowercase()
+}
+
+#[cfg(target_os = "linux")]
+fn app_name_matches(accessible_name: &str, command_name: &str) -> bool {
+    let accessible_lower = accessible_name.to_lowercase();
+    let command_lower = command_name.to_lowercase();
+    if accessible_lower.contains(&command_lower) {
+        return true;
+    }
+    normalize_app_name(&accessible_lower).contains(&normalize_app_name(&command_lower))
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_app_name(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_alphanumeric()).collect()
+}
+
 /// A summary of a running application from the tree.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -292,8 +435,6 @@ pub struct AppInfo {
 async fn list_apps_from_target(
     target: &super::session::DesktopTargetSession,
 ) -> Result<Vec<AppInfo>> {
-    use super::tree::appium_client::AppiumClient;
-
     if target.is_mock() {
         let tree = super::session::mock_tree(target);
         return Ok(vec![AppInfo {
@@ -303,6 +444,33 @@ async fn list_apps_from_target(
             child_count: tree.children.len(),
         }]);
     }
+
+    match list_apps_from_appium(target).await {
+        Ok(apps) if !apps.is_empty() => Ok(apps),
+        Ok(apps) => {
+            let sway_apps = list_apps_from_sway(target).unwrap_or_default();
+            if sway_apps.is_empty() {
+                Ok(apps)
+            } else {
+                Ok(sway_apps)
+            }
+        }
+        Err(error) => {
+            let sway_apps = list_apps_from_sway(target).unwrap_or_default();
+            if sway_apps.is_empty() {
+                Err(error)
+            } else {
+                Ok(sway_apps)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn list_apps_from_appium(
+    target: &super::session::DesktopTargetSession,
+) -> Result<Vec<AppInfo>> {
+    use super::tree::appium_client::AppiumClient;
 
     let client = AppiumClient::new(target.endpoint());
     client.check_status().await?;
@@ -342,4 +510,70 @@ async fn list_apps_from_target(
     }
 
     Ok(apps)
+}
+
+#[cfg(target_os = "linux")]
+fn list_apps_from_sway(target: &super::session::DesktopTargetSession) -> Result<Vec<AppInfo>> {
+    let Some(socket) = super::session::sway_ipc_socket_for_entity(&target.entity) else {
+        return Ok(Vec::new());
+    };
+    let output = std::process::Command::new("swaymsg")
+        .env("SWAYSOCK", &socket)
+        .args(["-t", "get_tree"])
+        .output()
+        .with_context(|| format!("query sway tree through {}", socket.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "swaymsg get_tree failed with {}: {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let tree: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("parse sway tree JSON")?;
+    let mut apps = Vec::new();
+    collect_sway_apps(&tree, &mut apps);
+    Ok(apps)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_sway_apps(node: &serde_json::Value, apps: &mut Vec<AppInfo>) {
+    if node.get("type").and_then(serde_json::Value::as_str) == Some("con") {
+        let name = node.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let app_id = node.get("app_id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        if !name.is_empty() || !app_id.is_empty() {
+            let mut states = Vec::new();
+            if node.get("focused").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                states.push("focused".to_string());
+            }
+            if node.get("visible").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                states.push("visible".to_string());
+            }
+            let child_count = node
+                .get("nodes")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            apps.push(AppInfo {
+                name: if name.is_empty() {
+                    app_id.to_string()
+                } else {
+                    name.to_string()
+                },
+                role: "application".to_string(),
+                states,
+                child_count,
+            });
+        }
+    }
+
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+            for child in children {
+                collect_sway_apps(child, apps);
+            }
+        }
+    }
 }

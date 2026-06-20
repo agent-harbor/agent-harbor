@@ -13,6 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ah_automation_sessions::{EntityKind, NewEntity, Registry, read_process_info};
+use ah_domain_types::desktop_session::{
+    DesktopSession, DesktopSessionState, ExecutionMode, RemoteView, RemoteViewState,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -163,6 +166,41 @@ impl TestEnv {
                     idle_timeout: Duration::from_secs(1800),
                 })
                 .expect("register mock desktop session");
+        });
+
+        (session_id, session_host)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register_real_desktop_session(&self, label: &str, endpoint: &str) -> (String, Child) {
+        let session_host = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn fake real desktop session host");
+        let session_host_pid = session_host.id();
+        let session_host_info = wait_for_process_info(session_host_pid)
+            .expect("fake real desktop session host should be visible");
+        let owner_process = read_process_info(std::process::id())
+            .expect("read current process")
+            .expect("current process alive");
+
+        let ordinal = LOG_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let session_id = format!("d-{label}-{}-{ordinal}", std::process::id());
+        with_automation_sessions_dir(&self.runtime_dir, || {
+            let registry = Registry::open(EntityKind::Desktop).expect("desktop registry");
+            registry
+                .register(NewEntity {
+                    id: session_id.clone(),
+                    name: None,
+                    profile: "local".to_string(),
+                    pid: session_host_info.pid,
+                    pid_start_time: session_host_info.start_time,
+                    owner_pid: owner_process.pid,
+                    owner_pid_start_time: owner_process.start_time,
+                    rpc_endpoint: Some(format!("appium:{endpoint}")),
+                    idle_timeout: Duration::from_secs(1800),
+                })
+                .expect("register real desktop session");
         });
 
         (session_id, session_host)
@@ -359,6 +397,191 @@ fn e2e_desktop_session_ancestor_walk_resolves() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group() {
+    let env = TestEnv::new("e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group");
+
+    let shell_script = env._tmp.path().join("detached-shell.sh");
+    let shell_pgrp_file = env._tmp.path().join("shell-pgrp.txt");
+    let session_file = env._tmp.path().join("session.txt");
+    fs::write(
+        &shell_script,
+        format!(
+            "#!/bin/sh\nset -eu\nawk '{{print $5}}' /proc/$$/stat > '{}'\n\"$AH_BIN\" desktop session new --idle-timeout 0 > '{}'\n",
+            shell_pgrp_file.display(),
+            session_file.display(),
+        ),
+    )
+    .expect("shell script");
+
+    let output = env.make_shell_command(&shell_script).output().expect("run detached shell");
+    env.log_output("detached-shell", &["/bin/sh", "detached-shell.sh"], &output);
+    env.assert_success("detached shell", &output);
+
+    let session_id = fs::read_to_string(&session_file).expect("session file").trim().to_string();
+    let shell_pgrp: u32 = fs::read_to_string(&shell_pgrp_file)
+        .expect("shell pgrp")
+        .trim()
+        .parse()
+        .expect("parse shell pgrp");
+    let registration = env.registration_json(&session_id);
+    let host_pid = registration["pid"].as_u64().expect("host pid") as u32;
+    let host_pgrp = read_process_group(host_pid);
+
+    assert_ne!(
+        host_pgrp,
+        shell_pgrp,
+        "desktop lifecycle host must not inherit the invoking shell process group; log={}",
+        env.log_path.display()
+    );
+    assert_eq!(
+        host_pgrp, host_pid,
+        "process_group(0) should make the desktop lifecycle host the leader of its own group"
+    );
+
+    let kill = env.output(
+        "kill-detached",
+        &["desktop", "session", "kill", &session_id],
+    );
+    env.assert_success("kill detached", &kill);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
+    let env = TestEnv::new("e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let webdriver_env_log = env._tmp.path().join("webdriver-env.log");
+    write_executable(
+        &fake_bin.join("selenium-webdriver-at-spi-run"),
+        "#!/bin/sh\nset -eu\nprintf 'custom_bus=%s\\ndbus=%s\\nwayland=%s\\n' \"${CUSTOM_BUS-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" \"${WAYLAND_DISPLAY-unset}\" > \"$FAKE_WEBDRIVER_ENV_LOG\"\npython3 - <<'PY'\nimport os, socket, time\nsock = socket.socket()\nsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsock.bind(('127.0.0.1', int(os.environ['FLASK_PORT'])))\nsock.listen(1)\ntime.sleep(30)\nPY\n",
+    );
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args(["desktop", "session", "new", "--json", "--idle-timeout", "5"])
+        .env("PATH", &path)
+        .env("FAKE_WEBDRIVER_ENV_LOG", &webdriver_env_log)
+        .env("AH_DESKTOP_REUSE_HOST_DISPLAY", "1")
+        .env("AH_DESKTOP_REUSE_HOST_DBUS", "1")
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/tmp/ah-test-existing-bus",
+        )
+        .output()
+        .expect("run desktop session new");
+    env.log_output(
+        "desktop-session-existing-atspi-bus",
+        &["desktop", "session", "new", "--json", "--idle-timeout", "5"],
+        &output,
+    );
+    env.assert_success("desktop lifecycle existing AT-SPI bus", &output);
+
+    let session: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "session output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    let session_id = session["id"].as_str().expect("session id");
+    let webdriver_env = fs::read_to_string(&webdriver_env_log).expect("webdriver env log");
+    assert!(
+        webdriver_env.contains("custom_bus=1"),
+        "lifecycle host must prevent selenium-webdriver-at-spi-run from creating a second DBus session; log={webdriver_env}"
+    );
+    assert!(
+        webdriver_env.contains("dbus=unix:path=/tmp/ah-test-existing-bus"),
+        "webdriver should inherit the selected session bus; log={webdriver_env}"
+    );
+    assert!(
+        webdriver_env.contains("wayland=wayland-test"),
+        "webdriver should inherit the selected Wayland display; log={webdriver_env}"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", session_id])
+        .output();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_lifecycle_registration_timeout_terminates_process_group() {
+    let env = TestEnv::new("e2e_desktop_lifecycle_registration_timeout_terminates_process_group");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let webdriver_pid_file = env._tmp.path().join("webdriver.pid");
+    write_executable(
+        &fake_bin.join("selenium-webdriver-at-spi-run"),
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > \"$FAKE_WEBDRIVER_PID_FILE\"\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+    );
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args(["desktop", "session", "new", "--json", "--idle-timeout", "5"])
+        .env("PATH", &path)
+        .env("FAKE_WEBDRIVER_PID_FILE", &webdriver_pid_file)
+        .env("AH_DESKTOP_SESSION_REGISTRATION_TIMEOUT_SECS", "1")
+        .env("AH_DESKTOP_REUSE_HOST_DISPLAY", "1")
+        .env("AH_DESKTOP_REUSE_HOST_DBUS", "1")
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/tmp/ah-test-existing-bus",
+        )
+        .output()
+        .expect("run desktop session new");
+    env.log_output(
+        "desktop-session-registration-timeout",
+        &["desktop", "session", "new", "--json", "--idle-timeout", "5"],
+        &output,
+    );
+
+    assert!(
+        !output.status.success(),
+        "desktop session creation should fail when WebDriver never opens its endpoint; log={}",
+        env.log_path.display()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("timed out waiting for desktop session registration"),
+        "timeout should explain the failed lifecycle registration; log={} stderr={stderr}",
+        env.log_path.display()
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || webdriver_pid_file.exists()),
+        "fake WebDriver should have been launched before timeout; log={}",
+        env.log_path.display()
+    );
+    let webdriver_pid: u32 = fs::read_to_string(&webdriver_pid_file)
+        .expect("read fake WebDriver pid")
+        .trim()
+        .parse()
+        .expect("parse fake WebDriver pid");
+    assert!(
+        wait_until(Duration::from_secs(5), || read_process_info(webdriver_pid)
+            .ok()
+            .flatten()
+            .is_none()),
+        "registration timeout must terminate the lifecycle process group, including fake WebDriver pid {webdriver_pid}; log={}",
+        env.log_path.display()
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn e2e_desktop_launch_json_timeout_exits_nonzero() {
     let env = TestEnv::new("e2e_desktop_launch_json_timeout_exits_nonzero");
     let (session_id, mut session_host) = env.register_mock_desktop_session("launch-timeout");
@@ -399,9 +622,17 @@ fn e2e_desktop_launch_json_timeout_exits_nonzero() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_launch_real_session_uses_webdriver_session_create() {
-    let env = TestEnv::new("e2e_desktop_launch_real_session_uses_webdriver_session_create");
-    let (endpoint, server) = spawn_launch_webdriver_server();
+fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
+    let env = TestEnv::new("e2e_desktop_launch_real_session_spawns_with_session_metadata_env");
+    let (endpoint, server) = spawn_tree_webdriver_server("Fake App");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let launch_log = env._tmp.path().join("launch-env.log");
+    let fake_app = fake_bin.join("fake-app");
+    write_executable(
+        &fake_app,
+        "#!/bin/sh\nset -eu\nprintf 'pid=%s\\nargs=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\nxdg=%s\\n' \"$$\" \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" \"${XDG_SESSION_TYPE-unset}\" > \"$FAKE_LAUNCH_LOG\"\nsleep 5\n",
+    );
 
     let mut session_host = Command::new("sleep")
         .arg("60")
@@ -430,6 +661,31 @@ fn e2e_desktop_launch_real_session_uses_webdriver_session_create() {
             })
             .expect("register real-mode desktop session");
     });
+    let metadata_dir = env._tmp.path().join("metadata");
+    fs::create_dir_all(&metadata_dir).expect("metadata dir");
+    let metadata = DesktopSession {
+        session_id: session_id.clone(),
+        host_id: "test-host".to_string(),
+        execution_mode: ExecutionMode::IsolatedExecutorSession,
+        owner_account: "agent".to_string(),
+        display_handle: "wayland-launch-test".to_string(),
+        accessibility_handle: "unix:path=/tmp/ah-launch-at-spi-bus".to_string(),
+        appium_endpoint: endpoint.clone(),
+        remote_view: RemoteView {
+            provider: "rustdesk".to_string(),
+            state: RemoteViewState::Stopped,
+        },
+        artifacts_dir: env._tmp.path().display().to_string(),
+        state: DesktopSessionState::Ready,
+        platform_account: None,
+        platform_bindings: Vec::new(),
+        fingerprint: None,
+    };
+    fs::write(
+        metadata_dir.join(format!("{session_id}.json")),
+        serde_json::to_vec_pretty(&metadata).expect("metadata json"),
+    )
+    .expect("write metadata");
 
     let output = env
         .real_desktop_command()
@@ -439,19 +695,24 @@ fn e2e_desktop_launch_real_session_uses_webdriver_session_create() {
             "--json",
             "--session",
             &session_id,
-            "/tmp/nonexistent fake app",
+            fake_app.to_str().expect("fake app path utf8"),
             "--",
             "--flag",
             "value with spaces",
         ])
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_LAUNCH_LOG", &launch_log)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
         .output()
         .expect("run desktop launch");
     env.log_output(
-        "launch-real-webdriver",
+        "launch-real-session-metadata-env",
         &["desktop", "launch", "--json", "--session", &session_id],
         &output,
     );
-    env.assert_success("desktop launch through WebDriver", &output);
+    env.assert_success("desktop launch with session metadata env", &output);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
         panic!(
@@ -463,27 +724,597 @@ fn e2e_desktop_launch_real_session_uses_webdriver_session_create() {
     assert_eq!(report["sessionId"], session_id);
     assert_eq!(report["success"], true);
     assert_eq!(report["data"]["app_name"], "Fake App");
+    assert_eq!(report["data"]["launch_method"], "direct");
+    assert!(report["data"]["pid"].is_u64());
+    assert_eq!(report["data"]["args"][0], "--flag");
+    assert_eq!(report["data"]["args"][1], "value with spaces");
 
     let requests = server.join().expect("join fake WebDriver").expect("server ok");
-    assert_eq!(requests.len(), 2, "unexpected requests: {requests:#?}");
+    assert_eq!(requests.len(), 4, "unexpected requests: {requests:#?}");
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/status");
     assert_eq!(requests[1].method, "POST");
     assert_eq!(requests[1].path, "/session");
     let create_body: Value = serde_json::from_str(&requests[1].body).expect("create body JSON");
-    let command_line = create_body
-        .pointer("/capabilities/alwaysMatch/appium:app")
-        .and_then(Value::as_str)
-        .expect("appium app command line");
-    let words = shell_words::split(command_line).expect("split command line");
     assert_eq!(
-        words,
-        vec![
-            "/tmp/nonexistent fake app".to_string(),
-            "--flag".to_string(),
-            "value with spaces".to_string()
-        ],
-        "desktop launch should submit the command and args to WebDriver, not spawn locally"
+        create_body
+            .pointer("/capabilities/alwaysMatch/appium:app")
+            .and_then(Value::as_str),
+        Some("Root"),
+        "desktop launch should observe the existing tree instead of delegating process launch to WebDriver"
+    );
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(requests[2].path, "/session/tree-1/source");
+    assert_eq!(requests[3].method, "DELETE");
+    assert_eq!(requests[3].path, "/session/tree-1");
+
+    let launch_env = fs::read_to_string(&launch_log).expect("launch env log");
+    assert!(
+        launch_env.contains("wayland=wayland-launch-test"),
+        "launched app should receive session WAYLAND_DISPLAY; log={launch_env}"
+    );
+    assert!(
+        launch_env.contains("display=unset"),
+        "launched app should not inherit host DISPLAY for Wayland sessions; log={launch_env}"
+    );
+    assert!(
+        launch_env.contains("dbus=unix:path=/tmp/ah-launch-at-spi-bus"),
+        "launched app should receive session DBUS_SESSION_BUS_ADDRESS; log={launch_env}"
+    );
+    assert!(
+        launch_env.contains("xdg=wayland"),
+        "launched app should receive Wayland session type; log={launch_env}"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if let Some(pid) = report["data"]["pid"].as_u64() {
+        let _ = Command::new("kill").arg(pid.to_string()).output();
+    }
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
+    let env = TestEnv::new("e2e_desktop_launch_uses_sway_exec_for_managed_session");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let launch_log = env._tmp.path().join("launch-env.log");
+    let sway_log = env._tmp.path().join("launch-swaymsg.log");
+    let fake_app = fake_bin.join("fake-app");
+    write_executable(
+        &fake_app,
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\nxdg=%s\\n' \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" \"${XDG_SESSION_TYPE-unset}\" > \"$FAKE_LAUNCH_LOG\"\nsleep 5\n",
+    );
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'swaysock=%s\\nargs=%s\\n' \"${SWAYSOCK-unset}\" \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\nif [ \"$*\" = '-t get_tree' ]; then\n  printf '{\"nodes\":[{\"type\":\"output\",\"nodes\":[{\"type\":\"workspace\",\"nodes\":[{\"type\":\"con\",\"name\":\"Fake App\",\"app_id\":\"fake-app\",\"pid\":123,\"focused\":true,\"visible\":true,\"nodes\":[]}]}]}]}'\n  exit 0\nfi\nif [ \"${1-}\" = exec ]; then\n  shift\n  sh -c \"$1\" >/dev/null 2>&1 &\nfi\nprintf '[{\"success\":true}]\\n'\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-launch", "http://127.0.0.1:9");
+    let registration = env.registration_json(&session_id);
+    let session_pid = registration["pid"].as_u64().expect("session pid") as u32;
+    let metadata_dir = env._tmp.path().join("metadata");
+    fs::create_dir_all(&metadata_dir).expect("metadata dir");
+    let metadata = DesktopSession {
+        session_id: session_id.clone(),
+        host_id: "test-host".to_string(),
+        execution_mode: ExecutionMode::IsolatedExecutorSession,
+        owner_account: "agent".to_string(),
+        display_handle: "wayland-managed-test".to_string(),
+        accessibility_handle: "unix:path=/tmp/ah-managed-at-spi-bus".to_string(),
+        appium_endpoint: "http://127.0.0.1:9".to_string(),
+        remote_view: RemoteView {
+            provider: "rustdesk".to_string(),
+            state: RemoteViewState::Stopped,
+        },
+        artifacts_dir: env._tmp.path().display().to_string(),
+        state: DesktopSessionState::Ready,
+        platform_account: None,
+        platform_bindings: Vec::new(),
+        fingerprint: None,
+    };
+    fs::write(
+        metadata_dir.join(format!("{session_id}.json")),
+        serde_json::to_vec_pretty(&metadata).expect("metadata json"),
+    )
+    .expect("write metadata");
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{session_pid}-test-ipc"));
+    fs::write(&sway_socket, "").expect("fake sway IPC socket marker");
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "launch",
+            "--json",
+            "--session",
+            &session_id,
+            fake_app.to_str().expect("fake app path utf8"),
+            "--",
+            "--flag",
+            "value with spaces",
+        ])
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_LAUNCH_LOG", &launch_log)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
+        .output()
+        .expect("run desktop launch");
+    env.log_output(
+        "launch-managed-session-swaymsg",
+        &["desktop", "launch", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop launch managed sway fallback", &output);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "launch output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], true);
+    assert_eq!(report["data"]["launch_method"], "swaymsg");
+    assert_eq!(report["data"]["pid"], Value::Null);
+    assert_eq!(report["data"]["app_name"], "Fake App");
+    assert_eq!(report["data"]["app_role"], "application");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || launch_log.exists()),
+        "fake app should be started through swaymsg; log={}",
+        env.log_path.display()
+    );
+    let launch_env = fs::read_to_string(&launch_log).expect("launch env log");
+    let sway_calls = fs::read_to_string(&sway_log).expect("swaymsg log");
+    assert!(
+        sway_calls.contains(&format!("swaysock={}", sway_socket.display())),
+        "desktop launch should target the managed sway IPC socket; log={sway_calls}"
+    );
+    assert!(
+        sway_calls.contains("args=exec env -u DISPLAY -u NO_AT_BRIDGE -u GTK_A11Y"),
+        "desktop launch should use swaymsg exec with explicit env; log={sway_calls}"
+    );
+    assert!(
+        sway_calls.contains("'value with spaces'"),
+        "desktop launch should shell-quote application arguments passed through sway; log={sway_calls}"
+    );
+    assert!(
+        launch_env.contains("wayland=wayland-managed-test"),
+        "sway-launched app should receive session WAYLAND_DISPLAY; log={launch_env}"
+    );
+    assert!(
+        launch_env.contains("display=unset"),
+        "sway-launched app should not inherit host DISPLAY; log={launch_env}"
+    );
+    assert!(
+        launch_env.contains("dbus=unix:path=/tmp/ah-managed-at-spi-bus"),
+        "sway-launched app should receive session DBUS_SESSION_BUS_ADDRESS; log={launch_env}"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
+    let env = TestEnv::new("e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session");
+    let (endpoint, server) = spawn_actions_failing_webdriver_server();
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+    );
+
+    let (session_id, mut session_host) = env.register_real_desktop_session("sway-click", &endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "click",
+            "--json",
+            "--session",
+            &session_id,
+            "12",
+            "34",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop click");
+    env.log_output(
+        "desktop-click-sway-fallback",
+        &["desktop", "click", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop click sway fallback", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "click output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], true);
+
+    let requests = server.join().expect("join fake WebDriver").expect("server ok");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == "POST" && request.path == "/session/actions-1/actions"),
+        "desktop click should try Appium actions before the sway fallback: {requests:#?}"
+    );
+    let sway_calls = fs::read_to_string(&sway_log).expect("swaymsg log");
+    assert!(
+        sway_calls.contains(&format!(
+            "args=-s {} seat seat0 cursor set 12 34",
+            sway_socket.display()
+        )),
+        "sway fallback should target the session IPC socket; log={sway_calls}"
+    );
+    assert!(
+        sway_calls.contains("args=-s ")
+            && sway_calls.contains(" seat seat0 cursor press button1")
+            && sway_calls.contains(" seat seat0 cursor release button1"),
+        "sway fallback should synthesize a left click; log={sway_calls}"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_reports_no_input_capable_sway_seat() {
+    let env = TestEnv::new("e2e_desktop_click_reports_no_input_capable_sway_seat");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-no-input", "http://127.0.0.1:9");
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "click",
+            "--json",
+            "--session",
+            &session_id,
+            "12",
+            "34",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop click");
+    env.log_output(
+        "desktop-click-no-input-seat",
+        &["desktop", "click", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop click no input seat", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "click output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], false);
+    let message = report["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("no input-capable seat"),
+        "unexpected error message: {message}"
+    );
+
+    let key_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "key",
+            "--json",
+            "--session",
+            &session_id,
+            "ctrl+l",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop key");
+    env.log_output(
+        "desktop-key-no-input-seat",
+        &["desktop", "key", "--json", "--session", &session_id],
+        &key_output,
+    );
+    env.assert_success("desktop key no input seat", &key_output);
+    let key_report: Value = serde_json::from_slice(&key_output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "key output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&key_output.stdout)
+        )
+    });
+    assert_eq!(key_report["success"], false);
+    let key_message = key_report["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        key_message.contains("no input-capable seat"),
+        "unexpected key error message: {key_message}"
+    );
+
+    let type_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "type",
+            "--json",
+            "--session",
+            &session_id,
+            "hello",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop type");
+    env.log_output(
+        "desktop-type-no-input-seat",
+        &["desktop", "type", "--json", "--session", &session_id],
+        &type_output,
+    );
+    env.assert_success("desktop type no input seat", &type_output);
+    let type_report: Value = serde_json::from_slice(&type_output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "type output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&type_output.stdout)
+        )
+    });
+    assert_eq!(type_report["success"], false);
+    let type_message = type_report["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        type_message.contains("no input-capable seat"),
+        "unexpected type error message: {type_message}"
+    );
+
+    let sway_calls = fs::read_to_string(&sway_log).expect("swaymsg log");
+    assert!(
+        sway_calls.contains("-t get_seats"),
+        "preflight should inspect sway seats; log={sway_calls}"
+    );
+    assert!(
+        !sway_calls.contains("cursor press"),
+        "preflight failure should not synthesize a cursor press; log={sway_calls}"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
+    let env = TestEnv::new("e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let wtype_log = env._tmp.path().join("wtype.log");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    write_executable(
+        &fake_bin.join("wtype"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\n' \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" >> \"$FAKE_WTYPE_LOG\"\n",
+    );
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"name\":\"keyboard\"}]}]\\n' ;;\nesac\n",
+    );
+
+    let (key_endpoint, key_server) = spawn_actions_failing_webdriver_server_for_attempts(2);
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("wtype-input", &key_endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let metadata_dir = env._tmp.path().join("metadata");
+    fs::create_dir_all(&metadata_dir).expect("metadata dir");
+    let metadata = DesktopSession {
+        session_id: session_id.clone(),
+        host_id: "test-host".to_string(),
+        execution_mode: ExecutionMode::IsolatedExecutorSession,
+        owner_account: "agent".to_string(),
+        display_handle: "wayland-wtype-test".to_string(),
+        accessibility_handle: "unix:path=/tmp/ah-wtype-at-spi-bus".to_string(),
+        appium_endpoint: key_endpoint.clone(),
+        remote_view: RemoteView {
+            provider: "rustdesk".to_string(),
+            state: RemoteViewState::Stopped,
+        },
+        artifacts_dir: env._tmp.path().display().to_string(),
+        state: DesktopSessionState::Ready,
+        platform_account: None,
+        platform_bindings: Vec::new(),
+        fingerprint: None,
+    };
+    fs::write(
+        metadata_dir.join(format!("{session_id}.json")),
+        serde_json::to_vec_pretty(&metadata).expect("metadata json"),
+    )
+    .expect("write metadata");
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let key_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "key",
+            "--json",
+            "--session",
+            &session_id,
+            "ctrl+s",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_WTYPE_LOG", &wtype_log)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
+        .output()
+        .expect("run desktop key");
+    env.log_output(
+        "desktop-key-wtype-fallback",
+        &["desktop", "key", "--json", "--session", &session_id],
+        &key_output,
+    );
+    env.assert_success("desktop key wtype fallback", &key_output);
+    let key_report: Value = serde_json::from_slice(&key_output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "key output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&key_output.stdout)
+        )
+    });
+    assert_eq!(key_report["success"], true);
+
+    let type_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "type",
+            "--json",
+            "--session",
+            &session_id,
+            "hello webui",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_WTYPE_LOG", &wtype_log)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
+        .output()
+        .expect("run desktop type");
+    env.log_output(
+        "desktop-type-wtype-fallback",
+        &["desktop", "type", "--json", "--session", &session_id],
+        &type_output,
+    );
+    env.assert_success("desktop type wtype fallback", &type_output);
+    let type_report: Value = serde_json::from_slice(&type_output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "type output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&type_output.stdout)
+        )
+    });
+    assert_eq!(type_report["success"], true);
+    let key_requests = key_server
+        .join()
+        .expect("join fake key/type WebDriver")
+        .expect("key/type server ok");
+    assert_eq!(
+        key_requests
+            .iter()
+            .filter(
+                |request| request.method == "POST" && request.path == "/session/actions-1/actions"
+            )
+            .count(),
+        2,
+        "desktop key and type should both try Appium actions before wtype fallback: {key_requests:#?}"
+    );
+
+    let wtype_calls = fs::read_to_string(&wtype_log).expect("wtype log");
+    assert!(
+        wtype_calls.contains("args=-M ctrl -k s -m ctrl"),
+        "key fallback should translate ctrl+s for wtype; log={wtype_calls}"
+    );
+    assert!(
+        wtype_calls.contains("args=-- hello webui"),
+        "type fallback should pass text after --; log={wtype_calls}"
+    );
+    assert!(
+        wtype_calls.matches("wayland=wayland-wtype-test").count() >= 2,
+        "wtype should receive the session WAYLAND_DISPLAY for key and type; log={wtype_calls}"
+    );
+    assert!(
+        wtype_calls.matches("display=unset").count() >= 2,
+        "wtype should not inherit host DISPLAY for Wayland sessions; log={wtype_calls}"
+    );
+    assert!(
+        wtype_calls.matches("dbus=unix:path=/tmp/ah-wtype-at-spi-bus").count() >= 2,
+        "wtype should receive the session DBUS_SESSION_BUS_ADDRESS; log={wtype_calls}"
+    );
+    let sway_calls = fs::read_to_string(&sway_log).unwrap_or_default();
+    assert!(
+        sway_calls.contains("-t get_seats"),
+        "key/type should verify managed sway input before reporting success; log={sway_calls}"
     );
 
     let _ = env
@@ -620,6 +1451,153 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
         tools_log.find("grim:") < tools_log.find("ffmpeg:"),
         "capture backend order should be grim then ffmpeg; log={tools_log}"
     );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_screenshot_uses_session_metadata_environment() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new("e2e_desktop_screenshot_uses_session_metadata_environment");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let capture_log = env._tmp.path().join("capture-env.log");
+
+    let grim = fake_bin.join("grim");
+    fs::write(
+        &grim,
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\nxdg=%s\\n' \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" \"${XDG_SESSION_TYPE-unset}\" >> \"$FAKE_CAPTURE_LOG\"\nout=''\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'fake png data' > \"$out\"\n",
+    )
+    .expect("fake grim");
+    let mut grim_perms = fs::metadata(&grim).expect("grim metadata").permissions();
+    grim_perms.set_mode(0o755);
+    fs::set_permissions(&grim, grim_perms).expect("grim permissions");
+
+    let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
+    unsafe {
+        std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", &env.runtime_dir);
+    }
+    let mut session_host = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn fake desktop session host");
+    let session_host_pid = session_host.id();
+    let session_host_info = wait_for_process_info(session_host_pid)
+        .expect("fake desktop session host should be visible");
+    let owner_process = read_process_info(std::process::id())
+        .expect("read current process")
+        .expect("current process alive");
+    let registry = Registry::open(EntityKind::Desktop).expect("desktop registry");
+    let session_id = format!("d-metadata-{}", std::process::id());
+    registry
+        .register(NewEntity {
+            id: session_id.clone(),
+            name: None,
+            profile: "local".to_string(),
+            pid: session_host_info.pid,
+            pid_start_time: session_host_info.start_time,
+            owner_pid: owner_process.pid,
+            owner_pid_start_time: owner_process.start_time,
+            rpc_endpoint: Some("appium:http://127.0.0.1:4723".to_string()),
+            idle_timeout: Duration::from_secs(1800),
+        })
+        .expect("register real-mode desktop session");
+    match previous_sessions_dir {
+        Some(value) => unsafe {
+            std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", value);
+        },
+        None => unsafe {
+            std::env::remove_var("AH_AUTOMATION_SESSIONS_DIR");
+        },
+    }
+
+    let metadata_dir = env._tmp.path().join("metadata");
+    fs::create_dir_all(&metadata_dir).expect("metadata dir");
+    let metadata = DesktopSession {
+        session_id: session_id.clone(),
+        host_id: "test-host".to_string(),
+        execution_mode: ExecutionMode::IsolatedExecutorSession,
+        owner_account: "agent".to_string(),
+        display_handle: "wayland-session-test".to_string(),
+        accessibility_handle: "unix:path=/tmp/ah-test-at-spi-bus".to_string(),
+        appium_endpoint: "http://127.0.0.1:4723".to_string(),
+        remote_view: RemoteView {
+            provider: "rustdesk".to_string(),
+            state: RemoteViewState::Stopped,
+        },
+        artifacts_dir: env._tmp.path().display().to_string(),
+        state: DesktopSessionState::Ready,
+        platform_account: None,
+        platform_bindings: Vec::new(),
+        fingerprint: None,
+    };
+    fs::write(
+        metadata_dir.join(format!("{session_id}.json")),
+        serde_json::to_vec_pretty(&metadata).expect("metadata json"),
+    )
+    .expect("write metadata");
+
+    let output_png = env._tmp.path().join("metadata.png");
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "screenshot",
+            "--session",
+            &session_id,
+            "--json",
+            "--output",
+            output_png.to_str().expect("utf8 output path"),
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+            ),
+        )
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
+        .env("FAKE_CAPTURE_LOG", &capture_log)
+        .output()
+        .expect("run desktop screenshot");
+    env.log_output(
+        "screenshot-session-metadata-env",
+        &["desktop", "screenshot", "--session", &session_id, "--json"],
+        &output,
+    );
+    env.assert_success("desktop screenshot metadata env", &output);
+
+    let tools_log = fs::read_to_string(&capture_log).expect("capture log");
+    assert!(
+        tools_log.contains("wayland=wayland-session-test"),
+        "grim should use session WAYLAND_DISPLAY; log={tools_log}"
+    );
+    assert!(
+        tools_log.contains("display=unset"),
+        "grim should not inherit host DISPLAY for Wayland sessions; log={tools_log}"
+    );
+    assert!(
+        tools_log.contains("dbus=unix:path=/tmp/ah-test-at-spi-bus"),
+        "grim should use session DBUS_SESSION_BUS_ADDRESS; log={tools_log}"
+    );
+    assert!(
+        tools_log.contains("xdg=wayland"),
+        "grim should see a Wayland session type; log={tools_log}"
+    );
+    assert!(output_png.exists(), "fake grim should create output image");
 
     let _ = env
         .real_desktop_command()
@@ -780,6 +1758,19 @@ fn wait_for_process_info(pid: u32) -> Option<ah_automation_sessions::ProcessInfo
 }
 
 #[cfg(target_os = "linux")]
+fn read_process_group(pid: u32) -> u32 {
+    let path = format!("/proc/{pid}/stat");
+    let content = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {path}: {err}"));
+    let close = content.rfind(')').unwrap_or_else(|| panic!("{path} missing ')'"));
+    let fields: Vec<&str> = content[close + 1..].split_whitespace().collect();
+    fields
+        .get(2)
+        .unwrap_or_else(|| panic!("{path} missing process group field"))
+        .parse()
+        .unwrap_or_else(|err| panic!("parse process group from {path}: {err}"))
+}
+
+#[cfg(target_os = "linux")]
 fn read_first_stdout_line(child: &mut Child, env: &TestEnv) -> String {
     let stdout = child.stdout.take().expect("child stdout");
     let mut reader = BufReader::new(stdout);
@@ -808,8 +1799,9 @@ struct HttpRequest {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_launch_webdriver_server() -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>)
-{
+fn spawn_tree_webdriver_server(
+    app_name: &'static str,
+) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
     listener.set_nonblocking(true).expect("set nonblocking");
     let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
@@ -829,9 +1821,73 @@ fn spawn_launch_webdriver_server() -> (String, thread::JoinHandle<Result<Vec<Htt
         write_http_response(
             &mut stream,
             "200 OK",
-            r#"{"value":{"sessionId":"launched-1","capabilities":{"app":"Fake App"}}}"#,
+            r#"{"value":{"sessionId":"tree-1","capabilities":{"app":"Root"}}}"#,
         )?;
         requests.push(request);
+
+        let source = format!(
+            r#"<node role="desktop frame" name="main"><node role="application" name="{app_name}"/></node>"#
+        );
+        let body = serde_json::json!({ "value": source }).to_string();
+        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        write_http_response(&mut stream, "200 OK", &body)?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+        requests.push(request);
+
+        Ok(requests)
+    });
+    (endpoint, handle)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_actions_failing_webdriver_server()
+-> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+    spawn_actions_failing_webdriver_server_for_attempts(1)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_actions_failing_webdriver_server_for_attempts(
+    attempts: usize,
+) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let timeout = Duration::from_secs(5);
+
+        for _ in 0..attempts {
+            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                r#"{"value":{"ready":true,"message":"fake webdriver ready"}}"#,
+            )?;
+            requests.push(request);
+
+            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                r#"{"value":{"sessionId":"actions-1","capabilities":{"app":"Root"}}}"#,
+            )?;
+            requests.push(request);
+
+            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            write_http_response(
+                &mut stream,
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"actions only work with nested kwin, or with the parent kwin pid passed in to KWIN_PID manually!"}}"#,
+            )?;
+            requests.push(request);
+
+            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+            requests.push(request);
+        }
 
         Ok(requests)
     });

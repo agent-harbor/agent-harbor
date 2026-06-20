@@ -26,7 +26,7 @@ use ah_cloud_vm::{CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, 
 use ah_local_db::{
     AdmissionController, AnyPool, CommandState, CommandStore, ConnectionBudget, Database,
     EnqueueCommand, EnqueueOp, IdentityTuple, InstanceLease, IntendParams, LeaseKind, LeaseStore,
-    OpState, OperationsStore, OperationClass, PoolConfig, ServerNodeStore, ShardStore, Workload,
+    OpState, OperationClass, OperationsStore, PoolConfig, ServerNodeStore, ShardStore, Workload,
     shard_id_for,
 };
 use ah_vm::{
@@ -552,7 +552,10 @@ async fn weighted_fair_dispatch_no_org_starvation() {
         .await
         .unwrap();
     cstore
-        .set_created_at_for_test("flood-cmd-old", -(ah_local_db::DEFAULT_ANTISTARVE_SECS + 600))
+        .set_created_at_for_test(
+            "flood-cmd-old",
+            -(ah_local_db::DEFAULT_ANTISTARVE_SECS + 600),
+        )
         .await
         .unwrap();
     let next_cmd = cstore

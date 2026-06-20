@@ -267,7 +267,18 @@ impl OcrArgs {
         let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S");
         let screenshot_path = std::path::PathBuf::from(format!("ocr-screenshot-{ts}.png"));
 
-        screenshot_args.capture_with_available_backend(&screenshot_path)?;
+        let target = super::session::resolve_or_create_target_session(
+            self.session.as_deref(),
+            self.new_session,
+            super::session::DEFAULT_APPIUM_ENDPOINT,
+        )
+        .await?;
+        if target.is_mock() {
+            capture::write_mock_png(&screenshot_path)?;
+        } else {
+            let capture_env = capture::DesktopCaptureEnv::for_target(&target)?;
+            screenshot_args.capture_with_available_backend(&screenshot_path, &capture_env)?;
+        }
 
         // 2. Optionally crop to the requested region.
         let ocr_input = if let Some(ref region) = self.region {

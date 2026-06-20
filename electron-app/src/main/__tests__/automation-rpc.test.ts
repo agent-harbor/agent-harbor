@@ -156,6 +156,7 @@ interface AutomationRpcTestState {
       };
     };
     loadedUrls: string[];
+    stopCount: number;
     closed: boolean;
   }>;
   launchPersistentContextCalls: unknown[][];
@@ -236,15 +237,22 @@ export class BrowserWindow {
       setWindowOpenHandler: () => undefined,
       executeJavaScript: async () => undefined,
       getURL: () => this.loadedUrls.at(-1) || 'about:blank',
+      stop: () => {
+        this.stopCount += 1;
+      },
       sendInputEvent: () => undefined,
       insertText: async () => undefined,
       capturePage: async () => ({ toPNG: () => Buffer.from('') }),
     };
+    this.stopCount = 0;
     state().browserWindows.push(this);
   }
 
   async loadURL(url) {
     this.loadedUrls.push(url);
+    if (String(url).includes('never-settles')) {
+      return new Promise(() => undefined);
+    }
   }
 
   isDestroyed() {
@@ -546,6 +554,98 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('sessionOpen stops hung initial navigation on timeout', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('hung-open-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'https://never-settles.test/open',
+              headless: true,
+              timeout: 1,
+            },
+          },
+          104,
+        );
+
+        const response = rpcResponse(messages, 104);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.SessionError,
+          message: 'sessionOpen navigation timed out',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].loadedUrls).toEqual(['https://never-settles.test/open']);
+      expect(state.browserWindows[0].stopCount).toBe(1);
+      expect(state.browserWindows[0].closed).toBe(true);
+    });
+  });
+
+  test('sessionEvalScript returns timeout when browser.goto hangs', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('hung-eval-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          105,
+        );
+        const openResponse = rpcResponse(openMessages, 105);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'hung-eval-profile', root: profilePath },
+            script:
+              'await browser.goto("https://never-settles.test/eval", { timeout: 1 }); return "unreachable";',
+            options: { timeoutMs: 1000 },
+          },
+          106,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 106);
+        expect(evalResponse.result).toMatchObject({
+          result: null,
+          error: {
+            code: 'TIMEOUT',
+            message: 'navigation timed out',
+          },
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.browserWindows[0].loadedUrls).toEqual([
+        'about:blank',
+        'https://never-settles.test/eval',
+      ]);
+      expect(state.browserWindows[0].stopCount).toBe(1);
+    });
+  });
+
   test('startSession rejects profile paths outside the Agent Browser Profiles root', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
       const server = new AutomationRpcServer();
@@ -564,10 +664,10 @@ test.describe('modern browser automation path', () => {
               timeout: 300000,
             },
           },
-          104,
+          107,
         );
 
-        const response = rpcResponse(messages, 104);
+        const response = rpcResponse(messages, 107);
         expect(response.error).toMatchObject({
           code: JsonRpcErrorCode.InvalidParams,
         });

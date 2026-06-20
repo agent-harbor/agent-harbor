@@ -141,6 +141,31 @@ if [[ -n "${_wt_root:-}" ]]; then
 
   export TMPDIR="$AH_TEST_TMPDIR"
   echo "TMPDIR=$TMPDIR"
+
+  # Keep daemon auto-start/discovery tests away from the developer's real
+  # Agent Harbor daemon. Individual tests can still override any of these
+  # paths, but a missing override now falls back to this test run's namespace
+  # instead of ~/.local/state or XDG_RUNTIME_DIR.
+  if [[ -z "${AH_HOME:-}" ]]; then
+    export AH_HOME="$AH_TEST_TMPDIR/ah-home"
+  fi
+  if [[ -z "${AH_DAEMON_PID_FILE:-}" ]]; then
+    export AH_DAEMON_PID_FILE="$AH_HOME/server.pid"
+  fi
+  if [[ -z "${AH_DAEMON_CONTROL_SOCK:-}" ]]; then
+    export AH_DAEMON_CONTROL_SOCK="$AH_TEST_TMPDIR/agentharbor/daemon.sock"
+  fi
+  if [[ -z "${AH_WEBUI_PID_FILE:-}" ]]; then
+    export AH_WEBUI_PID_FILE="$AH_HOME/webui.pid"
+  fi
+  if [[ -z "${AH_SOCKET_DIR:-}" ]]; then
+    export AH_SOCKET_DIR="$AH_TEST_TMPDIR/sockets"
+  fi
+  mkdir -p "$AH_HOME" "$(dirname "$AH_DAEMON_CONTROL_SOCK")" "$AH_SOCKET_DIR"
+  echo "AH_HOME=$AH_HOME"
+  echo "AH_DAEMON_PID_FILE=$AH_DAEMON_PID_FILE"
+  echo "AH_DAEMON_CONTROL_SOCK=$AH_DAEMON_CONTROL_SOCK"
+  echo "AH_SOCKET_DIR=$AH_SOCKET_DIR"
 fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────

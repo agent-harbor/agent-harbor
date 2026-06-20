@@ -6,7 +6,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 
 // ---------------------------------------------------------------------------
@@ -380,6 +380,16 @@ impl ClickArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_click",
+                "pointer.click",
+                "CLICK_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -396,6 +406,22 @@ impl ClickArgs {
         let result = client.perform_actions(&webdriver_session_id, &payload).await;
 
         let _ = client.delete_session(&webdriver_session_id).await;
+
+        let result = match result {
+            Err(error) if should_try_sway_pointer_fallback(&error) && self.modifiers.is_none() => {
+                sway_click(
+                    &target,
+                    self.x,
+                    self.y,
+                    button_id,
+                    matches!(self.button, MouseButton::Double),
+                )
+                .map_err(|fallback_error| {
+                    anyhow::anyhow!("{error}; sway fallback also failed: {fallback_error}")
+                })
+            }
+            other => other,
+        };
 
         match result {
             Ok(()) => {
@@ -446,6 +472,98 @@ impl ClickArgs {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn should_try_sway_pointer_fallback(error: &anyhow::Error) -> bool {
+    error.to_string().contains("actions only work with nested kwin")
+}
+
+#[cfg(target_os = "linux")]
+fn finish_input_preflight_error(
+    json: bool,
+    session_id: &str,
+    command: &str,
+    capability: &str,
+    code: &str,
+    error: anyhow::Error,
+) -> Result<()> {
+    if json {
+        let dr = ah_domain_types::desktop_protocol::DesktopResult {
+            session_id: session_id.to_string(),
+            command: command.to_string(),
+            success: false,
+            data: None,
+            error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                session_id: session_id.to_string(),
+                source: "sway".into(),
+                capability: capability.into(),
+                code: code.into(),
+                message: error.to_string(),
+                recovery_hint: "Start the desktop session with an input-capable compositor seat or use ah browser for browser-only automation".into(),
+            }),
+        };
+        println!("{}", serde_json::to_string_pretty(&dr)?);
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sway_click(
+    target: &super::session::DesktopTargetSession,
+    x: f64,
+    y: f64,
+    button: u32,
+    double_click: bool,
+) -> Result<()> {
+    let socket = super::session::sway_ipc_socket_for_entity(&target.entity).ok_or_else(|| {
+        anyhow::anyhow!(
+            "managed sway IPC socket not found for session {}",
+            target.entity.id
+        )
+    })?;
+    let x = (x.round() as i64).to_string();
+    let y = (y.round() as i64).to_string();
+    let button = sway_button_name(button)?;
+
+    run_swaymsg(&socket, &["seat", "seat0", "cursor", "set", &x, &y])?;
+    let count = if double_click { 2 } else { 1 };
+    for _ in 0..count {
+        run_swaymsg(&socket, &["seat", "seat0", "cursor", "press", button])?;
+        run_swaymsg(&socket, &["seat", "seat0", "cursor", "release", button])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sway_button_name(button: u32) -> Result<&'static str> {
+    match button {
+        0 => Ok("button1"),
+        1 => Ok("button2"),
+        2 => Ok("button3"),
+        other => anyhow::bail!("unsupported mouse button id for sway fallback: {other}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_swaymsg(socket: &std::path::Path, args: &[&str]) -> Result<()> {
+    let output = std::process::Command::new("swaymsg")
+        .arg("-s")
+        .arg(socket)
+        .args(args)
+        .output()
+        .with_context(|| format!("run swaymsg through {}", socket.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "swaymsg exited with {}: {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
 impl ScrollArgs {
     pub async fn run(self) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
@@ -478,6 +596,16 @@ impl ScrollArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_scroll",
+                "pointer.scroll",
+                "SCROLL_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -565,6 +693,16 @@ impl DragArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_drag",
+                "pointer.drag",
+                "DRAG_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;

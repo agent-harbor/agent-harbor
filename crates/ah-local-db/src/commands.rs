@@ -280,8 +280,7 @@ impl<'a> CommandStore<'a> {
         let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
         // DB-time cutoff before which a row counts as "starving" and jumps the
         // weighted-fair ordering (host-clock independent).
-        let starve_cutoff =
-            db_now_plus(self.pool, -crate::operations::antistarve_secs()).await?;
+        let starve_cutoff = db_now_plus(self.pool, -crate::operations::antistarve_secs()).await?;
 
         // First, expire any commands past their TTL → dead_letter (so they are
         // not eligible and surface the alert). Bounded, cheap.

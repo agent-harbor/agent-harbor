@@ -766,14 +766,19 @@ export class AutomationRpcServer {
 
     this.browserInstances.set(instanceId, instance);
     this.attachBrowserInstanceObservers(instance);
-    instance.timeoutHandle = setTimeout(() => {
-      this.closeBrowserInstanceById(instanceId).catch((error: unknown) => {
-        console.error(`[AutomationRpcServer] Error closing timed-out browser instance:`, error);
-      });
-    }, timeout);
 
     try {
-      await window.loadURL(options?.startUrl ?? 'about:blank');
+      await this.loadBrowserWindowUrl(
+        instance,
+        options?.startUrl ?? 'about:blank',
+        timeout,
+        'sessionOpen navigation timed out',
+      );
+      instance.timeoutHandle = setTimeout(() => {
+        this.closeBrowserInstanceById(instanceId).catch((error: unknown) => {
+          console.error(`[AutomationRpcServer] Error closing timed-out browser instance:`, error);
+        });
+      }, timeout);
       return instance;
     } catch (error) {
       await this.closeBrowserInstanceById(instanceId);
@@ -1064,10 +1069,12 @@ export class AutomationRpcServer {
     return Object.freeze({
       goto: async (url: string, opts?: { waitUntil?: string; timeout?: number }) => {
         try {
-          await Promise.race([
-            instance.window.loadURL(url),
-            timeoutPromise(opts?.timeout ?? 60000, 'navigation timed out'),
-          ]);
+          await this.loadBrowserWindowUrl(
+            instance,
+            url,
+            opts?.timeout ?? 60000,
+            'navigation timed out',
+          );
           await this.installBrowserPageEventBridge(instance);
           return { url: webContents.getURL(), status: 200 };
         } catch (error) {
@@ -1190,6 +1197,35 @@ export class AutomationRpcServer {
       }),
       dispose: async () => undefined,
     });
+  }
+
+  private async loadBrowserWindowUrl(
+    instance: BrowserAutomationInstance,
+    url: string,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<void> {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        instance.window.loadURL(url),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(
+            () => {
+              if (!instance.window.isDestroyed()) {
+                instance.window.webContents.stop();
+              }
+              reject(browserError('TIMEOUT', timeoutMessage));
+            },
+            Math.max(1, timeoutMs),
+          );
+        }),
+      ]);
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+    }
   }
 
   private async attachPlaywrightToBrowserInstance(
@@ -2300,12 +2336,6 @@ function errorCodeFromMessage(error: unknown, fallback: BrowserErrorCode): Brows
   if (message.includes('selector')) return 'SELECTOR_NOT_FOUND';
   if (message.includes('navigation') || message.includes('loadurl')) return 'NAVIGATION_FAILED';
   return fallback;
-}
-
-function timeoutPromise(timeoutMs: number, message: string): Promise<never> {
-  return new Promise((_, reject) => {
-    setTimeout(() => reject(browserError('TIMEOUT', message)), timeoutMs);
-  });
 }
 
 function enforceMemoryCap(memoryCapBytes = 256 * 1024 * 1024): void {

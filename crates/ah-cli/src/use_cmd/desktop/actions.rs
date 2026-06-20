@@ -6,7 +6,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 
 // ---------------------------------------------------------------------------
@@ -437,6 +437,16 @@ impl DoActionArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_type",
+                "tree.write",
+                "TYPE_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -549,6 +559,16 @@ impl FocusArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_focus",
+                "tree.write",
+                "FOCUS_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -631,6 +651,16 @@ impl TypeArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_type",
+                "tree.write",
+                "TYPE_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -638,6 +668,15 @@ impl TypeArgs {
         let result = client.send_keys(&webdriver_session_id, &self.text).await;
 
         let _ = client.delete_session(&webdriver_session_id).await;
+
+        let result = match result {
+            Err(error) if should_try_wayland_key_fallback(&error) => {
+                wtype_text(&target, &self.text).map_err(|fallback_error| {
+                    anyhow::anyhow!("{error}; wtype fallback also failed: {fallback_error}")
+                })
+            }
+            other => other,
+        };
 
         match result {
             Ok(()) => {
@@ -708,6 +747,16 @@ impl KeyArgs {
             &self.endpoint,
         )
         .await?;
+        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+            return finish_input_preflight_error(
+                self.json,
+                &target.entity.id,
+                "desktop_key",
+                "tree.write",
+                "KEY_FAILED",
+                error,
+            );
+        }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -716,6 +765,14 @@ impl KeyArgs {
         let result = client.perform_actions(&webdriver_session_id, &payload).await;
 
         let _ = client.delete_session(&webdriver_session_id).await;
+
+        let result = match result {
+            Err(error) if should_try_wayland_key_fallback(&error) => wtype_key(&target, &self.key)
+                .map_err(|fallback_error| {
+                    anyhow::anyhow!("{error}; wtype fallback also failed: {fallback_error}")
+                }),
+            other => other,
+        };
 
         match result {
             Ok(()) => {
@@ -757,6 +814,191 @@ impl KeyArgs {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn should_try_wayland_key_fallback(error: &anyhow::Error) -> bool {
+    error.to_string().contains("actions only work with nested kwin")
+}
+
+#[cfg(target_os = "linux")]
+fn finish_input_preflight_error(
+    json: bool,
+    session_id: &str,
+    command: &str,
+    capability: &str,
+    code: &str,
+    error: anyhow::Error,
+) -> Result<()> {
+    if json {
+        let dr = ah_domain_types::desktop_protocol::DesktopResult {
+            session_id: session_id.to_string(),
+            command: command.to_string(),
+            success: false,
+            data: None,
+            error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                session_id: session_id.to_string(),
+                source: "sway".into(),
+                capability: capability.into(),
+                code: code.into(),
+                message: error.to_string(),
+                recovery_hint: "Start the desktop session with an input-capable compositor seat or use ah browser for browser-only automation".into(),
+            }),
+        };
+        println!("{}", serde_json::to_string_pretty(&dr)?);
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wtype_text(target: &super::session::DesktopTargetSession, text: &str) -> Result<()> {
+    let mut cmd = std::process::Command::new("wtype");
+    apply_wayland_input_environment(target, &mut cmd)?;
+    cmd.arg("--").arg(text);
+    run_input_command(cmd, "wtype text")
+}
+
+#[cfg(target_os = "linux")]
+fn wtype_key(target: &super::session::DesktopTargetSession, key: &str) -> Result<()> {
+    let mut cmd = std::process::Command::new("wtype");
+    apply_wayland_input_environment(target, &mut cmd)?;
+    cmd.args(wtype_args_for_key_combo(key)?);
+    run_input_command(cmd, "wtype key")
+}
+
+#[cfg(target_os = "linux")]
+fn apply_wayland_input_environment(
+    target: &super::session::DesktopTargetSession,
+    cmd: &mut std::process::Command,
+) -> Result<()> {
+    if target.is_mock() {
+        return Ok(());
+    }
+
+    let metadata = super::session::load_metadata(&target.entity.id)?.ok_or_else(|| {
+        anyhow::anyhow!("missing desktop session metadata for {}", target.entity.id)
+    })?;
+    let display_handle = metadata.display_handle.trim();
+    if display_handle.is_empty() || display_handle == "unknown-display" {
+        anyhow::bail!("desktop session {} has no display handle", target.entity.id);
+    }
+    if display_handle.starts_with(':') {
+        anyhow::bail!(
+            "wtype fallback requires a Wayland display, but session {} is on {display_handle}",
+            target.entity.id
+        );
+    }
+
+    cmd.env("WAYLAND_DISPLAY", display_handle)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY");
+
+    let accessibility_handle = metadata.accessibility_handle.trim();
+    if !accessibility_handle.is_empty() && accessibility_handle != "unknown-dbus" {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", accessibility_handle);
+    }
+    cmd.env_remove("NO_AT_BRIDGE");
+    cmd.env_remove("GTK_A11Y");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_input_command(mut cmd: std::process::Command, label: &str) -> Result<()> {
+    let output = cmd.output().with_context(|| format!("run {label}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{label} exited with {}: {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn wtype_args_for_key_combo(combo: &str) -> Result<Vec<String>> {
+    let parts: Vec<&str> =
+        combo.split('+').map(str::trim).filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        anyhow::bail!("empty key combination");
+    }
+
+    let mut args = Vec::new();
+    let mut modifiers = Vec::new();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let modifier = wtype_modifier_name(part).ok_or_else(|| {
+            anyhow::anyhow!("unsupported wtype modifier in key combination: {part}")
+        })?;
+        args.push("-M".to_string());
+        args.push(modifier.to_string());
+        modifiers.push(modifier);
+    }
+
+    let key = parts[parts.len() - 1];
+    let key =
+        wtype_key_name(key).ok_or_else(|| anyhow::anyhow!("unsupported wtype key name: {key}"))?;
+    args.push("-k".to_string());
+    args.push(key.to_string());
+
+    for modifier in modifiers.into_iter().rev() {
+        args.push("-m".to_string());
+        args.push(modifier.to_string());
+    }
+
+    Ok(args)
+}
+
+#[cfg(target_os = "linux")]
+fn wtype_modifier_name(name: &str) -> Option<&'static str> {
+    match name.to_lowercase().as_str() {
+        "ctrl" | "control" => Some("ctrl"),
+        "shift" => Some("shift"),
+        "alt" => Some("alt"),
+        "altgr" => Some("altgr"),
+        "meta" | "command" | "cmd" | "super" | "win" | "logo" => Some("logo"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wtype_key_name(name: &str) -> Option<String> {
+    if name.chars().count() == 1 {
+        return Some(name.to_string());
+    }
+    let key = match name.to_lowercase().as_str() {
+        "backspace" | "back_space" => "BackSpace",
+        "tab" => "Tab",
+        "return" | "enter" => "Return",
+        "escape" | "esc" => "Escape",
+        "space" => "space",
+        "pageup" | "page_up" => "Page_Up",
+        "pagedown" | "page_down" => "Page_Down",
+        "end" => "End",
+        "home" => "Home",
+        "left" | "arrowleft" => "Left",
+        "up" | "arrowup" => "Up",
+        "right" | "arrowright" => "Right",
+        "down" | "arrowdown" => "Down",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        _ => return None,
+    };
+    Some(key.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -898,5 +1140,35 @@ mod tests {
         let key_actions = payload["actions"][0]["actions"].as_array().unwrap();
         // Tab down, Tab up = 2 actions
         assert_eq!(key_actions.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wtype_args_for_key_combo_ctrl_s() {
+        assert_eq!(
+            wtype_args_for_key_combo("ctrl+s").unwrap(),
+            vec!["-M", "ctrl", "-k", "s", "-m", "ctrl"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wtype_args_for_key_combo_ctrl_shift_tab() {
+        assert_eq!(
+            wtype_args_for_key_combo("ctrl+shift+Tab").unwrap(),
+            vec![
+                "-M", "ctrl", "-M", "shift", "-k", "Tab", "-m", "shift", "-m", "ctrl"
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wtype_args_for_key_combo_rejects_non_modifier_prefix() {
+        let error = wtype_args_for_key_combo("x+y").unwrap_err().to_string();
+        assert!(
+            error.contains("unsupported wtype modifier"),
+            "unexpected error: {error}"
+        );
     }
 }

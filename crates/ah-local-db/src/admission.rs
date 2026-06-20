@@ -251,7 +251,11 @@ impl ConnectionBudget {
 
     /// The reserved share (connection count) for a workload.
     pub fn share_of(&self, workload: Workload) -> u32 {
-        self.per_workload.iter().find(|(w, _, _)| *w == workload).map(|(_, _, n)| *n).unwrap_or(0)
+        self.per_workload
+            .iter()
+            .find(|(w, _, _)| *w == workload)
+            .map(|(_, _, n)| *n)
+            .unwrap_or(0)
     }
 
     /// The held-back emergency reserve connection count.
@@ -309,8 +313,7 @@ impl ConnectionBudget {
     /// occupied. Used by the admission gate to read live saturation and by the
     /// safety/control path to draw on the emergency reserve.
     pub fn try_acquire(&self, workload: Workload) -> Option<BudgetPermit> {
-        let (_, sem, _) =
-            self.per_workload.iter().find(|(w, _, _)| *w == workload)?;
+        let (_, sem, _) = self.per_workload.iter().find(|(w, _, _)| *w == workload)?;
         let workload_permit = sem.clone().try_acquire_owned().ok()?;
         let global_permit = self.global.clone().try_acquire_owned().ok()?;
         self.in_flight[workload_index(workload)].fetch_add(1, Ordering::SeqCst);
@@ -387,8 +390,7 @@ impl AdmissionController {
     pub fn new(pool: AnyPool) -> Self {
         Self {
             pool,
-            shed_threshold: env_fraction("AH_DB_SHED_THRESHOLD")
-                .unwrap_or(DEFAULT_SHED_THRESHOLD),
+            shed_threshold: env_fraction("AH_DB_SHED_THRESHOLD").unwrap_or(DEFAULT_SHED_THRESHOLD),
             exhaustion_threshold: env_fraction("AH_DB_EXHAUSTION_THRESHOLD")
                 .unwrap_or(DEFAULT_EXHAUSTION_THRESHOLD),
             budget: None,
@@ -421,8 +423,7 @@ impl AdmissionController {
         if let Some(budget) = self.budget.as_ref() {
             let max = budget.pool_max();
             // In-flight across all workloads against the non-emergency budget.
-            let in_use: u64 =
-                Workload::all().iter().map(|w| budget.in_flight_of(*w)).sum();
+            let in_use: u64 = Workload::all().iter().map(|w| budget.in_flight_of(*w)).sum();
             // The non-emergency budget is the denominator the shed threshold is
             // measured against (the emergency reserve is held back for safety).
             let denom = max.saturating_sub(budget.emergency_reserve()).max(1);
@@ -488,7 +489,10 @@ impl AdmissionController {
 /// Parse an env var as a permil (0..=1000) integer; returns `None` when unset
 /// or unparsable.
 fn env_permil(key: &str) -> Option<u32> {
-    std::env::var(key).ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|v| v.min(1000))
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.min(1000))
 }
 
 /// Parse an env var as a fraction in `(0, 1]`; returns `None` when unset or out
@@ -520,7 +524,10 @@ mod tests {
         assert!(req > ops, "request path gets the largest share");
         // Per-workload shares never sum above the non-emergency budget.
         let sum: u32 = Workload::all().iter().map(|w| b.share_of(*w)).sum();
-        assert!(sum <= 90, "shares sum within the non-emergency budget: {sum}");
+        assert!(
+            sum <= 90,
+            "shares sum within the non-emergency budget: {sum}"
+        );
     }
 
     #[tokio::test]
@@ -555,7 +562,10 @@ mod tests {
             .with_shed_threshold(0.5);
 
         // Cold: both admitted.
-        assert_eq!(gate.admit(OperationClass::NewWork), AdmissionDecision::Admit);
+        assert_eq!(
+            gate.admit(OperationClass::NewWork),
+            AdmissionDecision::Admit
+        );
         assert_eq!(
             gate.admit(OperationClass::SafetyControl),
             AdmissionDecision::Admit
