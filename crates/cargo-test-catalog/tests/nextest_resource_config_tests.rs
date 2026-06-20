@@ -313,6 +313,16 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // `repo_init_dry_run_uses_ah_lib_prompt_fragments` drives the `ah` TUI
+        // through `tui_testing::TestedTerminalProgram`, allocating a real host
+        // PTY, so it must run inside the bounded pty-terminal-sessions group.
+        path: "crates/ah-cli/tests/repo_init_integration.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "test(repo_init_dry_run_uses_ah_lib_prompt_fragments)",
+        ],
+    },
+    CoveredPtySource {
         path: "crates/ah-agents/src/terminal_executor.rs",
         filter_fragments: &["package(ah-agents)", "test(/terminal_executor::tests::/)"],
     },

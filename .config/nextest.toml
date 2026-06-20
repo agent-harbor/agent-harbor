@@ -404,6 +404,7 @@ package(ah-mux) & (
   binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon)$/)
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
+  | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
 )
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
@@ -633,6 +634,7 @@ package(ah-mux) & (
   binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon)$/)
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
+  | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
 )
 | package(ah-agents) & (
   test(/terminal_executor::tests::/)
