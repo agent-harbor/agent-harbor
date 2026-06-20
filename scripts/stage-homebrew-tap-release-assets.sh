@@ -167,16 +167,20 @@ setup_ssh() {
   export GIT_SSH_COMMAND="ssh -i ${SSH_KEY_PATH} -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS_PATH} -o StrictHostKeyChecking=yes"
 }
 
-for tarball in "$ARM64_TARBALL" "$X86_64_TARBALL"; do
-  if [[ ! -f "$tarball" ]]; then
-    log_error "Missing tarball: $tarball"
-    exit 1
-  fi
-done
+# arm64 (Apple Silicon) is required. x86_64 (Intel) is optional: macOS ships
+# arm64-only because ort/ONNX Runtime has no x86_64-apple-darwin prebuilt. When
+# the Intel tarball/DMG are absent we stage an arm64-only cask.
+if [[ ! -f "$ARM64_TARBALL" ]]; then
+  log_error "Missing required arm64 tarball: $ARM64_TARBALL"
+  exit 1
+fi
 
 SHA256_CMD="$(detect_sha256_cmd)"
 ARM64_SHA="$(compute_sha256 "${ARM64_TARBALL}")"
-X86_64_SHA="$(compute_sha256 "${X86_64_TARBALL}")"
+X86_64_SHA=""
+if [[ -f "$X86_64_TARBALL" ]]; then
+  X86_64_SHA="$(compute_sha256 "${X86_64_TARBALL}")"
+fi
 
 # DMG sha256 values (for the Homebrew cask)
 DMG_ARM64_SHA=""
@@ -202,7 +206,9 @@ rm -rf "$WORKTREE/.release-staging"
 mkdir -p "$WORKTREE/.release-staging"
 
 cp "$ARM64_TARBALL" "$WORKTREE/.release-staging/"
-cp "$X86_64_TARBALL" "$WORKTREE/.release-staging/"
+if [[ -f "$X86_64_TARBALL" ]]; then
+  cp "$X86_64_TARBALL" "$WORKTREE/.release-staging/"
+fi
 
 # Stage release metadata
 cat >"$WORKTREE/.release-staging/release.env" <<EOF
