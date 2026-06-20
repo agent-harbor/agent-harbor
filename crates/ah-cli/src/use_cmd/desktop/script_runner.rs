@@ -111,6 +111,13 @@ fs.mkdirSync(__AH_OUTPUT_DIR, {{ recursive: true }});
 async function __ah_fetch(urlPath, method = 'GET', body = undefined) {{
   const url = new URL(urlPath, __AH_ENDPOINT);
   const http = url.protocol === 'https:' ? require('https') : require('http');
+  const payload = body !== undefined
+    ? (typeof body === 'string' ? body : JSON.stringify(body))
+    : undefined;
+  const headers = {{ 'Content-Type': 'application/json' }};
+  if (payload !== undefined) {{
+    headers['Content-Length'] = Buffer.byteLength(payload);
+  }}
 
   return new Promise((resolve, reject) => {{
     const opts = {{
@@ -118,7 +125,7 @@ async function __ah_fetch(urlPath, method = 'GET', body = undefined) {{
       port: url.port,
       path: url.pathname + url.search,
       method,
-      headers: {{ 'Content-Type': 'application/json' }},
+      headers,
     }};
     const req = http.request(opts, (res) => {{
       let data = '';
@@ -132,11 +139,41 @@ async function __ah_fetch(urlPath, method = 'GET', body = undefined) {{
       }});
     }});
     req.on('error', reject);
-    if (body !== undefined) {{
-      req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    if (payload !== undefined) {{
+      req.write(payload);
     }}
     req.end();
   }});
+}}
+
+function __ah_webdriver_message(resp) {{
+  const status = resp && typeof resp.status === 'number' ? resp.status : 0;
+  const body = resp && resp.body;
+  const value = body && typeof body === 'object' ? body.value : undefined;
+  if (value && typeof value === 'object' && value.error) {{
+    return `${{value.error}}${{value.message ? `: ${{value.message}}` : ''}}`;
+  }}
+  if (status < 200 || status >= 300) {{
+    const rendered = typeof body === 'string' ? body : JSON.stringify(body);
+    return `HTTP ${{status}}${{rendered ? `: ${{rendered}}` : ''}}`;
+  }}
+  return null;
+}}
+
+function __ah_require_ok(resp, context) {{
+  const status = resp && typeof resp.status === 'number' ? resp.status : 0;
+  const body = resp && resp.body;
+  const value = body && typeof body === 'object' ? body.value : undefined;
+  const failed = status < 200 || status >= 300 ||
+    (value && typeof value === 'object' && value.error);
+  if (failed) {{
+    throw new Error(`${{context}} failed: ${{__ah_webdriver_message(resp) || 'unexpected WebDriver response'}}`);
+  }}
+  return resp;
+}}
+
+function __ah_value(resp, context) {{
+  return __ah_require_ok(resp, context).body.value;
 }}
 
 // Session management
@@ -149,12 +186,16 @@ async function __ah_ensure_session(app) {{
       alwaysMatch: {{
         platformName: 'linux',
         'appium:automationName': 'linux',
+        'appium:app': app || 'Root',
       }},
     }},
   }};
-  if (app) caps.capabilities.alwaysMatch['appium:app'] = app;
   const resp = await __ah_fetch('/session', 'POST', caps);
-  __ah_session_id = resp.body.value.sessionId;
+  const value = __ah_value(resp, 'create desktop session') || {{}};
+  __ah_session_id = value.sessionId || resp.body.sessionId;
+  if (!__ah_session_id) {{
+    throw new Error('create desktop session failed: missing sessionId');
+  }}
   return __ah_session_id;
 }}
 
@@ -170,7 +211,7 @@ const desktop = {{
   getTree: async function(opts) {{
     const sid = await __ah_ensure_session(opts && opts.app);
     const resp = await __ah_fetch(`/session/${{sid}}/source`);
-    return resp.body.value;
+    return __ah_value(resp, 'read desktop tree');
   }},
 
   findElements: async function(filter) {{
@@ -178,7 +219,7 @@ const desktop = {{
     const using = filter.xpath ? 'xpath' : 'xpath';
     const value = filter.xpath || `//*[@name="${{filter.name || ''}}"]`;
     const resp = await __ah_fetch(`/session/${{sid}}/elements`, 'POST', {{ using, value }});
-    return resp.body.value || [];
+    return __ah_value(resp, 'find desktop elements') || [];
   }},
 
   doAction: async function(elementPath, action, opts) {{
@@ -186,11 +227,20 @@ const desktop = {{
     // Find element by xpath, then perform action
     const xpath = elementPath;
     const found = await __ah_fetch(`/session/${{sid}}/element`, 'POST', {{ using: 'xpath', value: xpath }});
-    const elemId = Object.values(found.body.value || {{}})[0];
+    const elemId = Object.values(__ah_value(found, 'find desktop element') || {{}})[0];
+    if (!elemId) {{
+      throw new Error('find desktop element failed: missing element id');
+    }}
     if (action === 'click') {{
-      await __ah_fetch(`/session/${{sid}}/element/${{elemId}}/click`, 'POST', {{}});
+      __ah_require_ok(
+        await __ah_fetch(`/session/${{sid}}/element/${{elemId}}/click`, 'POST', {{}}),
+        'click desktop element',
+      );
     }} else if (action === 'set_value') {{
-      await __ah_fetch(`/session/${{sid}}/element/${{elemId}}/value`, 'POST', {{ text: opts && opts.value || '' }});
+      __ah_require_ok(
+        await __ah_fetch(`/session/${{sid}}/element/${{elemId}}/value`, 'POST', {{ text: opts && opts.value || '' }}),
+        'set desktop element value',
+      );
     }}
     return {{ success: true, action }};
   }},
@@ -203,9 +253,12 @@ const desktop = {{
       actions.push({{ type: 'keyDown', value: c }});
       actions.push({{ type: 'keyUp', value: c }});
     }}
-    await __ah_fetch(`/session/${{sid}}/actions`, 'POST', {{
-      actions: [{{ type: 'key', id: 'keyboard', actions }}],
-    }});
+    __ah_require_ok(
+      await __ah_fetch(`/session/${{sid}}/actions`, 'POST', {{
+        actions: [{{ type: 'key', id: 'keyboard', actions }}],
+      }}),
+      'type desktop text',
+    );
     return {{ success: true, typed: text.length }};
   }},
 
@@ -244,9 +297,12 @@ const desktop = {{
       else if (k === 'delete') val = '\uE017';
       actions.push({{ type: 'keyUp', value: val }});
     }}
-    await __ah_fetch(`/session/${{sid}}/actions`, 'POST', {{
-      actions: [{{ type: 'key', id: 'keyboard', actions }}],
-    }});
+    __ah_require_ok(
+      await __ah_fetch(`/session/${{sid}}/actions`, 'POST', {{
+        actions: [{{ type: 'key', id: 'keyboard', actions }}],
+      }}),
+      'send desktop key combo',
+    );
     return {{ success: true, combo }};
   }},
 
@@ -264,14 +320,20 @@ const desktop = {{
         ],
       }}],
     }};
-    await __ah_fetch(`/session/${{sid}}/actions`, 'POST', actions);
+    __ah_require_ok(
+      await __ah_fetch(`/session/${{sid}}/actions`, 'POST', actions),
+      'click desktop coordinates',
+    );
     return {{ success: true, x, y }};
   }},
 
   screenshot: async function(filename) {{
     const sid = await __ah_ensure_session();
     const resp = await __ah_fetch(`/session/${{sid}}/screenshot`);
-    const base64Data = resp.body.value;
+    const base64Data = __ah_value(resp, 'capture desktop screenshot');
+    if (typeof base64Data !== 'string') {{
+      throw new Error('capture desktop screenshot failed: screenshot payload is not base64 text');
+    }}
     const outPath = path.join(__AH_OUTPUT_DIR, filename || `screenshot-${{Date.now()}}.png`);
     fs.writeFileSync(outPath, Buffer.from(base64Data, 'base64'));
     return {{ success: true, path: outPath }};
@@ -699,6 +761,212 @@ fn transpile_with_esbuild(esbuild_bin: &Path, ts_code: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos();
+            let dir = PathBuf::from("target/test-logs/ah-cli/desktop-script-runner");
+            std::fs::create_dir_all(&dir).expect("create test log dir");
+            let path = dir.join(format!("{name}-{stamp}.log"));
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, msg: impl AsRef<str>) {
+            use std::io::Write;
+
+            writeln!(self.file, "{}", msg.as_ref()).expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write;
+
+                let _ = self.file.flush();
+                let msg = if let Ok(meta) = std::fs::metadata(&self.path) {
+                    format!(
+                        "test log available at {} ({} bytes)",
+                        self.path.display(),
+                        meta.len()
+                    )
+                } else {
+                    format!("test log available at {}", self.path.display())
+                };
+                let _ = writeln!(std::io::stderr(), "{msg}");
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct HttpRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Result<HttpRequest, String> {
+        use std::io::Read;
+
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(|err| format!("set read timeout: {err}"))?;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).map_err(|err| format!("read request: {err}"))?;
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(header_end) = find_header_end(&buf) {
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length:"))
+                    .or_else(|| {
+                        headers.lines().find_map(|line| line.strip_prefix("content-length:"))
+                    })
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= header_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+
+        let header_end = find_header_end(&buf).ok_or("missing HTTP header terminator")?;
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let request_line = headers.lines().next().ok_or("missing request line")?;
+        let mut request_parts = request_line.split_whitespace();
+        let method = request_parts.next().ok_or("missing request method")?.to_string();
+        let path = request_parts.next().ok_or("missing request path")?.to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length:"))
+            .or_else(|| headers.lines().find_map(|line| line.strip_prefix("content-length:")))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        let body_end = body_start + content_len;
+        let body =
+            String::from_utf8_lossy(buf.get(body_start..body_end).unwrap_or_default()).into_owned();
+
+        Ok(HttpRequest { method, path, body })
+    }
+
+    fn write_http_response(
+        stream: &mut std::net::TcpStream,
+        status: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        use std::io::Write;
+
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .map_err(|err| format!("write response: {err}"))
+    }
+
+    fn accept_request(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> Result<(std::net::TcpStream, HttpRequest), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    let request = read_http_request(&mut stream)?;
+                    return Ok((stream, request));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("timed out waiting for WebDriver request".to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(format!("accept request: {err}")),
+            }
+        }
+    }
+
+    fn spawn_root_tree_server() -> (
+        String,
+        std::thread::JoinHandle<Result<Vec<HttpRequest>, String>>,
+    ) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let timeout = std::time::Duration::from_secs(5);
+
+            let (mut stream, request) = accept_request(&listener, timeout)?;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                r#"{"value":{"sessionId":"session-1"}}"#,
+            )?;
+            requests.push(request);
+
+            let (mut stream, request) = accept_request(&listener, timeout)?;
+            write_http_response(&mut stream, "200 OK", r#"{"value":"<desktop/>"}"#)?;
+            requests.push(request);
+
+            let (mut stream, request) = accept_request(&listener, timeout)?;
+            write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+            requests.push(request);
+
+            Ok(requests)
+        });
+        (endpoint, handle)
+    }
+
+    fn spawn_error_server() -> (
+        String,
+        std::thread::JoinHandle<Result<Vec<HttpRequest>, String>>,
+    ) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, request) =
+                accept_request(&listener, std::time::Duration::from_secs(5))?;
+            write_http_response(
+                &mut stream,
+                "500 Internal Server Error",
+                r#"{"value":{"error":"session not created","message":"Root app unavailable"}}"#,
+            )?;
+            Ok(vec![request])
+        });
+        (endpoint, handle)
+    }
+
+    fn run_node_script(script: &str, test_name: &str) -> std::process::Output {
+        let dir = tempfile::tempdir().expect("create script dir");
+        let script_path = dir.path().join(format!("{test_name}.js"));
+        std::fs::write(&script_path, script).expect("write script");
+        std::process::Command::new(find_node().expect("find node"))
+            .arg(script_path)
+            .output()
+            .expect("run node script")
+    }
+
     #[test]
     fn test_detect_lang_js_default() {
         assert_eq!(detect_lang(None), ScriptLang::JavaScript);
@@ -759,6 +1027,92 @@ mod tests {
         // User code should be inside an async IIFE
         assert!(script.contains("const x = 42;"));
         assert!(script.contains("async"));
+    }
+
+    #[test]
+    fn desktop_script_defaults_to_root_app_for_tree_sessions() {
+        let mut log = TestLog::new("desktop_script_defaults_to_root_app_for_tree_sessions");
+        let output_dir = tempfile::tempdir().expect("create output dir");
+        let (endpoint, server) = spawn_root_tree_server();
+        let script = assemble_script(
+            "const tree = await desktop.getTree({});\nreturn { tree };",
+            &endpoint,
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+
+        let output = run_node_script(
+            &script,
+            "desktop_script_defaults_to_root_app_for_tree_sessions",
+        );
+        log.record(format!(
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        ));
+        log.record(format!(
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let requests = server.join().expect("join server").expect("server ok");
+        for request in &requests {
+            log.record(format!("request: {request:?}"));
+        }
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/session");
+        let create_body: serde_json::Value =
+            serde_json::from_str(&requests[0].body).expect("create body JSON");
+        assert_eq!(
+            create_body
+                .pointer("/capabilities/alwaysMatch/appium:app")
+                .and_then(serde_json::Value::as_str),
+            Some("Root")
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].path, "/session/session-1/source");
+        assert_eq!(requests[2].method, "DELETE");
+        assert_eq!(requests[2].path, "/session/session-1");
+
+        let stdout: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("stdout JSON");
+        assert_eq!(stdout, serde_json::json!({"tree": "<desktop/>"}));
+    }
+
+    #[test]
+    fn desktop_script_fails_on_webdriver_error_payloads() {
+        let mut log = TestLog::new("desktop_script_fails_on_webdriver_error_payloads");
+        let output_dir = tempfile::tempdir().expect("create output dir");
+        let (endpoint, server) = spawn_error_server();
+        let script = assemble_script(
+            "return await desktop.getTree({});",
+            &endpoint,
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+
+        let output = run_node_script(&script, "desktop_script_fails_on_webdriver_error_payloads");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log.record(format!(
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        ));
+        log.record(format!("stderr: {stderr}"));
+        assert!(!output.status.success());
+        assert!(stderr.contains("create desktop session failed"));
+        assert!(stderr.contains("session not created"));
+        assert!(stderr.contains("Root app unavailable"));
+
+        let requests = server.join().expect("join server").expect("server ok");
+        for request in &requests {
+            log.record(format!("request: {request:?}"));
+        }
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/session");
     }
 
     #[test]
