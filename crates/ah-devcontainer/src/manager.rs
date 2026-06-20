@@ -40,6 +40,28 @@ use crate::diagnostics::command_summary_for_diagnostics;
 /// orchestrator can reach the agent's REST API.
 const DEFAULT_ACCESS_POINT_PORT: u16 = 9080;
 
+/// How the host workspace path is exposed inside the devcontainer.
+///
+/// The default is [`WorkspaceMountMode::ReadOnlySource`]. Agent-managed
+/// devcontainers should copy source into a container-local workspace before
+/// running Linux build tools so build artifacts cannot be written through to a
+/// host source tree by accident. Callers that intentionally want an in-place
+/// writable bind mount must opt in with
+/// [`DevcontainerManager::with_in_place_workspace`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkspaceMountMode {
+    /// Mount the host workspace at `/workspace` read-only.
+    #[default]
+    ReadOnlySource,
+
+    /// Mount the host workspace at `/workspace` read-write.
+    ///
+    /// This mode is rejected on macOS and Windows hosts because Linux
+    /// containers can write build artifacts and permissions metadata into host
+    /// filesystems whose semantics differ from the container filesystem.
+    InPlaceReadWrite,
+}
+
 /// Output captured from a command executed inside the devcontainer.
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
@@ -94,6 +116,9 @@ pub struct DevcontainerManager {
     /// Host path to the workspace that will be mounted into the container.
     workspace_path: PathBuf,
 
+    /// Access mode for the implicit `/workspace` mount.
+    workspace_mount_mode: WorkspaceMountMode,
+
     /// Port on the host where the REST access point is exposed.
     ///
     /// This port is always published even if not listed in `forwardPorts`.
@@ -105,6 +130,7 @@ impl std::fmt::Debug for DevcontainerManager {
         f.debug_struct("DevcontainerManager")
             .field("container_id", &self.container_id)
             .field("workspace_path", &self.workspace_path)
+            .field("workspace_mount_mode", &self.workspace_mount_mode)
             .field("access_point_port", &self.access_point_port)
             .finish()
     }
@@ -115,7 +141,9 @@ impl DevcontainerManager {
     ///
     /// Auto-detects the container runtime (Docker or Podman) on the host.
     /// The `workspace_path` is the host directory that will be bind-mounted
-    /// into the container at `/workspace`.
+    /// into the container at `/workspace` as a read-only source by default.
+    /// Use [`Self::with_in_place_workspace`] only when the caller intentionally
+    /// wants host-write-through behavior on a Linux host.
     ///
     /// # Errors
     ///
@@ -135,6 +163,7 @@ impl DevcontainerManager {
             config,
             container_id: None,
             workspace_path,
+            workspace_mount_mode: WorkspaceMountMode::default(),
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -161,6 +190,7 @@ impl DevcontainerManager {
             config,
             container_id: None,
             workspace_path,
+            workspace_mount_mode: WorkspaceMountMode::default(),
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -171,6 +201,37 @@ impl DevcontainerManager {
     pub fn with_access_point_port(mut self, port: u16) -> Self {
         self.access_point_port = port;
         self
+    }
+
+    /// Configure how the host workspace path is mounted at `/workspace`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when requesting an in-place read-write bind mount on a
+    /// non-Linux host.
+    pub fn with_workspace_mount_mode(mut self, mode: WorkspaceMountMode) -> Result<Self> {
+        validate_workspace_mount_mode_for_current_os(mode)?;
+        self.workspace_mount_mode = mode;
+        Ok(self)
+    }
+
+    /// Opt into an in-place read-write workspace bind mount.
+    ///
+    /// This is intended for Linux-only workflows that explicitly want the
+    /// container to mutate the host workspace. Agent-managed devcontainers
+    /// should normally keep the default read-only source mount and copy into a
+    /// container-local workspace before executing build tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on macOS and Windows hosts.
+    pub fn with_in_place_workspace(self) -> Result<Self> {
+        self.with_workspace_mount_mode(WorkspaceMountMode::InPlaceReadWrite)
+    }
+
+    /// Returns the configured workspace mount mode.
+    pub fn workspace_mount_mode(&self) -> WorkspaceMountMode {
+        self.workspace_mount_mode
     }
 
     /// Start the devcontainer.
@@ -486,10 +547,16 @@ impl DevcontainerManager {
         let image = self.resolve_image_spec().context("failed to resolve container image")?;
 
         // Build the mount list: workspace mount + user-defined mounts.
-        let mut mounts = vec![
-            // Always mount the workspace directory into the container.
-            MountSpec::read_write(&self.workspace_path, "/workspace"),
-        ];
+        let workspace_mount = match self.workspace_mount_mode {
+            WorkspaceMountMode::ReadOnlySource => {
+                MountSpec::read_only(&self.workspace_path, "/workspace")
+            }
+            WorkspaceMountMode::InPlaceReadWrite => {
+                validate_workspace_mount_mode_for_current_os(self.workspace_mount_mode)?;
+                MountSpec::read_write(&self.workspace_path, "/workspace")
+            }
+        };
+        let mut mounts = vec![workspace_mount];
 
         // Add user-defined mounts from the devcontainer config.
         for entry in &self.config.mounts {
@@ -802,6 +869,20 @@ fn runtime_binary_for(kind: RuntimeKind) -> &'static str {
     }
 }
 
+fn validate_workspace_mount_mode_for_current_os(mode: WorkspaceMountMode) -> Result<()> {
+    validate_workspace_mount_mode_for_os(mode, std::env::consts::OS)
+}
+
+fn validate_workspace_mount_mode_for_os(mode: WorkspaceMountMode, os: &str) -> Result<()> {
+    if mode == WorkspaceMountMode::InPlaceReadWrite && os != "linux" {
+        bail!(
+            "in-place read-write devcontainer workspaces are only supported on Linux hosts; \
+             refusing to mount the host workspace read-write on {os}"
+        );
+    }
+    Ok(())
+}
+
 /// Parse a Docker mount string into a [`MountSpec`].
 ///
 /// Docker mount strings use comma-separated key=value pairs:
@@ -958,5 +1039,81 @@ mod tests {
     fn test_parse_docker_mount_string_missing_target() {
         // Missing target should return None.
         assert!(parse_docker_mount_string("type=bind,source=/host").is_none());
+    }
+
+    #[test]
+    fn default_workspace_mount_is_read_only() {
+        let config = DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
+            .expect("minimal devcontainer config parses");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/host/source"),
+            RuntimeKind::Docker,
+        )
+        .expect("test manager should not probe docker");
+
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+        let workspace_mount = container_config
+            .mounts
+            .iter()
+            .find(|mount| mount.target.as_path() == Path::new("/workspace"))
+            .expect("implicit workspace mount should exist");
+
+        assert_eq!(workspace_mount.source, PathBuf::from("/host/source"));
+        assert_eq!(workspace_mount.mode, MountMode::ReadOnly);
+    }
+
+    #[test]
+    fn explicit_in_place_workspace_mount_is_read_write_on_linux() {
+        let config = DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
+            .expect("minimal devcontainer config parses");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/host/workspace"),
+            RuntimeKind::Docker,
+        )
+        .expect("test manager should not probe docker")
+        .with_workspace_mount_mode(WorkspaceMountMode::InPlaceReadWrite);
+
+        if std::env::consts::OS == "linux" {
+            let container_config = manager
+                .expect("Linux hosts may opt into in-place devcontainer workspaces")
+                .to_container_config()
+                .expect("container config should render");
+            let workspace_mount = container_config
+                .mounts
+                .iter()
+                .find(|mount| mount.target.as_path() == Path::new("/workspace"))
+                .expect("implicit workspace mount should exist");
+
+            assert_eq!(workspace_mount.mode, MountMode::ReadWrite);
+        } else {
+            let error = manager.expect_err("non-Linux hosts must reject in-place workspace mode");
+            assert!(
+                error.to_string().contains("only supported on Linux hosts"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_place_workspace_mode_is_rejected_for_macos_and_windows() {
+        for os in ["macos", "windows"] {
+            let error =
+                validate_workspace_mount_mode_for_os(WorkspaceMountMode::InPlaceReadWrite, os)
+                    .expect_err("non-Linux hosts must reject in-place workspaces");
+            assert!(
+                error.to_string().contains("only supported on Linux hosts"),
+                "unexpected error for {os}: {error}"
+            );
+        }
+
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::InPlaceReadWrite, "linux")
+            .expect("Linux hosts may explicitly opt into in-place workspaces");
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::ReadOnlySource, "macos")
+            .expect("read-only source mounts are portable");
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::ReadOnlySource, "windows")
+            .expect("read-only source mounts are portable");
     }
 }
