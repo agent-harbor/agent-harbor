@@ -370,31 +370,7 @@ jobs:
           just verify-portable-ah-fs-snapshots-daemon
 
       - name: Create portable binaries tarball
-        run: |
-          bash -c '
-            VERSION="${GITHUB_REF_NAME#v}"
-            TARBALL_DIR="agent-harbor-portable-aarch64-linux"
-
-            mkdir -p "${TARBALL_DIR}/bin"
-
-            cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
-            cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
-            cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
-
-            # M3: Include ah-lib standard library in portable tarball
-            cp -r ah-lib "${TARBALL_DIR}/share/ah-lib"
-
-            echo "Binary types:"
-            file "${TARBALL_DIR}/bin/"*
-
-            tar -czvf "agent-harbor-portable-${VERSION}-aarch64-linux.tar.gz" "${TARBALL_DIR}"
-
-            echo "Created portable tarball:"
-            ls -la "agent-harbor-portable-${VERSION}-aarch64-linux.tar.gz"
-            echo ""
-            echo "Contents:"
-            tar -tvf "agent-harbor-portable-${VERSION}-aarch64-linux.tar.gz"
-          '
+        run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
 
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4

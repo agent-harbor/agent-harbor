@@ -32,11 +32,18 @@ tar -czvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz" "${portable_di
 ls -la "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"
 tar -tvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"
 
-echo "==> Static (musl) tarball (${static_dir})"
-mkdir -p "${static_dir}/bin"
-cp -L result-ah-musl/bin/ah "${static_dir}/bin/"
-echo "Binary types:"
-file "${static_dir}/bin/"*
-tar -czvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz" "${static_dir}"
-ls -la "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz"
-tar -tvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz"
+# The musl-static tarball is only produced where a static `ah` was built
+# (currently the x86_64 build-linux job). Skip it gracefully otherwise, e.g. on
+# aarch64 which packages the portable tarball only.
+if [[ -e result-ah-musl ]]; then
+  echo "==> Static (musl) tarball (${static_dir})"
+  mkdir -p "${static_dir}/bin"
+  cp -L result-ah-musl/bin/ah "${static_dir}/bin/"
+  echo "Binary types:"
+  file "${static_dir}/bin/"*
+  tar -czvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz" "${static_dir}"
+  ls -la "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz"
+  tar -tvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz"
+else
+  echo "==> Skipping musl-static tarball (result-ah-musl not present for ${ARCH})"
+fi
