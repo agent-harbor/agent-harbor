@@ -430,7 +430,9 @@ reinstall-pre-commit-hooks:
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
 setup-git-spell:
-    ./scripts/setup-git-spell-driver.py
+    git config merge.spell-dict.name "Spell dictionary merge driver"
+    git config merge.spell-dict.driver "python3 scripts/merge-spell-dicts.py %O %A %B %P"
+    @echo "✓ Configured spell-dict merge driver for .cspell.json and .dic files"
 
 # Auto-detect macOS code signing identity and populate user config.
 # Creates ~/.config/agent-harbor-dev/env with CODESIGN_IDENTITY.
@@ -4329,6 +4331,19 @@ run-loop-driver *args:
 # Package naming after M18:
 #   - agent-harbor_*.deb     (lightweight, default)
 #   - agent-harbor-nix_*.deb (Nix bundler, self-contained)
+
+# Package portable + musl-static Linux CLI tarballs (release pipeline).
+package-portable-linux-tarballs version arch="x86_64":
+    ./scripts/package-portable-linux-tarballs.sh {{version}} {{arch}}
+
+# Verify the portable + static Linux tarballs have no /nix/store deps (M25).
+verify-portable-linux-tarballs version arch="x86_64":
+    ./scripts/verify-package-deps.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
+    ./scripts/verify-package-deps.sh --check-static agent-harbor-static-{{version}}-{{arch}}-linux.tar.gz
+
+# Collect the Nix-bundler Linux packages (+ AppImage) into dist/ (release pipeline).
+collect-linux-artifacts:
+    ./scripts/collect-linux-artifacts.sh
 
 # Build lightweight agent-harbor .deb package (default, recommended)
 bundle-deb:

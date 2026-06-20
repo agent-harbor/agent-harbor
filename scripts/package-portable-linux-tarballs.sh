@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Package the portable and musl-static Linux CLI binaries into distributable
+# tarballs. Expects the Nix build result symlinks to already exist in the CWD
+# (result-agentfs-fuse-portable, result-ah-portable, result-ah-fs-snapshots-daemon-portable,
+# result-ah-musl), i.e. run after the corresponding `just build-*portable*` /
+# `just build-musl-ah` targets.
+#
+# Usage: package-portable-linux-tarballs.sh <version> [arch]
+#   version  Release version (no leading "v"), e.g. 0.4.0
+#   arch     Target arch label for the filenames (default: x86_64)
+set -euo pipefail
+
+VERSION="${1:?usage: package-portable-linux-tarballs.sh <version> [arch]}"
+ARCH="${2:-x86_64}"
+
+portable_dir="agent-harbor-portable-${ARCH}-linux"
+static_dir="agent-harbor-static-${ARCH}-linux"
+
+echo "==> Portable tarball (${portable_dir})"
+mkdir -p "${portable_dir}/bin"
+cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${portable_dir}/bin/"
+cp -L result-ah-portable/bin/ah "${portable_dir}/bin/"
+cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${portable_dir}/bin/"
+# M3: bundle the ah-lib standard library.
+cp -r ah-lib "${portable_dir}/share/ah-lib"
+echo "Binary types:"
+file "${portable_dir}/bin/"*
+tar -czvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz" "${portable_dir}"
+ls -la "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"
+tar -tvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"
+
+echo "==> Static (musl) tarball (${static_dir})"
+mkdir -p "${static_dir}/bin"
+cp -L result-ah-musl/bin/ah "${static_dir}/bin/"
+echo "Binary types:"
+file "${static_dir}/bin/"*
+tar -czvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz" "${static_dir}"
+ls -la "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz"
+tar -tvf "agent-harbor-static-${VERSION}-${ARCH}-linux.tar.gz"
