@@ -485,7 +485,7 @@ function Resolve-BashCommand {
   }
 
   # Fall back to PATH lookup, but skip the WSL launcher even if it is the
-  # first bash.exe encountered — using it would route every command into a
+  # first bash.exe encountered - using it would route every command into a
   # broken WSL and surface "no installed distributions" instead of running
   # the recipe.
   $systemRoot = $env:SystemRoot
@@ -621,7 +621,7 @@ $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\
 # Sentinel paths used to decide whether to trigger windows-diy-sync.ps1.
 # Native-binary agents (opencode, codex, codex-acp, claude, goose) live as
 # real `.exe` files so `Command::new(name)` from Rust spawns them as the
-# direct child without a cmd.exe interposer — see Install-ExeShim in
+# direct child without a cmd.exe interposer - see Install-ExeShim in
 # windows-diy-sync.ps1 for why this matters for test cleanup. Only the
 # Node-based claude-code-acp wrapper still goes through a `.cmd` shim
 # (it has to call node.exe with the script path).
@@ -760,7 +760,7 @@ $playwrightBrowsersDir = Join-Path $worktreeEnvDir "playwright-browsers"
 # `node_modules/.bin` dirs don't exist for workspaces whose deps
 # are all hoisted (e.g. `@agent-harbor/loop-driver`'s `tsc`).
 # `yarn workspace ... run build` invokes the script via cmd.exe
-# which searches PATH for the binary — without the root
+# which searches PATH for the binary - without the root
 # `node_modules/.bin` on PATH the recipe fails with
 # `'tsc' is not recognized as an internal or external command`.
 $repoNodeModulesBin = Join-Path $repoRoot "node_modules\.bin"

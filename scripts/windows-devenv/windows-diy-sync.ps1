@@ -59,11 +59,11 @@ function Download-File {
   #
   # Why a mirror LIST and not just retries: the MSYS2 packages (tmux/libevent/
   # ncurses) come from mirror.msys2.org, a load balancer that 302-redirects to a
-  # *random* community mirror. From CI we saw a deterministic 403 Forbidden — the
+  # *random* community mirror. From CI we saw a deterministic 403 Forbidden - the
   # runner kept getting redirected to a mirror that refuses its egress, so retrying
   # the same URL can't help (the same URL returns 206 from other networks). Passing
   # several *specific* mirrors lets us fall through to a healthy one. Single-URL
-  # callers (GitHub releases, etc.) still work — a lone string coerces to a 1-element
+  # callers (GitHub releases, etc.) still work - a lone string coerces to a 1-element
   # array. A browser User-Agent avoids mirrors that block scripted UAs.
   # -MaximumRetryCount/-RetryIntervalSec are PowerShell 6+ only, so retry manually
   # to stay compatible with Windows PowerShell 5.1.
@@ -84,7 +84,7 @@ function Download-File {
         }
       }
     }
-    if ($Url.Count -gt 1) { Write-Warning "Mirror exhausted: $candidate — trying next mirror." }
+    if ($Url.Count -gt 1) { Write-Warning "Mirror exhausted: $candidate - trying next mirror." }
   }
   throw "Failed to download $OutFile after trying $($Url.Count) URL(s): $($Url -join ', '). Last error: $lastError"
 }
@@ -878,10 +878,10 @@ if (-not (Test-Path $addlicenseExe)) {
   throw "addlicense.exe not found at $addlicenseExe after addlicense sync."
 }
 
-# ── Mailpit (Email-Channel test fixture) ─────────────────────────────────
+# -- Mailpit (Email-Channel test fixture) ---------------------------------
 # Single Go binary used by `crates/ah-rest-server/tests/email_m{1,2,3}.rs`.
 # The fixture (`tests/email_fixtures/mod.rs:75`) spawns it and panics with
-# an install hint if missing — mirrors `nix/devshell.nix` `pkgs.mailpit`.
+# an install hint if missing - mirrors `nix/devshell.nix` `pkgs.mailpit`.
 $mailpitDir = Join-Path $installRoot "mailpit/$mailpitVersion"
 Ensure-Dir $mailpitDir
 $mailpitExe = Join-Path $mailpitDir "mailpit.exe"
@@ -909,10 +909,10 @@ if (-not (Test-Path $mailpitExe)) {
   throw "mailpit.exe not found at $mailpitExe after mailpit sync."
 }
 
-# ── Ergo (IRC-Channel test fixture) ──────────────────────────────────────
+# -- Ergo (IRC-Channel test fixture) --------------------------------------
 # Go-based IRC server used by `crates/ah-rest-server/tests/irc_m{1,2,3}.rs`.
 # The fixture (`tests/irc_fixtures/mod.rs:79`) spawns it and panics with an
-# install hint if missing — mirrors `nix/devshell.nix` `pkgs.ergochat`. Note
+# install hint if missing - mirrors `nix/devshell.nix` `pkgs.ergochat`. Note
 # that upstream publishes only x86_64 Windows binaries; ARM64 falls back to
 # the same asset (Windows runs it via x86_64 emulation).
 $ergoDir = Join-Path $installRoot "ergo/$ergoVersion"
@@ -951,7 +951,7 @@ if (-not (Test-Path $ergoExe)) {
   throw "ergo.exe not found at $ergoExe after ergo sync."
 }
 
-# ── Go toolchain (for dendrite build below) ──────────────────────────────
+# -- Go toolchain (for dendrite build below) ------------------------------
 # element-hq/dendrite does not publish Windows release binaries, so we
 # build dendrite + generate-keys + generate-config from source via
 # `go install` at sync time. The Go toolchain is installed to a versioned
@@ -977,7 +977,7 @@ if (-not (Test-Path $goExe)) {
   throw "go.exe not found at $goExe after Go toolchain sync."
 }
 
-# ── Dendrite (Matrix-Channel test fixture) ───────────────────────────────
+# -- Dendrite (Matrix-Channel test fixture) -------------------------------
 # Builds three binaries from github.com/element-hq/dendrite/cmd/* via
 # `go install` because no Windows release binaries are published upstream.
 # The fixture (`crates/ah-rest-server/tests/matrix_fixtures/mod.rs`) calls
@@ -987,7 +987,7 @@ if (-not (Test-Path $goExe)) {
 # CGO is required (dendrite vendors a sqlite driver that pulls in
 # `runtime/cgo`). Pointing `CC=gcc` makes Go's cgo driver use the DIY
 # mingw-gcc instead of the MSVC `cl.exe` that would otherwise be picked
-# up from the active MSVC environment — `cl` rejects gcc-style flags
+# up from the active MSVC environment - `cl` rejects gcc-style flags
 # like `-Werror` with `Command line error D8021 : invalid numeric
 # argument '/Werror'` and the build aborts before linking.
 $dendriteDir = Join-Path $installRoot "dendrite/$dendriteVersion"
@@ -1021,7 +1021,7 @@ if ($dendriteNeedsBuild) {
   $env:GOPATH = $goPath
   $env:GOBIN = $goBinOut
   # `-buildvcs=false` because go install fetches from a module proxy and
-  # the resulting build tree has no .git repo — without the flag Go on
+  # the resulting build tree has no .git repo - without the flag Go on
   # Windows emits "error obtaining VCS status" before even compiling.
   $env:GOFLAGS = "-buildvcs=false"
   $env:CGO_ENABLED = "1"
@@ -1081,7 +1081,7 @@ if (-not (Test-Path $prekExe)) {
   throw "prek.exe not found at $prekExe after prek sync."
 }
 
-# ── WinFsp driver (required for AgentFS WinFsp host) ─────────────────────
+# -- WinFsp driver (required for AgentFS WinFsp host) ---------------------
 $winfspVersion = $versions["DIY_WINFSP_VERSION"]
 if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   # WinFsp installs to "Program Files (x86)\WinFsp" on x64 and "Program Files\WinFsp" on ARM64.
@@ -1148,7 +1148,7 @@ if (-not $wtExe) {
   throw "wt.exe not found under $windowsTerminalDir after Windows Terminal sync."
 }
 
-# ── tmux (MSYS2 terminal multiplexer) ────────────────────────────────────
+# -- tmux (MSYS2 terminal multiplexer) ------------------------------------
 # tmux has no native Windows port; it runs on the MSYS2 POSIX layer. The DIY
 # dev env's Git Bash already provides msys-2.0.dll and msys-ncursesw6.dll, so
 # we only need the MSYS2 `tmux` package plus its libevent dependency. We also
@@ -1223,11 +1223,11 @@ if (-not (Test-Path $tmuxExe)) {
   throw "tmux.exe not found at $tmuxExe after tmux sync."
 }
 
-# ── WiX toolset (Windows MSI installer) ──────────────────────────────────
+# -- WiX toolset (Windows MSI installer) ----------------------------------
 # The electron-builder `msi` target (app-builder-lib 25.1.8) compiles the MSI
 # with the WiX 3.x command-line tools candle.exe and light.exe. We install the
-# exact artifact electron-builder downloads — electron-builder-binaries
-# wix-<DIY_WIX_VERSION>.7z — so a real MSI build uses the byte-identical
+# exact artifact electron-builder downloads - electron-builder-binaries
+# wix-<DIY_WIX_VERSION>.7z - so a real MSI build uses the byte-identical
 # toolset instead of an ad-hoc download. The archive is a flat `.7z` (no bin
 # subdir); the in-box Windows tar.exe (libarchive >= 3.8 supports 7z) extracts
 # it directly into $wixDir, which then becomes the WiX `bin` directory on PATH.
@@ -1258,7 +1258,7 @@ if (-not (Test-Path $wixLightExe)) {
   throw "light.exe not found at $wixLightExe after WiX sync."
 }
 
-# ── Piper TTS Windows runtime (voice subsystem) ──────────────────────────
+# -- Piper TTS Windows runtime (voice subsystem) --------------------------
 # rhasspy/piper ships piper_windows_amd64.zip on the pinned release. The zip
 # contains a single top-level `piper/` directory holding piper.exe plus its
 # bundled ONNX Runtime / espeak-ng DLLs and espeak-ng-data. We flatten that
@@ -1267,7 +1267,7 @@ if (-not (Test-Path $wixLightExe)) {
 #
 # Why the extension-less copy: crates/ah-voice resolves the TTS binary with
 # find_on_path("piper") (tts.rs) and the real-models test calls
-# command_available("piper") — both look for a file *literally* named `piper`
+# command_available("piper") - both look for a file *literally* named `piper`
 # on PATH. Windows CreateProcess then appends `.exe` when spawning, so the
 # extension-less marker satisfies the lookup while the real piper.exe (next to
 # it, with its DLLs) is what actually runs. This mirrors the Nix dev-shell,
@@ -1307,7 +1307,7 @@ if ($piperDir) {
   }
 }
 
-# ── Voice model provisioning (real Piper -> Whisper loop) ────────────────
+# -- Voice model provisioning (real Piper -> Whisper loop) ----------------
 # crates/ah-voice/tests/local_backend_real_models.rs needs the Whisper GGML
 # model plus the Piper voice model + config provisioned under
 # resources/voice-models. provision-voice-local-models.py is the pinned,
@@ -1349,7 +1349,7 @@ if ($syncMsvcOk) {
   }
 }
 
-# ─────────────────────────────────────────────────────────────────────────
+# -------------------------------------------------------------------------
 # AI coding agents (opencode, codex, codex-acp, claude-code, claude-code-acp,
 # goose). These mirror the Nix dev-shell's `aiCodingAgents` so the same e2e
 # test suites run on Windows DIY without modifications.
@@ -1365,15 +1365,15 @@ if ($syncMsvcOk) {
 #
 # Why .exe instead of .cmd shims:
 # - When Rust's `Command::new("foo.cmd")` spawns a child, the OS launches
-#   `cmd.exe /c foo.cmd …` as the direct child. The real agent exe (or
+#   `cmd.exe /c foo.cmd ...` as the direct child. The real agent exe (or
 #   node.exe) is then started by `cmd.exe`. On `child.kill()` Tokio sends
 #   TerminateProcess to the *direct* child (cmd.exe) but leaves the
-#   grandchild — which inherited the stdin/stdout/stderr write ends —
+#   grandchild - which inherited the stdin/stdout/stderr write ends -
 #   running. The Rust-side stderr reader task never sees EOF (the orphan
 #   still holds the pipe open), so the tokio runtime hangs in test
 #   shutdown waiting for the blocking stderr read to complete. We observed
 #   this as the family of "test has been running for over 60 seconds"
-#   warnings followed by per-test budget timeouts in e2e_m6_codex_…,
+#   warnings followed by per-test budget timeouts in e2e_m6_codex_...,
 #   matrix_*, session_format_*, and agent_resume_integration on Windows.
 # - Installing the agents as plain `.exe` files under bin/ makes them the
 #   direct child of the test process. `child.kill()` then terminates the
@@ -1384,7 +1384,7 @@ if ($syncMsvcOk) {
 #   would be cheaper but require admin rights on some setups; plain copies
 #   stay portable and idempotent. PATHEXT puts `.EXE` ahead of `.CMD`, so
 #   even if an old `.cmd` lingers from a previous sync the `.exe` wins.
-# ─────────────────────────────────────────────────────────────────────────
+# -------------------------------------------------------------------------
 
 # Copy $TargetExe to $customToolsBinDir/<ShimName>.exe so PATH lookups
 # resolve directly to the real binary (no cmd.exe interposition).
@@ -1420,7 +1420,7 @@ function Install-ExeShim {
 
 # Write a `<name>.cmd` shim into $customToolsBinDir that forwards all args to
 # $TargetExe. Used only for cases where the underlying binary cannot be a
-# plain `.exe` on PATH — currently just the Node-based claude-code-acp
+# plain `.exe` on PATH - currently just the Node-based claude-code-acp
 # wrapper, which has to invoke node.exe with the index.js path. For native
 # Windows binaries always prefer Install-ExeShim.
 function Write-CmdShim {
@@ -1464,7 +1464,7 @@ function Install-ZipAsset {
   Expand-Archive -Path $tempZip -DestinationPath $DestDir -Force
 }
 
-# ── opencode (sst/opencode) ──────────────────────────────────────────────
+# -- opencode (sst/opencode) ----------------------------------------------
 # Upstream ships a single `opencode.exe` inside the zip.  We install to
 # $InstallRoot/opencode/<version>/opencode.exe and expose both `opencode`
 # (used by tests that look up the canonical binary) and `opencode-local`
@@ -1484,7 +1484,7 @@ if ($opencodeDir) {
   Install-ExeShim -ShimName "opencode-local" -TargetExe $opencodeExe
 }
 
-# ── codex (openai/codex) ────────────────────────────────────────────────
+# -- codex (openai/codex) ------------------------------------------------
 # The upstream zip bundles three exes (main + sandbox-setup + command-runner)
 # named after the target triple.  We expose the main exe as both `codex` and
 # `codex.exe` via a `.cmd` shim so the launcher tests can find it on PATH.
@@ -1505,7 +1505,7 @@ if ($codexDir) {
   Install-ExeShim -ShimName "codex" -TargetExe $codexMainExe
 }
 
-# ── codex-acp (zed-industries/codex-acp) ────────────────────────────────
+# -- codex-acp (zed-industries/codex-acp) --------------------------------
 # Single-binary ACP bridge for codex. Tests in acp-client-runs-scenario look
 # up `codex-acp` for the AgentType::Codex matrix branch.
 if ($codexAcpDir) {
@@ -1522,7 +1522,7 @@ if ($codexAcpDir) {
   Install-ExeShim -ShimName "codex-acp" -TargetExe $codexAcpExe
 }
 
-# ── claude-code (anthropics/claude-code) ────────────────────────────────
+# -- claude-code (anthropics/claude-code) --------------------------------
 # Upstream's zip contains a single `claude.exe`.  Tests look up `claude`
 # (session_format_scenarios.rs etc.) and `claude-code` (older alias).
 if ($claudeCodeDir) {
@@ -1540,7 +1540,7 @@ if ($claudeCodeDir) {
   Install-ExeShim -ShimName "claude-code" -TargetExe $claudeCodeExe
 }
 
-# ── claude-code-acp (@zed-industries/claude-code-acp on npm) ────────────
+# -- claude-code-acp (@zed-industries/claude-code-acp on npm) ------------
 # This one is Node-only.  We install via npm into a worktree-local prefix so
 # the install never touches the user's global node_modules. The package
 # defines a `claude-code-acp` bin; we additionally expose `claude-agent-acp`
@@ -1563,7 +1563,7 @@ if ($claudeCodeAcpDir -and (Test-Path $npmCmd)) {
   if (-not (Test-Path $claudeAcpBinJs)) {
     throw "claude-code-acp dist/index.js not found at $claudeAcpBinJs after npm install."
   }
-  # Wrap with a .cmd shim that invokes node directly — the npm-generated
+  # Wrap with a .cmd shim that invokes node directly - the npm-generated
   # `claude-code-acp.cmd` under node_modules\.bin works, but copying its
   # path into PATH would also expose every other npm-installed bin.
   # Instead, drop our own shim that runs node $bin %*.
@@ -1575,13 +1575,13 @@ if ($claudeCodeAcpDir -and (Test-Path $npmCmd)) {
   [System.IO.File]::WriteAllText($claudeAgentAcpShim, $shimContent, [System.Text.Encoding]::ASCII)
 }
 
-# ── MinGW gcc (Nim bootstrap benchmark) ──────────────────────────────────
-# nim-lang/csources_v3 builds the Nim stage0 compiler using gcc — its
+# -- MinGW gcc (Nim bootstrap benchmark) ----------------------------------
+# nim-lang/csources_v3 builds the Nim stage0 compiler using gcc - its
 # build.bat hardcodes the gcc binary name and uses GCC-only flags
 # (-fno-math-errno, -fmax-errors=...). MSVC's cl.exe is not a drop-in
 # replacement. We install WinLibs MinGW-w64 (UCRT runtime, POSIX threads,
 # SEH unwind) which ships gcc.exe, ld.exe, ar.exe, and the MinGW-w64
-# headers — exactly the toolset Nim CI runs against on Windows. The
+# headers - exactly the toolset Nim CI runs against on Windows. The
 # archive extracts a single `mingw64/` directory; we put bin/ on PATH
 # via a shim copy in $customToolsBinDir to match the rest of the env.
 if ($mingwGccDir) {
@@ -1605,7 +1605,7 @@ if ($mingwGccDir) {
   }
 }
 
-# ── Ninja (LLVM subset + Chromium build benchmarks) ──────────────────────
+# -- Ninja (LLVM subset + Chromium build benchmarks) ----------------------
 # Standalone single-exe build tool. Both LLVM (via cmake -G Ninja) and
 # Chromium (via autoninja) drive ninja directly. The pinned zips are
 # tiny (<400 KB) so this step is essentially free.
@@ -1623,24 +1623,24 @@ if ($ninjaDir) {
   Install-ExeShim -ShimName "ninja" -TargetExe $ninjaExe
 }
 
-# ── depot_tools (Chromium build benchmark) ───────────────────────────────
+# -- depot_tools (Chromium build benchmark) -------------------------------
 # Chromium's tooling bundle. Unlike everything else, depot_tools has no
 # tagged releases and self-updates on first use; we git-clone it and pin
-# to a commit. The first run of `gclient` updates it past the pin — that
+# to a commit. The first run of `gclient` updates it past the pin - that
 # matches upstream guidance, the pin is a starting point for fresh syncs,
 # not a frozen state. Adds the depot_tools dir to PATH via a thin .cmd
 # shim so callers can invoke `gclient`, `fetch`, `gn`, `autoninja`, etc.
 # directly.
 if ($depotToolsDir) {
   if (-not (Test-Path (Join-Path $depotToolsDir ".git"))) {
-    # Use git clone (no submodules — depot_tools has none) into the pinned dir.
+    # Use git clone (no submodules - depot_tools has none) into the pinned dir.
     & git clone --quiet https://chromium.googlesource.com/chromium/tools/depot_tools.git $depotToolsDir
     if ($LASTEXITCODE -ne 0) {
       throw "Failed to clone depot_tools into $depotToolsDir"
     }
   }
   # Reset to the pinned commit. Errors mean the commit doesn't exist yet
-  # locally — fetch and try again.
+  # locally - fetch and try again.
   & git -C $depotToolsDir fetch --quiet origin $depotToolsCommit
   if ($LASTEXITCODE -ne 0) {
     & git -C $depotToolsDir fetch --quiet origin
@@ -1668,7 +1668,7 @@ if ($depotToolsDir) {
   }
 }
 
-# ── goose (block/goose) ─────────────────────────────────────────────────
+# -- goose (block/goose) -------------------------------------------------
 # Upstream only ships x86_64 Windows. Under WoA we install the x86_64 build
 # anyway, which Windows-on-ARM runs through the x64 emulator. The Nix shim
 # `goose-local` simply runs `goose`, so our .cmd shim does the same.
