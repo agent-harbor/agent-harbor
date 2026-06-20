@@ -22,6 +22,10 @@ pub mod enrollment_pool;
 pub mod install;
 #[cfg(unix)]
 pub mod perm_setup;
+// Durable-Execution-State-and-HA M5 — internal owner routing (any-replica
+// ingress → proxy to shard owner over authenticated internal RPC, signed
+// service principal + live membership re-check).
+pub mod internal_routing;
 // M15 — executor-resident pull-RPC dispatcher.
 pub mod pull_rpc_dispatcher;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the

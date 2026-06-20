@@ -1,0 +1,141 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Team-membership authority — Durable-Execution-State-and-HA M5 (§4).
+//!
+//! Internal owner routing re-checks **current membership/permissions against
+//! the DB** for destructive/privileged actions rather than trusting a forwarded
+//! role or cached claim. This store is the live membership read it uses, over
+//! the `vault_team_members` directory (the platform's team-membership metadata
+//! authority): a user is an authorized member of a team iff a current row exists
+//! for `(tenant_id, team_id, member_id = user_id)`.
+//!
+//! It is deliberately a tiny, dependency-free read so the routing layer (and any
+//! REST handler) can re-check membership without pulling in the larger vault
+//! subsystem.
+
+use sqlx::{AnyPool, Row};
+
+/// Errors specific to the membership store.
+#[derive(Debug, thiserror::Error)]
+pub enum MembershipError {
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+}
+
+/// Result alias.
+pub type MembershipResult<T> = std::result::Result<T, MembershipError>;
+
+/// Live team-membership authority over `vault_team_members`.
+pub struct TeamMembershipStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> TeamMembershipStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// `true` iff `member_id` is currently a member of `team_id` within
+    /// `tenant_id`. A LIVE DB read (never a cached role): the answer reflects the
+    /// directory at call time, so a revoked member is denied immediately.
+    pub async fn is_member(
+        &self,
+        tenant_id: &str,
+        team_id: &str,
+        member_id: &str,
+    ) -> MembershipResult<bool> {
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS n FROM vault_team_members
+             WHERE tenant_id = ? AND team_id = ? AND member_id = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(team_id)
+        .bind(member_id)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(row.try_get::<i64, _>("n")? > 0)
+    }
+
+    /// Test/admin support: add a membership directory row (the minimal columns
+    /// the membership re-check reads). `user_id` is the owning user; for the
+    /// routing re-check the relevant identity is `member_id`. Seeds the owning
+    /// `users` row first so the FK holds on PostgreSQL too.
+    pub async fn upsert_member_for_test(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        team_id: &str,
+        member_id: &str,
+    ) -> MembershipResult<()> {
+        let now = crate::db_time::db_now(self.pool).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, email, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(format!("{user_id}@example.test"))
+        .bind(&now)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+        let id = format!("{user_id}:{team_id}:{member_id}");
+        sqlx::query(
+            r#"
+            INSERT INTO vault_team_members
+                (id, user_id, tenant_id, team_id, member_id, x25519_public,
+                 ed25519_public, is_refresher, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, '', '', 0, ?, ?)
+            ON CONFLICT(user_id, team_id, member_id) DO UPDATE SET
+                tenant_id = excluded.tenant_id, updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(tenant_id)
+        .bind(team_id)
+        .bind(member_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Test/admin support: revoke a membership directory row.
+    pub async fn revoke_member_for_test(
+        &self,
+        team_id: &str,
+        member_id: &str,
+    ) -> MembershipResult<()> {
+        sqlx::query("DELETE FROM vault_team_members WHERE team_id = ? AND member_id = ?")
+            .bind(team_id)
+            .bind(member_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+
+    #[tokio::test]
+    async fn membership_is_a_live_db_read() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = TeamMembershipStore::new(db.pool());
+        assert!(!store.is_member("t", "team", "u").await.unwrap());
+        store.upsert_member_for_test("u", "t", "team", "u").await.unwrap();
+        assert!(store.is_member("t", "team", "u").await.unwrap());
+        // Revocation is reflected immediately on the next read.
+        store.revoke_member_for_test("team", "u").await.unwrap();
+        assert!(!store.is_member("t", "team", "u").await.unwrap());
+    }
+}

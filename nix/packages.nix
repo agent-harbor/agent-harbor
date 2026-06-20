@@ -1166,6 +1166,37 @@
         };
       };
 
+      # Durable-Execution-State-and-HA M5 system-test harness binary. Drives the
+      # real M5 stores against a shared Postgres so the
+      # `nixos_test_sharded_two_replicas_failover` VM test can assert two
+      # replicas + shared Postgres behind a balancer with owner-kill failover.
+      ah-m5-failover-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-m5-failover-check";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "-p"
+          "ah-m5-failover-check"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor M5 two-replica failover system-test harness";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-m5-failover-check";
+          platforms = platforms.linux;
+        };
+      };
+
       # Musl-based static ah-fs-snapshots-daemon binary
       # Fully static binary with no external dependencies.
       ah-fs-snapshots-daemon-musl =
@@ -1438,6 +1469,8 @@
         ah-rest-server = ah-rest-server-binary;
         # M14: Admin Dashboard Backend API for tenant management
         ah-admin-api = ah-admin-api-binary;
+        # Durable-Execution-State-and-HA M5: two-replica failover system-test harness
+        ah-m5-failover-check = ah-m5-failover-check-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;

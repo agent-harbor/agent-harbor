@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-m5-failover-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Durable-Execution-State-and-HA M5 system-test harness binary. Drives the REAL
+# M5 stores (`ah_local_db`: ShardStore, ExecutorGatewayStore, CommandStore)
+# against a shared Postgres so the `nixos_test_sharded_two_replicas_failover`
+# NixOS VM test can assert two replicas + shared Postgres behind a balancer:
+# a team's session launches, the owner is killed mid-session, a peer reclaims
+# the shard, the executor reconnects, no leak / no double-action.
+
+[[bin]]
+name = "ah-m5-failover-check"
+path = "src/main.rs"
+
+[dependencies]
+ah-local-db = { path = "../ah-local-db" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+anyhow = { workspace = true }

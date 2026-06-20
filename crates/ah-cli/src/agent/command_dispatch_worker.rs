@@ -1,0 +1,291 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable-Execution-State-and-HA M5 (§4): the command-dispatch worker.
+//!
+//! This is the gateway side of the durable command queue. A session workflow
+//! enqueues a `commands` row (idempotent on `command_id`) carrying the canonical
+//! fencing tuple `{cell_id, shard_id, shard_epoch}`. The gateway that owns the
+//! target executor's QUIC connection consumes it and dispatches it over that
+//! connection.
+//!
+//! For each drain pass the worker:
+//!
+//! 1. Discovers the executors this gateway currently OWNS — exactly the set of
+//!    live QUIC connections it terminates ([`ExecutorPresenceRegistry::
+//!    list_connected_executor_ids`]). A command for an executor this gateway
+//!    does not own is left `queued` (backpressure, never spun on); a peer that
+//!    owns the connection drains it.
+//! 2. Claims one deliverable command for an owned executor with the leaderless
+//!    `FOR UPDATE SKIP LOCKED` claim ([`CommandStore::claim_next_for`]), which
+//!    also reclaims a dead gateway's expired claims and dead-letters TTL-expired
+//!    commands.
+//! 3. Marks it `sent` and dispatches it over the executor's QUIC connection as a
+//!    [`FencedPullRpcRequest`] stamped with the command's `{cell_id, shard_id,
+//!    shard_epoch, command_id}` — so the executor fences a stale-owner command
+//!    and de-dupes a redelivery.
+//! 4. Records the result: `succeeded` with the executor's result, a retryable
+//!    failure requeues with backoff, a terminal failure / attempt-exhaustion
+//!    dead-letters with an alert, and a `stale_shard_epoch` rejection is treated
+//!    as terminal (this gateway is no longer the owner of that shard's epoch).
+//!
+//! The worker is leaderless: any gateway may run one. The executor-side journal
+//! (non-idempotent commands) and durable accepted-epoch (stale-epoch fence)
+//! prevent double execution on redelivery.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_executor_control_proto::{
+    PullRpcRequest, PullRpcResponse, RpcFencing, STALE_EPOCH_CODE, unary_call_fenced,
+};
+use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ErrorClass};
+use ah_rest_server::executor_presence::ExecutorPresenceRegistry;
+use tracing::{info, warn};
+
+/// The claim TTL (seconds) a gateway holds on a command while dispatching it. If
+/// the gateway dies mid-dispatch, the claim expires after this and a peer
+/// reclaims + redelivers (executor-side dedupe prevents double execution).
+const CLAIM_TTL_SECS: i64 = 60;
+
+/// Backoff (seconds) before a retryable command is re-claimed.
+const RETRY_BACKOFF_SECS: i64 = 5;
+
+/// Run a single drain pass: claim and dispatch every currently-deliverable
+/// command for the executors this gateway owns. Returns the number of commands
+/// dispatched (for tests/metrics).
+pub async fn drain_once(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+) -> usize {
+    let store = CommandStore::new(pool);
+    let owned = presence.list_connected_executor_ids().await;
+    let mut dispatched = 0usize;
+    // Bound per-pass work so a flood can't starve the loop.
+    for _ in 0..256 {
+        let claimed = match store.claim_next_for(gateway_node, &owned, CLAIM_TTL_SECS).await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                warn!(error = %e, "M5: command worker claim failed");
+                break;
+            }
+        };
+        dispatch_command(pool, presence, gateway_node, &claimed).await;
+        dispatched += 1;
+    }
+    dispatched
+}
+
+/// Dispatch one claimed command over the owning executor's QUIC connection and
+/// record the result.
+async fn dispatch_command(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+    cmd: &ClaimedCommand,
+) {
+    let store = CommandStore::new(pool);
+
+    let Some(conn) = presence.get_connection(&cmd.executor_id).await else {
+        // The connection vanished between the claim and dispatch — requeue (the
+        // gateway lost ownership). Backpressure: stays queued until reconnected.
+        warn!(
+            command_id = %cmd.command_id,
+            executor_id = %cmd.executor_id,
+            "M5: executor connection gone before dispatch; requeueing command"
+        );
+        let _ = store
+            .record_failure(
+                &cmd.command_id,
+                ErrorClass::Retryable,
+                ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                RETRY_BACKOFF_SECS,
+                Some(r#"{"reason":"connection gone before dispatch"}"#),
+            )
+            .await;
+        return;
+    };
+
+    let request = match build_request(cmd) {
+        Some(r) => r,
+        None => {
+            warn!(
+                command_id = %cmd.command_id,
+                verb = %cmd.verb,
+                "M5: unsupported command verb; dead-lettering (terminal)"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Terminal,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"error":"unsupported command verb"}"#),
+                )
+                .await;
+            return;
+        }
+    };
+
+    let fencing = RpcFencing {
+        cell_id: cmd.cell_id.clone(),
+        org_id: cmd.org_id.clone(),
+        shard_id: cmd.shard_id.clone(),
+        shard_epoch: cmd.shard_epoch,
+        // The command_id IS the operation identity carried on the RPC so the
+        // executor journal de-dupes a redelivery of the SAME command.
+        operation_id: cmd.command_id.clone(),
+    };
+
+    // Mark sent BEFORE the wire call: a crash after this leaves the command in
+    // `sent`; its claim expires and a peer reclaims + redelivers, and the
+    // executor-side dedupe (journal / accepted-epoch) prevents double execution.
+    let _ = store.mark_sent(&cmd.command_id, gateway_node).await;
+
+    info!(
+        command_id = %cmd.command_id,
+        executor_id = %cmd.executor_id,
+        verb = %cmd.verb,
+        shard_id = %cmd.shard_id,
+        shard_epoch = cmd.shard_epoch,
+        "M5: dispatching command over owned QUIC connection (fenced)"
+    );
+
+    match unary_call_fenced(&conn, fencing, &request).await {
+        Ok(PullRpcResponse::Error(err)) if err.code == STALE_EPOCH_CODE => {
+            // The executor rejected the command as stale-owner: this gateway is
+            // no longer authoritative for that shard's epoch. Terminal — never
+            // retried (the new owner will enqueue its own command).
+            warn!(
+                command_id = %cmd.command_id,
+                "M5: command rejected by executor as stale shard epoch; terminal (not retried)"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Terminal,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"error":"stale_shard_epoch"}"#),
+                )
+                .await;
+        }
+        Ok(PullRpcResponse::Error(err)) => {
+            // A structured RPC error. `not_implemented`/`bad_request`/`not_found`
+            // are terminal; anything else we treat as retryable.
+            let class = match err.code.as_str() {
+                "not_implemented" | "bad_request" | "not_found" => ErrorClass::Terminal,
+                _ => ErrorClass::Retryable,
+            };
+            let st = store
+                .record_failure(
+                    &cmd.command_id,
+                    class,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(&serde_json::json!({"error": err.code, "message": err.message}).to_string()),
+                )
+                .await;
+            warn!(
+                command_id = %cmd.command_id,
+                code = %err.code,
+                ?st,
+                "M5: command RPC returned error"
+            );
+        }
+        Ok(resp) => {
+            let result = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+            let _ = store.mark_succeeded(&cmd.command_id, Some(&result)).await;
+            info!(command_id = %cmd.command_id, "M5: command succeeded");
+        }
+        Err(err) => {
+            // Transport failure (connection lost mid-call). Retryable — the
+            // command requeues; redelivery is deduped executor-side.
+            warn!(
+                command_id = %cmd.command_id,
+                error = %err,
+                "M5: command transport error; requeueing (retryable)"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Retryable,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"reason":"transport error"}"#),
+                )
+                .await;
+        }
+    }
+}
+
+/// Map a command `(verb, payload)` to the executor [`PullRpcRequest`] it
+/// dispatches. The payload is the JSON-encoded request body. Returns `None` for
+/// an unsupported verb (→ terminal dead-letter).
+fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
+    let payload: serde_json::Value = cmd
+        .payload
+        .as_deref()
+        .and_then(|p| serde_json::from_str(p).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| payload.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    match cmd.verb.as_str() {
+        "execute_agent" => Some(PullRpcRequest::ExecuteAgent {
+            agent: s("agent").unwrap_or_default(),
+            prompt: s("prompt"),
+            cwd: s("cwd"),
+            model: s("model"),
+            non_interactive: payload
+                .get("non_interactive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            fs_snapshots: s("fs_snapshots"),
+        }),
+        "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {
+            session_id: s("session_id").unwrap_or_default(),
+        }),
+        "read_branch_file" => Some(PullRpcRequest::ReadBranchFile {
+            branch_id: s("branch_id").unwrap_or_default(),
+            path: s("path").unwrap_or_default(),
+        }),
+        "list_branches" => Some(PullRpcRequest::ListBranches {
+            workspace_path: s("workspace_path"),
+        }),
+        _ => None,
+    }
+}
+
+/// Spawn the periodic command-dispatch worker loop. Any gateway may run one; the
+/// claim is leaderless. Returns immediately; the loop runs until the process
+/// exits. A periodic retention purge runs alongside the dispatch drain.
+pub fn spawn_command_dispatch_worker(
+    pool: AnyPool,
+    presence: Arc<ExecutorPresenceRegistry>,
+    gateway_node: String,
+    interval: Duration,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut purge_counter = 0u64;
+        loop {
+            ticker.tick().await;
+            let n = drain_once(&pool, &presence, &gateway_node).await;
+            if n > 0 {
+                info!(dispatched = n, "M5: command-dispatch worker drained a batch");
+            }
+            // Retention purge every ~600 ticks (cheap; bounded delete).
+            purge_counter += 1;
+            if purge_counter.is_multiple_of(600) {
+                let store = CommandStore::new(&pool);
+                if let Ok(n) = store.purge_retained(ah_local_db::DEFAULT_RETENTION_SECS).await {
+                    if n > 0 {
+                        info!(purged = n, "M5: purged retained completed commands past the window");
+                    }
+                }
+            }
+        }
+    });
+}

@@ -1,0 +1,337 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Executor-gateway ownership coordinator — Durable-Execution-State-and-HA M5
+//! (§4, axis 2).
+//!
+//! An executor serves multiple teams, so its single long-lived QUIC connection
+//! cannot belong to any one team owner. Instead, an **executor gateway** owns
+//! the connection for each executor it holds, **sharded by `executor_id`** and
+//! independent of which teams that executor serves (the team may be invisible at
+//! the QUIC handshake). The [`ExecutorGatewayStore`] is the leaderless
+//! ownership coordinator over the `executor_gateways` table, mirroring the
+//! axis-1 [`crate::shards::ShardStore`]:
+//!
+//! - **Leaderless claim.** A peer claims an unowned/expired row with a single
+//!   atomic conditional `UPDATE` whose `WHERE` carries the claimability
+//!   predicate (the portable form of `SELECT … FOR UPDATE SKIP LOCKED`). On
+//!   PostgreSQL concurrent claimers contend on the row write-lock and exactly
+//!   one wins; on SQLite the single-writer serialization gives the same
+//!   "exactly one winner, epoch bumps once" guarantee. The claim bumps `epoch`,
+//!   sets `owner_node`, and renews the DB-time deadline.
+//! - **DB-time lease deadlines (§4).** Deadlines are computed and compared in
+//!   **database time** ([`crate::db_time`]), never on application-host clocks.
+//!   Renewal is fenced on `owner_node` + `epoch`.
+//! - **Failover is reconnect + reassignment, never connection adoption.** A
+//!   live QUIC connection terminates at one server instance and cannot be handed
+//!   to a peer. On owner death the executor reconnects to another gateway, which
+//!   claims the `executor_id` row (this store) and then reclaims that executor's
+//!   in-flight command claims (see [`crate::commands`]).
+//!
+//! Ownership is committed **only after** the executor's auth + `Hello`
+//! succeeds: the real connection handler claims the gateway entry once the
+//! `Hello` is acknowledged, never during the bare QUIC handshake.
+
+use sqlx::{AnyPool, Row};
+
+use crate::db_time::{db_now, db_now_plus};
+
+/// A `executor_gateways` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorGateway {
+    pub cell_id: String,
+    pub executor_id: String,
+    pub owner_node: Option<String>,
+    pub epoch: i64,
+    pub lease_deadline: Option<String>,
+}
+
+/// Errors specific to the gateway coordinator.
+#[derive(Debug, thiserror::Error)]
+pub enum GatewayError {
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("no executor_gateways row for executor {0:?}")]
+    NotFound(String),
+}
+
+/// Result alias.
+pub type GatewayResult<T> = std::result::Result<T, GatewayError>;
+
+/// Outcome of an [`ExecutorGatewayStore::claim`] attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayClaim {
+    /// `true` when this node won the claim (the row was unowned/expired and this
+    /// call bumped the epoch + took ownership).
+    pub claimed: bool,
+    /// The epoch AFTER the attempt.
+    pub epoch: i64,
+    /// The owning node AFTER the attempt.
+    pub owner_node: Option<String>,
+}
+
+/// Leaderless executor-gateway ownership coordinator over the
+/// `executor_gateways` table.
+pub struct ExecutorGatewayStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> ExecutorGatewayStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Ensure a row exists for `(cell_id, executor_id)`, unowned and at epoch 0.
+    /// Idempotent; never resets an existing row.
+    pub async fn ensure(&self, cell_id: &str, executor_id: &str) -> GatewayResult<()> {
+        let now = db_now(self.pool).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch, lease_deadline)
+            VALUES (?, ?, NULL, 0, ?)
+            ON CONFLICT(executor_id) DO NOTHING
+            "#,
+        )
+        .bind(cell_id)
+        .bind(executor_id)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// **Leaderless claim (§4).** Claim the gateway entry for `executor_id` for
+    /// `node_id` if it is unowned, already owned by this node, or its lease has
+    /// expired in **database time**. A win bumps `epoch`, sets
+    /// `owner_node = node_id`, and renews `lease_deadline = db_now + ttl`. Ensures
+    /// the row first so a never-before-seen executor is claimable on first
+    /// connect.
+    ///
+    /// The claim is a single atomic conditional `UPDATE`: on PostgreSQL the row
+    /// write-lock makes the loser skip; on SQLite the single-writer
+    /// serialization gives the same guarantee. Expiry is decided by
+    /// `lease_deadline < db_now` evaluated **on the database**, never a host
+    /// clock.
+    pub async fn claim(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        node_id: &str,
+        ttl_secs: i64,
+    ) -> GatewayResult<GatewayClaim> {
+        self.ensure(cell_id, executor_id).await?;
+        let now = db_now(self.pool).await?;
+        let deadline = db_now_plus(self.pool, ttl_secs).await?;
+
+        let affected = sqlx::query(
+            r#"
+            UPDATE executor_gateways
+               SET owner_node = ?,
+                   epoch = epoch + 1,
+                   lease_deadline = ?
+             WHERE cell_id = ? AND executor_id = ?
+               AND ( owner_node IS NULL
+                     OR lease_deadline IS NULL
+                     OR lease_deadline < ? )
+            "#,
+        )
+        .bind(node_id)
+        .bind(&deadline)
+        .bind(cell_id)
+        .bind(executor_id)
+        .bind(&now)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+
+        let row = self
+            .get(cell_id, executor_id)
+            .await?
+            .ok_or_else(|| GatewayError::NotFound(executor_id.to_string()))?;
+        Ok(GatewayClaim {
+            claimed: affected > 0,
+            epoch: row.epoch,
+            owner_node: row.owner_node,
+        })
+    }
+
+    /// **DB-time lease renewal (§4).** Conditional update fenced on
+    /// `owner_node` + `epoch`; the new deadline is computed in database time.
+    /// Returns `true` when this node still owns the gateway at the given epoch.
+    pub async fn renew(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        node_id: &str,
+        epoch: i64,
+        ttl_secs: i64,
+    ) -> GatewayResult<bool> {
+        let deadline = db_now_plus(self.pool, ttl_secs).await?;
+        let affected = sqlx::query(
+            r#"
+            UPDATE executor_gateways
+               SET lease_deadline = ?
+             WHERE cell_id = ? AND executor_id = ?
+               AND owner_node = ? AND epoch = ?
+            "#,
+        )
+        .bind(&deadline)
+        .bind(cell_id)
+        .bind(executor_id)
+        .bind(node_id)
+        .bind(epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Release ownership this node holds (graceful drain / clean disconnect):
+    /// clear `owner_node` + the deadline so a peer can claim immediately. Fenced
+    /// on `owner_node` + `epoch`. Returns `true` when it applied.
+    pub async fn release(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> GatewayResult<bool> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE executor_gateways
+               SET owner_node = NULL, lease_deadline = NULL
+             WHERE cell_id = ? AND executor_id = ?
+               AND owner_node = ? AND epoch = ?
+            "#,
+        )
+        .bind(cell_id)
+        .bind(executor_id)
+        .bind(node_id)
+        .bind(epoch)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Read a gateway row by `(cell_id, executor_id)`.
+    pub async fn get(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+    ) -> GatewayResult<Option<ExecutorGateway>> {
+        let row = sqlx::query(
+            r#"
+            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline
+              FROM executor_gateways
+             WHERE cell_id = ? AND executor_id = ?
+            "#,
+        )
+        .bind(cell_id)
+        .bind(executor_id)
+        .fetch_optional(self.pool)
+        .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row_to_gateway(&row)?)),
+        }
+    }
+
+    /// The current owner of a gateway entry, or `None` if the row is missing /
+    /// unowned. Used to route a command's dispatch to the owning gateway.
+    pub async fn owner_of(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+    ) -> GatewayResult<Option<String>> {
+        Ok(self.get(cell_id, executor_id).await?.and_then(|g| g.owner_node))
+    }
+
+    /// List the gateway entries owned by `node_id`.
+    pub async fn list_owned_by(&self, node_id: &str) -> GatewayResult<Vec<ExecutorGateway>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline
+              FROM executor_gateways
+             WHERE owner_node = ?
+             ORDER BY executor_id
+            "#,
+        )
+        .bind(node_id)
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(row_to_gateway).collect()
+    }
+
+    /// Test-support: force the gateway's `lease_deadline` to a DB-time value
+    /// `offset_secs` from `db_now` (negative = past) so a test can model a
+    /// dead/expired gateway without sleeping. The deadline is still DB-time.
+    pub async fn set_deadline_for_test(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        offset_secs: i64,
+    ) -> GatewayResult<()> {
+        let deadline = db_now_plus(self.pool, offset_secs).await?;
+        sqlx::query(
+            "UPDATE executor_gateways SET lease_deadline = ? WHERE cell_id = ? AND executor_id = ?",
+        )
+        .bind(&deadline)
+        .bind(cell_id)
+        .bind(executor_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+fn row_to_gateway(row: &sqlx::any::AnyRow) -> GatewayResult<ExecutorGateway> {
+    Ok(ExecutorGateway {
+        cell_id: row.try_get("cell_id")?,
+        executor_id: row.try_get("executor_id")?,
+        owner_node: row.try_get("owner_node")?,
+        epoch: row.try_get("epoch")?,
+        lease_deadline: row.try_get("lease_deadline")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+    use crate::shards::ServerNodeStore;
+
+    #[tokio::test]
+    async fn gateway_claim_then_renew_release_and_reclaim() {
+        let db = Database::open_in_memory().await.unwrap();
+        let nodes = ServerNodeStore::new(db.pool());
+        nodes.register("g1", "v", "e").await.unwrap();
+        nodes.register("g2", "v", "e").await.unwrap();
+        let store = ExecutorGatewayStore::new(db.pool());
+
+        let claim = store.claim("c", "exec-1", "g1", 300).await.unwrap();
+        assert!(claim.claimed);
+        assert_eq!(claim.epoch, 1);
+        assert_eq!(claim.owner_node.as_deref(), Some("g1"));
+
+        // A live lease is not stealable by a peer.
+        let other = store.claim("c", "exec-1", "g2", 300).await.unwrap();
+        assert!(!other.claimed);
+        assert_eq!(other.owner_node.as_deref(), Some("g1"));
+
+        // Renew is fenced on owner+epoch.
+        assert!(store.renew("c", "exec-1", "g1", 1, 300).await.unwrap());
+        assert!(!store.renew("c", "exec-1", "g1", 99, 300).await.unwrap());
+
+        // Expire the lease in DB time → a peer reclaims (bumps epoch).
+        store.set_deadline_for_test("c", "exec-1", -10).await.unwrap();
+        let reclaim = store.claim("c", "exec-1", "g2", 300).await.unwrap();
+        assert!(reclaim.claimed);
+        assert_eq!(reclaim.epoch, 2);
+        assert_eq!(reclaim.owner_node.as_deref(), Some("g2"));
+
+        // Release makes it claimable again.
+        assert!(store.release("c", "exec-1", "g2", 2).await.unwrap());
+        assert_eq!(store.owner_of("c", "exec-1").await.unwrap(), None);
+    }
+}

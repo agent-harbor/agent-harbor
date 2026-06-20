@@ -215,11 +215,43 @@ impl BackoffPolicy {
         self.schedule.get(attempt_index - 1).copied().unwrap_or(self.cap)
     }
 
+    /// **Full-jitter reconnect delay (Durable-Execution-State-and-HA M5 §4
+    /// "Transport + drain requirements").** The base schedule (1,2,5,10,30,60s)
+    /// is multiplied by a uniform random factor in `[0.5, 1.5)` so a gateway
+    /// loss does NOT become a thundering herd: thousands of executors that all
+    /// detected the loss at once spread their reconnects across the band instead
+    /// of synchronising on the exact schedule values. Returns `0` for
+    /// `attempt_index == 0`. The randomness is drawn from the OS RNG via
+    /// `rand_core::OsRng` so it is independent per executor process.
+    pub fn delay_for_attempt_jittered(&self, attempt_index: usize) -> Duration {
+        let base = self.delay_for_attempt(attempt_index);
+        if base.is_zero() {
+            return base;
+        }
+        // Uniform factor in [0.5, 1.5).
+        let factor = 0.5 + jitter_unit();
+        Duration::from_secs_f64(base.as_secs_f64() * factor)
+    }
+
     /// First entry in the schedule. Used by callers that want the
     /// initial wait without computing an index.
     pub fn first(&self) -> Duration {
         self.schedule.first().copied().unwrap_or(self.cap)
     }
+}
+
+/// A uniform random f64 in `[0.0, 1.0)` drawn from the OS RNG (used for the
+/// full-jitter reconnect band). Falls back to `0.5` if the OS RNG is somehow
+/// unavailable, so a jittered delay is always within the band.
+fn jitter_unit() -> f64 {
+    use rand_core::RngCore;
+    let mut bytes = [0u8; 8];
+    if rand_core::OsRng.try_fill_bytes(&mut bytes).is_err() {
+        return 0.5;
+    }
+    let v = u64::from_le_bytes(bytes);
+    // Map the top 53 bits to [0,1) for a clean f64 mantissa.
+    (v >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Heartbeat interval applied by the per-enrollment task. Production
@@ -847,9 +879,15 @@ async fn run_enrollment_task(
             }
         }
 
+        // M5 §4: sleep the FULL-JITTERED delay (base × [0.5,1.5)) so a gateway
+        // loss does not become a thundering herd, while the un-jittered base is
+        // still recorded in `backoff_trace` for schedule assertions. The trace
+        // observes the schedule; the wire observes jitter.
+        let jittered = config.backoff.delay_for_attempt_jittered(attempt);
+
         // Sleep before the next attempt, but wake early on reload.
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::time::sleep(jittered) => {}
             _ = notify_reload.notified() => {}
         }
     }

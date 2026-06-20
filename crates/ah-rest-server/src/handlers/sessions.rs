@@ -4256,6 +4256,57 @@ pub async fn stream_session_events(
         }
     }
 
+    // Durable-Execution-State-and-HA M5 (§4): durable event cursor. SSE/WebSocket
+    // consumers must resume from a DURABLE cursor on reconnect to ANY replica —
+    // stickiness is not the reliability mechanism. The in-memory `session_store`
+    // and the per-replica AHR files are local to the replica that served the
+    // session, so a consumer that reconnects to a DIFFERENT replica finds empty
+    // local history. We therefore (a) mirror this replica's known history into
+    // the shared-DB `session_events` log so a peer can serve it, and (b) when
+    // local history is empty, load the tail from the shared DB so resume is
+    // gap-free + duplicate-free on any replica.
+    {
+        let durable = ah_local_db::SessionEventStore::new(state.db.pool());
+        if history.is_empty() {
+            // Cross-replica reconnect: serve the durable tail.
+            match durable.read_after(&session_id, 0).await {
+                Ok(rows) if !rows.is_empty() => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        event_count = rows.len(),
+                        "SSE: resuming from durable cross-replica event cursor (shared DB)"
+                    );
+                    history = rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            r.payload
+                                .as_deref()
+                                .and_then(|p| serde_json::from_str::<SessionEvent>(p).ok())
+                        })
+                        .collect();
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(session_id = %session_id, error = %e, "SSE: durable cursor read failed");
+                }
+            }
+        } else {
+            // This replica owns local history: persist it durably (idempotent on
+            // the monotonic seq) so a peer replica can resume the same stream.
+            let existing = durable.read_after(&session_id, 0).await.map(|v| v.len()).unwrap_or(0);
+            for event in history.iter().skip(existing) {
+                let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
+                if let Err(e) = durable
+                    .append(&session_id, event_kind(event), Some(&payload))
+                    .await
+                {
+                    tracing::warn!(session_id = %session_id, error = %e, "SSE: durable event append failed");
+                    break;
+                }
+            }
+        }
+    }
+
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
 

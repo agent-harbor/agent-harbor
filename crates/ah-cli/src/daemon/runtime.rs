@@ -690,6 +690,52 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        // Durable-Execution-State-and-HA M5 (§4): spawn the command-dispatch
+        // worker. It is the gateway side of the durable command queue: it claims
+        // `commands` rows for the executors whose live QUIC connections THIS
+        // replica's access point terminates (gateway ownership, axis 2),
+        // dispatches each as a fenced RPC over that connection, and records the
+        // result. The worker is leaderless (any gateway runs one) and shares the
+        // SAME `ExecutorPresenceRegistry` the access point populates on Hello, so
+        // it dispatches exactly the executors this gateway owns. A command for a
+        // disconnected executor stays `queued` (backpressure), drained by
+        // whichever gateway owns its connection.
+        {
+            let presence = state.executor_presence.clone();
+            match ah_local_db::Database::open(
+                &format!("sqlite:{lease_db_path}"),
+                &Default::default(),
+            )
+            .await
+            {
+                Ok(db) => {
+                    let pool = db.pool().clone();
+                    let gateway_node =
+                        crate::agent::access_point::gateway_node_id();
+                    let interval_secs = std::env::var("AH_COMMAND_WORKER_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(2);
+                    crate::agent::command_dispatch_worker::spawn_command_dispatch_worker(
+                        pool,
+                        presence,
+                        gateway_node,
+                        Duration::from_secs(interval_secs.max(1)),
+                    );
+                    tracing::info!(
+                        interval_secs,
+                        "M5: command-dispatch worker running (durable command queue → owned executor connections)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M5: could not open the lease DB; command-dispatch worker not started"
+                    );
+                }
+            }
+        }
+
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;

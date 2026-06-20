@@ -1,0 +1,834 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable command queue — Durable-Execution-State-and-HA M5 (§4).
+//!
+//! The `commands` table is the durable work queue between (DB-claimed) session
+//! workflows and the executor gateways that own each executor's QUIC connection.
+//! A session workflow enqueues a row (idempotent on `command_id`) carrying the
+//! canonical fencing tuple `{cell_id, shard_id, shard_epoch}`; the gateway that
+//! owns the target executor's connection consumes rows for executors it owns
+//! (`FOR UPDATE SKIP LOCKED`), dispatches over the live QUIC connection, and
+//! records the result.
+//!
+//! The full delivery contract (§4 "Command-delivery contract"):
+//!
+//! - **Claiming.** A gateway claims rows for executors it owns with the same
+//!   leaderless `FOR UPDATE SKIP LOCKED` (PostgreSQL) / atomic conditional
+//!   `UPDATE` (SQLite) pattern as the operations outbox, setting `claim_owner`
+//!   plus a DB-time `claim_deadline`. A dead gateway's claims expire (DB time)
+//!   and a peer reclaims them.
+//! - **Ordering.** Per-executor ordering is preserved: claims/dispatches are in
+//!   `priority DESC, created_at ASC` order **per `executor_id`**; there is no
+//!   global order.
+//! - **Cancellation vs delivery.** Cancelling a `queued`/`claimed` command stops
+//!   it. A command already `sent` is NOT mutated in flight — it is cancelled by a
+//!   follow-up command (the caller enqueues a compensating command).
+//! - **Backpressure.** While an executor is disconnected its commands stay
+//!   `queued` (the gateway only claims for executors it currently owns); they
+//!   are not spun on. They fail to `expires_at`, then `dead_letter`.
+//! - **Poison/dead-letter.** `error_class` separates retryable from terminal
+//!   failures; a terminal class OR attempt-exhaustion moves the command to
+//!   `dead_letter` with an alert, never an infinite retry loop.
+//! - **Retention.** Completed rows (and their executor-side dedupe journal) are
+//!   retained for a defined window after `completed_at` so a late redelivery
+//!   still de-dupes; [`CommandStore::purge_retained`] enforces the window.
+
+use sqlx::{AnyPool, Row, Transaction};
+
+use crate::db_time::{backend_is_postgres, db_now, db_now_plus};
+
+/// Default retention window for completed/dead-lettered command rows + their
+/// dedupe journal (§4 "Retention"): a late redelivery inside this window still
+/// de-dupes. 7 days.
+pub const DEFAULT_RETENTION_SECS: i64 = 7 * 24 * 3600;
+
+/// The maximum number of delivery attempts before a command poison/dead-letters
+/// (§4 "Poison/dead-letter"). Attempt-exhaustion → `dead_letter` + alert.
+pub const DEFAULT_MAX_ATTEMPTS: i64 = 5;
+
+/// Command lifecycle state (`commands.state`, §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandState {
+    /// Enqueued, waiting for the owning gateway to claim it.
+    Queued,
+    /// Claimed by a gateway (claim_owner/claim_deadline set), not yet on the
+    /// wire.
+    Claimed,
+    /// Dispatched over the QUIC connection; awaiting the executor's result.
+    Sent,
+    Succeeded,
+    Failed,
+    /// A non-idempotent command whose side effect may or may not have completed
+    /// (executor crashed in `started`). Surfaced upstream; needs probe/operator.
+    OutcomeUnknown,
+    /// Cancelled before delivery (a `queued`/`claimed` command stopped).
+    Cancelled,
+    /// Attempt-exhausted or terminal `error_class`: parked with an alert, never
+    /// retried again.
+    DeadLetter,
+}
+
+impl CommandState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CommandState::Queued => "queued",
+            CommandState::Claimed => "claimed",
+            CommandState::Sent => "sent",
+            CommandState::Succeeded => "succeeded",
+            CommandState::Failed => "failed",
+            CommandState::OutcomeUnknown => "outcome_unknown",
+            CommandState::Cancelled => "cancelled",
+            CommandState::DeadLetter => "dead_letter",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => CommandState::Queued,
+            "claimed" => CommandState::Claimed,
+            "sent" => CommandState::Sent,
+            "succeeded" => CommandState::Succeeded,
+            "failed" => CommandState::Failed,
+            "outcome_unknown" => CommandState::OutcomeUnknown,
+            "cancelled" => CommandState::Cancelled,
+            "dead_letter" => CommandState::DeadLetter,
+            _ => return None,
+        })
+    }
+
+    /// `true` for a terminal state no worker should ever re-deliver.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            CommandState::Succeeded
+                | CommandState::Failed
+                | CommandState::OutcomeUnknown
+                | CommandState::Cancelled
+                | CommandState::DeadLetter
+        )
+    }
+}
+
+/// Classification of a delivery failure (`commands.error_class`, §4). Drives
+/// retry vs dead-letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// Transient (connection lost, timeout, executor busy) — retry with backoff.
+    Retryable,
+    /// Terminal (bad request, permanently rejected, fenced) — dead-letter now.
+    Terminal,
+}
+
+impl ErrorClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ErrorClass::Retryable => "retryable",
+            ErrorClass::Terminal => "terminal",
+        }
+    }
+}
+
+/// Parameters for enqueueing a command (idempotent on `command_id`).
+#[derive(Debug, Clone)]
+pub struct EnqueueCommand {
+    pub command_id: String,
+    pub executor_id: String,
+    pub cell_id: String,
+    pub shard_id: String,
+    pub org_id: String,
+    pub shard_epoch: i64,
+    pub verb: String,
+    /// JSON payload — references to short-lived session-bound secrets, never
+    /// long-lived raw credentials (§4 "No long-lived secrets in durable
+    /// payloads").
+    pub payload: Option<String>,
+    /// `false` ⇒ non-idempotent: a completed command's result is retrieved on
+    /// redelivery, never re-executed.
+    pub idempotent: bool,
+    pub priority: i64,
+    /// DB-time TTL offset (seconds from `db_now`) after which an undelivered
+    /// command dead-letters. `None` ⇒ no TTL.
+    pub expires_in_secs: Option<i64>,
+}
+
+/// A claimed command handed to a gateway for dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedCommand {
+    pub command_id: String,
+    pub executor_id: String,
+    pub cell_id: String,
+    pub shard_id: String,
+    pub org_id: String,
+    pub shard_epoch: i64,
+    pub verb: String,
+    pub payload: Option<String>,
+    pub idempotent: bool,
+    pub attempt_count: i64,
+}
+
+/// Errors specific to the command store.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("no command with id {0:?}")]
+    NotFound(String),
+}
+
+/// Result alias.
+pub type CommandResult<T> = std::result::Result<T, CommandError>;
+
+/// Durable command-queue store over the `commands` table.
+pub struct CommandStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> CommandStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Enqueue a command as a standalone committed write (idempotent on
+    /// `command_id`). A repeat is a no-op (never a duplicate row), so a workflow
+    /// retrying after a crash does not double-enqueue.
+    pub async fn enqueue(&self, cmd: &EnqueueCommand) -> CommandResult<()> {
+        let now = db_now(self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        Self::enqueue_in_tx(&mut tx, cmd, &now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Enqueue a command **inside an open transaction** so it commits atomically
+    /// with the caller's session-workflow state change. Idempotent on
+    /// `command_id`. `now` is the DB-time timestamp the caller computed before
+    /// opening the txn.
+    pub async fn enqueue_in_tx(
+        tx: &mut Transaction<'_, sqlx::Any>,
+        cmd: &EnqueueCommand,
+        now: &str,
+    ) -> CommandResult<()> {
+        // expires_at is computed relative to `now` so it stays DB-time anchored.
+        let expires_at: Option<String> = cmd
+            .expires_in_secs
+            .map(|secs| add_secs_iso(now, secs));
+        sqlx::query(
+            r#"
+            INSERT INTO commands
+                (command_id, executor_id, cell_id, shard_id, org_id, shard_epoch,
+                 verb, payload, idempotent, state, attempt_count, priority,
+                 expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)
+            ON CONFLICT(command_id) DO NOTHING
+            "#,
+        )
+        .bind(&cmd.command_id)
+        .bind(&cmd.executor_id)
+        .bind(&cmd.cell_id)
+        .bind(&cmd.shard_id)
+        .bind(&cmd.org_id)
+        .bind(cmd.shard_epoch)
+        .bind(&cmd.verb)
+        .bind(&cmd.payload)
+        .bind(i64::from(cmd.idempotent))
+        .bind(cmd.priority)
+        .bind(&expires_at)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// **Claim the next deliverable command for one of the executors this
+    /// gateway owns (§4).** Returns `None` when none are due. The claim is atomic
+    /// — `FOR UPDATE SKIP LOCKED` on PostgreSQL, an atomic conditional `UPDATE`
+    /// on SQLite — so exactly one gateway takes each row.
+    ///
+    /// Only `queued` rows whose `next_attempt_at` is due, that are NOT past
+    /// `expires_at`, and whose `executor_id` is in `owned_executors` are
+    /// considered. Per-executor ordering is `priority DESC, created_at ASC`. The
+    /// claimed row moves to `claimed` with this gateway's
+    /// `claim_owner`/`claim_deadline` (DB time) and `attempt_count` bumped.
+    ///
+    /// **Backpressure:** an executor not in `owned_executors` (e.g. currently
+    /// disconnected) is never claimed — its commands stay `queued`, not spun on.
+    pub async fn claim_next_for(
+        &self,
+        gateway_node: &str,
+        owned_executors: &[String],
+        claim_ttl_secs: i64,
+    ) -> CommandResult<Option<ClaimedCommand>> {
+        if owned_executors.is_empty() {
+            return Ok(None);
+        }
+        let now = db_now(self.pool).await?;
+        let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
+
+        // First, expire any commands past their TTL → dead_letter (so they are
+        // not eligible and surface the alert). Bounded, cheap.
+        self.dead_letter_expired(&now).await?;
+
+        // Reclaim commands whose gateway claim has expired (a dead gateway):
+        // flip them back to queued so this (or any) gateway can re-claim.
+        self.reclaim_expired_claims(&now).await?;
+
+        // Build the IN-list for the owned executors (bind each).
+        let placeholders = vec!["?"; owned_executors.len()].join(", ");
+
+        if backend_is_postgres(self.pool).await? {
+            // Postgres: SELECT … FOR UPDATE SKIP LOCKED inside the UPDATE.
+            // Rebuild with $n placeholders.
+            let mut idx = 4; // $1..$3 are gateway/claim_deadline/now
+            let pg_in = owned_executors
+                .iter()
+                .map(|_| {
+                    let p = format!("${idx}");
+                    idx += 1;
+                    p
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                r#"
+                UPDATE commands SET
+                    state = 'claimed',
+                    claim_owner = $1,
+                    claim_deadline = $2,
+                    attempt_count = attempt_count + 1
+                WHERE command_id = (
+                    SELECT command_id FROM commands
+                     WHERE state = 'queued'
+                       AND executor_id IN ({pg_in})
+                       AND (next_attempt_at IS NULL OR next_attempt_at <= $3)
+                       AND (expires_at IS NULL OR expires_at > $3)
+                     ORDER BY priority DESC, created_at ASC
+                     FOR UPDATE SKIP LOCKED
+                     LIMIT 1
+                )
+                RETURNING command_id, executor_id, cell_id, shard_id, org_id,
+                          shard_epoch, verb, payload, idempotent, attempt_count
+                "#
+            );
+            let mut q = sqlx::query(&sql)
+                .bind(gateway_node)
+                .bind(&claim_deadline)
+                .bind(&now);
+            for e in owned_executors {
+                q = q.bind(e);
+            }
+            let row = q.fetch_optional(self.pool).await?;
+            return row.as_ref().map(row_to_claimed).transpose();
+        }
+
+        // SQLite: serialized writers — pick a candidate then guard-claim it.
+        for _ in 0..32 {
+            let select_sql = format!(
+                r#"
+                SELECT command_id FROM commands
+                 WHERE state = 'queued'
+                   AND executor_id IN ({placeholders})
+                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                   AND (expires_at IS NULL OR expires_at > ?)
+                 ORDER BY priority DESC, created_at ASC
+                 LIMIT 1
+                "#
+            );
+            let mut sel = sqlx::query(&select_sql);
+            for e in owned_executors {
+                sel = sel.bind(e);
+            }
+            sel = sel.bind(&now).bind(&now);
+            let candidate: Option<String> = sel
+                .fetch_optional(self.pool)
+                .await?
+                .map(|r| r.try_get::<String, _>("command_id"))
+                .transpose()?;
+
+            let Some(cmd_id) = candidate else {
+                return Ok(None);
+            };
+
+            let affected = sqlx::query(
+                r#"
+                UPDATE commands SET
+                    state = 'claimed',
+                    claim_owner = ?,
+                    claim_deadline = ?,
+                    attempt_count = attempt_count + 1
+                 WHERE command_id = ? AND state = 'queued'
+                "#,
+            )
+            .bind(gateway_node)
+            .bind(&claim_deadline)
+            .bind(&cmd_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+
+            if affected > 0 {
+                let row = sqlx::query(
+                    r#"
+                    SELECT command_id, executor_id, cell_id, shard_id, org_id,
+                           shard_epoch, verb, payload, idempotent, attempt_count
+                      FROM commands WHERE command_id = ?
+                    "#,
+                )
+                .bind(&cmd_id)
+                .fetch_one(self.pool)
+                .await?;
+                return Ok(Some(row_to_claimed(&row)?));
+            }
+            // Lost the race; try the next candidate.
+        }
+        Ok(None)
+    }
+
+    /// Mark a claimed command `sent` (dispatched over the wire, awaiting result).
+    /// Fenced on `claim_owner` so only the holder advances it. Returns `true`
+    /// when it applied.
+    pub async fn mark_sent(&self, command_id: &str, gateway_node: &str) -> CommandResult<bool> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE commands SET state = 'sent'
+             WHERE command_id = ? AND claim_owner = ? AND state = 'claimed'
+            "#,
+        )
+        .bind(command_id)
+        .bind(gateway_node)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Mark a command `succeeded`, recording the JSON result and `completed_at`
+    /// (DB time). Clears the claim.
+    pub async fn mark_succeeded(
+        &self,
+        command_id: &str,
+        result: Option<&str>,
+    ) -> CommandResult<()> {
+        self.set_terminal(command_id, CommandState::Succeeded, result, None, true).await
+    }
+
+    /// Mark a command `outcome_unknown` — a non-idempotent command whose side
+    /// effect may have happened (executor crashed in `started`). Surfaced
+    /// upstream; never auto-re-executed.
+    pub async fn mark_outcome_unknown(
+        &self,
+        command_id: &str,
+        result: Option<&str>,
+    ) -> CommandResult<()> {
+        self.set_terminal(command_id, CommandState::OutcomeUnknown, result, None, true).await
+    }
+
+    /// Record a delivery failure (§4 "Poison/dead-letter"). A `Terminal`
+    /// `error_class`, or attempt-exhaustion (`attempt_count >= max_attempts`),
+    /// moves the command to `dead_letter` with an alert; a `Retryable` failure
+    /// requeues it behind a DB-time backoff. Returns the resulting state.
+    pub async fn record_failure(
+        &self,
+        command_id: &str,
+        error_class: ErrorClass,
+        max_attempts: i64,
+        backoff_secs: i64,
+        result: Option<&str>,
+    ) -> CommandResult<CommandState> {
+        let now = db_now(self.pool).await?;
+        let attempt: i64 = sqlx::query("SELECT attempt_count FROM commands WHERE command_id = ?")
+            .bind(command_id)
+            .fetch_optional(self.pool)
+            .await?
+            .map(|r| r.try_get::<i64, _>("attempt_count"))
+            .transpose()?
+            .ok_or_else(|| CommandError::NotFound(command_id.to_string()))?;
+
+        let dead = matches!(error_class, ErrorClass::Terminal) || attempt >= max_attempts;
+        if dead {
+            self.set_terminal(command_id, CommandState::DeadLetter, result, Some(error_class), true)
+                .await?;
+            tracing::error!(
+                component = "command-store",
+                command_id = %command_id,
+                error_class = %error_class.as_str(),
+                attempt_count = attempt,
+                "M5 ALERT: command dead-lettered (terminal error_class or attempts exhausted); not retried"
+            );
+            Ok(CommandState::DeadLetter)
+        } else {
+            let next = add_secs_iso(&now, backoff_secs);
+            sqlx::query(
+                r#"
+                UPDATE commands SET
+                    state = 'queued', next_attempt_at = ?, claim_owner = NULL,
+                    claim_deadline = NULL, error_class = ?
+                 WHERE command_id = ?
+                "#,
+            )
+            .bind(&next)
+            .bind(error_class.as_str())
+            .bind(command_id)
+            .execute(self.pool)
+            .await?;
+            Ok(CommandState::Queued)
+        }
+    }
+
+    /// **Cancellation vs delivery (§4).** Cancel a `queued`/`claimed` command
+    /// (it stops). A command already `sent` is NOT mutated in flight — this call
+    /// returns `false` for it, and the caller must enqueue a follow-up
+    /// (compensating) command instead. Returns `true` when the cancel applied.
+    pub async fn cancel(&self, command_id: &str) -> CommandResult<bool> {
+        let now = db_now(self.pool).await?;
+        let affected = sqlx::query(
+            r#"
+            UPDATE commands SET state = 'cancelled', completed_at = ?,
+                                claim_owner = NULL, claim_deadline = NULL
+             WHERE command_id = ? AND state IN ('queued', 'claimed')
+            "#,
+        )
+        .bind(&now)
+        .bind(command_id)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Move every command past its `expires_at` (and still in flight) to
+    /// `dead_letter` (§4 "Backpressure" → TTL → dead-letter). Returns the count.
+    pub async fn dead_letter_expired(&self, now: &str) -> CommandResult<u64> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE commands SET state = 'dead_letter', error_class = 'expired',
+                                completed_at = ?
+             WHERE state IN ('queued', 'claimed')
+               AND expires_at IS NOT NULL AND expires_at <= ?
+            "#,
+        )
+        .bind(now)
+        .bind(now)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        if affected > 0 {
+            tracing::warn!(
+                component = "command-store",
+                count = affected,
+                "M5 ALERT: commands dead-lettered on TTL expiry (executor absent past expires_at)"
+            );
+        }
+        Ok(affected)
+    }
+
+    /// Reclaim commands whose gateway claim has expired in DB time (a dead
+    /// gateway): flip `claimed`/`sent` rows back to `queued` so a peer can
+    /// re-claim and REDELIVER them. The executor-side dedupe prevents double
+    /// execution on redelivery. Returns the count.
+    pub async fn reclaim_expired_claims(&self, now: &str) -> CommandResult<u64> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE commands SET state = 'queued', claim_owner = NULL,
+                                claim_deadline = NULL
+             WHERE state IN ('claimed', 'sent')
+               AND claim_deadline IS NOT NULL AND claim_deadline < ?
+            "#,
+        )
+        .bind(now)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
+    }
+
+    /// Retention purge (§4): delete completed/dead-lettered command rows older
+    /// than `retention_secs` after `completed_at`. Returns the count deleted.
+    pub async fn purge_retained(&self, retention_secs: i64) -> CommandResult<u64> {
+        let cutoff = db_now_plus(self.pool, -retention_secs).await?;
+        let affected = sqlx::query(
+            r#"
+            DELETE FROM commands
+             WHERE completed_at IS NOT NULL AND completed_at < ?
+               AND state IN ('succeeded','failed','outcome_unknown','cancelled','dead_letter')
+            "#,
+        )
+        .bind(&cutoff)
+        .execute(self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
+    }
+
+    async fn set_terminal(
+        &self,
+        command_id: &str,
+        state: CommandState,
+        result: Option<&str>,
+        error_class: Option<ErrorClass>,
+        clear_claim: bool,
+    ) -> CommandResult<()> {
+        let now = db_now(self.pool).await?;
+        let claim_clause = if clear_claim {
+            ", claim_owner = NULL, claim_deadline = NULL"
+        } else {
+            ""
+        };
+        let sql = format!(
+            r#"
+            UPDATE commands
+               SET state = ?,
+                   result = COALESCE(?, result),
+                   error_class = COALESCE(?, error_class),
+                   completed_at = ?{claim_clause}
+             WHERE command_id = ?
+            "#
+        );
+        let affected = sqlx::query(&sql)
+            .bind(state.as_str())
+            .bind(result)
+            .bind(error_class.map(|e| e.as_str()))
+            .bind(&now)
+            .bind(command_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CommandError::NotFound(command_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Read a command's state.
+    pub async fn state_of(&self, command_id: &str) -> CommandResult<Option<CommandState>> {
+        let row = sqlx::query("SELECT state FROM commands WHERE command_id = ?")
+            .bind(command_id)
+            .fetch_optional(self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(CommandState::from_str(&row.try_get::<String, _>("state")?)),
+        }
+    }
+
+    /// Read a command's recorded result blob.
+    pub async fn result_of(&self, command_id: &str) -> CommandResult<Option<String>> {
+        let row = sqlx::query("SELECT result FROM commands WHERE command_id = ?")
+            .bind(command_id)
+            .fetch_optional(self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(row.try_get::<Option<String>, _>("result")?),
+        }
+    }
+
+    /// Read a command's current attempt count (test/metrics support).
+    pub async fn attempt_count_of(&self, command_id: &str) -> CommandResult<Option<i64>> {
+        let row = sqlx::query("SELECT attempt_count FROM commands WHERE command_id = ?")
+            .bind(command_id)
+            .fetch_optional(self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row.try_get::<i64, _>("attempt_count")?)),
+        }
+    }
+
+    /// Test/harness support: force a command's `claim_deadline` to a DB-time
+    /// value `offset_secs` from `db_now` (negative = past) so a test can model a
+    /// dead gateway's in-flight claim expiring without sleeping. The deadline is
+    /// still DB-time. Production never needs this — the claim TTL handles it.
+    pub async fn set_claim_deadline_for_test(
+        &self,
+        command_id: &str,
+        offset_secs: i64,
+    ) -> CommandResult<()> {
+        let deadline = db_now_plus(self.pool, offset_secs).await?;
+        sqlx::query("UPDATE commands SET claim_deadline = ? WHERE command_id = ?")
+            .bind(&deadline)
+            .bind(command_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Count commands in a state for an executor (test/metrics support).
+    pub async fn count_in_state(
+        &self,
+        executor_id: &str,
+        state: CommandState,
+    ) -> CommandResult<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM commands WHERE executor_id = ? AND state = ?",
+        )
+        .bind(executor_id)
+        .bind(state.as_str())
+        .fetch_one(self.pool)
+        .await?;
+        Ok(row.try_get::<i64, _>("n")?)
+    }
+}
+
+/// Add `secs` to an ISO-8601 millisecond UTC string by parsing + reformatting.
+/// Used for `expires_at`/`next_attempt_at` derived from a DB-time `now` value so
+/// the result stays byte-comparable with the table's TEXT columns. `secs` may be
+/// negative.
+fn add_secs_iso(iso: &str, secs: i64) -> String {
+    use chrono::{DateTime, Duration, Utc};
+    match DateTime::parse_from_rfc3339(iso) {
+        Ok(dt) => {
+            let shifted = dt.with_timezone(&Utc) + Duration::seconds(secs);
+            shifted.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+        }
+        // If the DB-time string ever fails to parse, fall back to the input so a
+        // command without a usable expiry simply has no effective TTL movement.
+        Err(_) => iso.to_string(),
+    }
+}
+
+fn row_to_claimed(row: &sqlx::any::AnyRow) -> CommandResult<ClaimedCommand> {
+    Ok(ClaimedCommand {
+        command_id: row.try_get("command_id")?,
+        executor_id: row.try_get("executor_id")?,
+        cell_id: row.try_get("cell_id")?,
+        shard_id: row.try_get("shard_id")?,
+        org_id: row.try_get("org_id")?,
+        shard_epoch: row.try_get("shard_epoch")?,
+        verb: row.try_get("verb")?,
+        payload: row.try_get("payload")?,
+        idempotent: row.try_get::<i64, _>("idempotent")? != 0,
+        attempt_count: row.try_get("attempt_count")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+
+    fn cmd(id: &str, exec: &str) -> EnqueueCommand {
+        EnqueueCommand {
+            command_id: id.to_string(),
+            executor_id: exec.to_string(),
+            cell_id: "c".to_string(),
+            shard_id: "org:session:0".to_string(),
+            org_id: "org".to_string(),
+            shard_epoch: 1,
+            verb: "execute_agent".to_string(),
+            payload: None,
+            idempotent: true,
+            priority: 0,
+            expires_in_secs: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_claim_dispatch_succeed_roundtrip_idempotent() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("k1", "e1")).await.unwrap();
+        // Idempotent on command_id.
+        store.enqueue(&cmd("k1", "e1")).await.unwrap();
+        assert_eq!(store.state_of("k1").await.unwrap(), Some(CommandState::Queued));
+
+        // A gateway that does NOT own e1 claims nothing (backpressure).
+        assert!(store.claim_next_for("g1", &["other".into()], 60).await.unwrap().is_none());
+
+        // The owning gateway claims it.
+        let c = store
+            .claim_next_for("g1", &["e1".into()], 60)
+            .await
+            .unwrap()
+            .expect("claim");
+        assert_eq!(c.command_id, "k1");
+        assert_eq!(c.attempt_count, 1);
+        assert_eq!(store.state_of("k1").await.unwrap(), Some(CommandState::Claimed));
+
+        // No second claim while claimed.
+        assert!(store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().is_none());
+
+        assert!(store.mark_sent("k1", "g1").await.unwrap());
+        store.mark_succeeded("k1", Some(r#"{"ok":true}"#)).await.unwrap();
+        assert_eq!(store.state_of("k1").await.unwrap(), Some(CommandState::Succeeded));
+        assert_eq!(store.result_of("k1").await.unwrap().as_deref(), Some(r#"{"ok":true}"#));
+    }
+
+    #[tokio::test]
+    async fn per_executor_priority_order() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        let mut low = cmd("low", "e1");
+        low.priority = 0;
+        let mut high = cmd("high", "e1");
+        high.priority = 10;
+        store.enqueue(&low).await.unwrap();
+        store.enqueue(&high).await.unwrap();
+        let c = store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().unwrap();
+        assert_eq!(c.command_id, "high", "higher priority claimed first");
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_but_not_sent() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("q", "e1")).await.unwrap();
+        assert!(store.cancel("q").await.unwrap());
+        assert_eq!(store.state_of("q").await.unwrap(), Some(CommandState::Cancelled));
+
+        // A sent command cannot be cancelled in flight.
+        store.enqueue(&cmd("s", "e1")).await.unwrap();
+        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        store.mark_sent("s", "g1").await.unwrap();
+        assert!(!store.cancel("s").await.unwrap(), "sent command is not cancelled in flight");
+    }
+
+    #[tokio::test]
+    async fn terminal_error_dead_letters_immediately() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("t", "e1")).await.unwrap();
+        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        let st = store
+            .record_failure("t", ErrorClass::Terminal, 5, 1, Some(r#"{"e":"bad"}"#))
+            .await
+            .unwrap();
+        assert_eq!(st, CommandState::DeadLetter);
+    }
+
+    #[tokio::test]
+    async fn retryable_requeues_then_dead_letters_when_exhausted() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("r", "e1")).await.unwrap();
+        // Attempt 1.
+        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        let st = store
+            .record_failure("r", ErrorClass::Retryable, 2, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(st, CommandState::Queued, "retryable requeues");
+        // Attempt 2 reaches max_attempts → dead-letter.
+        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        let st = store
+            .record_failure("r", ErrorClass::Retryable, 2, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(st, CommandState::DeadLetter, "attempts exhausted → dead-letter");
+    }
+
+    #[tokio::test]
+    async fn expired_claim_is_reclaimed() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("x", "e1")).await.unwrap();
+        // Claim with a negative TTL so the claim is already expired in DB time.
+        store.claim_next_for("g-dead", &["e1".into()], -10).await.unwrap();
+        assert_eq!(store.state_of("x").await.unwrap(), Some(CommandState::Claimed));
+        // A peer's claim pass first reclaims the expired claim, then takes it.
+        let c = store.claim_next_for("g-new", &["e1".into()], 60).await.unwrap();
+        assert!(c.is_some(), "a peer reclaims the dead gateway's expired claim");
+        assert_eq!(c.unwrap().attempt_count, 2, "attempt bumped on redelivery");
+    }
+}

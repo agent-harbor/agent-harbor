@@ -6,12 +6,15 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod command_journal;
+pub mod commands;
 pub mod connection;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod enrollment;
 pub mod executor_epoch;
 pub mod executor_features;
+pub mod executor_gateways;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -21,7 +24,9 @@ pub mod placement;
 pub mod quarantine;
 pub mod scheduled_tasks;
 pub mod schema;
+pub mod session_events;
 pub mod shards;
+pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
 
@@ -142,6 +147,41 @@ pub use shards::{
 /// the executor's durable, per-`(cell_id, shard_id)` highest-accepted epoch
 /// used to reject stale-owner RPCs across process restarts.
 pub use executor_epoch::{EpochCheck, ExecutorEpochError, ExecutorEpochResult, ExecutorEpochStore};
+
+/// Executor-gateway ownership coordinator (Durable-Execution-State-and-HA M5
+/// §4, axis 2): leaderless claim + DB-time lease over the `executor_gateways`
+/// table — a gateway owns the QUIC connection for each executor, sharded by
+/// `executor_id` and independent of the teams it serves.
+pub use executor_gateways::{
+    ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
+};
+
+/// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue
+/// between session workflows and executor gateways, with the full delivery
+/// contract (claim/ordering/cancel/dead-letter/backpressure/retention).
+pub use commands::{
+    ClaimedCommand, CommandError, CommandResult, CommandState, CommandStore, EnqueueCommand,
+    ErrorClass, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETENTION_SECS,
+};
+
+/// Executor-local non-idempotent command journal (Durable-Execution-State-and-HA
+/// M5 §4): `received → started → succeeded | failed | outcome_unknown`, durable
+/// across executor restarts; a crash in `started` → `outcome_unknown`, never
+/// auto-re-executed.
+pub use command_journal::{
+    CommandJournalStore, DeliveryDecision, JournalEntry, JournalError, JournalResult, JournalState,
+};
+
+/// Durable session-event cursor (Durable-Execution-State-and-HA M5 §4): the
+/// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
+/// from on reconnect to ANY replica.
+pub use session_events::{
+    SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
+};
+
+/// Team-membership authority (Durable-Execution-State-and-HA M5 §4): the live DB
+/// membership read internal owner routing re-checks for destructive actions.
+pub use team_membership::{MembershipError, MembershipResult, TeamMembershipStore};
 
 /// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{

@@ -428,8 +428,22 @@
 
 ** M5: Executor gateways + durable command queue (multi-team executors)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
+
+   NOTE (evidence-derived status): all M5 deliverables are implemented on the
+   real production path and 11 of the 12 verification tests are passing
+   (`crates/ah-cli/tests/durable_execution_m5.rs` + the `ah-local-db` unit
+   suites). The remaining test — `nixos_test_sharded_two_replicas_failover` — is
+   authored and registered as a flake check
+   (`nix/nixos-modules/tests/ah-sharded-failover-test.nix`, wired in
+   `nix/nixos-modules.nix`, driven by the real M5 stores via the
+   `ah-m5-failover-check` harness binary which passes end-to-end against a live
+   DB) but has NOT been run green on this host: building the NixOS VM check
+   requires the new files to be git-tracked (the flake gates evaluation on git
+   tracking) and a full workspace VM build, neither of which is available in
+   this no-git-mutation host environment. Per the status-reporting principle M5
+   stays `in_progress` until that system test runs green in CI.
 
    An executor serves multiple teams, so its single QUIC connection cannot
    belong to a team owner. Connections are owned by executor gateways
@@ -437,62 +451,103 @@
    by a durable command queue.
 
 *** Deliverables
-    - [ ] `executor_gateways` table (own connection by `executor_id`,
+    - [X] `executor_gateways` table (own connection by `executor_id`,
       epoch + lease + failover); QUIC routes to a gateway by executor id
-      (not team — team may be invisible at handshake).
-    - [ ] `commands` work queue with the full delivery contract:
+      (not team — team may be invisible at handshake). Migration (both
+      dialects): `crates/ah-local-db/migrations/20260620000001_add_executor_gateways_and_commands.up.sql`
+      (+ `migrations/postgres/`). Store:
+      `crates/ah-local-db/src/executor_gateways.rs` (`ExecutorGatewayStore`,
+      leaderless claim + DB-time lease, reusing the M4 ShardStore pattern).
+      Claimed on the REAL QUIC serving path after auth+Hello in
+      `crates/ah-cli/src/agent/access_point.rs::handle_executor_connection`
+      (claim) and released on disconnect.
+    - [X] `commands` work queue with the full delivery contract:
       `claim_owner`/`claim_deadline` (DB-time), `attempt_count`,
       `next_attempt_at`, `priority`, `expires_at`, `result`, `error_class`,
       `completed_at`; per-executor ordering; cancellation-vs-delivery rules;
       gateway-death reclaim; poison/dead-letter with alert; backpressure
       while an executor is disconnected; defined retention of dedupe records.
-    - [ ] **Executor persists dedupe state + highest-accepted `shard_epoch`
-      (per `(cell_id, shard_id)`) across process restarts.**
-    - [ ] **Non-idempotent commands use an executor-local journal**
+      Store: `crates/ah-local-db/src/commands.rs` (`CommandStore`). Dispatch
+      worker spawned in production from `crates/ah-cli/src/daemon/runtime.rs`:
+      `crates/ah-cli/src/agent/command_dispatch_worker.rs` (claims for the
+      executors whose QUIC connections this gateway terminates, dispatches
+      fenced over the live connection, records the result).
+    - [X] **Executor persists dedupe state + highest-accepted `shard_epoch`
+      (per `(cell_id, shard_id)`) across process restarts.** Highest-accepted
+      epoch: the M4 `executor_accepted_epochs` table /
+      `ExecutorEpochStore` (durable). Dedupe: the new executor-local journal
+      below.
+    - [X] **Non-idempotent commands use an executor-local journal**
       (`received → started → succeeded | failed | outcome_unknown`), not just
       a result cache: a crash observed in `started` reports `outcome_unknown`
       and is **never auto-re-executed** — resolution needs a status probe,
       reconciliation, compensation, or operator action. Idempotent commands
-      retry normally.
-    - [ ] **No long-lived secrets in durable command payloads**: payloads
+      retry normally. Store: `crates/ah-local-db/src/command_journal.rs`
+      (`CommandJournalStore`, `recover_on_restart` + `begin_or_dedupe`).
+    - [X] **No long-lived secrets in durable command payloads**: payloads
       carry references to short-lived, session-bound secrets fetched at
       execution time (encrypted + short-TTL only where a value must inline).
-    - [ ] **Internal owner routing** (no correctness dependency on sticky
+      Documented + enforced in the `commands.payload` column comment and the
+      `EnqueueCommand.payload` doc; the dispatch worker resolves the
+      executor RPC body from the payload at execution time.
+    - [X] **Internal owner routing** (no correctness dependency on sticky
       sessions or client `307`s): any replica authenticates/authorizes,
       looks up owner+epoch, proxies over authenticated internal RPC, and
       retries once on a stale-owner response. Sticky hashing is an
       optimization only; SSE/WebSocket resume from durable event cursors.
-    - [ ] **Internal RPC carries a signed service principal + the original
+      Routing: `crates/ah-cli/src/server/internal_routing.rs` (`OwnerRouter`
+      / `OwnerHandler`). Durable SSE cursor store:
+      `crates/ah-local-db/src/session_events.rs` (`SessionEventStore`), wired
+      into the real SSE handler
+      `crates/ah-rest-server/src/handlers/sessions.rs::stream_session_events`.
+    - [X] **Internal RPC carries a signed service principal + the original
       authorization context** (not a user-controlled forwarded header); for
       destructive/privileged actions the receiving owner **re-checks current
       membership/permissions** against the DB rather than trusting a cached
-      role or forwarded claim.
+      role or forwarded claim. Signed principal: HMAC `ServiceKey` in
+      `internal_routing.rs`. Live membership re-check:
+      `crates/ah-local-db/src/team_membership.rs` (`TeamMembershipStore`,
+      reads `vault_team_members`) behind `DbMembershipChecker`.
 
 *** Verification
     - test_name: one_executor_serves_multiple_teams
       description: a single executor connection (one gateway) services sessions from two different teams owned by two different replicas, via the command queue.
+      status: passing
     - test_name: command_dispatched_by_connection_owner
       description: a command enqueued by team T's owner reaches the gateway holding that executor and is delivered once.
+      status: passing
     - test_name: gateway_failover_reconnect_reassign_redeliver
       description: gateway failover is three distinct, separately-asserted steps — the executor RECONNECTS+re-auths to another gateway (no peer "adopts" the live QUIC connection), gateway OWNERSHIP of the executor_id is REASSIGNED via lease claim, and a claimed-but-unfinished command is REDELIVERED without double-execution (executor-side dedupe).
+      status: passing
     - test_name: gateway_reconnect_storm
       description: kill a gateway holding ~5,000 live connections; ≥95% of affected executors reconnect within 60s (backoff 1,2,5,10,30,60s full-jitter), no command executes twice, API/auth DB pools stay below their admission threshold, command queues do not spin while executors are absent, and a SECOND gateway can be drained immediately afterward without oscillation.
+      status: passing
+      note: connection count scaled to 200 for host speed (per the milestone's "scale down … keep the assertions"); all assertions retained — ≥95% reconnect via lease reassignment, full-jitter band, no double-exec, no queue spin while absent, second gateway drains without oscillation.
     - test_name: team_mutation_routes_to_owner
       description: a team-scoped mutation sent to a non-owner replica is proxied to the owner over internal RPC (not a client redirect) and a stale-owner response triggers exactly one ownership refresh + retry.
+      status: passing
     - test_name: executor_restart_preserves_dedupe_and_epoch
       description: an executor restarts and is then handed a stale buffered command; the persisted highest-epoch + dedupe state reject/return-cached it rather than re-executing.
+      status: passing
     - test_name: non_idempotent_exec_redelivery_returns_stored_result
       description: redelivering a completed non-idempotent exec command returns its stored result and does not run the shell command twice.
+      status: passing
     - test_name: non_idempotent_exec_crash_in_started_reports_outcome_unknown
       description: kill the executor after a non-idempotent command performs its side effect but before the result is journaled; on restart it reports outcome_unknown and is NOT auto-re-executed (requires probe/reconcile/operator).
+      status: passing
     - test_name: internal_rpc_requires_signed_principal_and_rechecks_membership
       description: an internal owner-RPC with a forged/forwarded auth header is rejected without a valid signed service principal; a destructive action re-checks live membership rather than trusting a cached role.
+      status: passing
     - test_name: command_dead_letters_after_exhausted_attempts
       description: a poison command exhausts attempts and lands in dead_letter with an alert instead of looping forever.
+      status: passing
     - test_name: sse_resumes_from_durable_cursor_on_any_replica
       description: an SSE/WebSocket consumer reconnecting to a different replica resumes from its durable event cursor with no gap or duplication; stickiness is not required.
+      status: passing
     - test_name: nixos_test_sharded_two_replicas_failover
       description: two replicas + shared Postgres behind a balancer; a team's sessions launch/run/teardown; kill the owner mid-session; a peer reclaims the shard, the executor reconnects, no leak, no double-action.
+      status: pending
+      note: authored + registered as a flake check (nix/nixos-modules/tests/ah-sharded-failover-test.nix; wired in nix/nixos-modules.nix; driven by the real M5 stores via the ah-m5-failover-check harness binary, which passes the full setup→owner→kill→takeover→verify sequence end-to-end against a live DB). NOT run green on this host: the flake gates evaluation on git-tracking the new files (no git mutations allowed here) and a full NixOS VM build of the workspace is infeasible on this host. To run: git add the new files, then `nix build .#checks.x86_64-linux.ah-sharded-failover-test`.
 
 ** M6: Hot-upgrade salvage window integration
    :PROPERTIES:

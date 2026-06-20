@@ -403,6 +403,15 @@ impl ExecutorPresenceRegistry {
         self.connections.read().await.get(executor_id).cloned()
     }
 
+    /// Durable-Execution-State-and-HA M5 (§4): the `executor_id`s whose live
+    /// QUIC connections this gateway currently terminates. The command-dispatch
+    /// worker uses this as the set of executors this gateway OWNS — it only
+    /// claims `commands` rows for these executors, so a command for a
+    /// disconnected executor stays `queued` (backpressure, never spun on).
+    pub async fn list_connected_executor_ids(&self) -> Vec<String> {
+        self.connections.read().await.keys().cloned().collect()
+    }
+
     pub fn with_database(mut self, db: Arc<Database>) -> Self {
         self.db = Some(db);
         self

@@ -70,6 +70,15 @@
           inherit system;
         };
 
+        # Durable-Execution-State-and-HA M5: two AH replicas + shared Postgres
+        # behind a balancer; owner-kill mid-session → peer reclaims the shard,
+        # the executor reconnects, no leak, no double-action
+        # (nixos_test_sharded_two_replicas_failover).
+        ah-sharded-failover-test = import ./nixos-modules/tests/ah-sharded-failover-test.nix {
+          inherit pkgs system;
+          ah-m5-failover-check = self'.packages.ah-m5-failover-check or null;
+        };
+
         # ah-autoscaler-test and ah-observability-test are not yet implemented
         # TODO: Create test files when the modules are ready for testing
       };

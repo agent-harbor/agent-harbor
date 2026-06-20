@@ -110,6 +110,9 @@ members = [
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
+  # Durable-Execution-State-and-HA M5 system-test harness (two-replica failover
+  # against a shared Postgres for the nixos_test_sharded_two_replicas_failover).
+  "crates/ah-m5-failover-check",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",

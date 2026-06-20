@@ -2861,6 +2861,27 @@ async fn bridge_streams(
     Ok(())
 }
 
+/// Durable-Execution-State-and-HA M5 (§4): the DB-time lease TTL a gateway holds
+/// on an `executor_gateways` entry. The owner renews it by heartbeat (here, by
+/// holding the live connection); on owner death a peer treats it as claimable
+/// once it expires.
+const GATEWAY_LEASE_TTL_SECS: i64 = 300;
+
+/// Durable-Execution-State-and-HA M5: this replica's gateway node id, used as the
+/// `owner_node` of the `executor_gateways` entries it claims. Matches the
+/// operations-worker / server_nodes convention (`AH_NODE_ID` env, else
+/// hostname-pid) so a replica's gateway ownership and its `server_nodes` row
+/// agree on identity.
+pub(crate) fn gateway_node_id() -> String {
+    std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+        format!(
+            "{}-{}",
+            gethostname::gethostname().to_string_lossy(),
+            std::process::id()
+        )
+    })
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -3016,6 +3037,57 @@ pub async fn handle_executor_connection(
         );
     }
 
+    // Durable-Execution-State-and-HA M5 (§4, axis 2): claim GATEWAY OWNERSHIP of
+    // this executor's connection. Ownership is committed ONLY AFTER a successful
+    // executor auth + Hello (we are past the HelloAck here), never during the
+    // bare QUIC handshake. The claim is leaderless + DB-time fenced: this
+    // replica becomes the single gateway that owns `executor_id`'s connection,
+    // so the command-dispatch worker on this replica is the one that drains the
+    // executor's `commands` queue. On a peer's death the executor RECONNECTS
+    // here and we claim its (now-expired) gateway entry — failover is reconnect
+    // + reassignment, never connection adoption. We hold the claimed epoch so
+    // the disconnect path can release fenced on (owner, epoch).
+    let gateway_claim: Option<(Arc<Database>, String, i64)> = match database.as_ref() {
+        Some(db) => {
+            let node_id = gateway_node_id();
+            let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
+            match store
+                .claim(ah_local_db::DEFAULT_CELL_ID, &executor_id, &node_id, GATEWAY_LEASE_TTL_SECS)
+                .await
+            {
+                Ok(claim) if claim.claimed => {
+                    info!(
+                        executor_id = %executor_id,
+                        owner_node = %node_id,
+                        epoch = claim.epoch,
+                        "M5: claimed executor-gateway ownership (connection owned by this replica)"
+                    );
+                    Some((db.clone(), node_id, claim.epoch))
+                }
+                Ok(claim) => {
+                    // A peer still holds a live lease (rare: a previous
+                    // connection has not yet expired). We still serve the live
+                    // connection we physically terminate; the gateway row will
+                    // become claimable when the stale lease expires. Record the
+                    // current epoch so a later release is a no-op rather than
+                    // stealing a peer's row.
+                    warn!(
+                        executor_id = %executor_id,
+                        owner = ?claim.owner_node,
+                        epoch = claim.epoch,
+                        "M5: executor-gateway entry still owned by a peer's live lease; serving connection without ownership"
+                    );
+                    None
+                }
+                Err(err) => {
+                    warn!(executor_id = %executor_id, error = %err, "M5: executor-gateway claim failed; serving connection without durable ownership");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     // SC3 / LR4: the in-VM daemon's first Hello already EOF-finished
     // the bidi recv side (per `send_control_message`'s one-shot-stream
     // convention), so trying to read more control frames from the same
@@ -3143,6 +3215,24 @@ pub async fn handle_executor_connection(
                     }
                 }
             }
+        }
+    }
+
+    // Durable-Execution-State-and-HA M5 (§4): release gateway ownership on a
+    // clean disconnect so a peer can claim immediately (no need to wait for the
+    // DB-time lease to expire). Fenced on (owner_node, epoch): if a peer already
+    // reclaimed the entry (e.g. we paused past the lease), the release is a
+    // no-op and does not steal the peer's ownership. Any commands this gateway
+    // had claimed expire and are reclaimed+redelivered by the new owner.
+    if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
+        let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
+        match store
+            .release(ah_local_db::DEFAULT_CELL_ID, &executor_id, node_id, *epoch)
+            .await
+        {
+            Ok(true) => info!(executor_id = %executor_id, "M5: released executor-gateway ownership on disconnect"),
+            Ok(false) => debug!(executor_id = %executor_id, "M5: gateway release was a no-op (peer already reclaimed)"),
+            Err(err) => warn!(executor_id = %executor_id, error = %err, "M5: gateway release failed"),
         }
     }
 
