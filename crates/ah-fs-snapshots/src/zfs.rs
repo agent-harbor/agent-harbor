@@ -472,6 +472,38 @@ impl ZfsProvider {
         Ok(self.get_dataset_and_mountpoint_for_path(path)?.0)
     }
 
+    fn capabilities_for_detected_dataset(
+        dataset: String,
+        daemon_available: bool,
+    ) -> ProviderCapabilities {
+        let mut metadata = HashMap::new();
+        metadata.insert("dataset".to_string(), dataset.clone());
+
+        if !daemon_available {
+            return ProviderCapabilities {
+                kind: SnapshotProviderKind::Zfs,
+                score: 0,
+                supports_cow_overlay: false,
+                notes: vec![
+                    format!("ZFS dataset detected: {dataset}"),
+                    "ZFS snapshots daemon is not available; start it with \
+                     `just start-ah-fs-snapshots-daemon` or enable the \
+                     ah-fs-snapshots-daemon system service"
+                        .to_string(),
+                ],
+                metadata,
+            };
+        }
+
+        ProviderCapabilities {
+            kind: SnapshotProviderKind::Zfs,
+            score: 90,
+            supports_cow_overlay: true,
+            notes: vec![format!("Using ZFS dataset: {dataset}")],
+            metadata,
+        }
+    }
+
     /// Check if daemon is available and responsive.
     fn daemon_available(&self) -> bool {
         self.daemon_client.ping().is_ok()
@@ -758,13 +790,9 @@ impl FsSnapshotProvider for ZfsProvider {
 
         match Self::fs_type(repo) {
             Ok(fs_type) if fs_type == "zfs" => match self.get_dataset_for_path(repo) {
-                Ok(dataset) => ProviderCapabilities {
-                    kind: self.kind(),
-                    score: 90,
-                    supports_cow_overlay: true,
-                    notes: vec![format!("Using ZFS dataset: {}", dataset)],
-                    metadata: HashMap::new(),
-                },
+                Ok(dataset) => {
+                    Self::capabilities_for_detected_dataset(dataset, self.daemon_available())
+                }
                 Err(_) => ProviderCapabilities {
                     kind: self.kind(),
                     score: 0,
@@ -1293,6 +1321,44 @@ mod tests {
         assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
         assert_eq!(capabilities.score, 0);
         assert!(!capabilities.supports_cow_overlay);
+    }
+
+    /// Verifies that auto-detection does not advertise ZFS CoW support unless
+    /// the privileged snapshots daemon is reachable.
+    #[test]
+    fn test_zfs_capabilities_require_daemon_for_cow_overlay() {
+        let capabilities =
+            ZfsProvider::capabilities_for_detected_dataset("pool/test".to_string(), false);
+
+        assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
+        assert_eq!(capabilities.score, 0);
+        assert!(!capabilities.supports_cow_overlay);
+        assert_eq!(
+            capabilities.metadata.get("dataset").map(String::as_str),
+            Some("pool/test")
+        );
+        assert!(
+            capabilities.notes.iter().any(|note| note.contains("daemon")),
+            "notes should explain the missing daemon: {:?}",
+            capabilities.notes
+        );
+    }
+
+    /// Verifies that a detected ZFS dataset remains preferred when the daemon
+    /// needed for privileged clone/snapshot operations is available.
+    #[test]
+    fn test_zfs_capabilities_with_daemon_offer_cow_overlay() {
+        let capabilities =
+            ZfsProvider::capabilities_for_detected_dataset("pool/test".to_string(), true);
+
+        assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
+        assert_eq!(capabilities.score, 90);
+        assert!(capabilities.supports_cow_overlay);
+        assert!(
+            capabilities.notes.iter().any(|note| note.contains("pool/test")),
+            "notes should include the selected dataset: {:?}",
+            capabilities.notes
+        );
     }
 
     /// Verifies that InPlace workspace mode succeeds without ZFS filesystem.
