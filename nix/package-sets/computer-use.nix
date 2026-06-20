@@ -21,6 +21,26 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
+      atSpi2Core = pkgs.at-spi2-core;
+
+      # Nixpkgs may be configured on NixOS to build at-spi2-core with
+      # /run/current-system D-Bus launchers. That makes an otherwise
+      # reproducible dev shell call the host dbus-daemon, which can be ABI-
+      # incompatible with the Nix libraries in this shell. Rebuilding
+      # at-spi2-core changes its generated typelibs enough to break GTK3
+      # imports against the cached GTK package, so use the override only for
+      # the libexec launchers and D-Bus service file.
+      atSpi2CoreWithStoreDbus = pkgs.at-spi2-core.overrideAttrs (old: {
+        mesonFlags =
+          builtins.filter (
+            flag: !(pkgs.lib.hasPrefix "-Ddbus_daemon=" flag) && !(pkgs.lib.hasPrefix "-Ddbus_broker=" flag)
+          ) (old.mesonFlags or [ ])
+          ++ [
+            "-Ddbus_daemon=${pkgs.dbus}/bin/dbus-daemon"
+            "-Ddbus_broker=${pkgs.dbus-broker}/bin/dbus-broker-launch"
+          ];
+      });
+
       seleniumWebdriverAtSpiPython = pkgs.python313.withPackages (
         ps: with ps; [
           flask
@@ -92,15 +112,31 @@
         postPatch = ''
           substituteInPlace run.rb \
             --replace-fail "@atspi_paths ||= [" "@atspi_paths ||= ENV.fetch('PATH', %q{}).split(':') + ["
+          substituteInPlace selenium-webdriver-at-spi.py \
+            --replace-fail \
+              '    # A bit of aggressive filtering to not introspect chromium and firefox and the likes when using the desktop root.' \
+              '    # Agent Harbor keeps all AT-SPI toolkits visible; AH applies target/depth filtering.'
+          substituteInPlace selenium-webdriver-at-spi.py \
+            --replace-fail \
+              '    if accessible.toolkitName != "Qt" and accessible.toolkitName != "at-spi-registry":' \
+              '    if False and accessible.toolkitName != "Qt" and accessible.toolkitName != "at-spi-registry":'
         '';
 
         postInstall = ''
           rm -f "$out/share/selenium-webdriver-at-spi/requirements.txt"
+        '';
+
+        postFixup = ''
           wrapProgram "$out/bin/selenium-webdriver-at-spi-run" \
-            --prefix PATH : "$out/bin:${
+            --unset GTK_A11Y \
+            --unset NO_AT_BRIDGE \
+            --unset PYTHONHOME \
+            --unset PYTHONPATH \
+            --set PYTHONNOUSERSITE 1 \
+            --prefix PATH : "$out/bin:${atSpi2CoreWithStoreDbus}/libexec:${
               pkgs.lib.makeBinPath [
                 seleniumWebdriverAtSpiPython
-                pkgs.at-spi2-core
+                atSpi2Core
                 pkgs.coreutils
                 pkgs.dbus
                 pkgs.pipewire
@@ -110,12 +146,15 @@
                 pkgs.wireplumber
               ]
             }" \
-            --prefix GI_TYPELIB_PATH : "${
+            --set XDG_DATA_DIRS "${atSpi2CoreWithStoreDbus}/share" \
+            --set GI_TYPELIB_PATH "${
               pkgs.lib.makeSearchPath "lib/girepository-1.0" [
-                pkgs.at-spi2-core
+                atSpi2Core
                 pkgs.gdk-pixbuf
                 pkgs.gobject-introspection
+                pkgs.graphene
                 pkgs.gtk3
+                pkgs.gtk4
                 pkgs.harfbuzz
                 pkgs.pango.out
               ]
@@ -125,7 +164,12 @@
     in
     {
       legacyPackages = {
-        inherit appium seleniumWebdriverAtSpi;
+        inherit
+          appium
+          atSpi2Core
+          atSpi2CoreWithStoreDbus
+          seleniumWebdriverAtSpi
+          ;
 
         # Computer-use pinned runtimes
         # All version pins live here so the Nix flake is the single source of truth.
@@ -140,7 +184,7 @@
         ]
         ++ pkgs.lib.optionals isLinux [
           pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
-          pkgs.at-spi2-core # AT-SPI2 accessibility bus (Linux)
+          atSpi2Core # AT-SPI2 accessibility bus (Linux)
           pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
           pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr
           seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime (Linux)

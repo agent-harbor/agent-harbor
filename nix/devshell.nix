@@ -42,6 +42,8 @@
         pythonUv
         pythonCompressionLibs
         # From computer-use.nix
+        atSpi2Core
+        atSpi2CoreWithStoreDbus
         computerUseRuntimes
         # From tools.nix
         aiCodingAgents
@@ -215,8 +217,11 @@
           pkgs.freetype.dev
           # Native libraries required when the reserved Tier-1 tray feature is
           # built by all-features lint hooks.
+          pkgs.gobject-introspection
           pkgs.gtk3
           pkgs.gtk3.dev
+          pkgs.gtk4
+          pkgs.gtk4.dev
           pkgs.libappindicator-gtk3
           pkgs.libappindicator-gtk3.dev
           # Seccomp library for sandboxing functionality
@@ -370,7 +375,7 @@
         pkgs.xorg.libxcb
         pkgs.libxkbcommon
         pkgs.alsa-lib
-        pkgs.at-spi2-core
+        atSpi2Core
         pkgs.systemd
       ];
 
@@ -382,11 +387,27 @@
             export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"
+            unset GTK_A11Y
+            unset NO_AT_BRIDGE
+            export PATH="${atSpi2CoreWithStoreDbus}/libexec:$PATH"
+            export XDG_DATA_DIRS="${atSpi2CoreWithStoreDbus}/share:''${XDG_DATA_DIRS:-}"
             # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
             export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
             # Mesa + libglvnd for software OpenGL (llvmpipe) in headless Xvfb testing.
             # Kitty requires OpenGL 3.1 with GLX — mesa provides this via LIBGL_ALWAYS_SOFTWARE=1.
             export LIBGL_DRIVERS_PATH="${pkgs.mesa.drivers}/lib/dri"
+            export GI_TYPELIB_PATH="${
+              pkgs.lib.makeSearchPath "lib/girepository-1.0" [
+                atSpi2Core
+                pkgs.gdk-pixbuf
+                pkgs.gobject-introspection
+                pkgs.graphene
+                pkgs.gtk3
+                pkgs.gtk4
+                pkgs.harfbuzz
+                pkgs.pango.out
+              ]
+            }"
             export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
           ''
         else

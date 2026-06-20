@@ -18,7 +18,7 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
-      inherit (config.legacyPackages) appium seleniumWebdriverAtSpi;
+      inherit (config.legacyPackages) appium atSpi2Core seleniumWebdriverAtSpi;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -597,7 +597,7 @@
             pkgs.sway # Headless Wayland compositor for desktop sessions
             pkgs.cage # Fallback wlroots compositor
             pkgs.wayland-utils # wayland-info for debugging
-            pkgs.at-spi2-core # AT-SPI2 accessibility bus
+            atSpi2Core # AT-SPI2 accessibility bus
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2
             pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
             pkgs.ffmpeg-full # Video recording / streaming

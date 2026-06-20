@@ -16,6 +16,7 @@
     let
       # Python environment with all required packages for development
       pythonEnv = pkgs.python3.withPackages (ps: [
+        ps.pygobject3
         ps.pyyaml
         ps.pexpect
         ps.ptyprocess

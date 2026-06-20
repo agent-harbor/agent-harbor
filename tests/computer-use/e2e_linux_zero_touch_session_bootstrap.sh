@@ -7,40 +7,34 @@
 # Integration test for M0.b: Start a nested sway compositor, a private AT-SPI
 # bus, and verify the desktop automation substrate is functional.
 #
-# This test requires:
-#   - Linux with sway installed
-#   - XDG_RUNTIME_DIR set
-#   - dbus-daemon available
-#
-# It will SKIP gracefully if the environment cannot support it.
+# This test requires the Nix-managed Linux computer-use dev environment.
+# Missing runtime dependencies are test failures: they indicate the flake no
+# longer provisions the substrate expected by end users and review agents.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# Only run on Linux
+# Only run on Linux; this test is not meaningful on the macOS/Windows hosts.
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "SKIP: This test only runs on Linux"
   exit 0
 fi
 
 # Check prerequisites
-if ! command -v sway &>/dev/null; then
-  echo "SKIP: sway is not installed"
-  exit 0
-fi
-
-if ! command -v dbus-daemon &>/dev/null; then
-  echo "SKIP: dbus-daemon is not installed"
-  exit 0
-fi
+for cmd in curl dbus-daemon jq selenium-webdriver-at-spi-run sway; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "FAIL: missing required Nix-managed command: $cmd"
+    exit 1
+  fi
+done
 
 if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
   XDG_RUNTIME_DIR="/run/user/$(id -u)"
   if [[ ! -d "$XDG_RUNTIME_DIR" ]]; then
-    echo "SKIP: XDG_RUNTIME_DIR not available"
-    exit 0
+    echo "FAIL: XDG_RUNTIME_DIR not available"
+    exit 1
   fi
   export XDG_RUNTIME_DIR
 fi
@@ -55,11 +49,11 @@ fi
 SWAY_PID=""
 DBUS_PID=""
 FIXTURE_PID=""
-APPIUM_PID=""
+WEBDRIVER_PID=""
 
 cleanup() {
   echo "==> Cleaning up..."
-  [[ -n "$APPIUM_PID" ]] && kill "$APPIUM_PID" 2>/dev/null && wait "$APPIUM_PID" 2>/dev/null || true
+  [[ -n "$WEBDRIVER_PID" ]] && kill "$WEBDRIVER_PID" 2>/dev/null && wait "$WEBDRIVER_PID" 2>/dev/null || true
   [[ -n "$FIXTURE_PID" ]] && kill "$FIXTURE_PID" 2>/dev/null && wait "$FIXTURE_PID" 2>/dev/null || true
   [[ -n "$SWAY_PID" ]] && kill "$SWAY_PID" 2>/dev/null && wait "$SWAY_PID" 2>/dev/null || true
   [[ -n "$DBUS_PID" ]] && kill "$DBUS_PID" 2>/dev/null && wait "$DBUS_PID" 2>/dev/null || true
@@ -122,6 +116,9 @@ if [[ -z "$WAYLAND_SOCKET" ]]; then
 fi
 
 export WAYLAND_DISPLAY="$WAYLAND_SOCKET"
+unset GTK_A11Y
+unset NO_AT_BRIDGE
+export XDG_DATA_DIRS="$(dirname "$(dirname "$(command -v at-spi-bus-launcher)")")/share:${XDG_DATA_DIRS:-}"
 echo "  WAYLAND_DISPLAY=$WAYLAND_SOCKET"
 
 # ---------------------------------------------------------------------------
@@ -152,57 +149,71 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Building ah CLI..."
 cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
-AH="$REPO_ROOT/target/debug/ah"
-
-# ---------------------------------------------------------------------------
-# 3c. Launch GTK fixture into the session
-# ---------------------------------------------------------------------------
-echo "==> Launching GTK fixture into session..."
-if ! python3 -c "import gi; gi.require_version('Gtk', '4.0')" 2>/dev/null; then
-  echo "SKIP: python3 + GTK4 not available for fixture"
-  exit 0
-fi
-
-python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py" &
-FIXTURE_PID=$!
-sleep 2
-# Verify fixture is running
-if ! kill -0 "$FIXTURE_PID" 2>/dev/null; then
-  echo "FAIL: GTK fixture exited prematurely"
-  exit 1
-fi
-echo "  GTK fixture running (PID=$FIXTURE_PID)"
-
-# ---------------------------------------------------------------------------
-# 3d. Assert Appium reachability (if available)
-# ---------------------------------------------------------------------------
-echo "==> Checking Appium reachability..."
-if command -v appium &>/dev/null; then
-  # Start Appium
-  appium --port 4723 --log-level error &
-  APPIUM_PID=$!
-  # Wait for it to become ready (up to 15s)
-  for i in $(seq 1 30); do
-    if curl -s http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
-      break
-    fi
-    sleep 0.5
-  done
-  if curl -s http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
-    echo "  Appium is reachable and ready"
-    # Try to get a tree to verify AT-SPI works
-    TREE=$("$AH" desktop tree --json 2>/dev/null || echo "{}")
-    if echo "$TREE" | jq -e '.role' &>/dev/null; then
-      echo "  Accessibility tree fetch: OK"
-    else
-      echo "  WARN: Could not fetch accessibility tree (Appium driver may not be installed)"
-    fi
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "$CARGO_TARGET_DIR" = /* ]]; then
+    TARGET_DIR="$CARGO_TARGET_DIR"
   else
-    echo "  WARN: Appium did not become ready in 15s"
+    TARGET_DIR="$REPO_ROOT/$CARGO_TARGET_DIR"
   fi
 else
-  echo "  SKIP: Appium not available (will be tested in M2.a1)"
+  TARGET_DIR="$REPO_ROOT/target"
 fi
+AH="$TARGET_DIR/debug/ah"
+
+# ---------------------------------------------------------------------------
+# 3c. Verify GTK fixture dependencies
+# ---------------------------------------------------------------------------
+echo "==> Checking GTK fixture dependencies..."
+if ! python3 -c "import gi; gi.require_version('Gtk', '4.0')" 2>/dev/null; then
+  echo "FAIL: python3 + PyGObject + GTK4 are not available for fixture"
+  exit 1
+fi
+echo "  GTK fixture dependencies available"
+
+# ---------------------------------------------------------------------------
+# 3d. Start the Linux AT-SPI WebDriver endpoint and assert tree reachability
+# ---------------------------------------------------------------------------
+echo "==> Starting AT-SPI WebDriver endpoint..."
+ARTIFACT_DIR="$REPO_ROOT/target/tmp/computer-use-zero-touch"
+mkdir -p "$ARTIFACT_DIR"
+APPIUM_ARTIFACT_OUTPUT_PATH="$ARTIFACT_DIR" \
+  TEST_WITH_KWIN_WAYLAND=0 \
+  TEST_WITH_VIDEO_RECORDER=0 \
+  selenium-webdriver-at-spi-run python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py" &
+WEBDRIVER_PID=$!
+
+for _ in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+
+if ! curl -fsS http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
+  echo "FAIL: AT-SPI WebDriver endpoint did not become ready on 127.0.0.1:4723"
+  exit 1
+fi
+echo "  AT-SPI WebDriver endpoint is reachable"
+sleep 3
+
+if ! kill -0 "$WEBDRIVER_PID" 2>/dev/null; then
+  echo "FAIL: AT-SPI WebDriver/GTK fixture process exited prematurely"
+  exit 1
+fi
+echo "  GTK fixture running under WebDriver wrapper (PID=$WEBDRIVER_PID)"
+
+TREE=$("$AH" desktop tree --json 2>&1) || {
+  echo "FAIL: ah desktop tree failed:"
+  echo "$TREE"
+  exit 1
+}
+
+if ! echo "$TREE" | jq -e '.role and (.children | length > 0)' &>/dev/null; then
+  echo "FAIL: ah desktop tree did not return a populated accessibility tree"
+  echo "$TREE" | jq . 2>/dev/null || echo "$TREE"
+  exit 1
+fi
+echo "  Accessibility tree fetch: OK"
 
 # ---------------------------------------------------------------------------
 # 3e. Assert RustDesk reachability (if available)
@@ -213,7 +224,7 @@ if command -v rustdesk &>/dev/null; then
   echo "  RustDesk binary found: $RUSTDESK_PATH"
   echo "  RustDesk binary available for viewer attachment"
 else
-  echo "  SKIP: RustDesk not available"
+  echo "  RustDesk not available in this environment"
 fi
 
 # ---------------------------------------------------------------------------
@@ -229,7 +240,15 @@ echo "  executionMode=$EXEC_MODE"
 if [[ "$EXEC_MODE" == "nested" ]]; then
   echo "  Execution mode correctly detected as 'nested'"
 else
-  echo "  WARN: Expected 'nested' but got '$EXEC_MODE'"
+  echo "FAIL: Expected 'nested' but got '$EXEC_MODE'"
+  exit 1
+fi
+
+TREE_READ_STATUS=$(echo "$DOCTOR_OUTPUT" | jq -r '.capabilities[] | select(.feature == "tree.read") | .state')
+if [[ "$TREE_READ_STATUS" != "available" ]]; then
+  echo "FAIL: Expected tree.read to be available while WebDriver endpoint is running"
+  echo "$DOCTOR_OUTPUT" | jq .
+  exit 1
 fi
 
 echo ""

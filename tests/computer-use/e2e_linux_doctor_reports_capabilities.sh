@@ -21,17 +21,30 @@ fi
 echo "==> Building ah CLI..."
 cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
 
-AH="$REPO_ROOT/target/debug/ah"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "$CARGO_TARGET_DIR" = /* ]]; then
+    TARGET_DIR="$CARGO_TARGET_DIR"
+  else
+    TARGET_DIR="$REPO_ROOT/$CARGO_TARGET_DIR"
+  fi
+else
+  TARGET_DIR="$REPO_ROOT/target"
+fi
+AH="$TARGET_DIR/debug/ah"
 
 echo "==> Running 'ah desktop doctor --json'..."
-OUTPUT=$("$AH" desktop doctor --json 2>/dev/null)
+if ! OUTPUT=$("$AH" desktop doctor --json 2>&1); then
+  echo "FAIL: ah desktop doctor failed:"
+  echo "$OUTPUT"
+  exit 1
+fi
 
 echo "==> Validating JSON structure..."
 
 # Check that jq is available
 if ! command -v jq &>/dev/null; then
-  echo "SKIP: jq is not installed"
-  exit 0
+  echo "FAIL: missing required Nix-managed command: jq"
+  exit 1
 fi
 
 # Validate top-level fields
