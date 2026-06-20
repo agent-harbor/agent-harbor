@@ -36,8 +36,13 @@ import { ModifiedFiles } from '../components/task-details/ModifiedFiles';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
 import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
 import { ManagerPopupHeader } from '../components/task-details/ManagerPopupHeader';
+import {
+  TaskDetailsShell,
+  TaskDetailsSidebarToggleButton,
+} from '../components/task-details/TaskDetailsShell';
 import type { ActiveAgent } from '../components/task-details/agent-roles';
 import { TaskListItem } from '../components/task-details/TaskListItem';
+import { TaskDetailsLayoutVM } from '../viewmodel/task-details-layout-vm';
 
 // Admin/portal components
 import { TenantList } from '../components/admin/TenantList';
@@ -915,11 +920,18 @@ const TaskDetailsContent = (props: {
     props.onBranch?.(pos);
   };
 
+  const layout = () =>
+    new TaskDetailsLayoutVM({
+      initialTaskListVisible: props.isTaskListVisible,
+      initialFilesVisible: props.isFilesVisible,
+    });
+
   return (
-    <div class="flex h-full bg-surface-page" data-testid="task-details">
-      {/* LEFT: Task history sidebar (collapsible) */}
-      <Show when={props.isTaskListVisible}>
-        <div class="w-72 flex-shrink-0 flex flex-col border-r border-white/[0.04] bg-surface-overlay">
+    <TaskDetailsShell
+      testId="task-details"
+      layout={layout()}
+      taskList={
+        <>
           <div class="p-2">
             <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-transparent border border-brand/15 text-brand/60 text-xs font-medium hover:bg-brand/10 hover:text-brand hover:border-brand/30 transition-colors cursor-pointer">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -938,94 +950,90 @@ const TaskDetailsContent = (props: {
               {task => <TaskListItem {...task} onClick={id => console.log('Select task:', id)} />}
             </For>
           </div>
-        </div>
-      </Show>
-
-      {/* CENTER: Agent Activity + Instructions (always visible) */}
-      <div
-        class={`flex-1 min-w-0 flex flex-col bg-surface-overlay ${props.isFilesVisible ? 'border-r border-white/[0.04]' : ''}`}
-      >
-        {/* Activity timeline with fork insertion points */}
-        <div class="relative flex-1">
-          <div class="absolute inset-0 overflow-y-auto" onScroll={handleScroll}>
-            <div>
-              <For each={timelineEntries}>
-                {(entry, index) => (
-                  <>
-                    {renderTimelineEntry(entry, index())}
-                    {/* Insert InstructionsCard at branch position */}
-                    <Show when={branchPos() === index()}>
-                      <div class="border-y border-yellow-500/30 bg-yellow-500/5 p-4">
-                        <InstructionsCard
-                          onSubmit={text => console.log('Fork submit:', text)}
-                          onStop={() => console.log('Stop')}
-                          showModelSelector={true}
-                          availableModels={mockAvailableModels}
-                          selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-                          onModelsChange={s => console.log('Models:', s)}
-                          isForkMode={true}
-                          contextUsagePercent={42}
-                          placeholder="Enter instructions for this branch..."
-                        />
-                      </div>
-                    </Show>
-                    {/* Branch insertion point (dimmed after fork) */}
-                    <Show when={branchPos() === null || index() < (branchPos() ?? Infinity)}>
-                      <BranchInsertionPoint position={index()} onBranch={handleBranch} />
-                    </Show>
-                  </>
-                )}
-              </For>
+        </>
+      }
+      center={
+        <>
+          {/* Activity timeline with fork insertion points */}
+          <div class="relative flex-1">
+            <div class="absolute inset-0 overflow-y-auto" onScroll={handleScroll}>
+              <div>
+                <For each={timelineEntries}>
+                  {(entry, index) => (
+                    <>
+                      {renderTimelineEntry(entry, index())}
+                      {/* Insert InstructionsCard at branch position */}
+                      <Show when={branchPos() === index()}>
+                        <div class="border-y border-yellow-500/30 bg-yellow-500/5 p-4">
+                          <InstructionsCard
+                            onSubmit={text => console.log('Fork submit:', text)}
+                            onStop={() => console.log('Stop')}
+                            showModelSelector={true}
+                            availableModels={mockAvailableModels}
+                            selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                            onModelsChange={s => console.log('Models:', s)}
+                            isForkMode={true}
+                            contextUsagePercent={42}
+                            placeholder="Enter instructions for this branch..."
+                          />
+                        </div>
+                      </Show>
+                      {/* Branch insertion point (dimmed after fork) */}
+                      <Show when={branchPos() === null || index() < (branchPos() ?? Infinity)}>
+                        <BranchInsertionPoint position={index()} onBranch={handleBranch} />
+                      </Show>
+                    </>
+                  )}
+                </For>
+              </div>
             </div>
-          </div>
-          {/* Scroll shadow — top */}
-          <div
-            class={`pointer-events-none absolute top-0 inset-x-0 h-8 bg-gradient-to-b from-surface-overlay to-transparent transition-opacity duration-200 z-10 ${canScrollUp() ? 'opacity-100' : 'opacity-0'}`}
-            aria-hidden="true"
-          />
-          {/* Scroll shadow — bottom */}
-          <div
-            class={`pointer-events-none absolute bottom-0 inset-x-0 h-8 bg-gradient-to-t from-surface-overlay to-transparent transition-opacity duration-200 z-10 ${canScrollDown() ? 'opacity-100' : 'opacity-0'}`}
-            aria-hidden="true"
-          />
-        </div>
-        {/* Active card: always docked above InstructionsCard, outside scroll area */}
-        <Show when={showHero()}>
-          <div>
-            <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
-              <RanCard
-                command={
-                  (mockActiveEvent.tool_args['command'] as string | undefined) ??
-                  mockActiveEvent.tool_name
-                }
-                exitCode={mockActiveEvent.exit_code ?? 0}
-                timestamp={formatEventTimestamp(mockActiveEvent.ts)}
-                senderName={agentName}
-              />
-            </HeroCard>
-          </div>
-        </Show>
-        {/* Instructions card: at bottom when not branched */}
-        <Show when={branchPos() === null}>
-          <div class="relative z-20 border-t border-white/[0.04] bg-surface-overlay/50 p-3 overflow-visible">
-            <InstructionsCard
-              onSubmit={text => console.log('Submit:', text)}
-              onStop={() => console.log('Stop')}
-              showModelSelector={true}
-              availableModels={mockAvailableModels}
-              selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-              onModelsChange={s => console.log('Models:', s)}
-              isProcessing={showHero()}
-              contextUsagePercent={42}
-              placeholder="Send follow-up instructions..."
+            {/* Scroll shadow — top */}
+            <div
+              class={`pointer-events-none absolute top-0 inset-x-0 h-8 bg-gradient-to-b from-surface-overlay to-transparent transition-opacity duration-200 z-10 ${canScrollUp() ? 'opacity-100' : 'opacity-0'}`}
+              aria-hidden="true"
+            />
+            {/* Scroll shadow — bottom */}
+            <div
+              class={`pointer-events-none absolute bottom-0 inset-x-0 h-8 bg-gradient-to-t from-surface-overlay to-transparent transition-opacity duration-200 z-10 ${canScrollDown() ? 'opacity-100' : 'opacity-0'}`}
+              aria-hidden="true"
             />
           </div>
-        </Show>
-      </div>
-
-      {/* RIGHT: Diff view (collapsible) */}
-      <Show when={props.isFilesVisible}>
-        <div class="flex-1 flex flex-col bg-surface-page">
+          {/* Active card: always docked above InstructionsCard, outside scroll area */}
+          <Show when={showHero()}>
+            <div>
+              <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
+                <RanCard
+                  command={
+                    (mockActiveEvent.tool_args['command'] as string | undefined) ??
+                    mockActiveEvent.tool_name
+                  }
+                  exitCode={mockActiveEvent.exit_code ?? 0}
+                  timestamp={formatEventTimestamp(mockActiveEvent.ts)}
+                  senderName={agentName}
+                />
+              </HeroCard>
+            </div>
+          </Show>
+          {/* Instructions card: at bottom when not branched */}
+          <Show when={branchPos() === null}>
+            <div class="relative z-20 border-t border-white/[0.04] bg-surface-overlay/50 p-3 overflow-visible">
+              <InstructionsCard
+                onSubmit={text => console.log('Submit:', text)}
+                onStop={() => console.log('Stop')}
+                showModelSelector={true}
+                availableModels={mockAvailableModels}
+                selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                onModelsChange={s => console.log('Models:', s)}
+                isProcessing={showHero()}
+                contextUsagePercent={42}
+                placeholder="Send follow-up instructions..."
+              />
+            </div>
+          </Show>
+        </>
+      }
+      files={
+        <>
           {/* Diff header with clickable file summary */}
           <div class="sticky top-0 z-20 border-b border-white/[0.04] bg-surface-page px-4 py-3">
             <div class="flex items-center justify-between">
@@ -1158,9 +1166,9 @@ const TaskDetailsContent = (props: {
               )}
             </For>
           </div>
-        </div>
-      </Show>
-    </div>
+        </>
+      }
+    />
   );
 };
 
@@ -1499,29 +1507,19 @@ export const TaskDetailsPage: Story = {
     return (
       <AppPageLayout
         headerLeft={
-          <button
+          <TaskDetailsSidebarToggleButton
+            side="left"
+            active={isTaskListVisible()}
             onClick={() => setTaskListVisible(v => !v)}
-            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-            title="Toggle task list"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
-            </svg>
-          </button>
+          />
         }
         headerCenter={<TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} />}
         headerRight={
-          <button
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            active={isFilesVisible()}
             onClick={() => setFilesVisible(v => !v)}
-            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-            title="Toggle files panel"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-            </svg>
-          </button>
+          />
         }
       >
         <TaskProgressViewer

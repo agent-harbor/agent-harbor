@@ -67,11 +67,20 @@ import { SessionBreadcrumbs } from '../../../components/task-details/SessionBrea
 import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
 import { SessionTimelineScrubber } from '../../../components/task-details/SessionTimelineScrubber';
 import { OpenInIdeButton } from '../../../components/task-details/OpenInIdeButton';
+import {
+  TaskDetailsShell,
+  TaskDetailsSidebarToggleButton,
+} from '../../../components/task-details/TaskDetailsShell';
+import {
+  TaskListItem,
+  type TaskListItemProps,
+} from '../../../components/task-details/TaskListItem';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
+import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
@@ -94,6 +103,28 @@ type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
   | AgentFsBranchDiffResponse
   | SessionDiffResponse;
+
+type TaskHistoryStatus = TaskListItemProps['status'];
+
+function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
+  switch (status) {
+    case 'running':
+    case 'completed':
+    case 'failed':
+    case 'queued':
+    case 'paused':
+    case 'stopping':
+    case 'cancelled':
+    case 'provisioning':
+      return status;
+    case 'stopped':
+    case 'pausing':
+    case 'resuming':
+      return 'paused';
+    default:
+      return 'queued';
+  }
+}
 
 function toSessionMomentId(cardId: string | undefined): string | undefined {
   if (!cardId) return undefined;
@@ -160,6 +191,8 @@ export default function TaskDetailsPage() {
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
+  const [isTaskListVisible, setTaskListVisible] = createSignal(true);
+  const [isFilesVisible, setFilesVisible] = createSignal(true);
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
@@ -181,6 +214,13 @@ export default function TaskDetailsPage() {
   } | null>(null);
   const [timelineBusyMoment, setTimelineBusyMoment] = createSignal<string | null>(null);
   const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
+  const taskDetailsLayout = createMemo(
+    () =>
+      new TaskDetailsLayoutVM({
+        initialTaskListVisible: isTaskListVisible(),
+        initialFilesVisible: isFilesVisible(),
+      }),
+  );
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
@@ -332,6 +372,62 @@ export default function TaskDetailsPage() {
 
   onMount(() => {
     void refetchFeedback();
+  });
+
+  const taskListProgress = createMemo(() => {
+    const files = milestoneData()?.files ?? [];
+    const summaries = files
+      .map(file => file.summary)
+      .filter(summary => summary.totalMilestones > 0);
+    const total = summaries.reduce((sum, summary) => sum + summary.totalMilestones, 0);
+    if (total === 0) return null;
+    const completed = summaries.reduce((sum, summary) => sum + summary.completedMilestones, 0);
+    return {
+      percent: Math.round((completed / total) * 100),
+      label: `${completed}/${total}`,
+    };
+  });
+
+  const taskHistoryItems = createMemo((): TaskListItemProps[] => {
+    const progress = taskListProgress();
+    const focused = focusedSessionId();
+    const sessions = sessionOptions();
+
+    if (sessions.length > 0) {
+      return sessions.map((session, index) => {
+        const item: TaskListItemProps = {
+          sessionId: session.id,
+          prompt:
+            session.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 90) ||
+            session.role ||
+            `Session ${index + 1}`,
+          status: toTaskHistoryStatus(session.status),
+          isSelected: session.id === focused,
+          onClick: id => setSelectedSessionId(id || null),
+        };
+        if (session.id === focused && progress) {
+          item.progressPercent = progress.percent;
+          item.progressLabel = progress.label;
+        }
+        return item;
+      });
+    }
+
+    const currentTask = task();
+    const currentTaskId = taskId();
+    if (!currentTask || !currentTaskId) return [];
+    const item: TaskListItemProps = {
+      sessionId: currentTaskId,
+      prompt: currentTask.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 90) || `Task ${currentTaskId}`,
+      status: toTaskHistoryStatus(currentTask.status),
+      isSelected: true,
+      onClick: id => setSelectedSessionId(id || null),
+    };
+    if (progress) {
+      item.progressPercent = progress.percent;
+      item.progressLabel = progress.label;
+    }
+    return [item];
   });
 
   const diffTarget = createMemo(() => {
@@ -1001,12 +1097,17 @@ export default function TaskDetailsPage() {
         </div>
       }
     >
-      <div class="min-h-screen bg-surface-page" data-testid="task-details">
+      <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="task-details">
         {/* Task detail header — SessionBreadcrumbs (with live agents row +
             Manager chevron + popup), feedback badge, semantic search. The
             breadcrumb is the elastic element: it gets `flex-1 min-w-0` so
             the task title narrows first when the bar is crowded. */}
         <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr bg-surface-card">
+          <TaskDetailsSidebarToggleButton
+            side="left"
+            active={taskDetailsLayout().isTaskListVisible}
+            onClick={() => setTaskListVisible(visible => !visible)}
+          />
           <div class="flex-1 min-w-0">
             <SessionBreadcrumbs
               workspaceName="workspace"
@@ -1079,9 +1180,6 @@ export default function TaskDetailsPage() {
               {pendingFeedbackCount() > 1 ? 's' : ''}
             </span>
           </Show>
-
-          {/* Spacer */}
-          <div class="flex-1" />
 
           <Show when={sessionOptions().length > 1}>
             <select
@@ -1183,6 +1281,12 @@ export default function TaskDetailsPage() {
               />
             </svg>
           </button>
+
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            active={taskDetailsLayout().isFilesVisible}
+            onClick={() => setFilesVisible(visible => !visible)}
+          />
         </div>
 
         {/* Semantic search panel overlay */}
@@ -1192,127 +1296,159 @@ export default function TaskDetailsPage() {
           workspacePath={workspacePath()}
           indexStatus={semanticIndexStatus()}
         />
-        <div class="flex h-[calc(100vh-80px)]">
-          <div class="flex w-3/10 flex-col border-r border-bdr bg-surface-card">
-            {/* Inline feedback response panel */}
-            <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
-              <div class="border-b border-bdr px-3 py-3 space-y-3 max-h-[40vh] overflow-y-auto">
-                <div class="flex items-center justify-between">
-                  <h3 class="text-xs font-semibold text-amber-300 uppercase tracking-wider">
-                    Pending Feedback
+        <TaskDetailsShell
+          class="flex-1"
+          layout={taskDetailsLayout()}
+          taskList={
+            <>
+              <div class="border-b border-bdr-subtle p-2">
+                <button
+                  type="button"
+                  onClick={() => navigate('/')}
+                  class="w-full flex items-center justify-center gap-2 rounded-lg border border-brand/15 bg-transparent px-3 py-2 text-xs font-medium text-brand/60 transition-colors hover:border-brand/30 hover:bg-brand/10 hover:text-brand"
+                >
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M12 4v16m8-8H4"
+                    />
+                  </svg>
+                  New Task
+                </button>
+              </div>
+              <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
+                <For each={taskHistoryItems()}>{item => <TaskListItem {...item} />}</For>
+                <Show when={taskHistoryItems().length === 0}>
+                  <div class="px-3 py-4 text-center text-xs text-muted">No sessions loaded</div>
+                </Show>
+              </div>
+              <Show when={milestoneData()}>
+                <div class="max-h-72 overflow-y-auto border-t border-bdr-subtle px-3 py-3">
+                  <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-secondary">
+                    Milestone Progress
                   </h3>
-                  <button
-                    onClick={() => setShowFeedbackPanel(false)}
-                    class="text-muted hover:text-primary text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                  >
-                    Close
-                  </button>
+                  <MilestoneDetailView data={milestoneData() ?? null} />
                 </div>
-                <For each={pendingFeedbackItems()}>
-                  {item => (
-                    <FeedbackResponse
-                      feedbackId={item.id}
-                      taskId={item.taskId}
-                      feedbackType={item.type}
-                      question={item.question}
-                      {...(item.options != null ? { options: item.options } : {})}
-                      {...(item.attachments != null ? { attachments: item.attachments } : {})}
-                      {...(item.context != null ? { context: item.context } : {})}
-                      {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
-                      {...(item.links?.content != null ? { contentUrl: item.links.content } : {})}
-                      onRespond={handleFeedbackRespond}
+              </Show>
+            </>
+          }
+          center={
+            <>
+              <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
+                <div class="max-h-[40vh] space-y-3 overflow-y-auto border-b border-bdr px-3 py-3">
+                  <div class="flex items-center justify-between">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-status-warning">
+                      Pending Feedback
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowFeedbackPanel(false)}
+                      class="cursor-pointer text-xs text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <For each={pendingFeedbackItems()}>
+                    {item => (
+                      <FeedbackResponse
+                        feedbackId={item.id}
+                        taskId={item.taskId}
+                        feedbackType={item.type}
+                        question={item.question}
+                        {...(item.options != null ? { options: item.options } : {})}
+                        {...(item.attachments != null ? { attachments: item.attachments } : {})}
+                        {...(item.context != null ? { context: item.context } : {})}
+                        {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
+                        {...(item.links?.content != null ? { contentUrl: item.links.content } : {})}
+                        onRespond={handleFeedbackRespond}
+                      />
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <Show when={scrubberTimeline()}>
+                {timeline => (
+                  <div class="border-b border-bdr px-3 py-3">
+                    <SessionTimelineScrubber
+                      timeline={timeline()}
+                      onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
+                      onCreateBranch={handleScrubberBranch}
+                      disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
+                    />
+                    <Show when={timelineSeek()}>
+                      {seek => (
+                        <div
+                          class="mt-2 truncate text-[11px] text-muted"
+                          data-testid="timeline-seek-readonly"
+                          title={seek().mountPath}
+                        >
+                          Read-only snapshot {seek().snapshotId}
+                        </div>
+                      )}
+                    </Show>
+                  </div>
+                )}
+              </Show>
+              <ActivityTimeline
+                sessionId={focusedSessionId() ?? ''}
+                initialEvents={recentSessionEvents()}
+                class="min-h-0 flex-1"
+                onHeroStop={handleStopFocusedSession}
+                onBranch={handleTimelineBranch}
+              />
+              <div class="border-t border-bdr">
+                <InstructionsCard
+                  onSubmit={text => void handleSubmitPrompt(text)}
+                  onStop={() => void handleStopFocusedSession()}
+                  isProcessing={false}
+                  isForkMode={pendingBranchPoint() !== null}
+                  {...(pendingBranchPoint() !== null
+                    ? { placeholder: 'Continue from selected timeline moment...' }
+                    : {})}
+                  submissionState={promptSubmissionState()}
+                />
+              </div>
+            </>
+          }
+          files={
+            <>
+              <ModifiedFiles
+                files={filteredModifiedFiles()}
+                searchQuery={searchQuery()}
+                onSearchChange={setSearchQuery}
+                statusFilter={statusFilter()}
+                onStatusFilterChange={setStatusFilter}
+                onFileSelect={file => handleFileClick(file.path)}
+              />
+              <ContextFilesPanel
+                grouped={contextFilesGrouped()}
+                totalCount={contextFilesTotalCount()}
+              />
+              <Show when={diffData()}>
+                <TaskDiffSummary data={diffData()!} />
+              </Show>
+              <div class="min-h-0 flex-1 overflow-y-auto">
+                <For each={filteredModifiedFiles()}>
+                  {(file, index) => (
+                    <FileDiff
+                      file={file}
+                      index={index()}
+                      totalFiles={filteredModifiedFiles().length}
+                      onNavigate={handleNavigateToFile}
+                      diffContent={getDiffForFile(file.path)}
+                      {...(filePreviews()[file.path] !== undefined
+                        ? { preview: filePreviews()[file.path] }
+                        : {})}
+                      {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
                     />
                   )}
                 </For>
               </div>
-            </Show>
-
-            <ModifiedFiles
-              files={filteredModifiedFiles()}
-              searchQuery={searchQuery()}
-              onSearchChange={setSearchQuery}
-              statusFilter={statusFilter()}
-              onStatusFilterChange={setStatusFilter}
-              onFileSelect={file => handleFileClick(file.path)}
-            />
-            <ContextFilesPanel
-              grouped={contextFilesGrouped()}
-              totalCount={contextFilesTotalCount()}
-            />
-            <Show when={milestoneData()}>
-              <div class="border-b border-gray-800 px-3 py-3">
-                <h3 class="text-xs font-semibold text-gray-300 uppercase tracking-wider mb-2">
-                  Milestone Progress
-                </h3>
-                <MilestoneDetailView data={milestoneData() ?? null} />
-              </div>
-            </Show>
-            <Show when={scrubberTimeline()}>
-              {timeline => (
-                <div class="border-b border-bdr px-3 py-3">
-                  <SessionTimelineScrubber
-                    timeline={timeline()}
-                    onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
-                    onCreateBranch={handleScrubberBranch}
-                    disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
-                  />
-                  <Show when={timelineSeek()}>
-                    {seek => (
-                      <div
-                        class="mt-2 truncate text-[11px] text-muted"
-                        data-testid="timeline-seek-readonly"
-                        title={seek().mountPath}
-                      >
-                        Read-only snapshot {seek().snapshotId}
-                      </div>
-                    )}
-                  </Show>
-                </div>
-              )}
-            </Show>
-            <ActivityTimeline
-              sessionId={focusedSessionId() ?? ''}
-              initialEvents={recentSessionEvents()}
-              class="flex-1 min-h-0"
-              onHeroStop={handleStopFocusedSession}
-              onBranch={handleTimelineBranch}
-            />
-            <div class="border-t border-bdr">
-              <InstructionsCard
-                onSubmit={text => void handleSubmitPrompt(text)}
-                onStop={() => void handleStopFocusedSession()}
-                isProcessing={false}
-                isForkMode={pendingBranchPoint() !== null}
-                {...(pendingBranchPoint() !== null
-                  ? { placeholder: 'Continue from selected timeline moment...' }
-                  : {})}
-                submissionState={promptSubmissionState()}
-              />
-            </div>
-          </div>
-          <div class="w-7/10 bg-surface-card">
-            <Show when={diffData()}>
-              <TaskDiffSummary data={diffData()!} />
-            </Show>
-            <div class="h-full overflow-y-auto">
-              <For each={filteredModifiedFiles()}>
-                {(file, index) => (
-                  <FileDiff
-                    file={file}
-                    index={index()}
-                    totalFiles={filteredModifiedFiles().length}
-                    onNavigate={handleNavigateToFile}
-                    diffContent={getDiffForFile(file.path)}
-                    {...(filePreviews()[file.path] !== undefined
-                      ? { preview: filePreviews()[file.path] }
-                      : {})}
-                    {...(!selectedBranchId() ? { onLoadFullFile: handleLoadFullFile } : {})}
-                  />
-                )}
-              </For>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       </div>
     </Show>
   );
