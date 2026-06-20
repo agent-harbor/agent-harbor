@@ -204,6 +204,42 @@ pub async fn launch(
         );
     }
 
+    // Durable-Execution-State-and-HA M8 (§4 admission control + degraded-mode
+    // matrix). A NEW session launch is cost-bearing work: when the
+    // DB-saturation signal has crossed the shed threshold — i.e. BEFORE the
+    // primary's connection budget is exhausted — we SHED the launch instead of
+    // half-creating it under saturation. Safety/control ops (stop/terminate,
+    // auth, membership, reconcile) run through their own reserved capacity and
+    // are never gated here. When no gate is installed (single-node local mode /
+    // tests) every launch is admitted.
+    if let Some(gate) = state.admission.as_ref() {
+        if !gate.admit(ah_local_db::OperationClass::NewWork).is_admitted() {
+            let sat = gate.saturation();
+            warn!(
+                vm_id = %req.vm_name,
+                occupancy = sat.occupancy,
+                in_use = sat.in_use,
+                max = sat.max,
+                "M8: shedding NEW session launch — DB saturation crossed the shed \
+                 threshold before connection-budget exhaustion (stop/terminate + \
+                 auth/membership + reconcile keep their reserved capacity)"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(VmSessionErrorBody {
+                    error: "admission_shed".to_string(),
+                    detail: format!(
+                        "control plane is shedding new launches under database saturation \
+                         (occupancy {:.0}% of the request budget); retry shortly — \
+                         existing sessions and stop/terminate stay available",
+                        sat.occupancy * 100.0
+                    ),
+                }),
+            )
+                .into_response();
+        }
+    }
+
     let Some(service) = state.enrollment_service.clone() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -314,6 +350,36 @@ pub async fn launch(
                     error = %err,
                     "vm-sessions/launch: failed to pre-register session row for in-VM recording uploads"
                 );
+            }
+
+            // Durable-Execution-State-and-HA M8b (§4): register this session's
+            // emergency stop/terminate state while Postgres is UP. The controller
+            // runs the live-membership + named-permission check, pre-mints a
+            // ≤5-min CostControlCapability, and seals the resource descriptor, so
+            // a later stop/terminate can fall back to the OLTP-independent safety
+            // path during a Postgres outage. Best-effort: a failure here leaves
+            // the session without an emergency fallback but does not fail the
+            // launch (the normal stop path keeps working while Postgres is up).
+            if let Some(safety) = state.safety_controller.as_ref() {
+                let reg = crate::safety_fallback::SafetyLaunchRegistration {
+                    session_id: session_id.clone(),
+                    tenant_id: tenant_id.clone(),
+                    acting_org_id: tenant_id.clone(),
+                    user_id: tenant_id.clone(),
+                    executor_id: vm_id.clone(),
+                    provider_uri: vm_id.clone(),
+                    orchestrator: req.vm_orchestrator.clone(),
+                    lease_id: Some(session_id.clone()),
+                    resource_generation: 0,
+                };
+                if let Err(e) = safety.register_launch(reg).await {
+                    warn!(
+                        vm_id = %vm_id,
+                        session_id = %session_id,
+                        error = %e,
+                        "M8b: safety registration skipped; emergency stop fallback unavailable for this session"
+                    );
+                }
             }
 
             // SC7: VM is enrolled and the in-VM daemon has a live

@@ -921,6 +921,7 @@ pub async fn spawn_reconciler(
     deployment_id: String,
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
     interval: Duration,
+    budget: Option<Arc<ah_local_db::ConnectionBudget>>,
 ) -> Arc<ReconcileMetrics> {
     let reattach_window = presence.cfg().reattach_window;
     let mut config = ReconcileConfig::new(deployment_id, reattach_window);
@@ -965,6 +966,16 @@ pub async fn spawn_reconciler(
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            // M8 (§4): the reconciler is a CONTROL/SAFETY workload — it holds a
+            // permit from its OWN reserved `Reconciler` share, which is
+            // independent of the request path and the queue workers, so
+            // reconciliation keeps proceeding even when the rest of the DB
+            // budget is saturated. (Each workload has its own semaphore; this
+            // never waits on another workload's share.)
+            let _permit = match budget.as_ref() {
+                Some(b) => b.acquire(ah_local_db::Workload::Reconciler).await.ok(),
+                None => None,
+            };
             let _ = periodic.reconcile_once().await;
         }
     });

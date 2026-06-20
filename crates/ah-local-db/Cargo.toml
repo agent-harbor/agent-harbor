@@ -16,6 +16,8 @@ ah-core-integration = []
 [dependencies]
 ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
+# M8b: the SafetyActionStore trait is async; matches the workspace async-trait.
+async-trait = { workspace = true }
 # Opaque cursor encoding for the F.4 audit-log pagination API.
 base64 = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }

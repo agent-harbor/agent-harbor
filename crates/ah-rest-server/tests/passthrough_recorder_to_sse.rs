@@ -246,6 +246,8 @@ impl PassthroughRecorderTestHarness {
             scheduled_tasks_wakeup_tx: None,
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
+            admission: None,
+            safety_controller: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

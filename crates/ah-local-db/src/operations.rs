@@ -76,6 +76,23 @@ pub fn provider_idempotency_key(operation_id: &str) -> String {
     format!("ah-op-{operation_id}")
 }
 
+/// Age (seconds) past which a queued op is treated as **starving** and jumps
+/// ahead of the weighted-fair org ordering (§4 "Age-based anti-starvation so an
+/// old item is eventually served"). A row older than this in DB time is always
+/// preferred over a younger row regardless of which org currently leads the
+/// fair rotation, so no item is starved indefinitely. Configurable via
+/// `AH_QUEUE_ANTISTARVE_SECS`.
+pub fn antistarve_secs() -> i64 {
+    std::env::var("AH_QUEUE_ANTISTARVE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_ANTISTARVE_SECS)
+}
+
+/// Default anti-starvation age: 5 minutes.
+pub const DEFAULT_ANTISTARVE_SECS: i64 = 300;
+
 /// Operation lifecycle state (`operations.state`, §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpState {
@@ -262,13 +279,25 @@ impl<'a> OperationsStore<'a> {
         Ok(())
     }
 
-    /// **Claim the next due queued op for a worker.** Returns `None` when none
-    /// are due. The claim is atomic — `FOR UPDATE SKIP LOCKED` on PostgreSQL,
-    /// an atomic conditional `UPDATE` on SQLite — so exactly one worker takes
-    /// each row. The claimed row moves to `running` with this worker's
-    /// `claim_owner`/`claim_deadline` (DB time). The worker MUST then check
-    /// the carried `shard_epoch` against the live shard epoch and fence a
-    /// stale-owner op before touching the provider.
+    /// **Claim the next due queued op for a worker — weighted-fair across orgs
+    /// (§4).** Returns `None` when none are due. The claim is atomic —
+    /// `FOR UPDATE SKIP LOCKED` on PostgreSQL, an atomic conditional `UPDATE` on
+    /// SQLite — so exactly one worker takes each row. The claimed row moves to
+    /// `running` with this worker's `claim_owner`/`claim_deadline` (DB time).
+    /// The worker MUST then check the carried `shard_epoch` against the live
+    /// shard epoch and fence a stale-owner op before touching the provider.
+    ///
+    /// **Selection is no longer bare FIFO** (§4 "Weighted fair dispatch across
+    /// orgs, not bare FIFO"). Among due queued rows the candidate order is:
+    ///
+    /// 1. **Anti-starvation first** — any row older than [`antistarve_secs`] in
+    ///    DB time is preferred regardless of org, so an old item is eventually
+    ///    served and no org is starved indefinitely.
+    /// 2. **Weighted-fair across orgs** — among non-starving rows, the org with
+    ///    the FEWEST ops currently `running` (its in-flight deficit) leads, so a
+    ///    single org flooding the queue cannot monopolize the workers while
+    ///    other orgs wait.
+    /// 3. **Oldest-first within the chosen org** (`created_at ASC`).
     pub async fn claim_next(
         &self,
         worker_node: &str,
@@ -276,11 +305,14 @@ impl<'a> OperationsStore<'a> {
     ) -> OpResult<Option<ClaimedOp>> {
         let now = db_now(self.pool).await?;
         let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
+        // The DB-time cutoff before which a row counts as "starving" and jumps
+        // the fair ordering. Computed in DB time so it is host-clock independent.
+        let starve_cutoff = db_now_plus(self.pool, -antistarve_secs()).await?;
 
         if backend_is_postgres(self.pool).await? {
             {
-                // The canonical leaderless queue claim: lock one due row,
-                // skipping rows other workers hold, then flip it to running.
+                // Leaderless claim with weighted-fair + anti-starvation ordering.
+                // $1 worker, $2 claim_deadline, $3 now, $4 starve_cutoff.
                 let row = sqlx::query(
                     r#"
                     UPDATE operations SET
@@ -290,10 +322,14 @@ impl<'a> OperationsStore<'a> {
                         attempt = attempt + 1,
                         updated_at = $3
                     WHERE operation_id = (
-                        SELECT operation_id FROM operations
-                         WHERE state = 'queued'
-                           AND (next_attempt_at IS NULL OR next_attempt_at <= $3)
-                         ORDER BY created_at
+                        SELECT q.operation_id FROM operations q
+                         WHERE q.state = 'queued'
+                           AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= $3)
+                         ORDER BY
+                           CASE WHEN q.created_at <= $4 THEN 0 ELSE 1 END ASC,
+                           (SELECT COUNT(*) FROM operations r
+                              WHERE r.org_id = q.org_id AND r.state = 'running') ASC,
+                           q.created_at ASC
                          FOR UPDATE SKIP LOCKED
                          LIMIT 1
                     )
@@ -305,27 +341,34 @@ impl<'a> OperationsStore<'a> {
                 .bind(worker_node)
                 .bind(&claim_deadline)
                 .bind(&now)
+                .bind(&starve_cutoff)
                 .fetch_optional(self.pool)
                 .await?;
                 Ok(row.as_ref().map(row_to_claimed).transpose()?)
             }
         } else {
             {
-                // SQLite: serialized writers. Pick one candidate id, then claim
-                // it with a guarded UPDATE; if a sibling grabbed it first the
+                // SQLite: serialized writers. Pick one candidate id with the
+                // SAME weighted-fair + anti-starvation ordering, then claim it
+                // with a guarded UPDATE; if a sibling grabbed it first the
                 // UPDATE affects 0 rows and we retry the loop a bounded number
                 // of times.
                 for _ in 0..32 {
                     let candidate: Option<String> = sqlx::query(
                         r#"
-                        SELECT operation_id FROM operations
-                         WHERE state = 'queued'
-                           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                         ORDER BY created_at
+                        SELECT q.operation_id FROM operations q
+                         WHERE q.state = 'queued'
+                           AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= ?)
+                         ORDER BY
+                           CASE WHEN q.created_at <= ? THEN 0 ELSE 1 END ASC,
+                           (SELECT COUNT(*) FROM operations r
+                              WHERE r.org_id = q.org_id AND r.state = 'running') ASC,
+                           q.created_at ASC
                          LIMIT 1
                         "#,
                     )
                     .bind(&now)
+                    .bind(&starve_cutoff)
                     .fetch_optional(self.pool)
                     .await?
                     .map(|r| r.try_get::<String, _>("operation_id"))
@@ -501,6 +544,34 @@ impl<'a> OperationsStore<'a> {
             None => Ok(None),
             Some(row) => Ok(row.try_get::<Option<String>, _>("provider_handle")?),
         }
+    }
+
+    /// Test/harness support: force an op's `created_at` to a DB-time value
+    /// `offset_secs` from `db_now` (negative = into the past), so a test can
+    /// model an aged/starving queue item for the weighted-fair anti-starvation
+    /// path without sleeping. Production never needs this. Returns an error if
+    /// the op does not exist.
+    pub async fn set_created_at_for_test(
+        &self,
+        operation_id: &str,
+        offset_secs: i64,
+    ) -> OpResult<()> {
+        let ts = db_now_plus(self.pool, offset_secs).await?;
+        let sql = portable(
+            self.pool,
+            "UPDATE operations SET created_at = ? WHERE operation_id = ?",
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(&ts)
+            .bind(operation_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(OpError::NotFound(operation_id.to_string()));
+        }
+        Ok(())
     }
 
     /// List ops in the [`OpState::Uncertain`] state — the reconciler's working

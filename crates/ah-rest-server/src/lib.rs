@@ -47,6 +47,7 @@ pub mod mock_dependencies;
 pub mod models;
 pub mod notification_routes;
 pub mod quic_recording_ingest;
+pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod scheduled_task_system_handlers;
 pub mod sdk_auth;
