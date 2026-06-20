@@ -33,6 +33,7 @@ pub mod executor_presence;
 pub mod executor_routing;
 pub mod fleet_assignment;
 pub mod github_inbound;
+pub mod gateway_event_ingest;
 pub mod gitlab_inbound;
 pub mod group_attention;
 pub mod handlers;
