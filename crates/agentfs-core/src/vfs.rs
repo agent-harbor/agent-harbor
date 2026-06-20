@@ -230,6 +230,23 @@ pub(crate) struct Node {
     /// the last `Arc` dropped closes the fd.
     #[cfg(unix)]
     pub passthrough_fd: Option<std::sync::Arc<crate::types::MetadataOnlyFd>>,
+    /// Stable inode number to report for this node, overriding the
+    /// default `node_id`-derived value.
+    ///
+    /// Set for nodes copied up from the lower layer (interpose overlay
+    /// mode): a lower-only file has no upper node before it is opened,
+    /// so the `lstat`/`stat` lower-fallback derives `st_ino` from a
+    /// path hash (`simple_inode_from_path`). When the file is later
+    /// copied up — even by a plain `O_RDONLY` open — a fresh node is
+    /// created, and without this override the post-copy-up
+    /// `fstat`/`stat` would switch to the `node_id`-derived inode.
+    /// GNU `cp -r` performs `lstat -> open -> fstat` per file and
+    /// aborts every file with "replaced while being copied" when the
+    /// `(st_dev, st_ino)` pair changes across that sequence. Pinning
+    /// the path-derived inode here keeps the pre- and post-copy-up
+    /// identities equal. `None` for nodes created fresh in the upper
+    /// layer, which legitimately use their `node_id` as the inode.
+    pub stable_ino: Option<u64>,
 }
 
 /// Handle types
@@ -662,6 +679,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 2, // root has '.' and '..'
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -1057,6 +1075,17 @@ impl FsCore {
 
         let node_id = self.allocate_node_id();
 
+        // Pin the inode to the path-derived value that the pre-open
+        // lower-fallback `lstat`/`stat` already returned for this entry,
+        // so the inode is stable across the fd_open copy-up boundary.
+        // `host_path` is hashed (not `vfs_path`) because in interpose
+        // mode `lstat`/`stat` receive the host path and hash *that* (see
+        // `attributes_to_stat_data` callers in `lstat`/`stat_follow_symlinks`).
+        // Without this, GNU `cp -r`'s `lstat -> fd_open -> fstat` sequence
+        // sees `st_ino` flip from the path hash to the fresh `node_id`
+        // and aborts every file with "replaced while being copied".
+        let stable_ino = Some(self.simple_inode_from_path(host_path));
+
         let node = if attrs.is_dir {
             Node {
                 id: node_id,
@@ -1072,6 +1101,7 @@ impl FsCore {
                 acls: HashMap::new(),
                 flags: 0,
                 nlink: 2,
+                stable_ino,
                 #[cfg(unix)]
                 passthrough_fd: None,
             }
@@ -1090,6 +1120,7 @@ impl FsCore {
                 acls: HashMap::new(),
                 flags: 0,
                 nlink: 1,
+                stable_ino,
                 #[cfg(unix)]
                 passthrough_fd: None,
             }
@@ -1348,6 +1379,12 @@ impl FsCore {
             _ => (attrs.uid, attrs.gid),
         };
 
+        // Pin the inode this node reports to the path-derived value the
+        // lower-fallback `lstat`/`stat` already returned before copy-up,
+        // so the inode is stable across the copy-up boundary (see
+        // `Node::stable_ino` and the `cp -r` regression test).
+        let stable_ino = self.simple_inode_from_path(path);
+
         if attrs.is_dir {
             let dir_id = self.create_directory_node()?;
             {
@@ -1357,6 +1394,7 @@ impl FsCore {
                     node.uid = effective_uid;
                     node.gid = effective_gid;
                     node.times = attrs.times;
+                    node.stable_ino = Some(stable_ino);
                 }
             }
             self.link_child_into_parent(parent_id, entry_name, dir_id)?;
@@ -1408,6 +1446,7 @@ impl FsCore {
                 node.uid = effective_uid;
                 node.gid = effective_gid;
                 node.times = attrs.times;
+                node.stable_ino = Some(stable_ino);
                 // Set the stream size to match actual content length
                 if let NodeKind::File { streams } = &mut node.kind {
                     if let Some(stream) = streams.get_mut("") {
@@ -2505,6 +2544,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -2540,6 +2580,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -2576,6 +2617,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 2, // '.' and '..'
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -4079,6 +4121,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 2,
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -4688,6 +4731,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -6592,6 +6636,7 @@ impl FsCore {
                                     acls: HashMap::new(),
                                     flags: 0,
                                     nlink: 1,
+                                    stable_ino: None,
                                     #[cfg(unix)]
                                     passthrough_fd: None,
                                 };
@@ -6874,6 +6919,39 @@ impl FsCore {
                         match open_options.open(path) {
                             Ok(file) => {
                                 use std::os::unix::io::IntoRawFd;
+
+                                // When WE just created this carve-out file,
+                                // chown it to the caller's identity.  The
+                                // daemon runs as root, so an unqualified
+                                // create yields a root-owned file that the
+                                // sandboxed process (running as the host
+                                // user) can neither rewrite nor unlink —
+                                // `rm` of such a file fails with EPERM even
+                                // when the parent directory is writable.
+                                // This mirrors the workspace-branch chown
+                                // above (see "Chown the on-disk backstore
+                                // file to the caller's identity").  Only the
+                                // create case is chowned: a pre-existing
+                                // host file under a carve-out keeps its real
+                                // owner so we never silently re-own files the
+                                // caller doesn't own.  Idempotent when the
+                                // daemon and caller share a UID.
+                                if create && !file_exists {
+                                    if let Some(user) = self.user_for_process(&PID::new(pid)) {
+                                        if let Ok(c_path) = std::ffi::CString::new(
+                                            path.as_os_str().as_encoded_bytes(),
+                                        ) {
+                                            unsafe {
+                                                libc::chown(
+                                                    c_path.as_ptr(),
+                                                    user.uid as libc::uid_t,
+                                                    user.gid as libc::gid_t,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Ok(file.into_raw_fd() as i64)
                             }
                             Err(e) => Err(format!("Failed to open carve-out file: {}", e)),
@@ -8283,6 +8361,34 @@ impl FsCore {
     }
 
     pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, …) are
+        // created on the host by `mkdir`'s carve-out branch, so their
+        // removal must also go straight to the host filesystem. Without
+        // this, `resolve_path` returns `PathOutsideWorkspace` and the old
+        // `Err(e) => Err(e)` arm surfaced EPERM/EACCES — `rm -rf` of a
+        // tree the sandbox created under `/tmp` failed on every
+        // directory. Symmetric with the `unlink`/`mkdir` carve-out
+        // branches. Blacklisted/read-only paths stay denied.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
+                PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::ReadOnlyPassthrough => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::WritableCarveout => {
+                    return match std::fs::remove_dir(path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below.
+                }
+            }
+        }
+
         match self.resolve_path(pid, path) {
             Ok((node_id, parent_info)) => {
                 let Some((parent_id, name)) = parent_info else {
@@ -9534,6 +9640,42 @@ impl FsCore {
     }
 
     pub fn unlink(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, …) live
+        // outside the workspace VFS tree, so `resolve_path` below returns
+        // `PathOutsideWorkspace` for them and the old `Err(e) => Err(e)`
+        // arm surfaced that as EPERM/EACCES — `rm` of any file the
+        // sandbox created under `/tmp` failed even though the file and its
+        // parent are caller-owned. Route carve-out unlinks straight to the
+        // host filesystem, mirroring the `WritableCarveout` branches in
+        // `mkdir`/`rmdir`/`fd_open`. Blacklisted paths stay denied.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
+                PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::ReadOnlyPassthrough => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::WritableCarveout => {
+                    // A directory here must surface `IsADirectory` so the
+                    // daemon's POSIX `remove()` handler falls back to
+                    // `rmdir` (it keys the fallback off that error).
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.is_dir() {
+                            return Err(FsError::IsADirectory);
+                        }
+                    }
+                    return match std::fs::remove_file(path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below.
+                }
+            }
+        }
+
         match self.resolve_path(pid, path) {
             Ok((node_id, parent_info)) => {
                 let Some((parent_id, name)) = parent_info else {
@@ -11213,9 +11355,21 @@ impl FsCore {
         node_id_hint: Option<NodeId>,
         path_hint: Option<&Path>,
     ) -> FsResult<StatData> {
-        // Prefer stable inode numbers derived from the node id when available.
-        let inode = node_id_hint
-            .map(|id| id.0)
+        // Inode selection, in priority order:
+        //  1. A node's pinned `stable_ino`, if set. Nodes copied up from
+        //     the lower layer carry the path-derived inode the
+        //     lower-fallback `lstat`/`stat` reported before copy-up, so
+        //     the inode does not change across the copy-up boundary (the
+        //     `cp -r` "replaced while being copied" regression).
+        //  2. The node id, for nodes created fresh in the upper layer.
+        //  3. A path hash, for lower-only entries that have no upper node
+        //     yet (must match what (1) pins at copy-up time).
+        let stable_ino = node_id_hint.and_then(|id| {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&id).and_then(|node| node.stable_ino)
+        });
+        let inode = stable_ino
+            .or_else(|| node_id_hint.map(|id| id.0))
             .or_else(|| path_hint.map(|path| self.simple_inode_from_path(path)))
             .unwrap_or(0);
 
@@ -11819,6 +11973,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -12030,6 +12185,7 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            stable_ino: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };

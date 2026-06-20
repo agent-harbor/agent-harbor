@@ -1777,6 +1777,120 @@ fn test_stat_lower_only_file_uses_interpose_vfs_path() {
     );
 }
 
+/// Regression: GNU `cp -r` of a lower-only workspace tree must see a
+/// STABLE `(st_dev, st_ino)` for each source file across the
+/// `lstat -> open -> fstat` sequence it performs per file.
+///
+/// `copy_internal()` in coreutils does:
+///   1. `lstat(src)`            -> records src_sb (dev/ino)
+///   2. `open(src, O_RDONLY)`
+///   3. `fstat(fd)`             -> open_sb
+///
+/// and bails with "skipping file '...', as it was replaced while being
+/// copied" when `! SAME_INODE(src_sb, open_sb)` (st_dev AND st_ino must
+/// match). In interpose overlay mode a lower-only file has NO upper VFS
+/// node before the open, so `lstat` derives `st_ino` from a path hash;
+/// the `O_RDONLY` open then copies the file up (creating a fresh node),
+/// so the post-open `fstat`/`stat` derives `st_ino` from the new
+/// `node_id`. The two differ for every file -> `cp -r` aborts. This is
+/// the `synthetic-write` / `ah-agentfs-interpose` bench failure.
+#[test]
+fn test_lower_only_file_inode_stable_across_open_for_cp() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let source_path = lower_dir.join("Lib/test/__init__.py");
+    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    std::fs::write(&source_path, b"# test package\n").unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    // Step 1: lstat before any open (what cp records as src_sb).
+    let pre = core.lstat(&pid, &source_path).expect("pre-open lstat");
+
+    // Step 2: open the file read-only (cp opens the source for reading).
+    let h = core
+        .open(
+            &pid,
+            &source_path,
+            &OpenOptions {
+                read: true,
+                ..Default::default()
+            },
+        )
+        .expect("read-only open of lower-only file");
+
+    // Step 3: fstat the handle (cp's open_sb) and stat the path again.
+    let post_fstat = core.fstat(&pid, h).expect("post-open fstat");
+    let post_stat = core.stat(&pid, &source_path).expect("post-open stat");
+    core.close(&pid, h).ok();
+
+    assert_eq!(
+        (pre.st_dev, pre.st_ino),
+        (post_fstat.st_dev, post_fstat.st_ino),
+        "cp invariant violated: (st_dev, st_ino) changed between pre-open \
+         lstat and post-open fstat — GNU cp reports 'replaced while being \
+         copied' and aborts (pre={:?} post_fstat={:?})",
+        (pre.st_dev, pre.st_ino),
+        (post_fstat.st_dev, post_fstat.st_ino),
+    );
+    assert_eq!(
+        (pre.st_dev, pre.st_ino),
+        (post_stat.st_dev, post_stat.st_ino),
+        "path-based stat identity must also be stable across copy-up",
+    );
+}
+
+/// Same `cp -r` inode-stability invariant as
+/// `test_lower_only_file_inode_stable_across_open_for_cp`, but driven
+/// through the *real* interpose path the daemon uses: GNU cp opens the
+/// source via the kernel-fd-forwarding `fd_open` (HostFs backstore),
+/// then `fstat`s that fd, which the daemon answers from
+/// `core.stat(path)`. The lower-only `fd_open` materializes the file via
+/// `register_fd_copyup_node`, NOT `copy_up_from_lower`, so it needs its
+/// own `stable_ino` pin. This is the path that actually runs in the
+/// `synthetic-write` / `ah-agentfs-interpose` bench.
+#[test]
+fn test_lower_only_file_inode_stable_across_fd_open_for_cp() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let source_path = lower_dir.join("Lib/test/__init__.py");
+    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    std::fs::write(&source_path, b"# test package\n").unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    // Step 1: lstat before open — cp's src_sb.
+    let pre = core.lstat(&pid, &source_path).expect("pre-open lstat");
+
+    // Step 2: open read-only via the interpose fd_open (the real cp path).
+    let raw_fd = core
+        .fd_open(4242, &source_path, libc::O_RDONLY as u32, 0o644)
+        .expect("fd_open of lower-only file");
+    assert!(raw_fd >= 0);
+
+    // Step 3: post-open path stat — what the daemon's Fstat handler
+    // returns for an interpose-tracked fd (it calls core.stat(path)).
+    let post = core.stat(&pid, &source_path).expect("post-fd_open stat");
+    unsafe { libc::close(raw_fd as libc::c_int) };
+
+    assert_eq!(
+        (pre.st_dev, pre.st_ino),
+        (post.st_dev, post.st_ino),
+        "cp invariant violated through fd_open: (st_dev, st_ino) changed \
+         between pre-open lstat and post-open stat (pre={:?} post={:?})",
+        (pre.st_dev, pre.st_ino),
+        (post.st_dev, post.st_ino),
+    );
+}
+
 /// Regression test for the bench-nim koch-compile mkdir_p loop.
 ///
 /// nim's `os.createDir` walks the path from `/` downward and calls
@@ -1896,6 +2010,66 @@ fn test_mkdir_writable_carveout_chowns_to_owner_uid() {
         my_uid,
         "ownership must remain owner uid after repeat mkdir"
     );
+}
+
+/// Writable-carveout files and dirs created via the interpose path must
+/// also be removable through `unlink`/`rmdir`. Carve-outs live outside
+/// the workspace VFS tree, so `resolve_path` returns
+/// `PathOutsideWorkspace`; before the carve-out branches were added,
+/// `unlink`/`rmdir` surfaced that as EPERM/EACCES and `rm -rf` of a tree
+/// the sandbox built under `/tmp` failed on every entry. This pins the
+/// host-delegating carve-out branches so they don't regress. (Companion
+/// to the `fd_open` carve-out chown and the `mkdir` carve-out chown.)
+#[test]
+fn test_unlink_and_rmdir_writable_carveout_delegate_to_host() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    let carveout_root = temp_dir.path().join("cache");
+    std::fs::create_dir(&carveout_root).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(
+        &lower_dir,
+        vec![carveout_root.clone()],
+    ))
+    .unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    // Build a small tree on the host under the carve-out root.
+    let dir = carveout_root.join("sub");
+    core.mkdir(&pid, &dir, 0o755).expect("mkdir carveout dir");
+    let file = dir.join("f.txt");
+    std::fs::write(&file, b"hello").unwrap();
+
+    // unlink must remove the file from the host.
+    core.unlink(&pid, &file).expect("unlink carveout file");
+    assert!(!file.exists(), "file must be gone from host after unlink");
+
+    // unlink of a missing carve-out path reports NotFound (not EPERM).
+    match core.unlink(&pid, &file) {
+        Err(crate::error::FsError::NotFound) => (),
+        other => panic!(
+            "unlink of missing carveout file must be NotFound, got {:?}",
+            other
+        ),
+    }
+
+    // unlink of a directory reports IsADirectory so the daemon's
+    // remove() fallback can route to rmdir.
+    match core.unlink(&pid, &dir) {
+        Err(crate::error::FsError::IsADirectory) => (),
+        other => panic!(
+            "unlink of carveout dir must be IsADirectory, got {:?}",
+            other
+        ),
+    }
+
+    // rmdir must remove the (now empty) directory from the host.
+    core.rmdir(&pid, &dir).expect("rmdir carveout dir");
+    assert!(!dir.exists(), "dir must be gone from host after rmdir");
 }
 
 /// Regression test for the bench-nim koch-boot `git clone` config-lock
