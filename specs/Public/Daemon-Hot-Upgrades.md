@@ -775,6 +775,17 @@ bumped to the new owner. Only executors that never return within the
 window are presumed dead and reaped. This is exactly the unplanned-crash
 path with a longer, operator-chosen window.
 
+This is implemented as
+[Durable-Execution-State-and-HA.milestones.org](Durable-Execution-State-and-HA.milestones.org)
+M6: the daemon's `--upgrade-from` path (which drains the predecessor) first
+calls `publish_upgrade_salvage_extension` — it registers the successor version
+in `server_nodes` and writes a **durable** salvage-window extension for the
+drain interval, so the freshly-started successor's reconciler startup pass
+honours the longer window before it admits new launches. The base
+`salvage_window` is the `AH_SALVAGE_WINDOW_SECS` knob (default = the canonical
+`reattach_window`, clamped `>= reattach_window`). See
+[Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) §6.
+
 ### Phase 5: Client Drain
 
 The old daemon handles existing accepted streams by protocol:

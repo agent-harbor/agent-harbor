@@ -208,6 +208,64 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 if should_fail_upgrade_before_drain() {
                     bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
                 }
+
+                // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
+                // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
+                // a `running` cloud-session lease just because the daemon is
+                // bouncing. BEFORE we drain the predecessor, publish this
+                // successor's version in `server_nodes` AND extend the salvage
+                // window (durably, in DB time) for the drain interval, so the
+                // successor's reconciler startup pass salvages still-reachable
+                // executors/leases (they re-heartbeat over fleet QUIC) instead
+                // of reaping them. The extension survives the bounce precisely
+                // because it is durable. Best-effort: a failure here never
+                // blocks the upgrade — the reconciler still honours its
+                // configured salvage window, only the extra extension is lost.
+                {
+                    let drain_interval = ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+                    let upgrade_db_path = ah_daemon::recorder::default_daemon_db_path()
+                        .to_string_lossy()
+                        .into_owned();
+                    match ah_local_db::Database::open(
+                        &format!("sqlite:{upgrade_db_path}"),
+                        &Default::default(),
+                    )
+                    .await
+                    {
+                        Ok(db) => {
+                            let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                                .unwrap_or_else(|_| "ah-local".to_string());
+                            let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                                format!(
+                                    "{}-{}",
+                                    gethostname::gethostname().to_string_lossy(),
+                                    std::process::id()
+                                )
+                            });
+                            let reattach_window =
+                                executor_presence.as_ref().map(|p| p.cfg().reattach_window).unwrap_or(
+                                    ah_rest_server::executor_presence::PresenceConfig::production()
+                                        .reattach_window,
+                                );
+                            crate::agent::reconciler::publish_upgrade_salvage_extension(
+                                db.pool(),
+                                &deployment_id,
+                                &node_id,
+                                env!("CARGO_PKG_VERSION"),
+                                reattach_window,
+                                drain_interval,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
+                            );
+                        }
+                    }
+                }
+
                 // Generous drain budget: the outgoing daemon must finish
                 // in-flight requests + flush recordings before exiting, which
                 // under heavy load takes well over 10s while still making

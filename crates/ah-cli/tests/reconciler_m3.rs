@@ -260,7 +260,7 @@ impl StubLiveness {
 }
 #[async_trait]
 impl SessionLiveness for StubLiveness {
-    async fn is_live(&self, lease: &InstanceLease) -> bool {
+    async fn is_live(&self, lease: &InstanceLease, _salvage_window: Duration) -> bool {
         match lease.executor_id.as_deref() {
             Some(e) => self.live.lock().unwrap().iter().any(|x| x == e),
             None => false,

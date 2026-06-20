@@ -912,6 +912,26 @@ reap**:
 Thus crash and upgrade differ only in the salvage-window setting, not in
 mechanism.
 
+**Implementation (M6).** The `salvage_window` is a real config knob
+(`AH_SALVAGE_WINDOW_SECS`, defaulting to the canonical `reattach_window`)
+threaded through `spawn_reconciler` into the M3 `ReconcileConfig`, clamped
+`>= reattach_window`. It is actually honored on the production liveness path:
+`SessionLiveness::is_live` takes the effective window, and the production
+`PresenceLiveness` salvages an executor that re-heartbeated within that window
+even if the presence FSM already ticked it to `Reaped` on the shorter
+`reattach_window`. The coordinated-upgrade extension is published on the **real
+Daemon-Hot-Upgrades drain path** (the daemon's `--upgrade-from` block, before it
+SIGTERMs the predecessor): `publish_upgrade_salvage_extension` registers the
+successor version via the M4 `ServerNodeStore` and extends the window for the
+drain interval via a **durable** `salvage_window_extensions` row (DB-time
+deadline). Being durable, the extension survives the bounce, so the successor's
+reconciler startup pass reads it (`effective_salvage_window` =
+`max(configured, active-extension)`) before admitting new launches. Re-adoption
+is the M3 startup pass (adopt-by-tag) composed with the M5 fleet-QUIC executor
+reconnect. See
+[Durable-Execution-State-and-HA.milestones.org](Durable-Execution-State-and-HA.milestones.org)
+M6 and [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) Phase 4b.
+
 ## 7. Autoscaling decision
 
 **AH does not build a custom node/VM autoscaler.** Rationale:

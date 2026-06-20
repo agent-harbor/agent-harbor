@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M6
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -573,21 +573,56 @@
 
 ** M6: Hot-upgrade salvage window integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
+   A hot upgrade is a PLANNED crash (§6 / Daemon-Hot-Upgrades.md Phase 4b): the
+   old daemon exits, a new one starts, both share the durable lease store, and
+   the new process runs the SAME M3 reconcile path on startup. The reconciler
+   must NOT reap a `running` lease just because the server bounced. M6 makes the
+   `salvage_window` a real config knob feeding the M3 reconciler, makes it
+   actually honored on the production liveness path, and integrates the
+   coordinated-upgrade window extension into the real Daemon-Hot-Upgrades drain
+   path.
+
 *** Deliverables
-    - [ ] `salvage_window` config; reconciler treats `running` leases as
-      salvageable while the executor re-heartbeats within the window.
-    - [ ] Coordinated upgrade publishes new version in `server_nodes` and
-      extends the window for the drain interval.
-    - [ ] Cross-link + integration with Daemon-Hot-Upgrades flow.
+    - [X] `salvage_window` config; reconciler treats `running` leases as
+      salvageable while the executor re-heartbeats within the window. The knob
+      is `AH_SALVAGE_WINDOW_SECS`, threaded through `spawn_reconciler`
+      (`crates/ah-cli/src/agent/reconciler.rs`) into `ReconcileConfig`, clamped
+      `>= reattach_window`. It is now actually consulted: `SessionLiveness::is_live`
+      gained a `salvage_window` argument and the production `PresenceLiveness`
+      salvages an executor that re-heartbeated within the effective window even
+      if the presence FSM already ticked it to `Reaped` on the shorter
+      `reattach_window` — exactly the §6 hazard. The reconciler computes the
+      EFFECTIVE window per pass (`effective_salvage_window`) =
+      `max(configured, active-upgrade-extension)`.
+    - [X] Coordinated upgrade publishes new version in `server_nodes` and
+      extends the window for the drain interval. On the REAL hot-upgrade code
+      path (`crates/ah-cli/src/daemon/runtime.rs`, the `--upgrade-from` block,
+      BEFORE `request_upgrade_drain`), `publish_upgrade_salvage_extension`
+      registers the successor version via the M4 `ServerNodeStore` AND extends
+      the salvage window for the drain interval via the new durable
+      `SalvageWindowStore` (`crates/ah-local-db/src/shards.rs`, migration
+      `crates/ah-local-db/migrations/20260621000001_add_salvage_window_extension.{up,down}.sql`
+      + the `migrations/postgres/` copy). The extension is DURABLE (DB-time
+      deadline) so it survives the bounce and the successor's reconciler startup
+      pass reads it before admitting new launches.
+    - [X] Cross-link + integration with Daemon-Hot-Upgrades flow. §6 and
+      Daemon-Hot-Upgrades.md Phase 4b are cross-linked; re-adoption composes the
+      M3 startup pass (re-adopt-by-tag) with the M5 fleet-QUIC executor
+      reconnect — a live cloud session's lease survives the upgrade and the
+      executor reconnects.
 
 *** Verification
     - test_name: hot_upgrade_does_not_reap_live_executor
       description: bounce the server (upgrade); a live cloud session's lease is re-adopted, the executor reconnects, the agent run is uninterrupted.
+      status: passing
+      impl: hot_upgrade_does_not_reap_live_executor in crates/ah-cli/tests/hot_upgrade_salvage_m6.rs
     - test_name: dead_executor_reaped_after_salvage_window
       description: if the executor never re-heartbeats within the window, its lease is reaped.
+      status: passing
+      impl: dead_executor_reaped_after_salvage_window in crates/ah-cli/tests/hot_upgrade_salvage_m6.rs
 
 ** M7: AH session placement + predictive warm pool (deferred)
    :PROPERTIES:

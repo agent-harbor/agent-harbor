@@ -140,8 +140,8 @@ pub use operations::{
 /// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
 /// constructor.
 pub use shards::{
-    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, ServerNodeStore,
-    Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
+    ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
 };
 
 /// Executor-side accepted-epoch store (Durable-Execution-State-and-HA M4 §4):

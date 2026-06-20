@@ -74,9 +74,11 @@ use tracing::{info, warn};
 #[async_trait]
 pub trait SessionLiveness: Send + Sync {
     /// Returns `true` when the lease's session/executor is still considered
-    /// alive (reachable / re-heartbeating within the salvage window), so the
-    /// lease must be renewed rather than reaped.
-    async fn is_live(&self, lease: &InstanceLease) -> bool;
+    /// alive — reachable / re-heartbeating within `salvage_window`, the
+    /// EFFECTIVE window for this pass (the configured window, or the longer
+    /// coordinated-upgrade extension §6). So the lease must be renewed rather
+    /// than reaped while the executor re-heartbeats within that window.
+    async fn is_live(&self, lease: &InstanceLease, salvage_window: Duration) -> bool;
 }
 
 /// Configuration thresholds for one reconcile pass (§3 / §6).
@@ -215,6 +217,11 @@ pub struct ReconcileReport {
     pub quarantined: Vec<String>,
     /// Unknown resources deleted after the quarantine threshold.
     pub quarantine_deleted: Vec<String>,
+    /// M6 (§6): the EFFECTIVE salvage window this pass used, in seconds — the
+    /// configured window, or the longer coordinated-upgrade extension while one
+    /// is durably active. Surfaced so a hot-upgrade test can prove the window
+    /// was actually widened across the bounce.
+    pub salvage_window_secs: u64,
 }
 
 /// The reconciler. One per deployment; holds the lease pool, the set of
@@ -257,6 +264,43 @@ impl Reconciler {
         self.reconcile_once().await
     }
 
+    /// M6 (§6): the EFFECTIVE salvage window for the current pass. It is the
+    /// configured `salvage_window` (already clamped `>= reattach_window` at
+    /// construction), widened to the durable coordinated-upgrade extension while
+    /// one is active for this deployment. The extension lives in the
+    /// `salvage_window_extensions` table (DB-time deadline), so a successor
+    /// daemon that just bounced reads the still-active window and salvages
+    /// in-flight sessions instead of reaping them.
+    async fn effective_salvage_window(&self) -> Duration {
+        let configured = self.config.salvage_window;
+        let store = ah_local_db::SalvageWindowStore::new(&self.pool);
+        match store.active_window_secs(&self.config.deployment_id).await {
+            Ok(Some(secs)) if secs > 0 => {
+                let extended = Duration::from_secs(secs as u64);
+                if extended > configured {
+                    info!(
+                        deployment = %self.config.deployment_id,
+                        configured_secs = configured.as_secs(),
+                        extended_secs = extended.as_secs(),
+                        "M6: coordinated-upgrade salvage-window extension is active; \
+                         widening the salvage window for this reconcile pass"
+                    );
+                    return extended;
+                }
+                configured
+            }
+            Ok(_) => configured,
+            Err(e) => {
+                warn!(
+                    deployment = %self.config.deployment_id,
+                    error = %e,
+                    "M6: could not read salvage-window extension; using configured window"
+                );
+                configured
+            }
+        }
+    }
+
     /// Run one full reconcile pass over every orchestrator.
     pub async fn reconcile_once(&self) -> ReconcileReport {
         let mut report = ReconcileReport::default();
@@ -265,6 +309,16 @@ impl Reconciler {
         let scan_id = ah_local_db::instance_leases::now_iso8601_pub();
         let mut total_leaked: u64 = 0;
         let mut total_quarantined: u64 = 0;
+
+        // --- M6 (§6): compute the EFFECTIVE salvage window for this pass. ---
+        // It is the configured `salvage_window` (>= reattach_window, clamped at
+        // construction), widened to a coordinated-upgrade extension while one is
+        // durably active for this deployment. The extension is durable so a
+        // bounced successor's startup pass honours the longer window before it
+        // admits new launches: a `running` lease whose executor re-heartbeats
+        // within this window is salvaged, not reaped, across the upgrade.
+        let salvage_window = self.effective_salvage_window().await;
+        report.salvage_window_secs = salvage_window.as_secs();
 
         for (orchestrator_id, adapter) in &self.orchestrators {
             // --- Inventory ONCE per (provider, account, region), filtered by
@@ -342,8 +396,15 @@ impl Reconciler {
                 if let Some(r) = resource {
                     matched_vm_ids.insert(r.vm_id.clone());
                 }
-                self.reconcile_lease(adapter, lease, resource, &mut report, &mut total_leaked)
-                    .await;
+                self.reconcile_lease(
+                    adapter,
+                    lease,
+                    resource,
+                    salvage_window,
+                    &mut report,
+                    &mut total_leaked,
+                )
+                .await;
             }
 
             // --- Unknown resources: tagged with our owner but no matching
@@ -395,6 +456,7 @@ impl Reconciler {
         adapter: &Arc<dyn CloudOrchestrator>,
         lease: &InstanceLease,
         resource: Option<&TaggedResource>,
+        salvage_window: Duration,
         report: &mut ReconcileReport,
         total_leaked: &mut u64,
     ) {
@@ -523,7 +585,7 @@ impl Reconciler {
                             *total_leaked += 1;
                         }
                     }
-                } else if self.liveness.is_live(lease).await {
+                } else if self.liveness.is_live(lease, salvage_window).await {
                     // Adopt the freshly-created resource.
                     let _ = store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
                     report.renewed.push(lease.lease_id.clone());
@@ -548,7 +610,7 @@ impl Reconciler {
 
             // running with a resource → renew if alive; else reap (§3, §6).
             (LeaseState::Running | LeaseState::Stopping | LeaseState::Stopped, _, Some(_)) => {
-                if self.liveness.is_live(lease).await {
+                if self.liveness.is_live(lease, salvage_window).await {
                     if store.set_last_seen(&lease.lease_id).await.is_ok() {
                         let _ =
                             store.mark_running(&lease.lease_id, lease.executor_id.as_deref()).await;
@@ -576,7 +638,7 @@ impl Reconciler {
                 // Only when the executor is also not live — a live executor
                 // whose resource didn't show this scan (eventual consistency)
                 // must NOT be reaped within the salvage window.
-                if self.liveness.is_live(lease).await {
+                if self.liveness.is_live(lease, salvage_window).await {
                     let _ = store.set_last_seen(&lease.lease_id).await;
                     report.renewed.push(lease.lease_id.clone());
                 } else if !self.config.quarantine_only {
@@ -818,13 +880,27 @@ impl PresenceLiveness {
 
 #[async_trait]
 impl SessionLiveness for PresenceLiveness {
-    async fn is_live(&self, lease: &InstanceLease) -> bool {
+    async fn is_live(&self, lease: &InstanceLease, salvage_window: Duration) -> bool {
         use ah_rest_server::executor_presence::ExecutorPresence;
         let Some(executor_id) = lease.executor_id.as_deref() else {
             return false;
         };
         match self.registry.snapshot(executor_id).await {
-            Some(record) => !matches!(record.state.presence, ExecutorPresence::Reaped),
+            Some(record) => {
+                // The presence FSM declares an executor `Reaped` only after the
+                // canonical `reattach_window` elapses. The reconciler's
+                // EFFECTIVE salvage window is `>= reattach_window` and may be
+                // EXTENDED for a coordinated upgrade (§6), so the executor is
+                // salvageable while it re-heartbeated within that (possibly
+                // longer) window — even if the FSM has already ticked it to
+                // `Reaped` on the shorter reattach window. A re-heartbeat within
+                // the salvage window therefore wins, so an in-flight session
+                // rides through the upgrade bounce untouched.
+                let recently_seen = std::time::Instant::now()
+                    .saturating_duration_since(record.state.last_heartbeat)
+                    <= salvage_window;
+                !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
+            }
             None => false,
         }
     }
@@ -847,7 +923,26 @@ pub async fn spawn_reconciler(
     interval: Duration,
 ) -> Arc<ReconcileMetrics> {
     let reattach_window = presence.cfg().reattach_window;
-    let config = ReconcileConfig::new(deployment_id, reattach_window);
+    let mut config = ReconcileConfig::new(deployment_id, reattach_window);
+    // M6 (§6): the `salvage_window` is a real config knob feeding the reconciler.
+    // It defaults to the canonical presence `reattach_window` and is operator-
+    // overridable; whatever is configured is clamped `>= reattach_window` so the
+    // reaper can never destroy an executor the presence subsystem still
+    // considers reattachable. (A coordinated upgrade further EXTENDS this at
+    // runtime via the durable `salvage_window_extensions` store — read per pass
+    // by `effective_salvage_window`.)
+    if let Some(secs) = std::env::var("AH_SALVAGE_WINDOW_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    {
+        config = config.with_salvage_window(Duration::from_secs(secs), reattach_window);
+        info!(
+            salvage_window_secs = config.salvage_window.as_secs(),
+            reattach_window_secs = reattach_window.as_secs(),
+            "M6: salvage_window configured (clamped >= reattach_window)"
+        );
+    }
 
     let orchestrators = resolve_reconciler_orchestrators(
         crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS,
@@ -875,6 +970,64 @@ pub async fn spawn_reconciler(
     });
 
     metrics
+}
+
+/// M6 (§6) — the coordinated-upgrade entry point on the REAL hot-upgrade code
+/// path. When a hot upgrade is initiated (the successor daemon drains the
+/// predecessor), the successor publishes its version in `server_nodes` AND
+/// **extends the salvage window for the drain interval** so in-flight agent
+/// sessions are not reaped during the bounce.
+///
+/// Both effects are DURABLE and committed BEFORE the predecessor exits and
+/// before the successor's reconciler startup pass runs, so:
+///   1. the new version is visible in the replica registry; and
+///   2. the successor's startup reconcile reads the still-active extension and
+///      uses `max(configured_salvage_window, extended_window)` — a `running`
+///      lease whose executor re-heartbeats within that window is SALVAGED, not
+///      reaped, while the executor reconnects over fleet QUIC (M5) and the lease
+///      is re-adopted (the M3 startup pass).
+///
+/// The extension window is clamped `>= reattach_window` (it can never be
+/// shorter than the presence reattach grace) and `>= drain_interval` (so the
+/// whole drain rides through). Best-effort: a failure to publish is logged and
+/// the upgrade proceeds (the reconciler still honours the configured window;
+/// only the extra extension is lost), so an upgrade is never blocked on it.
+pub async fn publish_upgrade_salvage_extension(
+    pool: &AnyPool,
+    deployment_id: &str,
+    node_id: &str,
+    version: &str,
+    reattach_window: Duration,
+    drain_interval: Duration,
+) {
+    // The extended window must cover BOTH the presence reattach grace and the
+    // whole drain interval, so an executor that only returns at the tail of a
+    // slow drain is still salvaged.
+    let window_secs = reattach_window.max(drain_interval).as_secs().max(1) as i64;
+    let drain_secs = drain_interval.as_secs().max(1) as i64;
+
+    // Publish the successor version in the replica registry (M4 ServerNodeStore).
+    let node_store = ah_local_db::ServerNodeStore::new(pool);
+    if let Err(e) = node_store.register(node_id, version, "internal").await {
+        warn!(error = %e, "M6: publishing successor version in server_nodes failed");
+    }
+
+    // Extend the salvage window for the drain interval (durable, DB-time).
+    let salvage_store = ah_local_db::SalvageWindowStore::new(pool);
+    match salvage_store
+        .extend(deployment_id, window_secs, drain_secs, node_id, version)
+        .await
+    {
+        Ok(()) => info!(
+            deployment = %deployment_id,
+            node = %node_id,
+            version = %version,
+            window_secs,
+            drain_secs,
+            "M6: coordinated upgrade — published successor version + extended salvage window for the drain interval"
+        ),
+        Err(e) => warn!(error = %e, "M6: extending salvage window for upgrade failed"),
+    }
 }
 
 async fn resolve_reconciler_orchestrators(

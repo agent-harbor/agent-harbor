@@ -166,6 +166,102 @@ impl<'a> ServerNodeStore<'a> {
     }
 }
 
+/// The coordinated hot-upgrade salvage-window extension over the
+/// `salvage_window_extensions` table — Durable-Execution-State-and-HA M6 (§6).
+///
+/// A hot upgrade is the cooperative case of crash recovery (§6 / Daemon-Hot-
+/// Upgrades Phase 4b). The reconciler must NOT reap a `running` lease merely
+/// because the server bounced; "salvageable" is defined by the executor
+/// re-heartbeating within the salvage window. A **coordinated** upgrade
+/// publishes the new version in [`ServerNodeStore`] and **extends the salvage
+/// window for the drain interval** so in-flight agent sessions ride through the
+/// restart untouched.
+///
+/// The extension is DURABLE on purpose: it survives the process bounce, so the
+/// freshly-started successor's reconciler startup pass reads the still-active
+/// extension and honours the longer window BEFORE it admits new launches. The
+/// active-until deadline is compared in **database time** (never a host clock),
+/// exactly like the §4 shard/gateway lease deadlines.
+pub struct SalvageWindowStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> SalvageWindowStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Publish (or refresh) a salvage-window extension for `deployment_id`,
+    /// active for `drain_interval_secs` of **database time** from now. While
+    /// active, the reconciler uses `max(configured_salvage_window, window_secs)`
+    /// so a `running` lease is salvageable for the longer window. Idempotent on
+    /// `deployment_id` (a re-extension during a multi-step upgrade upserts).
+    pub async fn extend(
+        &self,
+        deployment_id: &str,
+        window_secs: i64,
+        drain_interval_secs: i64,
+        extended_by_node: &str,
+        extended_to_version: &str,
+    ) -> ShardResult<()> {
+        let now = db_now(self.pool).await?;
+        let deadline = db_now_plus(self.pool, drain_interval_secs).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            INSERT INTO salvage_window_extensions
+                (deployment_id, window_secs, extended_by_node, extended_to_version,
+                 extension_deadline, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(deployment_id) DO UPDATE SET
+                window_secs = excluded.window_secs,
+                extended_by_node = excluded.extended_by_node,
+                extended_to_version = excluded.extended_to_version,
+                extension_deadline = excluded.extension_deadline,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .await?;
+        sqlx::query(&sql)
+            .bind(deployment_id)
+            .bind(window_secs)
+            .bind(extended_by_node)
+            .bind(extended_to_version)
+            .bind(&deadline)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Return the extended salvage window (in seconds) for `deployment_id`
+    /// **iff** an extension is currently active — its `extension_deadline` is
+    /// still in the future in **database time**. Returns `None` once the
+    /// extension has elapsed (the reconciler then reverts to its configured
+    /// window). The expiry is decided by `extension_deadline > db_now` evaluated
+    /// on the database, never against a host clock.
+    pub async fn active_window_secs(&self, deployment_id: &str) -> ShardResult<Option<i64>> {
+        let now = db_now(self.pool).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT window_secs
+              FROM salvage_window_extensions
+             WHERE deployment_id = ?
+               AND extension_deadline > ?
+            "#,
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(deployment_id)
+            .bind(&now)
+            .fetch_optional(self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<i64, _>("window_secs")))
+    }
+}
+
 /// Leaderless shard ownership coordinator over the `shards` table.
 pub struct ShardStore<'a> {
     pool: &'a AnyPool,
