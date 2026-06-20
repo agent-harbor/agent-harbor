@@ -704,33 +704,20 @@ jobs:
       # in the Rust source when it exists. Since flakes only see git-tracked files,
       # we must `git add --force` the build output (it's in .gitignore).
       - name: Build WebUI CSR assets for embedding
-        run: |
-          bash -c '
-            cd webui/app
-            yarn install
-            bash scripts/build-csr.sh
-          '
-          # Make the built assets visible to the Nix flake (flakes only see git-tracked files)
-          git add --force webui/app/dist/client/
+        run: just build-webui-csr-embed
 
       - name: Build Docker image
-        run: nix build .#packages.x86_64-linux.docker-image -o result-docker
+        run: just build-docker-image x86_64
 
       - name: Load and tag Docker image
-        run: |
-          docker load < result-docker
-          VERSION="${GITHUB_REF_NAME#v}"
-          # Tag with architecture suffix for multi-arch manifest creation
-          docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64"
+        run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
 
       - name: Push to GHCR
         if: ${{ !inputs.dry_run }}
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          VERSION="${GITHUB_REF_NAME#v}"
-          docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64"
+          GHCR_ACTOR: ${{ github.actor }}
+        run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
 
       # M5: Push to public repository GHCR (agent-harbor/agent-harbor-public)
       # Guarded by ENABLE_PUBLIC_RELEASE; uses the CI Token Provider GitHub App
@@ -746,25 +733,14 @@ jobs:
       - name: Push to public GHCR
         if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
         env:
-          CROSS_REPO_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: |
-          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
-          PUBLIC_ORG="${PUBLIC_REPO%%/*}"
-          echo "$CROSS_REPO_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          VERSION="${GITHUB_REF_NAME#v}"
-          docker tag "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64" \
-                     "ghcr.io/${PUBLIC_REPO}:${VERSION}-amd64"
-          docker push "ghcr.io/${PUBLIC_REPO}:${VERSION}-amd64"
-          # Also tag and push :latest for single-arch (until multi-arch is enabled)
-          docker tag "ghcr.io/${PUBLIC_REPO}:${VERSION}-amd64" \
-                     "ghcr.io/${PUBLIC_REPO}:latest"
-          docker push "ghcr.io/${PUBLIC_REPO}:latest"
+          GHCR_TOKEN: ${{ steps.app-token.outputs.token }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: just docker-push-public-ghcr "${GITHUB_REF_NAME#v}" "${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}" "${{ github.repository_owner }}"
 
       - name: Verify Docker image
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          ./scripts/verify-docker.sh "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64" || \
-            ./scripts/verify-docker.sh result-docker
+          just verify-docker "ghcr.io/${{ github.repository_owner }}/agent-harbor:${GITHUB_REF_NAME#v}-amd64" \
+            || just verify-docker result-docker
 
   build-docker-arm64:
     name: Build Docker image (arm64)
@@ -803,38 +779,25 @@ jobs:
       # Build the webui CSR static assets so they get embedded in the ah binary
       # via rust-embed. See the x64 Docker job for detailed comments.
       - name: Build WebUI CSR assets for embedding
-        run: |
-          bash -c '
-            cd webui/app
-            yarn install
-            bash scripts/build-csr.sh
-          '
-          git add --force webui/app/dist/client/
+        run: just build-webui-csr-embed
 
       - name: Build Docker image
-        run: nix build .#packages.aarch64-linux.docker-image -o result-docker
+        run: just build-docker-image aarch64
 
       - name: Load and tag Docker image
-        run: |
-          docker load < result-docker
-          VERSION="${GITHUB_REF_NAME#v}"
-          # Tag with architecture suffix for multi-arch manifest creation
-          docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-arm64"
+        run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
 
       - name: Push to GHCR
         if: ${{ !inputs.dry_run }}
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          VERSION="${GITHUB_REF_NAME#v}"
-          docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-arm64"
+          GHCR_ACTOR: ${{ github.actor }}
+        run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
 
       - name: Verify Docker image
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          ./scripts/verify-docker.sh "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-arm64" || \
-            ./scripts/verify-docker.sh result-docker
+          just verify-docker "ghcr.io/${{ github.repository_owner }}/agent-harbor:${GITHUB_REF_NAME#v}-arm64" \
+            || just verify-docker result-docker
 
   # --------------------------------------------------------------------------
   # Create Multi-Architecture Docker Manifest
@@ -898,6 +861,19 @@ jobs:
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
     steps:
+      # Self-hosted macOS runner: a previous build leaves read-only Nix outputs
+      # (e.g. nix-out/sandbox-tools/bin/*) in the persistent workspace that
+      # checkout@v5's clean cannot delete ("Permission denied"). Make them writable
+      # and remove them before checkout. Runs before the repo is present, so it is
+      # an inline bootstrap step (cannot use `just`).
+      - name: Clean stale read-only build outputs
+        run: |
+          if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+            chmod -R u+w "$GITHUB_WORKSPACE" 2>/dev/null || true
+            rm -rf "$GITHUB_WORKSPACE"/nix-out "$GITHUB_WORKSPACE"/result-* 2>/dev/null || true
+          fi
+        shell: bash
+
       # `yarn install` needs the internal `platform` submodule workspace; mint a
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
