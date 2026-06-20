@@ -205,6 +205,23 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/prompt
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m18-cli-blackbox-against-server]
+  # SC32 RunningAgent — typed input / model selection / permission responses.
+  # Commit 7bd056b3a landed the wire protocol, ah-rest-client helpers, and the
+  # typed request envelopes for these three routes, but the server-side dispatch
+  # into the `Box<dyn RunningAgent>` registry is deferred to the SC32 AcpBridge
+  # refactor (see the commit message). Today's truthful coverage is the request
+  # envelope round-trip unit tests in
+  # `crates/ah-rest-server/src/handlers/running_agent.rs`
+  # (`input_request_round_trips_{prompt,keystrokes,acp_request}`). The end-to-end
+  # acceptance scenario lands with the deferred dispatch slice; it is named here
+  # so the coverage matrix acknowledges the registered routes and the future
+  # scenario has a target endpoint.
+  - endpoint: POST /api/v1/sessions/{id}/input
+    scenarios: [complete-rest-sc32-running-agent-input-model-permissions]
+  - endpoint: POST /api/v1/sessions/{id}/model
+    scenarios: [complete-rest-sc32-running-agent-input-model-permissions]
+  - endpoint: POST /api/v1/sessions/{id}/permissions/{req_id}
+    scenarios: [complete-rest-sc32-running-agent-input-model-permissions]
   - endpoint: GET /api/v1/sessions/{id}/logs
     scenarios: [complete-rest-m5-conversation-export-downloads]
   - endpoint: GET /api/v1/sessions/{id}/events
