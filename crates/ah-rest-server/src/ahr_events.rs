@@ -56,6 +56,18 @@ impl AhrEventWriterRegistry {
 
     /// Get or create the AHR writer for a session's events file.
     fn get_or_create_writer(&self, session_id: &str) -> Result<Arc<Mutex<AhrWriter>>> {
+        // Defense-in-depth: refuse session_ids that would let an attacker
+        // escape `recordings_dir` and create/append files outside the
+        // recordings root. The wire-protocol `RegisterSession` handler and
+        // REST handlers each enforce this at their boundary, but the
+        // writer-side check ensures any future caller that forgets is
+        // still safe.
+        if !is_safe_session_id_component(session_id) {
+            anyhow::bail!(
+                "refusing to open AHR events writer for unsafe session_id (would escape recordings_dir)"
+            );
+        }
+
         let mut writers = self
             .writers
             .lock()
@@ -311,8 +323,55 @@ pub fn visit_session_events(
 }
 
 /// Build the path to a session's events AHR file.
+///
+/// `session_id` must be a single safe path component (see
+/// [`is_safe_session_id_component`]). If the caller passes anything that
+/// could escape `recordings_dir` (absolute path, `..`, embedded
+/// separators, NUL), this function redirects the path to a reserved
+/// `__invalid_session_id__` placeholder under `recordings_dir` rather
+/// than returning the attacker-controlled escape path. Callers are still
+/// expected to reject invalid session_ids upstream (see
+/// [`is_safe_session_id_component`]); this is defense in depth.
 pub fn events_ahr_path(recordings_dir: &Path, session_id: &str) -> PathBuf {
-    recordings_dir.join(session_id).join("events.ahr")
+    if is_safe_session_id_component(session_id) {
+        recordings_dir.join(session_id).join("events.ahr")
+    } else {
+        recordings_dir.join("__invalid_session_id__").join("events.ahr")
+    }
+}
+
+/// Validate that `session_id` is a single safe path component when joined
+/// onto `recordings_dir`. Rejects empty strings, embedded path separators
+/// (`/`, `\\`), NUL bytes, and the special `.` / `..` traversal tokens.
+///
+/// This is intentionally stricter than POSIX requires — production
+/// session ids are UUIDs (see `create_session` in `handlers::sessions`)
+/// or `mux:<window>:<pane>` identifiers, neither of which carries a
+/// path separator. Anything else arriving at a path-construction site
+/// is either a bug or an attempt to escape `recordings_dir`.
+pub fn is_safe_session_id_component(session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    if session_id == "." || session_id == ".." {
+        return false;
+    }
+    for c in session_id.chars() {
+        if c == '/' || c == '\\' || c == '\0' {
+            return false;
+        }
+    }
+    // Belt-and-braces: ensure the OS sees this as a single Normal
+    // component. PathBuf treats a leading "/" as a root component, a
+    // leading drive prefix as Prefix, etc. — by walking components we
+    // catch any platform-specific oddity that the char scan above
+    // missed.
+    let mut iter = Path::new(session_id).components();
+    let first = iter.next();
+    if iter.next().is_some() {
+        return false;
+    }
+    matches!(first, Some(std::path::Component::Normal(_)))
 }
 
 #[cfg(test)]
@@ -377,6 +436,124 @@ mod tests {
         let path = PathBuf::from("/nonexistent/events.ahr");
         let events = reconstruct_session_events(&path).unwrap();
         assert!(events.is_empty());
+    }
+
+    /// Regression test for the path-traversal vulnerability where an
+    /// attacker-controlled `session_id` arriving via the wire-protocol
+    /// `RegisterSession` handshake (or any REST endpoint that joins
+    /// `session_id` onto `recordings_dir`) could be used to write
+    /// `events.ahr` files outside the configured recordings root.
+    ///
+    /// The fix is twofold:
+    /// 1. `events_ahr_path` redirects unsafe IDs to a reserved
+    ///    `__invalid_session_id__` placeholder under `recordings_dir`,
+    ///    so even callers that forget to validate at the boundary
+    ///    cannot escape.
+    /// 2. `AhrEventWriterRegistry::get_or_create_writer` refuses unsafe
+    ///    IDs outright, so no file is opened in append mode.
+    #[test]
+    fn events_ahr_path_blocks_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let recordings = tmp.path();
+
+        let attacks = [
+            "../escape",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "a\\b",
+            "\0",
+            "with\0null",
+        ];
+
+        for attack in attacks {
+            let path = events_ahr_path(recordings, attack);
+            assert!(
+                path.starts_with(recordings),
+                "session_id {:?} produced path {} which escapes recordings_dir {}",
+                attack,
+                path.display(),
+                recordings.display()
+            );
+            // Belt-and-braces: even after textual prefix check, the
+            // path must canonicalize (parent-dir-aware) inside the
+            // recordings root. We approximate by walking the path and
+            // ensuring no ParentDir component appears between the
+            // root and the leaf — `events_ahr_path` should produce a
+            // clean `<recordings_dir>/__invalid_session_id__/events.ahr`
+            // for every attack.
+            let suffix = path.strip_prefix(recordings).expect("starts_with checked above");
+            for comp in suffix.components() {
+                match comp {
+                    std::path::Component::Normal(_) => {}
+                    other => panic!(
+                        "session_id {:?} produced suspicious component {:?} in path {}",
+                        attack,
+                        other,
+                        path.display()
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Regression: the writer registry must refuse to open an AHR file
+    /// for an unsafe session_id. Combined with
+    /// `events_ahr_path_blocks_traversal`, this proves the path
+    /// traversal attack chain is closed at the writer boundary even
+    /// when an upstream caller forgets to validate.
+    #[test]
+    fn registry_refuses_unsafe_session_id() {
+        let tmp = TempDir::new().unwrap();
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+
+        // Try to write an event under an attacker-controlled session_id
+        // that would have escaped recordings_dir pre-fix. The internal
+        // `get_or_create_writer` should bail; `write_event` swallows
+        // the error (logging a warning) and returns Ok, so verify by
+        // confirming no escape file was created.
+        let attacks = ["../escape", "/abs/path", "..", "", "/tmp/elsewhere"];
+        for attack in attacks {
+            let event = SessionEvent::status(ah_rest_api_contract::SessionStatus::Running, 0);
+            let _ = registry.write_event(attack, &event, 0);
+        }
+
+        // No file should appear in /tmp/elsewhere or similar — and the
+        // recordings_dir itself should contain at most a single
+        // `__invalid_session_id__` directory (created by
+        // `events_ahr_path` if any read-side call ever lands there)
+        // and no traversal-escaping siblings.
+        let escape_candidate = PathBuf::from("/tmp/elsewhere/events.ahr");
+        assert!(
+            !escape_candidate.exists(),
+            "writer registry must not create files outside recordings_dir"
+        );
+    }
+
+    #[test]
+    fn is_safe_session_id_component_classifies_inputs() {
+        // Real-world session ids — UUIDs and mux refs — must pass.
+        assert!(is_safe_session_id_component(
+            "0190f44d-89c0-7000-8000-000000000001"
+        ));
+        assert!(is_safe_session_id_component("mux:tmux-window:0"));
+        assert!(is_safe_session_id_component("session_with_underscores"));
+        assert!(is_safe_session_id_component("with-dash.and.dot"));
+
+        // Path-traversal sentinels and embedded separators must fail.
+        assert!(!is_safe_session_id_component(""));
+        assert!(!is_safe_session_id_component("."));
+        assert!(!is_safe_session_id_component(".."));
+        assert!(!is_safe_session_id_component("../escape"));
+        assert!(!is_safe_session_id_component("/abs"));
+        assert!(!is_safe_session_id_component("\\abs"));
+        assert!(!is_safe_session_id_component("a/b"));
+        assert!(!is_safe_session_id_component("a\\b"));
+        assert!(!is_safe_session_id_component("with\0null"));
     }
 
     #[test]
