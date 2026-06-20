@@ -888,57 +888,57 @@ impl FsCore {
         path: &Path,
         entries: &mut HashMap<String, (DirEntry, Attributes)>,
     ) {
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (pid, path, entries);
+        // Merge HostFs backstore (upper) children into an overlay directory
+        // listing. This is required on every platform that uses the interpose
+        // + HostFs backstore path: a directory can exist only in the lower
+        // workspace while files written through fd_open's kernel-fd
+        // passthrough live only in the backstore (e.g. an interrupted
+        // `git init` leaves an empty `.git` in the lower workspace and its
+        // `config`/objects in the backstore). Without this merge, readdir of
+        // such a lower-only directory would omit the upper-only children.
+        if !self.config.interpose.enabled || self.backstore.is_none() {
+            return;
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            if !self.config.interpose.enabled || self.backstore.is_none() {
+        let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+            return;
+        };
+
+        let read_dir = match std::fs::read_dir(&upper_path) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_path = %upper_path.display(),
+                    %error,
+                    "failed to read backstore directory while merging overlay entries"
+                );
                 return;
             }
+        };
 
-            let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
-                return;
+        for entry_result in read_dir {
+            let Ok(entry) = entry_result else {
+                continue;
             };
-
-            let read_dir = match std::fs::read_dir(&upper_path) {
-                Ok(read_dir) => read_dir,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error) => {
-                    tracing::debug!(
-                        path = %path.display(),
-                        upper_path = %upper_path.display(),
-                        %error,
-                        "failed to read backstore directory while merging overlay entries"
-                    );
-                    return;
-                }
-            };
-
-            for entry_result in read_dir {
-                let Ok(entry) = entry_result else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().to_string();
-                let entry_path = path.join(&name);
-                if self.is_whiteout(pid, &entry_path) {
-                    continue;
-                }
-
-                let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
-                    continue;
-                };
-                let attrs = Self::attributes_from_host_metadata(&metadata);
-                let dir_entry = DirEntry {
-                    name: name.clone(),
-                    is_dir: attrs.is_dir,
-                    is_symlink: attrs.is_symlink,
-                    len: attrs.len,
-                };
-                entries.insert(name, (dir_entry, attrs));
+            let name = entry.file_name().to_string_lossy().to_string();
+            let entry_path = path.join(&name);
+            if self.is_whiteout(pid, &entry_path) {
+                continue;
             }
+
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let attrs = Self::attributes_from_host_metadata(&metadata);
+            let dir_entry = DirEntry {
+                name: name.clone(),
+                is_dir: attrs.is_dir,
+                is_symlink: attrs.is_symlink,
+                len: attrs.len,
+            };
+            entries.insert(name, (dir_entry, attrs));
         }
     }
 
