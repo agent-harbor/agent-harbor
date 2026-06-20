@@ -23,19 +23,15 @@ use std::sync::{Arc, Mutex};
 
 use ah_cli::agent::cloud_vm_session_launcher::{CloudVmSessionLauncher, LeaseIdentity};
 use ah_cli::agent::operations_worker;
-use ah_cli::server::pull_rpc_dispatcher::{ExecutorEpochFence, dispatch_fenced, serve_connection_fenced};
-use ah_cloud_bootstrap::BootstrapPayload;
-use ah_cloud_vm::{
-    CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, TaggedResource,
+use ah_cli::server::pull_rpc_dispatcher::{
+    ExecutorEpochFence, dispatch_fenced, serve_connection_fenced,
 };
+use ah_cloud_bootstrap::BootstrapPayload;
+use ah_cloud_vm::{CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, TaggedResource};
 use ah_executor_control_proto::{
     FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse, RpcFencing,
-    SessionDiffPayload, STALE_EPOCH_CODE, unary_call_fenced,
+    STALE_EPOCH_CODE, SessionDiffPayload, unary_call_fenced,
 };
-use quinn::{ClientConfig, Endpoint, ServerConfig};
-use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::net::SocketAddr;
 use ah_local_db::{
     AnyPool, Database, EnqueueOp, IdentityTuple, LeaseState, LeaseStore, OpState, OperationsStore,
     ServerNodeStore, ShardStore, SplitState, provider_idempotency_key, shard_id_for,
@@ -46,6 +42,10 @@ use ah_vm::{
     VmState,
 };
 use async_trait::async_trait;
+use quinn::{ClientConfig, Endpoint, ServerConfig};
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::net::SocketAddr;
 
 // ===========================================================================
 // Mock cloud orchestrator with provider-native idempotency
@@ -295,10 +295,7 @@ fn tuple(shard_id: &str, epoch: i64, op_id: &str) -> IdentityTuple {
 /// Register a server node (so `shards.owner_node` FK is satisfied before a
 /// claim) — the production daemon does this at startup before claiming shards.
 async fn register_node(pool: &AnyPool, node: &str) {
-    ServerNodeStore::new(pool)
-        .register(node, "v1", "internal")
-        .await
-        .unwrap();
+    ServerNodeStore::new(pool).register(node, "v1", "internal").await.unwrap();
 }
 
 // ===========================================================================
@@ -628,7 +625,11 @@ async fn lost_provider_response_no_double_create() {
 
     // Drain: the create provisions the VM but the response is lost → uncertain.
     operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
-    assert_eq!(mock.created_count(), 1, "the provider DID create the resource");
+    assert_eq!(
+        mock.created_count(),
+        1,
+        "the provider DID create the resource"
+    );
     assert_eq!(
         ops.state_of(op_id).await.unwrap(),
         Some(OpState::Uncertain),
@@ -650,10 +651,7 @@ async fn lost_provider_response_no_double_create() {
     );
     // Adopting: record the discovered id + advance the lease; the op is now
     // resolved without a second create.
-    store
-        .record_substrate_id(lease_id, Some(&found[0].vm_id), None)
-        .await
-        .unwrap();
+    store.record_substrate_id(lease_id, Some(&found[0].vm_id), None).await.unwrap();
     assert_eq!(
         mock.vm_count(),
         1,
@@ -680,7 +678,11 @@ fn weak_idempotency_adapter_uses_deterministic_name() {
 
     // The DigitalOcean adapter is non-native: it advertises the
     // deterministic-name + adopt-by-tag fallback, truthfully.
-    let probe = DigitalOceanOrchestrator::with_endpoint("tok", "nyc3".to_string(), "http://unused".to_string());
+    let probe = DigitalOceanOrchestrator::with_endpoint(
+        "tok",
+        "nyc3".to_string(),
+        "http://unused".to_string(),
+    );
     let cap = probe.idempotency_capability(OpKind::Create);
     assert!(!cap.native_token, "DigitalOcean advertises NO native token");
     assert!(
@@ -713,8 +715,7 @@ fn weak_idempotency_adapter_uses_deterministic_name() {
             *create_posts.lock().unwrap() += 1;
             let body: serde_json::Value =
                 serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
-            let name =
-                body.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed").to_string();
+            let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed").to_string();
             let tags: Vec<String> = body
                 .get("tags")
                 .and_then(|v| v.as_array())
@@ -754,7 +755,8 @@ fn weak_idempotency_adapter_uses_deterministic_name() {
         });
     }
 
-    let orch = DigitalOceanOrchestrator::with_endpoint("tok", "nyc3".to_string(), server.base_url.clone());
+    let orch =
+        DigitalOceanOrchestrator::with_endpoint("tok", "nyc3".to_string(), server.base_url.clone());
 
     // The durable I2 tags (incl. `ah-lease-id`) the worker stamps on create.
     let lease_id = "lease-weak";
@@ -848,8 +850,8 @@ async fn executor_rejects_stale_epoch_rpc() {
     let (server_endpoint, server_cert) = quic_server_endpoint();
     let server_addr = server_endpoint.local_addr().unwrap();
     let diff_counter = services_probe.diff_calls_handle();
-    let serve_services = services_probe.clone()
-        as Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices>;
+    let serve_services =
+        services_probe.clone() as Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices>;
     let server_task = tokio::spawn(async move {
         let Some(connecting) = server_endpoint.accept().await else {
             return;
@@ -910,7 +912,10 @@ async fn executor_rejects_stale_epoch_rpc() {
     .expect("fenced unary_call over QUIC");
     match resp {
         PullRpcResponse::Error(PullRpcError { code, .. }) => {
-            assert_eq!(code, STALE_EPOCH_CODE, "stale-owner RPC rejected at executor");
+            assert_eq!(
+                code, STALE_EPOCH_CODE,
+                "stale-owner RPC rejected at executor"
+            );
         }
         other => panic!("expected stale-epoch rejection, got {other:?}"),
     }
@@ -998,8 +1003,7 @@ fn quic_client_endpoint(server_cert: CertificateDer<'static>) -> Endpoint {
     let client_config = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic client config"),
     ));
-    let mut endpoint =
-        Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("bind QUIC client");
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("bind QUIC client");
     endpoint.set_default_client_config(client_config);
     endpoint
 }
@@ -1082,7 +1086,10 @@ async fn epoch_is_compared_per_shard_not_globally() {
     .await;
     match a_stale {
         PullRpcResponse::Error(PullRpcError { code, .. }) => {
-            assert_eq!(code, STALE_EPOCH_CODE, "stale shard-A RPC rejected per-shard");
+            assert_eq!(
+                code, STALE_EPOCH_CODE,
+                "stale shard-A RPC rejected per-shard"
+            );
         }
         other => panic!("expected per-shard stale rejection, got {other:?}"),
     }
@@ -1162,7 +1169,10 @@ async fn launcher_outbox_create_path_provisions_once() {
     operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
 
     assert_eq!(mock.created_count(), 1);
-    assert_eq!(ops.state_of(&op_id).await.unwrap(), Some(OpState::Succeeded));
+    assert_eq!(
+        ops.state_of(&op_id).await.unwrap(),
+        Some(OpState::Succeeded)
+    );
     let lease = store.get(&lease_id).await.unwrap().unwrap();
     assert!(lease.vm_id.is_some(), "vm_id recorded on the lease");
 }
@@ -1188,10 +1198,7 @@ impl StubServices {
 
 #[async_trait]
 impl ah_cli::server::pull_rpc_dispatcher::LocalServices for StubServices {
-    async fn get_session_diff(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionDiffPayload, PullRpcError> {
+    async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         *self.diff_calls.lock().unwrap() += 1;
         Ok(SessionDiffPayload {
             session_id: session_id.to_string(),

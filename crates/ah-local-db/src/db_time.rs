@@ -74,7 +74,10 @@ mod tests {
     async fn db_now_is_iso8601_and_comparable() {
         let db = Database::open_in_memory().await.unwrap();
         let now = db_now(db.pool()).await.unwrap();
-        assert!(now.contains('T') && now.ends_with('Z'), "ISO-8601 UTC: {now}");
+        assert!(
+            now.contains('T') && now.ends_with('Z'),
+            "ISO-8601 UTC: {now}"
+        );
         let past = db_now_plus(db.pool(), -60).await.unwrap();
         let future = db_now_plus(db.pool(), 3600).await.unwrap();
         // Byte-lexical comparison is chronological for this format.

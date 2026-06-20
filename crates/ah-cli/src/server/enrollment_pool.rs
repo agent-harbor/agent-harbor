@@ -881,8 +881,8 @@ async fn run_enrollment_task(
 /// process restart. Returns `None` (with a warning) when the DB cannot be
 /// opened, so the caller can fall back to the unfenced serving path rather than
 /// dropping all RPCs.
-async fn build_executor_epoch_fence(
-) -> Option<crate::server::pull_rpc_dispatcher::ExecutorEpochFence> {
+async fn build_executor_epoch_fence()
+-> Option<crate::server::pull_rpc_dispatcher::ExecutorEpochFence> {
     let db_path = ah_daemon::recorder::default_daemon_db_path();
     if let Some(parent) = db_path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {

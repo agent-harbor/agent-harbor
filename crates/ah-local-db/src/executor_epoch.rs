@@ -155,16 +155,24 @@ mod tests {
         // A stale epoch (3 < 6) is rejected, and the mark is NOT lowered.
         assert!(matches!(
             store.check_and_record("c", "shardA", 3).await.unwrap(),
-            EpochCheck::Rejected { highest_accepted: 6 }
+            EpochCheck::Rejected {
+                highest_accepted: 6
+            }
         ));
-        assert_eq!(store.highest_accepted("c", "shardA").await.unwrap(), Some(6));
+        assert_eq!(
+            store.highest_accepted("c", "shardA").await.unwrap(),
+            Some(6)
+        );
 
         // A different shard has an independent mark.
         assert_eq!(
             store.check_and_record("c", "shardB", 2).await.unwrap(),
             EpochCheck::Accepted
         );
-        assert_eq!(store.highest_accepted("c", "shardB").await.unwrap(), Some(2));
+        assert_eq!(
+            store.highest_accepted("c", "shardB").await.unwrap(),
+            Some(2)
+        );
         // shardB at 2 is accepted even though shardA is at 6 (per-shard keying).
     }
 }

@@ -378,7 +378,14 @@ impl<'a> OperationsStore<'a> {
         result: Option<&str>,
     ) -> OpResult<()> {
         let now = db_now(self.pool).await?;
-        self.set_terminal(operation_id, OpState::Succeeded, provider_handle, result, &now).await
+        self.set_terminal(
+            operation_id,
+            OpState::Succeeded,
+            provider_handle,
+            result,
+            &now,
+        )
+        .await
     }
 
     /// Mark a claimed op [`OpState::Uncertain`] — an ambiguous timeout where
@@ -542,13 +549,22 @@ mod tests {
             claimed.provider_idempotency_key,
             provider_idempotency_key("op-1")
         );
-        assert_eq!(store.state_of("op-1").await.unwrap(), Some(OpState::Running));
+        assert_eq!(
+            store.state_of("op-1").await.unwrap(),
+            Some(OpState::Running)
+        );
         // No second claim while running.
         assert!(store.claim_next("worker", 60).await.unwrap().is_none());
 
         store.mark_succeeded("op-1", Some("vm-1"), None).await.unwrap();
-        assert_eq!(store.state_of("op-1").await.unwrap(), Some(OpState::Succeeded));
-        assert_eq!(store.provider_handle_of("op-1").await.unwrap().as_deref(), Some("vm-1"));
+        assert_eq!(
+            store.state_of("op-1").await.unwrap(),
+            Some(OpState::Succeeded)
+        );
+        assert_eq!(
+            store.provider_handle_of("op-1").await.unwrap().as_deref(),
+            Some("vm-1")
+        );
     }
 
     #[tokio::test]

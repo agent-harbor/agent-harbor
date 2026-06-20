@@ -36,9 +36,7 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_cloud_vm::CloudOrchestrator;
-use ah_local_db::{
-    AnyPool, ClaimedOp, LeaseStore, OperationsStore, ShardStore, lease_tags,
-};
+use ah_local_db::{AnyPool, ClaimedOp, LeaseStore, OperationsStore, ShardStore, lease_tags};
 use ah_vm::{VmCreateOptions, VmError};
 use tracing::{info, warn};
 
@@ -106,10 +104,7 @@ async fn process_op(
                 "M4: fencing stale-owner operation (op epoch != current shard epoch); not touching provider"
             );
             let _ = ops
-                .mark_failed(
-                    &op.operation_id,
-                    Some(r#"{"fenced":"stale shard epoch"}"#),
-                )
+                .mark_failed(&op.operation_id, Some(r#"{"fenced":"stale shard epoch"}"#))
                 .await;
             return;
         }
@@ -126,7 +121,9 @@ async fn process_op(
         "delete" => process_delete(pool, orchestrators, op).await,
         other => {
             warn!(operation_id = %op.operation_id, op_type = %other, "M4: unsupported op_type; failing op");
-            let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"unsupported op_type"}"#)).await;
+            let _ = ops
+                .mark_failed(&op.operation_id, Some(r#"{"error":"unsupported op_type"}"#))
+                .await;
         }
     }
 }
@@ -141,7 +138,12 @@ async fn process_create(
     let store = LeaseStore::new(pool);
 
     let Some(lease_id) = op.lease_id.clone() else {
-        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"create op has no lease_id"}"#)).await;
+        let _ = ops
+            .mark_failed(
+                &op.operation_id,
+                Some(r#"{"error":"create op has no lease_id"}"#),
+            )
+            .await;
         return;
     };
     let Ok(Some(lease)) = store.get(&lease_id).await else {
@@ -217,7 +219,12 @@ async fn process_create(
                 reason = %msg,
                 "M4: create op ambiguous (state unknown) → uncertain; reconciler will adopt-by-tag, never blind re-create"
             );
-            let _ = ops.mark_uncertain(&op.operation_id, Some(r#"{"reason":"ambiguous create timeout"}"#)).await;
+            let _ = ops
+                .mark_uncertain(
+                    &op.operation_id,
+                    Some(r#"{"reason":"ambiguous create timeout"}"#),
+                )
+                .await;
         }
         CreateOutcome::Failed(msg) => {
             warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %msg, "M4: create op failed");
@@ -235,7 +242,12 @@ async fn process_delete(
     let ops = OperationsStore::new(pool);
     let store = LeaseStore::new(pool);
     let Some(lease_id) = op.lease_id.clone() else {
-        let _ = ops.mark_failed(&op.operation_id, Some(r#"{"error":"delete op has no lease_id"}"#)).await;
+        let _ = ops
+            .mark_failed(
+                &op.operation_id,
+                Some(r#"{"error":"delete op has no lease_id"}"#),
+            )
+            .await;
         return;
     };
     let Ok(Some(lease)) = store.get(&lease_id).await else {
@@ -276,7 +288,12 @@ async fn process_delete(
             let _ = ops.requeue(&op.operation_id, 15).await;
         }
         Err(VmError::StateUnknown(_)) => {
-            let _ = ops.mark_uncertain(&op.operation_id, Some(r#"{"reason":"ambiguous delete timeout"}"#)).await;
+            let _ = ops
+                .mark_uncertain(
+                    &op.operation_id,
+                    Some(r#"{"reason":"ambiguous delete timeout"}"#),
+                )
+                .await;
         }
         Err(_) => {
             let _ = ops.requeue(&op.operation_id, 15).await;

@@ -658,26 +658,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     });
                     // Register the replica (DB-time heartbeat).
                     let node_store = ah_local_db::ServerNodeStore::new(&pool);
-                    if let Err(e) = node_store
-                        .register(&node_id, env!("CARGO_PKG_VERSION"), "internal")
-                        .await
+                    if let Err(e) =
+                        node_store.register(&node_id, env!("CARGO_PKG_VERSION"), "internal").await
                     {
                         tracing::warn!(error = %e, "M4: server_nodes registration failed");
                     }
 
-                    // Resolve the configured cloud orchestrators (same env
-                    // contract the launcher + reconciler use) for the worker.
-                    let mut orchestrators: std::collections::BTreeMap<
-                        String,
-                        std::sync::Arc<dyn ah_cloud_vm::CloudOrchestrator>,
-                    > = std::collections::BTreeMap::new();
-                    for id in crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS {
-                        if let Ok(orch) =
-                            crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(id)
-                        {
-                            orchestrators.insert((*id).to_string(), orch);
-                        }
-                    }
+                    let orchestrators = resolve_operations_worker_orchestrators().await;
                     let interval_secs = std::env::var("AH_OPERATIONS_WORKER_INTERVAL_SECS")
                         .ok()
                         .and_then(|s| s.parse::<u64>().ok())
@@ -1146,4 +1133,43 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     drop(legacy_cleanup);
     drop(cleanup);
     result
+}
+
+#[cfg(unix)]
+async fn resolve_operations_worker_orchestrators()
+-> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
+    match tokio::task::spawn_blocking(resolve_operations_worker_orchestrators_blocking).await {
+        Ok(orchestrators) => orchestrators,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "M4: orchestrator resolution task failed; operations worker will start with no cloud adapters"
+            );
+            std::collections::BTreeMap::new()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn resolve_operations_worker_orchestrators_blocking()
+-> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
+    // Some adapters construct blocking clients during initialization. Resolve
+    // them off the async runtime so daemon startup cannot drop blocking runtime
+    // resources from a Tokio worker context.
+    let mut orchestrators = std::collections::BTreeMap::new();
+    for id in crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS {
+        match crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(id) {
+            Ok(orch) => {
+                orchestrators.insert((*id).to_string(), orch);
+            }
+            Err(err) => {
+                debug!(
+                    orchestrator = %id,
+                    reason = %err,
+                    "M4: orchestrator not configured; skipping in operations worker"
+                );
+            }
+        }
+    }
+    orchestrators
 }

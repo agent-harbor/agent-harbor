@@ -14,14 +14,14 @@ pub mod executor_epoch;
 pub mod executor_features;
 pub mod instance_leases;
 pub mod migrations;
-pub mod operations;
-pub mod shards;
 pub mod models;
+pub mod operations;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
 pub mod scheduled_tasks;
 pub mod schema;
+pub mod shards;
 pub mod tenant;
 pub mod vm_lifecycle;
 

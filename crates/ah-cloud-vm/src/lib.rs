@@ -400,9 +400,8 @@ pub trait CloudOrchestrator: VmOrchestrator {
                     // resources with empty tags; we must NOT adopt an arbitrary
                     // instance off such a listing — those adapters override this
                     // method, but the guard keeps the shared default safe.
-                    if let Some(existing) = found
-                        .into_iter()
-                        .find(|r| r.tags.get(LEASE_ID_KEY) == Some(lease_id))
+                    if let Some(existing) =
+                        found.into_iter().find(|r| r.tags.get(LEASE_ID_KEY) == Some(lease_id))
                     {
                         return Ok(existing.vm_id);
                     }

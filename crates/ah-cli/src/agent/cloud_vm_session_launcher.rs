@@ -212,14 +212,21 @@ impl CloudVmSessionLauncher {
         &self,
         operation_id: String,
     ) -> Result<IdentityTuple, CloudLaunchError> {
-        let shard_id =
-            shard_id_for(&self.identity.team_id, DEFAULT_SHARD_KIND, DEFAULT_PARTITION_ID);
+        let shard_id = shard_id_for(
+            &self.identity.team_id,
+            DEFAULT_SHARD_KIND,
+            DEFAULT_PARTITION_ID,
+        );
         let shards = ShardStore::new(&self.pool);
         shards
-            .ensure(DEFAULT_CELL_ID, &shard_id, &self.identity.team_id, DEFAULT_PARTITION_ID)
+            .ensure(
+                DEFAULT_CELL_ID,
+                &shard_id,
+                &self.identity.team_id,
+                DEFAULT_PARTITION_ID,
+            )
             .await?;
-        let epoch =
-            shards.current_epoch(DEFAULT_CELL_ID, &shard_id).await?.unwrap_or(0);
+        let epoch = shards.current_epoch(DEFAULT_CELL_ID, &shard_id).await?.unwrap_or(0);
         Ok(IdentityTuple::new(
             DEFAULT_CELL_ID,
             self.identity.team_id.clone(),
@@ -398,9 +405,7 @@ impl CloudVmSessionLauncher {
         };
         let ops = OperationsStore::new(&self.pool);
         ops.intend_lease_and_enqueue(&params, &op).await.map_err(|e| match e {
-            ah_local_db::OpError::Db(e) => {
-                CloudLaunchError::Lease(ah_local_db::LeaseError::Db(e))
-            }
+            ah_local_db::OpError::Db(e) => CloudLaunchError::Lease(ah_local_db::LeaseError::Db(e)),
             other => CloudLaunchError::Substrate(ah_vm::VmError::Other(other.to_string())),
         })?;
         info!(

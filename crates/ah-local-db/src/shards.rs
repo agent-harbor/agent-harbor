@@ -127,12 +127,7 @@ impl<'a> ServerNodeStore<'a> {
     }
 
     /// Register (or refresh) this replica's row. Idempotent on `node_id`.
-    pub async fn register(
-        &self,
-        node_id: &str,
-        version: &str,
-        endpoint: &str,
-    ) -> ShardResult<()> {
+    pub async fn register(&self, node_id: &str, version: &str, endpoint: &str) -> ShardResult<()> {
         let now = db_now(self.pool).await?;
         sqlx::query(
             r#"
@@ -557,11 +552,7 @@ mod tests {
         shards.ensure("c", &sid, "org", "0").await.unwrap();
         let e = shards.claim("c", &sid, "n1", 300).await.unwrap().epoch;
         assert!(shards.begin_split("c", &sid, "n1", e).await.unwrap());
-        let new = shards
-            .complete_split_cutover("c", &sid, "n1", e, 300)
-            .await
-            .unwrap()
-            .unwrap();
+        let new = shards.complete_split_cutover("c", &sid, "n1", e, 300).await.unwrap().unwrap();
         assert_eq!(new, e + 1);
         let shard = shards.get("c", &sid).await.unwrap().unwrap();
         assert_eq!(shard.split_state, Some(SplitState::CutOver));

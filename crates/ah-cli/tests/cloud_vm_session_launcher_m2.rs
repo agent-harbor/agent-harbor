@@ -509,8 +509,14 @@ async fn handler_path_drives_lease_creating_to_terminated() {
     );
     // I2: the durable tags reached the create call the worker issued.
     let at_create = mock.tags_at_create().expect("worker create recorded tags");
-    assert_eq!(at_create.get("ah-lease-id").map(String::as_str), Some(lease_id.as_str()));
-    assert_eq!(at_create.get("ah-owner").map(String::as_str), Some("deploy-test"));
+    assert_eq!(
+        at_create.get("ah-lease-id").map(String::as_str),
+        Some(lease_id.as_str())
+    );
+    assert_eq!(
+        at_create.get("ah-owner").map(String::as_str),
+        Some("deploy-test")
+    );
 
     // --- Step (3) in the handler: on_enrolled() after the presence
     //     registry reports the executor enrolled → lease `running`. ---
