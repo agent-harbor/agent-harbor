@@ -1616,7 +1616,7 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
     registry
-        .remove_account(&target.name)
+        .remove_account_by_name_and_agent(&target.name, &target.agent)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
     registry.save().await?;
@@ -1676,7 +1676,7 @@ async fn verify_account(
     if data.is_object() {
         account.status = AccountStatus::Active;
         account.last_used = Utc::now();
-        registry.remove_account(&account.name).await?;
+        registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
         registry.add_account(account.clone()).await?;
         registry.save().await?;
 
@@ -1797,7 +1797,9 @@ async fn reauth_account(
         updated.browser_profile = Some(browser_profile.to_string());
     }
 
-    registry.remove_account(&existing.name).await?;
+    registry
+        .remove_account_by_name_and_agent(&existing.name, &existing.agent)
+        .await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
 
@@ -1870,7 +1872,7 @@ async fn encrypt_account(
         let _ = tokio::fs::remove_file(&plain).await;
     }
 
-    registry.remove_account(&account.name).await?;
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
     registry.add_account(account.clone()).await?;
     registry.save().await?;
 
@@ -1916,7 +1918,7 @@ async fn decrypt_account(
         let _ = tokio::fs::remove_file(&enc).await;
     }
 
-    registry.remove_account(&account.name).await?;
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
     registry.add_account(account.clone()).await?;
     registry.save().await?;
 
@@ -2052,4 +2054,201 @@ fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, i
         account.name.as_str().green(),
         path.display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_credentials::{Account, AccountStatus, AgentSoftware};
+    use std::collections::HashMap;
+
+    fn test_credentials_config(temp_dir: &tempfile::TempDir) -> CredentialsConfig {
+        CredentialsConfig {
+            storage_path: Some(temp_dir.path().to_path_buf()),
+            default_accounts: HashMap::new(),
+            auto_verify: Default::default(),
+            usage_refresh: Default::default(),
+            crypto: Default::default(),
+            selection_strategy: Default::default(),
+            proxy_auto_switch: false,
+            base_config_dir: None,
+            ah_home_override: None,
+        }
+    }
+
+    async fn store_account(
+        config: &CredentialsConfig,
+        account: Account,
+        credentials: serde_json::Value,
+    ) -> Result<Account> {
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await?;
+        registry.add_account(account.clone()).await?;
+        registry.save().await?;
+        write_account_credentials(config, &account, &credentials, None, None).await?;
+        Ok(account)
+    }
+
+    #[tokio::test]
+    async fn remove_by_alias_deletes_exact_same_name_agent_account() -> Result<()> {
+        let log_path = ah_credentials::test_utils::setup_test_logging(
+            "credentials_remove_exact_same_name_agent",
+        );
+        let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
+        let config = test_credentials_config(&temp_dir);
+
+        let codex = store_account(
+            &config,
+            Account::new("work".to_string(), AgentSoftware::Codex),
+            serde_json::json!({"OPENAI_API_KEY": "codex-secret"}),
+        )
+        .await
+        .expect("store codex account");
+
+        let mut claude = Account::new("work".to_string(), AgentSoftware::Claude);
+        claude.add_alias("claude-work".to_string());
+        let claude = store_account(
+            &config,
+            claude,
+            serde_json::json!({"ANTHROPIC_API_KEY": "claude-secret"}),
+        )
+        .await
+        .expect("store claude account");
+
+        remove_account(&config, "claude-work", true)
+            .await
+            .expect("remove claude account by alias");
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("reload registry");
+        assert!(
+            registry
+                .find_account_by_name_and_agent("work", &AgentSoftware::Codex)
+                .await
+                .is_some(),
+            "removing the Claude alias must not unregister the same-name Codex account; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            registry
+                .find_account_by_name_and_agent("work", &AgentSoftware::Claude)
+                .await
+                .is_none(),
+            "the targeted Claude account should be removed; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+
+        let codex_path = credential_file_path(&config, &codex.name, &codex.agent, false)?;
+        let claude_path = credential_file_path(&config, &claude.name, &claude.agent, false)?;
+        assert!(
+            codex_path.exists(),
+            "same-name Codex credential file must remain; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            !claude_path.exists(),
+            "targeted Claude credential file should be removed; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_by_alias_updates_exact_same_name_agent_account() -> Result<()> {
+        let log_path = ah_credentials::test_utils::setup_test_logging(
+            "credentials_verify_exact_same_name_agent",
+        );
+        let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
+        let config = test_credentials_config(&temp_dir);
+
+        let codex = store_account(
+            &config,
+            Account::new("work".to_string(), AgentSoftware::Codex),
+            serde_json::json!({"OPENAI_API_KEY": "codex-secret"}),
+        )
+        .await
+        .expect("store codex account");
+
+        let mut claude = Account::new("work".to_string(), AgentSoftware::Claude);
+        claude.status = AccountStatus::Inactive;
+        claude.add_alias("claude-work".to_string());
+        let claude = store_account(
+            &config,
+            claude,
+            serde_json::json!({"ANTHROPIC_API_KEY": "claude-secret"}),
+        )
+        .await
+        .expect("store claude account");
+
+        verify_account(
+            &config,
+            "claude-work",
+            None,
+            ReauthMethod::Native,
+            "default",
+            0,
+            false,
+        )
+        .await
+        .expect("verify claude account by alias");
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("reload registry");
+        let accounts = registry.all_accounts().await;
+        let codex_count = accounts
+            .iter()
+            .filter(|account| account.name == "work" && account.agent == AgentSoftware::Codex)
+            .count();
+        let claude_count = accounts
+            .iter()
+            .filter(|account| account.name == "work" && account.agent == AgentSoftware::Claude)
+            .count();
+        assert_eq!(
+            codex_count,
+            1,
+            "verifying the Claude alias must not unregister the same-name Codex account; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert_eq!(
+            claude_count,
+            1,
+            "the targeted Claude account should remain exactly once; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert_eq!(
+            registry
+                .find_account_by_name_and_agent("work", &AgentSoftware::Claude)
+                .await
+                .expect("claude account should exist")
+                .status,
+            AccountStatus::Active,
+            "the targeted Claude account should be marked active; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+
+        let codex_path = credential_file_path(&config, &codex.name, &codex.agent, false)?;
+        let claude_path = credential_file_path(&config, &claude.name, &claude.agent, false)?;
+        assert!(
+            codex_path.exists(),
+            "same-name Codex credential file must remain; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            claude_path.exists(),
+            "targeted Claude credential file should remain; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+
+        Ok(())
+    }
 }

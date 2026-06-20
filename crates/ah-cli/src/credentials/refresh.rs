@@ -191,7 +191,7 @@ pub async fn run_refresh(
         AccountStatus::Active
     };
     updated.last_used = Utc::now();
-    registry.remove_account(&account.name).await?;
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
 
