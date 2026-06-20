@@ -35,7 +35,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
 
-use super::common::{RelayParseError, parsed_into_raw_email};
+use super::common::{RelayParseError, parsed_into_raw_email, validate_header_value};
 use crate::adapters::email::client::RawEmail;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -112,6 +112,9 @@ pub fn parse_sendgrid_form(parts: &HashMap<String, String>) -> Result<RawEmail, 
             "missing `email` raw MIME and missing `from`/`to` fallback fields".to_string(),
         ));
     }
+    validate_header_value("from", from)?;
+    validate_header_value("to", to)?;
+    validate_header_value("subject", subject)?;
     let headers = parts.get("headers").map(|s| s.as_str()).unwrap_or("");
     let raw = format!("{headers}From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{text}\r\n");
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
@@ -177,6 +180,45 @@ mod tests_unit {
     #[test]
     fn sendgrid_parse_rejects_when_no_email_no_fields() {
         let parts = HashMap::new();
+        assert!(parse_sendgrid_form(&parts).is_err());
+    }
+
+    /// Header-injection regression: a malicious sender supplying a
+    /// `subject` that contains `\r\nBcc: attacker@evil` must NOT
+    /// produce a MIME blob carrying the injected `Bcc:` header.
+    #[test]
+    fn sendgrid_parse_rejects_subject_header_injection() {
+        let mut parts = HashMap::new();
+        parts.insert("from".to_string(), "alice@x.com".to_string());
+        parts.insert("to".to_string(), "bot@y.com".to_string());
+        parts.insert(
+            "subject".to_string(),
+            "hi\r\nBcc: attacker@evil.com".to_string(),
+        );
+        parts.insert("text".to_string(), "body".to_string());
+        let err = parse_sendgrid_form(&parts).expect_err("must reject CRLF in subject");
+        match err {
+            RelayParseError::MalformedPayload(msg) => {
+                assert!(
+                    msg.contains("subject"),
+                    "error should name the offending field: {msg}"
+                );
+            }
+            other => panic!("expected MalformedPayload, got {other:?}"),
+        }
+    }
+
+    /// Header-injection regression for the `from` field.
+    #[test]
+    fn sendgrid_parse_rejects_from_header_injection() {
+        let mut parts = HashMap::new();
+        parts.insert(
+            "from".to_string(),
+            "alice@x.com\r\nReply-To: attacker@evil.com".to_string(),
+        );
+        parts.insert("to".to_string(), "bot@y.com".to_string());
+        parts.insert("subject".to_string(), "hi".to_string());
+        parts.insert("text".to_string(), "body".to_string());
         assert!(parse_sendgrid_form(&parts).is_err());
     }
 }

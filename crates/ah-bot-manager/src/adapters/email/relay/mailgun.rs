@@ -21,7 +21,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
 
-use super::common::{RelayParseError, parsed_into_raw_email};
+use super::common::{RelayParseError, parsed_into_raw_email, validate_header_value};
 use crate::adapters::email::client::RawEmail;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -108,6 +108,10 @@ pub fn parse_mailgun_form(parts: &HashMap<String, String>) -> Result<RawEmail, R
             "missing `body-mime` and missing From/To fallback fields".to_string(),
         ));
     }
+    validate_header_value("From", from)?;
+    validate_header_value("To", to)?;
+    validate_header_value("Subject", subject)?;
+    validate_header_value("Message-Id", message_id)?;
     let msg_id_header = if message_id.is_empty() {
         String::new()
     } else {
@@ -181,5 +185,36 @@ mod tests_unit {
         let s = std::str::from_utf8(&raw.raw).unwrap();
         assert!(s.contains("From: alice@x.com"));
         assert!(s.contains("the body"));
+    }
+
+    /// Header-injection regression: a malicious sender supplying a
+    /// `subject` containing `\r\nBcc: ...` must NOT result in a MIME
+    /// blob carrying the injected `Bcc:` header.
+    #[test]
+    fn mailgun_parse_rejects_subject_header_injection() {
+        let mut parts = HashMap::new();
+        parts.insert("From".to_string(), "alice@x.com".to_string());
+        parts.insert("To".to_string(), "bot@y.com".to_string());
+        parts.insert(
+            "subject".to_string(),
+            "hi\r\nBcc: attacker@evil.com".to_string(),
+        );
+        parts.insert("body-plain".to_string(), "the body".to_string());
+        assert!(parse_mailgun_form(&parts).is_err());
+    }
+
+    /// Header-injection regression for the `Message-Id` field.
+    #[test]
+    fn mailgun_parse_rejects_message_id_header_injection() {
+        let mut parts = HashMap::new();
+        parts.insert("From".to_string(), "alice@x.com".to_string());
+        parts.insert("To".to_string(), "bot@y.com".to_string());
+        parts.insert("subject".to_string(), "hi".to_string());
+        parts.insert(
+            "Message-Id".to_string(),
+            "abc\r\nReply-To: attacker@evil.com".to_string(),
+        );
+        parts.insert("body-plain".to_string(), "body".to_string());
+        assert!(parse_mailgun_form(&parts).is_err());
     }
 }

@@ -7,9 +7,9 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use std::fs::File;
-use std::path::Path;
-use tar::{Archive, Builder};
-use tracing::{debug, info};
+use std::path::{Component, Path};
+use tar::{Archive, Builder, EntryType};
+use tracing::{debug, info, warn};
 
 /// Export a directory to a compressed tar.gz archive
 ///
@@ -90,9 +90,75 @@ pub async fn import_directory(archive_path: &Path, dest_dir: &Path) -> AgentResu
         let decoder = GzDecoder::new(file);
         let mut archive = Archive::new(decoder);
 
-        archive.unpack(&dest_dir).map_err(|e| {
-            AgentError::SessionImportFailed(format!("Failed to extract archive: {}", e))
+        // Per-entry containment + symlink/hardlink rejection (tar/zip-slip).
+        //
+        // `Archive::unpack` will happily create symlinks pointing
+        // outside `dest_dir`; a follow-up regular-file entry inside the
+        // archive can then write through that symlink and clobber host
+        // files (e.g. `~/.ssh/authorized_keys`). Session archives have
+        // no legitimate need for symlinks or hardlinks, so we reject
+        // those entry types outright and also enforce that every
+        // regular-file path resolves under `dest_dir` with no parent
+        // traversal or absolute prefix.
+        archive.set_overwrite(true);
+        archive.set_preserve_permissions(false);
+        let entries = archive.entries().map_err(|e| {
+            AgentError::SessionImportFailed(format!("Failed to read archive entries: {}", e))
         })?;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| {
+                AgentError::SessionImportFailed(format!("Failed to read entry: {}", e))
+            })?;
+
+            // Reject symlinks/hardlinks before any FS side effect: even
+            // if the link target *looks* safe, link-then-write is the
+            // canonical tar-slip vector.
+            let entry_type = entry.header().entry_type();
+            if matches!(
+                entry_type,
+                EntryType::Symlink | EntryType::Link | EntryType::Fifo | EntryType::Block
+                    | EntryType::Char
+            ) {
+                let raw_path = entry.path().ok();
+                warn!(
+                    "Refusing to extract non-regular tar entry (type={:?}, path={:?})",
+                    entry_type, raw_path
+                );
+                return Err(AgentError::SessionImportFailed(format!(
+                    "archive contains a non-regular entry of type {:?} which is not allowed in session archives",
+                    entry_type
+                )));
+            }
+
+            let raw_path = entry.path().map_err(|e| {
+                AgentError::SessionImportFailed(format!("Failed to read entry path: {}", e))
+            })?;
+            // Forbid absolute paths, drive prefixes, and any `..`
+            // component. `tar`'s own `unpack_in` does some of this but
+            // we are explicit so future crate-level changes can't
+            // silently weaken the contract.
+            for comp in raw_path.components() {
+                match comp {
+                    Component::Normal(_) | Component::CurDir => {}
+                    Component::ParentDir
+                    | Component::RootDir
+                    | Component::Prefix(_) => {
+                        return Err(AgentError::SessionImportFailed(format!(
+                            "archive entry escapes destination: {:?}",
+                            raw_path
+                        )));
+                    }
+                }
+            }
+
+            // `unpack_in` performs its own containment check and refuses
+            // to follow attacker-planted symlinks already present at the
+            // destination — together with the component check above
+            // this is the belt-and-braces zip-slip defense.
+            entry.unpack_in(&dest_dir).map_err(|e| {
+                AgentError::SessionImportFailed(format!("Failed to extract entry: {}", e))
+            })?;
+        }
 
         debug!("Session import completed successfully");
         Ok(())
@@ -139,5 +205,118 @@ mod tests {
 
         let content1 = fs::read_to_string(dest_dir.join("file1.txt")).unwrap();
         assert_eq!(content1, "content1");
+    }
+
+    /// Zip-slip regression: an archive whose entry path contains `..`
+    /// must be refused. Prior to the fix `Archive::unpack` would happily
+    /// write the entry to a path resolving outside `dest_dir`,
+    /// clobbering an arbitrary host file.
+    ///
+    /// `tar::Builder::append` validates paths at build time and refuses
+    /// `..`, so this test patches the malicious path directly into the
+    /// raw 512-byte header after a legitimate `set_path` — exactly the
+    /// shape a malicious archive crafted with the `tar(1)` CLI or a
+    /// non-Rust tarball would have on the wire.
+    #[tokio::test]
+    async fn import_rejects_parent_traversal_entry() {
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        use tar::Header;
+
+        let temp = TempDir::new().unwrap();
+        let archive_path = temp.path().join("evil.tar.gz");
+        let outside_marker = temp.path().join("MARKER_OUTSIDE_DEST.txt");
+
+        // Build the archive bytes by hand, then gzip them. tar headers
+        // are fixed 512-byte records; the `name` field at offset 0 is a
+        // 100-byte zero-terminated string.
+        let mut header = Header::new_ustar();
+        header.set_path("placeholder").unwrap();
+        let payload = b"pwned" as &[u8];
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        // Overwrite the name field with a parent-traversal path. The
+        // `..` component is the canonical zip-slip vector.
+        let malicious_name = b"../MARKER_OUTSIDE_DEST.txt";
+        let bytes = header.as_mut_bytes();
+        for b in bytes[..100].iter_mut() {
+            *b = 0;
+        }
+        bytes[..malicious_name.len()].copy_from_slice(malicious_name);
+        header.set_cksum();
+
+        let f = File::create(&archive_path).unwrap();
+        let mut encoder = GzEncoder::new(f, flate2::Compression::default());
+        encoder.write_all(header.as_bytes()).unwrap();
+        encoder.write_all(payload).unwrap();
+        let pad_len = (512 - (payload.len() % 512)) % 512;
+        if pad_len > 0 {
+            encoder.write_all(&vec![0u8; pad_len]).unwrap();
+        }
+        // Two zero-filled 512-byte blocks terminate the archive.
+        encoder.write_all(&[0u8; 1024]).unwrap();
+        encoder.finish().unwrap();
+
+        let dest_dir = temp.path().join("dest");
+        let result = import_directory(&archive_path, &dest_dir).await;
+        assert!(
+            result.is_err(),
+            "import_directory must refuse parent-traversal entry"
+        );
+        assert!(
+            !outside_marker.exists(),
+            "zip-slip wrote {:?} outside dest_dir",
+            outside_marker
+        );
+    }
+
+    /// Zip-slip-via-symlink regression: an archive that contains a
+    /// symlink pointing outside `dest_dir` (followed by a file written
+    /// through that symlink) must be refused at the symlink entry.
+    #[tokio::test]
+    async fn import_rejects_symlink_entry() {
+        use flate2::write::GzEncoder;
+        use tar::{Builder, Header};
+
+        let temp = TempDir::new().unwrap();
+        let archive_path = temp.path().join("evil_link.tar.gz");
+        let outside_marker = temp.path().join("VICTIM_FILE.txt");
+
+        let f = File::create(&archive_path).unwrap();
+        let encoder = GzEncoder::new(f, flate2::Compression::default());
+        {
+            let mut tar = Builder::new(encoder);
+            // Step 1: a symlink named `escape` pointing to the parent
+            // directory (well outside dest_dir on extraction).
+            let mut link = Header::new_gnu();
+            link.set_path("escape").unwrap();
+            link.set_size(0);
+            link.set_entry_type(EntryType::Symlink);
+            link.set_link_name(outside_marker.parent().unwrap()).unwrap();
+            link.set_mode(0o777);
+            link.set_cksum();
+            tar.append(&link, &b""[..]).unwrap();
+            // Step 2: a regular file targeted *through* the symlink.
+            let mut header = Header::new_gnu();
+            header.set_path("escape/VICTIM_FILE.txt").unwrap();
+            let payload = b"pwned" as &[u8];
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append(&header, payload).unwrap();
+            tar.finish().unwrap();
+        }
+
+        let dest_dir = temp.path().join("dest_sym");
+        let result = import_directory(&archive_path, &dest_dir).await;
+        assert!(
+            result.is_err(),
+            "import_directory must refuse symlink entry"
+        );
+        assert!(
+            !outside_marker.exists(),
+            "symlink-zip-slip wrote {:?} outside dest_dir",
+            outside_marker
+        );
     }
 }

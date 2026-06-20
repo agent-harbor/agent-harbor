@@ -17,7 +17,7 @@
 
 use base64::Engine;
 
-use super::common::{RelayParseError, parsed_into_raw_email};
+use super::common::{RelayParseError, parsed_into_raw_email, validate_header_value};
 use crate::adapters::email::client::RawEmail;
 
 /// Auth verifier for Postmark Inbound webhooks.
@@ -87,6 +87,10 @@ pub fn parse_postmark_json(value: &serde_json::Value) -> Result<RawEmail, RelayP
             "missing `RawEmail` and missing From/To fallback fields".to_string(),
         ));
     }
+    validate_header_value("From", from)?;
+    validate_header_value("To", to)?;
+    validate_header_value("Subject", subject)?;
+    validate_header_value("MessageID", message_id)?;
     let msg_id_header = if message_id.is_empty() {
         String::new()
     } else {
@@ -146,6 +150,41 @@ mod tests_unit {
     #[test]
     fn postmark_parse_rejects_missing_fields() {
         let payload = serde_json::json!({});
+        assert!(parse_postmark_json(&payload).is_err());
+    }
+
+    /// Header-injection regression: a malicious sender supplying a
+    /// `Subject` containing `\r\nBcc: ...` (encoded as JSON-escaped
+    /// CRLF) must NOT produce a MIME blob carrying the injected `Bcc:`
+    /// header. The original email sender is unauthenticated, so this
+    /// is exploitable via any inbound message routed through Postmark.
+    #[test]
+    fn postmark_parse_rejects_subject_header_injection() {
+        let payload = serde_json::json!({
+            "From": "alice@x.com",
+            "To": "bot@y.com",
+            "Subject": "hi\r\nBcc: attacker@evil.com",
+            "TextBody": "body",
+        });
+        let err = parse_postmark_json(&payload).expect_err("must reject CRLF in subject");
+        match err {
+            RelayParseError::MalformedPayload(msg) => {
+                assert!(msg.contains("Subject"));
+            }
+            other => panic!("expected MalformedPayload, got {other:?}"),
+        }
+    }
+
+    /// Header-injection regression for the `MessageID` field.
+    #[test]
+    fn postmark_parse_rejects_message_id_header_injection() {
+        let payload = serde_json::json!({
+            "From": "alice@x.com",
+            "To": "bot@y.com",
+            "Subject": "hi",
+            "MessageID": "abc\r\nReply-To: attacker@evil.com",
+            "TextBody": "body",
+        });
         assert!(parse_postmark_json(&payload).is_err());
     }
 }
