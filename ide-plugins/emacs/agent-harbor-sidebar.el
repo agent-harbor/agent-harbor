@@ -58,6 +58,10 @@
 (defvar agent-harbor-sidebar--tasks nil)
 (defvar agent-harbor-sidebar--task-sessions (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--task-branches (make-hash-table :test #'equal))
+(defvar agent-harbor-sidebar--all-branches nil
+  "Cached full daemon branch list (every branch, not just the focused task's).
+Used to normalize a cross-task `agentfs://branches/<name>/...' preview URI to
+its canonical `agentfs://<id>/...' form without a render-time REST call.")
 (defvar agent-harbor-sidebar--full-sessions (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-events (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-history-counts (make-hash-table :test #'equal))
@@ -345,6 +349,17 @@ to the first line to keep the buffer write well-formed."
                for session = (gethash session-id agent-harbor-sidebar--full-sessions)
                for branch = (and session (agent-harbor-sidebar--branch-id session))
                when branch return branch)
+      ;; Non-focused tasks skip the per-task `/branches' fetch (their
+      ;; `--task-branches' stays empty), so fall back to the shared full
+      ;; branch list, matching a branch to one of the task's session ids.
+      ;; This lets a cross-task preview card resolve the foreign task's
+      ;; branch id without paying for that task's branch fan-out.
+      (let ((session-ids (agent-harbor-sidebar--session-ids-for-task task-id)))
+        (cl-loop for branch in agent-harbor-sidebar--all-branches
+                 for sid = (or (agent-harbor-models--alist-get "sessionId" branch)
+                               (agent-harbor-models--alist-get "session_id" branch))
+                 when (and sid (member sid session-ids))
+                 return (agent-harbor-sidebar--branch-metadata-id branch)))
       (agent-harbor-sidebar--workspace-branch-id-for-task task-id)))
 
 (defun agent-harbor-sidebar--task-id-for-session (session-id)
@@ -382,10 +397,43 @@ to the first line to keep the buffer write well-formed."
           (branchRef . ,(url-unhex-string branch-ref))
           (path . ,(mapconcat #'url-unhex-string path-parts "/")))))))
 
+(defun agent-harbor-sidebar--cached-branch-for-id-or-name (branch-ref)
+  "Return the cached branch metadata matching BRANCH-REF id or name.
+Resolves against `agent-harbor-sidebar--all-branches' (populated by refresh) so
+this can run during render without a REST round-trip."
+  (cl-find-if
+   (lambda (branch)
+     (or (equal (agent-harbor-sidebar--get "id" branch) branch-ref)
+         (equal (agent-harbor-sidebar--branch-name branch) branch-ref)))
+   agent-harbor-sidebar--all-branches))
+
+(defun agent-harbor-sidebar--normalize-agentfs-uri (uri)
+  "Rewrite an agentfs branch-name URI to its canonical branch-id form.
+A timeline card's text may reference a branch by NAME
+\(agentfs://branches/<name>/...), e.g. a cross-task preview of another task's
+branch.  Previews are keyed by branch id, so resolve <name> to its id via the
+cached branch list and rebuild the URI.  Returns URI unchanged when the branch
+is already an id or cannot be resolved yet."
+  (let ((parsed (agent-harbor-sidebar--agentfs-preview uri)))
+    (if (not parsed)
+        uri
+      (let* ((branch-ref (alist-get 'branchRef parsed))
+             (path (alist-get 'path parsed))
+             (branch (and branch-ref
+                          (agent-harbor-sidebar--cached-branch-for-id-or-name branch-ref)))
+             (branch-id (and branch (agent-harbor-sidebar--get "id" branch))))
+        (if (and branch-id path (not (equal branch-id branch-ref)))
+            (concat "agentfs://"
+                    (url-hexify-string branch-id)
+                    "/"
+                    (mapconcat #'url-hexify-string (split-string path "/" t) "/"))
+          uri)))))
+
 (defun agent-harbor-sidebar--preview-uri-for-card (card branch-id)
   "Return an agentfs preview URI for CARD in BRANCH-ID."
-  (or (agent-harbor-sidebar--agentfs-uri-from-text
-       (or (agent-harbor-sidebar--get "text" card) ""))
+  (or (when-let ((uri (agent-harbor-sidebar--agentfs-uri-from-text
+                       (or (agent-harbor-sidebar--get "text" card) ""))))
+        (agent-harbor-sidebar--normalize-agentfs-uri uri))
       (when (and (equal (agent-harbor-sidebar--get "type" card) "edited")
                  branch-id
                  (agent-harbor-sidebar--get "filePath" card))
@@ -686,6 +734,10 @@ state once the requests resolve during `accept-process-output'."
        (agent-harbor-sidebar--api-url "/branches")
        (lambda (json)
          (let ((branches (or (agent-harbor-sidebar--get "branches" json) nil)))
+           ;; The /branches GET already returns every branch; cache the full
+           ;; list so cross-task preview URIs (which reference another task's
+           ;; branch) can be normalized name -> id without a render-time fetch.
+           (setq agent-harbor-sidebar--all-branches branches)
            (puthash task-id
                     (cl-remove-if-not
                      (lambda (branch)
@@ -724,6 +776,45 @@ task records."
      (lambda (json)
        (let ((sessions (or (agent-harbor-sidebar--get "sessions" json) nil)))
          (agent-harbor-sidebar--deep-refresh-sessions task-id sessions))))))
+
+(defun agent-harbor-sidebar--preview-refresh-task (task-id)
+  "Asynchronously load just enough of non-focused TASK-ID for cross-task previews.
+
+A focused task can preview another task's branch through the agentfs scheme
+\(see `agent-harbor-cross-task-files').  `agent-harbor-sidebar--timeline-cards'
+surfaces such a foreign task's preview-bearing cards (an `edited' card resolves
+to `agentfs://<branch-id>/<path>') into the focused timeline, but only once that
+task's session ids and per-session history have been pulled into the local
+store.  The focused-only `agent-harbor-sidebar--deep-refresh-task' never touches
+non-focused rows, so without this pass the cross-task preview card never
+materialises.
+
+This is deliberately a trimmed deep-refresh: one `/sessions' summary GET plus a
+single history GET per session, and nothing else.  It omits the per-task
+`/branches', diff, feedback, and SSE fan-out (branch ids resolve from the shared
+`agent-harbor-sidebar--all-branches' cache instead), so the cost stays at the
+order of one round-trip per non-focused session rather than the 5-7 the focused
+deep-refresh pays."
+  (when task-id
+    (agent-harbor-sidebar--async-get
+     (agent-harbor-sidebar--api-url "/tasks/" (url-hexify-string task-id) "/sessions")
+     (lambda (json)
+       (let ((sessions (or (agent-harbor-sidebar--get "sessions" json) nil)))
+         (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+         (dolist (session sessions)
+           (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+             (agent-harbor-sidebar--async-get
+              (agent-harbor-sidebar--api-url
+               "/sessions/" (url-hexify-string session-id)
+               "/events/history?limit=200")
+              (lambda (history)
+                (puthash session-id
+                         (or (agent-harbor-sidebar--get "total_count" history) 0)
+                         agent-harbor-sidebar--session-history-counts)
+                (puthash session-id t agent-harbor-sidebar--history-loaded)
+                (agent-harbor-sidebar--merge-events
+                 session-id
+                 (agent-harbor-sidebar--history-events history)))))))))))
 
 (defun agent-harbor-sidebar-refresh ()
   "Refresh Agent Harbor sidebar model from the daemon asynchronously.
@@ -810,7 +901,16 @@ never visits."
          (when (and agent-harbor-sidebar--selected-task-id
                     (not (equal agent-harbor-sidebar--selected-task-id primed-focus)))
            (agent-harbor-sidebar--deep-refresh-task
-            agent-harbor-sidebar--selected-task-id)))))
+            agent-harbor-sidebar--selected-task-id))
+         ;; Lightly load non-focused tasks so their cross-task preview cards
+         ;; (another task's branch referenced via the agentfs scheme) can
+         ;; surface in the focused timeline.  This is a trimmed pass (sessions
+         ;; + history only) — see `agent-harbor-sidebar--preview-refresh-task'.
+         (dolist (task agent-harbor-sidebar--tasks)
+           (let ((tid (agent-harbor-sidebar--task-id task)))
+             (when (and tid
+                        (not (equal tid agent-harbor-sidebar--selected-task-id)))
+               (agent-harbor-sidebar--preview-refresh-task tid)))))))
     (agent-harbor-sidebar--async-get
      (agent-harbor-sidebar--api-url "/sessions?perPage=100")
      (lambda (json)
@@ -1241,9 +1341,26 @@ when disconnected it surfaces the retry/backoff cadence."
         (kill-local-variable 'header-line-format)))))
 
 (defun agent-harbor-sidebar--open-normal-file (file root)
-  "Open FILE normally with `default-directory' rooted at ROOT."
+  "Open FILE normally with `default-directory' rooted at ROOT.
+
+A cross-task switch/new-frame open can run right after the read-only
+preview warmup left a buffer visiting FILE.  A plain `find-file-noselect'
+would then notice the warmup buffer's visited-modtime no longer matches
+the on-disk file (the intervening reroot can rewrite the workspace file)
+and pop the interactive \"changed on disk.  Reread?\" `yes-or-no-p',
+which deadlocks a batch Emacs on stdin.  Reuse the existing buffer and
+reload it from disk non-interactively instead, so the writable open is
+deterministic in both interactive and batch contexts."
   (let* ((default-directory (file-name-as-directory root))
-         (buffer (find-file-noselect file)))
+         (existing (find-buffer-visiting file))
+         (buffer (or existing (find-file-noselect file t))))
+    (when existing
+      (with-current-buffer existing
+        (let ((inhibit-read-only t))
+          ;; ignore-auto + noconfirm + preserve-modes: re-read the current
+          ;; on-disk bytes without prompting and without losing the buffer's
+          ;; major mode.
+          (revert-buffer t t t))))
     (with-current-buffer buffer
       (setq-local default-directory (file-name-as-directory root)))
     (agent-harbor-sidebar--clear-preview-buffer-state buffer)
