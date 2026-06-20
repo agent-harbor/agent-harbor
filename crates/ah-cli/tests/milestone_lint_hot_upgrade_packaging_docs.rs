@@ -793,6 +793,9 @@ fn stateless_or_out_of_scope_reason(component: &str, _source: &str) -> Option<&'
         "pjdfstest" => {
             "POSIX conformance test helper is not shipped as an Agent Harbor runtime payload"
         }
+        "ah-m5-failover-check" => {
+            "Durable-HA M5 failover system-test harness; built only so the `nixos_test_sharded_two_replicas_failover` VM test can drive the real M5 stores. It is exposed as a top-level Nix package for that test machine and is never bundled into any nFPM/Homebrew/Electron/Windows/Portable/Docker runtime payload"
+        }
         "writetext" => {
             "Nix text-file builder helper; generated service config is not an executable payload"
         }
@@ -892,6 +895,15 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         "appimage" => ComponentRequirement {
             canonical: "Portable tarball and AppImage",
             aliases: &["portable tarball", "appimage"],
+        },
+        // Appium ships as a desktop-automation dependency: the nFPM payload
+        // stages it under `.../pkg/${VERSION}/{bin,lib}/appium/` and the
+        // portable completeness check expects the `appium` binary. Both map to
+        // the existing `Desktop automation tools (`sway`, Appium, OCR)` stance
+        // row in Packaging.md.
+        "appium" | "/usr/lib/agent-harbor/pkg/${version}/lib/appium/" => ComponentRequirement {
+            canonical: "Desktop automation tools (`sway`, Appium, OCR)",
+            aliases: &["appium", "desktop automation tools"],
         },
         "packaging/nfpm/scripts/postinstall.sh"
         | "packaging/nfpm/scripts/preremove.sh"
