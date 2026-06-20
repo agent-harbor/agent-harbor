@@ -517,10 +517,33 @@ local function parse_agentfs_uri(uri)
   }
 end
 
+-- Rewrite an `agentfs://branches/<name>/...` URI embedded in card text to its
+-- canonical `agentfs://<branch-id>/...` form. Cross-task previews are keyed by
+-- branch id, so a card that references another task's branch by NAME must be
+-- normalized against the shared `state.branches` cache. Returns the URI
+-- unchanged when it is already an id or the branch cannot be resolved yet.
+local function normalize_agentfs_uri(uri)
+  local parsed = parse_agentfs_uri(uri)
+  if not parsed then
+    return uri
+  end
+  local ref = parsed.branchRef
+  for _, branch in ipairs(state.branches or {}) do
+    if branch_metadata_id(branch) == ref or branch_name(branch) == ref then
+      local id = branch_metadata_id(branch)
+      if id and id ~= ref and parsed.path and parsed.path ~= "" then
+        return "agentfs://" .. path_escape_local(id) .. "/" .. encode_path_segments(parsed.path)
+      end
+      return uri
+    end
+  end
+  return uri
+end
+
 function M.preview_uri_for_card(card, session)
   local explicit = agentfs_uri_from_text(card and card.text)
   if explicit then
-    return explicit
+    return normalize_agentfs_uri(explicit)
   end
   local branch = branch_id(session)
   if card and card.type == "edited" and branch and card.filePath then
@@ -724,6 +747,43 @@ local function deep_refresh_task(id)
   end)
 end
 
+-- Load just enough of a non-focused task for cross-task previews: one
+-- `/sessions` summary GET plus a single history GET per session, and nothing
+-- else. `timeline_cards()` surfaces a foreign task's preview-bearing cards (an
+-- `edited` card resolves to `agentfs://<branch-id>/<path>`) into the focused
+-- timeline, but only once that task's session ids and history are in the local
+-- store. The focused-only `deep_refresh_task` never touches non-focused rows,
+-- so without this trimmed pass the cross-task preview card never materialises.
+-- Branch ids resolve from the shared `state.branches` cache, so this omits the
+-- per-task diff / feedback / SSE fan-out the focused deep-refresh pays.
+local function preview_refresh_task(id)
+  if not id then
+    return
+  end
+  async_get(api_url("/tasks/", rest.path_escape(id), "/sessions"), function(json)
+    local sessions = (type(json) == "table" and get(json, "sessions")) or {}
+    state.task_sessions[id] = sessions
+    for _, session in ipairs(sessions) do
+      local sid = session_id(session)
+      if sid then
+        async_get(
+          api_url(
+            "/sessions/",
+            rest.path_escape(sid),
+            "/events/history?limit=",
+            tostring(config.get().panel.history_limit)
+          ),
+          function(history)
+            state.session_history_counts[sid] = get(history, "total_count") or 0
+            state.history_loaded[sid] = true
+            merge_events(sid, history_events(history))
+          end
+        )
+      end
+    end
+  end)
+end
+
 function M.refresh()
   -- Daemon discovery is a fast local PID-file handshake; keep it synchronous so
   -- the connected/disconnected gate is decided before any REST work is issued.
@@ -795,6 +855,15 @@ function M.refresh()
     -- the deep-refresh for the new focus.
     if state.selected_task_id and state.selected_task_id ~= primed_focus then
       deep_refresh_task(state.selected_task_id)
+    end
+    -- Lightly load non-focused tasks so their cross-task preview cards (another
+    -- task's branch referenced via the agentfs scheme) can surface in the
+    -- focused timeline. Trimmed pass (sessions + history only).
+    for _, task in ipairs(state.tasks) do
+      local tid = task_id(task)
+      if tid and tid ~= state.selected_task_id then
+        preview_refresh_task(tid)
+      end
     end
   end)
 
