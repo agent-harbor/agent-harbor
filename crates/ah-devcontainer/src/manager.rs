@@ -21,7 +21,7 @@
 //! if the manager is dropped during a panic or unexpected process exit.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ah_container_runtime::docker::DockerContainerManager;
 use ah_container_runtime::lifecycle::{ContainerConfig, ContainerLifecycle, HealthCheck};
@@ -32,13 +32,46 @@ use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 use crate::config::{CommandSpec, DevcontainerConfig, MountEntry};
-use crate::diagnostics::command_summary_for_diagnostics;
+use crate::diagnostics::{
+    command_summary_for_diagnostics, is_sensitive_env_value, is_valid_env_name,
+};
 
 /// Default port for the Agent Harbor REST access point inside containers.
 ///
 /// This port is always forwarded from the container to the host so the
 /// orchestrator can reach the agent's REST API.
 const DEFAULT_ACCESS_POINT_PORT: u16 = 9080;
+
+/// Container path where the managed workspace is mounted.
+const WORKSPACE_CONTAINER_PATH: &str = "/workspace";
+
+/// Host interface used for devcontainer port publishing.
+///
+/// The in-container access point can bind broadly inside the container, but
+/// host-side publication must stay loopback-only unless a future API adds an
+/// explicit remote exposure mode with authentication.
+const LOCALHOST_BIND_IP: &str = "127.0.0.1";
+
+/// How the host workspace is exposed inside the devcontainer.
+///
+/// The safe default is [`WorkspaceMountMode::ReadOnly`]. Direct host
+/// write-through is available only through [`WorkspaceMountMode::InPlace`] and
+/// is rejected on non-Linux hosts because Linux build outputs from the
+/// container can corrupt macOS or Windows worktrees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkspaceMountMode {
+    /// Mount the host workspace read-only at `/workspace`.
+    #[default]
+    ReadOnly,
+    /// Mount the host workspace read-write at `/workspace`.
+    InPlace,
+}
+
+impl WorkspaceMountMode {
+    fn validate_for_host(self) -> Result<()> {
+        validate_workspace_mount_mode_for_current_platform(self)
+    }
+}
 
 /// Output captured from a command executed inside the devcontainer.
 #[derive(Debug, Clone)]
@@ -94,6 +127,9 @@ pub struct DevcontainerManager {
     /// Host path to the workspace that will be mounted into the container.
     workspace_path: PathBuf,
 
+    /// Workspace mount policy.
+    workspace_mount_mode: WorkspaceMountMode,
+
     /// Port on the host where the REST access point is exposed.
     ///
     /// This port is always published even if not listed in `forwardPorts`.
@@ -105,6 +141,7 @@ impl std::fmt::Debug for DevcontainerManager {
         f.debug_struct("DevcontainerManager")
             .field("container_id", &self.container_id)
             .field("workspace_path", &self.workspace_path)
+            .field("workspace_mount_mode", &self.workspace_mount_mode)
             .field("access_point_port", &self.access_point_port)
             .finish()
     }
@@ -115,7 +152,9 @@ impl DevcontainerManager {
     ///
     /// Auto-detects the container runtime (Docker or Podman) on the host.
     /// The `workspace_path` is the host directory that will be bind-mounted
-    /// into the container at `/workspace`.
+    /// read-only into the container at `/workspace`. Use
+    /// [`with_workspace_mount_mode`](Self::with_workspace_mount_mode) to opt
+    /// into in-place read-write workspace mounts on Linux hosts.
     ///
     /// # Errors
     ///
@@ -135,6 +174,7 @@ impl DevcontainerManager {
             config,
             container_id: None,
             workspace_path,
+            workspace_mount_mode: WorkspaceMountMode::ReadOnly,
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -161,8 +201,44 @@ impl DevcontainerManager {
             config,
             container_id: None,
             workspace_path,
+            workspace_mount_mode: WorkspaceMountMode::ReadOnly,
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
+    }
+
+    /// Override how the host workspace is mounted into the container.
+    ///
+    /// The default is [`WorkspaceMountMode::ReadOnly`]. Selecting
+    /// [`WorkspaceMountMode::InPlace`] allows the container to write directly
+    /// to the host workspace and is therefore accepted only on Linux hosts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when in-place mode is requested on macOS, Windows, or
+    /// an unknown host OS.
+    pub fn with_workspace_mount_mode(mut self, mode: WorkspaceMountMode) -> Result<Self> {
+        mode.validate_for_host()?;
+        self.workspace_mount_mode = mode;
+        Ok(self)
+    }
+
+    /// Opt into an in-place read-write workspace bind mount.
+    ///
+    /// This is intended for Linux-only workflows that explicitly want the
+    /// container to mutate the host workspace. Agent-managed devcontainers
+    /// should normally keep the default read-only source mount and copy into a
+    /// container-local workspace before executing build tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on macOS and Windows hosts.
+    pub fn with_in_place_workspace(self) -> Result<Self> {
+        self.with_workspace_mount_mode(WorkspaceMountMode::InPlace)
+    }
+
+    /// Returns the configured workspace mount mode.
+    pub fn workspace_mount_mode(&self) -> WorkspaceMountMode {
+        self.workspace_mount_mode
     }
 
     /// Override the REST access point port (default: 9080).
@@ -482,14 +558,15 @@ impl DevcontainerManager {
     /// - `mounts` -> `MountSpec` list (including the workspace bind mount)
     /// - `forwardPorts` + access_point_port -> `NetworkSpec.published_ports`
     fn to_container_config(&self) -> Result<ContainerConfig> {
+        self.workspace_mount_mode.validate_for_host()?;
+
         // Determine the image to use.
-        let image = self.resolve_image_spec().context("failed to resolve container image")?;
+        let image = self
+            .resolve_image_spec()
+            .map_err(|e| anyhow::anyhow!("failed to resolve container image: {e}"))?;
 
         // Build the mount list: workspace mount + user-defined mounts.
-        let mut mounts = vec![
-            // Always mount the workspace directory into the container.
-            MountSpec::read_write(&self.workspace_path, "/workspace"),
-        ];
+        let mut mounts = vec![self.workspace_mount()];
 
         // Add user-defined mounts from the devcontainer config.
         for entry in &self.config.mounts {
@@ -505,9 +582,11 @@ impl DevcontainerManager {
                     source,
                     target,
                     mount_type,
+                    read_only,
                 } => {
                     let mode = match mount_type.as_str() {
                         "tmpfs" => MountMode::Tmpfs { size_bytes: None },
+                        _ if *read_only => MountMode::ReadOnly,
                         _ => MountMode::ReadWrite,
                     };
                     mounts.push(MountSpec {
@@ -525,7 +604,7 @@ impl DevcontainerManager {
 
         // Always publish the REST access point port.
         published_ports.push(PortMap {
-            host_ip: None,
+            host_ip: Some(LOCALHOST_BIND_IP.to_string()),
             host: self.access_point_port,
             container: DEFAULT_ACCESS_POINT_PORT,
             protocol: "tcp".to_string(),
@@ -538,7 +617,7 @@ impl DevcontainerManager {
                 continue;
             }
             published_ports.push(PortMap {
-                host_ip: None,
+                host_ip: Some(LOCALHOST_BIND_IP.to_string()),
                 host: port,
                 container: port,
                 protocol: "tcp".to_string(),
@@ -581,7 +660,12 @@ impl DevcontainerManager {
             // When building from a Dockerfile, use a generated image name.
             // The build context is resolved relative to the workspace path.
             let context_rel = self.config.effective_build_context().unwrap_or(".");
-            let build_context = self.workspace_path.join(context_rel);
+            let build_context = resolve_workspace_relative_path(
+                &self.workspace_path,
+                "build.context",
+                context_rel,
+                true,
+            )?;
             let image_tag = format!("ah-devcontainer-{}", uuid::Uuid::new_v4());
 
             debug!(
@@ -630,8 +714,16 @@ impl DevcontainerManager {
             .ok_or_else(|| anyhow::anyhow!("no dockerfile in devcontainer config"))?;
 
         let context_rel = self.config.effective_build_context().unwrap_or(".");
-        let build_context = self.workspace_path.join(context_rel);
-        let dockerfile_path = build_context.join(dockerfile);
+        let build_context = resolve_workspace_relative_path(
+            &self.workspace_path,
+            "build.context",
+            context_rel,
+            true,
+        )?;
+        ensure_path_within_workspace(&self.workspace_path, &build_context, "build.context")?;
+        let dockerfile_path =
+            resolve_child_relative_path(&build_context, "build.dockerfile", dockerfile, false)?;
+        ensure_path_within_workspace(&self.workspace_path, &dockerfile_path, "build.dockerfile")?;
 
         let image_tag = format!("ah-devcontainer-build:{}", uuid::Uuid::new_v4());
 
@@ -649,7 +741,9 @@ impl DevcontainerManager {
         // Add build args from the config.
         if let Some(build) = &self.config.build {
             for (key, value) in &build.args {
-                cmd.arg("--build-arg").arg(format!("{key}={value}"));
+                let build_arg = build_arg_invocation(key, value)?;
+                cmd.arg("--build-arg").arg(build_arg.cli_arg);
+                cmd.env(build_arg.env_key, build_arg.env_value);
             }
         }
 
@@ -660,6 +754,7 @@ impl DevcontainerManager {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = redact_build_args_from_output(&stderr, self.config.build.as_ref());
             bail!(
                 "image build failed (exit {}): {}",
                 output.status.code().unwrap_or(-1),
@@ -714,6 +809,17 @@ impl DevcontainerManager {
     /// Returns the binary name for the active container runtime.
     fn runtime_binary(&self) -> &'static str {
         runtime_binary_for(self.container_manager.runtime_kind())
+    }
+
+    fn workspace_mount(&self) -> MountSpec {
+        match self.workspace_mount_mode {
+            WorkspaceMountMode::ReadOnly => {
+                MountSpec::read_only(&self.workspace_path, WORKSPACE_CONTAINER_PATH)
+            }
+            WorkspaceMountMode::InPlace => {
+                MountSpec::read_write(&self.workspace_path, WORKSPACE_CONTAINER_PATH)
+            }
+        }
     }
 
     /// Set the container ID directly, bypassing `start()`.
@@ -802,6 +908,147 @@ fn runtime_binary_for(kind: RuntimeKind) -> &'static str {
     }
 }
 
+fn validate_workspace_mount_mode_for_current_platform(mode: WorkspaceMountMode) -> Result<()> {
+    validate_workspace_mount_mode_for_os(mode, current_host_os())
+}
+
+fn validate_workspace_mount_mode_for_os(mode: WorkspaceMountMode, os: &str) -> Result<()> {
+    if mode == WorkspaceMountMode::InPlace && os != "linux" {
+        bail!(
+            "in-place devcontainer workspace mode is only supported on Linux hosts; \
+             {os} hosts must use the default read-only workspace mount to avoid \
+             container build artifacts being written to the host filesystem"
+        );
+    }
+    Ok(())
+}
+
+fn current_host_os() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+fn resolve_workspace_relative_path(
+    workspace_path: &Path,
+    field: &str,
+    value: &str,
+    allow_current_dir: bool,
+) -> Result<PathBuf> {
+    resolve_child_relative_path(workspace_path, field, value, allow_current_dir)
+}
+
+fn resolve_child_relative_path(
+    base: &Path,
+    field: &str,
+    value: &str,
+    allow_current_dir: bool,
+) -> Result<PathBuf> {
+    validate_relative_config_path(field, value, allow_current_dir)?;
+    Ok(base.join(value))
+}
+
+fn validate_relative_config_path(field: &str, value: &str, allow_current_dir: bool) -> Result<()> {
+    if value.is_empty() {
+        bail!("{field} must be a non-empty workspace-relative path");
+    }
+    if value.contains('\\') {
+        bail!("{field} = {value:?} must use POSIX '/' separators and stay under the workspace");
+    }
+
+    let mut has_normal_component = false;
+    for component in Path::new(value).components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "{field} = {value:?} must stay under the workspace and must not contain \
+                     absolute paths or '..' components"
+                );
+            }
+        }
+    }
+
+    if !allow_current_dir && !has_normal_component {
+        bail!("{field} = {value:?} must name a file under the workspace");
+    }
+    Ok(())
+}
+
+fn ensure_path_within_workspace(workspace_path: &Path, path: &Path, field: &str) -> Result<()> {
+    let workspace = workspace_path.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize workspace {}",
+            workspace_path.display()
+        )
+    })?;
+    let candidate = path
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize {field} {}", path.display()))?;
+    if !candidate.starts_with(&workspace) {
+        bail!(
+            "{field} resolves outside the workspace: {} is not under {}",
+            candidate.display(),
+            workspace.display()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BuildArgInvocation<'a> {
+    cli_arg: &'a str,
+    env_key: &'a str,
+    env_value: &'a str,
+}
+
+fn build_arg_invocation<'a>(key: &'a str, value: &'a str) -> Result<BuildArgInvocation<'a>> {
+    validate_build_arg_for_cli(key, value)?;
+    Ok(BuildArgInvocation {
+        cli_arg: key,
+        env_key: key,
+        env_value: value,
+    })
+}
+
+fn validate_build_arg_for_cli(key: &str, value: &str) -> Result<()> {
+    if !is_valid_env_name(key) {
+        bail!(
+            "devcontainer build arg name {key:?} is not a valid POSIX name; expected [A-Za-z_][A-Za-z0-9_]*"
+        );
+    }
+    if is_sensitive_env_value(key, value) {
+        bail!(
+            "devcontainer build arg {key:?} appears to contain a secret; Docker build args can be exposed in image history and diagnostics, so use BuildKit secrets or container runtime credential injection instead"
+        );
+    }
+    Ok(())
+}
+
+fn redact_build_args_from_output(
+    output: &str,
+    build: Option<&crate::config::BuildConfig>,
+) -> String {
+    let Some(build) = build else {
+        return output.to_string();
+    };
+
+    let mut redacted = output.to_string();
+    for (key, value) in &build.args {
+        if !value.is_empty() && is_sensitive_env_value(key, value) {
+            redacted = redacted.replace(value, crate::diagnostics::REDACTED_VALUE);
+        }
+    }
+    redacted
+}
+
 /// Parse a Docker mount string into a [`MountSpec`].
 ///
 /// Docker mount strings use comma-separated key=value pairs:
@@ -811,7 +1058,8 @@ fn runtime_binary_for(kind: RuntimeKind) -> &'static str {
 /// - `type`: mount type (bind, volume, tmpfs) -- defaults to "bind"
 /// - `source` / `src`: host path or volume name
 /// - `target` / `dst` / `destination`: container path
-/// - `readonly` / `ro`: sets read-only mode (presence alone, no value needed)
+/// - `readonly` / `ro` / `readOnly`: sets read-only mode (presence alone
+///   or a truthy value)
 ///
 /// See <https://docs.docker.com/engine/storage/bind-mounts/#choose-the--v-or---mount-flag>
 fn parse_docker_mount_string(s: &str) -> Option<MountSpec> {
@@ -827,6 +1075,17 @@ fn parse_docker_mount_string(s: &str) -> Option<MountSpec> {
                 "type" => mount_type = value,
                 "source" | "src" => source = Some(value),
                 "target" | "dst" | "destination" => target = Some(value),
+                "readonly" | "ro" | "readOnly" => match parse_mount_bool(value) {
+                    Some(value) => readonly = value,
+                    None => {
+                        warn!(
+                            key = %key,
+                            value = %value,
+                            "failed to parse read-only mount flag value; skipping mount"
+                        );
+                        return None;
+                    }
+                },
                 _ => {
                     // Ignore unknown keys for forward compatibility.
                     debug!(key = %key, value = %value, "ignoring unknown mount key");
@@ -865,6 +1124,14 @@ fn parse_docker_mount_string(s: &str) -> Option<MountSpec> {
     })
 }
 
+fn parse_mount_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse an image reference string into (name, tag) components.
 ///
 /// Handles the following formats:
@@ -897,6 +1164,22 @@ fn parse_image_reference(image: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    fn create_test_log(test_name: &str) -> (PathBuf, std::fs::File) {
+        let path = std::env::temp_dir().join(format!("ah-test-{test_name}.log"));
+        let file = std::fs::File::create(&path).expect("failed to create test log file");
+        (path, file)
+    }
+
+    fn log_size(path: &Path) -> u64 {
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn minimal_config() -> DevcontainerConfig {
+        DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
+            .expect("minimal config should parse")
+    }
 
     #[test]
     fn test_parse_image_reference() {
@@ -923,6 +1206,235 @@ mod tests {
     }
 
     #[test]
+    fn test_workspace_mount_defaults_to_read_only() {
+        let (log_path, mut log_file) = create_test_log("workspace_mount_defaults_to_read_only");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking default workspace mount for {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+        let workspace_mount = container_config
+            .mounts
+            .iter()
+            .find(|mount| mount.target == Path::new(WORKSPACE_CONTAINER_PATH))
+            .expect("workspace mount should be present");
+
+        assert_eq!(
+            workspace_mount.mode,
+            MountMode::ReadOnly,
+            "default devcontainer workspace mount must not allow host write-through. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn test_in_place_workspace_mode_is_platform_gated() {
+        let (log_path, mut log_file) = create_test_log("in_place_workspace_mode_is_platform_gated");
+        writeln!(
+            log_file,
+            "checking explicit in-place workspace platform policy"
+        )
+        .ok();
+
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::InPlace, "linux")
+            .expect("Linux is the only supported in-place host");
+        for os in ["macos", "windows", "unknown"] {
+            let err = validate_workspace_mount_mode_for_os(WorkspaceMountMode::InPlace, os)
+                .expect_err("non-Linux hosts must reject in-place workspace mode");
+            assert!(
+                err.to_string().contains("only supported on Linux"),
+                "error should explain the in-place host restriction for {os}: {err}. \
+                 log={} ({} bytes)",
+                log_path.display(),
+                log_size(&log_path)
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_context_parent_traversal_rejected() {
+        let (log_path, mut log_file) = create_test_log("build_context_parent_traversal_rejected");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking malicious build.context traversal from {}",
+            workspace.path().display()
+        )
+        .ok();
+        let config = DevcontainerConfig::from_json(
+            r#"{
+                "build": {
+                    "dockerfile": "Dockerfile",
+                    "context": ".."
+                }
+            }"#,
+        )
+        .expect("malicious devcontainer config should parse");
+
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let err = manager
+            .to_container_config()
+            .expect_err("build.context traversal must be rejected before Docker sees it");
+
+        assert!(
+            err.to_string().contains("build.context"),
+            "error should name the rejected build.context boundary: {err}. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_dockerfile_parent_traversal_rejected() {
+        let (log_path, mut log_file) =
+            create_test_log("build_dockerfile_parent_traversal_rejected");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking malicious build.dockerfile traversal from {}",
+            workspace.path().display()
+        )
+        .ok();
+        let config = DevcontainerConfig::from_json(
+            r#"{
+                "build": {
+                    "dockerfile": "../Dockerfile",
+                    "context": "."
+                }
+            }"#,
+        )
+        .expect("malicious devcontainer config should parse");
+
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let err = manager
+            .build_image()
+            .await
+            .expect_err("build.dockerfile traversal must be rejected before Docker sees it");
+
+        assert!(
+            err.to_string().contains("build.dockerfile"),
+            "error should name the rejected build.dockerfile boundary: {err}. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_build_context_symlink_escape_rejected() {
+        let (log_path, mut log_file) = create_test_log("build_context_symlink_escape_rejected");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("Dockerfile"), "FROM scratch\n")
+            .expect("write outside Dockerfile");
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("ctx-link"))
+            .expect("create escaping context symlink");
+        writeln!(
+            log_file,
+            "checking context symlink {} -> {}",
+            workspace.path().join("ctx-link").display(),
+            outside.path().display()
+        )
+        .ok();
+        let config = DevcontainerConfig::from_json(
+            r#"{
+                "build": {
+                    "dockerfile": "Dockerfile",
+                    "context": "ctx-link"
+                }
+            }"#,
+        )
+        .expect("symlink escape devcontainer config should parse");
+
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let err = manager
+            .build_image()
+            .await
+            .expect_err("symlinked build.context must be rejected before Docker sees it");
+
+        assert!(
+            err.to_string().contains("build.context resolves outside the workspace"),
+            "error should prove the escaping symlink was blocked: {err}. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn test_build_arg_invocation_uses_name_only_in_cli() {
+        let build_arg = build_arg_invocation("BASE_VARIANT", "ubuntu-24.04").expect("build arg");
+
+        assert_eq!(build_arg.cli_arg, "BASE_VARIANT");
+        assert_eq!(build_arg.env_key, "BASE_VARIANT");
+        assert_eq!(build_arg.env_value, "ubuntu-24.04");
+        assert!(
+            !build_arg.cli_arg.contains("ubuntu-24.04"),
+            "build arg values must not be placed in docker build argv"
+        );
+    }
+
+    #[test]
+    fn test_sensitive_build_arg_rejected_without_echoing_value() {
+        let secret = "sk-proj-review-secret-1234567890";
+        let err = build_arg_invocation("OPENAI_API_KEY", secret)
+            .expect_err("secret-looking build args must be rejected");
+        let message = err.to_string();
+
+        assert!(message.contains("OPENAI_API_KEY"));
+        assert!(message.contains("appears to contain a secret"));
+        assert!(
+            !message.contains(secret),
+            "secret build arg rejection must not echo the secret value: {message}"
+        );
+    }
+
+    #[test]
+    fn test_build_arg_diagnostics_redact_secret_values_from_runtime_output() {
+        let secret = "ghp_reviewsecret1234567890";
+        let build = crate::config::BuildConfig {
+            dockerfile: Some("Dockerfile".to_string()),
+            context: Some(".".to_string()),
+            args: HashMap::from([("GITHUB_TOKEN".to_string(), secret.to_string())]),
+        };
+        let output = format!("docker failed while processing GITHUB_TOKEN={secret}");
+
+        let redacted = redact_build_args_from_output(&output, Some(&build));
+
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains(crate::diagnostics::REDACTED_VALUE));
+    }
+    #[test]
     fn test_parse_docker_mount_string_bind() {
         let spec = parse_docker_mount_string("type=bind,source=/host/data,target=/data")
             .expect("should parse bind mount");
@@ -936,6 +1448,23 @@ mod tests {
         let spec = parse_docker_mount_string("type=bind,source=/host/data,target=/data,readonly")
             .expect("should parse readonly mount");
         assert_eq!(spec.mode, MountMode::ReadOnly);
+    }
+
+    #[test]
+    fn test_parse_docker_mount_string_readonly_true() {
+        let spec =
+            parse_docker_mount_string("type=bind,source=/host/data,target=/data,readonly=true")
+                .expect("should parse readonly=true mount");
+        assert_eq!(spec.mode, MountMode::ReadOnly);
+    }
+
+    #[test]
+    fn test_parse_docker_mount_string_readonly_invalid_skips_mount() {
+        assert!(
+            parse_docker_mount_string("type=bind,source=/host/data,target=/data,readonly=maybe")
+                .is_none(),
+            "invalid read-only values should not fall back to a writable mount"
+        );
     }
 
     #[test]
@@ -958,5 +1487,145 @@ mod tests {
     fn test_parse_docker_mount_string_missing_target() {
         // Missing target should return None.
         assert!(parse_docker_mount_string("type=bind,source=/host").is_none());
+    }
+    #[test]
+    fn default_workspace_mount_is_read_only() {
+        let config = DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
+            .expect("minimal devcontainer config parses");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/host/source"),
+            RuntimeKind::Docker,
+        )
+        .expect("test manager should not probe docker");
+
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+        let workspace_mount = container_config
+            .mounts
+            .iter()
+            .find(|mount| mount.target.as_path() == Path::new("/workspace"))
+            .expect("implicit workspace mount should exist");
+
+        assert_eq!(workspace_mount.source, PathBuf::from("/host/source"));
+        assert_eq!(workspace_mount.mode, MountMode::ReadOnly);
+    }
+
+    #[test]
+    fn object_mount_read_only_flag_is_preserved() {
+        let config = DevcontainerConfig::from_json(
+            r#"{
+                "image": "alpine:latest",
+                "mounts": [
+                    { "source": "/host/source", "target": "/mnt/source", "readOnly": true }
+                ]
+            }"#,
+        )
+        .expect("config should parse");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/host/project"),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct");
+
+        let container_config =
+            manager.to_container_config().expect("container config should convert");
+        let source_mount = container_config
+            .mounts
+            .iter()
+            .find(|mount| mount.target.as_path() == Path::new("/mnt/source"))
+            .expect("source mount should exist");
+
+        assert_eq!(
+            source_mount.mode,
+            MountMode::ReadOnly,
+            "readOnly object mounts must not become writable"
+        );
+    }
+
+    #[test]
+    fn explicit_in_place_workspace_mount_is_read_write_on_linux() {
+        let config = DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
+            .expect("minimal devcontainer config parses");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/host/workspace"),
+            RuntimeKind::Docker,
+        )
+        .expect("test manager should not probe docker")
+        .with_workspace_mount_mode(WorkspaceMountMode::InPlace);
+
+        if std::env::consts::OS == "linux" {
+            let container_config = manager
+                .expect("Linux hosts may opt into in-place devcontainer workspaces")
+                .to_container_config()
+                .expect("container config should render");
+            let workspace_mount = container_config
+                .mounts
+                .iter()
+                .find(|mount| mount.target.as_path() == Path::new("/workspace"))
+                .expect("implicit workspace mount should exist");
+
+            assert_eq!(workspace_mount.mode, MountMode::ReadWrite);
+        } else {
+            let error = manager.expect_err("non-Linux hosts must reject in-place workspace mode");
+            assert!(
+                error.to_string().contains("only supported on Linux hosts"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_place_workspace_mode_is_rejected_for_macos_and_windows() {
+        for os in ["macos", "windows"] {
+            let error = validate_workspace_mount_mode_for_os(WorkspaceMountMode::InPlace, os)
+                .expect_err("non-Linux hosts must reject in-place workspaces");
+            assert!(
+                error.to_string().contains("only supported on Linux hosts"),
+                "unexpected error for {os}: {error}"
+            );
+        }
+
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::InPlace, "linux")
+            .expect("Linux hosts may explicitly opt into in-place workspaces");
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::ReadOnly, "macos")
+            .expect("read-only source mounts are portable");
+        validate_workspace_mount_mode_for_os(WorkspaceMountMode::ReadOnly, "windows")
+            .expect("read-only source mounts are portable");
+    }
+
+    #[test]
+    fn devcontainer_published_ports_bind_to_loopback_only() {
+        let config = DevcontainerConfig::from_json(
+            r#"{ "image": "alpine:latest", "forwardPorts": [8080] }"#,
+        )
+        .expect("config should parse");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/workspace"),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct");
+
+        let container_config =
+            manager.to_container_config().expect("container config should be generated");
+        let ports = &container_config.network.published_ports;
+
+        assert_eq!(
+            ports.len(),
+            2,
+            "REST access point plus requested forwardPort"
+        );
+        for port in ports {
+            assert_eq!(
+                port.host_ip.as_deref(),
+                Some("127.0.0.1"),
+                "published port {}->{} must not listen on all host interfaces",
+                port.host,
+                port.container
+            );
+        }
     }
 }

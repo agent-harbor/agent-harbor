@@ -148,6 +148,12 @@ pub enum MountEntry {
         /// Defaults to `"bind"` if not specified.
         #[serde(rename = "type", default = "default_mount_type")]
         mount_type: String,
+        /// Whether the mount should be read-only.
+        ///
+        /// Accepts both the devcontainer-style `readOnly` key and the Docker
+        /// spelling `readonly`. Defaults to read-write when omitted.
+        #[serde(default, rename = "readOnly", alias = "readonly")]
+        read_only: bool,
     },
 }
 
@@ -384,10 +390,12 @@ mod tests {
                 source,
                 target,
                 mount_type,
+                read_only,
             } => {
                 assert_eq!(source, "/host/cache");
                 assert_eq!(target, "/cache");
                 assert_eq!(mount_type, "volume");
+                assert!(!read_only, "read-only should default to false");
             }
             other => panic!("expected MountEntry::Object, got: {other:?}"),
         }
@@ -508,6 +516,31 @@ mod tests {
                 assert_eq!(mount_type, "bind", "default mount type should be 'bind'");
             }
             other => panic!("expected MountEntry::Object, got: {other:?}"),
+        }
+    }
+
+    /// Verify that object mounts preserve read-only intent.
+    #[test]
+    fn test_mount_entry_object_read_only() {
+        let json = r#"{
+            "image": "alpine:latest",
+            "mounts": [
+                { "source": "/src", "target": "/dst", "readOnly": true },
+                { "source": "/cache", "target": "/cache", "readonly": true }
+            ]
+        }"#;
+
+        let config = DevcontainerConfig::from_json(json).expect("should parse");
+        for mount in &config.mounts {
+            match mount {
+                MountEntry::Object { read_only, .. } => {
+                    assert!(
+                        *read_only,
+                        "read-only object mount flag should be preserved"
+                    );
+                }
+                other => panic!("expected MountEntry::Object, got: {other:?}"),
+            }
         }
     }
 

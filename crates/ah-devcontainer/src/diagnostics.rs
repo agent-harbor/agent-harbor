@@ -38,7 +38,7 @@ pub(crate) fn command_summary_for_diagnostics(cmd: &[&str]) -> String {
     }
 }
 
-fn is_sensitive_env_value(key: &str, value: &str) -> bool {
+pub(crate) fn is_sensitive_env_value(key: &str, value: &str) -> bool {
     is_sensitive_env_key(key) || looks_like_secret(value)
 }
 
