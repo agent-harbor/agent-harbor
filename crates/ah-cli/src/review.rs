@@ -366,7 +366,7 @@ pub struct ReviewCommonArgs {
 
     /// Multiplexer to use for concurrent review panes.
     #[arg(long, value_enum)]
-    pub multiplexer: Option<crate::tui::TerminalMultiplexer>,
+    pub multiplexer: Option<ReviewMultiplexer>,
 
     /// Working copy mode for reviewer execution.
     ///
@@ -406,6 +406,35 @@ pub struct ReviewCommonArgs {
     /// Generate prompts and command lines without launching agents.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Terminal multiplexers that can launch external reviewer panes.
+///
+/// The native AH multiplexer is intentionally not listed here. Its current
+/// integration uses a TUI-specific mutable API and does not implement the
+/// `open_window` / `split_pane` trait calls that `ah review` needs for
+/// headless reviewer process launch.
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ReviewMultiplexer {
+    /// Auto-detect the best available multiplexer
+    Auto,
+    /// tmux terminal multiplexer
+    Tmux,
+    /// zellij terminal multiplexer
+    Zellij,
+    /// GNU screen
+    Screen,
+}
+
+impl ReviewMultiplexer {
+    fn to_core_type(&self) -> Option<ah_domain_types::MultiplexerType> {
+        match self {
+            ReviewMultiplexer::Auto => None,
+            ReviewMultiplexer::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
+            ReviewMultiplexer::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
+            ReviewMultiplexer::Screen => Some(ah_domain_types::MultiplexerType::Screen),
+        }
+    }
 }
 
 impl ReviewArgs {
@@ -1409,9 +1438,6 @@ fn validate_review_configuration(
     execution: ReviewExecution,
 ) -> anyhow::Result<()> {
     validate_review_completion_policy(common, execution)?;
-    if execution.concurrent_sessions > 1 {
-        reject_unsupported_review_multiplexer_selection(common.multiplexer.as_ref())?;
-    }
     Ok(())
 }
 
@@ -1448,23 +1474,10 @@ async fn validate_live_review_launch(
 }
 
 fn validate_review_multiplexer_for_live_launch(
-    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
+    multiplexer: Option<&ReviewMultiplexer>,
 ) -> anyhow::Result<()> {
-    reject_unsupported_review_multiplexer_selection(multiplexer)?;
     if multiplexer.is_some() {
         let _ = build_review_multiplexer(multiplexer)?;
-    }
-    Ok(())
-}
-
-fn reject_unsupported_review_multiplexer_selection(
-    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
-) -> anyhow::Result<()> {
-    if matches!(multiplexer, Some(crate::tui::TerminalMultiplexer::Ah)) {
-        anyhow::bail!(
-            "`ah review --multiplexer ah` is not supported by the external review-pane launcher yet; \
-             use --multiplexer tmux, --multiplexer zellij, or --multiplexer screen"
-        );
     }
     Ok(())
 }
@@ -2057,11 +2070,9 @@ fn read_workspace_head(workspace: &Path) -> Option<String> {
 }
 
 fn build_review_multiplexer(
-    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
+    multiplexer: Option<&ReviewMultiplexer>,
 ) -> anyhow::Result<Box<dyn Multiplexer + Send + Sync>> {
-    let mux_type = if let Some(mux_type) =
-        multiplexer.and_then(crate::tui::TerminalMultiplexer::to_core_type)
-    {
+    let mux_type = if let Some(mux_type) = multiplexer.and_then(ReviewMultiplexer::to_core_type) {
         mux_type
     } else {
         let terminal_envs = ah_mux::detection::detect_terminal_environments();
@@ -5490,37 +5501,33 @@ mod tests {
     }
 
     #[test]
-    fn ah_native_multiplexer_is_rejected_for_review_launch() {
-        let err =
-            validate_review_multiplexer_for_live_launch(Some(&crate::tui::TerminalMultiplexer::Ah))
-                .expect_err("ah-native review panes are not wired to the external pane launcher");
-        let message = format!("{err:#}");
-        assert!(
-            message.contains("`ah review --multiplexer ah` is not supported"),
-            "error should name the unsupported review flag: {message}"
+    fn review_multiplexer_values_map_to_external_pane_backends() {
+        assert_eq!(ReviewMultiplexer::Auto.to_core_type(), None);
+        assert_eq!(
+            ReviewMultiplexer::Tmux.to_core_type(),
+            Some(ah_domain_types::MultiplexerType::Tmux)
         );
-        assert!(
-            message.contains("--multiplexer tmux"),
-            "error should point at supported alternatives: {message}"
+        assert_eq!(
+            ReviewMultiplexer::Zellij.to_core_type(),
+            Some(ah_domain_types::MultiplexerType::Zellij)
+        );
+        assert_eq!(
+            ReviewMultiplexer::Screen.to_core_type(),
+            Some(ah_domain_types::MultiplexerType::Screen)
         );
     }
 
     #[test]
-    fn ah_native_multiplexer_is_rejected_during_review_configuration_validation() {
+    fn review_configuration_accepts_explicit_external_multiplexer() {
         let mut args = common_args();
-        args.multiplexer = Some(crate::tui::TerminalMultiplexer::Ah);
+        args.multiplexer = Some(ReviewMultiplexer::Tmux);
         let execution = ReviewExecution {
             working_copy: WorkingCopyMode::Worktree,
             concurrent_sessions: 2,
         };
 
-        let err = validate_review_configuration(&args, execution)
-            .expect_err("dry-run and live review configuration must reject ah-native panes");
-        let message = format!("{err:#}");
-        assert!(
-            message.contains("`ah review --multiplexer ah` is not supported"),
-            "error should name the unsupported review flag: {message}"
-        );
+        validate_review_configuration(&args, execution)
+            .expect("external review multiplexers are valid for concurrent reviews");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::fs::AgentFsCommands};
+use clap::CommandFactory;
 
 /// Tests CLI parses `agent fs init-session` with all options.
 #[test]
@@ -231,13 +232,64 @@ fn test_cli_parsing_review_security_suite_jobs_multiplexer() {
     assert_eq!(args.common.jobs, Some(4));
     assert_eq!(
         args.common.multiplexer,
-        Some(ah_cli::tui::TerminalMultiplexer::Tmux)
+        Some(ah_cli::review::ReviewMultiplexer::Tmux)
     );
     assert_eq!(
         args.common.working_copy.map(|mode| mode.as_str()),
         Some("isolated")
     );
     assert_eq!(args.common.fs_snapshots, ah_cli::tui::FsSnapshotsType::Git);
+}
+
+/// Tests review does not advertise the native AH multiplexer, because review
+/// pane launching requires external backends that implement window/split APIs.
+#[test]
+fn test_cli_review_multiplexer_help_lists_only_pane_capable_backends() {
+    let mut command = Cli::command();
+    let codebase = command
+        .find_subcommand_mut("review")
+        .expect("review subcommand")
+        .find_subcommand_mut("codebase")
+        .expect("review codebase subcommand");
+    let help = codebase.render_long_help().to_string();
+
+    assert!(
+        help.contains("auto")
+            && help.contains("tmux")
+            && help.contains("zellij")
+            && help.contains("screen"),
+        "review codebase help should list supported external multiplexers:\n{help}"
+    );
+    assert!(
+        !help.contains("Native Agent Harbor")
+            && !help.contains("possible values: auto, tmux, zellij, screen, ah"),
+        "review codebase help must not advertise --multiplexer ah:\n{help}"
+    );
+}
+
+/// Tests the parser rejects the native AH multiplexer before launch instead of
+/// allowing a value that fails after reviewer setup starts.
+#[test]
+fn test_cli_parsing_review_rejects_native_ah_multiplexer() {
+    let err = match Cli::try_parse_from([
+        "ah",
+        "review",
+        "codebase",
+        "--jobs",
+        "2",
+        "--multiplexer",
+        "ah",
+    ]) {
+        Ok(_) => panic!("review should reject native AH multiplexer for pane launch"),
+        Err(err) => err,
+    };
+
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    let message = err.to_string();
+    assert!(
+        message.contains("tmux") && message.contains("zellij") && message.contains("screen"),
+        "parse error should point at supported review multiplexers: {message}"
+    );
 }
 
 /// Tests review cleanup accepts a previous run directory.
