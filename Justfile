@@ -4780,6 +4780,28 @@ build-docker-admin-api:
     @echo "Admin API Docker image built: result-docker-admin-api"
     @echo "Load with: docker load < result-docker-admin-api"
 
+# --- Release Docker pipeline (delegates to scripts/) -----------------------
+
+# Build the WebUI CSR client bundle and git-add it so the Nix flake embeds it.
+build-webui-csr-embed:
+    ./scripts/build-webui-csr-embed.sh
+
+# Build the release Docker image for a specific arch (x86_64 / aarch64).
+build-docker-image arch="x86_64":
+    {{nix}} build .#packages.{{arch}}-linux.docker-image -o result-docker
+
+# Load result-docker and tag ghcr.io/<owner>/agent-harbor:<version>-<arch>.
+docker-load-and-tag version owner arch="amd64":
+    ./scripts/docker-load-and-tag.sh {{version}} {{owner}} {{arch}}
+
+# Push the arch-tagged image to the source GHCR (GHCR_TOKEN/GHCR_ACTOR via env).
+docker-push-ghcr version owner arch="amd64":
+    ./scripts/docker-push-ghcr.sh {{version}} {{owner}} {{arch}}
+
+# Mirror the arch-tagged image to the public GHCR + :latest (GHCR_TOKEN/GHCR_ACTOR via env).
+docker-push-public-ghcr version public-repo owner arch="amd64":
+    ./scripts/docker-push-public-ghcr.sh {{version}} {{public-repo}} {{owner}} {{arch}}
+
 # Build and load the Admin API Docker image into the local Docker daemon
 load-docker-admin-api: build-docker-admin-api
     docker load < result-docker-admin-api
