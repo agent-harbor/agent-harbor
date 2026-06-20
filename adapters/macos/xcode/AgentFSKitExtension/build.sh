@@ -83,16 +83,30 @@ fi
 echo "Building Swift extension with Swift Package Manager..."
 cd "$SCRIPT_DIR"
 
+# The Nix devshell exports DEVELOPER_DIR/SDKROOT pointing at the Nix `apple-sdk`
+# so cargo builds reproducibly. SwiftPM's `swift build`, however, uses the system
+# Swift compiler (from /usr/bin), which must be paired with the MATCHING system
+# SDK. Mixing the system compiler with the older Nix SDK fails with
+#   error: failed to build module 'Swift'; this SDK is not supported by the
+#   compiler (the SDK is built with 'Apple Swift version X', while this compiler
+#   is 'Apple Swift version Y'). Please select a toolchain which matches the SDK.
+# Point `swift build` at the system Xcode toolchain for these invocations only
+# (the cargo steps above keep the Nix SDK).
+SYSTEM_DEVELOPER_DIR="$(/usr/bin/xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)"
+swift_build() {
+  env -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" swift build "$@"
+}
+
 # Build with SwiftPM
 if [ "$ARCH" = "universal" ]; then
   # Build for both architectures
   echo "Building Swift for arm64..."
-  swift build --configuration "$CONFIGURATION" --arch arm64
+  swift_build --configuration "$CONFIGURATION" --arch arm64
 
   echo "Building Swift for x86_64..."
-  swift build --configuration "$CONFIGURATION" --arch x86_64
+  swift_build --configuration "$CONFIGURATION" --arch x86_64
 else
-  swift build --configuration "$CONFIGURATION"
+  swift_build --configuration "$CONFIGURATION"
 fi
 
 # Create the .appex bundle structure manually
