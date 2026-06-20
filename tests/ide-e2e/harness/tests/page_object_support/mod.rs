@@ -1922,6 +1922,25 @@ end
 local states = {{}}
 for _, session_id in ipairs(stream_ids) do
   panel.select_stream(session_id)
+  -- panel.select_stream only re-renders from cached state; the selected
+  -- stream's history may still be loading asynchronously (panel.refresh is
+  -- non-blocking), so timelineEventCount can read 0 immediately after the
+  -- switch. Pump the loop and refresh until this stream's event count settles
+  -- (non-zero, stable for a few ticks) before sampling, otherwise we capture a
+  -- partially-loaded timeline.
+  local last_count, stable = -1, 0
+  vim.wait(15000, function()
+    panel.refresh()
+    local sampled = test.side_panel_state()
+    local count = sampled.timelineEventCount or 0
+    if count > 0 and count == last_count then
+      stable = stable + 1
+    else
+      stable = 0
+      last_count = count
+    end
+    return stable >= 5
+  end, 100)
   table.insert(states, test.side_panel_state())
 end
 print("AH_JSON_BEGIN")
@@ -2001,6 +2020,25 @@ end
 local states = {{}}
 for _, session_id in ipairs(stream_ids) do
   panel.select_stream(session_id)
+  -- panel.select_stream only re-renders from cached state; the selected
+  -- stream's history may still be loading asynchronously (panel.refresh is
+  -- non-blocking), so timelineEventCount can read 0 immediately after the
+  -- switch. Pump the loop and refresh until this stream's event count settles
+  -- (non-zero, stable for a few ticks) before sampling, otherwise we capture a
+  -- partially-loaded timeline.
+  local last_count, stable = -1, 0
+  vim.wait(15000, function()
+    panel.refresh()
+    local sampled = test.side_panel_state()
+    local count = sampled.timelineEventCount or 0
+    if count > 0 and count == last_count then
+      stable = stable + 1
+    else
+      stable = 0
+      last_count = count
+    end
+    return stable >= 5
+  end, 100)
   table.insert(states, test.side_panel_state())
 end
 print("AH_JSON_BEGIN")

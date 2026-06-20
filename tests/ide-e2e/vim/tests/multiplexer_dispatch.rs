@@ -355,6 +355,19 @@ local ok, err = pcall(function()
     error("Agent Harbor daemon did not connect before mux setup: " .. tostring(daemon.last_error))
   end
   trace("daemon-connected")
+  -- panel.refresh() is asynchronous (it kicks off the /tasks GET and returns
+  -- immediately), so panel.state.tasks is still empty right after it returns.
+  -- uv.sleep blocks the libuv loop and would starve the in-flight callback, so
+  -- pump the loop with vim.wait until the task list lands; otherwise the later
+  -- mux dispatch's find_selected_task sees an empty list and raises
+  -- "No Agent Harbor task is selected".
+  if not vim.wait(10000, function()
+    panel.refresh()
+    return #(panel.state.tasks or {{}}) > 0
+  end, 50) then
+    error("panel did not load tasks after refresh: " .. tostring(daemon.last_error))
+  end
+  trace("tasks-loaded")
   panel.select_task({task_id})
   vim.fn.writefile({{ "ready" }}, {ready_path})
   trace("ready-written")
