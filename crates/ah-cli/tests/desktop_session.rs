@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ah_automation_sessions::{EntityKind, NewEntity, Registry, read_process_info};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -130,6 +131,41 @@ impl TestEnv {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register_mock_desktop_session(&self, label: &str) -> (String, Child) {
+        let session_host = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn fake desktop session host");
+        let session_host_pid = session_host.id();
+        let session_host_info = wait_for_process_info(session_host_pid)
+            .expect("fake desktop session host should be visible");
+        let owner_process = read_process_info(std::process::id())
+            .expect("read current process")
+            .expect("current process alive");
+
+        let ordinal = LOG_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let session_id = format!("d-{label}-{}-{ordinal}", std::process::id());
+        with_automation_sessions_dir(&self.runtime_dir, || {
+            let registry = Registry::open(EntityKind::Desktop).expect("desktop registry");
+            registry
+                .register(NewEntity {
+                    id: session_id.clone(),
+                    name: None,
+                    profile: "local".to_string(),
+                    pid: session_host_info.pid,
+                    pid_start_time: session_host_info.start_time,
+                    owner_pid: owner_process.pid,
+                    owner_pid_start_time: owner_process.start_time,
+                    rpc_endpoint: Some("mock:http://127.0.0.1:4723".to_string()),
+                    idle_timeout: Duration::from_secs(1800),
+                })
+                .expect("register mock desktop session");
+        });
+
+        (session_id, session_host)
     }
 }
 
@@ -323,8 +359,47 @@ fn e2e_desktop_session_ancestor_walk_resolves() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn e2e_desktop_launch_json_timeout_exits_nonzero() {
+    let env = TestEnv::new("e2e_desktop_launch_json_timeout_exits_nonzero");
+    let (session_id, mut session_host) = env.register_mock_desktop_session("launch-timeout");
+
+    let output = env.output(
+        "launch-timeout-json",
+        &[
+            "desktop",
+            "launch",
+            "--json",
+            "--session",
+            &session_id,
+            "--timeout",
+            "0",
+            "true",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "JSON launch timeout must exit nonzero; log={}",
+        env.log_path.display()
+    );
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "launch timeout output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["command"], "desktop_launch");
+    assert_eq!(report["success"], false);
+    assert_eq!(report["error"]["code"], "LAUNCH_TIMEOUT");
+
+    let _ = session_host.kill();
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
-    use ah_automation_sessions::{EntityKind, NewEntity, Registry, read_process_info};
     use std::os::unix::fs::PermissionsExt;
 
     let env = TestEnv::new("e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails");
@@ -561,6 +636,24 @@ fn write_executable(path: &Path, contents: &str) {
     permissions.set_mode(0o755);
     fs::set_permissions(path, permissions)
         .unwrap_or_else(|err| panic!("chmod fake executable {} failed: {err}", path.display()));
+}
+
+#[cfg(target_os = "linux")]
+fn with_automation_sessions_dir<T>(runtime_dir: &Path, f: impl FnOnce() -> T) -> T {
+    let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
+    unsafe {
+        std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", runtime_dir);
+    }
+    let result = f();
+    match previous_sessions_dir {
+        Some(value) => unsafe {
+            std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", value);
+        },
+        None => unsafe {
+            std::env::remove_var("AH_AUTOMATION_SESSIONS_DIR");
+        },
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]

@@ -172,7 +172,11 @@ impl LaunchArgs {
                         }),
                     };
                     println!("{}", serde_json::to_string_pretty(&dr)?);
-                    return Ok(());
+                    anyhow::bail!(
+                        "App '{}' did not appear in the tree within {}s",
+                        self.command,
+                        self.timeout
+                    );
                 } else {
                     anyhow::bail!(
                         "Timeout after {}s: '{}' did not appear in the accessibility tree. \
