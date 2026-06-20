@@ -97,12 +97,21 @@ cd "$SCRIPT_DIR"
 # for these invocations only: invoke /usr/bin/swift explicitly (the macOS shim
 # that honors DEVELOPER_DIR) and set SDKROOT to the matching system SDK. The
 # cargo steps above keep the Nix SDK.
-SYSTEM_DEVELOPER_DIR="$(/usr/bin/xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)"
-SYSTEM_SDKROOT="$(DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+SYSTEM_DEVELOPER_DIR="$(/usr/bin/xcode-select -p 2>/dev/null || echo /Library/Developer/CommandLineTools)"
+# Resolve the matching system SDK with the system xcrun, but FIRST drop the
+# inherited Nix SDKROOT — otherwise xcrun just echoes the Nix SDK path back and
+# the mismatch persists. (This was the bug in the previous attempt.)
+SYSTEM_SDKROOT="$(env -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
 swift_build() {
-  env DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" \
-    ${SYSTEM_SDKROOT:+SDKROOT="$SYSTEM_SDKROOT"} \
-    /usr/bin/swift build "$@"
+  # Always neutralize the leaked Nix SDKROOT: set the resolved system SDK when we
+  # have one, otherwise unset it entirely so the system toolchain self-resolves
+  # its own matching SDK from DEVELOPER_DIR. Either way the Nix SDK never reaches
+  # /usr/bin/swift.
+  if [ -n "$SYSTEM_SDKROOT" ]; then
+    env DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" SDKROOT="$SYSTEM_SDKROOT" /usr/bin/swift build "$@"
+  else
+    env -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/swift build "$@"
+  fi
 }
 
 # Build with SwiftPM
