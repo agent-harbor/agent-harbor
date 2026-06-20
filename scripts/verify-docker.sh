@@ -112,11 +112,12 @@ CONTAINER_NAME="ah-webui-test-$$"
 # requiring ACP agents to be configured.
 run_webui_smoke() {
   local net_args="$1"
-  local url="$2"
+  local rest_host="$2"
+  local url="$3"
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086 # net_args is intentionally word-split
   if ! docker run -d --rm --name "${CONTAINER_NAME}" ${net_args} \
-    "${IMAGE}" server start --no-access-point-loop --rest-host 0.0.0.0 --rest-port 3000 \
+    "${IMAGE}" server start --no-access-point-loop --rest-host "${rest_host}" --rest-port 3000 \
     >/dev/null 2>"${CONTAINER_NAME}.runerr"; then
     echo "      docker run failed (${net_args}):" >&2
     sed 's/^/        /' "${CONTAINER_NAME}.runerr" >&2 || true
@@ -143,19 +144,16 @@ run_webui_smoke() {
   [[ "${code}" == "200" ]]
 }
 
-# Prefer published-port mode (mirrors how users actually run the image). Fall
-# back to host networking if the daemon cannot set up the port-publish DNAT rule
-# — e.g. the host's Docker iptables/nftables NAT chain was flushed
-# ("iptables: No chain/target/match by that name"), as seen on the nftables CI
-# runners. Host networking shares the host netns and needs no DNAT rule, so the
-# smoke test stays valid regardless of the runner's firewall state.
+# Smoke-test with host networking + a LOOPBACK REST bind. Two constraints drive this:
+#   1. `ah server start` refuses to bind REST to a non-loopback host (0.0.0.0)
+#      without auth (it requires AH_API_KEY / AH_JWT_SECRET) — a deliberate
+#      security guard. Binding to 127.0.0.1 is allowed and is all this check needs.
+#   2. Host networking shares the host network namespace, so it needs no
+#      port-publish DNAT rule — the test is immune to the runner's Docker
+#      iptables/nftables NAT-chain state (which previously broke it on the
+#      nftables CI runners).
 echo "      Waiting for webui server to start..."
-HTTP_CODE=$(run_webui_smoke "-p 18080:3000" "http://127.0.0.1:18080/") && SMOKE_OK=1 || SMOKE_OK=0
-
-if [[ "${SMOKE_OK}" != "1" ]]; then
-  echo "      Published-port smoke test did not pass (HTTP ${HTTP_CODE:-n/a}); retrying with --network host..." >&2
-  HTTP_CODE=$(run_webui_smoke "--network host" "http://127.0.0.1:3000/") && SMOKE_OK=1 || SMOKE_OK=0
-fi
+HTTP_CODE=$(run_webui_smoke "--network host" "127.0.0.1" "http://127.0.0.1:3000/") && SMOKE_OK=1 || SMOKE_OK=0
 
 if [[ "${SMOKE_OK}" == "1" ]]; then
   echo "      PASSED: ah webui serves content (HTTP 200)."
