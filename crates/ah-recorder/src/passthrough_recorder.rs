@@ -95,6 +95,9 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
+#[cfg(unix)]
+static SESSION_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
+
 /// Configuration for the passthrough recorder
 #[derive(Debug, Clone)]
 pub struct PassthroughRecorderConfig {
@@ -378,7 +381,8 @@ impl SessionBacklog {
 struct SessionSocket {
     backlog: Arc<Mutex<SessionBacklog>>,
     tx: broadcast::Sender<Vec<u8>>,
-    _handle: tokio::task::JoinHandle<()>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    path: PathBuf,
 }
 
 impl SessionSocket {
@@ -410,8 +414,10 @@ impl SessionSocket {
         }
 
         // Bind the socket
-        let mut listener = IpcListener::bind(path)
+        let mut listener = bind_session_socket(path)
             .with_context(|| format!("Failed to bind session socket at {}", path.display()))?;
+        restrict_session_socket_permissions(path)
+            .with_context(|| format!("Failed to secure session socket at {}", path.display()))?;
 
         info!(path = %path.display(), "Session socket started");
 
@@ -466,8 +472,16 @@ impl SessionSocket {
         Ok(Self {
             backlog,
             tx,
-            _handle: handle,
+            handle: Some(handle),
+            path: path.clone(),
         })
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        let _ = std::fs::remove_file(&self.path);
     }
 
     /// Broadcast PTY data to all connected followers
@@ -519,6 +533,63 @@ impl SessionSocket {
             let _ = self.tx.send(framed);
         }
     }
+}
+
+impl Drop for SessionSocket {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(unix)]
+struct SessionSocketUmaskGuard {
+    previous: libc::mode_t,
+}
+
+#[cfg(unix)]
+impl SessionSocketUmaskGuard {
+    fn set(mask: libc::mode_t) -> Self {
+        // SAFETY: `umask` is process-global, so callers must serialize use and
+        // restore the returned value immediately after the synchronous bind.
+        let previous = unsafe { libc::umask(mask) };
+        Self { previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SessionSocketUmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the process umask captured by `SessionSocketUmaskGuard::set`.
+        unsafe {
+            libc::umask(self.previous);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bind_session_socket(path: &std::path::Path) -> Result<IpcListener> {
+    let _lock = SESSION_SOCKET_BIND_UMASK_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session socket umask lock poisoned"))?;
+    let _umask = SessionSocketUmaskGuard::set(0o177);
+    Ok(IpcListener::bind(path)?)
+}
+
+#[cfg(not(unix))]
+fn bind_session_socket(path: &std::path::Path) -> Result<IpcListener> {
+    Ok(IpcListener::bind(path)?)
+}
+
+#[cfg(unix)]
+fn restrict_session_socket_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_session_socket_permissions(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Shared per-session state accessed by every connected follower.
@@ -1171,21 +1242,26 @@ impl PassthroughRecorder {
         let pty_source = self.pty_source.take().context("PTY source already consumed")?;
 
         let result = match pty_source {
-            PtySource::Spawned(session) => self.run_spawned(session).await?,
+            PtySource::Spawned(session) => self.run_spawned(session).await,
             #[cfg(unix)]
-            PtySource::External { reader, writer } => self.run_external_pty(reader, writer).await?,
+            PtySource::External { reader, writer } => self.run_external_pty(reader, writer).await,
         };
 
-        // Keep session socket open for grace period to allow late-joining followers
-        if self.session_socket.is_some() && self.config.session_socket_grace_period_ms > 0 {
-            let grace_period = Duration::from_millis(self.config.session_socket_grace_period_ms);
-            info!(
-                grace_period_ms = self.config.session_socket_grace_period_ms,
-                "Keeping session socket open for grace period to allow late-joining followers"
-            );
-            tokio::time::sleep(grace_period).await;
-            info!("Grace period ended, closing session socket");
+        if let Some(socket) = self.session_socket.as_mut() {
+            if self.config.session_socket_grace_period_ms > 0 {
+                let grace_period =
+                    Duration::from_millis(self.config.session_socket_grace_period_ms);
+                info!(
+                    grace_period_ms = self.config.session_socket_grace_period_ms,
+                    "Keeping session socket open for grace period to allow late-joining followers"
+                );
+                tokio::time::sleep(grace_period).await;
+            }
+            socket.shutdown();
+            info!("Session socket closed");
         }
+
+        let result = result?;
 
         info!(
             exit_code = ?result.exit_status.code,
@@ -1416,6 +1492,53 @@ impl PassthroughRecorder {
 mod tests {
     use super::*;
 
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .as_nanos();
+            path.push(format!(
+                "ah-recorder-{name}-{}-{nanos}.log",
+                std::process::id()
+            ));
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, msg: impl AsRef<str>) {
+            use std::io::Write;
+
+            writeln!(self.file, "{}", msg.as_ref()).expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write;
+
+                let _ = self.file.flush();
+                let msg = if let Ok(meta) = std::fs::metadata(&self.path) {
+                    format!(
+                        "test log available at {} ({} bytes)",
+                        self.path.display(),
+                        meta.len()
+                    )
+                } else {
+                    format!("test log available at {}", self.path.display())
+                };
+                let _ = writeln!(std::io::stderr(), "{msg}");
+            }
+        }
+    }
+
     /// Verifies SessionBacklog stores frames and tracks byte counts correctly.
     #[tokio::test]
     async fn test_session_backlog() {
@@ -1638,7 +1761,135 @@ mod tests {
     #[cfg(unix)]
     use crate::pty_utils::{PtyMasterHandle, create_pty_pair, dup_fd};
     #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
+    #[cfg(unix)]
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    struct UmaskGuard {
+        previous: libc::mode_t,
+    }
+
+    #[cfg(unix)]
+    impl UmaskGuard {
+        fn set(mode: libc::mode_t) -> Self {
+            let previous = unsafe { libc::umask(mode) };
+            Self { previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::umask(self.previous);
+            }
+        }
+    }
+
+    /// Regression: session sockets are capability-bearing endpoints for PTY
+    /// output and injected input. After the configured grace period expires,
+    /// the socket must stop accepting stale followers and disappear from the
+    /// filesystem.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_socket_expires_after_grace_period() {
+        let mut log = TestLog::new("session_socket_expires_after_grace_period");
+        let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = tmp_dir.path().join("session.sock");
+        log.record(format!("socket path: {}", socket_path.display()));
+
+        let config = PassthroughRecorderConfig {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), "printf secret-output".to_string()],
+            session_socket_path: Some(socket_path.clone()),
+            session_socket_grace_period_ms: 20,
+            pty_cols: 80,
+            pty_rows: 24,
+            ..Default::default()
+        };
+        let mut recorder =
+            PassthroughRecorder::start(config).await.expect("Failed to start recorder");
+        assert!(
+            socket_path.exists(),
+            "socket should exist while recorder is running"
+        );
+
+        let result = recorder.run().await.expect("recorder run");
+        log.record(format!("exit status: {:?}", result.exit_status.code));
+        assert!(
+            result.exit_status.success(),
+            "recorder command should succeed"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let still_exists = socket_path.exists();
+        log.record(format!("socket exists after grace: {still_exists}"));
+        assert!(
+            !still_exists,
+            "session socket must be removed after its grace period expires"
+        );
+
+        let connect_result =
+            tokio::time::timeout(Duration::from_millis(200), ah_ipc::connect(&socket_path)).await;
+        assert!(
+            !matches!(connect_result, Ok(Ok(_))),
+            "stale session socket accepted a follower after expiry"
+        );
+    }
+
+    /// Regression: permissive process umasks must not leave the session socket
+    /// world/group accessible. Possession of the socket path allows both PTY
+    /// observation and input injection, so the socket itself is chmodded to
+    /// owner-only immediately after bind.
+    #[cfg(unix)]
+    #[test]
+    fn session_socket_is_owner_only_even_with_permissive_umask() {
+        let _umask_lock = UMASK_LOCK.lock().expect("umask lock");
+        let _umask = UmaskGuard::set(0);
+        let mut log = TestLog::new("session_socket_is_owner_only_even_with_permissive_umask");
+        let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_dir = tmp_dir.path().join("public-sessions");
+        std::fs::create_dir(&socket_dir).expect("create socket dir");
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("make socket dir permissive");
+        let socket_path = socket_dir.join("session.sock");
+        log.record(format!("socket path: {}", socket_path.display()));
+
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        let master = PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+
+        let config = PassthroughRecorderConfig {
+            session_socket_path: Some(socket_path.clone()),
+            pty_cols: 80,
+            pty_rows: 24,
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let recorder = runtime
+            .block_on(PassthroughRecorder::from_pty_master(master, config))
+            .expect("Failed to create recorder");
+        assert!(recorder.session_socket.is_some());
+
+        let mode = std::fs::symlink_metadata(&socket_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        log.record(format!("socket mode: {mode:o}"));
+        assert_eq!(mode, 0o600, "session socket must be owner-only");
+
+        drop(recorder);
+        assert!(
+            !socket_path.exists(),
+            "dropping recorder should revoke the socket capability"
+        );
+    }
 
     /// Test that from_pty_master creates a recorder with session socket
     #[cfg(unix)]
