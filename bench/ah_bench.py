@@ -470,8 +470,33 @@ def check_workspace_modified(repo_dir: Path) -> str | None:
     return None
 
 
-def check_workspace_clean(repo_dir: Path) -> str | None:
-    """Verify the original workspace has no modifications after a sandbox run.
+def snapshot_workspace_state(repo_dir: Path) -> set[str] | None:
+    """Capture the workspace's pre-run change-set as a baseline.
+
+    Returns the set of `git status --porcelain --ignored=matching`
+    lines present *before* a sandbox run, or None if git status fails.
+
+    The bench warms each base repo by running the project's build
+    command in-place (`warm_project` → `make`, `cargo build`, etc.) so
+    later measured runs hit a warm cache. That warmup legitimately
+    leaves ignored build artifacts (`*.o`, `*.a`, `target/`, …) in the
+    *base* repo, which `check_workspace_clean` would otherwise mistake
+    for sandbox leakage — every correctly-isolating provider would be
+    flagged "dirty" for artifacts it never touched. Capturing the
+    post-warmup state as a baseline lets `check_workspace_clean` flag
+    only entries the sandboxed run *added*, preserving genuine
+    leak-detection while ignoring pre-existing warmup output.
+    """
+    ok, out = _git_full_status(repo_dir)
+    if not ok:
+        return None
+    return set(out.splitlines())
+
+
+def check_workspace_clean(
+    repo_dir: Path, baseline: set[str] | None = None
+) -> str | None:
+    """Verify the original workspace gained no modifications during a sandbox run.
 
     A correctly-isolating sandbox (vanilla worktree, AgentFS Fuse,
     AgentFS Interpose, ZFS/Btrfs snapshots) must leave the original
@@ -488,11 +513,24 @@ def check_workspace_clean(repo_dir: Path) -> str | None:
     `git clean -ffdx` reset would purge it, and the integrity check
     would happily report "clean". With `--porcelain --ignored=matching`, the
     leak is visible immediately.
+
+    `baseline` is the change-set captured by `snapshot_workspace_state`
+    immediately before the run (post-warmup). When supplied, only
+    entries that are *new* relative to the baseline are treated as
+    leakage; pre-existing warmup artifacts are not flagged. The check
+    is unchanged (and as strict as before) for any entry the sandboxed
+    run actually introduced. When `baseline` is None (e.g. git status
+    failed pre-run) the full post-run change-set is reported, matching
+    the historical conservative behaviour.
     """
     ok, out = _git_full_status(repo_dir)
     if not ok:
         return out
-    modified = out.strip()
+    if baseline is not None:
+        new_lines = [l for l in out.splitlines() if l not in baseline]
+        modified = "\n".join(new_lines).strip()
+    else:
+        modified = out.strip()
     if modified:
         # Truncate giant artifact dumps (a leaked Nim bootstrap is
         # thousands of lines) so the summary table stays readable.
@@ -1125,6 +1163,12 @@ def run_ah_sandbox(
             backstore_root.mkdir(parents=True, exist_ok=True)
             env["AH_AGENTFS_BACKSTORE_ROOT"] = str(backstore_root)
 
+    # Capture the pre-run change-set (post-warmup baseline) so the
+    # post-run integrity check flags only artifacts the sandboxed run
+    # itself introduced, not the build artifacts `warm_project` left in
+    # the shared base repo. See `snapshot_workspace_state`.
+    workspace_baseline = snapshot_workspace_state(repo_dir)
+
     try:
         spawn_ns = time.time_ns()
         result = subprocess.run(
@@ -1173,7 +1217,7 @@ def run_ah_sandbox(
         # Workspace integrity check for sandbox modes.  `fs_snapshots=disable`
         # still runs in-place inside the project repo, so it must be cleaned
         # before later cells bind or snapshot the same cache path.
-        workspace_dirty = check_workspace_clean(repo_dir)
+        workspace_dirty = check_workspace_clean(repo_dir, workspace_baseline)
         if workspace_dirty:
             print(f"\n    WARNING: {workspace_dirty}", file=sys.stderr)
 
