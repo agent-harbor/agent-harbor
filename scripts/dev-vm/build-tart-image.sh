@@ -524,7 +524,15 @@ PLIST
     log_step "BI3 hygiene: scrub default admin password"
     local new_secret
     new_secret="$(openssl rand -hex 32)"
-    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S /usr/bin/dscl . -passwd /Users/admin '${new_secret}'"
+    printf '%s\n' "${new_secret}" | sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" \
+      "umask 077; cat > /tmp/ah-new-admin-password"
+    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+      set -e
+      trap \"rm -f /tmp/ah-new-admin-password\" EXIT
+      new_secret=\$(cat /tmp/ah-new-admin-password)
+      /usr/bin/dscl . -passwd /Users/admin \"\${new_secret}\"
+      shutdown -h now
+    '" || true
     if [[ -n "${SCRUB_ADMIN_PASSWORD_OUT_FILE:-}" ]]; then
       printf '%s\n' "${new_secret}" >"${SCRUB_ADMIN_PASSWORD_OUT_FILE}"
       chmod 0600 "${SCRUB_ADMIN_PASSWORD_OUT_FILE}"
@@ -532,8 +540,6 @@ PLIST
     else
       log_step "  WARNING: SCRUB_ADMIN_PASSWORD_OUT_FILE unset; new admin password is lost on script exit"
     fi
-    log_step "graceful shutdown"
-    sshpass -p "${new_secret}" ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo '${new_secret}' | sudo -S shutdown -h now" || true
   else
     log_step "BI3 hygiene: skipping admin-password scrub (set SCRUB_ADMIN_PASSWORD=1 to enable)"
     log_step "graceful shutdown"
