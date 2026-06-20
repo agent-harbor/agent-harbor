@@ -1217,12 +1217,15 @@ jobs:
           PROVISION_PROFILE_APP: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: |
-          # Build all prerequisites
+          # Build all prerequisites.
+          # macOS ships Apple Silicon (arm64) only: ort/ONNX Runtime (pulled by the
+          # `embeddings` feature via fastembed) has no x86_64-apple-darwin prebuilt,
+          # so a universal build cannot link its Intel slice. Build arm64-only.
           nix develop --accept-flake-config -c just electron-build-webui
-          nix develop --accept-flake-config -c just build-cli-darwin-universal
+          nix develop --accept-flake-config -c just build-cli-darwin-arm64
           nix develop --accept-flake-config -c just build-ai-agents-darwin
           nix develop --accept-flake-config -c just build-sandbox-tools-darwin
-          nix develop --accept-flake-config -c just build-agentfs-extension-universal
+          nix develop --accept-flake-config -c just build-agentfs-extension-release
 
           VERSION="${GITHUB_REF_NAME#v}"
 
@@ -1240,7 +1243,7 @@ jobs:
           path.write_text(json.dumps(package, indent=2) + "\n")
           PY
           nix develop --accept-flake-config -c yarn build:dev
-          nix develop --accept-flake-config -c yarn electron-builder --mac --dir
+          nix develop --accept-flake-config -c yarn electron-builder --mac --arm64 --dir
           popd >/dev/null
 
           # Determine the output directory
@@ -1324,18 +1327,17 @@ jobs:
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               "$APP"
 
-      # Build standalone CLI tarballs (Homebrew, direct downloads) for both
-      # macOS architectures. The CLI is also bundled inside the Electron .app
-      # above, but we provide separate tarballs for users who only want the CLI.
+      # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
+      # also bundled inside the Electron .app above, but we provide a separate
+      # tarball for users who only want the CLI. Apple Silicon (arm64) only — see
+      # the build step above for why x86_64-apple-darwin is not built.
       - name: Package CLI tarball
         run: |
           ./scripts/package-macos-cli-tarball.sh --triple aarch64-apple-darwin --arch arm64
-          ./scripts/package-macos-cli-tarball.sh --triple x86_64-apple-darwin --arch x86_64
 
       - name: Verify CLI tarball portability
         run: |
           ./scripts/verify-macos-cli-tarball-deps.sh ah-macos-arm64.tar.gz
-          ./scripts/verify-macos-cli-tarball-deps.sh ah-macos-x86_64.tar.gz
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4
