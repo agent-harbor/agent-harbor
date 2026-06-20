@@ -20,7 +20,11 @@ portable_dir="agent-harbor-portable-${ARCH}-linux"
 static_dir="agent-harbor-static-${ARCH}-linux"
 
 echo "==> Portable tarball (${portable_dir})"
-mkdir -p "${portable_dir}/bin"
+# Start from a clean tree: self-hosted runners do not wipe the workspace between
+# runs, and a stale tarball dir would let `cp -r ah-lib share/ah-lib` succeed by
+# accident (the `share/` parent must already exist) — masking missing setup.
+rm -rf "${portable_dir}"
+mkdir -p "${portable_dir}/bin" "${portable_dir}/share"
 cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${portable_dir}/bin/"
 cp -L result-ah-portable/bin/ah "${portable_dir}/bin/"
 cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${portable_dir}/bin/"
@@ -37,6 +41,7 @@ tar -tvf "agent-harbor-portable-${VERSION}-${ARCH}-linux.tar.gz"
 # aarch64 which packages the portable tarball only.
 if [[ -e result-ah-musl ]]; then
   echo "==> Static (musl) tarball (${static_dir})"
+  rm -rf "${static_dir}"
   mkdir -p "${static_dir}/bin"
   cp -L result-ah-musl/bin/ah "${static_dir}/bin/"
   echo "Binary types:"

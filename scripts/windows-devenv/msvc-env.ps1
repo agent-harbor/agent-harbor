@@ -87,6 +87,19 @@ function Resolve-VsInstallPath {
     $availableSdks = Get-ChildItem -Path $sdkIncludeRoot -Directory | Select-Object -ExpandProperty Name
   }
 
+  # The Windows SDK is the hard requirement (headers/libs must match the pinned
+  # version). The MSVC toolset version, however, drifts on the GitHub-hosted
+  # windows-latest image (e.g. VS bumped 14.44 -> 14.51, and the VS major dir
+  # moved to "...\Visual Studio\18\Enterprise"). So treat the pinned toolset as a
+  # PREFERENCE: prefer an exact match, but fall back to any install that carries
+  # the required SDK, using that install's own default toolset. The caller reads
+  # the effective toolset version back from the resolved install.
+  $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+  $sdkIncludeDir = Join-Path (Join-Path $sdkRoot "Include") $WindowsSdkVersion
+  $sdkLibDir = Join-Path (Join-Path $sdkRoot "Lib") $WindowsSdkVersion
+  $sdkPresent = (Test-Path $sdkIncludeDir) -and (Test-Path $sdkLibDir)
+
+  $fallbackInstall = $null
   foreach ($candidate in $candidates) {
     $vsInstallPath = $candidate.installationPath
     if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
@@ -96,18 +109,20 @@ function Resolve-VsInstallPath {
     if (-not (Test-Path $vctoolsVersionFile)) {
       continue
     }
-    $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
-    if ($vctoolsVersion -ne $MsvcToolsVersion) {
+    if (-not $sdkPresent) {
       continue
     }
-    $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
-    $sdkIncludeRoot = Join-Path $sdkRoot "Include"
-    $sdkLibRoot = Join-Path $sdkRoot "Lib"
-    $sdkIncludeDir = Join-Path $sdkIncludeRoot $WindowsSdkVersion
-    $sdkLibDir = Join-Path $sdkLibRoot $WindowsSdkVersion
-    if ((Test-Path $sdkIncludeDir) -and (Test-Path $sdkLibDir)) {
+    $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
+    if ($vctoolsVersion -eq $MsvcToolsVersion) {
       return $vsInstallPath
     }
+    if (-not $fallbackInstall) {
+      $fallbackInstall = $vsInstallPath
+    }
+  }
+  if ($fallbackInstall) {
+    Write-Host "WARNING: pinned MSVC tools $MsvcToolsVersion not found; using the installed default toolset at $fallbackInstall (Windows SDK $WindowsSdkVersion present)."
+    return $fallbackInstall
   }
 
   $availableVctools = ($availableVctools | Where-Object { $_ } | Sort-Object -Unique)
@@ -158,7 +173,16 @@ $vsInstallPath = Resolve-VsInstallPath `
   -WindowsSdkVersion $windowsSdkVersion `
   -RequiresComponents $requiresComponents
 
-$vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$msvcToolsVersion"
+# Use the toolset actually installed at the resolved VS install — it may differ
+# from the pinned $msvcToolsVersion because Resolve-VsInstallPath tolerates
+# toolset drift (see the fallback there). The pin is only a preference.
+$effectiveMsvcVersion = $msvcToolsVersion
+$resolvedVctoolsFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+if (Test-Path $resolvedVctoolsFile) {
+  $effectiveMsvcVersion = (Get-Content $resolvedVctoolsFile | Select-Object -First 1).Trim()
+}
+
+$vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$effectiveMsvcVersion"
 $vcBin = Join-Path $vcRoot "bin\Host$TargetArch\$TargetArch"
 $vcInclude = Join-Path $vcRoot "include"
 $vcLib = Join-Path $vcRoot "lib\$TargetArch"
