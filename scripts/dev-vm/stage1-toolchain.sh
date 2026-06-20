@@ -80,12 +80,13 @@ EOF
 
 # ── 1.5 Apple Dev cert + WWDR + provisioning profile ─────────────────────
 echo ">>> Exporting single-identity .p12 from host login keychain..." >&2
-P12_PW=$(export_single_identity_p12)
+export_single_identity_p12 >/dev/null
 P12_PATH="${AH_DEV_VM_CERT_OUT_DIR:-/tmp/ah-dev-vm-cert-export}"
 PROFILE_NAME="${APPLE_PROVISIONING_PROFILE:-Agent_Harbor_Development}"
 
 echo ">>> Copying cert + profile + WWDR to VM..." >&2
 vm_scp "$IP" "$P12_PATH/apple-dev.p12" /tmp/apple-dev.p12
+vm_scp "$IP" "$P12_PATH/apple-dev.p12.password" /tmp/apple-dev.p12.password
 vm_scp "$IP" "$P12_PATH/wwdr.cer" /tmp/wwdr.cer
 vm_scp "$IP" "$P12_PATH/${PROFILE_NAME}.provisionprofile" "/tmp/${PROFILE_NAME}.provisionprofile"
 
@@ -93,18 +94,23 @@ vm_scp "$IP" "$P12_PATH/${PROFILE_NAME}.provisionprofile" "/tmp/${PROFILE_NAME}.
 # in cirruslabs base images. If you've changed it, set
 # AH_VM_ADMIN_PASSWORD before running prepare.sh.
 ADMIN_PW="${AH_VM_ADMIN_PASSWORD:-admin}"
+printf '%s' "$ADMIN_PW" | vm_ssh "$IP" 'umask 077; cat > /tmp/ah-admin-password'
 vm_ssh "$IP" "set -e
   LOGIN_KC=\$HOME/Library/Keychains/login.keychain-db
-  security unlock-keychain -p '$ADMIN_PW' \$LOGIN_KC
+  ADMIN_PW_FILE=/tmp/ah-admin-password
+  P12_PW_FILE=/tmp/apple-dev.p12.password
+  security unlock-keychain -p \"\$(cat \"\$ADMIN_PW_FILE\")\" \$LOGIN_KC
   # Import is idempotent: SecKeychainItemImport reports 'already exists'
   # for duplicates, which we tolerate.
   security import /tmp/apple-dev.p12 -k \$LOGIN_KC \
-    -P '$P12_PW' -T /usr/bin/codesign -T /usr/bin/security -A 2>&1 | tail -3 || true
+    -P \"\$(cat \"\$P12_PW_FILE\")\" -T /usr/bin/codesign -T /usr/bin/security -A 2>&1 | tail -3 || true
   security set-key-partition-list -S apple-tool:,apple:,codesign: \
-    -s -k '$ADMIN_PW' \$LOGIN_KC 2>&1 | tail -3
+    -s -k \"\$(cat \"\$ADMIN_PW_FILE\")\" \$LOGIN_KC 2>&1 | tail -3
   security import /tmp/wwdr.cer -k \$LOGIN_KC 2>&1 | tail -3 || true
   mkdir -p \"\$HOME/Library/MobileDevice/Provisioning Profiles\"
-  cp /tmp/${PROFILE_NAME}.provisionprofile \"\$HOME/Library/MobileDevice/Provisioning Profiles/\""
+  cp /tmp/${PROFILE_NAME}.provisionprofile \"\$HOME/Library/MobileDevice/Provisioning Profiles/\"
+  install -m 600 \"\$P12_PW_FILE\" \"\$HOME/.ah-codesign-p12-password\"
+  rm -f \"\$ADMIN_PW_FILE\" \"\$P12_PW_FILE\""
 
 # ── 1.6 codesign-shim (rcodesign wrapper) ────────────────────────────────
 # rcodesign is in the dev shell at /nix/store/<hash>-rcodesign-*. We
@@ -158,10 +164,6 @@ args+=(\"\$file\")
 exec \$RCODESIGN \"\${args[@]}\"
 SHIM
 chmod +x \$HOME/codesign-shim/codesign"
-
-# Persist the p12 password for the shim. Mode 600.
-vm_ssh "$IP" "echo -n '$P12_PW' > \$HOME/.ah-codesign-p12-password
-chmod 600 \$HOME/.ah-codesign-p12-password"
 
 # ── 1.7 macfuse-stubs + /usr/local/lib/libfuse.2.dylib stub ──────────────
 vm_ssh_long "$IP" 'source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh

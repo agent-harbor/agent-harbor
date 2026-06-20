@@ -20,6 +20,8 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -137,21 +139,22 @@ impl DockerContainerManager {
     /// at debug level for troubleshooting.
     async fn run_cmd(&self, args: &[&str]) -> Result<std::process::Output> {
         let bin = self.bin();
-        debug!(runtime = bin, args = ?args, "running container command");
+        let diagnostic_args = redact_command_args_for_diagnostics(args);
+        debug!(runtime = bin, args = ?diagnostic_args, "running container command");
 
-        let output = tokio::process::Command::new(bin)
-            .args(args)
-            .output()
-            .await
-            .with_context(|| format!("failed to execute `{bin}` with args {args:?}"))?;
+        let output =
+            tokio::process::Command::new(bin).args(args).output().await.with_context(|| {
+                format!("failed to execute `{bin}` with args {diagnostic_args:?}")
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let diagnostic_stderr = redact_command_output_for_diagnostics(args, &stderr);
             debug!(
                 runtime = bin,
-                args = ?args,
+                args = ?diagnostic_args,
                 exit_code = output.status.code(),
-                stderr = %stderr.trim(),
+                stderr = %diagnostic_stderr.trim(),
                 "command failed"
             );
         }
@@ -165,12 +168,14 @@ impl DockerContainerManager {
         let output = self.run_cmd(args).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let diagnostic_args = redact_command_args_for_diagnostics(args);
+            let diagnostic_stderr = redact_command_output_for_diagnostics(args, &stderr);
             bail!(
                 "`{} {}` failed (exit {}): {}",
                 self.bin(),
-                args.join(" "),
+                diagnostic_args.join(" "),
                 output.status.code().unwrap_or(-1),
-                stderr.trim()
+                diagnostic_stderr.trim()
             );
         }
         Ok(())
@@ -179,7 +184,11 @@ impl DockerContainerManager {
     /// Build the `docker run` argument list from a [`ContainerConfig`].
     ///
     /// Returns the generated container name and the full argument vector.
-    fn build_run_args(&self, config: &ContainerConfig) -> (String, Vec<String>) {
+    fn build_run_args(
+        &self,
+        config: &ContainerConfig,
+        env_file_path: Option<&Path>,
+    ) -> (String, Vec<String>) {
         let name = config.name.clone().unwrap_or_else(|| format!("ah-{}", Uuid::new_v4()));
 
         let mut args: Vec<String> = vec![
@@ -259,10 +268,12 @@ impl DockerContainerManager {
             args.push(pids.to_string());
         }
 
-        // Environment variables.
-        for (k, v) in &config.environment {
-            args.push("-e".to_string());
-            args.push(format!("{k}={v}"));
+        // Environment variables. Use an env-file instead of `-e KEY=VALUE`
+        // so API keys and tokens do not appear in process argv or command
+        // diagnostics while the Docker/Podman CLI starts.
+        if let Some(path) = env_file_path {
+            args.push("--env-file".to_string());
+            args.push(path.display().to_string());
         }
 
         // Image reference (must be last before any CMD override).
@@ -296,7 +307,8 @@ impl ContainerLifecycle for DockerContainerManager {
     /// The container is started in detached mode. The container name is either
     /// taken from `config.name` or generated as `ah-<uuid>`.
     async fn start(&self, config: &ContainerConfig) -> Result<ContainerId> {
-        let (name, args) = self.build_run_args(config);
+        let env_file = write_container_env_file(&config.environment)?;
+        let (name, args) = self.build_run_args(config, env_file.as_ref().map(|f| f.path()));
         let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
         info!(
@@ -308,10 +320,12 @@ impl ContainerLifecycle for DockerContainerManager {
         let output = self.run_cmd(&args_refs).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let diagnostic_stderr = redact_command_output_for_diagnostics(&args_refs, &stderr);
             bail!(
                 "failed to start container {name}: `{} run` returned exit {}: {stderr}",
                 self.bin(),
                 output.status.code().unwrap_or(-1),
+                stderr = diagnostic_stderr,
             );
         }
 
@@ -567,6 +581,188 @@ fn parse_container_status(raw: &str) -> (ContainerStatus, Option<String>) {
     }
 }
 
+const REDACTED_VALUE: &str = "[REDACTED]";
+const REDACTED_ENV_FILE: &str = "[REDACTED_ENV_FILE]";
+
+fn write_container_env_file(
+    environment: &HashMap<String, String>,
+) -> Result<Option<tempfile::NamedTempFile>> {
+    if environment.is_empty() {
+        return Ok(None);
+    }
+
+    let mut file = tempfile::Builder::new()
+        .prefix("ah-container-env-")
+        .tempfile()
+        .context("failed to create temporary container env file")?;
+
+    for (key, value) in environment {
+        validate_env_file_entry(key, value)?;
+        writeln!(file, "{key}={value}")
+            .with_context(|| format!("failed to write container env entry {key:?}"))?;
+    }
+    file.flush().context("failed to flush temporary container env file")?;
+
+    Ok(Some(file))
+}
+
+fn validate_env_file_entry(key: &str, value: &str) -> Result<()> {
+    if key.is_empty() || key.chars().any(|ch| matches!(ch, '=' | '\0' | '\n' | '\r')) {
+        bail!(
+            "container environment variable name {key:?} cannot be encoded safely in Docker env-file"
+        );
+    }
+    if value.chars().any(|ch| matches!(ch, '\0' | '\n' | '\r')) {
+        bail!(
+            "container environment variable {key:?} contains a newline or NUL byte and cannot be encoded safely in Docker env-file"
+        );
+    }
+    Ok(())
+}
+
+fn redact_command_args_for_diagnostics(args: &[&str]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-e" | "--env" => {
+                redacted.push(args[i].to_string());
+                if let Some(value) = args.get(i + 1) {
+                    redacted.push(redact_env_assignment_for_diagnostics(value));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--env-file" => {
+                redacted.push(args[i].to_string());
+                if args.get(i + 1).is_some() {
+                    redacted.push(REDACTED_ENV_FILE.to_string());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--env=") => {
+                let assignment = arg.trim_start_matches("--env=");
+                redacted.push(format!(
+                    "--env={}",
+                    redact_env_assignment_for_diagnostics(assignment)
+                ));
+                i += 1;
+            }
+            arg if arg.starts_with("--env-file=") => {
+                redacted.push(format!("--env-file={REDACTED_ENV_FILE}"));
+                i += 1;
+            }
+            arg => {
+                redacted.push(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    redacted
+}
+
+fn redact_command_output_for_diagnostics(args: &[&str], output: &str) -> String {
+    let sensitive_values = sensitive_env_values_from_args(args);
+    redact_values(output, &sensitive_values)
+}
+
+fn sensitive_env_values_from_args(args: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-e" | "--env" => {
+                if let Some(value) = args.get(i + 1) {
+                    collect_sensitive_env_assignment_value(value, &mut values);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--env=") => {
+                collect_sensitive_env_assignment_value(
+                    arg.trim_start_matches("--env="),
+                    &mut values,
+                );
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    values
+}
+
+fn collect_sensitive_env_assignment_value(assignment: &str, values: &mut Vec<String>) {
+    let Some((key, value)) = assignment.split_once('=') else {
+        return;
+    };
+    if !value.is_empty() && is_sensitive_env_value(key, value) {
+        values.push(value.to_string());
+    }
+}
+
+fn redact_env_assignment_for_diagnostics(assignment: &str) -> String {
+    let Some((key, value)) = assignment.split_once('=') else {
+        return assignment.to_string();
+    };
+    if is_sensitive_env_value(key, value) {
+        format!("{key}={REDACTED_VALUE}")
+    } else {
+        assignment.to_string()
+    }
+}
+
+fn redact_values(output: &str, values: &[String]) -> String {
+    let mut redacted = output.to_string();
+    for value in values {
+        if !value.is_empty() {
+            redacted = redacted.replace(value, REDACTED_VALUE);
+        }
+    }
+    redacted
+}
+
+fn is_sensitive_env_value(key: &str, value: &str) -> bool {
+    is_sensitive_env_key(key) || looks_like_secret(value)
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let mut normalized = String::with_capacity(key.len());
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+
+    normalized.contains("secret")
+        || normalized.contains("token")
+        || normalized.contains("password")
+        || normalized.contains("passwd")
+        || normalized.contains("credential")
+        || normalized.contains("apikey")
+        || normalized.contains("authorization")
+        || normalized.ends_with("privatekey")
+        || normalized.ends_with("accesskey")
+}
+
+fn looks_like_secret(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with("sk-")
+        || value.starts_with("sk_")
+        || value.starts_with("sk_live_")
+        || value.starts_with("sk-proj-")
+        || value.starts_with("xoxb-")
+        || value.starts_with("xoxp-")
+        || value.starts_with("ghp_")
+        || value.starts_with("gho_")
+        || value.starts_with("github_pat_")
+        || value.starts_with("glpat-")
+        || (value.starts_with("eyJ") && value.matches('.').count() >= 2)
+}
+
 /// Check whether a container runtime binary is available and functional.
 ///
 /// Runs `<runtime> info` to verify the runtime is not only installed but
@@ -640,7 +836,7 @@ mod tests {
             runtime: RuntimeKind::Docker,
         };
 
-        let (name, args) = mgr.build_run_args(&config);
+        let (name, args) = mgr.build_run_args(&config, None);
         assert_eq!(name, "test-ctr");
         assert!(args.contains(&"run".to_string()));
         assert!(args.contains(&"-d".to_string()));
@@ -680,7 +876,7 @@ mod tests {
             runtime: RuntimeKind::Docker,
         };
 
-        let (name, _args) = mgr.build_run_args(&config);
+        let (name, _args) = mgr.build_run_args(&config, None);
         assert!(
             name.starts_with("ah-"),
             "generated name should start with 'ah-', got: {name}"
@@ -726,7 +922,8 @@ mod tests {
             runtime: RuntimeKind::Podman,
         };
 
-        let (_name, args) = mgr.build_run_args(&config);
+        let env_file = tempfile::NamedTempFile::new().expect("env file");
+        let (_name, args) = mgr.build_run_args(&config, Some(env_file.path()));
 
         // Verify limits are present.
         assert!(args.contains(&"--cpus".to_string()));
@@ -736,9 +933,104 @@ mod tests {
         assert!(args.contains(&"--pids-limit".to_string()));
         assert!(args.contains(&"100".to_string()));
 
-        // Verify env is present.
-        assert!(args.contains(&"-e".to_string()));
-        assert!(args.contains(&"MY_VAR=hello".to_string()));
+        // Verify env is passed through an env-file path rather than inline
+        // KEY=VALUE argv entries.
+        assert!(args.contains(&"--env-file".to_string()));
+        assert!(args.iter().all(|arg| !arg.contains("MY_VAR=hello")));
+    }
+
+    #[test]
+    fn test_build_run_args_uses_env_file_without_secret_values() {
+        use crate::{ImageSpec, NetworkSpec, ResourceLimits};
+
+        let mgr = DockerContainerManager {
+            runtime: RuntimeKind::Docker,
+            pause_state: tokio::sync::RwLock::new(HashMap::new()),
+        };
+        let api_key = "sk-proj-review-secret-1234567890";
+        let env_file = tempfile::NamedTempFile::new().expect("env file");
+
+        let config = ContainerConfig {
+            image: ImageSpec {
+                name: "alpine".to_string(),
+                reference: "latest".to_string(),
+                build_context: None,
+                import_path: None,
+            },
+            mounts: vec![],
+            network: NetworkSpec {
+                name: "bridge".to_string(),
+                subnet_cidr: None,
+                dns: vec![],
+                allow_egress: true,
+                published_ports: vec![],
+            },
+            environment: HashMap::from([("OPENAI_API_KEY".to_string(), api_key.to_string())]),
+            limits: ResourceLimits::default(),
+            user: None,
+            name: Some("test-ctr".to_string()),
+            runtime: RuntimeKind::Docker,
+        };
+
+        let (_name, args) = mgr.build_run_args(&config, Some(env_file.path()));
+
+        assert!(args.contains(&"--env-file".to_string()));
+        assert!(
+            args.iter().all(|arg| !arg.contains(api_key)),
+            "container env values must not be placed in docker run argv: {args:?}"
+        );
+        assert!(
+            args.iter().all(|arg| !arg.contains("OPENAI_API_KEY=")),
+            "container env assignments must be carried by env-file, not argv: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_container_env_file_rejects_newline_injection() {
+        let env = HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-proj-review-secret-1234567890\nINJECTED=value".to_string(),
+        )]);
+
+        let err = write_container_env_file(&env)
+            .expect_err("newline-bearing env values must not be encoded");
+
+        assert!(
+            err.to_string().contains("cannot be encoded safely"),
+            "error should explain safe env-file encoding: {err}"
+        );
+        assert!(
+            !err.to_string().contains("sk-proj-review-secret"),
+            "validation errors must not echo secret values: {err}"
+        );
+    }
+
+    #[test]
+    fn test_command_diagnostics_redact_secret_env_args_and_env_file_paths() {
+        let secret = "sk-proj-review-secret-1234567890";
+        let args = [
+            "run",
+            "-e",
+            "OPENAI_API_KEY=sk-proj-review-secret-1234567890",
+            "--env=GITHUB_TOKEN=ghp_reviewsecret1234567890",
+            "--env-file",
+            "/tmp/ah-container-env-sensitive",
+            "alpine:latest",
+        ];
+
+        let redacted_args = redact_command_args_for_diagnostics(&args);
+        let rendered = redacted_args.join(" ");
+        assert!(!rendered.contains(secret));
+        assert!(!rendered.contains("ghp_reviewsecret"));
+        assert!(!rendered.contains("/tmp/ah-container-env-sensitive"));
+        assert!(rendered.contains("OPENAI_API_KEY=[REDACTED]"));
+        assert!(rendered.contains("GITHUB_TOKEN=[REDACTED]"));
+        assert!(rendered.contains(REDACTED_ENV_FILE));
+
+        let stderr = format!("runtime echoed OPENAI_API_KEY={secret}");
+        let redacted_stderr = redact_command_output_for_diagnostics(&args, &stderr);
+        assert!(!redacted_stderr.contains(secret));
+        assert!(redacted_stderr.contains(REDACTED_VALUE));
     }
 
     #[test]
@@ -772,7 +1064,7 @@ mod tests {
             runtime: RuntimeKind::Docker,
         };
 
-        let (_name, args) = mgr.build_run_args(&config);
+        let (_name, args) = mgr.build_run_args(&config, None);
 
         // When egress is disallowed, the network should be "none".
         let net_idx = args.iter().position(|a| a == "--network").unwrap();

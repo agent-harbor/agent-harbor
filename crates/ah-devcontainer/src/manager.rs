@@ -32,7 +32,9 @@ use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 use crate::config::{CommandSpec, DevcontainerConfig, MountEntry};
-use crate::diagnostics::command_summary_for_diagnostics;
+use crate::diagnostics::{
+    command_summary_for_diagnostics, is_sensitive_env_value, is_valid_env_name,
+};
 
 /// Default port for the Agent Harbor REST access point inside containers.
 ///
@@ -739,7 +741,9 @@ impl DevcontainerManager {
         // Add build args from the config.
         if let Some(build) = &self.config.build {
             for (key, value) in &build.args {
-                cmd.arg("--build-arg").arg(format!("{key}={value}"));
+                let build_arg = build_arg_invocation(key, value)?;
+                cmd.arg("--build-arg").arg(build_arg.cli_arg);
+                cmd.env(build_arg.env_key, build_arg.env_value);
             }
         }
 
@@ -750,6 +754,7 @@ impl DevcontainerManager {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = redact_build_args_from_output(&stderr, self.config.build.as_ref());
             bail!(
                 "image build failed (exit {}): {}",
                 output.status.code().unwrap_or(-1),
@@ -995,6 +1000,53 @@ fn ensure_path_within_workspace(workspace_path: &Path, path: &Path, field: &str)
         );
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct BuildArgInvocation<'a> {
+    cli_arg: &'a str,
+    env_key: &'a str,
+    env_value: &'a str,
+}
+
+fn build_arg_invocation<'a>(key: &'a str, value: &'a str) -> Result<BuildArgInvocation<'a>> {
+    validate_build_arg_for_cli(key, value)?;
+    Ok(BuildArgInvocation {
+        cli_arg: key,
+        env_key: key,
+        env_value: value,
+    })
+}
+
+fn validate_build_arg_for_cli(key: &str, value: &str) -> Result<()> {
+    if !is_valid_env_name(key) {
+        bail!(
+            "devcontainer build arg name {key:?} is not a valid POSIX name; expected [A-Za-z_][A-Za-z0-9_]*"
+        );
+    }
+    if is_sensitive_env_value(key, value) {
+        bail!(
+            "devcontainer build arg {key:?} appears to contain a secret; Docker build args can be exposed in image history and diagnostics, so use BuildKit secrets or container runtime credential injection instead"
+        );
+    }
+    Ok(())
+}
+
+fn redact_build_args_from_output(
+    output: &str,
+    build: Option<&crate::config::BuildConfig>,
+) -> String {
+    let Some(build) = build else {
+        return output.to_string();
+    };
+
+    let mut redacted = output.to_string();
+    for (key, value) in &build.args {
+        if !value.is_empty() && is_sensitive_env_value(key, value) {
+            redacted = redacted.replace(value, crate::diagnostics::REDACTED_VALUE);
+        }
+    }
+    redacted
 }
 
 /// Parse a Docker mount string into a [`MountSpec`].
@@ -1339,6 +1391,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_build_arg_invocation_uses_name_only_in_cli() {
+        let build_arg = build_arg_invocation("BASE_VARIANT", "ubuntu-24.04").expect("build arg");
+
+        assert_eq!(build_arg.cli_arg, "BASE_VARIANT");
+        assert_eq!(build_arg.env_key, "BASE_VARIANT");
+        assert_eq!(build_arg.env_value, "ubuntu-24.04");
+        assert!(
+            !build_arg.cli_arg.contains("ubuntu-24.04"),
+            "build arg values must not be placed in docker build argv"
+        );
+    }
+
+    #[test]
+    fn test_sensitive_build_arg_rejected_without_echoing_value() {
+        let secret = "sk-proj-review-secret-1234567890";
+        let err = build_arg_invocation("OPENAI_API_KEY", secret)
+            .expect_err("secret-looking build args must be rejected");
+        let message = err.to_string();
+
+        assert!(message.contains("OPENAI_API_KEY"));
+        assert!(message.contains("appears to contain a secret"));
+        assert!(
+            !message.contains(secret),
+            "secret build arg rejection must not echo the secret value: {message}"
+        );
+    }
+
+    #[test]
+    fn test_build_arg_diagnostics_redact_secret_values_from_runtime_output() {
+        let secret = "ghp_reviewsecret1234567890";
+        let build = crate::config::BuildConfig {
+            dockerfile: Some("Dockerfile".to_string()),
+            context: Some(".".to_string()),
+            args: HashMap::from([("GITHUB_TOKEN".to_string(), secret.to_string())]),
+        };
+        let output = format!("docker failed while processing GITHUB_TOKEN={secret}");
+
+        let redacted = redact_build_args_from_output(&output, Some(&build));
+
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains(crate::diagnostics::REDACTED_VALUE));
+    }
     #[test]
     fn test_parse_docker_mount_string_bind() {
         let spec = parse_docker_mount_string("type=bind,source=/host/data,target=/data")
