@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -428,48 +428,44 @@
 
 ** M5: Executor gateways + durable command queue (multi-team executors)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
    NOTE (evidence-derived status, 2026-06-20 verification): the M5 store layer,
    command-dispatch worker, gateway-ownership claim/release on the QUIC serving
    path, internal owner-routing primitive, and durable SSE cursor are
-   implemented, and 11 of the 12 verification tests pass against SQLite
+   implemented, and ALL 12 verification tests pass — the 11 SQLite tests
    (`crates/ah-cli/tests/durable_execution_m5.rs` + the `ah-local-db` unit
-   suites). HOWEVER, the 12th test — `nixos_test_sharded_two_replicas_failover`
-   — was BUILT and RUN on a KVM host and FAILS at its first step against the
-   real Postgres backend:
+   suites) AND the authoritative `nixos_test_sharded_two_replicas_failover`,
+   which now runs GREEN against REAL Postgres.
 
-     replica1 # M5-FAILOVER-CHECK FAILED: database error: syntax error at or
-     near ","
+   RESOLVED Postgres-path defect: the M5 stores (and the M4 stores they reuse)
+   are authored once with SQLite-style `?` positional placeholders over an sqlx
+   `AnyPool`. sqlx 0.8's `Any` driver forwards `?` verbatim, and Postgres
+   requires ordinal `$1,$2,…` placeholders — so every multi-bind statement
+   failed on Postgres with "syntax error at or near ','" (the SQLite suite could
+   not catch it because SQLite accepts `?`). Fixed by a centralized dialect
+   rewriter `crates/ah-local-db/src/dialect.rs` (`portable`/`portable_conn` →
+   `to_pg_placeholders`) routed through by every store, which rewrites `?`→`$n`
+   only when the backend is Postgres and leaves the SQLite path byte-for-byte
+   unchanged. Two further wirings were needed for the Postgres path to migrate:
+   `connection.rs` (`Database::open` Postgres branch + `open_postgres`) now runs
+   the PostgreSQL-flavoured `migrations/postgres` set, and a new
+   `migrations/postgres/20260419000001_platform_schema` adds the `users` table
+   the `TeamMembershipStore` FKs against. A fail-not-skip regression guard
+   (`durable_ha_stores_roundtrip_on_real_postgres` in
+   `crates/ah-local-db/tests/test_postgres.rs`) exercises the M1/M4/M5
+   multi-bind INSERTs against real Postgres so the defect cannot regress
+   silently on the host.
 
-   ROOT CAUSE (a real production-path defect, NOT environment-gated): the M5
-   stores (and the M4 stores they reuse) issue SQL with `?` positional
-   placeholders. sqlx 0.8's `Any` driver does NOT rewrite `?` to Postgres
-   `$1,$2,…`; it forwards `?` verbatim, so Postgres rejects every such
-   statement (`VALUES (?, ?, …)` → "syntax error at or near ','"). The host
-   SQLite suite cannot catch this because SQLite accepts `?`. Confirmed by
-   reproducing `ah-m5-failover-check setup` against a local PostgreSQL 17:
-   `db_now`'s Postgres branch (hand-written `$n`/`format!`) succeeds, then the
-   first `?`-placeholder INSERT (`ServerNodeStore::register`) fails. Affected:
-   `executor_gateways.rs`, `command_journal.rs`, `session_events.rs`,
-   `team_membership.rs`, and most of `commands.rs` (its `claim_next_for` already
-   hand-writes a `$n` Postgres branch — proof the author knew PG needs `$n` but
-   did not apply it elsewhere), plus M4 `shards.rs`/`instance_leases.rs` etc.,
-   none of which had ever been exercised against Postgres before this VM test.
-
-   FIX REQUIRED before M5 can be `completed`: make every store dialect-portable
-   on Postgres — either branch on `backend_is_postgres` and emit `$n` (as
-   `commands.rs::claim_next_for` already does) for each query, or centralise a
-   placeholder rewriter. Then re-run
-   `nix build .#checks.x86_64-linux.ah-sharded-failover-test` until green.
-
-   The NixOS test harness itself is now correct: it was missing the second
-   curried `{ inherit pkgs system; }` application of `make-test-python.nix`
-   (it evaluated to a `lambda`, so the flake check could never build); that one
-   line is fixed and the VM now builds + boots all four nodes (db + balancer +
-   two replicas) and executes the test script, which is what surfaced the
-   Postgres defect. M5 stays `in_progress`.
+   The NixOS test harness was also missing the second curried
+   `{ inherit pkgs system; }` application of `make-test-python.nix` (it
+   evaluated to a `lambda`, so the flake check could never build); that is fixed.
+   `nix build .#checks.x86_64-linux.ah-sharded-failover-test` now builds + boots
+   all four nodes (db + balancer + two replicas) and runs the full failover
+   script GREEN (setup → owner replica-1 → kill replica-1 → takeover replica-2 →
+   verify on both replicas), test script finished in ~84s, build exit 0. M5 is
+   `completed`.
 
    An executor serves multiple teams, so its single QUIC connection cannot
    belong to a team owner. Connections are owned by executor gateways
@@ -572,8 +568,8 @@
       status: passing
     - test_name: nixos_test_sharded_two_replicas_failover
       description: two replicas + shared Postgres behind a balancer; a team's sessions launch/run/teardown; kill the owner mid-session; a peer reclaims the shard, the executor reconnects, no leak, no double-action.
-      status: failing
-      note: BUILT + RUN on a KVM host (`nix build .#checks.x86_64-linux.ah-sharded-failover-test`). All four VMs (db, balancer, replica1, replica2) boot and the test script runs, but it FAILS at the first harness step `ah-m5-failover-check setup`: `M5-FAILOVER-CHECK FAILED: database error: syntax error at or near ","`. Root cause is a real Postgres-path defect: the M5/M4 stores use `?` placeholders, which sqlx 0.8's `Any` driver forwards verbatim to Postgres (Postgres needs `$1,$2,…`). Reproduced standalone against PostgreSQL 17. Must be fixed (emit `$n` on the Postgres branch for every store, as `commands.rs::claim_next_for` already does) before this test can pass and M5 can be `completed`. NOTE: the test file also had a wiring bug (missing the second curried `{ inherit pkgs system; }` application of make-test-python.nix, which made the flake check evaluate to a `lambda` and never build); that is now fixed, which is what allowed the VM run that surfaced the Postgres defect.
+      status: passing
+      note: BUILT + RUN GREEN on a KVM host (`nix build .#checks.x86_64-linux.ah-sharded-failover-test`, build exit 0). All four VMs (db, balancer, replica1, replica2) boot and the full failover script runs against REAL Postgres through the nginx balancer: setup (2.4s) → owner replica-1 (0.8s) → kill replica-1 (0.7s) → takeover replica-2 (1.3s) → verify on replica2 (0.5s) and replica1 (0.7s); test script finished in 83.72s. The previous failure (`syntax error at or near ","` at `ah-m5-failover-check setup`) was a real Postgres-path defect: the M5/M4 stores used `?` placeholders, which sqlx 0.8's `Any` driver forwards verbatim to Postgres (Postgres needs `$1,$2,…`). FIXED by a centralized `?`→`$n` dialect rewriter (`crates/ah-local-db/src/dialect.rs`) routed through by every store, plus wiring `Database::open`/`open_postgres` to the `migrations/postgres` set and a Postgres `platform_schema` migration for the `users` FK. Guarded on the host by the fail-not-skip `durable_ha_stores_roundtrip_on_real_postgres` test.
 
 ** M6: Hot-upgrade salvage window integration
    :PROPERTIES:
