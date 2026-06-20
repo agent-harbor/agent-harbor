@@ -226,6 +226,26 @@ fn event_kind(event: &SessionEvent) -> &'static str {
     }
 }
 
+fn log_sse_live_event(session_id: &str, event: &SessionEvent, replay_already_sent: bool) {
+    let kind = event_kind(event);
+
+    if replay_already_sent {
+        tracing::debug!(
+            session_id = %session_id,
+            event_kind = %kind,
+            suppressed = true,
+            "SSE: suppressing live replay already sent in history"
+        );
+    } else {
+        tracing::debug!(
+            session_id = %session_id,
+            event_kind = %kind,
+            suppressed = false,
+            "SSE: broadcasting live event"
+        );
+    }
+}
+
 fn event_label(event: &SessionEvent) -> String {
     match event {
         SessionEvent::Status(event) => format!("Status: {}", event.status),
@@ -4256,13 +4276,10 @@ pub async fn stream_session_events(
             let item = match result {
                 Ok(event) => {
                     if consume_history_replay(&mut replay_filter, &event) {
-                        tracing::debug!(
-                            "SSE: suppressing live replay already sent in history: {:?}",
-                            event
-                        );
+                        log_sse_live_event(&session_id, &event, true);
                         None
                     } else {
-                        tracing::debug!("SSE: broadcasting live event: {:?}", event);
+                        log_sse_live_event(&session_id, &event, false);
                         Some(session_event_to_sse(event))
                     }
                 }
@@ -4690,6 +4707,7 @@ fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_test::traced_test;
 
     fn write_test_log(test_name: &str, body: impl AsRef<str>) {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4699,6 +4717,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create log dir");
         let path = dir.join(format!("{test_name}-{}.log", std::process::id()));
         std::fs::write(path, body.as_ref()).expect("write test log");
+    }
+
+    fn decimal_byte_sequence(value: &str) -> String {
+        value.as_bytes().iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
     }
 
     #[test]
@@ -4733,6 +4755,112 @@ mod tests {
             !consume_history_replay(&mut filter, &live_log),
             "new live events must continue through the SSE stream"
         );
+    }
+
+    #[traced_test]
+    #[test]
+    fn sse_live_event_logs_do_not_include_secret_payloads() {
+        let openai_key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+        let github_token = "ghp_abcdefghijklmnopqrstuvwxyz012345";
+        let bearer_token = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret";
+        let session_cookie = "sessionid=s%3Avery-secret-cookie-signature";
+        let private_note = "private customer note: ACME incident AH-90210";
+        let tool_args = format!(
+            r#"{{"headers":{{"Authorization":"{bearer_token}"}},"cookie":"{session_cookie}"}}"#
+        );
+        let tool_output = format!("OPENAI_API_KEY={openai_key}\n{private_note}");
+
+        let events = [
+            SessionEvent::UserInput(SessionUserInputEvent {
+                content: format!("Use {github_token} for {private_note}").into_bytes(),
+                input_type: b"text".to_vec(),
+                user_id: Some(b"user-123".to_vec()),
+                user_name: Some(b"Operator".to_vec()),
+                timestamp: 1_779_997_177_415,
+            }),
+            SessionEvent::ToolUse(SessionToolUseEvent {
+                tool_name: b"fetch".to_vec(),
+                tool_args: tool_args.into_bytes(),
+                tool_execution_id: b"tool-call-1".to_vec(),
+                status: SessionToolStatus::Started,
+                timestamp: 1_779_997_177_416,
+            }),
+            SessionEvent::ToolResult(SessionToolResultEvent {
+                tool_name: b"shell".to_vec(),
+                tool_output: tool_output.into_bytes(),
+                tool_execution_id: b"tool-call-2".to_vec(),
+                status: SessionToolStatus::Completed,
+                exit_code: 0,
+                output_metrics_json: None,
+                pipeline_stages_json: None,
+                timestamp: 1_779_997_177_417,
+            }),
+        ];
+
+        for event in &events {
+            log_sse_live_event("session-with-private-events", event, false);
+            log_sse_live_event("session-with-private-events", event, true);
+        }
+
+        logs_assert(|lines: &[&str]| {
+            let joined = lines.join("\n");
+            write_test_log(
+                "sse_live_event_logs_do_not_include_secret_payloads",
+                &joined,
+            );
+            for leaked in [
+                openai_key,
+                github_token,
+                bearer_token,
+                session_cookie,
+                private_note,
+            ] {
+                if joined.contains(leaked) {
+                    return Err(format!(
+                        "SSE live-event logs exposed sensitive payload: {leaked}"
+                    ));
+                }
+            }
+            for leaked in [
+                openai_key,
+                github_token,
+                bearer_token,
+                session_cookie,
+                private_note,
+            ]
+            .map(decimal_byte_sequence)
+            {
+                if joined.contains(&leaked) {
+                    return Err(format!(
+                        "SSE live-event logs exposed byte-encoded sensitive payload: {leaked}"
+                    ));
+                }
+            }
+            if !joined.contains("SSE: broadcasting live event") {
+                return Err("expected live-event log entry".to_string());
+            }
+            if !joined.contains("SSE: suppressing live replay already sent in history") {
+                return Err("expected replay-suppression log entry".to_string());
+            }
+            if !joined.contains("session-with-private-events") {
+                return Err("expected safe session id metadata".to_string());
+            }
+            for expected_kind in ["user_input", "tool_use", "tool_result"] {
+                if !joined.contains(expected_kind) {
+                    return Err(format!(
+                        "expected safe event kind metadata: {expected_kind}"
+                    ));
+                }
+            }
+            for expected_suppressed in ["suppressed=true", "suppressed=false"] {
+                if !joined.contains(expected_suppressed) {
+                    return Err(format!(
+                        "expected replay suppression metadata: {expected_suppressed}"
+                    ));
+                }
+            }
+            Ok(())
+        });
     }
 
     #[test]
