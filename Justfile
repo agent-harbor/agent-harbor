@@ -4353,6 +4353,18 @@ verify-lightweight-packages-m25:
 collect-electron-artifacts arch:
     ./scripts/collect-electron-artifacts.sh {{arch}}
 
+# Build the unsigned macOS Electron .app (arm64) + prerequisites (release pipeline).
+build-macos-electron-app version:
+    ./scripts/build-macos-electron-app.sh {{version}}
+
+# Package the standalone macOS arm64 CLI tarball (release pipeline).
+package-macos-cli-tarball:
+    ./scripts/package-macos-cli-tarball.sh --triple aarch64-apple-darwin --arch arm64
+
+# Verify the macOS arm64 CLI tarball is portable (release pipeline).
+verify-macos-cli-tarball:
+    ./scripts/verify-macos-cli-tarball-deps.sh ah-macos-arm64.tar.gz
+
 # Build lightweight agent-harbor .deb package (default, recommended)
 bundle-deb:
     ./scripts/build-lightweight-packages.sh deb agent-harbor
