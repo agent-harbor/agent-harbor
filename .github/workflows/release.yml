@@ -1269,13 +1269,7 @@ jobs:
 
       - name: Install required Visual Studio components
         run: |
-          $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
-          $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
-          $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
-          $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
-          $args = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive --wait --norestart --includeRecommended"
-          $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
-          Write-Host "VS Installer exited with code: $($proc.ExitCode)"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-devenv\install-vs-components.ps1
 
       - name: Bootstrap Windows DIY environment
         run: |
@@ -1311,17 +1305,7 @@ jobs:
 
       - name: Collect Windows artifacts
         run: |
-          $version = node -p "require('./electron-app/package.json').version"
-          $releaseDir = Join-Path "electron-app/release" $version
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          if (-not (Test-Path $releaseDir)) {
-            throw "Release directory not found: $releaseDir"
-          }
-          Get-ChildItem -Path $releaseDir -Recurse -File |
-            Where-Object { $_.Extension -in @(".exe", ".msi") } |
-            Copy-Item -Destination dist -Force
-          Write-Host "Collected Windows artifacts:"
-          Get-ChildItem dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
