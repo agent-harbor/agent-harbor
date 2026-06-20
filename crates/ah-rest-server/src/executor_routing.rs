@@ -107,6 +107,28 @@ pub trait ExecutorSessionRouter: Send + Sync {
     /// SC9: drop any registered route for `session_id`. Companion to
     /// [`register_executor_route`] — default no-op for the same reason.
     async fn forget_session_route(&self, _session_id: &str) {}
+
+    /// Look up the tenant_id that owns the executor route for `id`.
+    /// Returns `None` when the router does not track tenant bindings
+    /// or the id is not registered.
+    ///
+    /// Multi-tenant REST handlers MUST consult this before dispatching
+    /// a request to an executor-resident resource: returning `None`
+    /// (no recorded binding) is the contract for "I cannot prove
+    /// tenant ownership of this id" and the handler MUST refuse to
+    /// forward the request. Otherwise an authenticated tenant could
+    /// ride the QUIC channel of another tenant's executor by guessing
+    /// or learning a routed id.
+    async fn route_tenant_id(&self, _id: &str) -> Option<String> {
+        None
+    }
+
+    /// Record the tenant_id that owns the executor route for `id`.
+    /// Default is a no-op so DB-backed read-only routers can ignore
+    /// the call. Routers that maintain tenant scope must persist
+    /// `(id, tenant_id)` so subsequent [`route_tenant_id`] calls
+    /// surface it.
+    async fn bind_route_tenant(&self, _id: &str, _tenant_id: &str) {}
 }
 
 /// Errors from the pull-client transport. The REST handlers map these
@@ -314,6 +336,11 @@ pub struct StaticExecutorRouter {
 struct RouteEntry {
     executor_id: Option<String>,
     client: Option<Arc<dyn ExecutorPullClient>>,
+    /// Tenant_id that owns the route, when known. `None` means
+    /// "no tenant binding recorded"; consumers in multi-tenant mode
+    /// must refuse to dispatch when this is `None` because they
+    /// cannot prove the caller owns the route.
+    tenant_id: Option<String>,
 }
 
 impl StaticExecutorRouter {
@@ -331,11 +358,38 @@ impl StaticExecutorRouter {
         executor_id: impl Into<String>,
         client: Arc<dyn ExecutorPullClient>,
     ) {
+        let session_id = session_id.into();
+        let executor_id = executor_id.into();
+        let mut routes = self.routes.write().await;
+        let previous_tenant = routes.get(&session_id).and_then(|entry| entry.tenant_id.clone());
+        routes.insert(
+            session_id,
+            RouteEntry {
+                executor_id: Some(executor_id),
+                client: Some(client),
+                tenant_id: previous_tenant,
+            },
+        );
+    }
+
+    /// Mark `session_id` as executor-resident on `executor_id` with the
+    /// tenant binding baked in. Multi-tenant call sites should prefer
+    /// this over [`set_executor_route`] + a separate
+    /// [`bind_route_tenant`] so the route is never reachable without an
+    /// owning tenant recorded.
+    pub async fn set_executor_route_with_tenant(
+        &self,
+        session_id: impl Into<String>,
+        executor_id: impl Into<String>,
+        tenant_id: impl Into<String>,
+        client: Arc<dyn ExecutorPullClient>,
+    ) {
         self.routes.write().await.insert(
             session_id.into(),
             RouteEntry {
                 executor_id: Some(executor_id.into()),
                 client: Some(client),
+                tenant_id: Some(tenant_id.into()),
             },
         );
     }
@@ -347,6 +401,7 @@ impl StaticExecutorRouter {
             RouteEntry {
                 executor_id: None,
                 client: None,
+                tenant_id: None,
             },
         );
     }
@@ -408,6 +463,26 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
 
     async fn forget_session_route(&self, session_id: &str) {
         self.routes.write().await.remove(session_id);
+    }
+
+    async fn route_tenant_id(&self, id: &str) -> Option<String> {
+        self.routes.read().await.get(id).and_then(|entry| entry.tenant_id.clone())
+    }
+
+    async fn bind_route_tenant(&self, id: &str, tenant_id: &str) {
+        let mut routes = self.routes.write().await;
+        if let Some(entry) = routes.get_mut(id) {
+            entry.tenant_id = Some(tenant_id.to_string());
+        } else {
+            routes.insert(
+                id.to_string(),
+                RouteEntry {
+                    executor_id: None,
+                    client: None,
+                    tenant_id: Some(tenant_id.to_string()),
+                },
+            );
+        }
     }
 }
 
