@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)] // tests write compact diagnostics and logs
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -399,6 +399,105 @@ fn e2e_desktop_launch_json_timeout_exits_nonzero() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn e2e_desktop_launch_real_session_uses_webdriver_session_create() {
+    let env = TestEnv::new("e2e_desktop_launch_real_session_uses_webdriver_session_create");
+    let (endpoint, server) = spawn_launch_webdriver_server();
+
+    let mut session_host = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn fake desktop session host");
+    let session_host_pid = session_host.id();
+    let session_host_info = wait_for_process_info(session_host_pid)
+        .expect("fake desktop session host should be visible");
+    let owner_process = read_process_info(std::process::id())
+        .expect("read current process")
+        .expect("current process alive");
+    let session_id = format!("d-real-launch-{}", std::process::id());
+    with_automation_sessions_dir(&env.runtime_dir, || {
+        Registry::open(EntityKind::Desktop)
+            .expect("desktop registry")
+            .register(NewEntity {
+                id: session_id.clone(),
+                name: None,
+                profile: "local".to_string(),
+                pid: session_host_info.pid,
+                pid_start_time: session_host_info.start_time,
+                owner_pid: owner_process.pid,
+                owner_pid_start_time: owner_process.start_time,
+                rpc_endpoint: Some(format!("appium:{endpoint}")),
+                idle_timeout: Duration::from_secs(1800),
+            })
+            .expect("register real-mode desktop session");
+    });
+
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "launch",
+            "--json",
+            "--session",
+            &session_id,
+            "/tmp/nonexistent fake app",
+            "--",
+            "--flag",
+            "value with spaces",
+        ])
+        .output()
+        .expect("run desktop launch");
+    env.log_output(
+        "launch-real-webdriver",
+        &["desktop", "launch", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop launch through WebDriver", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "launch output should be JSON ({err}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["sessionId"], session_id);
+    assert_eq!(report["success"], true);
+    assert_eq!(report["data"]["app_name"], "Fake App");
+
+    let requests = server.join().expect("join fake WebDriver").expect("server ok");
+    assert_eq!(requests.len(), 2, "unexpected requests: {requests:#?}");
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/status");
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/session");
+    let create_body: Value = serde_json::from_str(&requests[1].body).expect("create body JSON");
+    let command_line = create_body
+        .pointer("/capabilities/alwaysMatch/appium:app")
+        .and_then(Value::as_str)
+        .expect("appium app command line");
+    let words = shell_words::split(command_line).expect("split command line");
+    assert_eq!(
+        words,
+        vec![
+            "/tmp/nonexistent fake app".to_string(),
+            "--flag".to_string(),
+            "value with spaces".to_string()
+        ],
+        "desktop launch should submit the command and args to WebDriver, not spawn locally"
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -698,4 +797,117 @@ fn read_first_stdout_line(child: &mut Child, env: &TestEnv) -> String {
         env.log_path.display()
     );
     line
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: String,
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_launch_webdriver_server() -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>)
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let timeout = Duration::from_secs(5);
+
+        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"ready":true,"message":"fake webdriver ready"}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"sessionId":"launched-1","capabilities":{"app":"Fake App"}}}"#,
+        )?;
+        requests.push(request);
+
+        Ok(requests)
+    });
+    (endpoint, handle)
+}
+
+#[cfg(target_os = "linux")]
+fn accept_http_request(
+    listener: &TcpListener,
+    timeout: Duration,
+) -> Result<(TcpStream, HttpRequest), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let request = read_http_request(&mut stream)?;
+                return Ok((stream, request));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for HTTP request".to_string());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("accept request: {error}")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+    let mut reader = BufReader::new(stream);
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .map_err(|error| format!("read request line: {error}"))?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|error| format!("read header line: {error}"))?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value
+                    .trim()
+                    .parse()
+                    .map_err(|error| format!("parse content length: {error}"))?;
+            }
+        }
+    }
+
+    let mut body = vec![0_u8; content_length];
+    reader
+        .read_exact(&mut body)
+        .map_err(|error| format!("read request body: {error}"))?;
+    Ok(HttpRequest {
+        method,
+        path,
+        body: String::from_utf8(body).map_err(|error| format!("utf8 request body: {error}"))?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) -> Result<(), String> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .map_err(|error| format!("write HTTP response: {error}"))
 }

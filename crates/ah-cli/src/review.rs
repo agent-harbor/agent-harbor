@@ -1212,6 +1212,14 @@ fn dynamic_prompt_context(
              commits therefore must not contain secrets, machine-local paths, or unrelated work.\n",
         );
     }
+    context.push_str(
+        "Before reporting fixes, run the focused tests and lints needed to prove the issue and \
+         the fix. Stage only intentional files. In isolated review workspaces, commit reviewed \
+         fixes with `git commit --no-verify -m \"review(<reviewer>): <summary>\"` after \
+         verification passes so repository hooks cannot rewrite unrelated files or run \
+         workspace-wide checks outside the review scope. Do not use `--no-verify` to bypass \
+         failing focused verification.\n",
+    );
 
     context.push('\n');
     context.push_str("## Files\n");
@@ -4498,7 +4506,7 @@ fn validate_workspace_has_commit_for_fixes(
     }
     anyhow::bail!(
         "{reviewer} reviewer reported {} fix(es) in fixes_applied but the workspace at {} has no commits beyond base {base}. \
-         The reviewer must `git add` + `git commit -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
+         The reviewer must run focused verification, `git add` only intentional files, and `git commit --no-verify -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
         report.fixes_applied.len(),
         workspace.display(),
     );
@@ -4512,7 +4520,7 @@ fn validate_workspace_has_commit_for_fixes(
 fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
     format!(
         "System Error: The fixes you describe in `fixes_applied` are not present as a git commit in your workspace ({}). \
-         Stage them and run `git commit -m 'review({reviewer}): <summary>'` before re-writing the report.",
+         Run focused verification, stage only intentional files, and run `git commit --no-verify -m 'review({reviewer}): <summary>'` before re-writing the report.",
         workspace.display(),
     )
 }
@@ -4787,7 +4795,7 @@ fn format_hallucination_nudge(
     format!(
         "System Error: The `fixes_applied` entries you reported include paths that are not present in your workspace's git diff. \
          The {reviewer} reviewer workspace ({workspace}) shows no edits to the following claimed path(s):\n{listed}\n\
-         Either (a) actually make the edit in this turn and `git add` + `git commit -m \"review({reviewer}): <summary>\"`, \
+         Either (a) actually make the edit in this turn, run focused verification, `git add` only intentional files, and `git commit --no-verify -m \"review({reviewer}): <summary>\"`, \
          or (b) remove the bogus entries from `fixes_applied` and re-write the report.",
         workspace = workspace.display(),
     )
@@ -5482,6 +5490,36 @@ mod tests {
         assert!(prompt.contains("automatically merge the"));
         assert!(prompt.contains("coordinator will push the invoking branch"));
         assert!(prompt.contains("Do not push changes yourself"));
+    }
+
+    #[test]
+    fn prompt_tells_reviewers_to_verify_and_commit_without_hooks() {
+        let mut args = common_args();
+        args.security = true;
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
+            file_list: vec!["src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp dir");
+
+        let prompts = build_prompt_package(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &[],
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        let prompt = &prompts[0].body;
+        assert!(prompt.contains("run the focused tests and lints"));
+        assert!(prompt.contains("Stage only intentional files"));
+        assert!(prompt.contains("git commit --no-verify"));
+        assert!(prompt.contains("Do not use `--no-verify` to bypass"));
     }
 
     #[test]
@@ -7332,6 +7370,8 @@ mod tests {
         assert!(nudge.contains("security-injection"));
         assert!(nudge.contains("/tmp/ws"));
         assert!(nudge.contains("git commit"));
+        assert!(nudge.contains("--no-verify"));
+        assert!(nudge.contains("focused verification"));
         assert!(nudge.contains("System Error"));
     }
 
@@ -7536,6 +7576,14 @@ mod tests {
         assert!(
             nudge.contains("git commit"),
             "nudge must mention the commit step: {nudge}"
+        );
+        assert!(
+            nudge.contains("--no-verify"),
+            "nudge must keep review commits from running hook-side workspace checks: {nudge}"
+        );
+        assert!(
+            nudge.contains("focused verification"),
+            "nudge must not let reviewers bypass verification: {nudge}"
         );
     }
 

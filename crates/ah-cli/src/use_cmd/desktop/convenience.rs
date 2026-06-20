@@ -93,6 +93,38 @@ impl LaunchArgs {
         )
         .await?;
 
+        if !target.is_mock() {
+            let command_line = shell_words::join(
+                std::iter::once(self.command.as_str()).chain(self.args.iter().map(String::as_str)),
+            );
+            let client = super::tree::appium_client::AppiumClient::new(target.endpoint());
+            client.check_status().await?;
+            let created = client.create_session_details(Some(&command_line)).await?;
+
+            if self.json {
+                let dr = DesktopResult {
+                    session_id: target.entity.id.clone(),
+                    command: "desktop_launch".into(),
+                    success: true,
+                    data: Some(serde_json::json!({
+                        "launched": self.command,
+                        "args": self.args,
+                        "command_line": command_line,
+                        "webdriver_session_id": created.session_id,
+                        "app_name": created.app_name,
+                    })),
+                    error: None,
+                };
+                println!("{}", serde_json::to_string_pretty(&dr)?);
+            } else {
+                println!(
+                    "Application '{}' appeared in the tree.",
+                    created.app_name.unwrap_or(command_line)
+                );
+            }
+            return Ok(());
+        }
+
         // 1. Spawn the process (detached).
         let mut cmd = tokio::process::Command::new(&self.command);
         cmd.args(&self.args);
@@ -127,7 +159,7 @@ impl LaunchArgs {
                 {
                     if self.json {
                         let dr = DesktopResult {
-                            session_id: String::new(),
+                            session_id: target.entity.id.clone(),
                             command: "desktop_launch".into(),
                             success: true,
                             data: Some(serde_json::json!({
@@ -152,7 +184,7 @@ impl LaunchArgs {
             if Instant::now() >= deadline {
                 if self.json {
                     let dr = DesktopResult {
-                        session_id: String::new(),
+                        session_id: target.entity.id.clone(),
                         command: "desktop_launch".into(),
                         success: false,
                         data: Some(serde_json::json!({
@@ -160,7 +192,7 @@ impl LaunchArgs {
                             "pid": pid,
                         })),
                         error: Some(ah_domain_types::desktop_protocol::DesktopError {
-                            session_id: String::new(),
+                            session_id: target.entity.id.clone(),
                             source: "launch".into(),
                             capability: "tree.read".into(),
                             code: "LAUNCH_TIMEOUT".into(),
