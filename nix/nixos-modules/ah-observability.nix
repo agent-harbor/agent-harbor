@@ -843,95 +843,6 @@ let
           queue_depth: 10000
   '';
 
-  # AlertManager configuration file
-  # See: https://prometheus.io/docs/alerting/latest/configuration/
-  alertmanagerConfig = pkgs.writeText "alertmanager.yml" ''
-    global:
-      resolve_timeout: 5m
-
-    route:
-      group_by: ['alertname', 'cluster', 'service']
-      group_wait: 10s
-      group_interval: 10s
-      repeat_interval: 12h
-      receiver: 'default'
-      routes:
-        ${lib.optionalString cfg.alertmanager.slack.enable ''
-          - match:
-              severity: critical
-            receiver: 'slack-critical'
-            continue: true
-          - match:
-              severity: warning
-            receiver: 'slack-warning'
-            continue: true
-        ''}
-        ${lib.optionalString cfg.alertmanager.pagerduty.enable ''
-          - match:
-              severity: critical
-            receiver: 'pagerduty'
-            continue: true
-        ''}
-
-    receivers:
-      - name: 'default'
-        # Default receiver (no-op if no other receivers configured)
-
-      ${lib.optionalString cfg.alertmanager.slack.enable ''
-        - name: 'slack-critical'
-          slack_configs:
-            - api_url: '${cfg.alertmanager.slack.webhookUrl}'
-              channel: '${cfg.alertmanager.slack.channel}'
-              title: ':fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
-              text: |-
-                {{ range .Alerts }}
-                  *Alert:* {{ .Annotations.summary }}
-                  *Description:* {{ .Annotations.description }}
-                  *Severity:* {{ .Labels.severity }}
-                  *Component:* {{ .Labels.component }}
-                  {{ if .Annotations.runbook }}*Runbook:*
-                  {{ .Annotations.runbook }}{{ end }}
-                {{ end }}
-              send_resolved: true
-              color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
-
-        - name: 'slack-warning'
-          slack_configs:
-            - api_url: '${cfg.alertmanager.slack.webhookUrl}'
-              channel: '${cfg.alertmanager.slack.channel}'
-              title: ':warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}'
-              text: |-
-                {{ range .Alerts }}
-                  *Alert:* {{ .Annotations.summary }}
-                  *Description:* {{ .Annotations.description }}
-                  *Severity:* {{ .Labels.severity }}
-                  *Component:* {{ .Labels.component }}
-                {{ end }}
-              send_resolved: true
-              color: '{{ if eq .Status "firing" }}warning{{ else }}good{{ end }}'
-      ''}
-
-      ${lib.optionalString cfg.alertmanager.pagerduty.enable ''
-        - name: 'pagerduty'
-          pagerduty_configs:
-            - service_key: '${cfg.alertmanager.pagerduty.serviceKey}'
-              description: '{{ .GroupLabels.alertname }}'
-              details:
-                summary: '{{ .Annotations.summary }}'
-                description: '{{ .Annotations.description }}'
-                severity: '{{ .Labels.severity }}'
-                component: '{{ .Labels.component }}'
-      ''}
-
-    inhibit_rules:
-      # Inhibit warning alerts if critical alert is firing
-      - source_match:
-          severity: 'critical'
-        target_match:
-          severity: 'warning'
-        equal: ['alertname', 'instance']
-  '';
-
 in
 {
   options.services.agent-harbor.observability = {
@@ -1160,9 +1071,22 @@ in
           description = ''
             Slack webhook URL for notifications.
 
-            Required when slack.enable is true.
+            Deprecated and rejected when slack.enable is true because inline
+            notification webhook URLs are capability-bearing secrets that would
+            be rendered into the Nix store. Use webhookUrlFile instead.
+          '';
+        };
 
-            Security note: Store webhook URLs in secrets, not plain config.
+        webhookUrlFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          example = "/run/secrets/agent-harbor/slack-webhook-url";
+          description = ''
+            Path to a file containing the Slack webhook URL for notifications.
+
+            Required when slack.enable is true. Prefer a runtime secret path
+            such as a sops-nix secret so the webhook URL is not copied into
+            the Nix store or generated service configuration.
           '';
         };
 
@@ -1188,9 +1112,23 @@ in
           description = ''
             PagerDuty integration key for notifications.
 
-            Required when pagerduty.enable is true.
+            Deprecated and rejected when pagerduty.enable is true because
+            inline notification keys are capability-bearing secrets that would
+            be rendered into the Nix store. Use serviceKeyFile instead.
+          '';
+        };
 
-            Security note: Store service keys in secrets, not plain config.
+        serviceKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          example = "/run/secrets/agent-harbor/pagerduty-service-key";
+          description = ''
+            Path to a file containing the PagerDuty integration key for
+            notifications.
+
+            Required when pagerduty.enable is true. Prefer a runtime secret
+            path such as a sops-nix secret so the integration key is not
+            copied into the Nix store or generated service configuration.
           '';
         };
       };
@@ -1243,17 +1181,33 @@ in
     # Assertions for configuration validation
     assertions = [
       {
-        assertion = !cfg.alertmanager.slack.enable || cfg.alertmanager.slack.webhookUrl != null;
+        assertion = !cfg.alertmanager.slack.enable || cfg.alertmanager.slack.webhookUrl == null;
         message = ''
-          Slack notifications are enabled but webhookUrl is not set.
-          Set services.agent-harbor.observability.alertmanager.slack.webhookUrl
+          Slack notifications set alertmanager.slack.webhookUrl, which would
+          embed a capability-bearing webhook URL in the Nix store. Use
+          alertmanager.slack.webhookUrlFile instead.
         '';
       }
       {
-        assertion = !cfg.alertmanager.pagerduty.enable || cfg.alertmanager.pagerduty.serviceKey != null;
+        assertion = !cfg.alertmanager.slack.enable || cfg.alertmanager.slack.webhookUrlFile != null;
         message = ''
-          PagerDuty notifications are enabled but serviceKey is not set.
-          Set services.agent-harbor.observability.alertmanager.pagerduty.serviceKey
+          Slack notifications are enabled but webhookUrlFile is not set.
+          Set services.agent-harbor.observability.alertmanager.slack.webhookUrlFile
+        '';
+      }
+      {
+        assertion = !cfg.alertmanager.pagerduty.enable || cfg.alertmanager.pagerduty.serviceKey == null;
+        message = ''
+          PagerDuty notifications set alertmanager.pagerduty.serviceKey, which
+          would embed a capability-bearing integration key in the Nix store.
+          Use alertmanager.pagerduty.serviceKeyFile instead.
+        '';
+      }
+      {
+        assertion = !cfg.alertmanager.pagerduty.enable || cfg.alertmanager.pagerduty.serviceKeyFile != null;
+        message = ''
+          PagerDuty notifications are enabled but serviceKeyFile is not set.
+          Set services.agent-harbor.observability.alertmanager.pagerduty.serviceKeyFile
         '';
       }
       {
@@ -1337,58 +1291,70 @@ in
           ++ lib.optional cfg.alertmanager.slack.enable {
             name = "slack-critical";
             slack_configs = [
-              {
-                api_url = cfg.alertmanager.slack.webhookUrl;
-                channel = cfg.alertmanager.slack.channel;
-                title = ":fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
-                text = ''
-                  {{ range .Alerts }}
-                    *Alert:* {{ .Annotations.summary }}
-                    *Description:* {{ .Annotations.description }}
-                    *Severity:* {{ .Labels.severity }}
-                    *Component:* {{ .Labels.component }}
-                    {{ if .Annotations.runbook }}*Runbook:*
-                    {{ .Annotations.runbook }}{{ end }}
-                  {{ end }}
-                '';
-                send_resolved = true;
-                color = "{{ if eq .Status \"firing\" }}danger{{ else }}good{{ end }}";
-              }
+              (
+                {
+                  channel = cfg.alertmanager.slack.channel;
+                  title = ":fire: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
+                  text = ''
+                    {{ range .Alerts }}
+                      *Alert:* {{ .Annotations.summary }}
+                      *Description:* {{ .Annotations.description }}
+                      *Severity:* {{ .Labels.severity }}
+                      *Component:* {{ .Labels.component }}
+                      {{ if .Annotations.runbook }}*Runbook:*
+                      {{ .Annotations.runbook }}{{ end }}
+                    {{ end }}
+                  '';
+                  send_resolved = true;
+                  color = "{{ if eq .Status \"firing\" }}danger{{ else }}good{{ end }}";
+                }
+                // lib.optionalAttrs (cfg.alertmanager.slack.webhookUrlFile != null) {
+                  api_url_file = toString cfg.alertmanager.slack.webhookUrlFile;
+                }
+              )
             ];
           }
           ++ lib.optional cfg.alertmanager.slack.enable {
             name = "slack-warning";
             slack_configs = [
-              {
-                api_url = cfg.alertmanager.slack.webhookUrl;
-                channel = cfg.alertmanager.slack.channel;
-                title = ":warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
-                text = ''
-                  {{ range .Alerts }}
-                    *Alert:* {{ .Annotations.summary }}
-                    *Description:* {{ .Annotations.description }}
-                    *Severity:* {{ .Labels.severity }}
-                    *Component:* {{ .Labels.component }}
-                  {{ end }}
-                '';
-                send_resolved = true;
-                color = "{{ if eq .Status \"firing\" }}warning{{ else }}good{{ end }}";
-              }
+              (
+                {
+                  channel = cfg.alertmanager.slack.channel;
+                  title = ":warning: [{{ .Status | toUpper }}] {{ .GroupLabels.alertname }}";
+                  text = ''
+                    {{ range .Alerts }}
+                      *Alert:* {{ .Annotations.summary }}
+                      *Description:* {{ .Annotations.description }}
+                      *Severity:* {{ .Labels.severity }}
+                      *Component:* {{ .Labels.component }}
+                    {{ end }}
+                  '';
+                  send_resolved = true;
+                  color = "{{ if eq .Status \"firing\" }}warning{{ else }}good{{ end }}";
+                }
+                // lib.optionalAttrs (cfg.alertmanager.slack.webhookUrlFile != null) {
+                  api_url_file = toString cfg.alertmanager.slack.webhookUrlFile;
+                }
+              )
             ];
           }
           ++ lib.optional cfg.alertmanager.pagerduty.enable {
             name = "pagerduty";
             pagerduty_configs = [
-              {
-                service_key = cfg.alertmanager.pagerduty.serviceKey;
-                description = "{{ .GroupLabels.alertname }}";
-                details = {
-                  summary = "{{ .Annotations.summary }}";
-                  description = "{{ .Annotations.description }}";
-                  severity = "{{ .Labels.severity }}";
-                  component = "{{ .Labels.component }}";
-                };
-              }
+              (
+                {
+                  description = "{{ .GroupLabels.alertname }}";
+                  details = {
+                    summary = "{{ .Annotations.summary }}";
+                    description = "{{ .Annotations.description }}";
+                    severity = "{{ .Labels.severity }}";
+                    component = "{{ .Labels.component }}";
+                  };
+                }
+                // lib.optionalAttrs (cfg.alertmanager.pagerduty.serviceKeyFile != null) {
+                  service_key_file = toString cfg.alertmanager.pagerduty.serviceKeyFile;
+                }
+              )
             ];
           };
           inhibit_rules = [

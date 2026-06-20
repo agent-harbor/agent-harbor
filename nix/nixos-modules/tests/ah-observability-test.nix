@@ -134,6 +134,9 @@ let
     '
   '';
 
+  testSlackWebhookUrl = "http://localhost:9999/slack";
+  testSlackWebhookFile = pkgs.writeText "test-slack-webhook-url" testSlackWebhookUrl;
+
 in
 makeTest {
   name = "agent-harbor-observability";
@@ -216,7 +219,7 @@ makeTest {
             enable = true;
             slack = {
               enable = true;
-              webhookUrl = "http://localhost:9999/slack";
+              webhookUrlFile = testSlackWebhookFile;
               channel = "#test-alerts";
             };
           };
@@ -447,6 +450,10 @@ makeTest {
     alertmanager_config = withNotifications.succeed("curl -s http://localhost:9093/api/v1/status")
     config_data = json.loads(alertmanager_config)
     print(f"AlertManager config loaded: {config_data.get('status')}")
+    config_yaml = config_data.get("data", {}).get("configYAML", "")
+    assert "api_url_file:" in config_yaml, "Slack webhook must be configured via api_url_file"
+    assert "${testSlackWebhookFile}" in config_yaml, "Slack webhook file path should be in AlertManager config"
+    assert "${testSlackWebhookUrl}" not in config_yaml, "Slack webhook URL must not be embedded in AlertManager config"
 
     print("✓ Observability with notifications test passed")
 
