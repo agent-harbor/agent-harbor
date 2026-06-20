@@ -329,6 +329,7 @@ function Resolve-VsInstallPath {
     $availableSdks = Get-ChildItem -Path $sdkIncludeRoot -Directory | Select-Object -ExpandProperty Name
   }
 
+  $fallbackPath = $null
   foreach ($candidate in $candidates) {
     $vsInstallPath = $candidate.installationPath
     if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
@@ -339,17 +340,29 @@ function Resolve-VsInstallPath {
       continue
     }
     $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
-    if ($vctoolsVersion -ne $MsvcToolsVersion) {
-      continue
-    }
     $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
     $sdkIncludeRoot = Join-Path $sdkRoot "Include"
     $sdkLibRoot = Join-Path $sdkRoot "Lib"
     $sdkIncludeDir = Join-Path $sdkIncludeRoot $WindowsSdkVersion
     $sdkLibDir = Join-Path $sdkLibRoot $WindowsSdkVersion
-    if ((Test-Path $sdkIncludeDir) -and (Test-Path $sdkLibDir)) {
+    if (-not ((Test-Path $sdkIncludeDir) -and (Test-Path $sdkLibDir))) {
+      continue
+    }
+    # Prefer the exact pinned MSVC toolset for reproducibility.
+    if ($vctoolsVersion -eq $MsvcToolsVersion) {
       return $vsInstallPath
     }
+    # Otherwise remember this install as a fallback: GitHub-hosted windows-latest
+    # periodically bumps its bundled MSVC toolset (e.g. 14.44 -> 14.51), so a hard
+    # pin breaks CI on every image refresh. We pin the Windows SDK (checked above)
+    # and accept whatever MSVC toolset the SDK-matching install ships.
+    if (-not $fallbackPath) {
+      $fallbackPath = $vsInstallPath
+    }
+  }
+  if ($fallbackPath) {
+    Write-Warning "Pinned MSVC tools $MsvcToolsVersion not installed; using the MSVC toolset available under $fallbackPath."
+    return $fallbackPath
   }
 
   $availableVctools = ($availableVctools | Where-Object { $_ } | Sort-Object -Unique)
@@ -381,7 +394,16 @@ function Ensure-MsvcSdkEnvironment {
     -WindowsSdkVersion $WindowsSdkVersion `
     -RequiresComponents $requiresComponents
 
-  $vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$MsvcToolsVersion"
+  # Use the toolset version actually installed under this VS (the pinned version
+  # may be absent on a GitHub-hosted runner whose image has moved on; Resolve-
+  # VsInstallPath already fell back to it).
+  $vctoolsDefault = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+  $effectiveMsvcVersion = if (Test-Path $vctoolsDefault) {
+    (Get-Content $vctoolsDefault | Select-Object -First 1).Trim()
+  } else {
+    $MsvcToolsVersion
+  }
+  $vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$effectiveMsvcVersion"
   $vcBin = Join-Path $vcRoot "bin\Host$targetArch\$targetArch"
   $vcInclude = Join-Path $vcRoot "include"
   $vcLib = Join-Path $vcRoot "lib\$targetArch"
