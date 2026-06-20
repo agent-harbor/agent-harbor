@@ -1296,54 +1296,92 @@ function M.close_accordion()
   M.render()
 end
 
-function M.select_task(id)
-  if id then
-    state.selected_task_id = id
-    state.selected_stream_session_id = nil
-    state.accordion_collapsed = false
-    M.refresh()
-    -- The refresh above is asynchronous and has not populated the data the
-    -- branch-switch contract below needs (selected_branch_id() routes through
-    -- selected_task_id() -> state.tasks, the target task's sessions, and the
-    -- branch list — all empty mid-refresh, which would silently skip the reroot
-    -- and its modified-buffer prompt). Hydrate them synchronously on demand,
-    -- mirroring the emacs agent-harbor-sidebar-select-task path.
-    local function in_tasks(task_id_value)
-      for _, task in ipairs(state.tasks) do
-        if task_id(task) == task_id_value then
-          return true
-        end
-      end
-      return false
-    end
-    if not in_tasks(id) then
-      local ok_t, tasks = pcall(rest.list_tasks, daemon.endpoint, { timeout_ms = 5000 })
-      if ok_t and type(tasks) == "table" then
-        state.tasks = tasks
-      end
-    end
-    if not state.task_sessions[id] or #state.task_sessions[id] == 0 then
-      local ok_s, sessions = pcall(rest.task_sessions, daemon.endpoint, id, { timeout_ms = 5000 })
-      if ok_s and type(sessions) == "table" then
-        state.task_sessions[id] = sessions
-      end
-    end
-    if not state.branches or #state.branches == 0 then
-      local ok_b, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 5000 })
-      if ok_b and type(branches) == "table" then
-        state.branches = branches
-      end
-    end
-    local target_branch = selected_branch_id()
-    if target_branch then
-      local ok, err = pcall(require("agent-harbor.workspace").focus, id, {
-        branch_id = target_branch,
-      })
-      if not ok then
-        state.last_error = tostring(err)
-      end
+-- Resolve the branch backing task ID from already-loaded data (the task's
+-- session summaries carry agentfsBranchId; otherwise match the cached branch
+-- list by session). Returns nil when nothing is loaded yet.
+local function branch_id_for_task(id)
+  local sessions = task_sessions_for(id)
+  for _, session in ipairs(sessions) do
+    local bid = branch_id(session)
+    if bid then
+      return bid
     end
   end
+  local wanted = {}
+  for _, session in ipairs(sessions) do
+    local sid = session_id(session)
+    if sid then
+      wanted[sid] = true
+    end
+  end
+  local candidates = {}
+  for _, candidate in ipairs(state.branches or {}) do
+    if wanted[branch_session_id(candidate)] then
+      table.insert(candidates, candidate)
+    end
+  end
+  table.sort(candidates, function(left, right)
+    local left_updated = branch_updated_at(left)
+    local right_updated = branch_updated_at(right)
+    if left_updated ~= right_updated then
+      return right_updated < left_updated
+    end
+    return tostring(branch_metadata_id(right) or "") < tostring(branch_metadata_id(left) or "")
+  end)
+  return candidates[1] and branch_metadata_id(candidates[1]) or nil
+end
+
+function M.select_task(id)
+  if not id then
+    return
+  end
+  state.selected_task_id = id
+  state.selected_stream_session_id = nil
+  state.accordion_collapsed = false
+  M.refresh()
+
+  -- Reroot the workspace to the target task's branch WITHOUT blocking the
+  -- editor loop. The async refresh above does not synchronously populate this
+  -- task's sessions / the branch list, so resolve them on demand via
+  -- non-blocking GETs and fire workspace.focus (which runs the modified-buffer
+  -- switch policy / prompt) from the callbacks once the branch is known. A
+  -- previous synchronous hydration here could freeze the editor for several
+  -- seconds per call under load.
+  local function do_focus(branch)
+    if not branch then
+      return
+    end
+    local ok, err = pcall(require("agent-harbor.workspace").focus, id, { branch_id = branch })
+    if not ok then
+      state.last_error = tostring(err)
+    end
+  end
+
+  local branch = branch_id_for_task(id)
+  if branch then
+    do_focus(branch)
+    return
+  end
+
+  rest.get_json_async(api_url("/tasks/", rest.path_escape(id), "/sessions"), function(ok, json)
+    if ok and type(json) == "table" then
+      state.task_sessions[id] = get(json, "sessions") or {}
+    end
+    local resolved = branch_id_for_task(id)
+    if resolved then
+      do_focus(resolved)
+      return
+    end
+    if state.branches and #state.branches > 0 then
+      return
+    end
+    rest.get_json_async(api_url("/branches"), function(ok2, json2)
+      if ok2 and type(json2) == "table" then
+        state.branches = get(json2, "branches") or {}
+      end
+      do_focus(branch_id_for_task(id))
+    end, { timeout_ms = 5000 })
+  end, { timeout_ms = 5000 })
 end
 
 function M.select_stream(session_id_value)

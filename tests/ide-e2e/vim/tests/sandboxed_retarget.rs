@@ -117,6 +117,11 @@ vim.wait(1000, function()
 end, 20)
 
 panel.select_task({task_b_json})
+-- select_task reroots asynchronously now (non-blocking branch resolution), so
+-- wait for the modified-buffer switch policy to run before sampling.
+vim.wait(10000, function()
+  return prompt_opened
+end, 50)
 
 local function buffer_text(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
