@@ -24,10 +24,14 @@ pub struct StatusArgs {
 }
 
 impl StatusArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, json: bool) -> Result<()> {
         let path = resolve_pid_file_path(self.pid_file.as_deref());
         let outcome = compute_status(&path);
-        let (stdout_text, exit_code) = render_status(&outcome);
+        let (stdout_text, exit_code) = if json {
+            render_status_json(&outcome)?
+        } else {
+            render_status(&outcome)
+        };
         // Direct stdout write; this is a user-facing CLI command.
         #[allow(clippy::disallowed_methods)]
         {
@@ -47,6 +51,7 @@ pub enum StatusOutcome {
     Running {
         pid: u32,
         control_sock: PathBuf,
+        rest: Option<String>,
         uptime_ms: u128,
     },
     NotRunning(String),
@@ -86,6 +91,10 @@ pub fn compute_status(path: &Path) -> StatusOutcome {
     StatusOutcome::Running {
         pid: parsed.pid,
         control_sock: parsed.control_sock,
+        rest: parsed
+            .rest
+            .as_ref()
+            .and_then(|rest| super::local_rest_base_url_from_pid_endpoint(path, rest).ok()),
         uptime_ms,
     }
 }
@@ -97,16 +106,52 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
         StatusOutcome::Running {
             pid,
             control_sock,
+            rest,
             uptime_ms,
         } => {
+            let rest = rest.as_deref().unwrap_or("");
             let s = format!(
-                "running\npid={pid}\ncontrol_sock={}\nrest=\nuptime={uptime_ms}\n",
+                "running\npid={pid}\ncontrol_sock={}\nrest={rest}\nuptime={uptime_ms}\n",
                 control_sock.display()
             );
             (s, 0)
         }
         StatusOutcome::NotRunning(reason) => (format!("not running\n({reason})\n"), 1),
     }
+}
+
+/// Convert a `StatusOutcome` into a machine-readable payload. Mirrors
+/// [`render_status`] so the global `--json` flag is useful for daemon
+/// liveness probes and scripts.
+pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
+    let (value, exit_code) = match outcome {
+        StatusOutcome::Running {
+            pid,
+            control_sock,
+            rest,
+            uptime_ms,
+        } => (
+            serde_json::json!({
+                "status": "running",
+                "pid": pid,
+                "control_sock": control_sock,
+                "rest": rest,
+                "uptime_ms": uptime_ms,
+            }),
+            0,
+        ),
+        StatusOutcome::NotRunning(reason) => (
+            serde_json::json!({
+                "status": "not_running",
+                "reason": reason,
+            }),
+            1,
+        ),
+    };
+    Ok((
+        format!("{}\n", serde_json::to_string_pretty(&value)?),
+        exit_code,
+    ))
 }
 
 #[cfg(test)]
@@ -171,7 +216,55 @@ mod tests {
         assert!(text.contains("running\n"));
         assert!(text.contains(&format!("pid={}", std::process::id())));
         assert!(text.contains("control_sock=/tmp/sock"));
+        assert!(text.contains("rest="));
         assert!(text.contains("uptime="));
         assert_eq!(exit, 0);
+    }
+
+    /// PID-file REST endpoints are rendered in both text and JSON
+    /// status output.
+    #[cfg(unix)]
+    #[test]
+    fn status_running_payload_includes_rest_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alive.pid");
+        let contents = DaemonPidFile {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            control_sock: PathBuf::from("/tmp/sock"),
+            rest: Some(super::super::RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 38765,
+            }),
+            acp_sock: None,
+            task_manager_sock: None,
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let outcome = compute_status(&path);
+        let (text, exit) = render_status(&outcome);
+        assert_eq!(exit, 0);
+        assert!(
+            text.contains("rest=http://127.0.0.1:38765"),
+            "text status should expose REST endpoint, got: {text}"
+        );
+
+        let (json_text, exit) = render_status_json(&outcome).unwrap();
+        assert_eq!(exit, 0);
+        let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["status"], "running");
+        assert_eq!(value["rest"], "http://127.0.0.1:38765");
+    }
+
+    /// Not-running JSON keeps the non-zero exit semantic and exposes
+    /// the reason in structured form.
+    #[test]
+    fn status_not_running_json_payload() {
+        let outcome = StatusOutcome::NotRunning("pid 123 not alive".to_string());
+        let (json_text, exit) = render_status_json(&outcome).unwrap();
+        assert_eq!(exit, 1);
+        let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["status"], "not_running");
+        assert_eq!(value["reason"], "pid 123 not alive");
     }
 }
