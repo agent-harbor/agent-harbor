@@ -517,7 +517,13 @@ async fn dead_executor_reaped_after_salvage_window() {
     // drain window elapses). This drives the SAME code path the daemon relies
     // on for the window naturally expiring.
     salvage
-        .extend(DEPLOYMENT, drain_interval.as_secs() as i64, -5, "successor-node-2", "9.9.9-successor")
+        .extend(
+            DEPLOYMENT,
+            drain_interval.as_secs() as i64,
+            -5,
+            "successor-node-2",
+            "9.9.9-successor",
+        )
         .await
         .expect("expire extension");
     assert_eq!(

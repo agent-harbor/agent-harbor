@@ -242,8 +242,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                                     std::process::id()
                                 )
                             });
-                            let reattach_window =
-                                executor_presence.as_ref().map(|p| p.cfg().reattach_window).unwrap_or(
+                            let reattach_window = executor_presence
+                                .as_ref()
+                                .map(|p| p.cfg().reattach_window)
+                                .unwrap_or(
                                     ah_rest_server::executor_presence::PresenceConfig::production()
                                         .reattach_window,
                                 );
