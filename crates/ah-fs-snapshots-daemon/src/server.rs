@@ -42,6 +42,54 @@ pub struct PeerCred {
     pub gid: u32,
 }
 
+/// Decide whether a connected peer may request that the sandbox
+/// trampoline (`LaunchAgentfsSandbox`) execute a child process as
+/// `requested_uid`.
+///
+/// SECURITY contract:
+///
+/// * A peer authenticated as `root` (uid 0) may impersonate any uid.
+///   Root could already exec anything directly, so this is not an
+///   escalation.
+/// * Any other peer may only request its own uid. Requests that ask
+///   for a different uid are rejected, including the common attack
+///   pattern of asking for uid 0 when the daemon itself runs as root.
+/// * If peer credentials could not be captured (for example because
+///   `getpeereid`/`SO_PEERCRED` failed on this platform), the only
+///   uid the daemon will execute as is its own effective uid, again
+///   to forbid escalation through an unverifiable peer.
+///
+/// Returning `Err(_)` causes the dispatcher to respond with an error
+/// message and skip the launch entirely.
+pub(crate) fn authorize_sandbox_launch(
+    requested_uid: u32,
+    peer_cred: Option<PeerCred>,
+) -> std::result::Result<(), String> {
+    match peer_cred {
+        Some(p) if p.uid == 0 => Ok(()),
+        Some(p) if p.uid == requested_uid => Ok(()),
+        Some(p) => Err(format!(
+            "LaunchAgentfsSandbox refused: peer uid {} cannot request execution as uid {}",
+            p.uid, requested_uid
+        )),
+        None => {
+            // No verifiable peer identity. Only allow running as the
+            // daemon's own euid (i.e. no privilege change relative to
+            // the daemon process itself).
+            let daemon_uid = unsafe { libc::geteuid() };
+            if requested_uid == daemon_uid {
+                Ok(())
+            } else {
+                Err(format!(
+                    "LaunchAgentfsSandbox refused: peer credentials unavailable and requested uid {} \
+                     does not match daemon euid {}",
+                    requested_uid, daemon_uid
+                ))
+            }
+        }
+    }
+}
+
 // SSZ encoding/decoding functions for daemon communication
 fn encode_ssz(data: &impl ssz::Encode) -> Vec<u8> {
     data.as_ssz_bytes()
@@ -171,15 +219,33 @@ impl DaemonServer {
         let listener = UnixListener::bind(&socket_path)?;
         debug!(operation = "server_socket_bound", socket_path = %socket_path.display(), "Unix socket listener bound successfully");
 
-        // Set permissions to allow anyone to connect (since tests run as regular user)
+        // Socket permissions: restrict to owner+group, never world.
+        //
+        // SECURITY: this socket exposes privileged operations (the macOS
+        // sandbox trampoline `LaunchAgentfsSandbox` accepts arbitrary
+        // argv/uid/gid and runs them as whatever uid the request asks
+        // for). When the daemon is installed as the macOS LaunchDaemon
+        // it runs as root (see `electron-app/build-resources/daemons/
+        // com.agentharbor.daemon.plist`), so a world-writable socket is
+        // a local privilege escalation: any user account could send a
+        // `LaunchAgentfsSandbox{ uid: 0, apply_seatbelt: false,
+        // apply_chroot: false, argv: [...] }` request and have the
+        // root daemon execute it.
+        //
+        // 0o660 keeps the legitimate "tests/clients run as the same
+        // user as the daemon" workflow (the previous justification for
+        // 0o666) — within a single uid + primary group the socket is
+        // still reachable. It also keeps the macOS LaunchDaemon usable
+        // for `wheel` group members (operators with admin rights) while
+        // shutting out unprivileged user accounts.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            debug!(operation = "server_set_socket_permissions", socket_path = %socket_path.display(), "Setting socket permissions to 0o666");
+            debug!(operation = "server_set_socket_permissions", socket_path = %socket_path.display(), "Setting socket permissions to 0o660");
             let mut perms = std::fs::metadata(&socket_path)?.permissions();
-            perms.set_mode(0o666);
+            perms.set_mode(0o660);
             std::fs::set_permissions(&socket_path, perms)?;
-            debug!(operation = "server_socket_permissions_set", socket_path = %socket_path.display(), permissions = "0o666", "Socket permissions set successfully");
+            debug!(operation = "server_socket_permissions_set", socket_path = %socket_path.display(), permissions = "0o660", "Socket permissions set successfully");
         }
 
         info!(operation = "start_server", socket_path = %socket_path.display(), "Daemon listening on socket");
@@ -332,8 +398,12 @@ async fn handle_client(
     // strips SUDO_USER) leaves clones owned by root, and the sandbox's
     // user namespace sees them as `nobody` and blocks writes.
     //
-    // SO_PEERCRED is Linux-only. On macOS the privileged-ops paths that
-    // use this (btrfs clone) don't apply, so leave peer_cred as None.
+    // SECURITY: also used by the macOS sandbox trampoline
+    // (`LaunchAgentfsSandbox`) to refuse uid escalation requests
+    // (request.uid must equal peer uid unless the peer is itself
+    // root). Without this check, any local user able to connect to
+    // the daemon socket could ask the root daemon to spawn a
+    // process as uid 0.
     #[cfg(target_os = "linux")]
     let peer_cred: Option<PeerCred> = {
         use nix::sys::socket::{getsockopt, sockopt};
@@ -363,7 +433,43 @@ async fn handle_client(
             }
         }
     };
-    #[cfg(not(target_os = "linux"))]
+    // macOS exposes peer credentials via `getpeereid(2)` rather than
+    // SO_PEERCRED. We capture them here so the sandbox trampoline can
+    // enforce "request.uid must match the peer" before exec'ing.
+    #[cfg(target_os = "macos")]
+    let peer_cred: Option<PeerCred> = {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let mut peer_uid: libc::uid_t = libc::uid_t::MAX;
+        let mut peer_gid: libc::gid_t = libc::gid_t::MAX;
+        // SAFETY: `fd` is owned by `socket`, valid for the duration of
+        // the call. The kernel writes the credentials into the out
+        // params; we only read them on success.
+        let rc = unsafe { libc::getpeereid(fd, &mut peer_uid as *mut _, &mut peer_gid as *mut _) };
+        if rc == 0 {
+            debug!(
+                operation = "handle_client_peer_cred",
+                session_id = %session_id,
+                peer_uid = peer_uid,
+                peer_gid = peer_gid,
+                "Captured peer credentials from socket"
+            );
+            Some(PeerCred {
+                uid: peer_uid,
+                gid: peer_gid,
+            })
+        } else {
+            let err = std::io::Error::last_os_error();
+            warn!(
+                operation = "handle_client_peer_cred_failed",
+                session_id = %session_id,
+                error = %err,
+                "Failed to read peer credentials via getpeereid; refusing to authorize uid escalation later"
+            );
+            None
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let peer_cred: Option<PeerCred> = None;
 
     let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
@@ -773,6 +879,24 @@ impl DaemonState {
             Request::UnmountAgentfsInterpose(_) => self.handle_unmount_agentfs_interpose().await,
             Request::StatusAgentfsInterpose(_) => self.handle_status_agentfs_interpose().await,
             Request::LaunchAgentfsSandbox(req) => {
+                // SECURITY: the trampoline accepts arbitrary argv/uid/gid
+                // and exec's them. When the daemon is running as root
+                // (e.g. the macOS LaunchDaemon installed under root),
+                // any uid in the request becomes the effective uid of
+                // the child via `setuid(uid)` in pre_exec. Reject any
+                // request that asks to run as a uid other than the
+                // peer's own (root peers may impersonate, mirroring how
+                // root would do so directly).
+                if let Err(msg) = authorize_sandbox_launch(req.uid, peer_cred) {
+                    warn!(
+                        operation = "launch_agentfs_sandbox_denied",
+                        requested_uid = req.uid,
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected sandbox launch request: uid escalation attempt"
+                    );
+                    return Response::error(msg);
+                }
                 #[cfg(target_os = "macos")]
                 {
                     self.handle_launch_agentfs_sandbox(req, fds, active_sessions).await
@@ -2126,5 +2250,130 @@ mod tests {
             }
             other => panic!("unexpected second msg {:?}", other),
         }
+    }
+}
+
+/// Cross-platform security regression tests that do not depend on the
+/// macOS-only sandbox trampoline. These run on Linux (and macOS) so
+/// the fix for the privilege-escalation attack against
+/// `LaunchAgentfsSandbox` and the world-writable socket regression is
+/// covered by CI on Linux too.
+#[cfg(all(test, unix))]
+mod security_regression_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    /// Attack scenario captured as a test:
+    ///
+    /// A local user (peer_uid != 0) connects to the snapshots daemon
+    /// and asks it to launch a sandboxed process with `uid = 0`. When
+    /// the daemon runs as the macOS LaunchDaemon (uid 0) this would
+    /// otherwise hand the attacker a root shell via the trampoline's
+    /// `setuid(0)` pre_exec hook (`crates/ah-fs-snapshots-daemon/src/
+    /// server.rs::handle_launch_agentfs_sandbox`).
+    ///
+    /// `authorize_sandbox_launch` must refuse this regardless of what
+    /// later seatbelt / chroot defenses are configured to do.
+    #[test]
+    fn rejects_uid_escalation_from_non_root_peer() {
+        // Attacker is a regular user (uid 1000) but asks to run as
+        // uid 0 (root). The daemon must refuse before it ever reaches
+        // the macOS-only handler.
+        let peer = Some(PeerCred {
+            uid: 1000,
+            gid: 1000,
+        });
+        let result = authorize_sandbox_launch(0, peer);
+        assert!(
+            result.is_err(),
+            "uid escalation to root must be denied for non-root peer"
+        );
+        let msg = result.unwrap_err();
+        assert!(
+            msg.contains("LaunchAgentfsSandbox refused"),
+            "error must explain the denial: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn rejects_uid_escalation_to_other_user() {
+        // Attacker (uid 1000) asks to run as another user (uid 1001).
+        // Still an escalation/impersonation: must be refused.
+        let peer = Some(PeerCred {
+            uid: 1000,
+            gid: 1000,
+        });
+        assert!(authorize_sandbox_launch(1001, peer).is_err());
+    }
+
+    #[test]
+    fn allows_peer_running_as_self() {
+        // Legitimate use: a non-root peer asks the daemon to spawn a
+        // sandbox running as the peer's own uid.
+        let peer = Some(PeerCred {
+            uid: 1000,
+            gid: 1000,
+        });
+        assert!(authorize_sandbox_launch(1000, peer).is_ok());
+    }
+
+    #[test]
+    fn allows_root_peer_to_impersonate() {
+        // A root-authenticated peer can already exec arbitrary
+        // processes; permitting impersonation through the trampoline
+        // does not increase its authority.
+        let peer = Some(PeerCred { uid: 0, gid: 0 });
+        assert!(authorize_sandbox_launch(1000, peer).is_ok());
+        assert!(authorize_sandbox_launch(0, peer).is_ok());
+    }
+
+    #[test]
+    fn rejects_unverified_peer_requesting_escalation() {
+        // If we can't read peer creds, the only safe behavior is to
+        // refuse any uid that isn't the daemon's own. Whatever the
+        // daemon's own euid is, asking for `daemon_uid + 1` must
+        // always be refused.
+        let daemon_uid = unsafe { libc::geteuid() };
+        let escalation_target = daemon_uid.wrapping_add(1);
+        assert!(authorize_sandbox_launch(escalation_target, None).is_err());
+    }
+
+    /// `DaemonServer::new` must not create the listener socket with
+    /// permissions that allow "other" (non owner/group) users to
+    /// connect. A world-writable socket combined with the macOS
+    /// LaunchDaemon (root) would mean any local user could exercise
+    /// the privileged trampoline.
+    #[tokio::test]
+    async fn socket_is_not_world_accessible() {
+        let dir = tempdir().expect("tempdir");
+        let socket_path = dir.path().join("ah-fs-snapshots-daemon.sock");
+        let state = Arc::new(DaemonState::new(
+            "info".to_string(),
+            false,
+            dir.path().to_path_buf(),
+            vec![],
+            vec![],
+        ));
+        let server = DaemonServer::new(socket_path.clone(), state).expect("create server");
+        // We only need the file metadata; let the server drop without
+        // serving anything.
+        let meta = std::fs::metadata(&socket_path).expect("socket metadata");
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o007,
+            0,
+            "socket {:?} must not be readable/writable by 'other' (mode = {:#o})",
+            socket_path,
+            mode
+        );
+        // Defense in depth: also make sure we did not regress to the
+        // historical 0o666 default that exposed the trampoline.
+        assert_ne!(
+            mode, 0o666,
+            "socket must not be world-writable (regression of 0o666 default)"
+        );
+        drop(server);
     }
 }
