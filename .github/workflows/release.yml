@@ -270,92 +270,17 @@ jobs:
       #     share/ah-lib/  (M3: standard library)
       # Run tarball creation inside nix develop to ensure tools like `file`
       # are available on NixOS runners.
-      - name: Create portable binaries tarball
-        run: |
-          bash -c '
-            VERSION="${GITHUB_REF_NAME#v}"
-            TARBALL_DIR="agent-harbor-portable-x86_64-linux"
+      # Package the portable + musl-static CLI tarballs (logic in scripts/, run via
+      # `just` so it executes in the reproducible Nix dev shell — `file`/`tar` etc.).
+      - name: Package portable Linux tarballs
+        run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}"
 
-            mkdir -p "${TARBALL_DIR}/bin"
-
-            # Copy binaries from each portable package (all fully static)
-            cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
-            cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
-            cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
-
-            # M3: Include ah-lib standard library in portable tarball
-            cp -r ah-lib "${TARBALL_DIR}/share/ah-lib"
-
-            echo "Binary types:"
-            file "${TARBALL_DIR}/bin/"*
-
-            # Create the tarball
-            tar -czvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
-
-            echo "Created portable tarball:"
-            ls -la "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
-            echo ""
-            echo "Contents:"
-            tar -tvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
-          '
-
-      # Create a separate tarball for musl static binaries.
-      # These are fully static (no library dependencies) and work on ANY Linux.
-      - name: Create musl static binaries tarball
-        run: |
-          bash -c '
-            VERSION="${GITHUB_REF_NAME#v}"
-            TARBALL_DIR="agent-harbor-static-x86_64-linux"
-
-            mkdir -p "${TARBALL_DIR}/bin"
-
-            # Copy musl static binary
-            cp -L result-ah-musl/bin/ah "${TARBALL_DIR}/bin/"
-
-            echo "Binary types:"
-            file "${TARBALL_DIR}/bin/"*
-
-            # Create the tarball
-            tar -czvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
-
-            echo "Created static tarball:"
-            ls -la "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
-            echo ""
-            echo "Contents:"
-            tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
-          '
-
-      # M25: Verify portable/static tarballs have no Nix dependencies.
-      # The portable tarball should have no /nix/store references.
-      # The static tarball should contain fully static binaries.
+      # M25: portable tarball has no /nix/store refs; static tarball is fully static.
       - name: Verify portable tarball dependencies (M25)
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-
-          echo "Verifying portable tarball..."
-          ./scripts/verify-package-deps.sh "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
-
-          echo ""
-          echo "Verifying static tarball (should be fully static)..."
-          ./scripts/verify-package-deps.sh --check-static "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+        run: just verify-portable-linux-tarballs "${GITHUB_REF_NAME#v}"
 
       - name: Collect artifacts
-        run: |
-          mkdir -p dist
-
-          # Lightweight packages (M17/M18) are already in dist/ from nfpm build.
-          # They're named: agent-harbor_*.deb, agent-harbor-cli_*.deb, etc.
-
-          # Nix bundler packages (M18) are symlinks into the store; dereference them.
-          # They're named with -nix suffix: agent-harbor-nix_*.deb, etc.
-          # Split packages
-          cp -L result-deb-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
-          cp -L result-rpm-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
-          # Combined packages
-          cp -L result-deb-nix/* dist/ 2>/dev/null || true
-          cp -L result-rpm-nix/* dist/ 2>/dev/null || true
-          # AppImage (Nix bundler only, no lightweight variant)
-          cp -L result-appimage/* dist/ 2>/dev/null || true
+        run: just collect-linux-artifacts
 
           echo "Built packages:"
           ls -la dist/
