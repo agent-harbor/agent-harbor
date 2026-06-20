@@ -133,6 +133,16 @@ impl MockAccessPoint {
                         }
                     }
 
+                    // SC3: answer the executor's bidi Hello control
+                    // stream with an authorizing HelloAck so the pool's
+                    // `send_hello_and_await_ack` completes and heartbeats
+                    // start flowing. Runs on a sibling task so the uni
+                    // drain loop below can run concurrently.
+                    let hello_conn = conn.clone();
+                    tokio::spawn(async move {
+                        answer_hello(&hello_conn).await;
+                    });
+
                     loop {
                         match conn.accept_uni().await {
                             Ok(mut recv) => {
@@ -182,6 +192,51 @@ impl MockAccessPoint {
         self.endpoint.close(0u32.into(), b"test shutdown");
         let _ = self.endpoint.wait_idle().await;
         self.accept_task.abort();
+    }
+}
+
+/// Accept the executor's SC3 bidi control stream, read its
+/// `ControlMessage::Hello`, and reply with an authorizing `HelloAck` —
+/// the minimal subset of the production access point's
+/// `handle_executor_connection` handshake. Without it the pool's
+/// `send_hello_and_await_ack` would block forever and no uni heartbeats
+/// would ever reach the mock.
+async fn answer_hello(conn: &Connection) {
+    use ah_connectivity::control_messages::{ControlMessage, HelloAck};
+
+    let (mut send, mut recv) = match conn.accept_bi().await {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut tenant_id = String::new();
+    loop {
+        match recv.read(&mut chunk).await {
+            Ok(Some(0)) | Ok(None) => break,
+            Ok(Some(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 1024 * 1024 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if let Ok(ControlMessage::Hello(hello)) = serde_json::from_slice::<ControlMessage>(&buf) {
+        tenant_id = hello.authz_context.tenant_id.clone();
+    }
+
+    let ack = HelloAck {
+        tenant_id,
+        authorized: true,
+        message: Some("mock access point: welcome".to_string()),
+        authorized_at: chrono::Utc::now(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&ControlMessage::HelloAck(ack)) {
+        let _ = send.write_all(&bytes).await;
+        let _ = send.finish();
     }
 }
 
