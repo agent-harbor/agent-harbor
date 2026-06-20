@@ -453,6 +453,7 @@ impl MockServerDependencies {
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             admission: None,
+            safety_controller: None,
         };
 
         Ok(Self {
@@ -1819,6 +1820,7 @@ impl RealAgentDependencies {
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             admission: None,
+            safety_controller: None,
         };
 
         Ok(Self {

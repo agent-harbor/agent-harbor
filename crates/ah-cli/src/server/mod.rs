@@ -33,6 +33,12 @@ pub mod pull_rpc_dispatcher;
 pub mod in_vm_local_services;
 // LR1 — production ServiceActivator implementations.
 pub mod service_activator;
+// Durable-Execution-State-and-HA M8b — emergency safety controller: the
+// independent stop/terminate path that keeps working during a Postgres outage
+// (CostControlCapability mint/verify + resource_generation fencing + the
+// SafetyActionStore conditional create + provider idempotency + ledger import
+// on recovery). Provider credentials live ONLY here.
+pub mod safety_controller;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};

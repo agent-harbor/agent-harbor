@@ -674,6 +674,81 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
+        // Durable-Execution-State-and-HA M8b (§4 "Stop/terminate stays available
+        // → an independent safety-action store"): construct the emergency
+        // SafetyController, backed by the OLTP-independent FsSafetyActionStore on
+        // a configured durable path and the SAME provider orchestrators the M4
+        // operations worker uses (provider creds live ONLY in the controller).
+        // The production stop/terminate handler falls back to it when the normal
+        // OLTP control write fails because Postgres is unavailable, and its
+        // recorded actions import into the M4 operations ledger on recovery.
+        let safety_controller: Option<Arc<crate::server::safety_controller::SafetyController>> = {
+            let safety_dir = std::env::var("AH_SAFETY_ACTION_STORE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    daemon_db_path
+                        .parent()
+                        .map(|p| p.join("safety-action-store"))
+                        .unwrap_or_else(|| std::path::PathBuf::from("safety-action-store"))
+                });
+            match ah_local_db::FsSafetyActionStore::open(&safety_dir) {
+                Ok(store) => {
+                    // The capability-signing key is a fleet secret. Reuse the
+                    // server JWT secret when set (so the same fleet secret rotates
+                    // both), else a stable per-deployment fallback.
+                    let signing_key = nonempty_env("AH_JWT_SECRET")
+                        .unwrap_or_else(|| "ah-safety-capability-signing-key".to_string());
+                    // The descriptor sealing root is a separate controller-only
+                    // secret (encrypt-then-MAC the sealed projection).
+                    let sealer_root = nonempty_env("AH_SAFETY_DESCRIPTOR_KEY")
+                        .unwrap_or_else(|| format!("{signing_key}|safety-descriptor-root"));
+                    let signer = crate::server::safety_controller::CapabilitySigner::new(
+                        signing_key.into_bytes(),
+                    );
+                    let sealer = crate::server::safety_controller::DescriptorSealer::from_root(
+                        sealer_root.as_bytes(),
+                    );
+                    let orchestrators = resolve_operations_worker_orchestrators().await;
+                    let controller =
+                        Arc::new(crate::server::safety_controller::SafetyController::new(
+                            Arc::new(store),
+                            signer,
+                            sealer,
+                            orchestrators,
+                        ));
+                    // The fallback adapter pairs the controller with the OLTP
+                    // pool so the launch path can pre-mint capabilities while
+                    // Postgres is up; the outage stop path never touches the pool.
+                    let fallback = Arc::new(
+                        crate::server::safety_controller::SafetyControllerFallback::new(
+                            controller.clone(),
+                            state.db.pool().clone(),
+                        ),
+                    );
+                    state.safety_controller = Some(
+                        fallback as Arc<dyn ah_rest_server::safety_fallback::SessionStopFallback>,
+                    );
+                    tracing::info!(
+                        safety_dir = %safety_dir.display(),
+                        "M8b: emergency SafetyController installed (independent safety-action \
+                         store; stop/terminate stays available during a Postgres outage)"
+                    );
+                    Some(controller)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        safety_dir = %safety_dir.display(),
+                        "M8b: could not open the safety-action store; emergency stop/terminate \
+                         fallback disabled (a stop during a Postgres outage will surface the DB error)"
+                    );
+                    None
+                }
+            }
+        };
+
         // Durable-Execution-State-and-HA M3: run the reconciler/reaper
         // STARTUP PASS before the REST server begins admitting new launches,
         // then spawn the periodic loop. The startup pass re-establishes the
@@ -822,6 +897,62 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     tracing::warn!(
                         error = %err,
                         "M5: could not open the lease DB; command-dispatch worker not started"
+                    );
+                }
+            }
+        }
+
+        // Durable-Execution-State-and-HA M8b (§4): recovery import hook. On
+        // Postgres recovery, emergency safety actions recorded during an outage
+        // must land in the M4 operations ledger. Spawn a background loop that
+        // periodically calls `import_into_ledger` (idempotent: a no-op when the
+        // store is empty / records are already reconciled, and it simply skips
+        // when the primary is still unavailable). This mirrors how M4/M5 wired
+        // their pollers in this runtime. Any replica may run it (the import is
+        // conditional on `operation_id == action_id`).
+        if let Some(controller) = safety_controller.clone() {
+            match ah_local_db::Database::open(
+                &format!("sqlite:{lease_db_path}"),
+                &Default::default(),
+            )
+            .await
+            {
+                Ok(db) => {
+                    let pool = db.pool().clone();
+                    let interval_secs = std::env::var("AH_SAFETY_IMPORT_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(15);
+                    tokio::spawn(async move {
+                        // Keep the DB handle alive for the lifetime of the loop.
+                        let _db = db;
+                        let mut tick =
+                            tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+                        loop {
+                            tick.tick().await;
+                            match controller.import_into_ledger(&pool).await {
+                                Ok(0) => {}
+                                Ok(n) => tracing::info!(
+                                    imported = n,
+                                    "M8b: imported deferred safety actions into the operations ledger on recovery"
+                                ),
+                                Err(e) => tracing::debug!(
+                                    error = %e,
+                                    "M8b: safety-action ledger import skipped (primary unavailable or transient error)"
+                                ),
+                            }
+                        }
+                    });
+                    tracing::info!(
+                        interval_secs,
+                        "M8b: safety-action recovery import loop running (deferred emergency \
+                         actions reconcile into the M4 operations ledger on Postgres recovery)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M8b: could not open the lease DB; safety-action recovery import loop not started"
                     );
                 }
             }

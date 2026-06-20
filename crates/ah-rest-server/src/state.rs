@@ -2290,6 +2290,22 @@ pub struct AppState {
     /// is not under DB pressure) admits every launch. Installed by the daemon
     /// runtime wiring alongside the per-workload connection budgets.
     pub admission: Option<std::sync::Arc<ah_local_db::AdmissionController>>,
+
+    /// Durable-Execution-State-and-HA M8b (§4 "Stop/terminate stays available →
+    /// an independent safety-action store"): the emergency safety controller.
+    /// When `Some`, the production stop/terminate handler falls back to it if the
+    /// normal OLTP write fails because Postgres is unavailable — routing the
+    /// stop/terminate through the OLTP-independent `FsSafetyActionStore` (verify
+    /// a pre-minted `CostControlCapability`, open + `resource_generation`-fence
+    /// the sealed `SafetyResourceDescriptor`, conditional create, then an
+    /// idempotent provider op keyed by the `action_id`). It is the **only**
+    /// holder of provider credentials on this path. The recorded actions import
+    /// into the M4 operations ledger on Postgres recovery. `None` (the default
+    /// for tests and single-node local mode not under DB pressure) disables the
+    /// fallback, so a stop simply surfaces the underlying error. Installed by the
+    /// daemon runtime wiring alongside the admission gate + workers.
+    pub safety_controller:
+        Option<std::sync::Arc<dyn crate::safety_fallback::SessionStopFallback>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

@@ -723,11 +723,17 @@
       status: passing
       impl: weighted_fair_dispatch_no_org_starvation in crates/ah-cli/tests/durable_execution_m8.rs
     - test_name: degraded_mode_matrix_holds_during_db_outage
-      description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix.
+      description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix. The stop/terminate row is driven THROUGH the production stop handler (handlers::sessions::stop_session) with Postgres forced down, asserting the handler itself falls back to the independent safety path.
+      status: passing
+      impl: degraded_mode_matrix_holds_during_db_outage in crates/ah-cli/tests/durable_execution_m8b.rs
     - test_name: emergency_stop_via_safety_action_store
-      description: a NEW stop/terminate while Postgres is down proceeds only with a valid CostControlCapability + current safety descriptor + a conditional create_if_absent in the SafetyActionStore + an idempotent provider op; the action_id is the provider idempotency key; a stale resource_generation is rejected; the record imports into the operations ledger on recovery; absent any precondition, only already-persisted stop workflows continue. No silent mutation, no custom peer-replicated WAL.
+      description: a NEW stop/terminate while Postgres is down proceeds only with a valid CostControlCapability + current safety descriptor + a conditional create_if_absent in the SafetyActionStore + an idempotent provider op; the action_id is the provider idempotency key; a stale resource_generation is rejected; the record imports into the operations ledger on recovery; absent any precondition, only already-persisted stop workflows continue. No silent mutation, no custom peer-replicated WAL. The accepted stop is issued THROUGH the production stop handler (handlers::sessions::stop_session) with Postgres forced down, proving the safety path is reachable from the real stop/terminate path (not only a direct controller call); the negative guards (stale generation, forged capability) are checked at the controller the handler routes into.
+      status: passing
+      impl: emergency_stop_via_safety_action_store in crates/ah-cli/tests/durable_execution_m8b.rs
     - test_name: cost_control_capability_is_scoped_and_short_lived
       description: a CostControlCapability is minted only after the live-membership + permission check, expires within 5 minutes, grants only executor.stop/terminate (never start/resize/provision/billing), and is rotated on acting-org change.
+      status: passing
+      impl: cost_control_capability_is_scoped_and_short_lived in crates/ah-cli/tests/durable_execution_m8b.rs
     - test_name: gateway_loss_after_receive_before_append_does_not_lose_event
       description: a gateway dies after receiving a frame but before the append store durably acked it; the executor still holds it (not acked) and replays it — no acked-event loss, gateway memory is never the sole durable copy.
     - test_name: gateway_loss_after_append_before_ack_causes_deduped_replay

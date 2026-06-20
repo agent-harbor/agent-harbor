@@ -24,6 +24,7 @@ pub mod operations;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
+pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod session_events;
@@ -123,6 +124,15 @@ pub use instance_leases::{
 };
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
+
+/// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
+/// the emergency ledger that keeps stop/terminate available during a Postgres
+/// outage — a strongly-consistent conditional-create store INDEPENDENT of the
+/// OLTP pool, with the shipped filesystem-atomic backend.
+pub use safety_action_store::{
+    ActionId, CreateResult, FsSafetyActionStore, Page, SafetyActionKind, SafetyActionRecord,
+    SafetyActionRequest, SafetyActionResult, SafetyActionStore, SafetyStoreError, SafetyStoreResult,
+};
 
 /// Database-time helpers (Durable-Execution-State-and-HA M4 §4): lease
 /// deadlines + expiry are computed/compared in DB time, never host clocks.

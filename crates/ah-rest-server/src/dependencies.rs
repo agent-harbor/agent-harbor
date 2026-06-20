@@ -695,6 +695,7 @@ impl DefaultServerDependencies {
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             admission: None,
+            safety_controller: None,
         };
 
         // Best-effort: pick up adapter manifests from

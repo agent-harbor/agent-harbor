@@ -352,6 +352,36 @@ pub async fn launch(
                 );
             }
 
+            // Durable-Execution-State-and-HA M8b (§4): register this session's
+            // emergency stop/terminate state while Postgres is UP. The controller
+            // runs the live-membership + named-permission check, pre-mints a
+            // ≤5-min CostControlCapability, and seals the resource descriptor, so
+            // a later stop/terminate can fall back to the OLTP-independent safety
+            // path during a Postgres outage. Best-effort: a failure here leaves
+            // the session without an emergency fallback but does not fail the
+            // launch (the normal stop path keeps working while Postgres is up).
+            if let Some(safety) = state.safety_controller.as_ref() {
+                let reg = crate::safety_fallback::SafetyLaunchRegistration {
+                    session_id: session_id.clone(),
+                    tenant_id: tenant_id.clone(),
+                    acting_org_id: tenant_id.clone(),
+                    user_id: tenant_id.clone(),
+                    executor_id: vm_id.clone(),
+                    provider_uri: vm_id.clone(),
+                    orchestrator: req.vm_orchestrator.clone(),
+                    lease_id: Some(session_id.clone()),
+                    resource_generation: 0,
+                };
+                if let Err(e) = safety.register_launch(reg).await {
+                    warn!(
+                        vm_id = %vm_id,
+                        session_id = %session_id,
+                        error = %e,
+                        "M8b: safety registration skipped; emergency stop fallback unavailable for this session"
+                    );
+                }
+            }
+
             // SC7: VM is enrolled and the in-VM daemon has a live
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return
