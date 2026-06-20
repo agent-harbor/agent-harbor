@@ -97,16 +97,27 @@ cd "$SCRIPT_DIR"
 # for these invocations only: invoke /usr/bin/swift explicitly (the macOS shim
 # that honors DEVELOPER_DIR) and set SDKROOT to the matching system SDK. The
 # cargo steps above keep the Nix SDK.
-SYSTEM_DEVELOPER_DIR="$(/usr/bin/xcode-select -p 2>/dev/null || echo /Library/Developer/CommandLineTools)"
-# Resolve the matching system SDK with the system xcrun, but FIRST drop the
-# inherited Nix SDKROOT — otherwise xcrun just echoes the Nix SDK path back and
-# the mismatch persists. (This was the bug in the previous attempt.)
-SYSTEM_SDKROOT="$(env -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+# CRITICAL: `xcode-select -p` ECHOES $DEVELOPER_DIR when that env var is set, and
+# the Nix devshell exports DEVELOPER_DIR=<nix apple-sdk>. So a plain
+# `xcode-select -p` returns the NIX path, not the real system selection — which is
+# exactly why earlier attempts kept linking the Nix SDK. Query it with
+# DEVELOPER_DIR (and SDKROOT) UNSET to get the persistent system toolchain, and
+# reject any /nix/store result as a belt-and-suspenders guard.
+SYSTEM_DEVELOPER_DIR="$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcode-select -p 2>/dev/null || true)"
+case "$SYSTEM_DEVELOPER_DIR" in
+  ""|/nix/store/*) SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools" ;;
+esac
+# Resolve the matching system SDK with the system xcrun, again with the Nix
+# DEVELOPER_DIR/SDKROOT dropped so xcrun cannot echo the Nix SDK back.
+SYSTEM_SDKROOT="$(env -u DEVELOPER_DIR -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+case "$SYSTEM_SDKROOT" in
+  /nix/store/*) SYSTEM_SDKROOT="" ;;
+esac
+echo "Using system Swift toolchain: DEVELOPER_DIR=$SYSTEM_DEVELOPER_DIR SDKROOT=${SYSTEM_SDKROOT:-<unset>}"
 swift_build() {
-  # Always neutralize the leaked Nix SDKROOT: set the resolved system SDK when we
-  # have one, otherwise unset it entirely so the system toolchain self-resolves
-  # its own matching SDK from DEVELOPER_DIR. Either way the Nix SDK never reaches
-  # /usr/bin/swift.
+  # Always neutralize the leaked Nix env: pin DEVELOPER_DIR to the resolved system
+  # toolchain and either set the resolved system SDK or unset SDKROOT so the system
+  # toolchain self-resolves its own matching SDK. The Nix SDK never reaches swift.
   if [ -n "$SYSTEM_SDKROOT" ]; then
     env DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" SDKROOT="$SYSTEM_SDKROOT" /usr/bin/swift build "$@"
   else
