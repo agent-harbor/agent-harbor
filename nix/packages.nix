@@ -1402,6 +1402,11 @@
         # in `nix/sc28-devcontainer-images.nix`. Same anti-recursion
         # rationale as `ah-followerd` above.
         ah-binary = ah-binary;
+        # SC28: surface the privileged filesystem/snapshot helpers for
+        # the devcontainer base image without routing through
+        # perSystem.packages and creating a self-reference cycle.
+        ah-fs-snapshot-daemon-binary = ah-fs-snapshot-daemon-binary;
+        agentfs-fuse-binary = agentfs-fuse-binary;
         # SC31: surface the in-VM AgentFS daemon for the same image so
         # the entrypoint shim can `command -v agentfs-daemon` and fork
         # it into the background at container start.

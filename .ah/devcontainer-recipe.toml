@@ -71,12 +71,14 @@ cache_key_inputs = [
 [stage.env]
 AH_PROJECT_ROOT = "/mnt/workspaces"
 
-# Mount the host's repo root inside the container so the bootstrap
-# script can find flake.nix / yarn.lock / package.json.
+# Mount the host's repo root read-only inside the container so the
+# bootstrap script can copy it into an image-local workspace before
+# running Linux build tools. Do not make this rw unless the calling
+# session explicitly selected an in-place workspace mode.
 [[stage.share]]
 host = "."
 tag = "workspaces"
-mode = "rw"
+mode = "ro"
 
 [output]
 tags = ["latest"]

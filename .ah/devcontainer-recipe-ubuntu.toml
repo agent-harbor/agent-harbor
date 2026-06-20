@@ -49,7 +49,7 @@ AH_BASE_FLAVOR = "ubuntu"
 [[stage.share]]
 host = "."
 tag = "workspaces"
-mode = "rw"
+mode = "ro"
 
 [output]
 tags = ["latest"]

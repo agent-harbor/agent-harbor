@@ -43,6 +43,12 @@
       # `ah` so the in-VM `InVmLocalServices::execute_agent` can wire an
       # `AgentFsProvider` to it (closes the SC30 in-VM AgentFS gap).
       agentfsDaemonPackage = config.legacyPackages.agentfs-daemon-binary or null;
+      # SC28/SC31: privileged snapshot + FUSE helpers are also part of
+      # the usable in-container development surface. Without them the
+      # container has sudo but cannot start `ah-fs-snapshots-daemon` or
+      # mount AgentFS branches.
+      fsSnapshotsDaemonPackage = config.legacyPackages.ah-fs-snapshot-daemon-binary or null;
+      agentfsFusePackage = config.legacyPackages.agentfs-fuse-binary or null;
 
       # Static `/etc/passwd` + `/etc/group` describing the SC27-pinned
       # users so the rootfs has a real user table (matters when the
@@ -191,6 +197,17 @@
           # falls back to the git-backed branch path).
           ++ lib.optionals (agentfsDaemonPackage != null) [
             agentfsDaemonPackage
+          ]
+          # SC28/SC31: bake the privileged snapshot daemon and FUSE host
+          # into the same base image. The project devcontainer grants
+          # SYS_ADMIN + /dev/fuse + sudo; these binaries make that
+          # capability usable instead of forcing developers to rebuild
+          # them inside a fresh container before snapshot-backed work.
+          ++ lib.optionals (fsSnapshotsDaemonPackage != null) [
+            fsSnapshotsDaemonPackage
+          ]
+          ++ lib.optionals (agentfsFusePackage != null) [
+            agentfsFusePackage
           ];
 
           config = {

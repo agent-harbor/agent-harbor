@@ -19,6 +19,28 @@
 
 set -uo pipefail
 
+USER_HOME="${HOME:-}"
+if [[ -z "$USER_HOME" ]]; then
+  USER_HOME="$(cd ~ && pwd)"
+fi
+export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
+export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+
+for nix_profile in \
+  "$USER_HOME/.nix-profile/etc/profile.d/nix.sh" \
+  /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh \
+  /etc/profile.d/nix.sh; do
+  if [[ -r "$nix_profile" ]]; then
+    # shellcheck disable=SC1090
+    source "$nix_profile"
+    break
+  fi
+done
+
+if [[ -x "$USER_HOME/.local/bin/setup-nix-substituters" ]]; then
+  "$USER_HOME/.local/bin/setup-nix-substituters" >/dev/null 2>&1 || true
+fi
+
 JSON=0
 for arg in "$@"; do
   case "$arg" in
@@ -42,6 +64,12 @@ done
 checks_json=""
 overall_passed=1
 saw_misconfig=0
+
+run_nix_develop() {
+  local timeout_secs="${AH_HEALTHCHECK_NIX_TIMEOUT_SECS:-300}"
+  timeout "$timeout_secs" nix develop . --accept-flake-config --command "$@" \
+    || timeout "$timeout_secs" nix develop path:. --accept-flake-config --command "$@"
+}
 
 emit_check() {
   local name="$1" ok="$2" details="$3" optional="${4:-false}"
@@ -84,12 +112,16 @@ else
   emit_check "nix" "false" "nix not on PATH"
 fi
 
-# 2. devshell — `nix develop -c true` succeeds.
+# 2. devshell — `nix develop -c true` succeeds. The fast path uses the
+# ordinary `.` flake reference so Nix can use Git filtering instead of
+# copying heavyweight build outputs. The helper falls back to `path:.`
+# for Git worktrees mounted into a container, where `.git` can point at
+# a host-only gitdir that is not present in the container namespace.
 if command -v nix >/dev/null 2>&1 && [[ -f flake.nix ]]; then
-  if nix develop --command true >/dev/null 2>&1; then
+  if run_nix_develop true >/dev/null 2>&1; then
     emit_check "devshell" "true" "default shell available"
   else
-    emit_check "devshell" "false" "nix develop failed (run nix develop -v for diagnostics)"
+    emit_check "devshell" "false" "nix develop failed for . and path:. (run nix develop . -v for diagnostics)"
   fi
 elif [[ ! -f flake.nix ]]; then
   saw_misconfig=1
@@ -104,6 +136,10 @@ if command -v just >/dev/null 2>&1; then
   emit_check "task-runner" "true" "$(just --version)"
 elif command -v make >/dev/null 2>&1; then
   emit_check "task-runner" "true" "$(make --version | head -1)"
+elif command -v nix >/dev/null 2>&1 && [[ -f flake.nix ]] \
+  && runner_details="$(run_nix_develop sh -lc 'command -v just >/dev/null 2>&1 && just --version || { command -v make >/dev/null 2>&1 && make --version | head -1; }' 2>/dev/null)" \
+  && [[ -n "$runner_details" ]]; then
+  emit_check "task-runner" "true" "$runner_details"
 else
   emit_check "task-runner" "false" "neither just nor make on PATH"
 fi
@@ -118,7 +154,7 @@ fi
 # 5. disk — free space above 5 GB (project-configurable via
 # AH_HEALTHCHECK_MIN_FREE_GB).
 threshold_gb="${AH_HEALTHCHECK_MIN_FREE_GB:-5}"
-free_kb="$(df -k . 2>/dev/null | awk 'NR==2 {print $4}')"
+free_kb="$(df -Pk . 2>/dev/null | tail -n 1 | tr -s ' ' | cut -d ' ' -f 4)"
 if [[ -n "$free_kb" ]]; then
   free_gb=$((free_kb / 1024 / 1024))
   if (( free_gb >= threshold_gb )); then
