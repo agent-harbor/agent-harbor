@@ -33,7 +33,9 @@
 //! Path-traversal safety: the per-file endpoints look up the absolute
 //! path **through the registered/auto-discovered list**, never by
 //! interpreting the URL `{name}` as a path. `{name}` is additionally
-//! constrained to `^[a-z0-9][a-z0-9-]{0,62}$`.
+//! constrained to `^[a-z0-9][a-z0-9-]{0,62}$`. Registered paths must
+//! resolve inside `<workspace>/.ah/`, and auto-discovery ignores
+//! symlinks so a workspace cannot expose arbitrary host files.
 
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
@@ -81,10 +83,31 @@ async fn build_listing(
 
     // The merge stats every entry and walks `<workspace>/.ah/` — all blocking
     // fs I/O. Run it on a blocking thread so the async worker is not stalled.
+    let task_id_for_listing = task_id.to_string();
     let files = tokio::task::spawn_blocking(move || {
-        // Start with registered entries by name.
+        // Start with registered entries by name. Treat stale or legacy
+        // registry entries that point outside `<workspace>/.ah/` as absent so
+        // all read/write handlers inherit the same path policy from lookup.
         let mut by_name: BTreeMap<String, ContextFile> = BTreeMap::new();
         for mut file in registered {
+            let Some(ref ws_path) = workspace_path else {
+                tracing::warn!(
+                    task_id = %task_id_for_listing,
+                    name = %file.name,
+                    "Skipping registered context file for task without workspace path"
+                );
+                continue;
+            };
+            if let Err(e) = validate_registered_context_file_path(ws_path, &file.path) {
+                tracing::warn!(
+                    task_id = %task_id_for_listing,
+                    name = %file.name,
+                    path = %file.path,
+                    error = %e,
+                    "Skipping unsafe registered context file"
+                );
+                continue;
+            }
             file.source = ContextFileSource::Registered;
             populate_fs_metadata(&mut file);
             by_name.insert(file.name.clone(), file);
@@ -111,13 +134,134 @@ async fn build_listing(
     Ok(files)
 }
 
+/// Validate a task-registered context-file path.
+///
+/// Registered context files are absolute daemon host paths, but the REST API
+/// later dereferences those paths for read and write operations. Keep that
+/// capability scoped to files under the task workspace's `.ah/` directory.
+pub(crate) fn validate_registered_context_file_path(
+    workspace_path: &str,
+    raw_path: &str,
+) -> Result<(), String> {
+    let workspace = FilePath::new(workspace_path);
+    if !workspace.is_absolute() {
+        return Err(format!(
+            "workspace_path '{}' must be an absolute path when taskContextFiles are provided",
+            workspace_path
+        ));
+    }
+
+    let target = FilePath::new(raw_path);
+    if !target.is_absolute() {
+        return Err(format!(
+            "taskContextFiles path '{}' must be an absolute path",
+            raw_path
+        ));
+    }
+    if target
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "taskContextFiles path '{}' must not contain '..' components",
+            raw_path
+        ));
+    }
+
+    let ah_root = workspace.join(".ah");
+    if std::fs::symlink_metadata(&ah_root)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "workspace context directory '{}' must not be a symlink",
+            ah_root.display()
+        ));
+    }
+    let normalized_ah_root = normalize_context_path_for_validation(&ah_root)?;
+    let normalized_target = normalize_context_path_for_validation(target)?;
+
+    if !normalized_target.starts_with(&normalized_ah_root) {
+        return Err(format!(
+            "taskContextFiles path '{}' must resolve inside workspace context directory '{}'",
+            raw_path,
+            ah_root.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn normalize_context_path_for_validation(path: &FilePath) -> Result<PathBuf, String> {
+    let normalized = normalize_context_path_components(path)?;
+    if normalized.exists() {
+        return Ok(dunce::canonicalize(&normalized).unwrap_or(normalized));
+    }
+
+    canonicalize_context_existing_ancestor(&normalized)
+}
+
+fn canonicalize_context_existing_ancestor(path: &FilePath) -> Result<PathBuf, String> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+
+    while !ancestor.exists() {
+        let Some(file_name) = ancestor.file_name() else {
+            return Ok(path.to_path_buf());
+        };
+        suffix.push(file_name.to_os_string());
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| "Path traversal above root not allowed".to_string())?;
+    }
+
+    let mut canonical = dunce::canonicalize(ancestor).unwrap_or_else(|_| {
+        normalize_context_path_components(ancestor).unwrap_or_else(|_| ancestor.to_path_buf())
+    });
+    for component in suffix.iter().rev() {
+        canonical.push(component);
+    }
+    Ok(canonical)
+}
+
+fn normalize_context_path_components(path: &FilePath) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {
+                normalized.push(std::path::MAIN_SEPARATOR_STR);
+            }
+            std::path::Component::Normal(c) => {
+                normalized.push(c);
+            }
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("Path traversal above root not allowed".to_string());
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+            }
+        }
+    }
+
+    Ok(normalized)
+}
+
 /// Stat the file at `file.path` and populate `last_modified`, `size`,
 /// and `etag`. If the file does not yet exist or stat fails, the
 /// fields are left empty/None — the entry is still reported (so the
 /// UI can surface a "not yet created" placeholder).
 fn populate_fs_metadata(file: &mut ContextFile) {
     let path = FilePath::new(&file.path);
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            file.size = None;
+            file.last_modified = String::new();
+            file.etag = String::new();
+        }
         Ok(meta) => {
             file.size = Some(meta.len());
             if let Ok(modified) = meta.modified() {
@@ -179,6 +323,10 @@ fn compute_etag(path: &str, meta: &std::fs::Metadata) -> String {
 /// skipped silently.
 fn auto_discover(workspace_path: &str) -> Vec<ContextFile> {
     let dir = FilePath::new(workspace_path).join(".ah");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return Vec::new(),
+    }
     let entries = match std::fs::read_dir(&dir) {
         Ok(it) => it,
         Err(_) => return Vec::new(),
@@ -187,7 +335,14 @@ fn auto_discover(workspace_path: &str) -> Vec<ContextFile> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => continue,
+        }
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        if validate_registered_context_file_path(workspace_path, path_str).is_err() {
             continue;
         }
         let file_name = match path.file_name().and_then(|s| s.to_str()) {
@@ -291,7 +446,7 @@ pub async fn get_context_file(
     let read_path = entry.path.clone();
     let read_name = name.clone();
     let (bytes, last_modified) = tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&read_path).map_err(|e| {
+        let bytes = read_file_no_follow(&read_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ServerError::NotFound(format!(
                     "context file '{}' not yet created on disk",
@@ -301,7 +456,7 @@ pub async fn get_context_file(
                 ServerError::Internal(format!("Failed to read context file: {e}"))
             }
         })?;
-        let last_modified = std::fs::metadata(&read_path)
+        let last_modified = std::fs::symlink_metadata(&read_path)
             .ok()
             .and_then(|meta| meta.modified().ok())
             .map(format_http_date);
@@ -386,7 +541,7 @@ pub async fn put_context_file(
     let body_bytes = body.into_bytes();
     let (new_etag, new_modified, new_size) = tokio::task::spawn_blocking(move || {
         if let Some((raw, parsed)) = if_unmodified_since {
-            if let Ok(meta) = std::fs::metadata(&write_path) {
+            if let Ok(meta) = std::fs::symlink_metadata(&write_path) {
                 if let Ok(modified) = meta.modified() {
                     if modified > parsed {
                         return Err(ServerError::PreconditionFailed(format!(
@@ -406,7 +561,9 @@ pub async fn put_context_file(
         })?;
 
         // Re-stat to produce a fresh ETag for the response.
-        let new_meta = std::fs::metadata(&write_path).ok();
+        let new_meta = std::fs::symlink_metadata(&write_path)
+            .ok()
+            .filter(|meta| meta.file_type().is_file());
         let new_etag = new_meta.as_ref().map(|m| compute_etag(&write_path, m)).unwrap_or_default();
         let new_modified = new_meta.as_ref().and_then(|m| m.modified().ok()).map(format_http_date);
         let new_size = new_meta.map(|m| m.len()).unwrap_or(0);
@@ -481,19 +638,25 @@ pub async fn append_context_file(
         }
 
         use std::io::Write as _;
-        let mut f =
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| {
-                ServerError::Internal(format!(
-                    "Failed to open '{}' for append: {}",
-                    path.display(),
-                    e
-                ))
-            })?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = options.open(&path).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to open '{}' for append: {}",
+                path.display(),
+                e
+            ))
+        })?;
         f.write_all(text.as_bytes()).map_err(|e| {
             ServerError::Internal(format!("Failed to append to '{}': {}", path.display(), e))
         })?;
 
-        let meta = std::fs::metadata(&path).ok();
+        let meta = std::fs::symlink_metadata(&path).ok().filter(|meta| meta.file_type().is_file());
         let etag = meta.as_ref().map(|m| compute_etag(&etag_path, m)).unwrap_or_default();
         let size = meta.map(|m| m.len()).unwrap_or(0);
         Ok::<_, ServerError>((size, etag))
@@ -508,6 +671,34 @@ pub async fn append_context_file(
         "appendedBytes": appended_bytes,
     });
     Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+fn read_file_no_follow(path: &str) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "context file path is a symlink",
+            ));
+        }
+        std::fs::read(path)
+    }
 }
 
 /// Write `bytes` to `path`, replacing any existing file, via a temp +
@@ -597,5 +788,88 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_registered_context_file_path_accepts_workspace_ah_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah = tmp.path().join(".ah");
+        std::fs::create_dir_all(&ah).unwrap();
+        let path = ah.join("instructions.md");
+
+        assert!(
+            validate_registered_context_file_path(
+                tmp.path().to_str().unwrap(),
+                path.to_str().unwrap()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_registered_context_file_path_rejects_outside_workspace_ah() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah = tmp.path().join(".ah");
+        std::fs::create_dir_all(&ah).unwrap();
+        let outside = tmp.path().join("outside.md");
+
+        let err = validate_registered_context_file_path(
+            tmp.path().to_str().unwrap(),
+            outside.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("must resolve inside workspace context directory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_registered_context_file_path_rejects_parent_components() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah = tmp.path().join(".ah");
+        std::fs::create_dir_all(&ah).unwrap();
+        let path = ah.join("nested").join("..").join("instructions.md");
+
+        let err = validate_registered_context_file_path(
+            tmp.path().to_str().unwrap(),
+            path.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("must not contain '..'"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_registered_context_file_path_rejects_symlinked_ah_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-ah");
+        std::fs::create_dir_all(&real).unwrap();
+        let ah = tmp.path().join(".ah");
+        std::os::unix::fs::symlink(&real, &ah).unwrap();
+        let path = ah.join("instructions.md");
+
+        let err = validate_registered_context_file_path(
+            tmp.path().to_str().unwrap(),
+            path.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("must not be a symlink"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_discover_skips_symlink_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah = tmp.path().join(".ah");
+        std::fs::create_dir_all(&ah).unwrap();
+        std::fs::write(ah.join("backlog.md"), b"x").unwrap();
+        let outside = tmp.path().join("outside.md");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, ah.join("outside-secret.md")).unwrap();
+
+        let entries = auto_discover(tmp.path().to_str().unwrap());
+        let names = entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, vec!["backlog"]);
     }
 }

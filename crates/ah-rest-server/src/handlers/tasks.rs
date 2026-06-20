@@ -350,6 +350,37 @@ pub async fn create_task(
         })?;
     }
 
+    // Validate task-associated context files before creating any database
+    // records or sessions. These paths are later dereferenced by the context
+    // file REST API, so they must be scoped to the task workspace's `.ah/`
+    // directory at the request boundary.
+    if let Some(ref entries) = request.task_context_files {
+        let ws_path = request.workspace_path.as_deref().ok_or_else(|| {
+            ServerError::BadRequest(
+                "workspace_path is required when taskContextFiles are provided".to_string(),
+            )
+        })?;
+        for entry in entries {
+            ah_rest_api_contract::ContextFile::validate_name(&entry.name).map_err(|e| {
+                tracing::warn!(error = %e, "taskContextFiles entry has invalid name");
+                ServerError::BadRequest(e)
+            })?;
+            crate::handlers::context_files::validate_registered_context_file_path(
+                ws_path,
+                &entry.path,
+            )
+            .map_err(|e| {
+                tracing::warn!(
+                    name = %entry.name,
+                    path = %entry.path,
+                    error = %e,
+                    "taskContextFiles entry has unsafe path"
+                );
+                ServerError::BadRequest(e)
+            })?;
+        }
+    }
+
     if let Some(parent_session_id) = request.parent_session_id.as_deref() {
         require_tenant_parent_session(&state, &tenant_ctx, parent_session_id).await?;
     }
@@ -438,15 +469,9 @@ pub async fn create_task(
     // Register task-associated context files (the new typed listing,
     // distinct from the prompt-context `contextFiles` field). The
     // listing endpoint merges these with auto-discovered entries under
-    // `<workspace>/.ah/`. We validate names up front so a bad payload
-    // is rejected before any executor is spawned.
+    // `<workspace>/.ah/`. Entries were validated above before any side
+    // effects were created.
     if let Some(ref entries) = request.task_context_files {
-        for entry in entries {
-            ah_rest_api_contract::ContextFile::validate_name(&entry.name).map_err(|e| {
-                tracing::warn!(error = %e, "taskContextFiles entry has invalid name");
-                ServerError::BadRequest(e)
-            })?;
-        }
         state.task_context_files.register(&task_id, entries.clone()).await;
         tracing::debug!(
             task_id = %task_id,

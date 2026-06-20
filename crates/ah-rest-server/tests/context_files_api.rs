@@ -163,6 +163,12 @@ async fn create_task_and_get_id(base_url: &str, request: &CreateTaskRequest) -> 
         .expect("task_id in response")
 }
 
+async fn post_task(base_url: &str, request: &CreateTaskRequest) -> reqwest::Response {
+    let client = Client::new();
+    let url = format!("{}/api/v1/tasks", base_url);
+    client.post(&url).json(request).send().await.expect("post task")
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -240,6 +246,101 @@ async fn list_context_files_includes_registered_and_auto_discovered() {
     assert!(
         learned_entry.editable,
         "auto-discovered files default to editable"
+    );
+
+    server.abort();
+}
+
+/// Registered context files are host paths that the context-file
+/// endpoints later dereference. A task creation payload must not be
+/// able to register files outside the task workspace's `.ah/` tree.
+#[tokio::test]
+async fn registered_context_file_path_outside_workspace_is_rejected() {
+    let (tmp, workspace) = make_workspace();
+    let outside = tmp.path().join("outside-secret.md");
+    std::fs::write(&outside, "outside secret must not be registered\n").unwrap();
+
+    let registered = vec![ContextFile {
+        name: "outside-secret".into(),
+        path: outside.to_string_lossy().into_owned(),
+        purpose: "Malicious outside registration".into(),
+        editable: true,
+        append_only: false,
+        last_modified: String::new(),
+        size: None,
+        etag: String::new(),
+        source: ContextFileSource::Registered,
+    }];
+
+    let (base_url, server) = spawn_mock_server().await;
+    let response = post_task(
+        &base_url,
+        &task_request_with_context(
+            "outside context path attack",
+            Some(workspace.clone()),
+            registered,
+        ),
+    )
+    .await;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "taskContextFiles outside workspace/.ah must be rejected before registration; body: {body}"
+    );
+    assert!(
+        !body.contains("outside secret"),
+        "rejection must not include outside file contents"
+    );
+
+    server.abort();
+}
+
+/// Auto-discovery must not follow symlinks from `<workspace>/.ah/`
+/// to files outside the workspace. The forbidden effect is exposing
+/// the outside file through the context-file GET endpoint.
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_discovered_symlink_context_file_is_not_served() {
+    let (tmp, workspace) = make_workspace();
+    let outside = tmp.path().join("outside-secret.md");
+    std::fs::write(&outside, "outside secret must not be served\n").unwrap();
+    std::os::unix::fs::symlink(&outside, format!("{workspace}/.ah/outside-secret.md")).unwrap();
+
+    let (base_url, server) = spawn_mock_server().await;
+    let task_id = create_task_and_get_id(
+        &base_url,
+        &task_request_with_context("symlink context attack", Some(workspace.clone()), vec![]),
+    )
+    .await;
+
+    let client = Client::new();
+    let listing_url = format!("{}/api/v1/tasks/{}/context-files", base_url, task_id);
+    let listing_resp = client.get(&listing_url).send().await.expect("GET listing");
+    assert_eq!(listing_resp.status(), 200);
+    let listing: ListContextFilesResponse = listing_resp.json().await.expect("decode listing");
+    assert!(
+        listing.files.iter().all(|file| file.name != "outside-secret"),
+        "symlink-backed files must not be auto-discovered: {:?}",
+        listing.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>()
+    );
+
+    let get_url = format!(
+        "{}/api/v1/tasks/{}/context-files/outside-secret",
+        base_url, task_id
+    );
+    let resp = client.get(&get_url).send().await.unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert_ne!(
+        status,
+        reqwest::StatusCode::OK,
+        "symlink-backed context file should not be served"
+    );
+    assert!(
+        !body.contains("outside secret"),
+        "response must not include bytes read through the symlink"
     );
 
     server.abort();
