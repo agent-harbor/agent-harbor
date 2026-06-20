@@ -114,6 +114,12 @@ const VALID_PLAN: &str = r#"#+TITLE: Valid Test Plan
   :executive_summary: Plan with a completed M0 for check validation
   :END:
 
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Validate the milestone checker against a known-good plan
+  :related_specs: specs/Public/Status-Files.md
+  :END:
+
 * Milestones
 
 ** M0: Bootstrap
