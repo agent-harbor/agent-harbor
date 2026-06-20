@@ -27,10 +27,14 @@
 #   * starting-point materialization for a specific commit
 #
 # Expected env:
-#   AH_PROJECT_ROOT — defaults to `/workspaces/agent-harbor`. When
-#                     the recipe driver mounts the project source
-#                     elsewhere, set this to the in-container mount
-#                     point.
+#   AH_PROJECT_ROOT — defaults to `/mnt/workspaces`. This is the
+#                     read-only project source share supplied by the
+#                     recipe driver.
+#   AH_PROJECT_BUILD_ROOT — defaults to `/workspaces/agent-harbor`.
+#                           The script copies AH_PROJECT_ROOT here
+#                           before running Linux build tools, so
+#                           host worktrees are never modified by
+#                           devcontainer image preparation.
 #   AH_SKIP_DEVSHELL_WARMUP — set to "1" to skip the nix-develop
 #                             warmup (useful when the operator is
 #                             iterating on the bootstrap stage
@@ -51,7 +55,8 @@ fi
 
 export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
-PROJECT_ROOT="${AH_PROJECT_ROOT:-/workspaces/agent-harbor}"
+SOURCE_ROOT="${AH_PROJECT_ROOT:-/mnt/workspaces}"
+PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-/workspaces/agent-harbor}"
 
 can_sudo() {
   command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1
@@ -67,6 +72,11 @@ run_nix() {
   fi
 }
 
+run_nix_develop() {
+  run_nix develop . --accept-flake-config --command "$@" ||
+    run_nix develop path:. --accept-flake-config --command "$@"
+}
+
 chown_if_needed() {
   if [[ "$(id -u)" == "0" ]] || ! can_sudo; then
     return
@@ -80,11 +90,19 @@ chown_if_needed() {
 
 echo "==> [SC28 bootstrap] starting on $(hostname) as $USER_NAME" >&2
 echo "    base flavor:  $BASE_FLAVOR" >&2
+echo "    source root:  $SOURCE_ROOT" >&2
 echo "    project root: $PROJECT_ROOT" >&2
 
-if [[ ! -d "$PROJECT_ROOT" ]]; then
-  echo "FAIL: project root '$PROJECT_ROOT' is missing" >&2
+if [[ ! -d "$SOURCE_ROOT" ]]; then
+  echo "FAIL: project source '$SOURCE_ROOT' is missing" >&2
   exit 2
+fi
+
+if [[ "$SOURCE_ROOT" != "$PROJECT_ROOT" ]]; then
+  echo ">>> copying read-only project source into image-local workspace..." >&2
+  mkdir -p "$PROJECT_ROOT"
+  find "$PROJECT_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  cp -a "$SOURCE_ROOT"/. "$PROJECT_ROOT"/
 fi
 cd "$PROJECT_ROOT"
 
@@ -131,7 +149,7 @@ fi
 if [[ "$NIX_REQUIRED" == "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
   echo ">>> warming nix develop (heavy on cold cache)..." >&2
   if [[ -f flake.nix ]]; then
-    run_nix develop --accept-flake-config --command true
+    run_nix_develop true
   else
     echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
     exit 5
@@ -144,7 +162,7 @@ fi
 if [[ -f package.json && -f yarn.lock ]]; then
   echo ">>> running yarn install..." >&2
   if [[ "$NIX_REQUIRED" == "1" ]]; then
-    run_nix develop --command yarn install --immutable
+    run_nix_develop yarn install --immutable
   elif command -v yarn >/dev/null 2>&1; then
     yarn install --immutable
   else
@@ -158,7 +176,7 @@ fi
 echo ">>> [SC28 bootstrap] verification" >&2
 if [[ "$NIX_REQUIRED" == "1" ]]; then
   # nix-develop must produce a usable bash that can run `true`.
-  run_nix develop --command true >/dev/null
+  run_nix_develop true >/dev/null
   echo "    nix develop: usable" >&2
 fi
 if [[ -f package.json && -f yarn.lock ]]; then

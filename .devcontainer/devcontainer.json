@@ -54,7 +54,7 @@
     "--device=/dev/fuse",
     "--security-opt=apparmor:unconfined"
   ],
-  "postCreateCommand": "WORKSPACE_DIR=/workspaces/agent-harbor /home/agent/.local/bin/ah-devshell-warmup",
+  "postCreateCommand": "WORKSPACE_DIR=${containerWorkspaceFolder} /home/agent/.local/bin/ah-devshell-warmup",
   "postStartCommand": "/home/agent/.local/bin/sync-cargo-caches",
   "forwardPorts": [],
   "mounts": [

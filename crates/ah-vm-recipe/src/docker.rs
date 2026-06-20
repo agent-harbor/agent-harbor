@@ -980,7 +980,7 @@ user = "agent"
 [[stage.share]]
 host = "."
 tag = "workspaces"
-mode = "rw"
+mode = "ro"
 
 [stage.env]
 AH_PROJECT_ROOT = "/mnt/workspaces"

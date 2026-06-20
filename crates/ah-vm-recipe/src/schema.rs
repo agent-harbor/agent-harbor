@@ -510,6 +510,15 @@ impl Recipe {
                         stage.name, share.mode
                     )));
                 }
+                if self.base.kind == BaseKind::Devcontainer && share.mode != "ro" {
+                    return Err(RecipeError::Validation(format!(
+                        "stage '{}': devcontainer [[stage.share]].mode must be 'ro'; \
+                         devcontainer builds copy read-only source into an image-local \
+                         workspace, and host-write-through requires an explicit in-place \
+                         workspace mode",
+                        stage.name
+                    )));
+                }
             }
 
             // Secret source exclusivity.
@@ -1596,6 +1605,39 @@ tags = ["latest"]
         let err = Recipe::from_str(bad).expect_err("should reject share.mode='rwx'");
         let msg = format!("{err}");
         assert!(msg.contains("[[stage.share]].mode"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_devcontainer_rw_stage_share() {
+        let bad = r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+kind = "devcontainer"
+image = "debian:12-slim"
+family = "linux-debian-12"
+
+[[stage]]
+name = "s"
+script = "a.sh"
+
+[[stage.share]]
+host = "."
+tag = "ws"
+mode = "rw"
+
+[output]
+tags = ["latest"]
+"#;
+        let err = Recipe::from_str(bad).expect_err("should reject devcontainer rw share");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("devcontainer [[stage.share]].mode must be 'ro'"),
+            "got: {msg}"
+        );
     }
 
     #[test]

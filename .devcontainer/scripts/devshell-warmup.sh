@@ -15,7 +15,13 @@
 
 set -euo pipefail
 
-cd "${WORKSPACE_DIR:-/workspaces/agent-harbor}"
+if [[ -n "${WORKSPACE_DIR:-}" ]]; then
+  cd "$WORKSPACE_DIR"
+elif [[ -f flake.nix ]]; then
+  :
+else
+  cd /workspaces/agent-harbor
+fi
 
 USER_HOME="${HOME:-}"
 if [[ -z "$USER_HOME" ]]; then
@@ -36,6 +42,11 @@ run_nix() {
   else
     env "NIX_CONFIG=$NIX_CONFIG" nix "$@"
   fi
+}
+
+run_nix_develop() {
+  run_nix develop . --accept-flake-config --command "$@" ||
+    run_nix develop path:. --accept-flake-config --command "$@"
 }
 
 for nix_profile in \
@@ -73,6 +84,6 @@ if ! command -v nix >/dev/null 2>&1; then
 fi
 
 echo "==> Warming nix develop (this may take a while on cold cache)" >&2
-run_nix develop --accept-flake-config --command true
+run_nix_develop true
 
 echo "==> ah-devshell-warmup complete" >&2
