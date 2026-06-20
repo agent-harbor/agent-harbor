@@ -4345,6 +4345,14 @@ verify-portable-linux-tarballs version arch="x86_64":
 collect-linux-artifacts:
     ./scripts/collect-linux-artifacts.sh
 
+# M25: verify the lightweight dist/ packages have no /nix/store deps (release pipeline).
+verify-lightweight-packages-m25:
+    ./scripts/verify-lightweight-packages-m25.sh
+
+# Collect electron-builder Linux packages for an arch (x64/arm64) into dist/.
+collect-electron-artifacts arch:
+    ./scripts/collect-electron-artifacts.sh {{arch}}
+
 # Build lightweight agent-harbor .deb package (default, recommended)
 bundle-deb:
     ./scripts/build-lightweight-packages.sh deb agent-harbor

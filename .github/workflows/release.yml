@@ -302,65 +302,7 @@ jobs:
       # We only check lightweight packages (not -nix packages, which intentionally
       # include the Nix closure for offline/air-gapped environments).
       - name: Verify package dependencies (M25)
-        run: |
-          echo "Verifying lightweight packages have no /nix/store dependencies..."
-          echo ""
-
-          FAILED=0
-
-          # Check .deb packages (excluding Nix bundler packages which have version 1.0)
-          # Nix bundler packages intentionally contain the full Nix closure
-          for pkg in dist/*.deb; do
-            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"_1.0_"* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
-              echo "Checking: $(basename "$pkg")"
-              if ! ./scripts/verify-package-deps.sh "$pkg"; then
-                FAILED=1
-              fi
-              echo ""
-            fi
-          done
-
-          # Check .rpm packages (excluding Nix bundler packages which have version 1.0-1)
-          for pkg in dist/*.rpm; do
-            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-1.0-1."* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
-              echo "Checking: $(basename "$pkg")"
-              if ! ./scripts/verify-package-deps.sh "$pkg"; then
-                FAILED=1
-              fi
-              echo ""
-            fi
-          done
-
-          # Check .apk packages
-          for pkg in dist/*.apk; do
-            if [[ -f "$pkg" ]]; then
-              echo "Checking: $(basename "$pkg")"
-              if ! ./scripts/verify-package-deps.sh "$pkg"; then
-                FAILED=1
-              fi
-              echo ""
-            fi
-          done
-
-          # Check Arch Linux packages
-          for pkg in dist/*.pkg.tar.zst; do
-            if [[ -f "$pkg" ]]; then
-              echo "Checking: $(basename "$pkg")"
-              if ! ./scripts/verify-package-deps.sh "$pkg"; then
-                FAILED=1
-              fi
-              echo ""
-            fi
-          done
-
-          if [[ $FAILED -eq 1 ]]; then
-            echo ""
-            echo "ERROR: One or more packages have /nix/store dependencies!"
-            echo "These packages will not work on end-user systems without Nix."
-            exit 1
-          fi
-
-          echo "All lightweight packages verified - no /nix/store dependencies found."
+        run: just verify-lightweight-packages-m25
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -513,38 +455,7 @@ jobs:
         run: just build-electron-linux-x64
 
       - name: Collect x64 artifacts
-        run: |
-          mkdir -p dist
-          # Extract version from package.json without requiring node in PATH
-          VERSION=$(grep -o '"version": *"[^"]*"' electron-app/package.json | head -1 | grep -o '[0-9][0-9.]*')
-          echo "Electron app version: ${VERSION}"
-
-          # Find and copy all x64 packages
-          # electron-builder outputs to electron-app/release/<version>/
-          RELEASE_DIR="electron-app/release/${VERSION}"
-
-          if [[ -d "$RELEASE_DIR" ]]; then
-            echo "Found release directory: $RELEASE_DIR"
-            # Copy x64 packages (match x64, amd64, x86_64 naming)
-            find "$RELEASE_DIR" -type f \( \
-              -name "*amd64*.deb" -o \
-              -name "*x86_64*.rpm" -o \
-              -name "*x86_64*.AppImage" -o \
-              -name "*x64*.AppImage" \
-            \) -exec cp {} dist/ \;
-          else
-            echo "Looking for packages in electron-app/release/"
-            # Fallback: search in any subdirectory
-            find electron-app/release -type f \( \
-              -name "*amd64*.deb" -o \
-              -name "*x86_64*.rpm" -o \
-              -name "*x86_64*.AppImage" -o \
-              -name "*x64*.AppImage" \
-            \) -exec cp {} dist/ \;
-          fi
-
-          echo "Collected x64 artifacts:"
-          ls -la dist/
+        run: just collect-electron-artifacts x64
 
       - name: Upload Electron Linux x64 artifacts
         uses: actions/upload-artifact@v4
@@ -590,32 +501,7 @@ jobs:
         run: just build-electron-linux-arm64
 
       - name: Collect arm64 artifacts
-        run: |
-          mkdir -p dist
-          # Extract version from package.json without requiring node in PATH
-          VERSION=$(grep -o '"version": *"[^"]*"' electron-app/package.json | head -1 | grep -o '[0-9][0-9.]*')
-          echo "Electron app version: ${VERSION}"
-
-          # Find and copy all arm64 packages
-          RELEASE_DIR="electron-app/release/${VERSION}"
-
-          if [[ -d "$RELEASE_DIR" ]]; then
-            echo "Found release directory: $RELEASE_DIR"
-            # Copy arm64 packages
-            find "$RELEASE_DIR" -type f \( \
-              -name "*arm64*.deb" -o \
-              -name "*aarch64*.rpm" \
-            \) -exec cp {} dist/ \;
-          else
-            echo "Looking for packages in electron-app/release/"
-            find electron-app/release -type f \( \
-              -name "*arm64*.deb" -o \
-              -name "*aarch64*.rpm" \
-            \) -exec cp {} dist/ \;
-          fi
-
-          echo "Collected arm64 artifacts:"
-          ls -la dist/
+        run: just collect-electron-artifacts arm64
 
       - name: Upload Electron Linux arm64 artifacts
         uses: actions/upload-artifact@v4
