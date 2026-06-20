@@ -84,17 +84,25 @@ echo "Building Swift extension with Swift Package Manager..."
 cd "$SCRIPT_DIR"
 
 # The Nix devshell exports DEVELOPER_DIR/SDKROOT pointing at the Nix `apple-sdk`
-# so cargo builds reproducibly. SwiftPM's `swift build`, however, uses the system
-# Swift compiler (from /usr/bin), which must be paired with the MATCHING system
-# SDK. Mixing the system compiler with the older Nix SDK fails with
+# and puts a Nix `swift` on PATH, so cargo builds reproducibly. SwiftPM, however,
+# must build the FSKit extension against a SELF-CONSISTENT Apple toolchain: the
+# Swift compiler and the SDK it links have to come from the same release. Mixing
+# the system compiler with the older Nix SDK (or vice-versa) fails with
 #   error: failed to build module 'Swift'; this SDK is not supported by the
 #   compiler (the SDK is built with 'Apple Swift version X', while this compiler
 #   is 'Apple Swift version Y'). Please select a toolchain which matches the SDK.
-# Point `swift build` at the system Xcode toolchain for these invocations only
-# (the cargo steps above keep the Nix SDK).
+# Merely unsetting SDKROOT is not enough — the Nix `swift` driver on PATH still
+# re-injects the Nix SDK even while dispatching to the system swiftc via
+# DEVELOPER_DIR. So pin the WHOLE toolchain to the system Xcode/CommandLineTools
+# for these invocations only: invoke /usr/bin/swift explicitly (the macOS shim
+# that honors DEVELOPER_DIR) and set SDKROOT to the matching system SDK. The
+# cargo steps above keep the Nix SDK.
 SYSTEM_DEVELOPER_DIR="$(/usr/bin/xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)"
+SYSTEM_SDKROOT="$(DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
 swift_build() {
-  env -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" swift build "$@"
+  env DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" \
+    ${SYSTEM_SDKROOT:+SDKROOT="$SYSTEM_SDKROOT"} \
+    /usr/bin/swift build "$@"
 }
 
 # Build with SwiftPM
