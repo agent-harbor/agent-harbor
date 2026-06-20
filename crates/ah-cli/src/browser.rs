@@ -921,7 +921,21 @@ return {{ path: shot.path, full_page: {full_page} }};
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
         let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
-        let (width, height) = png_dimensions(&self.output).unwrap_or((0, 0));
+        let mut error = execution.error;
+        let (width, height) = if error.is_none() {
+            match validate_screenshot_output(&self.output) {
+                Ok(dimensions) => dimensions,
+                Err(err) => {
+                    error = Some(BrowserScriptError {
+                        code: "ARTIFACT_INVALID".to_string(),
+                        message: err.to_string(),
+                    });
+                    (0, 0)
+                }
+            }
+        } else {
+            (0, 0)
+        };
         let payload = json!({
             "path": self.output.display().to_string(),
             "width": width,
@@ -933,7 +947,7 @@ return {{ path: shot.path, full_page: {full_page} }};
             with_payload_fields(payload),
             artifacts,
             execution.events,
-            execution.error,
+            error,
             Vec::new(),
         )
     }
@@ -1751,6 +1765,26 @@ fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+fn validate_screenshot_output(path: &Path) -> Result<(u32, u32)> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("screenshot artifact was not written: {}", path.display()))?;
+    if metadata.len() == 0 {
+        bail!("screenshot artifact is empty: {}", path.display());
+    }
+
+    let (width, height) = png_dimensions(path)
+        .with_context(|| format!("validating screenshot artifact {}", path.display()))?;
+    if width == 0 || height == 0 {
+        bail!(
+            "screenshot artifact has invalid dimensions {}x{}: {}",
+            width,
+            height,
+            path.display()
+        );
+    }
+    Ok((width, height))
+}
+
 fn resolve_profile_seed(profile: Option<&str>, service: Option<&str>) -> Result<String> {
     if let Some(profile) = profile {
         return Ok(agent_browser_profiles::resolve_profile_name(Some(profile))?);
@@ -2470,4 +2504,99 @@ pub fn format_doctor_health_human(health: &BrowserDoctorHealth) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestLog {
+        path: PathBuf,
+        file: fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-browser-{}-{}.log",
+                name,
+                uuid::Uuid::new_v4()
+            ));
+            let mut file = fs::File::create(&path).expect("create test log");
+            writeln!(file, "test={name}").expect("write test name");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        }
+
+        fn failure_context(&self) -> String {
+            let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} size={} bytes", self.path.display(), size)
+        }
+    }
+
+    #[test]
+    fn validate_screenshot_output_rejects_empty_file() {
+        let mut log = TestLog::new("validate_screenshot_output_rejects_empty_file");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let path = tempdir.path().join("empty.png");
+        fs::write(&path, []).expect("write empty screenshot");
+        log.record(format!("path={}", path.display()));
+
+        let error = validate_screenshot_output(&path).expect_err("empty file should fail");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("screenshot artifact is empty"),
+            "unexpected error: {error:#}; {}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn validate_screenshot_output_rejects_non_png_file() {
+        let mut log = TestLog::new("validate_screenshot_output_rejects_non_png_file");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let path = tempdir.path().join("not-a-png.png");
+        fs::write(&path, b"not a png").expect("write malformed screenshot");
+        log.record(format!("path={}", path.display()));
+
+        let error = validate_screenshot_output(&path).expect_err("non-PNG file should fail");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("validating screenshot artifact"),
+            "unexpected error: {error:#}; {}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn validate_screenshot_output_rejects_zero_dimensions() {
+        let mut log = TestLog::new("validate_screenshot_output_rejects_zero_dimensions");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let path = tempdir.path().join("zero.png");
+        fs::write(&path, png_header_with_dimensions(0, 900)).expect("write zero-width screenshot");
+        log.record(format!("path={}", path.display()));
+
+        let error =
+            validate_screenshot_output(&path).expect_err("zero dimensions should fail validation");
+        log.record(format!("error={error:#}"));
+
+        assert!(
+            error.to_string().contains("invalid dimensions"),
+            "unexpected error: {error:#}; {}",
+            log.failure_context()
+        );
+    }
+
+    fn png_header_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 24];
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes
+    }
 }
