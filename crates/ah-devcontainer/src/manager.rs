@@ -556,6 +556,8 @@ impl DevcontainerManager {
     /// - `mounts` -> `MountSpec` list (including the workspace bind mount)
     /// - `forwardPorts` + access_point_port -> `NetworkSpec.published_ports`
     fn to_container_config(&self) -> Result<ContainerConfig> {
+        self.workspace_mount_mode.validate_for_host()?;
+
         // Determine the image to use.
         let image = self
             .resolve_image_spec()
@@ -578,9 +580,11 @@ impl DevcontainerManager {
                     source,
                     target,
                     mount_type,
+                    read_only,
                 } => {
                     let mode = match mount_type.as_str() {
                         "tmpfs" => MountMode::Tmpfs { size_bytes: None },
+                        _ if *read_only => MountMode::ReadOnly,
                         _ => MountMode::ReadWrite,
                     };
                     mounts.push(MountSpec {
@@ -1002,7 +1006,8 @@ fn ensure_path_within_workspace(workspace_path: &Path, path: &Path, field: &str)
 /// - `type`: mount type (bind, volume, tmpfs) -- defaults to "bind"
 /// - `source` / `src`: host path or volume name
 /// - `target` / `dst` / `destination`: container path
-/// - `readonly` / `ro`: sets read-only mode (presence alone, no value needed)
+/// - `readonly` / `ro` / `readOnly`: sets read-only mode (presence alone
+///   or a truthy value)
 ///
 /// See <https://docs.docker.com/engine/storage/bind-mounts/#choose-the--v-or---mount-flag>
 fn parse_docker_mount_string(s: &str) -> Option<MountSpec> {
@@ -1018,6 +1023,17 @@ fn parse_docker_mount_string(s: &str) -> Option<MountSpec> {
                 "type" => mount_type = value,
                 "source" | "src" => source = Some(value),
                 "target" | "dst" | "destination" => target = Some(value),
+                "readonly" | "ro" | "readOnly" => match parse_mount_bool(value) {
+                    Some(value) => readonly = value,
+                    None => {
+                        warn!(
+                            key = %key,
+                            value = %value,
+                            "failed to parse read-only mount flag value; skipping mount"
+                        );
+                        return None;
+                    }
+                },
                 _ => {
                     // Ignore unknown keys for forward compatibility.
                     debug!(key = %key, value = %value, "ignoring unknown mount key");
@@ -1054,6 +1070,14 @@ fn parse_docker_mount_string(s: &str) -> Option<MountSpec> {
         mode,
         uid_gid: None,
     })
+}
+
+fn parse_mount_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Parse an image reference string into (name, tag) components.
@@ -1332,6 +1356,23 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_docker_mount_string_readonly_true() {
+        let spec =
+            parse_docker_mount_string("type=bind,source=/host/data,target=/data,readonly=true")
+                .expect("should parse readonly=true mount");
+        assert_eq!(spec.mode, MountMode::ReadOnly);
+    }
+
+    #[test]
+    fn test_parse_docker_mount_string_readonly_invalid_skips_mount() {
+        assert!(
+            parse_docker_mount_string("type=bind,source=/host/data,target=/data,readonly=maybe")
+                .is_none(),
+            "invalid read-only values should not fall back to a writable mount"
+        );
+    }
+
+    #[test]
     fn test_parse_docker_mount_string_tmpfs() {
         let spec =
             parse_docker_mount_string("type=tmpfs,target=/tmp").expect("should parse tmpfs mount");
@@ -1352,7 +1393,6 @@ mod tests {
         // Missing target should return None.
         assert!(parse_docker_mount_string("type=bind,source=/host").is_none());
     }
-
     #[test]
     fn default_workspace_mount_is_read_only() {
         let config = DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
@@ -1374,6 +1414,39 @@ mod tests {
 
         assert_eq!(workspace_mount.source, PathBuf::from("/host/source"));
         assert_eq!(workspace_mount.mode, MountMode::ReadOnly);
+    }
+
+    #[test]
+    fn object_mount_read_only_flag_is_preserved() {
+        let config = DevcontainerConfig::from_json(
+            r#"{
+                "image": "alpine:latest",
+                "mounts": [
+                    { "source": "/host/source", "target": "/mnt/source", "readOnly": true }
+                ]
+            }"#,
+        )
+        .expect("config should parse");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/host/project"),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct");
+
+        let container_config =
+            manager.to_container_config().expect("container config should convert");
+        let source_mount = container_config
+            .mounts
+            .iter()
+            .find(|mount| mount.target.as_path() == Path::new("/mnt/source"))
+            .expect("source mount should exist");
+
+        assert_eq!(
+            source_mount.mode,
+            MountMode::ReadOnly,
+            "readOnly object mounts must not become writable"
+        );
     }
 
     #[test]
