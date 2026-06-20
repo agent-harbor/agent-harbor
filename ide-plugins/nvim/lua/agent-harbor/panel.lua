@@ -1302,9 +1302,42 @@ function M.select_task(id)
     state.selected_stream_session_id = nil
     state.accordion_collapsed = false
     M.refresh()
-    if selected_branch_id() then
+    -- The refresh above is asynchronous and has not populated the data the
+    -- branch-switch contract below needs (selected_branch_id() routes through
+    -- selected_task_id() -> state.tasks, the target task's sessions, and the
+    -- branch list — all empty mid-refresh, which would silently skip the reroot
+    -- and its modified-buffer prompt). Hydrate them synchronously on demand,
+    -- mirroring the emacs agent-harbor-sidebar-select-task path.
+    local function in_tasks(task_id_value)
+      for _, task in ipairs(state.tasks) do
+        if task_id(task) == task_id_value then
+          return true
+        end
+      end
+      return false
+    end
+    if not in_tasks(id) then
+      local ok_t, tasks = pcall(rest.list_tasks, daemon.endpoint, { timeout_ms = 5000 })
+      if ok_t and type(tasks) == "table" then
+        state.tasks = tasks
+      end
+    end
+    if not state.task_sessions[id] or #state.task_sessions[id] == 0 then
+      local ok_s, sessions = pcall(rest.task_sessions, daemon.endpoint, id, { timeout_ms = 5000 })
+      if ok_s and type(sessions) == "table" then
+        state.task_sessions[id] = sessions
+      end
+    end
+    if not state.branches or #state.branches == 0 then
+      local ok_b, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 5000 })
+      if ok_b and type(branches) == "table" then
+        state.branches = branches
+      end
+    end
+    local target_branch = selected_branch_id()
+    if target_branch then
       local ok, err = pcall(require("agent-harbor.workspace").focus, id, {
-        branch_id = selected_branch_id(),
+        branch_id = target_branch,
       })
       if not ok then
         state.last_error = tostring(err)
