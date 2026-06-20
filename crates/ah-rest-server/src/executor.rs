@@ -521,6 +521,9 @@ impl TaskExecutor {
         let hub_root = Arc::clone(&self.task_socket_hub);
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
         let listener_root = Arc::clone(&listener);
+        // M8c: the durable event-append-store pool so the recorder (gateway)
+        // ingest can durably append every executor frame BEFORE acking it.
+        let append_pool = self.db.pool().clone();
         info!("Task manager socket: accept loop spawned, waiting for connections");
         tokio::spawn(async move {
             loop {
@@ -539,10 +542,16 @@ impl TaskExecutor {
                         let recorder_senders = Arc::clone(&recorder_senders);
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
+                        let append_pool = append_pool.clone();
                         tokio::spawn(async move {
-                            if let Err(e) =
-                                handle_recorder_connection(stream, recorder_senders, hub, store)
-                                    .await
+                            if let Err(e) = handle_recorder_connection(
+                                stream,
+                                recorder_senders,
+                                hub,
+                                store,
+                                Some(append_pool),
+                            )
+                            .await
                             {
                                 error!("Recorder connection handling failed: {}", e);
                             }
@@ -2555,6 +2564,7 @@ async fn handle_recorder_connection(
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     hub: Arc<crate::task_socket::TaskSocketHub>,
     session_store: Arc<dyn SessionStore>,
+    append_pool: Option<sqlx::AnyPool>,
 ) -> anyhow::Result<()> {
     let mut stream = stream;
     // Read session id (length prefixed)
@@ -2564,6 +2574,27 @@ async fn handle_recorder_connection(
     let mut id_buf = vec![0u8; len];
     stream.read_exact(&mut id_buf).await?;
     let session_id = String::from_utf8(id_buf)?;
+
+    // M8c: this recorder connection is one session-runner generation. Open at
+    // `max_producer_epoch + 1` so a recreated runner never reuses a prior
+    // generation's sequence space (the durable append store is unique on the
+    // full `(session, stream, epoch, seq)` tuple). `next_seq` is the per-stream
+    // monotonic sequence the gateway assigns + durably appends before acking.
+    let mut next_seq: i64 = 0;
+    let producer_epoch: i64 = if let Some(pool) = append_pool.as_ref() {
+        match ah_local_db::EventAppendStore::new(pool)
+            .max_producer_epoch(&session_id, crate::gateway_event_ingest::EVENT_STREAM_ID)
+            .await
+        {
+            Ok(max) => max + 1,
+            Err(e) => {
+                warn!(session = %session_id, error = %e, "M8c: epoch alloc failed; durable append disabled for this connection");
+                0
+            }
+        }
+    } else {
+        0
+    };
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -2614,6 +2645,24 @@ async fn handle_recorder_connection(
                             event_kind = session_event_kind(other),
                             "Task manager socket: received SessionEvent"
                         );
+                    }
+                }
+                // M8c: durably append the frame to the event-append store and
+                // advance the cumulative ack BEFORE the in-memory store — the
+                // gateway's durability point. Gateway memory is never the sole
+                // durable copy of an acked event.
+                if let Some(pool) = append_pool.as_ref() {
+                    next_seq += 1;
+                    if let Err(e) = crate::gateway_event_ingest::ingest_durably(
+                        pool,
+                        &session_id,
+                        producer_epoch,
+                        next_seq,
+                        &event,
+                    )
+                    .await
+                    {
+                        warn!(session = %session_id, seq = next_seq, error = %e, "M8c durable event append failed");
                     }
                 }
                 let _ = session_store.add_session_event(&session_id, event).await;
@@ -2680,6 +2729,27 @@ async fn handle_recorder_connection(
                 // shows up here, fall back to persisting the inner event
                 // without de-dup so we don't drop data.
                 if let Ok(event) = payload.decode_event() {
+                    // M8c: durably append + cumulative-ack before the in-memory
+                    // store, reusing the hot-upgrade sequenced-frame number as
+                    // the append-store sequence so a replayed SessionEventSeq is
+                    // deduped on the full tuple rather than persisted twice.
+                    if let Some(pool) = append_pool.as_ref() {
+                        let seq = payload.seq as i64;
+                        if seq > next_seq {
+                            next_seq = seq;
+                        }
+                        if let Err(e) = crate::gateway_event_ingest::ingest_durably(
+                            pool,
+                            &session_id,
+                            producer_epoch,
+                            seq,
+                            &event,
+                        )
+                        .await
+                        {
+                            warn!(session = %session_id, seq, error = %e, "M8c durable SessionEventSeq append failed");
+                        }
+                    }
                     let _ = session_store.add_session_event(&session_id, event).await;
                 } else {
                     debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
@@ -3696,6 +3766,7 @@ mod tests {
             Arc::clone(&recorder_senders),
             hub,
             store_clone,
+            None,
         ));
 
         // Write session id

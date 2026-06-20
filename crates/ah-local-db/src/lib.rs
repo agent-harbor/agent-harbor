@@ -14,6 +14,7 @@ pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
 pub mod enrollment;
+pub mod event_spool;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
@@ -200,6 +201,21 @@ pub use command_journal::{
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
 pub use session_events::{SessionEvent, SessionEventError, SessionEventResult, SessionEventStore};
+
+/// Executor event-spool + append-ack contract + data-class drop policy
+/// (Durable-Execution-State-and-HA M8 §4, chunk M8c): the frame-identity tuple,
+/// the durable deduped append store the gateway acks against only after a
+/// durable append, the executor-local authoritative spool (envelope-encrypted +
+/// checksummed segments) that resumes from the last cumulative ack on reconnect,
+/// the per-session/per-tenant bounds + high/critical/hard marks, the data-class
+/// drop policy (audit/lifecycle/command-outcome never dropped; required
+/// recording pauses the session; best-effort/UI dropped with counters), and the
+/// gateway→executor backpressure signal.
+pub use event_spool::{
+    AdmitOutcome, AppendOutcome, Backpressure, DataClass, EventAppendStore, EventFrame,
+    ExecutorSpool, FrameId, SpoolCounters, SpoolError, SpoolMarks, SpoolResult, SymmetricKey,
+    KEY_LEN as SPOOL_KEY_LEN,
+};
 
 /// Team-membership authority (Durable-Execution-State-and-HA M5 §4): the live DB
 /// membership read internal owner routing re-checks for destructive actions.

@@ -736,14 +736,24 @@
       impl: cost_control_capability_is_scoped_and_short_lived in crates/ah-cli/tests/durable_execution_m8b.rs
     - test_name: gateway_loss_after_receive_before_append_does_not_lose_event
       description: a gateway dies after receiving a frame but before the append store durably acked it; the executor still holds it (not acked) and replays it — no acked-event loss, gateway memory is never the sole durable copy.
+      status: passing
+      impl: gateway_loss_after_receive_before_append_does_not_lose_event in crates/ah-cli/tests/durable_execution_m8c.rs
     - test_name: gateway_loss_after_append_before_ack_causes_deduped_replay
       description: a gateway dies after the append store persisted a frame but before acking the executor; replay is deduped on (session_id, stream_id, producer_epoch, sequence_number).
+      status: passing
+      impl: gateway_loss_after_append_before_ack_causes_deduped_replay in crates/ah-cli/tests/durable_execution_m8c.rs
     - test_name: executor_restarts_and_replays_from_last_ack
       description: an executor restart resumes from the last cumulative ack; no gap, no duplication after dedupe.
+      status: passing
+      impl: executor_restarts_and_replays_from_last_ack in crates/ah-cli/tests/durable_execution_m8c.rs
     - test_name: required_recording_pauses_instead_of_silent_drop
       description: at the hard spool mark, a session whose AHR/PTY recording is mandatory pauses (or safely stops) rather than silently dropping required data; audit/lifecycle events are never dropped.
+      status: passing
+      impl: required_recording_pauses_instead_of_silent_drop in crates/ah-cli/tests/durable_execution_m8c.rs
     - test_name: spool_recovery_drains_at_twice_live_ingest
       description: after an outage the spool drains at ≥2× live ingestion until caught up.
+      status: passing
+      impl: spool_recovery_drains_at_twice_live_ingest in crates/ah-cli/tests/durable_execution_m8c.rs
     - test_name: ha_gates_run_on_postgres_not_sqlite
       description: the HA/security gate suite executes against PostgreSQL (RLS, roles, partitions, SKIP LOCKED, failover); SQLite is exercised only for local single-node mode.
     - test_name: capacity_envelope_slos_measured_under_load

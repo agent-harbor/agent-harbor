@@ -1923,6 +1923,7 @@ version = "0.2.0"
 dependencies = [
  "ah-connectivity",
  "ah-domain-types",
+ "ah-vault-crypto",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
