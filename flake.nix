@@ -177,9 +177,9 @@
   };
 
   nixConfig = {
-    extra-substituters = [ "https://agent-harbor.cachix.org" ];
+    extra-substituters = [ "https://cache.metacraft-labs.com/agent-harbor" ];
     extra-trusted-public-keys = [
-      "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
+      "agent-harbor:MjT3Kx9Dimt/yD8cTA4UwZbZV+b4esSFcnzIplbkJ1o="
     ];
   };
 }
