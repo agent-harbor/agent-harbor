@@ -294,20 +294,20 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(&params.lease_id)
-        .bind(&params.tenant_id)
-        .bind(&params.session_id)
-        .bind(&params.session_group_id)
-        .bind(&params.orchestrator)
-        .bind(params.lease_kind.as_str())
-        .bind(&params.region)
-        .bind(&params.team_id)
-        .bind(&params.shard_id)
-        .bind(&params.attributes)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(&params.lease_id)
+            .bind(&params.tenant_id)
+            .bind(&params.session_id)
+            .bind(&params.session_group_id)
+            .bind(&params.orchestrator)
+            .bind(params.lease_kind.as_str())
+            .bind(&params.region)
+            .bind(&params.team_id)
+            .bind(&params.shard_id)
+            .bind(&params.attributes)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -333,13 +333,13 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(vm_id)
-        .bind(cloud_resource_uri)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(vm_id)
+            .bind(cloud_resource_uri)
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
@@ -366,13 +366,13 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(executor_id)
-        .bind(&now)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(executor_id)
+            .bind(&now)
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             // Either the lease does not exist, or it is already terminal
             // (idempotent no-op). Distinguish so callers get a clear error
@@ -399,11 +399,11 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
@@ -434,11 +434,7 @@ impl<'a> LeaseStore<'a> {
             "#,
         )
         .await?;
-        sqlx::query(&sql)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?;
+        sqlx::query(&sql).bind(&now).bind(lease_id).execute(self.pool).await?;
         Ok(())
     }
 
@@ -473,11 +469,11 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             // Already terminated (idempotent no-op) or missing — disambiguate.
             self.ensure_exists(lease_id).await?;
@@ -502,11 +498,11 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             self.ensure_exists(lease_id).await?;
         }
@@ -556,11 +552,11 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(state)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?;
+            .bind(state)
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -580,11 +576,11 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
@@ -607,12 +603,12 @@ impl<'a> LeaseStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&now)
-        .bind(&now)
-        .bind(lease_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&now)
+            .bind(&now)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
@@ -646,19 +642,18 @@ impl<'a> LeaseStore<'a> {
             ),
         )
         .await?;
-        let rows = sqlx::query(&sql)
-        .bind(orchestrator)
-        .fetch_all(self.pool)
-        .await?;
+        let rows = sqlx::query(&sql).bind(orchestrator).fetch_all(self.pool).await?;
         rows.iter().map(row_to_lease).collect()
     }
 
     /// Count rows for a lease id (used by tests to prove idempotency — a
     /// repeated `intend()` must not create a second row).
     pub async fn count(&self, lease_id: &str) -> LeaseResult<i64> {
-        let sql =
-            portable(self.pool, "SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?")
-                .await?;
+        let sql = portable(
+            self.pool,
+            "SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?",
+        )
+        .await?;
         let row = sqlx::query(&sql).bind(lease_id).fetch_one(self.pool).await?;
         Ok(row.try_get::<i64, _>("n")?)
     }

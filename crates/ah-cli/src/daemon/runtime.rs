@@ -710,8 +710,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             {
                 Ok(db) => {
                     let pool = db.pool().clone();
-                    let gateway_node =
-                        crate::agent::access_point::gateway_node_id();
+                    let gateway_node = crate::agent::access_point::gateway_node_id();
                     let interval_secs = std::env::var("AH_COMMAND_WORKER_INTERVAL_SECS")
                         .ok()
                         .and_then(|s| s.parse::<u64>().ok())

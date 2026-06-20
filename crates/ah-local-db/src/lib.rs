@@ -161,8 +161,8 @@ pub use executor_gateways::{
 /// between session workflows and executor gateways, with the full delivery
 /// contract (claim/ordering/cancel/dead-letter/backpressure/retention).
 pub use commands::{
-    ClaimedCommand, CommandError, CommandResult, CommandState, CommandStore, EnqueueCommand,
-    ErrorClass, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETENTION_SECS,
+    ClaimedCommand, CommandError, CommandResult, CommandState, CommandStore, DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETENTION_SECS, EnqueueCommand, ErrorClass,
 };
 
 /// Executor-local non-idempotent command journal (Durable-Execution-State-and-HA
@@ -176,9 +176,7 @@ pub use command_journal::{
 /// Durable session-event cursor (Durable-Execution-State-and-HA M5 §4): the
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
-pub use session_events::{
-    SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
-};
+pub use session_events::{SessionEvent, SessionEventError, SessionEventResult, SessionEventStore};
 
 /// Team-membership authority (Durable-Execution-State-and-HA M5 §4): the live DB
 /// membership read internal owner routing re-checks for destructive actions.

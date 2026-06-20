@@ -67,11 +67,7 @@ impl<'a> ExecutorEpochStore<'a> {
              WHERE cell_id = ? AND shard_id = ?",
         )
         .await?;
-        let row = sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(shard_id)
-        .fetch_optional(self.pool)
-        .await?;
+        let row = sqlx::query(&sql).bind(cell_id).bind(shard_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(row.try_get::<i64, _>("accepted_epoch")?)),
@@ -119,12 +115,12 @@ impl<'a> ExecutorEpochStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(epoch)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(epoch)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
 
         // Read back the now-authoritative high-water mark and decide. If the
         // stored value exceeds the RPC's epoch, the RPC is stale → reject.

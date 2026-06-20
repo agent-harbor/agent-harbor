@@ -96,11 +96,11 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(executor_id)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -142,14 +142,14 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(node_id)
-        .bind(&deadline)
-        .bind(cell_id)
-        .bind(executor_id)
-        .bind(&now)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(node_id)
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(&now)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
 
         let row = self
             .get(cell_id, executor_id)
@@ -185,14 +185,14 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&deadline)
-        .bind(cell_id)
-        .bind(executor_id)
-        .bind(node_id)
-        .bind(epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -217,13 +217,13 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(executor_id)
-        .bind(node_id)
-        .bind(epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -243,10 +243,10 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         let row = sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(executor_id)
-        .fetch_optional(self.pool)
-        .await?;
+            .bind(cell_id)
+            .bind(executor_id)
+            .fetch_optional(self.pool)
+            .await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(row_to_gateway(&row)?)),
@@ -275,10 +275,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             "#,
         )
         .await?;
-        let rows = sqlx::query(&sql)
-        .bind(node_id)
-        .fetch_all(self.pool)
-        .await?;
+        let rows = sqlx::query(&sql).bind(node_id).fetch_all(self.pool).await?;
         rows.iter().map(row_to_gateway).collect()
     }
 
@@ -298,11 +295,11 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(&deadline)
-        .bind(cell_id)
-        .bind(executor_id)
-        .execute(self.pool)
-        .await?;
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(executor_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 }

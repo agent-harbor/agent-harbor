@@ -212,9 +212,7 @@ impl<'a> CommandStore<'a> {
         now: &str,
     ) -> CommandResult<()> {
         // expires_at is computed relative to `now` so it stays DB-time anchored.
-        let expires_at: Option<String> = cmd
-            .expires_in_secs
-            .map(|secs| add_secs_iso(now, secs));
+        let expires_at: Option<String> = cmd.expires_in_secs.map(|secs| add_secs_iso(now, secs));
         let sql = portable_conn(
             tx,
             r#"
@@ -227,20 +225,20 @@ impl<'a> CommandStore<'a> {
             "#,
         );
         sqlx::query(&sql)
-        .bind(&cmd.command_id)
-        .bind(&cmd.executor_id)
-        .bind(&cmd.cell_id)
-        .bind(&cmd.shard_id)
-        .bind(&cmd.org_id)
-        .bind(cmd.shard_epoch)
-        .bind(&cmd.verb)
-        .bind(&cmd.payload)
-        .bind(i64::from(cmd.idempotent))
-        .bind(cmd.priority)
-        .bind(&expires_at)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
+            .bind(&cmd.command_id)
+            .bind(&cmd.executor_id)
+            .bind(&cmd.cell_id)
+            .bind(&cmd.shard_id)
+            .bind(&cmd.org_id)
+            .bind(cmd.shard_epoch)
+            .bind(&cmd.verb)
+            .bind(&cmd.payload)
+            .bind(i64::from(cmd.idempotent))
+            .bind(cmd.priority)
+            .bind(&expires_at)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
         Ok(())
     }
 
@@ -314,10 +312,7 @@ impl<'a> CommandStore<'a> {
                           shard_epoch, verb, payload, idempotent, attempt_count
                 "#
             );
-            let mut q = sqlx::query(&sql)
-                .bind(gateway_node)
-                .bind(&claim_deadline)
-                .bind(&now);
+            let mut q = sqlx::query(&sql).bind(gateway_node).bind(&claim_deadline).bind(&now);
             for e in owned_executors {
                 q = q.bind(e);
             }
@@ -401,11 +396,11 @@ impl<'a> CommandStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(command_id)
-        .bind(gateway_node)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(command_id)
+            .bind(gateway_node)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -427,7 +422,8 @@ impl<'a> CommandStore<'a> {
         command_id: &str,
         result: Option<&str>,
     ) -> CommandResult<()> {
-        self.set_terminal(command_id, CommandState::OutcomeUnknown, result, None, true).await
+        self.set_terminal(command_id, CommandState::OutcomeUnknown, result, None, true)
+            .await
     }
 
     /// Record a delivery failure (§4 "Poison/dead-letter"). A `Terminal`
@@ -443,8 +439,11 @@ impl<'a> CommandStore<'a> {
         result: Option<&str>,
     ) -> CommandResult<CommandState> {
         let now = db_now(self.pool).await?;
-        let attempt_sql =
-            portable(self.pool, "SELECT attempt_count FROM commands WHERE command_id = ?").await?;
+        let attempt_sql = portable(
+            self.pool,
+            "SELECT attempt_count FROM commands WHERE command_id = ?",
+        )
+        .await?;
         let attempt: i64 = sqlx::query(&attempt_sql)
             .bind(command_id)
             .fetch_optional(self.pool)
@@ -455,8 +454,14 @@ impl<'a> CommandStore<'a> {
 
         let dead = matches!(error_class, ErrorClass::Terminal) || attempt >= max_attempts;
         if dead {
-            self.set_terminal(command_id, CommandState::DeadLetter, result, Some(error_class), true)
-                .await?;
+            self.set_terminal(
+                command_id,
+                CommandState::DeadLetter,
+                result,
+                Some(error_class),
+                true,
+            )
+            .await?;
             tracing::error!(
                 component = "command-store",
                 command_id = %command_id,
@@ -478,11 +483,11 @@ impl<'a> CommandStore<'a> {
             )
             .await?;
             sqlx::query(&sql)
-            .bind(&next)
-            .bind(error_class.as_str())
-            .bind(command_id)
-            .execute(self.pool)
-            .await?;
+                .bind(&next)
+                .bind(error_class.as_str())
+                .bind(command_id)
+                .execute(self.pool)
+                .await?;
             Ok(CommandState::Queued)
         }
     }
@@ -503,11 +508,11 @@ impl<'a> CommandStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&now)
-        .bind(command_id)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&now)
+            .bind(command_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -524,12 +529,8 @@ impl<'a> CommandStore<'a> {
             "#,
         )
         .await?;
-        let affected = sqlx::query(&sql)
-        .bind(now)
-        .bind(now)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+        let affected =
+            sqlx::query(&sql).bind(now).bind(now).execute(self.pool).await?.rows_affected();
         if affected > 0 {
             tracing::warn!(
                 component = "command-store",
@@ -555,11 +556,7 @@ impl<'a> CommandStore<'a> {
             "#,
         )
         .await?;
-        let affected = sqlx::query(&sql)
-        .bind(now)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+        let affected = sqlx::query(&sql).bind(now).execute(self.pool).await?.rows_affected();
         Ok(affected)
     }
 
@@ -576,11 +573,7 @@ impl<'a> CommandStore<'a> {
             "#,
         )
         .await?;
-        let affected = sqlx::query(&sql)
-        .bind(&cutoff)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+        let affected = sqlx::query(&sql).bind(&cutoff).execute(self.pool).await?.rows_affected();
         Ok(affected)
     }
 
@@ -639,7 +632,11 @@ impl<'a> CommandStore<'a> {
 
     /// Read a command's recorded result blob.
     pub async fn result_of(&self, command_id: &str) -> CommandResult<Option<String>> {
-        let sql = portable(self.pool, "SELECT result FROM commands WHERE command_id = ?").await?;
+        let sql = portable(
+            self.pool,
+            "SELECT result FROM commands WHERE command_id = ?",
+        )
+        .await?;
         let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
@@ -649,8 +646,11 @@ impl<'a> CommandStore<'a> {
 
     /// Read a command's current attempt count (test/metrics support).
     pub async fn attempt_count_of(&self, command_id: &str) -> CommandResult<Option<i64>> {
-        let sql =
-            portable(self.pool, "SELECT attempt_count FROM commands WHERE command_id = ?").await?;
+        let sql = portable(
+            self.pool,
+            "SELECT attempt_count FROM commands WHERE command_id = ?",
+        )
+        .await?;
         let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
@@ -668,14 +668,12 @@ impl<'a> CommandStore<'a> {
         offset_secs: i64,
     ) -> CommandResult<()> {
         let deadline = db_now_plus(self.pool, offset_secs).await?;
-        let sql =
-            portable(self.pool, "UPDATE commands SET claim_deadline = ? WHERE command_id = ?")
-                .await?;
-        sqlx::query(&sql)
-            .bind(&deadline)
-            .bind(command_id)
-            .execute(self.pool)
-            .await?;
+        let sql = portable(
+            self.pool,
+            "UPDATE commands SET claim_deadline = ? WHERE command_id = ?",
+        )
+        .await?;
+        sqlx::query(&sql).bind(&deadline).bind(command_id).execute(self.pool).await?;
         Ok(())
     }
 
@@ -691,10 +689,10 @@ impl<'a> CommandStore<'a> {
         )
         .await?;
         let row = sqlx::query(&sql)
-        .bind(executor_id)
-        .bind(state.as_str())
-        .fetch_one(self.pool)
-        .await?;
+            .bind(executor_id)
+            .bind(state.as_str())
+            .fetch_one(self.pool)
+            .await?;
         Ok(row.try_get::<i64, _>("n")?)
     }
 }
@@ -759,28 +757,36 @@ mod tests {
         store.enqueue(&cmd("k1", "e1")).await.unwrap();
         // Idempotent on command_id.
         store.enqueue(&cmd("k1", "e1")).await.unwrap();
-        assert_eq!(store.state_of("k1").await.unwrap(), Some(CommandState::Queued));
+        assert_eq!(
+            store.state_of("k1").await.unwrap(),
+            Some(CommandState::Queued)
+        );
 
         // A gateway that does NOT own e1 claims nothing (backpressure).
         assert!(store.claim_next_for("g1", &["other".into()], 60).await.unwrap().is_none());
 
         // The owning gateway claims it.
-        let c = store
-            .claim_next_for("g1", &["e1".into()], 60)
-            .await
-            .unwrap()
-            .expect("claim");
+        let c = store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().expect("claim");
         assert_eq!(c.command_id, "k1");
         assert_eq!(c.attempt_count, 1);
-        assert_eq!(store.state_of("k1").await.unwrap(), Some(CommandState::Claimed));
+        assert_eq!(
+            store.state_of("k1").await.unwrap(),
+            Some(CommandState::Claimed)
+        );
 
         // No second claim while claimed.
         assert!(store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().is_none());
 
         assert!(store.mark_sent("k1", "g1").await.unwrap());
         store.mark_succeeded("k1", Some(r#"{"ok":true}"#)).await.unwrap();
-        assert_eq!(store.state_of("k1").await.unwrap(), Some(CommandState::Succeeded));
-        assert_eq!(store.result_of("k1").await.unwrap().as_deref(), Some(r#"{"ok":true}"#));
+        assert_eq!(
+            store.state_of("k1").await.unwrap(),
+            Some(CommandState::Succeeded)
+        );
+        assert_eq!(
+            store.result_of("k1").await.unwrap().as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
     }
 
     #[tokio::test]
@@ -803,13 +809,19 @@ mod tests {
         let store = CommandStore::new(db.pool());
         store.enqueue(&cmd("q", "e1")).await.unwrap();
         assert!(store.cancel("q").await.unwrap());
-        assert_eq!(store.state_of("q").await.unwrap(), Some(CommandState::Cancelled));
+        assert_eq!(
+            store.state_of("q").await.unwrap(),
+            Some(CommandState::Cancelled)
+        );
 
         // A sent command cannot be cancelled in flight.
         store.enqueue(&cmd("s", "e1")).await.unwrap();
         store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
         store.mark_sent("s", "g1").await.unwrap();
-        assert!(!store.cancel("s").await.unwrap(), "sent command is not cancelled in flight");
+        assert!(
+            !store.cancel("s").await.unwrap(),
+            "sent command is not cancelled in flight"
+        );
     }
 
     #[tokio::test]
@@ -832,18 +844,16 @@ mod tests {
         store.enqueue(&cmd("r", "e1")).await.unwrap();
         // Attempt 1.
         store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
-        let st = store
-            .record_failure("r", ErrorClass::Retryable, 2, 0, None)
-            .await
-            .unwrap();
+        let st = store.record_failure("r", ErrorClass::Retryable, 2, 0, None).await.unwrap();
         assert_eq!(st, CommandState::Queued, "retryable requeues");
         // Attempt 2 reaches max_attempts → dead-letter.
         store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
-        let st = store
-            .record_failure("r", ErrorClass::Retryable, 2, 0, None)
-            .await
-            .unwrap();
-        assert_eq!(st, CommandState::DeadLetter, "attempts exhausted → dead-letter");
+        let st = store.record_failure("r", ErrorClass::Retryable, 2, 0, None).await.unwrap();
+        assert_eq!(
+            st,
+            CommandState::DeadLetter,
+            "attempts exhausted → dead-letter"
+        );
     }
 
     #[tokio::test]
@@ -853,10 +863,16 @@ mod tests {
         store.enqueue(&cmd("x", "e1")).await.unwrap();
         // Claim with a negative TTL so the claim is already expired in DB time.
         store.claim_next_for("g-dead", &["e1".into()], -10).await.unwrap();
-        assert_eq!(store.state_of("x").await.unwrap(), Some(CommandState::Claimed));
+        assert_eq!(
+            store.state_of("x").await.unwrap(),
+            Some(CommandState::Claimed)
+        );
         // A peer's claim pass first reclaims the expired claim, then takes it.
         let c = store.claim_next_for("g-new", &["e1".into()], 60).await.unwrap();
-        assert!(c.is_some(), "a peer reclaims the dead gateway's expired claim");
+        assert!(
+            c.is_some(),
+            "a peer reclaims the dead gateway's expired claim"
+        );
         assert_eq!(c.unwrap().attempt_count, 2, "attempt bumped on redelivery");
     }
 }

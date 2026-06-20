@@ -185,7 +185,9 @@ async fn dispatch_command(
                     class,
                     ah_local_db::DEFAULT_MAX_ATTEMPTS,
                     RETRY_BACKOFF_SECS,
-                    Some(&serde_json::json!({"error": err.code, "message": err.message}).to_string()),
+                    Some(
+                        &serde_json::json!({"error": err.code, "message": err.message}).to_string(),
+                    ),
                 )
                 .await;
             warn!(
@@ -274,7 +276,10 @@ pub fn spawn_command_dispatch_worker(
             ticker.tick().await;
             let n = drain_once(&pool, &presence, &gateway_node).await;
             if n > 0 {
-                info!(dispatched = n, "M5: command-dispatch worker drained a batch");
+                info!(
+                    dispatched = n,
+                    "M5: command-dispatch worker drained a batch"
+                );
             }
             // Retention purge every ~600 ticks (cheap; bounded delete).
             purge_counter += 1;
@@ -282,7 +287,10 @@ pub fn spawn_command_dispatch_worker(
                 let store = CommandStore::new(&pool);
                 if let Ok(n) = store.purge_retained(ah_local_db::DEFAULT_RETENTION_SECS).await {
                     if n > 0 {
-                        info!(purged = n, "M5: purged retained completed commands past the window");
+                        info!(
+                            purged = n,
+                            "M5: purged retained completed commands past the window"
+                        );
                     }
                 }
             }

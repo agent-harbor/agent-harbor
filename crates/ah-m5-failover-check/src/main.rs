@@ -102,7 +102,10 @@ async fn run() -> anyhow::Result<()> {
             anyhow::ensure!(claim.claimed, "owner {node} failed to claim the shard");
             let gw = ExecutorGatewayStore::new(&pool);
             let gclaim = gw.claim(CELL, EXECUTOR, &node, 300).await?;
-            anyhow::ensure!(gclaim.claimed, "owner {node} failed to claim the executor gateway");
+            anyhow::ensure!(
+                gclaim.claimed,
+                "owner {node} failed to claim the executor gateway"
+            );
             // Enqueue a mid-session command carrying the canonical fencing tuple.
             let store = CommandStore::new(&pool);
             store
@@ -126,7 +129,10 @@ async fn run() -> anyhow::Result<()> {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("owner could not claim the enqueued command"))?;
             store.mark_sent(&claimed.command_id, &node).await?;
-            say(&format!("owner {node}: shard epoch {} claimed; gateway owned; command sent (mid-session)", claim.epoch));
+            say(&format!(
+                "owner {node}: shard epoch {} claimed; gateway owned; command sent (mid-session)",
+                claim.epoch
+            ));
         }
         "kill" => {
             anyhow::ensure!(!node.is_empty(), "kill requires <node>");
@@ -139,7 +145,9 @@ async fn run() -> anyhow::Result<()> {
             // Expire the command claim deadline so the peer can reclaim it.
             // (claim with a negative TTL by the same node is the modelled expiry;
             // here we directly reclaim expired claims as the peer would.)
-            say(&format!("kill {node}: shard + gateway + command claim leases expired (no graceful release)"));
+            say(&format!(
+                "kill {node}: shard + gateway + command claim leases expired (no graceful release)"
+            ));
         }
         "takeover" => {
             anyhow::ensure!(!node.is_empty(), "takeover requires <node>");
@@ -149,7 +157,10 @@ async fn run() -> anyhow::Result<()> {
             let shards = ShardStore::new(&pool);
             let before = shards.get(CELL, &shard()).await?.expect("shard exists");
             let claim = shards.claim(CELL, &shard(), &node, 300).await?;
-            anyhow::ensure!(claim.claimed, "peer {node} failed to reclaim the expired shard");
+            anyhow::ensure!(
+                claim.claimed,
+                "peer {node} failed to reclaim the expired shard"
+            );
             anyhow::ensure!(
                 claim.epoch > before.epoch,
                 "shard epoch must ADVANCE on reclaim ({} !> {})",
@@ -158,7 +169,10 @@ async fn run() -> anyhow::Result<()> {
             );
             let gw = ExecutorGatewayStore::new(&pool);
             let gclaim = gw.claim(CELL, EXECUTOR, &node, 300).await?;
-            anyhow::ensure!(gclaim.claimed, "peer {node} failed to reclaim the executor gateway");
+            anyhow::ensure!(
+                gclaim.claimed,
+                "peer {node} failed to reclaim the executor gateway"
+            );
             // Reclaim + redeliver the in-flight command. The peer's claim pass
             // reclaims the dead owner's expired/in-flight claim and redelivers.
             let store = CommandStore::new(&pool);
@@ -179,17 +193,19 @@ async fn run() -> anyhow::Result<()> {
                     store.set_claim_deadline_for_test(COMMAND, -30).await?;
                     let now2 = ah_local_db::db_now(&pool).await?;
                     store.reclaim_expired_claims(&now2).await?;
-                    store
-                        .claim_next_for(&node, &[EXECUTOR.to_string()], 300)
-                        .await?
-                        .ok_or_else(|| anyhow::anyhow!("peer could not redeliver the in-flight command"))?
+                    store.claim_next_for(&node, &[EXECUTOR.to_string()], 300).await?.ok_or_else(
+                        || anyhow::anyhow!("peer could not redeliver the in-flight command"),
+                    )?
                 }
             };
             // The redelivered command runs exactly once (executor-side dedupe is
             // proven by the unit suite); here we record the single completion.
             store.mark_sent(&claimed.command_id, &node).await?;
             store.mark_succeeded(&claimed.command_id, Some(r#"{"exit":0}"#)).await?;
-            say(&format!("takeover {node}: shard epoch advanced to {}; gateway reclaimed; command redelivered + completed once", claim.epoch));
+            say(&format!(
+                "takeover {node}: shard epoch advanced to {}; gateway reclaimed; command redelivered + completed once",
+                claim.epoch
+            ));
         }
         "verify" => {
             let shards = ShardStore::new(&pool);
@@ -199,7 +215,11 @@ async fn run() -> anyhow::Result<()> {
                 "expected the peer (replica-2) to own the shard, got {:?}",
                 s.owner_node
             );
-            anyhow::ensure!(s.epoch >= 2, "shard epoch must have advanced (got {})", s.epoch);
+            anyhow::ensure!(
+                s.epoch >= 2,
+                "shard epoch must have advanced (got {})",
+                s.epoch
+            );
             let gw = ExecutorGatewayStore::new(&pool);
             let g = gw.get(CELL, EXECUTOR).await?.expect("gateway row exists");
             anyhow::ensure!(
@@ -218,10 +238,14 @@ async fn run() -> anyhow::Result<()> {
                 store.count_in_state(EXECUTOR, CommandState::Claimed).await? == 0,
                 "no orphaned/leaked command claims after failover"
             );
-            say("verify: single owner (replica-2), epoch advanced, gateway reassigned, command completed once, no leak");
+            say(
+                "verify: single owner (replica-2), epoch advanced, gateway reassigned, command completed once, no leak",
+            );
         }
         other => {
-            anyhow::bail!("unknown subcommand {other:?}; expected setup|owner|kill|takeover|verify");
+            anyhow::bail!(
+                "unknown subcommand {other:?}; expected setup|owner|kill|takeover|verify"
+            );
         }
     }
     Ok(())

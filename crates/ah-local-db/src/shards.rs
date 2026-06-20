@@ -143,27 +143,25 @@ impl<'a> ServerNodeStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(node_id)
-        .bind(version)
-        .bind(endpoint)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(node_id)
+            .bind(version)
+            .bind(endpoint)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
     pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
         let now = db_now(self.pool).await?;
-        let sql =
-            portable(self.pool, "UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?")
-                .await?;
-        sqlx::query(&sql)
-            .bind(&now)
-            .bind(node_id)
-            .execute(self.pool)
-            .await?;
+        let sql = portable(
+            self.pool,
+            "UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?",
+        )
+        .await?;
+        sqlx::query(&sql).bind(&now).bind(node_id).execute(self.pool).await?;
         Ok(())
     }
 }
@@ -199,13 +197,13 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(org_id)
-        .bind(partition_id)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(org_id)
+            .bind(partition_id)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -253,14 +251,14 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(node_id)
-        .bind(&deadline)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(&now)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(node_id)
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(&now)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
 
         let shard = self
             .get(cell_id, shard_id)
@@ -298,14 +296,14 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(&deadline)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(node_id)
-        .bind(epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -330,13 +328,13 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(node_id)
-        .bind(epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -363,16 +361,16 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(SplitState::Quiescing.as_str())
-        .bind(epoch)
-        .bind(&now)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(node_id)
-        .bind(epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(SplitState::Quiescing.as_str())
+            .bind(epoch)
+            .bind(&now)
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -400,17 +398,17 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(cutover_epoch + 1)
-        .bind(SplitState::CutOver.as_str())
-        .bind(&deadline)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(node_id)
-        .bind(cutover_epoch)
-        .bind(cutover_epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(cutover_epoch + 1)
+            .bind(SplitState::CutOver.as_str())
+            .bind(&deadline)
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(node_id)
+            .bind(cutover_epoch)
+            .bind(cutover_epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         if affected > 0 {
             Ok(Some(cutover_epoch + 1))
         } else {
@@ -442,12 +440,12 @@ impl<'a> ShardStore<'a> {
         )
         .await?;
         let affected = sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(shard_id)
-        .bind(expected_epoch)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+            .bind(cell_id)
+            .bind(shard_id)
+            .bind(expected_epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
@@ -488,11 +486,7 @@ impl<'a> ShardStore<'a> {
             "#,
         )
         .await?;
-        let row = sqlx::query(&sql)
-        .bind(cell_id)
-        .bind(shard_id)
-        .fetch_optional(self.pool)
-        .await?;
+        let row = sqlx::query(&sql).bind(cell_id).bind(shard_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(row_to_shard(&row)?)),
@@ -519,10 +513,7 @@ impl<'a> ShardStore<'a> {
             "#,
         )
         .await?;
-        let rows = sqlx::query(&sql)
-        .bind(node_id)
-        .fetch_all(self.pool)
-        .await?;
+        let rows = sqlx::query(&sql).bind(node_id).fetch_all(self.pool).await?;
         rows.iter().map(row_to_shard).collect()
     }
 }

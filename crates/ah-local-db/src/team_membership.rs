@@ -56,11 +56,11 @@ impl<'a> TeamMembershipStore<'a> {
         )
         .await?;
         let row = sqlx::query(&sql)
-        .bind(tenant_id)
-        .bind(team_id)
-        .bind(member_id)
-        .fetch_one(self.pool)
-        .await?;
+            .bind(tenant_id)
+            .bind(team_id)
+            .bind(member_id)
+            .fetch_one(self.pool)
+            .await?;
         Ok(row.try_get::<i64, _>("n")? > 0)
     }
 
@@ -86,12 +86,12 @@ impl<'a> TeamMembershipStore<'a> {
         )
         .await?;
         sqlx::query(&users_sql)
-        .bind(user_id)
-        .bind(format!("{user_id}@example.test"))
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(user_id)
+            .bind(format!("{user_id}@example.test"))
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         let id = format!("{user_id}:{team_id}:{member_id}");
         let members_sql = portable(
             self.pool,
@@ -106,15 +106,15 @@ impl<'a> TeamMembershipStore<'a> {
         )
         .await?;
         sqlx::query(&members_sql)
-        .bind(&id)
-        .bind(user_id)
-        .bind(tenant_id)
-        .bind(team_id)
-        .bind(member_id)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(&id)
+            .bind(user_id)
+            .bind(tenant_id)
+            .bind(team_id)
+            .bind(member_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -124,14 +124,12 @@ impl<'a> TeamMembershipStore<'a> {
         team_id: &str,
         member_id: &str,
     ) -> MembershipResult<()> {
-        let sql =
-            portable(self.pool, "DELETE FROM vault_team_members WHERE team_id = ? AND member_id = ?")
-                .await?;
-        sqlx::query(&sql)
-            .bind(team_id)
-            .bind(member_id)
-            .execute(self.pool)
-            .await?;
+        let sql = portable(
+            self.pool,
+            "DELETE FROM vault_team_members WHERE team_id = ? AND member_id = ?",
+        )
+        .await?;
+        sqlx::query(&sql).bind(team_id).bind(member_id).execute(self.pool).await?;
         Ok(())
     }
 }

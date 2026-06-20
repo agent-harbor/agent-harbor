@@ -460,7 +460,10 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
         .await
         .expect("M1 intend() multi-bind INSERT must succeed on Postgres");
     assert_eq!(leases.count(&lease_id).await.unwrap(), 1);
-    leases.record_substrate_id(&lease_id, Some("vm-pg-1"), Some("arn:vm-pg-1")).await.unwrap();
+    leases
+        .record_substrate_id(&lease_id, Some("vm-pg-1"), Some("arn:vm-pg-1"))
+        .await
+        .unwrap();
     leases.mark_running(&lease_id, Some("exec-pg-1")).await.unwrap();
     let got = leases.get(&lease_id).await.unwrap().expect("lease row");
     assert_eq!(got.state, LeaseState::Running);
@@ -468,7 +471,10 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     assert!(!leases.list_active_by_orchestrator("aws-ec2").await.unwrap().is_empty());
     leases.mark_desired_terminated(&lease_id).await.unwrap();
     leases.mark_terminated(&lease_id, true).await.unwrap();
-    assert_eq!(leases.get(&lease_id).await.unwrap().unwrap().state, LeaseState::Terminated);
+    assert_eq!(
+        leases.get(&lease_id).await.unwrap().unwrap().state,
+        LeaseState::Terminated
+    );
 
     // ---- M4: server nodes + shard coordinator (leaderless claim/renew). ----
     let nodes = ServerNodeStore::new(pool);
@@ -507,8 +513,13 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     assert_eq!(ops.state_of(&op_id).await.unwrap(), Some(OpState::Queued));
     let claimed_op = ops.claim_next(&node_a, 60).await.unwrap().expect("claim op");
     assert_eq!(claimed_op.operation_id, op_id);
-    ops.mark_succeeded(&op_id, Some("vm-pg-1"), Some(r#"{"ok":true}"#)).await.unwrap();
-    assert_eq!(ops.state_of(&op_id).await.unwrap(), Some(OpState::Succeeded));
+    ops.mark_succeeded(&op_id, Some("vm-pg-1"), Some(r#"{"ok":true}"#))
+        .await
+        .unwrap();
+    assert_eq!(
+        ops.state_of(&op_id).await.unwrap(),
+        Some(OpState::Succeeded)
+    );
 
     // ---- M4: executor accepted-epoch (upsert + conditional bump). ----
     let epochs = ExecutorEpochStore::new(pool);
@@ -518,7 +529,9 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     ));
     assert!(matches!(
         epochs.check_and_record(&cell, &sid, 3).await.unwrap(),
-        ah_local_db::EpochCheck::Rejected { highest_accepted: 5 }
+        ah_local_db::EpochCheck::Rejected {
+            highest_accepted: 5
+        }
     ));
 
     // ---- M5: executor gateways (leaderless claim over `?`-IN-free SQL). ----
@@ -526,7 +539,10 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     let exec_id = format!("exec-{}", uniq());
     let g = gateways.claim(&cell, &exec_id, &node_a, 300).await.unwrap();
     assert!(g.claimed && g.epoch == 1);
-    assert_eq!(gateways.owner_of(&cell, &exec_id).await.unwrap().as_deref(), Some(&node_a[..]));
+    assert_eq!(
+        gateways.owner_of(&cell, &exec_id).await.unwrap().as_deref(),
+        Some(&node_a[..])
+    );
 
     // ---- M5: command queue — multi-bind INSERT + claim-IN-list (PG $n). ----
     let commands = CommandStore::new(pool);
@@ -556,13 +572,22 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     assert_eq!(claimed_cmd.command_id, cmd_id);
     assert!(commands.mark_sent(&cmd_id, &node_a).await.unwrap());
     commands.mark_succeeded(&cmd_id, Some(r#"{"done":true}"#)).await.unwrap();
-    assert_eq!(commands.state_of(&cmd_id).await.unwrap(), Some(CommandState::Succeeded));
-    assert_eq!(commands.count_in_state(&exec_id, CommandState::Succeeded).await.unwrap(), 1);
+    assert_eq!(
+        commands.state_of(&cmd_id).await.unwrap(),
+        Some(CommandState::Succeeded)
+    );
+    assert_eq!(
+        commands.count_in_state(&exec_id, CommandState::Succeeded).await.unwrap(),
+        1
+    );
 
     // ---- M5: executor-local command journal. ----
     let journal = CommandJournalStore::new(pool);
     let jcmd = format!("jcmd-{}", uniq());
-    assert_eq!(journal.begin_or_dedupe(&jcmd, false).await.unwrap(), DeliveryDecision::Execute);
+    assert_eq!(
+        journal.begin_or_dedupe(&jcmd, false).await.unwrap(),
+        DeliveryDecision::Execute
+    );
     journal.mark_started(&jcmd).await.unwrap();
     journal.mark_succeeded(&jcmd, Some(r#"{"r":1}"#)).await.unwrap();
     match journal.begin_or_dedupe(&jcmd, false).await.unwrap() {
@@ -574,7 +599,10 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     let events = SessionEventStore::new(pool);
     let sess = format!("sess-{}", uniq());
     assert_eq!(events.append(&sess, "started", None).await.unwrap(), 1);
-    assert_eq!(events.append(&sess, "progress", Some(r#"{"p":1}"#)).await.unwrap(), 2);
+    assert_eq!(
+        events.append(&sess, "progress", Some(r#"{"p":1}"#)).await.unwrap(),
+        2
+    );
     let tail = events.read_after(&sess, 1).await.unwrap();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].seq, 2);

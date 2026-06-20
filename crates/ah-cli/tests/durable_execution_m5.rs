@@ -160,7 +160,10 @@ async fn one_executor_serves_multiple_teams() {
     let executor_id = "exec-shared";
     let gw = ExecutorGatewayStore::new(&pool);
     let claim = gw.claim(CELL, executor_id, "gateway-1", 300).await.unwrap();
-    assert!(claim.claimed, "gateway claims the executor connection by executor_id");
+    assert!(
+        claim.claimed,
+        "gateway claims the executor connection by executor_id"
+    );
 
     let shard_team_a = shard_id_for("orgA", "session", "0");
     let shard_team_b = shard_id_for("orgB", "session", "0");
@@ -191,9 +194,18 @@ async fn one_executor_serves_multiple_teams() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(total >= 2, "at least the two teams' commands were dispatched");
-    assert_eq!(store.state_of("cmd-a").await.unwrap(), Some(CommandState::Succeeded));
-    assert_eq!(store.state_of("cmd-b").await.unwrap(), Some(CommandState::Succeeded));
+    assert!(
+        total >= 2,
+        "at least the two teams' commands were dispatched"
+    );
+    assert_eq!(
+        store.state_of("cmd-a").await.unwrap(),
+        Some(CommandState::Succeeded)
+    );
+    assert_eq!(
+        store.state_of("cmd-b").await.unwrap(),
+        Some(CommandState::Succeeded)
+    );
     assert_eq!(
         exec_calls.load(Ordering::SeqCst),
         2,
@@ -227,7 +239,10 @@ async fn command_dispatched_by_connection_owner() {
     // The non-owner gateway drains nothing (it does not hold the connection).
     let n = command_dispatch_worker::drain_once(&pool, &other_presence, "gateway-other").await;
     assert_eq!(n, 0, "a non-owner gateway delivers nothing");
-    assert_eq!(store.state_of("cmd-1").await.unwrap(), Some(CommandState::Queued));
+    assert_eq!(
+        store.state_of("cmd-1").await.unwrap(),
+        Some(CommandState::Queued)
+    );
 
     // The owner gateway delivers it exactly once.
     for _ in 0..6 {
@@ -237,8 +252,15 @@ async fn command_dispatched_by_connection_owner() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(store.state_of("cmd-1").await.unwrap(), Some(CommandState::Succeeded));
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 1, "delivered exactly once");
+    assert_eq!(
+        store.state_of("cmd-1").await.unwrap(),
+        Some(CommandState::Succeeded)
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "delivered exactly once"
+    );
 }
 
 // ===========================================================================
@@ -286,9 +308,15 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
     // ---- STEP 2: gateway OWNERSHIP of the executor_id is REASSIGNED via the
     // leaderless lease claim by the new gateway. ----
     let new_claim = gw.claim(CELL, executor_id, "gateway-new", 300).await.unwrap();
-    assert!(new_claim.claimed, "ownership reassigned to the new gateway via lease claim");
+    assert!(
+        new_claim.claimed,
+        "ownership reassigned to the new gateway via lease claim"
+    );
     assert_eq!(new_claim.owner_node.as_deref(), Some("gateway-new"));
-    assert!(new_claim.epoch > old_claim.epoch, "the gateway epoch advanced on reassignment");
+    assert!(
+        new_claim.epoch > old_claim.epoch,
+        "the gateway epoch advanced on reassignment"
+    );
 
     // ---- STEP 3: the claimed-but-unfinished command is REDELIVERED by the new
     // gateway and runs WITHOUT double execution (executor-side journal dedupe). ----
@@ -377,7 +405,10 @@ async fn gateway_reconnect_storm() {
     // zero and leaves everything queued. ----
     let empty = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
     let spun = command_dispatch_worker::drain_once(&pool, &empty, "gateway-b").await;
-    assert_eq!(spun, 0, "command queues do not spin while executors are absent");
+    assert_eq!(
+        spun, 0,
+        "command queues do not spin while executors are absent"
+    );
 
     // ---- ≥95% of executors RECONNECT to gateway B (new connections; ownership
     // reassigned via lease claim). Model a 5% straggler set. ----
@@ -387,7 +418,10 @@ async fn gateway_reconnect_storm() {
         let exec = format!("exec-{i}");
         presence_b_connect(&presence_a, &exec).await; // reuse helper map (gateway B presence)
         let claim = gw.claim(CELL, &exec, "gateway-b", 300).await.unwrap();
-        assert!(claim.claimed, "reconnecting executor's gateway ownership reassigned");
+        assert!(
+            claim.claimed,
+            "reconnecting executor's gateway ownership reassigned"
+        );
     }
     let pct = reconnected as f64 / N as f64;
     assert!(pct >= 0.95, "≥95% of executors reconnected ({pct:.2})");
@@ -406,11 +440,7 @@ async fn gateway_reconnect_storm() {
     let mut claimed_ids = std::collections::HashSet::new();
     let mut oscillation = false;
     for _ in 0..(reconnected + 10) {
-        match store
-            .claim_next_for("gateway-b", &owned, 60)
-            .await
-            .unwrap()
-        {
+        match store.claim_next_for("gateway-b", &owned, 60).await.unwrap() {
             Some(c) => {
                 if !claimed_ids.insert(c.command_id.clone()) {
                     oscillation = true;
@@ -422,7 +452,10 @@ async fn gateway_reconnect_storm() {
             None => break,
         }
     }
-    assert!(!oscillation, "gateway B drains without oscillation (each command claimed once)");
+    assert!(
+        !oscillation,
+        "gateway B drains without oscillation (each command claimed once)"
+    );
     assert_eq!(
         claimed_ids.len(),
         reconnected,
@@ -519,10 +552,24 @@ async fn team_mutation_routes_to_owner() {
         })
         .await;
 
-    assert!(matches!(resp, OwnerResponse::Ok(_)), "the owner executed the mutation (proxied)");
-    assert_eq!(proxy_attempts, 2, "exactly one refresh + retry after the stale-owner response");
-    assert_eq!(attempts.load(Ordering::SeqCst), 2, "the transport proxied twice (not a client 307)");
-    assert_eq!(ran.load(Ordering::SeqCst), 1, "the action ran once at the owner");
+    assert!(
+        matches!(resp, OwnerResponse::Ok(_)),
+        "the owner executed the mutation (proxied)"
+    );
+    assert_eq!(
+        proxy_attempts, 2,
+        "exactly one refresh + retry after the stale-owner response"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the transport proxied twice (not a client 307)"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the action ran once at the owner"
+    );
 }
 
 /// A transport that returns `StaleOwner` on the FIRST proxy and forwards to the
@@ -555,7 +602,12 @@ impl InternalTransport for StaleOnceTransport {
             } else {
                 Arc::new(DenyAll)
             };
-        let handler = OwnerHandler::new(self.owner.clone(), "replica-2", self.key.clone(), membership);
+        let handler = OwnerHandler::new(
+            self.owner.clone(),
+            "replica-2",
+            self.key.clone(),
+            membership,
+        );
         let ran = self.ran.clone();
         handler
             .handle(&principal, &req, move |_r| async move {
@@ -610,7 +662,9 @@ async fn executor_restart_preserves_dedupe_and_epoch() {
     // highest-epoch survived the restart.
     assert!(matches!(
         epochs.check_and_record(CELL, &shard, 3).await.unwrap(),
-        ah_local_db::EpochCheck::Rejected { highest_accepted: 5 }
+        ah_local_db::EpochCheck::Rejected {
+            highest_accepted: 5
+        }
     ));
 
     // A redelivery of the already-completed command returns the CACHED result,
@@ -692,7 +746,10 @@ async fn non_idempotent_exec_crash_in_started_reports_outcome_unknown() {
     // Restart recovery on the SAME durable pool.
     let journal = CommandJournalStore::new(&pool);
     let n = journal.recover_on_restart().await.unwrap();
-    assert_eq!(n, 1, "the started non-idempotent command became outcome_unknown");
+    assert_eq!(
+        n, 1,
+        "the started non-idempotent command became outcome_unknown"
+    );
 
     // A redelivery reports outcome_unknown and NEVER re-executes.
     match journal.begin_or_dedupe("ni-crash", false).await.unwrap() {
@@ -757,7 +814,11 @@ async fn internal_rpc_requires_signed_principal_and_rechecks_membership() {
     // forwarded header) is rejected as Unauthenticated; the action never runs.
     let forged = ServiceKey::new(b"attacker-key".to_vec()).sign("evil", &req);
     let resp = handler.handle(&forged, &req, |_r| async { "ran".to_string() }).await;
-    assert_eq!(resp, OwnerResponse::Unauthenticated, "forged principal rejected");
+    assert_eq!(
+        resp,
+        OwnerResponse::Unauthenticated,
+        "forged principal rejected"
+    );
 
     // (b) A VALID signed principal but the user is NOT a current member → the
     // destructive action is Forbidden after the LIVE membership re-check (the
@@ -784,8 +845,15 @@ async fn internal_rpc_requires_signed_principal_and_rechecks_membership() {
             }
         })
         .await;
-    assert!(matches!(resp, OwnerResponse::Ok(_)), "valid principal + live member → allowed");
-    assert_eq!(ran.load(Ordering::SeqCst), 1, "the action ran once after both checks passed");
+    assert!(
+        matches!(resp, OwnerResponse::Ok(_)),
+        "valid principal + live member → allowed"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the action ran once after both checks passed"
+    );
 }
 
 // ===========================================================================
@@ -806,21 +874,31 @@ async fn command_dead_letters_after_exhausted_attempts() {
     // Each loop: claim → fail (retryable). After max_attempts the failure
     // dead-letters instead of requeueing.
     for _ in 0..(max_attempts + 2) {
-        let claimed = store
-            .claim_next_for("g1", &["e1".to_string()], 60)
-            .await
-            .unwrap();
+        let claimed = store.claim_next_for("g1", &["e1".to_string()], 60).await.unwrap();
         let Some(_c) = claimed else { break };
         final_state = store
-            .record_failure("poison", ErrorClass::Retryable, max_attempts, 0, Some(r#"{"e":"boom"}"#))
+            .record_failure(
+                "poison",
+                ErrorClass::Retryable,
+                max_attempts,
+                0,
+                Some(r#"{"e":"boom"}"#),
+            )
             .await
             .unwrap();
         if final_state == CommandState::DeadLetter {
             break;
         }
     }
-    assert_eq!(final_state, CommandState::DeadLetter, "poison command dead-letters, not infinite retry");
-    assert_eq!(store.state_of("poison").await.unwrap(), Some(CommandState::DeadLetter));
+    assert_eq!(
+        final_state,
+        CommandState::DeadLetter,
+        "poison command dead-letters, not infinite retry"
+    );
+    assert_eq!(
+        store.state_of("poison").await.unwrap(),
+        Some(CommandState::DeadLetter)
+    );
     // A dead-lettered command is no longer claimed (the loop has stopped).
     assert!(
         store.claim_next_for("g1", &["e1".to_string()], 60).await.unwrap().is_none(),
@@ -842,9 +920,18 @@ async fn sse_resumes_from_durable_cursor_on_any_replica() {
 
     // Replica A appends three events to the shared DB.
     let replica_a = SessionEventStore::new(&pool);
-    assert_eq!(replica_a.append(session, "started", Some(r#"{"e":0}"#)).await.unwrap(), 1);
-    assert_eq!(replica_a.append(session, "progress", Some(r#"{"e":1}"#)).await.unwrap(), 2);
-    assert_eq!(replica_a.append(session, "progress", Some(r#"{"e":2}"#)).await.unwrap(), 3);
+    assert_eq!(
+        replica_a.append(session, "started", Some(r#"{"e":0}"#)).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        replica_a.append(session, "progress", Some(r#"{"e":1}"#)).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        replica_a.append(session, "progress", Some(r#"{"e":2}"#)).await.unwrap(),
+        3
+    );
 
     // The consumer was connected to replica A and saw up to seq 2; it persisted
     // its durable cursor, then the connection dropped.
@@ -856,13 +943,21 @@ async fn sse_resumes_from_durable_cursor_on_any_replica() {
     let cursor = replica_b.cursor_of(session, "consumer-1").await.unwrap();
     assert_eq!(cursor, 2, "the durable cursor is visible on any replica");
     let tail = replica_b.read_after(session, cursor).await.unwrap();
-    assert_eq!(tail.len(), 1, "exactly the un-consumed tail (no gap, no duplication)");
+    assert_eq!(
+        tail.len(),
+        1,
+        "exactly the un-consumed tail (no gap, no duplication)"
+    );
     assert_eq!(tail[0].seq, 3);
     assert_eq!(tail[0].payload.as_deref(), Some(r#"{"e":2}"#));
 
     // A brand-new consumer (no cursor) on replica B resumes the whole stream.
     let full = replica_b.read_after(session, 0).await.unwrap();
-    assert_eq!(full.len(), 3, "a fresh consumer on any replica gets the full durable stream");
+    assert_eq!(
+        full.len(),
+        3,
+        "a fresh consumer on any replica gets the full durable stream"
+    );
 }
 
 // ===========================================================================
@@ -890,8 +985,7 @@ async fn stand_up_executor(
     let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
     let (server_endpoint, server_cert) = quic_server_endpoint();
     let server_addr = server_endpoint.local_addr().unwrap();
-    let serve_services =
-        services as Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices>;
+    let serve_services = services as Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices>;
     let server_task = tokio::spawn(async move {
         let Some(connecting) = server_endpoint.accept().await else {
             return;

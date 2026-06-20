@@ -90,19 +90,19 @@ impl<'a> SessionEventStore<'a> {
         for _ in 0..16 {
             let mut tx = self.pool.begin().await?;
             let next: i64 = sqlx::query(&next_sql)
-            .bind(session_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get("next")?;
+                .bind(session_id)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get("next")?;
 
             let res = sqlx::query(&insert_sql)
-            .bind(session_id)
-            .bind(next)
-            .bind(kind)
-            .bind(payload)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await;
+                .bind(session_id)
+                .bind(next)
+                .bind(kind)
+                .bind(payload)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await;
 
             match res {
                 Ok(_) => {
@@ -118,18 +118,18 @@ impl<'a> SessionEventStore<'a> {
         }
         // Final attempt surfaces the real error.
         let next: i64 = sqlx::query(&next_sql)
-        .bind(session_id)
-        .fetch_one(self.pool)
-        .await?
-        .try_get("next")?;
+            .bind(session_id)
+            .fetch_one(self.pool)
+            .await?
+            .try_get("next")?;
         sqlx::query(&insert_sql)
-        .bind(session_id)
-        .bind(next)
-        .bind(kind)
-        .bind(payload)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(session_id)
+            .bind(next)
+            .bind(kind)
+            .bind(payload)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(next)
     }
 
@@ -152,11 +152,7 @@ impl<'a> SessionEventStore<'a> {
             "#,
         )
         .await?;
-        let rows = sqlx::query(&sql)
-        .bind(session_id)
-        .bind(after_seq)
-        .fetch_all(self.pool)
-        .await?;
+        let rows = sqlx::query(&sql).bind(session_id).bind(after_seq).fetch_all(self.pool).await?;
         rows.iter()
             .map(|row| {
                 Ok(SessionEvent {
@@ -196,31 +192,27 @@ impl<'a> SessionEventStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(session_id)
-        .bind(consumer_id)
-        .bind(acked_seq)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(session_id)
+            .bind(consumer_id)
+            .bind(acked_seq)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
     /// Read a consumer's durable cursor (0 when it has never acked).
-    pub async fn cursor_of(
-        &self,
-        session_id: &str,
-        consumer_id: &str,
-    ) -> SessionEventResult<i64> {
+    pub async fn cursor_of(&self, session_id: &str, consumer_id: &str) -> SessionEventResult<i64> {
         let sql = portable(
             self.pool,
             "SELECT acked_seq FROM session_event_cursors WHERE session_id = ? AND consumer_id = ?",
         )
         .await?;
         let row = sqlx::query(&sql)
-        .bind(session_id)
-        .bind(consumer_id)
-        .fetch_optional(self.pool)
-        .await?;
+            .bind(session_id)
+            .bind(consumer_id)
+            .fetch_optional(self.pool)
+            .await?;
         Ok(row.map(|r| r.try_get::<i64, _>("acked_seq")).transpose()?.unwrap_or(0))
     }
 }
@@ -235,8 +227,14 @@ mod tests {
         let db = Database::open_in_memory().await.unwrap();
         let store = SessionEventStore::new(db.pool());
         assert_eq!(store.append("s1", "started", None).await.unwrap(), 1);
-        assert_eq!(store.append("s1", "progress", Some(r#"{"p":1}"#)).await.unwrap(), 2);
-        assert_eq!(store.append("s1", "progress", Some(r#"{"p":2}"#)).await.unwrap(), 3);
+        assert_eq!(
+            store.append("s1", "progress", Some(r#"{"p":1}"#)).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            store.append("s1", "progress", Some(r#"{"p":2}"#)).await.unwrap(),
+            3
+        );
 
         // A consumer that saw up to seq 1 resumes from 2 with no gap/dup.
         let tail = store.read_after("s1", 1).await.unwrap();

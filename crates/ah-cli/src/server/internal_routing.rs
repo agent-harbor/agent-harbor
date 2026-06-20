@@ -112,7 +112,9 @@ pub struct ServiceKey {
 
 impl ServiceKey {
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
-        Self { key: Arc::new(key.into()) }
+        Self {
+            key: Arc::new(key.into()),
+        }
     }
 
     /// The canonical string the HMAC covers — binds the principal to the exact
@@ -165,12 +167,7 @@ impl ServiceKey {
 pub trait MembershipChecker: Send + Sync {
     /// `true` iff `user_id` is currently a member of `team_id` (within
     /// `tenant_id`) with sufficient privilege for a destructive action.
-    async fn is_authorized_member(
-        &self,
-        tenant_id: &str,
-        team_id: &str,
-        user_id: &str,
-    ) -> bool;
+    async fn is_authorized_member(&self, tenant_id: &str, team_id: &str, user_id: &str) -> bool;
 }
 
 /// Production membership checker backed by the `vault_team_members` directory —
@@ -189,12 +186,7 @@ impl DbMembershipChecker {
 
 #[async_trait]
 impl MembershipChecker for DbMembershipChecker {
-    async fn is_authorized_member(
-        &self,
-        tenant_id: &str,
-        team_id: &str,
-        user_id: &str,
-    ) -> bool {
+    async fn is_authorized_member(&self, tenant_id: &str, team_id: &str, user_id: &str) -> bool {
         TeamMembershipStore::new(&self.pool)
             .is_member(tenant_id, team_id, user_id)
             .await
@@ -369,10 +361,7 @@ impl OwnerRouter {
 
         // (3) Sign + proxy to the owner.
         let principal = self.service_key.sign(&self.node_id, &req);
-        let resp = self
-            .transport
-            .proxy_to_owner(&owner_node, principal, req.clone())
-            .await;
+        let resp = self.transport.proxy_to_owner(&owner_node, principal, req.clone()).await;
         if !matches!(resp, OwnerResponse::StaleOwner) {
             return (resp, 1);
         }

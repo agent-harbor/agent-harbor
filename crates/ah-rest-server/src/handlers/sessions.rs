@@ -4296,9 +4296,7 @@ pub async fn stream_session_events(
             let existing = durable.read_after(&session_id, 0).await.map(|v| v.len()).unwrap_or(0);
             for event in history.iter().skip(existing) {
                 let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
-                if let Err(e) = durable
-                    .append(&session_id, event_kind(event), Some(&payload))
-                    .await
+                if let Err(e) = durable.append(&session_id, event_kind(event), Some(&payload)).await
                 {
                     tracing::warn!(session_id = %session_id, error = %e, "SSE: durable event append failed");
                     break;

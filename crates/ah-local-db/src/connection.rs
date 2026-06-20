@@ -498,112 +498,109 @@ impl Database {
             url.to_string()
         };
 
-        let sqlite_pool_keeper = if backend == DatabaseBackend::Sqlite {
-            // Create a SQLite pool for migrations.
-            //
-            // - WAL journal mode lets readers and a single writer make
-            //   progress concurrently; without it the default rollback
-            //   journal serialises every connection and the
-            //   `just test-rust` parallel matrix surfaces `database is
-            //   locked` from every long-running write transaction.  WAL
-            //   files live alongside the DB and are noop'd for
-            //   `:memory:`, which silently falls back to MEMORY journal.
-            //   The mode is persisted in the DB header, so the runtime
-            //   AnyPool inherits it without needing URL-param plumbing.
-            //
-            // - `busy_timeout(5s)` lets a contending writer wait for an
-            //   active write transaction to drain instead of failing
-            //   immediately with SQLITE_BUSY (errno 5, the "database is
-            //   locked" surface).  5s comfortably covers the slowest
-            //   schema-touching transaction in the test suite and is
-            //   well under any client-side request timeout.
-            //
-            // - `wal_autocheckpoint(100)` (pages) flushes WAL frames
-            //   into the main DB after every ~100 pages of writes, so
-            //   AnyPool connections checked out from the pool see
-            //   committed writes from sibling connections on their next
-            //   read instead of returning stale snapshots.  Without
-            //   this, the M17 feedback content-PUT regression
-            //   reappears: the PUT handler's pooled connection had a
-            //   stale read transaction relative to the POST handler's
-            //   writer and the row lookup 404'd on a row that does
-            //   exist on disk (commit 63d822b6d).  100 pages ≈ 400 KiB
-            //   of writes — frequent enough to keep parallel test
-            //   workers coherent, infrequent enough that hot writers
-            //   don't pay a per-statement checkpoint cost.
-            let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
-                .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(60))
-                .pragma("wal_autocheckpoint", "100");
+        let sqlite_pool_keeper =
+            if backend == DatabaseBackend::Sqlite {
+                // Create a SQLite pool for migrations.
+                //
+                // - WAL journal mode lets readers and a single writer make
+                //   progress concurrently; without it the default rollback
+                //   journal serialises every connection and the
+                //   `just test-rust` parallel matrix surfaces `database is
+                //   locked` from every long-running write transaction.  WAL
+                //   files live alongside the DB and are noop'd for
+                //   `:memory:`, which silently falls back to MEMORY journal.
+                //   The mode is persisted in the DB header, so the runtime
+                //   AnyPool inherits it without needing URL-param plumbing.
+                //
+                // - `busy_timeout(5s)` lets a contending writer wait for an
+                //   active write transaction to drain instead of failing
+                //   immediately with SQLITE_BUSY (errno 5, the "database is
+                //   locked" surface).  5s comfortably covers the slowest
+                //   schema-touching transaction in the test suite and is
+                //   well under any client-side request timeout.
+                //
+                // - `wal_autocheckpoint(100)` (pages) flushes WAL frames
+                //   into the main DB after every ~100 pages of writes, so
+                //   AnyPool connections checked out from the pool see
+                //   committed writes from sibling connections on their next
+                //   read instead of returning stale snapshots.  Without
+                //   this, the M17 feedback content-PUT regression
+                //   reappears: the PUT handler's pooled connection had a
+                //   stale read transaction relative to the POST handler's
+                //   writer and the row lookup 404'd on a row that does
+                //   exist on disk (commit 63d822b6d).  100 pages ≈ 400 KiB
+                //   of writes — frequent enough to keep parallel test
+                //   workers coherent, infrequent enough that hot writers
+                //   don't pay a per-statement checkpoint cost.
+                let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
+                    .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
+                    .create_if_missing(true)
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    .busy_timeout(Duration::from_secs(60))
+                    .pragma("wal_autocheckpoint", "100");
 
-            // `acquire_timeout(120s)` widens the default 30s budget that sqlx
-            // honours when pre-establishing `min_connections`. Under
-            // `just test-rust` parallel load the first SQLite open can stall on
-            // disk-saturated fsyncs from sibling test daemons; the old 30s
-            // default surfaced as "pool timed out while waiting for an open
-            // connection" before the WAL header could even be written.
-            let sqlite_pool = SqlitePoolOptions::new()
-                .min_connections(1)
-                .max_connections(1)
-                .acquire_timeout(Duration::from_secs(120))
-                .connect_with(sqlite_options)
-                .await
-                .map_err(|e| {
-                    crate::Error::generic(format!(
-                        "Failed to connect SQLite pool for migrations: {}",
-                        e
-                    ))
-                })?;
+                // `acquire_timeout(120s)` widens the default 30s budget that sqlx
+                // honours when pre-establishing `min_connections`. Under
+                // `just test-rust` parallel load the first SQLite open can stall on
+                // disk-saturated fsyncs from sibling test daemons; the old 30s
+                // default surfaced as "pool timed out while waiting for an open
+                // connection" before the WAL header could even be written.
+                let sqlite_pool = SqlitePoolOptions::new()
+                    .min_connections(1)
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(120))
+                    .connect_with(sqlite_options)
+                    .await
+                    .map_err(|e| {
+                        crate::Error::generic(format!(
+                            "Failed to connect SQLite pool for migrations: {}",
+                            e
+                        ))
+                    })?;
 
-            // Run migrations on the SQLite pool
-            sqlx::migrate!("./migrations")
-                .run(&sqlite_pool)
-                .await
-                .map_err(|e| crate::Error::migration(format!("Failed to run migrations: {}", e)))?;
-
-            // For in-memory databases, keep the pool alive to maintain the shared memory database
-            // For file-based databases, we can close it
-            if is_in_memory {
-                Some(sqlite_pool)
-            } else {
-                sqlite_pool.close().await;
-                None
-            }
-        } else {
-            // PostgreSQL: the `sqlx::migrate!` macro does not work against an
-            // `AnyPool`, so run the PostgreSQL-flavoured migration set on a
-            // throwaway `PgPool` first, exactly as `open_postgres` does. The
-            // default `./migrations` set is the SQLite dialect (its
-            // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
-            // PostgreSQL rejects); the durable-HA tables live in the
-            // portable `./migrations/postgres` set.
-            let pg_options = PgConnectOptions::from_str(url)
-                .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
-            let pg_pool = PgPoolOptions::new()
-                .min_connections(1)
-                .max_connections(1)
-                .acquire_timeout(Duration::from_secs(config.connect_timeout))
-                .connect_with(pg_options)
-                .await
-                .map_err(|e| {
-                    crate::Error::generic(format!(
-                        "Failed to connect PostgreSQL pool for migrations: {}",
-                        e
-                    ))
-                })?;
-
-            sqlx::migrate!("./migrations/postgres")
-                .run(&pg_pool)
-                .await
-                .map_err(|e| {
+                // Run migrations on the SQLite pool
+                sqlx::migrate!("./migrations").run(&sqlite_pool).await.map_err(|e| {
                     crate::Error::migration(format!("Failed to run migrations: {}", e))
                 })?;
 
-            pg_pool.close().await;
-            None
-        };
+                // For in-memory databases, keep the pool alive to maintain the shared memory database
+                // For file-based databases, we can close it
+                if is_in_memory {
+                    Some(sqlite_pool)
+                } else {
+                    sqlite_pool.close().await;
+                    None
+                }
+            } else {
+                // PostgreSQL: the `sqlx::migrate!` macro does not work against an
+                // `AnyPool`, so run the PostgreSQL-flavoured migration set on a
+                // throwaway `PgPool` first, exactly as `open_postgres` does. The
+                // default `./migrations` set is the SQLite dialect (its
+                // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
+                // PostgreSQL rejects); the durable-HA tables live in the
+                // portable `./migrations/postgres` set.
+                let pg_options = PgConnectOptions::from_str(url)
+                    .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
+                let pg_pool = PgPoolOptions::new()
+                    .min_connections(1)
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(config.connect_timeout))
+                    .connect_with(pg_options)
+                    .await
+                    .map_err(|e| {
+                        crate::Error::generic(format!(
+                            "Failed to connect PostgreSQL pool for migrations: {}",
+                            e
+                        ))
+                    })?;
+
+                sqlx::migrate!("./migrations/postgres").run(&pg_pool).await.map_err(|e| {
+                    crate::Error::migration(format!("Failed to run migrations: {}", e))
+                })?;
+
+                pg_pool.close().await;
+                None
+            };
 
         // Now create the AnyPool connection
         // Use the same migration URL to ensure we connect to the same database

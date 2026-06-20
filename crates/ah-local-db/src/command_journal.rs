@@ -142,11 +142,8 @@ impl<'a> CommandJournalStore<'a> {
             "#,
         )
         .await?;
-        let unknown = sqlx::query(&unknown_sql)
-        .bind(&now)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+        let unknown =
+            sqlx::query(&unknown_sql).bind(&now).execute(self.pool).await?.rows_affected();
         // Idempotent started → received (safe to retry from scratch).
         let reset_sql = portable(
             self.pool,
@@ -157,10 +154,7 @@ impl<'a> CommandJournalStore<'a> {
             "#,
         )
         .await?;
-        sqlx::query(&reset_sql)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+        sqlx::query(&reset_sql).bind(&now).execute(self.pool).await?;
         if unknown > 0 {
             tracing::warn!(
                 component = "command-journal",
@@ -212,12 +206,12 @@ impl<'a> CommandJournalStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(command_id)
-        .bind(i64::from(idempotent))
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            .bind(command_id)
+            .bind(i64::from(idempotent))
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await?;
         Ok(DeliveryDecision::Execute)
     }
 
@@ -232,16 +226,16 @@ impl<'a> CommandJournalStore<'a> {
             "UPDATE executor_command_journal SET state = 'started', updated_at = ? WHERE command_id = ?",
         )
         .await?;
-        sqlx::query(&sql)
-        .bind(&now)
-        .bind(command_id)
-        .execute(self.pool)
-        .await?;
+        sqlx::query(&sql).bind(&now).bind(command_id).execute(self.pool).await?;
         Ok(())
     }
 
     /// Transition to `succeeded` with the stored result (returned on redelivery).
-    pub async fn mark_succeeded(&self, command_id: &str, result: Option<&str>) -> JournalResult<()> {
+    pub async fn mark_succeeded(
+        &self,
+        command_id: &str,
+        result: Option<&str>,
+    ) -> JournalResult<()> {
         self.set_terminal(command_id, JournalState::Succeeded, result).await
     }
 
@@ -263,12 +257,12 @@ impl<'a> CommandJournalStore<'a> {
         )
         .await?;
         sqlx::query(&sql)
-        .bind(state.as_str())
-        .bind(result)
-        .bind(&now)
-        .bind(command_id)
-        .execute(self.pool)
-        .await?;
+            .bind(state.as_str())
+            .bind(result)
+            .bind(&now)
+            .bind(command_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -279,10 +273,7 @@ impl<'a> CommandJournalStore<'a> {
             "SELECT command_id, idempotent, state, result FROM executor_command_journal WHERE command_id = ?",
         )
         .await?;
-        let row = sqlx::query(&sql)
-        .bind(command_id)
-        .fetch_optional(self.pool)
-        .await?;
+        let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
         match row {
             None => Ok(None),
             Some(row) => Ok(Some(JournalEntry {
@@ -308,11 +299,7 @@ impl<'a> CommandJournalStore<'a> {
             "#,
         )
         .await?;
-        let affected = sqlx::query(&sql)
-        .bind(&cutoff)
-        .execute(self.pool)
-        .await?
-        .rows_affected();
+        let affected = sqlx::query(&sql).bind(&cutoff).execute(self.pool).await?.rows_affected();
         Ok(affected)
     }
 }
@@ -348,20 +335,29 @@ mod tests {
         // First "process lifetime": receive + start, then crash (no terminal).
         {
             let j = CommandJournalStore::new(db.pool());
-            assert_eq!(j.begin_or_dedupe("c2", false).await.unwrap(), DeliveryDecision::Execute);
+            assert_eq!(
+                j.begin_or_dedupe("c2", false).await.unwrap(),
+                DeliveryDecision::Execute
+            );
             j.mark_started("c2").await.unwrap();
             // simulate crash here — side effect may have happened.
         }
         // Restart recovery on the SAME durable DB.
         let j = CommandJournalStore::new(db.pool());
         let n = j.recover_on_restart().await.unwrap();
-        assert_eq!(n, 1, "the started non-idempotent command became outcome_unknown");
+        assert_eq!(
+            n, 1,
+            "the started non-idempotent command became outcome_unknown"
+        );
         // A redelivery now reports outcome_unknown and NEVER Execute.
         match j.begin_or_dedupe("c2", false).await.unwrap() {
             DeliveryDecision::OutcomeUnknown(_) => {}
             other => panic!("expected outcome_unknown, got {other:?}"),
         }
-        assert_eq!(j.get("c2").await.unwrap().unwrap().state, JournalState::OutcomeUnknown);
+        assert_eq!(
+            j.get("c2").await.unwrap().unwrap().state,
+            JournalState::OutcomeUnknown
+        );
     }
 
     #[tokio::test]
@@ -375,6 +371,9 @@ mod tests {
         let j = CommandJournalStore::new(db.pool());
         assert_eq!(j.recover_on_restart().await.unwrap(), 0);
         // Idempotent command may retry: begin returns Execute.
-        assert_eq!(j.begin_or_dedupe("c3", true).await.unwrap(), DeliveryDecision::Execute);
+        assert_eq!(
+            j.begin_or_dedupe("c3", true).await.unwrap(),
+            DeliveryDecision::Execute
+        );
     }
 }

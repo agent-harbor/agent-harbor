@@ -3052,7 +3052,12 @@ pub async fn handle_executor_connection(
             let node_id = gateway_node_id();
             let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
             match store
-                .claim(ah_local_db::DEFAULT_CELL_ID, &executor_id, &node_id, GATEWAY_LEASE_TTL_SECS)
+                .claim(
+                    ah_local_db::DEFAULT_CELL_ID,
+                    &executor_id,
+                    &node_id,
+                    GATEWAY_LEASE_TTL_SECS,
+                )
                 .await
             {
                 Ok(claim) if claim.claimed => {
@@ -3226,13 +3231,16 @@ pub async fn handle_executor_connection(
     // had claimed expire and are reclaimed+redelivered by the new owner.
     if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
         let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
-        match store
-            .release(ah_local_db::DEFAULT_CELL_ID, &executor_id, node_id, *epoch)
-            .await
-        {
-            Ok(true) => info!(executor_id = %executor_id, "M5: released executor-gateway ownership on disconnect"),
-            Ok(false) => debug!(executor_id = %executor_id, "M5: gateway release was a no-op (peer already reclaimed)"),
-            Err(err) => warn!(executor_id = %executor_id, error = %err, "M5: gateway release failed"),
+        match store.release(ah_local_db::DEFAULT_CELL_ID, &executor_id, node_id, *epoch).await {
+            Ok(true) => {
+                info!(executor_id = %executor_id, "M5: released executor-gateway ownership on disconnect")
+            }
+            Ok(false) => {
+                debug!(executor_id = %executor_id, "M5: gateway release was a no-op (peer already reclaimed)")
+            }
+            Err(err) => {
+                warn!(executor_id = %executor_id, error = %err, "M5: gateway release failed")
+            }
         }
     }
 
