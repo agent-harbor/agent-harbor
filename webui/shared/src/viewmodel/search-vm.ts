@@ -104,24 +104,48 @@ export function getResultTypeColor(type: SearchResultType): string {
  * Wraps matching substrings in `<mark>` tags for highlighting.
  *
  * Performs case-insensitive matching. Special regex characters in the query
- * are escaped. Returns the original text if the query is empty.
+ * are escaped. The returned string is safe to use with `innerHTML`: all input
+ * text is HTML-escaped, and the only markup emitted by this helper is the
+ * highlight `<mark>` wrapper.
  *
  * @param text - Text to search within
  * @param query - Query string to highlight
- * @returns Text with `<mark>` tags around matching substrings
+ * @returns HTML-escaped text with `<mark>` tags around matching substrings
  */
 export function highlightMatch(text: string, query: string): string {
   if (!query.trim()) {
-    return text;
+    return escapeHtml(text);
   }
 
   // Escape special regex characters
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const regex = new RegExp(`(${escaped})`, 'gi');
-  return text.replace(
-    regex,
-    '<mark style="background-color: var(--brand-light); color: inherit;">$1</mark>',
-  );
+  let html = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(text)) !== null) {
+    html += escapeHtml(text.slice(lastIndex, match.index));
+    html += `<mark style="background-color: var(--brand-light); color: inherit;">${escapeHtml(
+      match[0],
+    )}</mark>`;
+    lastIndex = match.index + match[0].length;
+  }
+
+  html += escapeHtml(text.slice(lastIndex));
+  return html;
+}
+
+const HTML_ESCAPE_MAP: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, char => HTML_ESCAPE_MAP[char]!);
 }
 
 /**

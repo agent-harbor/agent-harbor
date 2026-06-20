@@ -127,6 +127,12 @@ describe('highlightMatch', () => {
     expect(highlightMatch('some text', '')).toBe('some text');
   });
 
+  it('escapes untrusted snippet markup for empty query', () => {
+    expect(highlightMatch('<script>alert(1)</script>', '')).toBe(
+      '&lt;script&gt;alert(1)&lt;/script&gt;',
+    );
+  });
+
   it('returns original text for whitespace-only query', () => {
     expect(highlightMatch('some text', '   ')).toBe('some text');
   });
@@ -139,6 +145,12 @@ describe('highlightMatch', () => {
 
   it('handles query with no matches', () => {
     expect(highlightMatch('hello world', 'xyz')).toBe('hello world');
+  });
+
+  it('escapes untrusted snippet markup before returning highlighted HTML', () => {
+    expect(highlightMatch('<img src=x onerror=alert(1)>needle', 'needle')).toBe(
+      '&lt;img src=x onerror=alert(1)&gt;<mark style="background-color: var(--brand-light); color: inherit;">needle</mark>',
+    );
   });
 });
 
