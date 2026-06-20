@@ -246,6 +246,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         scheduled_tasks_wakeup_tx: None,
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
+        admission: None,
     };
 
     let server = Server::with_state(config, state).await?;

@@ -39,7 +39,7 @@ use std::time::Duration;
 use ah_executor_control_proto::{
     PullRpcRequest, PullRpcResponse, RpcFencing, STALE_EPOCH_CODE, unary_call_fenced,
 };
-use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ErrorClass};
+use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ConnectionBudget, ErrorClass, Workload};
 use ah_rest_server::executor_presence::ExecutorPresenceRegistry;
 use tracing::{info, warn};
 
@@ -59,6 +59,31 @@ pub async fn drain_once(
     presence: &ExecutorPresenceRegistry,
     gateway_node: &str,
 ) -> usize {
+    drain_once_budgeted(pool, presence, gateway_node, None).await
+}
+
+/// Like [`drain_once`] but acquires a [`Workload::CommandWorker`] budget permit
+/// from the shared [`ConnectionBudget`] (§4 per-workload connection budgets)
+/// for the duration of the pass when one is provided, so the command poller's
+/// concurrent DB use stays inside its reserved share and cannot starve the
+/// request path or the operations worker. When `budget` is `None` the pass runs
+/// unbudgeted (unit tests / single-node mode).
+pub async fn drain_once_budgeted(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+    budget: Option<&ConnectionBudget>,
+) -> usize {
+    let _permit = match budget {
+        Some(b) => match b.acquire(Workload::CommandWorker).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warn!(error = %e, "M8: command-worker budget acquire failed; skipping pass");
+                return 0;
+            }
+        },
+        None => None,
+    };
     let store = CommandStore::new(pool);
     let owned = presence.list_connected_executor_ids().await;
     let mut dispatched = 0usize;
@@ -267,6 +292,7 @@ pub fn spawn_command_dispatch_worker(
     presence: Arc<ExecutorPresenceRegistry>,
     gateway_node: String,
     interval: Duration,
+    budget: Option<Arc<ConnectionBudget>>,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -274,7 +300,7 @@ pub fn spawn_command_dispatch_worker(
         let mut purge_counter = 0u64;
         loop {
             ticker.tick().await;
-            let n = drain_once(&pool, &presence, &gateway_node).await;
+            let n = drain_once_budgeted(&pool, &presence, &gateway_node, budget.as_deref()).await;
             if n > 0 {
                 info!(
                     dispatched = n,

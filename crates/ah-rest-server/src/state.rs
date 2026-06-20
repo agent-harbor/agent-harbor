@@ -2279,6 +2279,17 @@ pub struct AppState {
     /// registers a synthetic enrollment so the handler's await loop
     /// completes deterministically.
     pub vm_session_launcher: std::sync::Arc<dyn crate::vm_session_launcher::VmSessionLauncher>,
+
+    /// Durable-Execution-State-and-HA M8 (§4): the DB-saturation-keyed
+    /// admission gate. When `Some`, the `/vm-sessions/launch` handler consults
+    /// it before admitting a NEW session launch and sheds the launch (503)
+    /// once pool occupancy crosses the shed threshold — BEFORE the primary's
+    /// connection budget is exhausted — while safety/control ops
+    /// (stop/terminate, auth, membership, reconcile) keep their reserved
+    /// capacity. `None` (the default for tests and single-node local mode that
+    /// is not under DB pressure) admits every launch. Installed by the daemon
+    /// runtime wiring alongside the per-workload connection budgets.
+    pub admission: Option<std::sync::Arc<ah_local_db::AdmissionController>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

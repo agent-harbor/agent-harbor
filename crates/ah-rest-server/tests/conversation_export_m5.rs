@@ -215,6 +215,7 @@ async fn spawn_export_server(
         scheduled_tasks_wakeup_tx: None,
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
+        admission: None,
     };
 
     let server = Server::with_state(config, state).await?;

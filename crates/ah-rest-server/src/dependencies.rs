@@ -694,6 +694,7 @@ impl DefaultServerDependencies {
             // presence-poll step.  The `ah server start` wiring swaps
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            admission: None,
         };
 
         // Best-effort: pick up adapter manifests from

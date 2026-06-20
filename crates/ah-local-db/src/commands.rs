@@ -249,9 +249,21 @@ impl<'a> CommandStore<'a> {
     ///
     /// Only `queued` rows whose `next_attempt_at` is due, that are NOT past
     /// `expires_at`, and whose `executor_id` is in `owned_executors` are
-    /// considered. Per-executor ordering is `priority DESC, created_at ASC`. The
-    /// claimed row moves to `claimed` with this gateway's
+    /// considered. The claimed row moves to `claimed` with this gateway's
     /// `claim_owner`/`claim_deadline` (DB time) and `attempt_count` bumped.
+    ///
+    /// **Selection is weighted-fair across orgs, not bare priority/FIFO** (§4
+    /// "Weighted fair dispatch across orgs … Age-based anti-starvation").
+    /// Among the deliverable rows the candidate order is:
+    ///
+    /// 1. **Anti-starvation first** — any row older than
+    ///    [`crate::operations::antistarve_secs`] in DB time is preferred so an
+    ///    old command is eventually served regardless of org or priority.
+    /// 2. **Priority** (`priority DESC`) — the workflow-assigned urgency.
+    /// 3. **Weighted-fair across orgs** — the org with the FEWEST commands
+    ///    currently in flight (`claimed`/`sent`) leads, so one org flooding the
+    ///    queue cannot monopolize the gateway while other orgs wait.
+    /// 4. **Oldest-first** (`created_at ASC`) within the chosen org.
     ///
     /// **Backpressure:** an executor not in `owned_executors` (e.g. currently
     /// disconnected) is never claimed — its commands stay `queued`, not spun on.
@@ -266,6 +278,10 @@ impl<'a> CommandStore<'a> {
         }
         let now = db_now(self.pool).await?;
         let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
+        // DB-time cutoff before which a row counts as "starving" and jumps the
+        // weighted-fair ordering (host-clock independent).
+        let starve_cutoff =
+            db_now_plus(self.pool, -crate::operations::antistarve_secs()).await?;
 
         // First, expire any commands past their TTL → dead_letter (so they are
         // not eligible and surface the alert). Bounded, cheap.
@@ -280,8 +296,9 @@ impl<'a> CommandStore<'a> {
 
         if backend_is_postgres(self.pool).await? {
             // Postgres: SELECT … FOR UPDATE SKIP LOCKED inside the UPDATE.
-            // Rebuild with $n placeholders.
-            let mut idx = 4; // $1..$3 are gateway/claim_deadline/now
+            // Rebuild with $n placeholders. $1..$4 are
+            // gateway/claim_deadline/now/starve_cutoff; executors start at $5.
+            let mut idx = 5;
             let pg_in = owned_executors
                 .iter()
                 .map(|_| {
@@ -299,12 +316,18 @@ impl<'a> CommandStore<'a> {
                     claim_deadline = $2,
                     attempt_count = attempt_count + 1
                 WHERE command_id = (
-                    SELECT command_id FROM commands
-                     WHERE state = 'queued'
-                       AND executor_id IN ({pg_in})
-                       AND (next_attempt_at IS NULL OR next_attempt_at <= $3)
-                       AND (expires_at IS NULL OR expires_at > $3)
-                     ORDER BY priority DESC, created_at ASC
+                    SELECT q.command_id FROM commands q
+                     WHERE q.state = 'queued'
+                       AND q.executor_id IN ({pg_in})
+                       AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= $3)
+                       AND (q.expires_at IS NULL OR q.expires_at > $3)
+                     ORDER BY
+                       CASE WHEN q.created_at <= $4 THEN 0 ELSE 1 END ASC,
+                       q.priority DESC,
+                       (SELECT COUNT(*) FROM commands r
+                          WHERE r.org_id = q.org_id
+                            AND r.state IN ('claimed','sent')) ASC,
+                       q.created_at ASC
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1
                 )
@@ -312,7 +335,11 @@ impl<'a> CommandStore<'a> {
                           shard_epoch, verb, payload, idempotent, attempt_count
                 "#
             );
-            let mut q = sqlx::query(&sql).bind(gateway_node).bind(&claim_deadline).bind(&now);
+            let mut q = sqlx::query(&sql)
+                .bind(gateway_node)
+                .bind(&claim_deadline)
+                .bind(&now)
+                .bind(&starve_cutoff);
             for e in owned_executors {
                 q = q.bind(e);
             }
@@ -324,12 +351,18 @@ impl<'a> CommandStore<'a> {
         for _ in 0..32 {
             let select_sql = format!(
                 r#"
-                SELECT command_id FROM commands
-                 WHERE state = 'queued'
-                   AND executor_id IN ({placeholders})
-                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                   AND (expires_at IS NULL OR expires_at > ?)
-                 ORDER BY priority DESC, created_at ASC
+                SELECT q.command_id FROM commands q
+                 WHERE q.state = 'queued'
+                   AND q.executor_id IN ({placeholders})
+                   AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= ?)
+                   AND (q.expires_at IS NULL OR q.expires_at > ?)
+                 ORDER BY
+                   CASE WHEN q.created_at <= ? THEN 0 ELSE 1 END ASC,
+                   q.priority DESC,
+                   (SELECT COUNT(*) FROM commands r
+                      WHERE r.org_id = q.org_id
+                        AND r.state IN ('claimed','sent')) ASC,
+                   q.created_at ASC
                  LIMIT 1
                 "#
             );
@@ -337,7 +370,7 @@ impl<'a> CommandStore<'a> {
             for e in owned_executors {
                 sel = sel.bind(e);
             }
-            sel = sel.bind(&now).bind(&now);
+            sel = sel.bind(&now).bind(&now).bind(&starve_cutoff);
             let candidate: Option<String> = sel
                 .fetch_optional(self.pool)
                 .await?
@@ -674,6 +707,33 @@ impl<'a> CommandStore<'a> {
         )
         .await?;
         sqlx::query(&sql).bind(&deadline).bind(command_id).execute(self.pool).await?;
+        Ok(())
+    }
+
+    /// Test/harness support: force a command's `created_at` to a DB-time value
+    /// `offset_secs` from `db_now` (negative = into the past), so a test can
+    /// model an aged/starving command for the weighted-fair anti-starvation
+    /// path without sleeping. Production never needs this.
+    pub async fn set_created_at_for_test(
+        &self,
+        command_id: &str,
+        offset_secs: i64,
+    ) -> CommandResult<()> {
+        let ts = db_now_plus(self.pool, offset_secs).await?;
+        let sql = portable(
+            self.pool,
+            "UPDATE commands SET created_at = ? WHERE command_id = ?",
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(&ts)
+            .bind(command_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(CommandError::NotFound(command_id.to_string()));
+        }
         Ok(())
     }
 

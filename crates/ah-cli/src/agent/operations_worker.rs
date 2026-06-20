@@ -36,7 +36,10 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_cloud_vm::CloudOrchestrator;
-use ah_local_db::{AnyPool, ClaimedOp, LeaseStore, OperationsStore, ShardStore, lease_tags};
+use ah_local_db::{
+    AnyPool, ClaimedOp, ConnectionBudget, LeaseStore, OperationsStore, ShardStore, Workload,
+    lease_tags,
+};
 use ah_vm::{VmCreateOptions, VmError};
 use tracing::{info, warn};
 
@@ -60,6 +63,34 @@ pub async fn drain_once(
     worker_node: &str,
     deployment_id: &str,
 ) -> usize {
+    drain_once_budgeted(pool, orchestrators, worker_node, deployment_id, None).await
+}
+
+/// Like [`drain_once`] but acquires a [`Workload::OperationsWorker`] budget
+/// permit from the shared [`ConnectionBudget`] (§4 per-workload connection
+/// budgets) for the duration of the pass when one is provided, so this worker's
+/// concurrent DB use stays inside its reserved share and cannot starve the
+/// request path or the other queue workers. When `budget` is `None` (e.g. unit
+/// tests, single-node mode) the pass runs unbudgeted.
+pub async fn drain_once_budgeted(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    worker_node: &str,
+    deployment_id: &str,
+    budget: Option<&ConnectionBudget>,
+) -> usize {
+    // Hold a per-workload permit for the whole pass: it bounds the operations
+    // worker's concurrent claim/process DB connections to its reserved share.
+    let _permit = match budget {
+        Some(b) => match b.acquire(Workload::OperationsWorker).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warn!(error = %e, "M8: operations-worker budget acquire failed; skipping pass");
+                return 0;
+            }
+        },
+        None => None,
+    };
     let ops = OperationsStore::new(pool);
     let mut processed = 0usize;
     // Bound the per-pass work so a flood can't starve the loop; the periodic
@@ -336,13 +367,21 @@ pub fn spawn_operations_worker(
     worker_node: String,
     deployment_id: String,
     interval: Duration,
+    budget: Option<Arc<ConnectionBudget>>,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let n = drain_once(&pool, &orchestrators, &worker_node, &deployment_id).await;
+            let n = drain_once_budgeted(
+                &pool,
+                &orchestrators,
+                &worker_node,
+                &deployment_id,
+                budget.as_deref(),
+            )
+            .await;
             if n > 0 {
                 info!(processed = n, "M4: operations worker drained a batch");
             }

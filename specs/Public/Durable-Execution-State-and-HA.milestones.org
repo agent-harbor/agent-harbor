@@ -648,7 +648,7 @@
 
 ** M8: Production database HA + fault-injection release gates
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
    "Postgres behind replicas" is not HA unless Postgres is. Make the DB a
@@ -716,8 +716,12 @@
       description: a rolling upgrade with old + new replicas concurrent serves traffic and migrations without lease/operation corruption.
     - test_name: admission_control_sheds_before_db_exhaustion
       description: under synthetic overload the control plane sheds/queues new work before the primary's connection budget is exhausted; existing sessions and cost-reducing ops keep working.
+      status: passing
+      impl: admission_control_sheds_before_db_exhaustion in crates/ah-cli/tests/durable_execution_m8.rs
     - test_name: weighted_fair_dispatch_no_org_starvation
       description: a high-volume org flooding the operations/commands queues does not starve other orgs; weighted-fair dispatch + age-based anti-starvation keep every org progressing.
+      status: passing
+      impl: weighted_fair_dispatch_no_org_starvation in crates/ah-cli/tests/durable_execution_m8.rs
     - test_name: degraded_mode_matrix_holds_during_db_outage
       description: with the primary unavailable, running sessions continue, new launches are shed (not half-created), stop/terminate stays available, and reads serve last-known state — matching the degraded-mode matrix.
     - test_name: emergency_stop_via_safety_action_store

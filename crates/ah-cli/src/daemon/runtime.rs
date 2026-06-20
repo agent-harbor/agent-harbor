@@ -645,6 +645,35 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 cloud_launcher,
             );
 
+        // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
+        // connection budgets + the DB-saturation-keyed admission gate ONCE, and
+        // share them across the operations worker, command poller, reconciler,
+        // and the REST launch admission path. The budget partitions the shared
+        // DB pool into reserved shares (request/API, command worker, operations
+        // worker, reconciler, billing, admin) plus an emergency reserve, so one
+        // queue worker cannot starve the request path or the others. The gate
+        // reads occupancy from the budget's in-flight accounting and sheds NEW
+        // launches before the primary's connection budget is exhausted, while
+        // safety/control ops keep their reserved capacity.
+        let db_budget = std::sync::Arc::new(ah_local_db::ConnectionBudget::with_defaults(
+            ah_local_db::PoolConfig::default().max_connections,
+        ));
+        {
+            let gate = std::sync::Arc::new(
+                ah_local_db::AdmissionController::new(state.db.pool().clone())
+                    .with_budget(db_budget.clone()),
+            );
+            state.admission = Some(gate);
+            tracing::info!(
+                request_share = db_budget.share_of(ah_local_db::Workload::RequestApi),
+                ops_share = db_budget.share_of(ah_local_db::Workload::OperationsWorker),
+                command_share = db_budget.share_of(ah_local_db::Workload::CommandWorker),
+                reconciler_share = db_budget.share_of(ah_local_db::Workload::Reconciler),
+                emergency_reserve = db_budget.emergency_reserve(),
+                "M8: per-workload DB connection budgets + admission gate installed"
+            );
+        }
+
         // Durable-Execution-State-and-HA M3: run the reconciler/reaper
         // STARTUP PASS before the REST server begins admitting new launches,
         // then spawn the periodic loop. The startup pass re-establishes the
@@ -675,6 +704,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         deployment_id,
                         presence,
                         Duration::from_secs(interval_secs.max(1)),
+                        Some(db_budget.clone()),
                     )
                     .await;
                     tracing::info!(
@@ -735,6 +765,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         node_id,
                         deployment_id,
                         Duration::from_secs(interval_secs.max(1)),
+                        Some(db_budget.clone()),
                     );
                     tracing::info!(
                         interval_secs,
@@ -780,6 +811,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         presence,
                         gateway_node,
                         Duration::from_secs(interval_secs.max(1)),
+                        Some(db_budget.clone()),
                     );
                     tracing::info!(
                         interval_secs,

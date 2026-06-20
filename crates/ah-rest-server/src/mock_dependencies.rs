@@ -452,6 +452,7 @@ impl MockServerDependencies {
             // unrelated tests don't accidentally exercise the launch
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            admission: None,
         };
 
         Ok(Self {
@@ -1817,6 +1818,7 @@ impl RealAgentDependencies {
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            admission: None,
         };
 
         Ok(Self {

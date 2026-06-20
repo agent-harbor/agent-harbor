@@ -6,6 +6,7 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod admission;
 pub mod command_journal;
 pub mod commands;
 pub mod connection;
@@ -127,12 +128,23 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_plus};
 
+/// Admission control + per-workload connection budgets (Durable-Execution-
+/// State-and-HA M8 §4): the connection-budget partition that keeps one queue
+/// worker from starving the request path, and the saturation-keyed admission
+/// gate that sheds NEW launches before the primary is exhausted while reserving
+/// capacity for safety/control ops.
+pub use admission::{
+    AdmissionController, AdmissionDecision, AdmissionError, BudgetPermit, ConnectionBudget,
+    DEFAULT_EXHAUSTION_THRESHOLD, DEFAULT_SHED_THRESHOLD, EmergencyPermit, OperationClass,
+    SaturationSignal, Workload,
+};
+
 /// Operations outbox (Durable-Execution-State-and-HA M4 §4/§5): the durable
 /// at-least-once / effectively-once substrate-mutation ledger, the canonical
 /// identity tuple, and the provider-idempotency-token seed.
 pub use operations::{
-    ClaimedOp, EnqueueOp, IdentityTuple, OpError, OpResult, OpState, OperationsStore,
-    provider_idempotency_key,
+    ClaimedOp, DEFAULT_ANTISTARVE_SECS, EnqueueOp, IdentityTuple, OpError, OpResult, OpState,
+    OperationsStore, antistarve_secs, provider_idempotency_key,
 };
 
 /// Shard ownership coordinator (Durable-Execution-State-and-HA M4 §4):
