@@ -142,6 +142,12 @@ pub(crate) mod appium_client {
         http: reqwest::Client,
     }
 
+    #[derive(Debug, Clone)]
+    pub(crate) struct CreatedSession {
+        pub session_id: String,
+        pub app_name: Option<String>,
+    }
+
     impl AppiumClient {
         pub fn new(base_url: &str) -> Self {
             Self {
@@ -168,6 +174,12 @@ pub(crate) mod appium_client {
         /// If `app` is provided, it is passed as `appium:app` so the
         /// AT-SPI driver attaches to that application.
         pub async fn create_session(&self, app: Option<&str>) -> Result<String> {
+            Ok(self.create_session_details(app).await?.session_id)
+        }
+
+        /// POST /session — create a WebDriver session and return the
+        /// implementation-provided metadata.
+        pub async fn create_session_details(&self, app: Option<&str>) -> Result<CreatedSession> {
             let url = format!("{}/session", self.base_url);
             let body = create_session_payload(app);
 
@@ -188,8 +200,15 @@ pub(crate) mod appium_client {
                 anyhow::bail!("Appium create-session failed (HTTP {}): {}", status, msg);
             }
 
-            resp_body["value"]["sessionId"].as_str().map(|s| s.to_string()).ok_or_else(|| {
-                anyhow::anyhow!("No sessionId in create-session response: {}", resp_body)
+            let session_id =
+                resp_body["value"]["sessionId"].as_str().map(|s| s.to_string()).ok_or_else(
+                    || anyhow::anyhow!("No sessionId in create-session response: {}", resp_body),
+                )?;
+            let app_name = resp_body["value"]["capabilities"]["app"].as_str().map(str::to_string);
+
+            Ok(CreatedSession {
+                session_id,
+                app_name,
             })
         }
 
@@ -490,12 +509,7 @@ fn parse_element<'a>(
 
     // Extract attributes.
     let attrs = parse_attributes(tag_content);
-    let role = attrs
-        .iter()
-        .find(|(k, _)| *k == "role")
-        .map(|(_, v)| v.clone())
-        .or_else(|| attrs.iter().find(|(k, _)| *k == "class").map(|(_, v)| v.clone()))
-        .unwrap_or_else(|| tag_name.to_string());
+    let role = role_from_tag_and_attrs(tag_name, &attrs);
 
     let name = attrs
         .iter()
@@ -561,6 +575,22 @@ fn parse_element<'a>(
     };
 
     Some((node, rest))
+}
+
+#[cfg(target_os = "linux")]
+fn role_from_tag_and_attrs(tag_name: &str, attrs: &[(String, String)]) -> String {
+    let attr_role = attrs
+        .iter()
+        .find(|(k, _)| *k == "role")
+        .map(|(_, v)| v.clone())
+        .or_else(|| attrs.iter().find(|(k, _)| *k == "class").map(|(_, v)| v.clone()));
+    let tag_role = tag_name.replace('_', " ");
+
+    match attr_role {
+        Some(role) if !role.chars().all(|c| c.is_ascii_digit()) => role,
+        Some(role) if tag_name == "node" || tag_name == "accessible" => role,
+        _ => tag_role,
+    }
 }
 
 /// Parse XML attributes from a tag body string.
@@ -690,6 +720,20 @@ mod tests {
         let node = parse_atspi_source(json, 10).expect("should parse JSON");
         assert_eq!(node.role, "application");
         assert_eq!(node.name, "Test");
+    }
+
+    #[test]
+    fn test_numeric_atspi_roles_use_element_name() {
+        let xml = r#"<desktop_frame name="main" role="14">
+            <application name="Chromium" role="75">
+                <push_button name="Reload" role="42"/>
+            </application>
+        </desktop_frame>"#;
+
+        let node = parse_atspi_source(xml, 10).expect("should parse numeric AT-SPI roles");
+        assert_eq!(node.role, "desktop frame");
+        assert_eq!(node.children[0].role, "application");
+        assert_eq!(node.children[0].children[0].role, "push button");
     }
 
     #[test]

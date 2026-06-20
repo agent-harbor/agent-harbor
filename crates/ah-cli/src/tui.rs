@@ -2751,10 +2751,15 @@ controlling TTY is available for tmux.",
             );
         }
 
-        // Create database manager for enumerators and register repo (if present)
-        let db_manager = ah_core::DatabaseManager::new()
+        // Headless recording does not render the repository picker or launch
+        // tasks from the dashboard; the DB-backed enumerators only satisfy the
+        // `TuiDependencies` contract expected by the recorder. Use an
+        // in-memory catalog here so a non-viewer agent launch cannot block on
+        // the user's default AH database while another daemon/WebUI process is
+        // holding SQLite locks or running migrations.
+        let db_manager = ah_core::DatabaseManager::with_path("sqlite::memory:")
             .await
-            .context("failed to create database manager for headless recording")?;
+            .context("failed to create in-memory database manager for headless recording")?;
         if let Some(ref repo) = vcs_repo {
             let _ = db_manager.get_or_create_repo(repo).await;
             let _ = db_manager.ensure_in_repository_catalog(repo).await;
@@ -4178,30 +4183,20 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(env)]
-    async fn headless_record_dependencies_report_database_errors_without_panicking() {
+    async fn headless_record_dependencies_do_not_require_default_database() {
         let invalid_home = tempfile::NamedTempFile::new().expect("invalid AH_HOME file");
         let invalid_home = invalid_home.path().to_string_lossy().to_string();
         let _ah_home_guard = EnvVarGuard::set("AH_HOME", &invalid_home);
         let _ah_dev_mode_guard = EnvVarGuard::unset("AH_DEV_MODE");
 
-        let result = TuiArgs::get_headless_record_dependencies(
+        TuiArgs::get_headless_record_dependencies(
             None,
             None,
             None,
             ah_tui::tui_config::TuiConfig::default(),
         )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("invalid AH_HOME must be reported as an error"),
-            Err(error) => error,
-        };
-
-        assert!(
-            error
-                .to_string()
-                .contains("failed to create database manager for headless recording"),
-            "unexpected error: {error:?}"
-        );
+        .await
+        .expect("headless recording should not depend on the default on-disk AH database");
     }
 
     // -- is_auto_mode tests ---------------------------------------------------

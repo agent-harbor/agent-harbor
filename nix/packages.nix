@@ -18,7 +18,12 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
-      inherit (config.legacyPackages) appium atSpi2Core seleniumWebdriverAtSpi;
+      inherit (config.legacyPackages)
+        appium
+        atSpi2Core
+        seleniumWebdriverAtSpi
+        wf-recorder-patched
+        ;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -578,10 +583,12 @@
       #
       # M3: Hard runtime dependencies for computer-use features:
       # - sway, cage, wayland-utils — Wayland compositors (headless desktop sessions)
+      # - wtype — Wayland keyboard input for managed sway sessions
       # - at-spi2-core, at-spi2-atk — accessibility bus (desktop automation)
       # - rustdesk — remote desktop intervention (--allow-desktop-sharing)
-      # - ffmpeg-full — video recording (session recording in desktop mode)
+      # - ffmpeg-full — video processing / fallback capture
       # - grim — Wayland screenshot capture (ah desktop screenshot/ocr)
+      # - wf-recorder — Wayland video recording (ah desktop record*)
       # - tesseract — OCR (ah desktop ocr)
       # - appium wrapper — automation server (desktop automation)
       # - selenium-webdriver-at-spi — Linux AT-SPI WebDriver endpoint
@@ -597,11 +604,13 @@
             pkgs.sway # Headless Wayland compositor for desktop sessions
             pkgs.cage # Fallback wlroots compositor
             pkgs.wayland-utils # wayland-info for debugging
+            pkgs.wtype # Wayland keyboard input for managed sway sessions
             atSpi2Core # AT-SPI2 accessibility bus
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2
             pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
-            pkgs.ffmpeg-full # Video recording / streaming
+            pkgs.ffmpeg-full # Video processing / fallback capture
             pkgs.grim # Wayland-native screenshots for desktop inspection/OCR
+            wf-recorder-patched # Wayland video recording for desktop sessions
             pkgs.tesseract # OCR engine
             appium # Appium 3 automation server
             seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime

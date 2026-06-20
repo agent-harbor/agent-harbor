@@ -87,10 +87,10 @@ pub enum InstalledVersionStorageMode {
 }
 
 impl DaemonArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, json: bool) -> Result<()> {
         match self.command {
             DaemonSubcommands::Serve(args) => args.run().await,
-            DaemonSubcommands::Status(args) => args.run().await,
+            DaemonSubcommands::Status(args) => args.run(json).await,
             DaemonSubcommands::ActivateInstalledVersion(args) => args.run().await,
             DaemonSubcommands::CleanupInstalledVersion(args) => args.run().await,
             DaemonSubcommands::ActivateRoot(args) => args.run().await,

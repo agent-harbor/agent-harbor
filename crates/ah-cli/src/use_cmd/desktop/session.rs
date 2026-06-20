@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print user-facing output.
 
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::process::Child;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -21,6 +23,8 @@ use tokio::time::sleep;
 
 pub(crate) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+const DEFAULT_SESSION_REGISTRATION_TIMEOUT_SECS: u64 = 30;
+const SESSION_REGISTRATION_TIMEOUT_ENV: &str = "AH_DESKTOP_SESSION_REGISTRATION_TIMEOUT_SECS";
 pub(crate) const DEFAULT_APPIUM_ENDPOINT: &str = "http://127.0.0.1:4723";
 const EXIT_UNAVAILABLE: i32 = 69;
 
@@ -562,10 +566,10 @@ impl InternalSessionHostArgs {
         let backend = DesktopSessionBackend::from_env();
 
         #[cfg(target_os = "linux")]
-        let mut _substrate = None;
+        let mut substrate = None;
         #[cfg(target_os = "linux")]
         if backend == DesktopSessionBackend::Real {
-            _substrate = Some(super::linux_substrate::LinuxSubstrate::bootstrap()?);
+            substrate = Some(super::linux_substrate::LinuxSubstrate::bootstrap()?);
         }
         #[cfg(not(target_os = "linux"))]
         if backend == DesktopSessionBackend::Real {
@@ -573,7 +577,56 @@ impl InternalSessionHostArgs {
         }
 
         let self_ref = self_process_ref()?;
-        let entity = registry.register(NewEntity {
+        #[cfg(target_os = "linux")]
+        let mut webdriver = if backend == DesktopSessionBackend::Real {
+            let artifacts_dir = desktop_session_artifacts_dir(&self.id);
+            std::fs::create_dir_all(&artifacts_dir).with_context(|| {
+                format!("create desktop artifacts dir {}", artifacts_dir.display())
+            })?;
+            let child =
+                spawn_linux_atspi_webdriver(&self.endpoint, substrate.as_ref(), &artifacts_dir)?;
+            if let Err(error) = wait_for_webdriver_endpoint(&self.endpoint, Duration::from_secs(15))
+            {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).with_context(|| {
+                    format!(
+                        "AT-SPI WebDriver endpoint did not become ready for desktop session {}",
+                        self.id
+                    )
+                });
+            }
+            let metadata = DesktopSession {
+                session_id: self.id.clone(),
+                host_id: gethostname::gethostname().to_string_lossy().to_string(),
+                execution_mode: ExecutionMode::IsolatedExecutorSession,
+                owner_account: std::env::var("USER").unwrap_or_else(|_| "agent".to_string()),
+                display_handle: desktop_display_handle(substrate.as_ref()),
+                accessibility_handle: desktop_accessibility_handle(substrate.as_ref()),
+                appium_endpoint: self.endpoint.clone(),
+                remote_view: RemoteView {
+                    provider: "rustdesk".to_string(),
+                    state: RemoteViewState::Stopped,
+                },
+                artifacts_dir: artifacts_dir.display().to_string(),
+                state: DesktopSessionState::Ready,
+                platform_account: None,
+                platform_bindings: Vec::new(),
+                fingerprint: None,
+            };
+            if let Err(error) = save_metadata(&metadata) {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            Some(child)
+        } else {
+            None
+        };
+
+        let entity = match registry.register(NewEntity {
             id: self.id.clone(),
             name: self.name,
             profile: self.profile,
@@ -583,7 +636,18 @@ impl InternalSessionHostArgs {
             owner_pid_start_time: self.owner_pid_start_time,
             rpc_endpoint: Some(rpc_endpoint_for_backend(backend, &self.endpoint)),
             idle_timeout: Duration::from_secs(self.idle_timeout),
-        })?;
+        }) {
+            Ok(entity) => entity,
+            Err(error) => {
+                #[cfg(target_os = "linux")]
+                if let Some(child) = webdriver.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_file(metadata_path(&self.id));
+                return Err(error.into());
+            }
+        };
 
         loop {
             sleep(Duration::from_millis(250)).await;
@@ -596,6 +660,12 @@ impl InternalSessionHostArgs {
                 break;
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(child) = webdriver.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(metadata_path(&self.id));
         Ok(())
     }
 }
@@ -607,27 +677,173 @@ pub(crate) struct CreateDesktopSessionOptions {
     pub endpoint: String,
 }
 
+fn resolve_session_endpoint(requested: &str) -> Result<String> {
+    if DesktopSessionBackend::from_env() != DesktopSessionBackend::Real
+        || requested != DEFAULT_APPIUM_ENDPOINT
+    {
+        return Ok(requested.to_string());
+    }
+    allocate_loopback_endpoint()
+}
+
+fn allocate_loopback_endpoint() -> Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("allocating desktop WebDriver loopback port")?;
+    let port = listener
+        .local_addr()
+        .context("reading allocated desktop WebDriver port")?
+        .port();
+    drop(listener);
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+fn endpoint_host_port(endpoint: &str) -> Result<(String, u16)> {
+    let url = url::Url::parse(endpoint)
+        .with_context(|| format!("parse desktop WebDriver endpoint {endpoint}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("desktop WebDriver endpoint is missing a host: {endpoint}"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("desktop WebDriver endpoint is missing a port: {endpoint}"))?;
+    Ok((host.to_string(), port))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_webdriver_endpoint(endpoint: &str, timeout: Duration) -> Result<()> {
+    let (host, port) = endpoint_host_port(endpoint)?;
+    let addr = format!("{host}:{port}");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if std::net::TcpStream::connect_timeout(
+            &addr.parse().with_context(|| format!("parse socket address {addr}"))?,
+            Duration::from_millis(250),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("timed out waiting for desktop WebDriver endpoint {endpoint}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
+    std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sway_ipc_socket_for_entity(entity: &Entity) -> Option<PathBuf> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).or_else(|| {
+        let uid = unsafe { libc::getuid() };
+        let fallback = PathBuf::from(format!("/run/user/{uid}"));
+        fallback.is_dir().then_some(fallback)
+    })?;
+    let prefix = format!("ah-cu-{}-", entity.pid);
+
+    std::fs::read_dir(runtime_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            (file_name.starts_with(&prefix) && file_name.ends_with("-ipc")).then_some(entry.path())
+        })
+        .min()
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_display_handle(substrate: Option<&super::linux_substrate::LinuxSubstrate>) -> String {
+    substrate
+        .and_then(|substrate| substrate.wayland_display.clone())
+        .or_else(|| std::env::var("WAYLAND_DISPLAY").ok())
+        .or_else(|| std::env::var("DISPLAY").ok())
+        .unwrap_or_else(|| "unknown-display".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_accessibility_handle(
+    substrate: Option<&super::linux_substrate::LinuxSubstrate>,
+) -> String {
+    substrate
+        .and_then(|substrate| substrate.dbus_session_bus_address.clone())
+        .or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok())
+        .unwrap_or_else(|| "unknown-dbus".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_atspi_webdriver(
+    endpoint: &str,
+    substrate: Option<&super::linux_substrate::LinuxSubstrate>,
+    artifacts_dir: &PathBuf,
+) -> Result<Child> {
+    let (_, port) = endpoint_host_port(endpoint)?;
+    let log_path = artifacts_dir.join("webdriver.log");
+    let stdout = open_process_log(&log_path)?;
+    let stderr = stdout
+        .try_clone()
+        .with_context(|| format!("clone desktop WebDriver log {}", log_path.display()))?;
+    let mut command = Command::new("selenium-webdriver-at-spi-run");
+    command
+        .arg("sleep")
+        .arg("2147483647")
+        .env("FLASK_PORT", port.to_string())
+        .env("TEST_WITH_KWIN_WAYLAND", "0")
+        .env("TEST_WITH_VIDEO_RECORDER", "0")
+        .env("TEST_WITH_CLEAN_HOME", "0")
+        // Agent Harbor already provisions the private D-Bus/AT-SPI bus in
+        // LinuxSubstrate. Prevent the KDE wrapper from re-execing itself under
+        // a second dbus-run-session, otherwise applications launched later with
+        // the persisted session metadata will be invisible to the WebDriver.
+        .env("CUSTOM_BUS", "1")
+        .env("APPIUM_ARTIFACT_OUTPUT_PATH", artifacts_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    if let Some(substrate) = substrate {
+        substrate.apply_env(&mut command);
+    }
+    command
+        .spawn()
+        .context("spawning selenium-webdriver-at-spi-run for desktop session")
+}
+
 pub(crate) async fn create_desktop_session(options: CreateDesktopSessionOptions) -> Result<Entity> {
     ensure_unique_name(options.name.as_deref())?;
     let registry = Registry::open(EntityKind::Desktop)?;
     let uuid = uuid::Uuid::now_v7().simple().to_string();
     let id = format!("d-{}", &uuid[..12]);
     let owner = owner_process_ref()?;
+    let options = CreateDesktopSessionOptions {
+        endpoint: resolve_session_endpoint(&options.endpoint)?,
+        ..options
+    };
 
-    let mut host = spawn_lifecycle_host(&id, &options, owner)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (mut host, lifecycle_log_path) = spawn_lifecycle_host(&id, &options, owner)?;
+    let deadline = std::time::Instant::now() + desktop_session_registration_timeout()?;
     loop {
         if let Some(entity) = registry.get(&id)? {
             std::mem::forget(host);
             return Ok(entity);
         }
         if let Some(status) = host.try_wait()? {
-            bail!("desktop lifecycle host exited before registration: {status}");
+            terminate_lifecycle_host_process_group(host.id());
+            bail!(
+                "desktop lifecycle host exited before registration: {status}; log: {}{}",
+                lifecycle_log_path.display(),
+                format_log_tail(&lifecycle_log_path)
+            );
         }
         if std::time::Instant::now() >= deadline {
-            let _ = host.kill();
-            let _ = host.wait();
-            bail!("timed out waiting for desktop session registration {id}");
+            terminate_lifecycle_host(&mut host);
+            bail!(
+                "timed out waiting for desktop session registration {id}; log: {}{}",
+                lifecycle_log_path.display(),
+                format_log_tail(&lifecycle_log_path)
+            );
         }
         sleep(Duration::from_millis(50)).await;
     }
@@ -747,6 +963,53 @@ pub(crate) fn mock_tree(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_managed_sway_accepts_input(entity: &Entity) -> Result<()> {
+    let Some(socket) = sway_ipc_socket_for_entity(entity) else {
+        return Ok(());
+    };
+
+    let output = Command::new("swaymsg")
+        .arg("-s")
+        .arg(&socket)
+        .args(["-t", "get_seats"])
+        .output()
+        .with_context(|| format!("query sway seats through {}", socket.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "sway seat inspection exited with {}: {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let seats: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse sway seat inspection from {}: {}",
+            socket.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })?;
+    let Some(seats) = seats.as_array() else {
+        anyhow::bail!("sway seat inspection did not return an array");
+    };
+    let has_input_capable_seat = seats.iter().any(|seat| {
+        let capabilities = seat.get("capabilities").and_then(Value::as_u64).unwrap_or_default();
+        let devices =
+            seat.get("devices").and_then(Value::as_array).map(Vec::len).unwrap_or_default();
+        capabilities != 0 || devices != 0
+    });
+    if has_input_capable_seat {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "managed sway session {} has no input-capable seat; pointer and keyboard injection cannot be verified",
+        entity.id
+    )
+}
+
 fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result<Option<Entity>> {
     if let Some(id_or_name) = explicit {
         return match registry.get(id_or_name)? {
@@ -781,8 +1044,13 @@ fn spawn_lifecycle_host(
     id: &str,
     options: &CreateDesktopSessionOptions,
     owner: ProcessRef,
-) -> Result<std::process::Child> {
+) -> Result<(std::process::Child, PathBuf)> {
     let exe = std::env::current_exe().context("resolving current ah executable")?;
+    let log_path = lifecycle_host_log_path(id);
+    let stdout = open_process_log(&log_path)?;
+    let stderr = stdout
+        .try_clone()
+        .with_context(|| format!("clone desktop lifecycle log {}", log_path.display()))?;
     let mut cmd = Command::new(exe);
     cmd.arg("desktop")
         .arg("internal-session-host")
@@ -799,13 +1067,53 @@ fn spawn_lifecycle_host(
         .arg("--endpoint")
         .arg(&options.endpoint)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    configure_lifecycle_host_process_group(&mut cmd);
     if let Some(name) = options.name.as_deref() {
         cmd.arg("--name").arg(name);
     }
-    cmd.spawn().context("spawning desktop lifecycle host")
+    let child = cmd.spawn().context("spawning desktop lifecycle host")?;
+    Ok((child, log_path))
 }
+
+fn lifecycle_host_log_path(id: &str) -> PathBuf {
+    std::env::temp_dir().join("ah-desktop-lifecycle-logs").join(format!("{id}.log"))
+}
+
+fn open_process_log(path: &std::path::Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create process log directory {}", parent.display()))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open process log {}", path.display()))
+}
+
+fn format_log_tail(path: &std::path::Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let start = bytes.len().saturating_sub(4096);
+    let tail = String::from_utf8_lossy(&bytes[start..]);
+    format!("\n--- desktop lifecycle log tail ---\n{tail}")
+}
+
+#[cfg(unix)]
+fn configure_lifecycle_host_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_lifecycle_host_process_group(_command: &mut Command) {}
 
 fn validate_idle_timeout(value: u64) -> Result<u64> {
     if value > MAX_IDLE_TIMEOUT_SECS {
@@ -820,6 +1128,23 @@ fn resolve_requested_idle_timeout(value: u64) -> Result<u64> {
     } else {
         validate_idle_timeout(value)
     }
+}
+
+fn desktop_session_registration_timeout() -> Result<Duration> {
+    let value = std::env::var(SESSION_REGISTRATION_TIMEOUT_ENV)
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            raw.parse::<u64>().with_context(|| {
+                format!("{SESSION_REGISTRATION_TIMEOUT_ENV} must be a positive integer")
+            })
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_SESSION_REGISTRATION_TIMEOUT_SECS);
+    if value == 0 {
+        bail!("{SESSION_REGISTRATION_TIMEOUT_ENV} must be greater than zero");
+    }
+    Ok(Duration::from_secs(value))
 }
 
 fn default_idle_timeout_secs() -> Result<u64> {
@@ -992,6 +1317,8 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
 }
 
 fn terminate_process(pid: u32) {
+    terminate_lifecycle_host_process_group(pid);
+
     #[cfg(unix)]
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
@@ -1002,6 +1329,23 @@ fn terminate_process(pid: u32) {
         let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
     }
 }
+
+fn terminate_lifecycle_host(child: &mut std::process::Child) {
+    terminate_lifecycle_host_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn terminate_lifecycle_host_process_group(pid: u32) {
+    let pgid = pid as libc::pid_t;
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_lifecycle_host_process_group(_pid: u32) {}
 
 fn exit_session_not_found(target: &str) -> ! {
     eprintln!("Desktop session not found: {target}");

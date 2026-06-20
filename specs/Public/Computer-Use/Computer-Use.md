@@ -829,6 +829,7 @@ System dependencies are detected at runtime and reported by `doctor --json`. The
 | Component         | Platform | Pre-installed?                      | Install command                                                                     | Required for capability           |
 | ----------------- | -------- | ----------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------- |
 | sway              | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`                          | Linux isolated sessions           |
+| wtype             | Linux    | Rarely                              | `apt install wtype` / `pacman -S wtype` / `dnf install wtype`                       | Wayland keyboard input            |
 | FFmpeg            | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg`              | `screenshot`, `recording`         |
 | wf-recorder       | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                                 | `screenshot`, `recording` (Linux) |
 | Tesseract         | All      | No                                  | `apt install tesseract-ocr` / `brew install tesseract` / `winget install tesseract` | `ocr`                             |

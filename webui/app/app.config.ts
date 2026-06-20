@@ -9,6 +9,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
+import { resolveServerApiTarget } from './src/lib/api-target';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const sharedSourceRoot = resolve(configDir, '../shared/src');
@@ -31,8 +32,8 @@ if (process.env['QUIET_MODE'] === 'true') {
 
 // API server configuration
 // In production: access point daemon (ah agent access-point) runs as subprocess/sidecar
-// In development: mock server simulates the API
-const API_TARGET = process.env['API_SERVER_URL'] || 'http://localhost:3001';
+// In development: mock server simulates the API unless SSR_SERVER_URL points at a live daemon
+const API_TARGET = resolveServerApiTarget();
 
 // Build mode: 'server' (SSR) or 'client' (CSR static build for Electron)
 const BUILD_MODE = process.env['WEBUI_BUILD_MODE'] || 'server';

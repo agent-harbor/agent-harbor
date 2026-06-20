@@ -444,10 +444,12 @@ The `agent-harbor` package declares both hard and soft dependencies on system pa
 | `fuse3`        | Hard | FUSE filesystem support                                                                                                                               |
 | `tmux`         | Hard | Terminal multiplexer — required for `ah` session management                                                                                           |
 | `sway`         | Hard | Headless Wayland compositor for desktop automation sessions (Linux)                                                                                   |
+| `wtype`        | Hard | Wayland virtual keyboard input for managed sway desktop sessions (Linux)                                                                              |
 | `appium`       | Hard | Desktop/mobile automation server for computer-use; Nix bundles the pinned npm payload, lightweight native packages stage it as versioned package data |
 | `at-spi2-core` | Hard | Accessibility bus for desktop automation (Linux)                                                                                                      |
-| `ffmpeg`       | Hard | Video recording for desktop sessions                                                                                                                  |
+| `ffmpeg`       | Hard | Video processing and X11 fallback capture for desktop sessions                                                                                        |
 | `grim`         | Hard | Wayland screenshots for desktop inspection and OCR                                                                                                    |
+| `wf-recorder`  | Hard | Wayland video recording for `ah desktop record*`                                                                                                      |
 | `nodejs`       | Hard | Runtime for Electron, claude-code-acp, and MCP servers                                                                                                |
 | `electron`     | Hard | Browser automation host and desktop GUI                                                                                                               |
 | `zellij`       | Soft | Alternative multiplexer — used when available                                                                                                         |

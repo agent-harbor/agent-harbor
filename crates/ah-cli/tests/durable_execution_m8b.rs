@@ -21,31 +21,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::server::safety_controller::{
-    mint_capability, CapabilitySigner, DescriptorSealer, MintAuthority, ResourceProjection,
-    SafetyController, SafetyControllerFallback, SafetyError, MAX_CAPABILITY_TTL_SECS,
+    CapabilitySigner, DescriptorSealer, MAX_CAPABILITY_TTL_SECS, MintAuthority, ResourceProjection,
+    SafetyController, SafetyControllerFallback, SafetyError, mint_capability,
 };
 use ah_cloud_bootstrap::BootstrapPayload;
 use ah_cloud_vm::{CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, TaggedResource};
-use ah_local_db::{
-    db_now, db_now_plus, AdmissionController, AdmissionDecision, AnyPool, ConnectionBudget,
-    Database, FsSafetyActionStore, OpState, OperationClass, SafetyActionKind, SafetyActionStore,
-    TeamMembershipStore, TenantContext, TenantId, Workload,
-};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_rest_api_contract::{
-    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionStatus,
+use ah_local_db::{
+    AdmissionController, AdmissionDecision, AnyPool, ConnectionBudget, Database,
+    FsSafetyActionStore, OpState, OperationClass, SafetyActionKind, SafetyActionStore,
+    TeamMembershipStore, TenantContext, TenantId, Workload, db_now, db_now_plus,
 };
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionStatus,
+};
+use ah_rest_server::ServerConfig;
 use ah_rest_server::handlers::sessions::stop_session;
 use ah_rest_server::mock_dependencies::MockServerDependencies;
 use ah_rest_server::models::{InMemorySessionStore, InternalSession, SessionStore};
 use ah_rest_server::safety_fallback::SessionStopFallback;
-use ah_rest_server::ServerConfig;
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
 };
-use axum::extract::{Path, State};
 use axum::Extension;
+use axum::extract::{Path, State};
 
 // ===========================================================================
 // Provider mock — counts stop/terminate calls keyed by idempotency.
@@ -291,16 +292,10 @@ impl FlakySessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for FlakySessionStore {
-    async fn create_session(
-        &self,
-        request: &CreateTaskRequest,
-    ) -> anyhow::Result<Vec<String>> {
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         self.inner.create_session(request).await
     }
-    async fn get_session(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<Option<InternalSession>> {
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         // Reads always succeed (last-known cache) — even during the outage.
         self.inner.get_session(session_id).await
     }
@@ -466,9 +461,16 @@ async fn emergency_stop_via_safety_action_store() {
         Arc::new(FsSafetyActionStore::open(dir.path()).unwrap());
     let mock = SafetyMockCloud::new();
     mock.insert("aws-ec2://i-abc");
-    let controller =
-        Arc::new(build_controller(store.clone(), signer.clone(), sealer.clone(), mock.clone()));
-    let fallback = Arc::new(SafetyControllerFallback::new(controller.clone(), pool.clone()));
+    let controller = Arc::new(build_controller(
+        store.clone(),
+        signer.clone(),
+        sealer.clone(),
+        mock.clone(),
+    ));
+    let fallback = Arc::new(SafetyControllerFallback::new(
+        controller.clone(),
+        pool.clone(),
+    ));
 
     // Seed a Running session + build the production AppState; swap in the flaky
     // session store (reads serve last-known; writes fail during the outage) and
@@ -476,14 +478,11 @@ async fn emergency_stop_via_safety_action_store() {
     // path is the OLTP session-store control write the outage breaks.
     let (inner_store, session_id) = seed_running_session().await;
     let flaky = Arc::new(FlakySessionStore::new(inner_store, closed_pool().await));
-    let mut state = MockServerDependencies::new(ServerConfig::default())
-        .await
-        .unwrap()
-        .into_state();
+    let mut state =
+        MockServerDependencies::new(ServerConfig::default()).await.unwrap().into_state();
     state.session_store = flaky.clone() as Arc<dyn SessionStore>;
     state.task_controller = None;
-    state.safety_controller =
-        Some(fallback.clone() as Arc<dyn SessionStopFallback>);
+    state.safety_controller = Some(fallback.clone() as Arc<dyn SessionStopFallback>);
 
     // Register the session's emergency stop/terminate state (live-membership
     // check + pre-mint + seal) while Postgres is UP — the launch-path step.
@@ -550,7 +549,11 @@ async fn emergency_stop_via_safety_action_store() {
         matches!(stale, Err(SafetyError::StaleResourceGeneration { .. })),
         "stale resource_generation is rejected: {stale:?}"
     );
-    assert_eq!(mock.deletes(), 0, "no provider mutation on a stale-generation reject");
+    assert_eq!(
+        mock.deletes(),
+        0,
+        "no provider mutation on a stale-generation reject"
+    );
 
     // (b) Absent a precondition, only already-persisted workflows continue: a
     //     forged/invalid capability is rejected WITHOUT any provider mutation or
@@ -569,8 +572,15 @@ async fn emergency_stop_via_safety_action_store() {
             &now,
         )
         .await;
-    assert!(matches!(denied, Err(SafetyError::BadSignature)), "forged capability rejected");
-    assert_eq!(mock.deletes(), 0, "no provider mutation for a denied (forged) capability");
+    assert!(
+        matches!(denied, Err(SafetyError::BadSignature)),
+        "forged capability rejected"
+    );
+    assert_eq!(
+        mock.deletes(),
+        0,
+        "no provider mutation for a denied (forged) capability"
+    );
     assert!(
         store.get("act-forged").await.unwrap().is_none(),
         "no durable record for a denied action (no silent mutation)"
@@ -621,7 +631,10 @@ async fn emergency_stop_via_safety_action_store() {
     // --- Postgres RECOVERS: import the recorded action into the M4 operations
     //     ledger (reconciled). No custom peer-replicated WAL — a plain import. ---
     let imported = controller.import_into_ledger(&pool).await.unwrap();
-    assert_eq!(imported, 1, "exactly the one recorded action imports on recovery");
+    assert_eq!(
+        imported, 1,
+        "exactly the one recorded action imports on recovery"
+    );
     // The ledger op carries the SAME id (the action_id), preserving the provider
     // idempotency key, and is marked succeeded (the effect already happened).
     assert_eq!(
@@ -631,7 +644,10 @@ async fn emergency_stop_via_safety_action_store() {
     );
     // Idempotent: a second import is a no-op (the record is now reconciled).
     let imported_again = controller.import_into_ledger(&pool).await.unwrap();
-    assert_eq!(imported_again, 0, "re-import is a no-op (record already reconciled)");
+    assert_eq!(
+        imported_again, 0,
+        "re-import is a no-op (record already reconciled)"
+    );
 }
 
 // ===========================================================================
@@ -661,9 +677,14 @@ async fn cost_control_capability_is_scoped_and_short_lived() {
         .upsert_member_for_test(USER, TENANT, ORG, USER)
         .await
         .unwrap();
-    let cap = mint(&pool, &signer, &["executor.stop", "executor.terminate"], 300)
-        .await
-        .expect("member mints after the live-membership check");
+    let cap = mint(
+        &pool,
+        &signer,
+        &["executor.stop", "executor.terminate"],
+        300,
+    )
+    .await
+    .expect("member mints after the live-membership check");
 
     // (2) Grants ONLY executor.stop / executor.terminate.
     assert!(cap.grants("executor.stop"));
@@ -705,7 +726,10 @@ async fn cost_control_capability_is_scoped_and_short_lived() {
     // Just past the expiry, verify fails.
     let past_expiry = db_now_plus(&pool, MAX_CAPABILITY_TTL_SECS + 5).await.unwrap();
     assert!(
-        matches!(signer.verify(&cap, ORG, &past_expiry), Err(SafetyError::Expired)),
+        matches!(
+            signer.verify(&cap, ORG, &past_expiry),
+            Err(SafetyError::Expired)
+        ),
         "capability is expired beyond its <=5-min window"
     );
 
@@ -813,16 +837,21 @@ async fn degraded_mode_matrix_holds_during_db_outage() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn SafetyActionStore> =
         Arc::new(FsSafetyActionStore::open(dir.path()).unwrap());
-    let controller =
-        Arc::new(build_controller(store.clone(), signer.clone(), sealer.clone(), mock.clone()));
-    let fallback = Arc::new(SafetyControllerFallback::new(controller.clone(), pool.clone()));
+    let controller = Arc::new(build_controller(
+        store.clone(),
+        signer.clone(),
+        sealer.clone(),
+        mock.clone(),
+    ));
+    let fallback = Arc::new(SafetyControllerFallback::new(
+        controller.clone(),
+        pool.clone(),
+    ));
 
     let (inner_store, session_id) = seed_running_session().await;
     let flaky = Arc::new(FlakySessionStore::new(inner_store, closed_pool().await));
-    let mut state = MockServerDependencies::new(ServerConfig::default())
-        .await
-        .unwrap()
-        .into_state();
+    let mut state =
+        MockServerDependencies::new(ServerConfig::default()).await.unwrap().into_state();
     state.session_store = flaky.clone() as Arc<dyn SessionStore>;
     state.task_controller = None;
     state.safety_controller = Some(fallback.clone() as Arc<dyn SessionStopFallback>);
@@ -876,7 +905,10 @@ async fn degraded_mode_matrix_holds_during_db_outage() {
     //     (billing/projection writes deferred to outbox, reconciled on recovery).
     let action_id = format!("safety-{session_id}-terminate");
     let imported = controller.import_into_ledger(&pool).await.unwrap();
-    assert_eq!(imported, 1, "the deferred stop/terminate reconciles into the ledger on recovery");
+    assert_eq!(
+        imported, 1,
+        "the deferred stop/terminate reconciles into the ledger on recovery"
+    );
     assert_eq!(
         SafetyController::ledger_state(&pool, &action_id).await.unwrap(),
         Some(OpState::Succeeded),

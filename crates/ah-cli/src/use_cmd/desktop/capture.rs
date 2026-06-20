@@ -11,6 +11,8 @@
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
 use ah_domain_types::desktop_artifacts::{ArtifactEntry, ArtifactManifest, ArtifactType};
+#[cfg(target_os = "linux")]
+use ah_domain_types::desktop_session::DesktopSession;
 use anyhow::{Context, Result};
 use clap::Args;
 
@@ -180,15 +182,104 @@ pub fn single_artifact_manifest_for_session(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DesktopCaptureEnv {
+    wayland_display: Option<String>,
+    display: Option<String>,
+    dbus_session_bus_address: Option<String>,
+    from_session_metadata: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopCaptureEnv {
+    pub(crate) fn for_target(target: &super::session::DesktopTargetSession) -> Result<Self> {
+        if let Some(metadata) = super::session::load_metadata(&target.entity.id)? {
+            return Ok(Self::from_metadata(&metadata));
+        }
+        Ok(Self::ambient())
+    }
+
+    pub(crate) fn ambient() -> Self {
+        Self {
+            wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
+            display: std::env::var("DISPLAY").ok(),
+            dbus_session_bus_address: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+            from_session_metadata: false,
+        }
+    }
+
+    fn from_metadata(metadata: &DesktopSession) -> Self {
+        let display_handle = metadata.display_handle.trim();
+        let (wayland_display, display) =
+            if display_handle.is_empty() || display_handle == "unknown-display" {
+                (None, None)
+            } else if display_handle.starts_with(':') {
+                (None, Some(display_handle.to_string()))
+            } else {
+                (Some(display_handle.to_string()), None)
+            };
+
+        let accessibility_handle = metadata.accessibility_handle.trim();
+        let dbus_session_bus_address =
+            if accessibility_handle.is_empty() || accessibility_handle == "unknown-dbus" {
+                None
+            } else {
+                Some(accessibility_handle.to_string())
+            };
+
+        Self {
+            wayland_display,
+            display,
+            dbus_session_bus_address,
+            from_session_metadata: true,
+        }
+    }
+
+    fn apply_to_command(&self, cmd: &mut std::process::Command) {
+        if let Some(ref socket) = self.wayland_display {
+            cmd.env("WAYLAND_DISPLAY", socket);
+            cmd.env("XDG_SESSION_TYPE", "wayland");
+            if self.display.is_none() {
+                cmd.env_remove("DISPLAY");
+            }
+        }
+        if let Some(ref display) = self.display {
+            cmd.env("DISPLAY", display);
+        }
+        if let Some(ref address) = self.dbus_session_bus_address {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", address);
+        }
+    }
+
+    fn ffmpeg_x11_display(&self) -> Result<String> {
+        if let Some(display) = &self.display {
+            return Ok(display.clone());
+        }
+
+        if self.from_session_metadata {
+            if let Some(wayland_display) = &self.wayland_display {
+                anyhow::bail!(
+                    "ffmpeg x11grab fallback requires an X11 DISPLAY, but desktop session metadata only provides Wayland display {wayland_display}"
+                );
+            }
+            anyhow::bail!(
+                "ffmpeg x11grab fallback requires an X11 DISPLAY, but desktop session metadata has no display handle"
+            );
+        }
+
+        Ok(std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string()))
+    }
+}
+
 /// Detect screen dimensions from the Wayland compositor (swaymsg) or fall
 /// back to a sensible default.
 #[cfg(target_os = "linux")]
-fn detect_screen_dimensions() -> Option<[u32; 2]> {
+fn detect_screen_dimensions(capture_env: &DesktopCaptureEnv) -> Option<[u32; 2]> {
     // Try swaymsg first
-    if let Ok(output) = std::process::Command::new("swaymsg")
-        .args(["-t", "get_outputs", "--raw"])
-        .output()
-    {
+    let mut command = std::process::Command::new("swaymsg");
+    capture_env.apply_to_command(&mut command);
+    if let Ok(output) = command.args(["-t", "get_outputs", "--raw"]).output() {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 if let Some(arr) = val.as_array() {
@@ -264,11 +355,12 @@ impl ScreenshotArgs {
         // Try grim first (Wayland-native), then fall back to ffmpeg. Some
         // nested/composited sessions expose WAYLAND_DISPLAY but do not support
         // the screencopy protocol grim requires.
-        let result = self.capture_with_available_backend(&output_path).map(|_| ());
+        let capture_env = DesktopCaptureEnv::for_target(&target)?;
+        let result = self.capture_with_available_backend(&output_path, &capture_env).map(|_| ());
 
         match result {
             Ok(()) => {
-                let dims = detect_screen_dimensions();
+                let dims = detect_screen_dimensions(&capture_env);
                 let entry = build_screenshot_artifact(&output_path, dims)?;
                 let manifest =
                     single_artifact_manifest_for_session(target.entity.id.clone(), entry);
@@ -303,18 +395,24 @@ impl ScreenshotArgs {
     pub(crate) fn capture_with_available_backend(
         &self,
         output: &std::path::Path,
+        capture_env: &DesktopCaptureEnv,
     ) -> Result<ScreenshotCaptureBackend> {
         capture_with_backend_fallback(
             which::which("grim").is_ok(),
             which::which("ffmpeg").is_ok(),
-            || self.capture_with_grim(output),
-            || self.capture_with_ffmpeg(output),
+            || self.capture_with_grim(output, capture_env),
+            || self.capture_with_ffmpeg(output, capture_env),
         )
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture_with_grim(&self, output: &std::path::Path) -> Result<()> {
+    pub(crate) fn capture_with_grim(
+        &self,
+        output: &std::path::Path,
+        capture_env: &DesktopCaptureEnv,
+    ) -> Result<()> {
         let mut cmd = std::process::Command::new("grim");
+        capture_env.apply_to_command(&mut cmd);
         if let Some(ref region) = self.region {
             let (x, y, w, h) = parse_region(region)?;
             cmd.args(["-g", &format!("{x},{y} {w}x{h}")]);
@@ -328,12 +426,17 @@ impl ScreenshotArgs {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture_with_ffmpeg(&self, output: &std::path::Path) -> Result<()> {
+    pub(crate) fn capture_with_ffmpeg(
+        &self,
+        output: &std::path::Path,
+        capture_env: &DesktopCaptureEnv,
+    ) -> Result<()> {
         // Use ffmpeg to capture a single frame from the Wayland/X11 display.
         // With pipewire screen capture or x11grab as fallback.
         let mut cmd = std::process::Command::new("ffmpeg");
+        capture_env.apply_to_command(&mut cmd);
         cmd.args(["-y", "-f", "x11grab"]);
-        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+        let display = capture_env.ffmpeg_x11_display()?;
         let input = if let Some(ref region) = self.region {
             let (x, y, w, h) = parse_region(region)?;
             cmd.args(["-video_size", &format!("{w}x{h}")]);
@@ -396,7 +499,7 @@ fn capture_with_backend_fallback(
 }
 
 #[cfg(target_os = "linux")]
-fn write_mock_png(path: &std::path::Path) -> Result<()> {
+pub(crate) fn write_mock_png(path: &std::path::Path) -> Result<()> {
     const PNG_1X1_RGBA: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
         0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4, 0, 9,
@@ -459,7 +562,8 @@ impl RecordArgs {
         }
         child.wait()?;
 
-        let dims = detect_screen_dimensions();
+        let capture_env = DesktopCaptureEnv::ambient();
+        let dims = detect_screen_dimensions(&capture_env);
         let entry = build_video_artifact(&output_path, dims, self.duration)?;
         let manifest = single_artifact_manifest(entry);
 
@@ -596,7 +700,8 @@ impl RecordStopArgs {
         if output_path.exists() {
             // We don't know exact duration for async recordings; use file
             // metadata as a best-effort estimate.
-            let dims = detect_screen_dimensions();
+            let capture_env = DesktopCaptureEnv::ambient();
+            let dims = detect_screen_dimensions(&capture_env);
             let entry = build_video_artifact(&output_path, dims, 0.0)?;
             let manifest = single_artifact_manifest(entry);
 
@@ -786,5 +891,33 @@ mod tests {
         std::fs::write(&log_path, format!("{message}\n")).expect("write log");
         assert!(message.contains("ffmpeg screenshot fallback is unavailable"));
         assert!(message.contains("grim lacks screencopy support"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_ffmpeg_refuses_wayland_only_session_metadata() {
+        let log_path = test_log_path("test_ffmpeg_refuses_wayland_only_session_metadata");
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("screenshot.png");
+        let args = ScreenshotArgs {
+            app: None,
+            region: None,
+            session: None,
+            new_session: false,
+            output: None,
+            json: false,
+        };
+        let capture_env = DesktopCaptureEnv {
+            wayland_display: Some("wayland-ah-test".to_string()),
+            display: None,
+            dbus_session_bus_address: Some("unix:path=/tmp/ah-test-bus".to_string()),
+            from_session_metadata: true,
+        };
+
+        let result = args.capture_with_ffmpeg(&output_path, &capture_env);
+        let message = format!("{:#}", result.as_ref().unwrap_err());
+        std::fs::write(&log_path, format!("{message}\n")).expect("write log");
+        assert!(message.contains("ffmpeg x11grab fallback requires an X11 DISPLAY"));
+        assert!(message.contains("wayland-ah-test"));
     }
 }

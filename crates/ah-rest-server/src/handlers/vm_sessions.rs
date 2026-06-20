@@ -386,7 +386,14 @@ pub async fn launch(
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
-            let dispatch_response = dispatch_execute_agent(&state, &vm_id, &req, &minted.jti).await;
+            //
+            // The authenticated tenant_id flows into `dispatch_execute_agent`
+            // so the executor route is bound to the owning tenant — this
+            // is the authorization anchor for subsequent
+            // `read_branch_file`/`write_branch_file` dispatches that ride
+            // the same QUIC channel.
+            let dispatch_response =
+                dispatch_execute_agent(&state, &tenant_id, &vm_id, &req, &minted.jti).await;
 
             // Durable-Execution-State-and-HA M2 (§5 steps 4–5): the agent
             // run is finished, so drive the launcher's teardown tail:
@@ -439,6 +446,7 @@ pub async fn launch(
 /// agent's exit code.
 async fn dispatch_execute_agent(
     state: &AppState,
+    tenant_id: &str,
     vm_id: &str,
     req: &VmSessionLaunchRequest,
     bootstrap_jti: &str,
@@ -478,9 +486,17 @@ async fn dispatch_execute_agent(
         let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
             std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
         router.register_executor_route(&session_id, vm_id, client).await;
+        // Bind the route to the authenticated tenant so subsequent
+        // pull-RPC-backed REST endpoints can prove ownership before
+        // dispatching. Without this binding, branch-file dispatch in
+        // multi-tenant mode would forward to whichever executor owns
+        // the route regardless of the caller's tenant, which is a
+        // cross-tenant IDOR via the executor channel.
+        router.bind_route_tenant(&session_id, tenant_id).await;
         debug!(
             vm_id = %vm_id,
             session_id = %session_id,
+            tenant_id = %tenant_id,
             "SC9: registered session in executor router for pull-RPC dispatch"
         );
     }

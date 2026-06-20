@@ -254,6 +254,75 @@ fn e2e_browser_instance_lifecycle() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn e2e_browser_lifecycle_host_detaches_from_invoking_shell_process_group() {
+    let env = TestEnv::new("e2e_browser_lifecycle_host_detaches_from_invoking_shell_process_group");
+    env.create_profile("detached-main", &["https://example.test".to_string()]);
+
+    let shell_script = env._tmp.path().join("detached-browser.sh");
+    let shell_pgrp_file = env._tmp.path().join("shell-pgrp.txt");
+    let instance_file = env._tmp.path().join("instance.txt");
+    fs::write(
+        &shell_script,
+        format!(
+            "#!/bin/sh\nset -eu\nawk '{{print $5}}' /proc/$$/stat > '{}'\n\"$AH_BIN\" browser instance new --profile detached-main --idle-timeout 0 > '{}'\n",
+            shell_pgrp_file.display(),
+            instance_file.display(),
+        ),
+    )
+    .expect("shell script");
+
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg(&shell_script)
+        .env("AH_BIN", &env.ah_bin)
+        .env("AGENT_BROWSER_PROFILES_DIR", &env.profiles_dir)
+        .env("AH_AUTOMATION_SESSIONS_DIR", &env.runtime_dir)
+        .env("AH_BROWSER_DOCTOR_CANARY_MODE", "local")
+        .env("AH_BROWSER_SCRIPT_BACKEND", "local")
+        .env_remove("AH_BROWSER_INSTANCE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command.output().expect("run detached browser shell");
+    env.log_output(
+        "detached-shell",
+        &["/bin/sh", "detached-browser.sh"],
+        &output,
+    );
+    env.assert_success("detached shell", &output);
+
+    let instance_id = fs::read_to_string(&instance_file).expect("instance file").trim().to_string();
+    let shell_pgrp: u32 = fs::read_to_string(&shell_pgrp_file)
+        .expect("shell pgrp")
+        .trim()
+        .parse()
+        .expect("parse shell pgrp");
+    let registration_path =
+        env.runtime_dir.join("browser-entities").join(format!("{instance_id}.json"));
+    let registration: Value =
+        serde_json::from_slice(&fs::read(&registration_path).expect("registration")).unwrap();
+    let host_pid = registration["pid"].as_u64().expect("host pid") as u32;
+    let host_pgrp = read_process_group(host_pid);
+
+    assert_ne!(
+        host_pgrp,
+        shell_pgrp,
+        "browser lifecycle host must not inherit the invoking shell process group; log={}",
+        env.log_path.display()
+    );
+    assert_eq!(
+        host_pgrp, host_pid,
+        "process_group(0) should make the browser lifecycle host the leader of its own group"
+    );
+
+    let kill = env.output(
+        "kill-detached",
+        &["browser", "instance", "kill", &instance_id],
+    );
+    env.assert_success("kill detached", &kill);
+}
+
+#[test]
 fn e2e_browser_instance_kill_all_json_reports_summary() {
     let env = TestEnv::new("e2e_browser_instance_kill_all_json_reports_summary");
 
@@ -360,6 +429,82 @@ fn e2e_browser_concurrent_profile_lock_rejected() {
 
     let kill = env.output("kill-winner", &["browser", "instance", "kill", &winner_id]);
     env.assert_success("kill winner", &kill);
+}
+
+#[test]
+fn e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock() {
+    let env = TestEnv::new("e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock");
+    env.create_profile("chatgpt-main", &["https://chatgpt.com".to_string()]);
+
+    let mut eval = env.command();
+    eval.args([
+        "browser",
+        "eval",
+        "--json",
+        "--new",
+        "--profile",
+        "chatgpt-main",
+        "--url",
+        "about:blank",
+        "--js",
+        "1 + 1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut network = env.command();
+    network
+        .args([
+            "browser",
+            "network",
+            "--json",
+            "--new",
+            "--profile",
+            "chatgpt-main",
+            "--url",
+            "about:blank",
+            "--duration",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let eval_child = eval.spawn().expect("spawn eval");
+    let network_child = network.spawn().expect("spawn network");
+    let eval_output = eval_child.wait_with_output().expect("wait eval");
+    let network_output = network_child.wait_with_output().expect("wait network");
+
+    env.log_output(
+        "concurrent-eval",
+        &["browser", "eval", "--new", "--profile", "chatgpt-main"],
+        &eval_output,
+    );
+    env.log_output(
+        "concurrent-network",
+        &["browser", "network", "--new", "--profile", "chatgpt-main"],
+        &network_output,
+    );
+
+    for output in [&eval_output, &network_output] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("updating profile lock")
+                && !stderr.contains(".ah-browser.lock")
+                && !stderr.contains("No such file or directory"),
+            "concurrent browser commands must not corrupt profile lock files; stderr={stderr}"
+        );
+        assert!(
+            output.status.success() || output.status.code() == Some(75),
+            "concurrent browser command should either run or report tempfail; status={:?}, stderr={stderr}",
+            output.status.code()
+        );
+    }
+
+    let kill = env.output(
+        "kill-all-after-concurrent-new-commands",
+        &["browser", "instance", "kill", "--all"],
+    );
+    env.assert_success("kill all", &kill);
 }
 
 #[test]
@@ -891,6 +1036,33 @@ fn e2e_browser_eval_returns_serialised_value() {
 }
 
 #[test]
+fn e2e_browser_eval_expression_allows_nested_arrow_callbacks() {
+    let env = TestEnv::new("e2e_browser_eval_expression_allows_nested_arrow_callbacks");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let page = data_url(r#"<!doctype html><title>Nested Arrow</title><body><h1>Quota</h1></body>"#);
+
+    let output = env.output(
+        "eval-nested-arrow-callback",
+        &[
+            "browser",
+            "eval",
+            "--profile",
+            "default",
+            "--url",
+            &page,
+            "--js",
+            r#"({ title: document.title, doubled: [1, 2, 3].map(value => value * 2) })"#,
+            "--json",
+        ],
+    );
+    env.assert_success("eval nested arrow callback", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["kind"], "json");
+    assert_eq!(envelope["result"]["value"]["title"], "Nested Arrow");
+    assert_eq!(envelope["result"]["value"]["doubled"], json!([2, 4, 6]));
+}
+
+#[test]
 fn e2e_browser_run_script_dom_selector_error_is_typed() {
     let env = TestEnv::new("e2e_browser_run_script_dom_selector_error_is_typed");
     env.create_profile("default", &["https://example.test".to_string()]);
@@ -1208,6 +1380,19 @@ fn contains_accessibility_node(node: &Value, role: &str, name: &str) -> bool {
         .as_array()
         .map(|children| children.iter().any(|child| contains_accessibility_node(child, role, name)))
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_group(pid: u32) -> u32 {
+    let path = format!("/proc/{pid}/stat");
+    let content = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {path}: {err}"));
+    let close = content.rfind(')').unwrap_or_else(|| panic!("{path} missing ')'"));
+    let fields: Vec<&str> = content[close + 1..].split_whitespace().collect();
+    fields
+        .get(2)
+        .unwrap_or_else(|| panic!("{path} missing process group field"))
+        .parse()
+        .unwrap_or_else(|err| panic!("parse process group from {path}: {err}"))
 }
 
 struct LocalHttpServer {

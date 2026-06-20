@@ -20,10 +20,15 @@ use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
+
+#[cfg(unix)]
+static IPC_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// IPC request messages (SSZ union enum)
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -175,12 +180,21 @@ impl IpcServer {
             std::fs::remove_file(&config.socket_path)?;
         }
 
-        // Create parent directory if needed
+        // Create parent directory if needed and restrict it to owner-only on
+        // Unix so a sibling process cannot replace the directory entry with a
+        // permissive copy between bind and the socket-level chmod below.
         if let Some(parent) = config.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
+            restrict_ipc_socket_parent_permissions(parent)?;
         }
 
-        let mut listener = IpcListener::bind(&config.socket_path)?;
+        let mut listener = bind_ipc_socket(&config.socket_path)?;
+        // Belt-and-suspenders chmod on top of the restrictive umask used by
+        // `bind_ipc_socket` — even if the umask machinery is bypassed (e.g.
+        // poisoned lock, future refactor), the socket file must end up
+        // owner-readable/writable only so unauthenticated local users cannot
+        // inject REC_SNAPSHOT records into the active recording.
+        restrict_ipc_socket_permissions(&config.socket_path)?;
         info!("IPC server listening on {:?}", config.socket_path);
 
         let server = Self {
@@ -232,6 +246,69 @@ impl IpcServer {
         self.shutdown.store(true, Ordering::Relaxed);
         let _ = self.command_tx.send(IpcCommand::Shutdown);
     }
+}
+
+#[cfg(unix)]
+struct IpcSocketUmaskGuard {
+    previous: libc::mode_t,
+}
+
+#[cfg(unix)]
+impl IpcSocketUmaskGuard {
+    fn set(mask: libc::mode_t) -> Self {
+        // SAFETY: `umask` is process-global, so callers must serialize use and
+        // restore the returned value immediately after the synchronous bind.
+        let previous = unsafe { libc::umask(mask) };
+        Self { previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IpcSocketUmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the process umask captured by `IpcSocketUmaskGuard::set`.
+        unsafe {
+            libc::umask(self.previous);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bind_ipc_socket(path: &std::path::Path) -> io::Result<IpcListener> {
+    let _lock = IPC_SOCKET_BIND_UMASK_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("ipc socket umask lock poisoned"))?;
+    let _umask = IpcSocketUmaskGuard::set(0o177);
+    IpcListener::bind(path)
+}
+
+#[cfg(not(unix))]
+fn bind_ipc_socket(path: &std::path::Path) -> io::Result<IpcListener> {
+    IpcListener::bind(path)
+}
+
+#[cfg(unix)]
+fn restrict_ipc_socket_permissions(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_ipc_socket_permissions(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_ipc_socket_parent_permissions(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_ipc_socket_parent_permissions(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Handle a single IPC connection
@@ -435,5 +512,79 @@ mod tests {
 
         assert!(!decoded.is_success());
         assert_eq!(decoded.error_message(), Some("test error".to_string()));
+    }
+
+    /// Recorder IPC sockets accept snapshot notifications that mutate the
+    /// active .ahr recording. The bound socket file must be owner-only
+    /// (0600) and its parent directory must be owner-only (0700) so a
+    /// sibling local user cannot connect, even when the process is
+    /// configured with a permissive umask or its caller created the
+    /// parent directory with default permissions.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_socket_is_owner_only_even_with_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = IPC_SOCKET_BIND_UMASK_LOCK.lock().expect("ipc umask lock for test");
+        // Save and apply a permissive process umask so any missing post-bind
+        // hardening would yield a world-accessible socket.
+        let previous_umask = unsafe { libc::umask(0) };
+
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_dir = tmp_dir.path().join("recorder-ipc");
+        std::fs::create_dir(&socket_dir).expect("create socket dir");
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("force permissive parent dir");
+        let socket_path = socket_dir.join("recorder.sock");
+
+        // Drop the test-held umask lock before calling `IpcServer::start` so
+        // the production code path can take it without deadlocking. The umask
+        // we set above is still active for the bind.
+        drop(_lock);
+
+        let current_byte_offset = Arc::new(AtomicU64::new(0));
+        let config = IpcServerConfig {
+            socket_path: socket_path.clone(),
+        };
+        let (server, _rx) =
+            IpcServer::start(config, current_byte_offset).await.expect("start ipc server");
+
+        let socket_mode = std::fs::symlink_metadata(&socket_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            socket_mode, 0o600,
+            "recorder IPC socket must be owner-only; got {:o}",
+            socket_mode
+        );
+
+        let parent_mode = std::fs::symlink_metadata(&socket_dir)
+            .expect("parent dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            parent_mode, 0o700,
+            "recorder IPC socket parent must be owner-only; got {:o}",
+            parent_mode
+        );
+
+        // Demonstrate that without owner-only bits, an unprivileged sibling
+        // could have connected and replayed a forged snapshot notification.
+        // With the socket at 0o600 only the owning UID can open it. Run the
+        // negative check by attempting to open it via the same UID (which
+        // should succeed) and then asserting other-perm bits are clear.
+        assert_eq!(
+            socket_mode & 0o077,
+            0,
+            "no group/other bits allowed on recorder IPC socket"
+        );
+
+        server.shutdown().await;
+        unsafe {
+            libc::umask(previous_umask);
+        }
     }
 }

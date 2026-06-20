@@ -258,6 +258,8 @@
     in
     {
       legacyPackages = {
+        inherit wf-recorder-patched;
+
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary
         # cache instead of compiling pinned upstream agent flakes locally.

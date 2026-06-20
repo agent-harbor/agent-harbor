@@ -30,6 +30,7 @@ use ah_local_db::{
     FsSnapshotRecord, FsSnapshotStore, SessionRecord, SessionStore as DbSessionStore, TaskId,
     TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
 };
+use ah_recorder::{AhrEvent, AhrReader};
 use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
@@ -389,6 +390,147 @@ fn recording_download_filename(session_id: &str) -> String {
         })
         .collect::<String>();
     format!("session-{safe_session_id}-recording.json")
+}
+
+#[derive(Debug, Default)]
+struct PtyRecordingProjection {
+    events: Vec<SessionRecordingEvent>,
+    width: Option<u16>,
+    height: Option<u16>,
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.iter().any(|existing| existing == &path) {
+        paths.push(path);
+    }
+}
+
+fn pty_recording_candidate_paths(recordings_dir: &FsPath, session: &Session) -> Vec<PathBuf> {
+    if !ahr_events::is_safe_session_id_component(&session.id) {
+        return Vec::new();
+    }
+
+    let mut paths = Vec::new();
+    push_unique_path(
+        &mut paths,
+        recordings_dir.join(&session.id).join("recording.ahr"),
+    );
+    push_unique_path(
+        &mut paths,
+        recordings_dir.join(format!("{}.ahr", session.id)),
+    );
+
+    for timestamp in [session.started_at, session.ended_at].into_iter().flatten() {
+        push_unique_path(
+            &mut paths,
+            recordings_dir
+                .join(timestamp.format("%Y").to_string())
+                .join(timestamp.format("%m").to_string())
+                .join(format!("{}.ahr", session.id)),
+        );
+    }
+
+    paths
+}
+
+fn ahr_timestamp_to_datetime(ts_ns: u64) -> Option<DateTime<Utc>> {
+    let secs = ts_ns / 1_000_000_000;
+    if secs > i64::MAX as u64 {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp(secs as i64, (ts_ns % 1_000_000_000) as u32)
+}
+
+fn relative_ahr_seconds(base_time: DateTime<Utc>, ts_ns: u64) -> Option<f64> {
+    ahr_timestamp_to_datetime(ts_ns).map(|timestamp| relative_seconds(base_time, timestamp))
+}
+
+fn read_pty_recording_projection(
+    path: &FsPath,
+    base_time: DateTime<Utc>,
+    query: &SessionRecordingQuery,
+) -> Option<PtyRecordingProjection> {
+    let mut reader = match AhrReader::new(path) {
+        Ok(reader) => reader,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to open PTY AHR recording for session recording download"
+            );
+            return None;
+        }
+    };
+    let events = match reader.read_all_events() {
+        Ok(events) => events,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read PTY AHR recording for session recording download"
+            );
+            return None;
+        }
+    };
+
+    let mut projection = PtyRecordingProjection::default();
+    for event in events {
+        match event {
+            AhrEvent::Data { ts_ns, data, .. } => {
+                let Some(ts) = relative_ahr_seconds(base_time, ts_ns) else {
+                    continue;
+                };
+                if query.start_time.is_some_and(|start| ts < start)
+                    || query.end_time.is_some_and(|end| ts > end)
+                {
+                    continue;
+                }
+                projection.events.push(SessionRecordingEvent {
+                    ts,
+                    stream: "terminal".to_string(),
+                    data: String::from_utf8_lossy(&data).to_string(),
+                });
+            }
+            AhrEvent::Resize { ts_ns, cols, rows } => {
+                projection.width = Some(cols);
+                projection.height = Some(rows);
+                let Some(ts) = relative_ahr_seconds(base_time, ts_ns) else {
+                    continue;
+                };
+                if query.start_time.is_some_and(|start| ts < start)
+                    || query.end_time.is_some_and(|end| ts > end)
+                {
+                    continue;
+                }
+                projection.events.push(SessionRecordingEvent {
+                    ts,
+                    stream: "terminal.resize".to_string(),
+                    data: format!("{cols}x{rows}"),
+                });
+            }
+            AhrEvent::Snapshot(_) | AhrEvent::AgentEvent { .. } => {}
+        }
+    }
+
+    if projection.events.is_empty() && projection.width.is_none() && projection.height.is_none() {
+        None
+    } else {
+        Some(projection)
+    }
+}
+
+fn load_pty_recording_projection(
+    recordings_dir: &FsPath,
+    session: &Session,
+    base_time: DateTime<Utc>,
+    query: &SessionRecordingQuery,
+) -> Option<PtyRecordingProjection> {
+    for path in pty_recording_candidate_paths(recordings_dir, session) {
+        if path.is_file() {
+            return read_pty_recording_projection(&path, base_time, query);
+        }
+    }
+    None
 }
 
 fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
@@ -2315,7 +2457,7 @@ pub async fn download_session_recording(
     Query(query): Query<SessionRecordingQuery>,
 ) -> ServerResult<Response> {
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
-    let events = data
+    let mut events = data
         .events
         .iter()
         .map(|event| {
@@ -2329,10 +2471,29 @@ pub async fn download_session_recording(
         .filter(|event| query.start_time.is_none_or(|start| event.ts >= start))
         .filter(|event| query.end_time.is_none_or(|end| event.ts <= end))
         .collect::<Vec<_>>();
+    let mut width = None;
+    let mut height = None;
+    if allow_unscoped_sessions(&state) {
+        if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+            if let Some(pty) =
+                load_pty_recording_projection(recordings_dir, &data.session, data.base_time, &query)
+            {
+                width = pty.width;
+                height = pty.height;
+                events.extend(pty.events);
+                events.sort_by(|left, right| {
+                    left.ts
+                        .partial_cmp(&right.ts)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left.stream.cmp(&right.stream))
+                });
+            }
+        }
+    }
     let response = SessionRecordingResponse {
         format: "ahr-json".to_string(),
-        width: None,
-        height: None,
+        width,
+        height,
         moments: data.moments,
         events,
     };
@@ -4293,6 +4454,62 @@ mod session_logs_tests {
         assert_eq!(session.agent.model, "gpt-5.4-mini");
         assert_eq!(session.workspace.mount_path, "/tmp/live-review-workspace");
         assert!(session.ended_at.is_some());
+    }
+
+    #[test]
+    fn session_recording_projection_reads_date_based_pty_ahr() {
+        use ah_recorder::{AhrWriter, RecData, RecResize, Record, WriterConfig};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        let tenant = TenantContext::default();
+        let session_id = "pty-recorded-reviewer";
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            session_id,
+            &[SessionEvent::status(
+                SessionStatus::Running,
+                1_700_000_000_000,
+            )],
+        )
+        .session;
+        let base_time = session.started_at.expect("started_at from status");
+        let base_ns = base_time.timestamp_nanos_opt().expect("timestamp ns") as u64;
+        let ahr_path = recordings_dir
+            .join(base_time.format("%Y").to_string())
+            .join(base_time.format("%m").to_string())
+            .join(format!("{session_id}.ahr"));
+        let mut writer =
+            AhrWriter::create(&ahr_path, WriterConfig::default()).expect("create PTY AHR");
+        writer
+            .append_record(Record::Resize(RecResize::new(base_ns, 100, 40)))
+            .expect("write resize");
+        writer
+            .append_record(Record::Data(RecData::new(
+                base_ns + 2_000_000_000,
+                0,
+                b"Claude failed because network was disabled\n".to_vec(),
+            )))
+            .expect("write data");
+        writer.finalize().expect("finalize PTY AHR");
+
+        let projection = load_pty_recording_projection(
+            &recordings_dir,
+            &session,
+            base_time,
+            &SessionRecordingQuery::default(),
+        )
+        .expect("date-based PTY AHR should be discovered");
+
+        assert_eq!(projection.width, Some(100));
+        assert_eq!(projection.height, Some(40));
+        assert!(
+            projection.events.iter().any(|event| event.stream == "terminal"
+                && event.data.contains("network was disabled")
+                && (event.ts - 2.0).abs() < f64::EPSILON),
+            "terminal PTY data must be projected into `ah session recording`; events: {:?}",
+            projection.events
+        );
     }
 
     /// When the session_metadata event is missing `workspace_path` (older

@@ -229,6 +229,25 @@ impl RecordingAggregator {
             }
         };
 
+        // Reject session_ids that would escape `recordings_dir` when
+        // joined as a path component. The per-session AHR files live at
+        // `<recordings_dir>/<session_id>/events.ahr` (see
+        // `ah_rest_server::ahr_events::events_ahr_path`), so an attacker
+        // who can reach `task_manager_sock` (typically a sandboxed
+        // process forwarded the socket for session recording) must NOT
+        // be able to register a session_id like `../../home/victim/.ssh`
+        // and have the daemon create/append into an arbitrary host
+        // path. The shared writer registry also refuses these inputs as
+        // defense in depth, but rejecting at the wire boundary surfaces
+        // a clear error and avoids burning the connection's
+        // bookkeeping.
+        if !ah_rest_server::ahr_events::is_safe_session_id_component(&session_id) {
+            bail!(
+                "RegisterSession rejected: session_id {:?} is not a safe path component",
+                session_id
+            );
+        }
+
         // Initialize / update the per-session de-dup cursor based on the
         // claim from the recorder and what's already on disk. We prefer
         // an existing in-memory cursor (set by an earlier connection
@@ -1235,6 +1254,89 @@ mod tests {
             result.is_err(),
             "handle_connection must reject non-RegisterSession opening frames"
         );
+    }
+
+    /// Regression test for the path-traversal vulnerability where a
+    /// process with access to `task_manager_sock` (e.g. a sandboxed
+    /// agent that was forwarded the socket for session recording)
+    /// could send `RegisterSession { session_id: "../../etc/foo" }`
+    /// and cause the daemon to create/append AHR files outside the
+    /// configured `recordings_dir`. The fix rejects the handshake at
+    /// the wire boundary; this test exercises that rejection against
+    /// the same path-traversal payloads `events_ahr_path` blocks
+    /// downstream.
+    #[tokio::test]
+    async fn register_session_rejects_path_traversal_session_id() {
+        let attacks: &[&[u8]] = &[
+            b"../escape",
+            b"/etc/passwd",
+            b"..",
+            b".",
+            b"",
+            b"a/b",
+            b"with\0null",
+        ];
+
+        for attack in attacks {
+            let tmp = tempfile::tempdir().unwrap();
+            let recordings = tmp.path().join("recordings");
+            std::fs::create_dir_all(&recordings).unwrap();
+            let agg = RecordingAggregator::new(recordings.clone());
+
+            let sock_path = tmp.path().join("agg.sock");
+            let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+            let agg_clone = agg.clone();
+            let server = tokio::spawn(async move {
+                let stream = listener.accept().await.unwrap();
+                agg_clone.handle_connection(stream).await
+            });
+
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: attack.to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .ok();
+            // Send a follow-up event so a buggy server that DIDN'T
+            // reject would actually try to materialize the AHR file
+            // (any escape attempt would create files outside the
+            // recordings dir on the host filesystem).
+            let _ =
+                TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+                    .write_to(&mut client)
+                    .await;
+            client.shutdown().await.ok();
+            drop(client);
+
+            let result = server.await.unwrap();
+            assert!(
+                result.is_err(),
+                "handle_connection must reject path-traversal session_id {:?}",
+                String::from_utf8_lossy(attack)
+            );
+
+            drop(agg);
+
+            // No AHR file should exist anywhere outside `recordings`.
+            // We particularly check the most obvious escape target.
+            let escape_candidate = tmp.path().join("escape").join("events.ahr");
+            assert!(
+                !escape_candidate.exists(),
+                "wire-protocol attack with session_id {:?} created an escape file at {}",
+                String::from_utf8_lossy(attack),
+                escape_candidate.display()
+            );
+            let etc_passwd_neighbor = std::path::PathBuf::from("/etc/passwd").join("events.ahr");
+            assert!(
+                !etc_passwd_neighbor.exists(),
+                "wire-protocol attack with session_id {:?} created an escape file at {}",
+                String::from_utf8_lossy(attack),
+                etc_passwd_neighbor.display()
+            );
+        }
     }
 
     #[tokio::test]

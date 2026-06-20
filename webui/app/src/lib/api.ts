@@ -11,11 +11,8 @@
 export * from '@agent-harbor/webui-shared/api';
 
 import { createApiClient } from '@agent-harbor/webui-shared/api';
+import { resolveServerApiTarget } from './api-target';
 
-const SSR_SERVER_URL =
-  typeof process !== 'undefined' ? process.env?.['SSR_SERVER_URL']?.replace(/\/$/, '') : undefined;
-
-const API_BASE =
-  typeof window !== 'undefined' ? '/api/v1' : `${SSR_SERVER_URL ?? 'http://localhost:3001'}/api/v1`;
+const API_BASE = typeof window !== 'undefined' ? '/api/v1' : `${resolveServerApiTarget()}/api/v1`;
 
 export const apiClient = createApiClient(API_BASE);

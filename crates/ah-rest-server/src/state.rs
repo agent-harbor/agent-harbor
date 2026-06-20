@@ -2304,8 +2304,7 @@ pub struct AppState {
     /// for tests and single-node local mode not under DB pressure) disables the
     /// fallback, so a stop simply surfaces the underlying error. Installed by the
     /// daemon runtime wiring alongside the admission gate + workers.
-    pub safety_controller:
-        Option<std::sync::Arc<dyn crate::safety_fallback::SessionStopFallback>>,
+    pub safety_controller: Option<std::sync::Arc<dyn crate::safety_fallback::SessionStopFallback>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

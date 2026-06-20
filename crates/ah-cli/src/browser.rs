@@ -1661,10 +1661,73 @@ fn packaged_wait_for(selector: Option<&str>) -> Result<String> {
 
 fn eval_expression_script(js: &str) -> Result<String> {
     let trimmed = js.trim();
-    if trimmed.starts_with("async ") || trimmed.starts_with("function") || trimmed.contains("=>") {
+    if trimmed.starts_with("function")
+        || trimmed.starts_with("async function")
+        || contains_top_level_arrow(trimmed)
+    {
         return Ok(trimmed.to_string());
     }
     js_string(trimmed)
+}
+
+fn contains_top_level_arrow(js: &str) -> bool {
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum StringKind {
+        Single,
+        Double,
+        Template,
+    }
+
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut string: Option<StringKind> = None;
+    let mut escaped = false;
+    let mut chars = js.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(kind) = string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            let terminates = match kind {
+                StringKind::Single => ch == '\'',
+                StringKind::Double => ch == '"',
+                StringKind::Template => ch == '`',
+            };
+            if terminates {
+                string = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => string = Some(StringKind::Single),
+            '"' => string = Some(StringKind::Double),
+            '`' => string = Some(StringKind::Template),
+            '(' => paren_depth += 1,
+            '[' => bracket_depth += 1,
+            '{' => brace_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '=' if chars.peek() == Some(&'>')
+                && paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0 =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    false
 }
 
 fn js_string(value: &str) -> Result<String> {
@@ -1920,10 +1983,7 @@ fn acquire_profile_lock(
 }
 
 fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
-    let tmp_path = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name().and_then(|name| name.to_str()).unwrap_or(PROFILE_LOCK_FILE)
-    ));
+    let tmp_path = profile_lock_tmp_path(path, lock);
     let body = serde_json::to_vec_pretty(lock)?;
     let mut file =
         fs::File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
@@ -1931,8 +1991,28 @@ fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
         .with_context(|| format!("writing {}", tmp_path.display()))?;
     file.sync_all().with_context(|| format!("syncing {}", tmp_path.display()))?;
     drop(file);
-    fs::rename(&tmp_path, path).with_context(|| format!("renaming {}", path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("renaming {} to {}", tmp_path.display(), path.display()));
+    }
     Ok(())
+}
+
+fn profile_lock_tmp_path(path: &Path, lock: &BrowserProfileLock) -> PathBuf {
+    let lock_name = path.file_name().and_then(|name| name.to_str()).unwrap_or(PROFILE_LOCK_FILE);
+    let instance_id = lock
+        .instance_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    path.with_file_name(format!(".{lock_name}.{}.{}.tmp", lock.pid, instance_id))
 }
 
 fn read_profile_lock(path: &Path) -> Result<BrowserProfileLock> {
@@ -1957,7 +2037,8 @@ fn spawn_lifecycle_host(
     idle_timeout: Duration,
 ) -> Result<std::process::Child> {
     let exe = std::env::current_exe().context("resolving current ah executable")?;
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("browser")
         .arg("internal-host")
         .arg("--id")
@@ -1968,10 +2049,20 @@ fn spawn_lifecycle_host(
         .arg(idle_timeout.as_secs().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("spawning browser lifecycle host")
+        .stderr(Stdio::null());
+    configure_lifecycle_host_process_group(&mut command);
+    command.spawn().context("spawning browser lifecycle host")
 }
+
+#[cfg(unix)]
+fn configure_lifecycle_host_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_lifecycle_host_process_group(_command: &mut Command) {}
 
 async fn wait_for_registration(registry: &Registry, id: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;

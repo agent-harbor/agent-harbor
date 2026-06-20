@@ -58,6 +58,9 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
+const REVIEWER_REPORT_STABLE_SECONDS: u64 = 5;
+const REVIEWER_POST_COMMIT_REPORT_GRACE_SECONDS: u64 = 90;
+const REVIEWER_POST_COMMIT_REPORT_GRACE_ENV: &str = "AH_REVIEW_POST_COMMIT_REPORT_GRACE_SECS";
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "CODEX_API_KEY",
@@ -616,7 +619,9 @@ impl ReviewInvocation {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = run_reviewer_process(&mut command, &run.reviewer).await?;
+        let monitor =
+            ReviewerCompletionMonitor::new(run.output_file.clone(), repo_root.to_path_buf(), None);
+        let status = run_reviewer_process(&mut command, &run.reviewer, Some(monitor)).await?;
 
         if !status.success() {
             anyhow::bail!(
@@ -1212,6 +1217,14 @@ fn dynamic_prompt_context(
              commits therefore must not contain secrets, machine-local paths, or unrelated work.\n",
         );
     }
+    context.push_str(
+        "Before reporting fixes, run the focused tests and lints needed to prove the issue and \
+         the fix. Stage only intentional files. In isolated review workspaces, commit reviewed \
+         fixes with `git commit --no-verify -m \"review(<reviewer>): <summary>\"` after \
+         verification passes so repository hooks cannot rewrite unrelated files or run \
+         workspace-wide checks outside the review scope. Do not use `--no-verify` to bypass \
+         failing focused verification.\n",
+    );
 
     context.push('\n');
     context.push_str("## Files\n");
@@ -2293,7 +2306,12 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = run_reviewer_process(&mut command, &plan.reviewer).await?;
+        let monitor = ReviewerCompletionMonitor::new(
+            plan.output_file.clone(),
+            plan.workspace.exec_path.clone(),
+            plan.workspace.base_commit.clone(),
+        );
+        let status = run_reviewer_process(&mut command, &plan.reviewer, Some(monitor)).await?;
         let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
             format!("failed to write status file {}", plan.status_file.display())
@@ -2373,16 +2391,27 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
 #[derive(Debug)]
 enum ReviewerProcessStatus {
     Exited(ExitStatus),
+    CompletedBySupervisor(ReviewerCompletionReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewerCompletionReason {
+    StableReport,
+    PostCommitMissingReport,
 }
 
 impl ReviewerProcessStatus {
     fn success(&self) -> bool {
-        matches!(self, Self::Exited(status) if status.success())
+        match self {
+            Self::Exited(status) => status.success(),
+            Self::CompletedBySupervisor(_) => true,
+        }
     }
 
     fn status_code(&self) -> i32 {
         match self {
             Self::Exited(status) => status.code().unwrap_or(1),
+            Self::CompletedBySupervisor(_) => 0,
         }
     }
 
@@ -2391,13 +2420,118 @@ impl ReviewerProcessStatus {
             Self::Exited(status) => {
                 status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
             }
+            Self::CompletedBySupervisor(ReviewerCompletionReason::StableReport) => {
+                "stable-report".to_string()
+            }
+            Self::CompletedBySupervisor(ReviewerCompletionReason::PostCommitMissingReport) => {
+                "post-commit-missing-report".to_string()
+            }
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ReviewerCompletionMonitor {
+    output_file: PathBuf,
+    workspace: PathBuf,
+    base_commit: Option<String>,
+    report_stable_after: Duration,
+    post_commit_report_grace: Duration,
+}
+
+#[derive(Debug, Default)]
+struct ReviewerCompletionState {
+    report_size_seen: Option<(u64, Instant)>,
+    commit_seen_at: Option<Instant>,
+}
+
+impl ReviewerCompletionMonitor {
+    fn new(output_file: PathBuf, workspace: PathBuf, base_commit: Option<String>) -> Self {
+        Self {
+            output_file,
+            workspace,
+            base_commit,
+            report_stable_after: Duration::from_secs(REVIEWER_REPORT_STABLE_SECONDS),
+            post_commit_report_grace: review_post_commit_report_grace(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_durations(
+        output_file: PathBuf,
+        workspace: PathBuf,
+        base_commit: Option<String>,
+        report_stable_after: Duration,
+        post_commit_report_grace: Duration,
+    ) -> Self {
+        Self {
+            output_file,
+            workspace,
+            base_commit,
+            report_stable_after,
+            post_commit_report_grace,
+        }
+    }
+
+    fn poll_completion(
+        &self,
+        state: &mut ReviewerCompletionState,
+    ) -> Option<ReviewerCompletionReason> {
+        if let Ok(metadata) = fs::metadata(&self.output_file) {
+            let len = metadata.len();
+            if len > 0 {
+                let now = Instant::now();
+                match state.report_size_seen {
+                    Some((previous_len, since))
+                        if previous_len == len
+                            && now.duration_since(since) >= self.report_stable_after =>
+                    {
+                        return Some(ReviewerCompletionReason::StableReport);
+                    }
+                    Some((previous_len, _)) if previous_len == len => {}
+                    _ => state.report_size_seen = Some((len, now)),
+                }
+                return None;
+            }
+        }
+
+        state.report_size_seen = None;
+        let base = self.base_commit.as_deref()?;
+        match workspace_has_commits_since_base(&self.workspace, base) {
+            Ok(true) => {
+                let first_seen = state.commit_seen_at.get_or_insert_with(Instant::now);
+                if first_seen.elapsed() >= self.post_commit_report_grace {
+                    return Some(ReviewerCompletionReason::PostCommitMissingReport);
+                }
+            }
+            Ok(false) => {
+                state.commit_seen_at = None;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    workspace = %self.workspace.display(),
+                    base,
+                    error = %error,
+                    "failed to poll reviewer workspace for committed fixes"
+                );
+            }
+        }
+        None
+    }
+}
+
+fn review_post_commit_report_grace() -> Duration {
+    std::env::var(REVIEWER_POST_COMMIT_REPORT_GRACE_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(REVIEWER_POST_COMMIT_REPORT_GRACE_SECONDS))
 }
 
 async fn run_reviewer_process(
     command: &mut Command,
     reviewer: &str,
+    monitor: Option<ReviewerCompletionMonitor>,
 ) -> anyhow::Result<ReviewerProcessStatus> {
     configure_reviewer_process_group(command);
     configure_reviewer_stdio(command);
@@ -2407,25 +2541,48 @@ async fn run_reviewer_process(
     #[cfg(unix)]
     let process_group_id = child.id().map(|pid| pid as libc::pid_t);
     let output_tasks = pipe_reviewer_output(&mut child, reviewer);
+    #[cfg(not(unix))]
+    let process_group_id = ();
+    let mut completion_state = ReviewerCompletionState::default();
+    let mut completion_poll = tokio::time::interval(Duration::from_secs(2));
+    completion_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let status = tokio::select! {
-        status = child.wait() => {
-            status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?
-        }
-        interrupt = tokio::signal::ctrl_c() => {
-            if let Err(err) = interrupt {
-                tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => {
+                break ReviewerProcessStatus::Exited(status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?);
             }
-            #[cfg(unix)]
-            cleanup_reviewer_process_group_after_exit(process_group_id).await;
-            await_reviewer_output(output_tasks).await;
-            anyhow::bail!("{reviewer} reviewer interrupted");
+            interrupt = tokio::signal::ctrl_c() => {
+                if let Err(err) = interrupt {
+                    tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
+                }
+                #[cfg(unix)]
+                cleanup_reviewer_process_group_after_exit(process_group_id).await;
+                await_reviewer_output(output_tasks).await;
+                anyhow::bail!("{reviewer} reviewer interrupted");
+            }
+            _ = completion_poll.tick(), if monitor.is_some() => {
+                let monitor = monitor.as_ref().expect("monitor is present");
+                if let Some(reason) = monitor.poll_completion(&mut completion_state) {
+                    tracing::info!(
+                        reviewer,
+                        ?reason,
+                        "reviewer supervisor detected completion condition; terminating reviewer process"
+                    );
+                    terminate_reviewer_process_after_supervisor_completion(
+                        &mut child,
+                        process_group_id,
+                    )
+                    .await;
+                    break ReviewerProcessStatus::CompletedBySupervisor(reason);
+                }
+            }
         }
     };
     await_reviewer_output(output_tasks).await;
     #[cfg(unix)]
     cleanup_reviewer_process_group_after_exit(process_group_id).await;
-    Ok(ReviewerProcessStatus::Exited(status))
+    Ok(status)
 }
 
 fn configure_reviewer_stdio(command: &mut Command) {
@@ -2491,6 +2648,24 @@ async fn await_reviewer_output(tasks: Vec<JoinHandle<()>>) {
             tracing::debug!(error = %err, "reviewer output forwarding task failed");
         }
     }
+}
+
+#[cfg(unix)]
+async fn terminate_reviewer_process_after_supervisor_completion(
+    child: &mut tokio::process::Child,
+    process_group_id: Option<libc::pid_t>,
+) {
+    cleanup_reviewer_process_group_after_exit(process_group_id).await;
+    let _ = child.wait().await;
+}
+
+#[cfg(not(unix))]
+async fn terminate_reviewer_process_after_supervisor_completion(
+    child: &mut tokio::process::Child,
+    _process_group_id: (),
+) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 #[cfg(unix)]
@@ -4467,6 +4642,24 @@ fn validate_workspace_has_commit_for_fixes(
     let Some(base) = base_commit else {
         return Ok(());
     };
+    let has_commits = workspace_has_commits_since_base(workspace, base).with_context(|| {
+        format!(
+            "{reviewer} reviewer workspace at {} could not be diffed against base {base}",
+            workspace.display()
+        )
+    })?;
+    if has_commits {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{reviewer} reviewer reported {} fix(es) in fixes_applied but the workspace at {} has no commits beyond base {base}. \
+         The reviewer must run focused verification, `git add` only intentional files, and `git commit --no-verify -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
+        report.fixes_applied.len(),
+        workspace.display(),
+    );
+}
+
+fn workspace_has_commits_since_base(workspace: &Path, base: &str) -> anyhow::Result<bool> {
     let range = format!("{base}..HEAD");
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -4475,33 +4668,20 @@ fn validate_workspace_has_commit_for_fixes(
         .output()
         .with_context(|| {
             format!(
-                "failed to run git log {range} in reviewer workspace {}",
+                "failed to run git log {range} in workspace {}",
                 workspace.display()
             )
         })?;
     if !output.status.success() {
-        // If git log fails (e.g. the base commit is unknown in this
-        // workspace), surface that as a hard error: we cannot prove the
-        // reviewer committed anything and silently passing would defeat
-        // the purpose of the gate.
         anyhow::bail!(
-            "{reviewer} reviewer workspace at {} could not be diffed against base {base}: {}",
+            "workspace at {} could not be diffed against base {base}: {}",
             workspace.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let has_commits = String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
-        .any(|line| !line.trim().is_empty());
-    if has_commits {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "{reviewer} reviewer reported {} fix(es) in fixes_applied but the workspace at {} has no commits beyond base {base}. \
-         The reviewer must `git add` + `git commit -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
-        report.fixes_applied.len(),
-        workspace.display(),
-    );
+        .any(|line| !line.trim().is_empty()))
 }
 
 /// Build a follow-up prompt the orchestrator sends back to the reviewer when
@@ -4512,7 +4692,7 @@ fn validate_workspace_has_commit_for_fixes(
 fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
     format!(
         "System Error: The fixes you describe in `fixes_applied` are not present as a git commit in your workspace ({}). \
-         Stage them and run `git commit -m 'review({reviewer}): <summary>'` before re-writing the report.",
+         Run focused verification, stage only intentional files, and run `git commit --no-verify -m 'review({reviewer}): <summary>'` before re-writing the report.",
         workspace.display(),
     )
 }
@@ -4787,7 +4967,7 @@ fn format_hallucination_nudge(
     format!(
         "System Error: The `fixes_applied` entries you reported include paths that are not present in your workspace's git diff. \
          The {reviewer} reviewer workspace ({workspace}) shows no edits to the following claimed path(s):\n{listed}\n\
-         Either (a) actually make the edit in this turn and `git add` + `git commit -m \"review({reviewer}): <summary>\"`, \
+         Either (a) actually make the edit in this turn, run focused verification, `git add` only intentional files, and `git commit --no-verify -m \"review({reviewer}): <summary>\"`, \
          or (b) remove the bogus entries from `fixes_applied` and re-write the report.",
         workspace = workspace.display(),
     )
@@ -4855,6 +5035,7 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
         "npm test",
         "yarn test",
         "pnpm test",
+        "vitest",
         "go test",
         "rspec",
     ];
@@ -5146,7 +5327,12 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = run_reviewer_process(&mut command, &self.reviewer).await?;
+        let monitor = ReviewerCompletionMonitor::new(
+            self.output_file.clone(),
+            self.cwd.clone(),
+            self.base_commit.clone(),
+        );
+        let status = run_reviewer_process(&mut command, &self.reviewer, Some(monitor)).await?;
         if !status.success() {
             anyhow::bail!(
                 "{} reviewer follow-up exited with status {}",
@@ -5482,6 +5668,36 @@ mod tests {
         assert!(prompt.contains("automatically merge the"));
         assert!(prompt.contains("coordinator will push the invoking branch"));
         assert!(prompt.contains("Do not push changes yourself"));
+    }
+
+    #[test]
+    fn prompt_tells_reviewers_to_verify_and_commit_without_hooks() {
+        let mut args = common_args();
+        args.security = true;
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
+            file_list: vec!["src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp dir");
+
+        let prompts = build_prompt_package(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &[],
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        let prompt = &prompts[0].body;
+        assert!(prompt.contains("run the focused tests and lints"));
+        assert!(prompt.contains("Stage only intentional files"));
+        assert!(prompt.contains("git commit --no-verify"));
+        assert!(prompt.contains("Do not use `--no-verify` to bypass"));
     }
 
     #[test]
@@ -6088,7 +6304,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let status = run_reviewer_process(&mut command, "nonzero")
+        let status = run_reviewer_process(&mut command, "nonzero", None)
             .await
             .expect("reviewer process status");
 
@@ -6105,7 +6321,7 @@ mod tests {
             "printf 'reviewer stdout\\n'; printf 'reviewer stderr\\n' >&2; exit 7",
         ]);
 
-        let status = run_reviewer_process(&mut command, "output-drain")
+        let status = run_reviewer_process(&mut command, "output-drain", None)
             .await
             .expect("reviewer process status");
 
@@ -6139,7 +6355,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let status = run_reviewer_process(&mut command, "process-tree-success")
+        let status = run_reviewer_process(&mut command, "process-tree-success", None)
             .await
             .expect("reviewer process status");
         assert!(status.success());
@@ -6167,6 +6383,104 @@ mod tests {
             "successful reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
             log_file.display(),
             size
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewer_process_stops_after_stable_report_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output_file = dir.path().join("ah-review-security.json");
+        fs::write(&output_file, "{}\n").expect("seed stable report");
+
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let monitor = ReviewerCompletionMonitor::with_durations(
+            output_file,
+            dir.path().to_path_buf(),
+            None,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        );
+        let status = run_reviewer_process(&mut command, "stable-report", Some(monitor))
+            .await
+            .expect("reviewer process status");
+
+        assert!(status.success());
+        assert_eq!(status.status_code(), 0);
+        assert_eq!(status.display_code(), "stable-report");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewer_process_stops_after_commit_without_report() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        init_test_git_repo(dir.path());
+        fs::write(dir.path().join("README.md"), "base\n").expect("write base");
+        run_git(dir.path(), &["add", "README.md"]);
+        run_git(dir.path(), &["commit", "-m", "base"]);
+        let base = read_workspace_head(dir.path()).expect("base head");
+        let output_file = dir.path().join("missing-report.json");
+
+        let script = "printf 'fix\\n' > fixed.txt; git add fixed.txt; git commit -m fix; sleep 30";
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let monitor = ReviewerCompletionMonitor::with_durations(
+            output_file,
+            dir.path().to_path_buf(),
+            Some(base),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        );
+        let status =
+            run_reviewer_process(&mut command, "missing-report-after-commit", Some(monitor))
+                .await
+                .expect("reviewer process status");
+
+        assert!(status.success());
+        assert_eq!(status.status_code(), 0);
+        assert_eq!(status.display_code(), "post-commit-missing-report");
+        assert!(
+            workspace_has_commits_since_base(dir.path(), "HEAD~1").expect("diff committed fix"),
+            "committed fix should remain after the reviewer process is stopped"
+        );
+    }
+
+    #[cfg(unix)]
+    fn init_test_git_repo(path: &Path) {
+        run_git(path, &["init", "-q"]);
+        run_git(
+            path,
+            &["config", "user.email", "review-test@example.invalid"],
+        );
+        run_git(path, &["config", "user.name", "Review Test"]);
+    }
+
+    #[cfg(unix)]
+    fn run_git(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .expect("git should run");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: status={} stdout={} stderr={}",
+            args,
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
@@ -6692,6 +7006,24 @@ mod tests {
 
         validate_review_report("security-access-control", &report)
             .expect("automated verification should pass");
+    }
+
+    #[test]
+    fn security_report_accepts_vitest_fix_verification() {
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "webui/shared/src/viewmodel/search-vm.ts",
+                "description": "Escaped attacker-controlled search snippets",
+                "verification": "Ran yarn workspace ah-webui-ssr-sidecar vitest run src/viewmodel/__tests__/search-vm.test.ts src/components/layout/__tests__/global-search-panel-security.test.tsx; it passes"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        validate_review_report("security-execution-boundaries", &report)
+            .expect("vitest verification should pass security report validation");
     }
 
     /// Helper for cleanup-orphan tests: run a git command in `dir`, panic on
@@ -7332,6 +7664,8 @@ mod tests {
         assert!(nudge.contains("security-injection"));
         assert!(nudge.contains("/tmp/ws"));
         assert!(nudge.contains("git commit"));
+        assert!(nudge.contains("--no-verify"));
+        assert!(nudge.contains("focused verification"));
         assert!(nudge.contains("System Error"));
     }
 
@@ -7536,6 +7870,14 @@ mod tests {
         assert!(
             nudge.contains("git commit"),
             "nudge must mention the commit step: {nudge}"
+        );
+        assert!(
+            nudge.contains("--no-verify"),
+            "nudge must keep review commits from running hook-side workspace checks: {nudge}"
+        );
+        assert!(
+            nudge.contains("focused verification"),
+            "nudge must not let reviewers bypass verification: {nudge}"
         );
     }
 

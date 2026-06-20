@@ -49,3 +49,24 @@ pub enum RelayParseError {
 pub fn parsed_into_raw_email(uid: u32, raw_mime: Vec<u8>) -> RawEmail {
     RawEmail { uid, raw: raw_mime }
 }
+
+/// Validate a header-value field from a relay-provider webhook
+/// fallback payload (`from`, `to`, `subject`, `message_id`).
+///
+/// The fallback branch in each relay parser reconstructs an RFC 5322
+/// envelope by interpolating these fields into a `"Header: {value}\r\n"`
+/// template. RFC 5322 §2.2 forbids CR/LF in header values; the relay
+/// providers normalize legitimate email so a CR/LF here is always
+/// either an upstream bug or an injection attempt by the original
+/// (unauthenticated) message sender. Reject the request rather than
+/// build a MIME blob that downstream parsers would treat as carrying
+/// attacker-supplied extra headers (e.g. `Bcc:`, `Reply-To:`, or a
+/// re-stated `Content-Type:` redirecting the parse).
+pub fn validate_header_value(field: &str, value: &str) -> Result<(), RelayParseError> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
+        return Err(RelayParseError::MalformedPayload(format!(
+            "header field `{field}` contains illegal CR/LF/NUL"
+        )));
+    }
+    Ok(())
+}

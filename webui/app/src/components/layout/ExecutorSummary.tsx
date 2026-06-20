@@ -15,8 +15,23 @@ import { apiClient } from '~/lib/api';
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
 
+const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
+  total: 0,
+  available: 0,
+  byOs: {},
+};
+
+async function fetchExecutorSummary(): Promise<ExecutorSummaryResponse> {
+  try {
+    return await apiClient.getExecutorSummary();
+  } catch (error) {
+    console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
+    return EMPTY_EXECUTOR_SUMMARY;
+  }
+}
+
 export const ExecutorSummary = () => {
-  const [data] = createResource<ExecutorSummaryResponse>(() => apiClient.getExecutorSummary());
+  const [data] = createResource<ExecutorSummaryResponse>(fetchExecutorSummary);
 
   const [open, setOpen] = createSignal(false);
 

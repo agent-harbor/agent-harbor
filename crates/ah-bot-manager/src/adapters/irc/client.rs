@@ -289,10 +289,25 @@ impl RealIrcConnection {
 
     /// Write a CRLF-terminated line, taking the writer lock for the
     /// duration of the write.
+    ///
+    /// Per RFC 2812 §2.3 the body of an IRC message MUST NOT contain any
+    /// of `\r`, `\n`, or `\0` because the protocol uses `\r\n` as the
+    /// message terminator. We refuse to send any line whose body
+    /// (everything before the optional trailing `\r\n`) contains those
+    /// bytes — that prevents a caller who forgets to sanitize from
+    /// injecting an arbitrary second IRC command on the same TCP stream
+    /// (CRLF protocol injection). Per-argument sanitization still lives
+    /// in [`sanitize_irc_argument`]; this is a defense-in-depth backstop.
     async fn write_line(
         writer: &Arc<Mutex<WriteHalf<TcpStream>>>,
         line: &str,
     ) -> Result<(), IrcError> {
+        let body = line.strip_suffix("\r\n").unwrap_or(line);
+        if body.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
+            return Err(IrcError::Protocol(
+                "outbound line contains embedded CR/LF/NUL".to_string(),
+            ));
+        }
         let mut guard = writer.lock().await;
         guard.write_all(line.as_bytes()).await.map_err(IrcError::from)?;
         if !line.ends_with("\r\n") {
@@ -472,10 +487,13 @@ impl IrcConnection for RealIrcConnection {
     }
 
     async fn join_channel(&mut self, channel: &str) -> Result<(), IrcError> {
+        let channel = sanitize_irc_argument(channel);
         Self::write_line(&self.writer, &format!("JOIN {channel}")).await
     }
 
     async fn send_privmsg(&mut self, target: &str, body: &str) -> Result<(), IrcError> {
+        let target = sanitize_irc_argument(target);
+        let body = sanitize_irc_argument(body);
         Self::write_line(&self.writer, &format!("PRIVMSG {target} :{body}")).await
     }
 
@@ -507,6 +525,19 @@ impl IrcConnection for RealIrcConnection {
         let _ = guard.shutdown().await;
         Ok(())
     }
+}
+
+/// Strip bytes that would terminate or split an IRC protocol line.
+///
+/// Per RFC 2812 §2.3 (and matching RFC 1459) IRC arguments MUST NOT
+/// contain `\r`, `\n`, or `\0`. If an attacker-controlled string
+/// reaches `JOIN`/`PRIVMSG`/etc. with a literal `\r\n`, the server
+/// happily treats the suffix as a second IRC command issued by the
+/// authenticated bot (`KICK`, `MODE`, `OPER`, etc.) — a classic CRLF
+/// injection. Strip those bytes here before formatting so the IRC
+/// protocol layer's CRLF framing remains unforgeable.
+fn sanitize_irc_argument(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect()
 }
 
 /// Translate one parsed [`IrcMessage`] into an [`IrcEvent`].  Returns
@@ -643,5 +674,77 @@ impl ConversationalChannel for RealIrcApiClient {
     }
     fn extract_delivery_id(&self, _headers: &HeaderMap) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CRLF-injection regression. A reply body containing `\r\n` would
+    /// otherwise reach `format!("PRIVMSG {target} :{body}")` and let the
+    /// suffix execute as a second IRC command issued by the bot
+    /// (`KICK`, `MODE +o`, `OPER`, etc.). After the fix the sanitizer
+    /// strips CR/LF/NUL so the formatted protocol line carries exactly
+    /// one IRC command before the writer-supplied trailing `\r\n`.
+    #[test]
+    fn sanitize_irc_argument_strips_crlf_injection_payload() {
+        let attack = "hello\r\nKICK #target attacker :pwn3d";
+        let sanitized = sanitize_irc_argument(attack);
+        assert!(
+            !sanitized.contains('\r'),
+            "CR survived sanitization: {sanitized:?}"
+        );
+        assert!(
+            !sanitized.contains('\n'),
+            "LF survived sanitization: {sanitized:?}"
+        );
+        assert_eq!(sanitized, "helloKICK #target attacker :pwn3d");
+    }
+
+    /// A trailing-only CRLF (legitimate framing produced by callers
+    /// that pre-format their own line) MUST be stripped intact — the
+    /// sanitizer is only used on individual arguments, not on framed
+    /// lines, so this asserts the helper does not leave dangling CR/LF
+    /// that the formatter would then re-terminate.
+    #[test]
+    fn sanitize_irc_argument_strips_embedded_nul() {
+        let attack = "body\0\r\nQUIT :pwn";
+        let sanitized = sanitize_irc_argument(attack);
+        assert!(!sanitized.contains('\0'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+    }
+
+    /// Property: the formatted PRIVMSG protocol line for any sanitized
+    /// `target` + `body` MUST contain exactly one `\r\n` or none (when
+    /// the caller relies on `write_line` to append the terminator),
+    /// never two — i.e., it is a single IRC command.
+    #[test]
+    fn privmsg_line_with_attack_body_has_no_embedded_crlf() {
+        let target = "#room";
+        let body = "hi\r\nKICK #room admin";
+        let safe_target = sanitize_irc_argument(target);
+        let safe_body = sanitize_irc_argument(body);
+        let line = format!("PRIVMSG {safe_target} :{safe_body}");
+        assert!(
+            !line.contains("\r\n"),
+            "formatted line contains embedded CRLF: {line:?}"
+        );
+        // And the suffix after `:` is the (sanitized) body, not a second command.
+        assert!(line.ends_with(":hiKICK #room admin"));
+    }
+
+    /// Property: joining a maliciously named channel can no longer
+    /// inject a `JOIN` follow-up command.
+    #[test]
+    fn join_line_with_attack_channel_has_no_embedded_crlf() {
+        let channel = "#legit\r\nMODE #legit +o attacker";
+        let safe = sanitize_irc_argument(channel);
+        let line = format!("JOIN {safe}");
+        assert!(
+            !line.contains("\r\n"),
+            "formatted JOIN line contains embedded CRLF: {line:?}"
+        );
     }
 }

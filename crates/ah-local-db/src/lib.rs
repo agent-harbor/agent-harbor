@@ -131,7 +131,8 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// OLTP pool, with the shipped filesystem-atomic backend.
 pub use safety_action_store::{
     ActionId, CreateResult, FsSafetyActionStore, Page, SafetyActionKind, SafetyActionRecord,
-    SafetyActionRequest, SafetyActionResult, SafetyActionStore, SafetyStoreError, SafetyStoreResult,
+    SafetyActionRequest, SafetyActionResult, SafetyActionStore, SafetyStoreError,
+    SafetyStoreResult,
 };
 
 /// Database-time helpers (Durable-Execution-State-and-HA M4 §4): lease

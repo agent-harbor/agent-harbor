@@ -39,7 +39,7 @@ use std::sync::{Arc, RwLock};
 
 use ah_cloud_vm::CloudOrchestrator;
 use ah_local_db::{
-    ActionId, AnyPool, EnqueueOp, IdentityTuple, LeaseStore, OperationsStore, OpState,
+    ActionId, AnyPool, EnqueueOp, IdentityTuple, LeaseStore, OpState, OperationsStore,
     SafetyActionKind, SafetyActionRecord, SafetyActionRequest, SafetyActionResult,
     SafetyActionStore, TeamMembershipStore,
 };
@@ -213,7 +213,11 @@ impl CapabilitySigner {
         }
         // TTL bound: expires_at must be within MAX_CAPABILITY_TTL_SECS of
         // issued_at. Compare via the millisecond ISO timestamps.
-        if !within_ttl(&cap.claims.issued_at, &cap.claims.expires_at, MAX_CAPABILITY_TTL_SECS) {
+        if !within_ttl(
+            &cap.claims.issued_at,
+            &cap.claims.expires_at,
+            MAX_CAPABILITY_TTL_SECS,
+        ) {
             return Err(SafetyError::TtlTooLong);
         }
         // Expiry: now must be <= expires_at (lexical compare is chronological
@@ -581,8 +585,7 @@ impl SafetyController {
         now: &str,
     ) -> Result<ActionAccepted, SafetyError> {
         let reg = {
-            let guard =
-                self.registrations.read().expect("safety registrations lock not poisoned");
+            let guard = self.registrations.read().expect("safety registrations lock not poisoned");
             guard.get(session_id).cloned()
         }
         .ok_or_else(|| SafetyError::NoDescriptor(session_id.to_string()))?;
@@ -818,7 +821,8 @@ impl SafetyController {
                 SafetyActionKind::Terminate => {
                     let _ = leases.mark_desired_terminated(lease_id).await;
                 }
-                SafetyActionKind::Stop => { /* desired=stopped handled by reconciler for managed hosts */ }
+                SafetyActionKind::Stop => { /* desired=stopped handled by reconciler for managed hosts */
+                }
             }
         }
         Ok(())
@@ -991,7 +995,10 @@ mod tests {
 
     fn cap(s: &CapabilitySigner, c: CapabilityClaims) -> CostControlCapability {
         let signature = s.sign_claims(&c);
-        CostControlCapability { claims: c, signature }
+        CostControlCapability {
+            claims: c,
+            signature,
+        }
     }
 
     #[test]
@@ -1020,11 +1027,17 @@ mod tests {
 
         // Expired.
         let later = "2026-06-20T00:06:00.000Z";
-        assert!(matches!(s.verify(&good, "org-1", later), Err(SafetyError::Expired)));
+        assert!(matches!(
+            s.verify(&good, "org-1", later),
+            Err(SafetyError::Expired)
+        ));
 
         // TTL too long (forge a 10-min window with a valid signature).
         let long = cap(&s, claims("org-1", &["executor.stop"], issued, 600));
-        assert!(matches!(s.verify(&long, "org-1", now), Err(SafetyError::TtlTooLong)));
+        assert!(matches!(
+            s.verify(&long, "org-1", now),
+            Err(SafetyError::TtlTooLong)
+        ));
     }
 
     #[test]

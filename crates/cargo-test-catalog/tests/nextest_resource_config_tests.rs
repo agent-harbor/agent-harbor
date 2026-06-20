@@ -718,6 +718,84 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn run_test_suite_defaults_isolate_ah_daemon_paths() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&fake_repo).expect("create fake worktree");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run git init");
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stdout={} stderr={}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stdout),
+        String::from_utf8_lossy(&git_init.stderr)
+    );
+
+    let output = Command::new(root.join("scripts/run-test-suite.sh"))
+        .arg("env")
+        .current_dir(&fake_repo)
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env_remove("AH_TEST_TMPDIR")
+        .env_remove("AH_HOME")
+        .env_remove("AH_DAEMON_PID_FILE")
+        .env_remove("AH_DAEMON_CONTROL_SOCK")
+        .env_remove("AH_WEBUI_PID_FILE")
+        .env_remove("AH_SOCKET_DIR")
+        .output()
+        .expect("run test suite wrapper");
+    assert!(
+        output.status.success(),
+        "run-test-suite.sh env failed: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let ah_home = env_line(&stdout, "AH_HOME").expect("AH_HOME should be exported");
+    let pid_file =
+        env_line(&stdout, "AH_DAEMON_PID_FILE").expect("AH_DAEMON_PID_FILE should be exported");
+    let control_sock = env_line(&stdout, "AH_DAEMON_CONTROL_SOCK")
+        .expect("AH_DAEMON_CONTROL_SOCK should be exported");
+    let socket_dir = env_line(&stdout, "AH_SOCKET_DIR").expect("AH_SOCKET_DIR should be exported");
+
+    let temp_base_raw = temp_base.to_string_lossy();
+    assert!(
+        ah_home.starts_with(temp_base_raw.as_ref()),
+        "AH_HOME must live under the test temp base, got {ah_home}; stdout={stdout}"
+    );
+    assert_eq!(
+        pid_file,
+        format!("{ah_home}/server.pid"),
+        "default daemon PID file must follow isolated AH_HOME"
+    );
+    assert!(
+        control_sock.starts_with(temp_base_raw.as_ref())
+            && control_sock.ends_with("/agentharbor/daemon.sock"),
+        "default daemon control socket must not use the developer XDG_RUNTIME_DIR, got {control_sock}"
+    );
+    assert!(
+        socket_dir.starts_with(temp_base_raw.as_ref()) && socket_dir.ends_with("/sockets"),
+        "default task-manager socket dir must be isolated, got {socket_dir}"
+    );
+}
+
+#[cfg(unix)]
+fn env_line<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    stdout.lines().filter_map(|line| line.strip_prefix(&prefix)).next_back()
+}
+
 #[test]
 fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
     let root = workspace_root();
