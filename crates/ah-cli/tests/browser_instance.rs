@@ -891,6 +891,33 @@ fn e2e_browser_eval_returns_serialised_value() {
 }
 
 #[test]
+fn e2e_browser_eval_expression_allows_nested_arrow_callbacks() {
+    let env = TestEnv::new("e2e_browser_eval_expression_allows_nested_arrow_callbacks");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let page = data_url(r#"<!doctype html><title>Nested Arrow</title><body><h1>Quota</h1></body>"#);
+
+    let output = env.output(
+        "eval-nested-arrow-callback",
+        &[
+            "browser",
+            "eval",
+            "--profile",
+            "default",
+            "--url",
+            &page,
+            "--js",
+            r#"({ title: document.title, doubled: [1, 2, 3].map(value => value * 2) })"#,
+            "--json",
+        ],
+    );
+    env.assert_success("eval nested arrow callback", &output);
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["kind"], "json");
+    assert_eq!(envelope["result"]["value"]["title"], "Nested Arrow");
+    assert_eq!(envelope["result"]["value"]["doubled"], json!([2, 4, 6]));
+}
+
+#[test]
 fn e2e_browser_run_script_dom_selector_error_is_typed() {
     let env = TestEnv::new("e2e_browser_run_script_dom_selector_error_is_typed");
     env.create_profile("default", &["https://example.test".to_string()]);
