@@ -89,6 +89,7 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
             .env("ZELLIJ", "0")
             .env("ZELLIJ_SESSION_NAME", &session)
             .env("ZELLIJ_TEST_SOCKET_DIR", &socket_dir)
+            .env("ZELLIJ_CONFIG_FILE", zellij_config_file(&socket_dir))
             .stdout(Stdio::from(nvim_stdout))
             .stderr(Stdio::from(nvim_stderr)),
     )
@@ -464,6 +465,22 @@ fn start_zellij_fixture(socket_dir: &Path, session: &str, cwd: &Path) -> Result<
     Ok(())
 }
 
+/// Write (idempotently) a minimal zellij config under SOCKET_DIR that suppresses
+/// the startup-tips and release-notes panes, and return its path.
+///
+/// zellij 0.43+ opens an "About Zellij" / startup-tips plugin pane on new
+/// sessions by default; that extra pane breaks the fixture's layout probe and
+/// the mux dispatch result. Pointing every zellij invocation at this config via
+/// ZELLIJ_CONFIG_FILE keeps the session to the panes the test actually creates.
+fn zellij_config_file(socket_dir: &Path) -> PathBuf {
+    let path = socket_dir.join("ah-zellij-config.kdl");
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(socket_dir);
+        let _ = std::fs::write(&path, "show_startup_tips false\nshow_release_notes false\n");
+    }
+    path
+}
+
 fn zellij(socket_dir: &Path) -> Command {
     let mut command = Command::new("zellij");
     // Keep test zellij servers in their own socket namespace. Zellij itself
@@ -474,6 +491,7 @@ fn zellij(socket_dir: &Path) -> Command {
     command
         .env("ZELLIJ_SOCKET_DIR", socket_dir)
         .env("ZELLIJ_TEST_SOCKET_DIR", socket_dir)
+        .env("ZELLIJ_CONFIG_FILE", zellij_config_file(socket_dir))
         .env_remove("TMUX")
         .env_remove("TMUX_PANE");
     command
