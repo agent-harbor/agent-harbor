@@ -271,6 +271,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
                                           <div class="truncate text-sm font-medium">
                                             {result.title}
                                           </div>
+                                          {/* highlightMatch escapes snippets and emits only <mark> tags. */}
                                           <div
                                             class="mt-0.5 truncate text-xs text-muted"
                                             innerHTML={highlightMatch(
