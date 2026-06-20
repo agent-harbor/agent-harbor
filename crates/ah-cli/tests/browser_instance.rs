@@ -254,6 +254,45 @@ fn e2e_browser_instance_lifecycle() {
 }
 
 #[test]
+fn e2e_browser_instance_kill_all_json_reports_summary() {
+    let env = TestEnv::new("e2e_browser_instance_kill_all_json_reports_summary");
+
+    let empty = env.output(
+        "kill-all-json-empty",
+        &["browser", "instance", "kill", "--all", "--json"],
+    );
+    env.assert_success("kill all json empty", &empty);
+    let empty_report = env.parse_json_stdout(&empty);
+    assert_eq!(empty_report["killed"], json!([]));
+    assert_eq!(empty_report["missing"], json!([]));
+
+    env.create_profile("chatgpt-main", &["https://chatgpt.com".to_string()]);
+    let new = env.output(
+        "new-for-global-json-kill",
+        &[
+            "browser",
+            "instance",
+            "new",
+            "--profile",
+            "chatgpt-main",
+            "--idle-timeout",
+            "0",
+        ],
+    );
+    env.assert_success("new for global json kill", &new);
+    let instance_id = String::from_utf8(new.stdout).unwrap().trim().to_string();
+
+    let global = env.output(
+        "kill-all-global-json",
+        &["--json", "browser", "instance", "kill", "--all"],
+    );
+    env.assert_success("kill all global json", &global);
+    let global_report = env.parse_json_stdout(&global);
+    assert_eq!(global_report["killed"], json!([instance_id]));
+    assert_eq!(global_report["missing"], json!([]));
+}
+
+#[test]
 fn e2e_browser_concurrent_profile_lock_rejected() {
     let env = TestEnv::new("e2e_browser_concurrent_profile_lock_rejected");
     env.create_profile("chatgpt-main", &["https://chatgpt.com".to_string()]);

@@ -18,6 +18,7 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+      inherit (config.legacyPackages) appium seleniumWebdriverAtSpi;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -580,8 +581,10 @@
       # - at-spi2-core, at-spi2-atk — accessibility bus (desktop automation)
       # - rustdesk — remote desktop intervention (--allow-desktop-sharing)
       # - ffmpeg-full — video recording (session recording in desktop mode)
+      # - grim — Wayland screenshot capture (ah desktop screenshot/ocr)
       # - tesseract — OCR (ah desktop ocr)
       # - appium wrapper — automation server (desktop automation)
+      # - selenium-webdriver-at-spi — Linux AT-SPI WebDriver endpoint
       #
       # For lightweight installations, use agent-harbor-fs (FUSE only)
       # or agent-harbor-ai-tools (AI agents only).
@@ -598,7 +601,10 @@
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2
             pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
             pkgs.ffmpeg-full # Video recording / streaming
+            pkgs.grim # Wayland-native screenshots for desktop inspection/OCR
             pkgs.tesseract # OCR engine
+            appium # Appium 3 automation server
+            seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime
           ];
         in
         pkgs.runCommand "agent-harbor"
@@ -877,26 +883,26 @@
       # and drop the Nix RPATH, and install it directly as `codex` (argv0 is then
       # naturally `codex`). ripgrep + bubblewrap are provided by the package's
       # declared Depends on the target system rather than the wrapper's PATH prefix.
-      codex-portable =
-        pkgs.runCommand "codex-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
-          mkdir -p $out/bin
-          cp ${pkgs.codex}/bin/.codex-wrapped $out/bin/codex
-          chmod +w $out/bin/codex
-          patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
-          patchelf --remove-rpath $out/bin/codex || true
-          chmod -w $out/bin/codex
-        '';
+      codex-portable = pkgs.runCommand "codex-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
+        mkdir -p $out/bin
+        cp ${pkgs.codex}/bin/.codex-wrapped $out/bin/codex
+        chmod +w $out/bin/codex
+        patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
+        patchelf --remove-rpath $out/bin/codex || true
+        chmod -w $out/bin/codex
+      '';
 
       # Portable codex-acp binary (single ELF, no wrapper — just patchelf it).
       codex-acp-portable =
-        pkgs.runCommand "codex-acp-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
-          mkdir -p $out/bin
-          cp ${pkgs.codex-acp}/bin/codex-acp $out/bin/codex-acp
-          chmod +w $out/bin/codex-acp
-          patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
-          patchelf --remove-rpath $out/bin/codex-acp || true
-          chmod -w $out/bin/codex-acp
-        '';
+        pkgs.runCommand "codex-acp-portable" { nativeBuildInputs = [ pkgs.patchelf ]; }
+          ''
+            mkdir -p $out/bin
+            cp ${pkgs.codex-acp}/bin/codex-acp $out/bin/codex-acp
+            chmod +w $out/bin/codex-acp
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
+            patchelf --remove-rpath $out/bin/codex-acp || true
+            chmod -w $out/bin/codex-acp
+          '';
 
       # claude-code-acp portable package for lightweight Linux packaging.
       # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a

@@ -5,6 +5,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -454,6 +455,112 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
         let _ = session_host.kill();
     }
     let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime() {
+    let env = TestEnv::new("e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime");
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+
+    write_executable(
+        &fake_bin.join("pkg-config"),
+        "#!/bin/sh\n[ \"$1\" = \"--exists\" ] && [ \"$2\" = \"atspi-2\" ]\n",
+    );
+    write_executable(
+        &fake_bin.join("ffmpeg"),
+        "#!/bin/sh\nif [ \"$1\" = \"-hide_banner\" ] && [ \"$2\" = \"-formats\" ]; then printf ' D  x11grab        X11 screen capture\\n'; fi\n",
+    );
+    for name in [
+        "grim",
+        "node",
+        "rustdesk",
+        "selenium-webdriver-at-spi-run",
+        "sway",
+        "tesseract",
+        "wf-recorder",
+    ] {
+        write_executable(&fake_bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+
+    let listener =
+        TcpListener::bind("127.0.0.1:4723").expect("bind test WebDriver endpoint on 4723");
+    listener
+        .set_nonblocking(true)
+        .expect("make test WebDriver endpoint nonblocking");
+    let accept_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if listener.accept().is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args(["desktop", "doctor", "--json"])
+        .env("PATH", path)
+        .env("DISPLAY", ":99")
+        .output()
+        .expect("run desktop doctor");
+    env.log_output(
+        "desktop-doctor-packaged-runtime",
+        &["desktop", "doctor", "--json"],
+        &output,
+    );
+    env.assert_success("desktop doctor packaged runtime", &output);
+    accept_thread.join().expect("test WebDriver endpoint accept thread");
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "doctor output should be JSON ({err}); log={}\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    for feature in ["tree.read", "tree.write"] {
+        let entry = report["capabilities"]
+            .as_array()
+            .expect("capabilities array")
+            .iter()
+            .find(|entry| entry["feature"] == feature)
+            .unwrap_or_else(|| panic!("missing {feature} capability: {report}"));
+        assert_eq!(
+            entry["state"], "available",
+            "{feature} should be available when the packaged KDE AT-SPI runtime and endpoint are present: {entry}"
+        );
+        let requires = entry["requires"].as_array().expect("requires array");
+        assert!(
+            requires.iter().any(|requirement| requirement == "selenium-webdriver-at-spi"),
+            "{feature} should name the packaged Linux runtime: {entry}"
+        );
+        assert!(
+            !requires.iter().any(|requirement| requirement == "appium-linux-driver"),
+            "{feature} should not require a mutable Appium extension install: {entry}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, contents)
+        .unwrap_or_else(|err| panic!("write fake executable {} failed: {err}", path.display()));
+    let mut permissions = fs::metadata(path)
+        .unwrap_or_else(|err| panic!("metadata for {} failed: {err}", path.display()))
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .unwrap_or_else(|err| panic!("chmod fake executable {} failed: {err}", path.display()));
 }
 
 #[cfg(target_os = "linux")]

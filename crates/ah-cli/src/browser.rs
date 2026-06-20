@@ -109,12 +109,13 @@ pub enum BrowserCommands {
 }
 
 impl BrowserArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, global_json: bool) -> Result<()> {
         match self.command {
-            BrowserCommands::Instance(args) => args.run().await,
+            BrowserCommands::Instance(args) => args.run(global_json).await,
             BrowserCommands::Doctor(args) => {
+                let json = args.json || global_json;
                 let report = args.run_report().await?;
-                if args.json {
+                if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     print_doctor_report(&report);
@@ -124,11 +125,26 @@ impl BrowserArgs {
                 }
                 Ok(())
             }
-            BrowserCommands::RunScript(args) => args.run().await,
-            BrowserCommands::Screenshot(args) => args.run().await,
-            BrowserCommands::Dom(args) => args.run().await,
-            BrowserCommands::Eval(args) => args.run().await,
-            BrowserCommands::Network(args) => args.run().await,
+            BrowserCommands::RunScript(mut args) => {
+                args.json |= global_json;
+                args.run().await
+            }
+            BrowserCommands::Screenshot(mut args) => {
+                args.json |= global_json;
+                args.run().await
+            }
+            BrowserCommands::Dom(mut args) => {
+                args.json |= global_json;
+                args.run().await
+            }
+            BrowserCommands::Eval(mut args) => {
+                args.json |= global_json;
+                args.run().await
+            }
+            BrowserCommands::Network(mut args) => {
+                args.json |= global_json;
+                args.run().await
+            }
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::ElectronProbe => Ok(()),
             BrowserCommands::CanaryProbe { profile_root } => {
@@ -162,14 +178,23 @@ pub enum InstanceCommands {
 }
 
 impl InstanceArgs {
-    async fn run(self) -> Result<()> {
+    async fn run(self, global_json: bool) -> Result<()> {
         match self.command {
-            InstanceCommands::New(args) => args.run().await,
-            InstanceCommands::List(args) => args.run(),
-            InstanceCommands::Info(args) => args.run(),
+            InstanceCommands::New(mut args) => {
+                args.json |= global_json;
+                args.run().await
+            }
+            InstanceCommands::List(mut args) => {
+                args.json |= global_json;
+                args.run()
+            }
+            InstanceCommands::Info(mut args) => {
+                args.json |= global_json;
+                args.run()
+            }
             InstanceCommands::Attach(args) => args.run(),
             InstanceCommands::Shell(args) => args.run(),
-            InstanceCommands::Kill(args) => args.run(),
+            InstanceCommands::Kill(args) => args.run(global_json),
         }
     }
 }
@@ -698,7 +723,7 @@ impl ShellInstanceArgs {
 }
 
 impl KillInstanceArgs {
-    fn run(self) -> Result<()> {
+    fn run(self, json: bool) -> Result<()> {
         if (self.all && !self.targets.is_empty()) || (!self.all && self.targets.is_empty()) {
             bail!("pass at least one instance ID/name, or use --all");
         }
@@ -710,8 +735,30 @@ impl KillInstanceArgs {
             self.targets
         };
 
+        let mut killed = Vec::new();
+        let mut missing = Vec::new();
         for target in targets {
-            kill_one(&registry, &target)?;
+            match kill_one(&registry, &target)? {
+                Some(id) => killed.push(id),
+                None => {
+                    if !json {
+                        eprintln!(
+                            "Warning: browser instance not found or already reaped: {target}"
+                        );
+                    }
+                    missing.push(target);
+                }
+            }
+        }
+
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "killed": killed,
+                    "missing": missing,
+                }))?
+            );
         }
 
         Ok(())
@@ -2036,15 +2083,13 @@ fn spawn_instance_shell(entity: &Entity) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn kill_one(registry: &Registry, target: &str) -> Result<()> {
+fn kill_one(registry: &Registry, target: &str) -> Result<Option<String>> {
     let entity = match registry.get(target)? {
         Some(entity) => entity,
-        None => {
-            eprintln!("Warning: browser instance not found or already reaped: {target}");
-            return Ok(());
-        }
+        None => return Ok(None),
     };
 
+    let id = entity.id.clone();
     let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&entity.profile))
         .with_context(|| format!("resolving browser profile '{}'", entity.profile))?;
     let lock_path = profile_dir.join(PROFILE_LOCK_FILE);
@@ -2052,7 +2097,7 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
     let _ = registry.remove(&entity.id)?;
     terminate_process(entity.pid);
     remove_lock_if_matches(&lock_path, &entity.id);
-    Ok(())
+    Ok(Some(id))
 }
 
 fn terminate_process(pid: u32) {

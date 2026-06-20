@@ -101,33 +101,12 @@ fn ffmpeg_formats_contain_input(formats: &str, format: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn appium_has_linux_driver() -> bool {
-    let output = match Command::new("appium")
-        .args(["driver", "list", "--installed", "--json"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(_) => return false,
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    appium_driver_list_has_linux_driver(&stdout)
-}
-
-#[cfg(target_os = "linux")]
-fn appium_driver_list_has_linux_driver(json: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return false;
-    };
-    value.as_object().is_some_and(|drivers| drivers.contains_key("linux"))
-}
-
-#[cfg(target_os = "linux")]
 fn has_linux_desktop_webdriver_runtime() -> bool {
-    appium_has_linux_driver()
+    has_binary("selenium-webdriver-at-spi-run")
 }
 
 #[cfg(target_os = "linux")]
-fn appium_default_endpoint_reachable() -> bool {
+fn webdriver_default_endpoint_reachable() -> bool {
     let Ok(addr) = "127.0.0.1:4723".parse() else {
         return false;
     };
@@ -155,9 +134,8 @@ fn build_linux_report() -> CapabilityReport {
         .map(|s| s.success())
         .unwrap_or(false);
     let has_node = has_binary("node");
-    let has_appium = has_binary("appium");
     let has_linux_desktop_webdriver = has_linux_desktop_webdriver_runtime();
-    let appium_server_running = appium_default_endpoint_reachable();
+    let webdriver_server_running = webdriver_default_endpoint_reachable();
     let has_ffmpeg = has_binary("ffmpeg");
     let has_grim = has_binary("grim");
     let has_screenshot_capture =
@@ -175,19 +153,15 @@ fn build_linux_report() -> CapabilityReport {
         build_tree_entry(
             "tree.read",
             has_atspi,
-            has_appium,
             has_linux_desktop_webdriver,
-            appium_server_running,
-            has_node,
+            webdriver_server_running,
         ),
         // tree.write — same requirements as tree.read
         build_tree_entry(
             "tree.write",
             has_atspi,
-            has_appium,
             has_linux_desktop_webdriver,
-            appium_server_running,
-            has_node,
+            webdriver_server_running,
         ),
         // script — requires compositor + node
         build_entry(
@@ -241,19 +215,15 @@ fn build_linux_report() -> CapabilityReport {
 fn build_tree_entry(
     feature: &str,
     has_atspi: bool,
-    has_appium: bool,
-    has_appium_linux_driver: bool,
-    appium_server_running: bool,
-    has_node: bool,
+    has_linux_desktop_webdriver: bool,
+    webdriver_server_running: bool,
 ) -> CapabilityEntry {
     build_entry(
         feature,
         &[
             ("atspi-2", has_atspi),
-            ("appium", has_appium),
-            ("appium-linux-driver", has_appium_linux_driver),
-            ("appium-server", appium_server_running),
-            ("node", has_node),
+            ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
+            ("webdriver-server", webdriver_server_running),
         ],
     )
 }
@@ -361,41 +331,29 @@ mod tests {
     }
 
     #[test]
-    fn appium_driver_parser_requires_linux_driver_key() {
-        assert!(appium_driver_list_has_linux_driver(
-            r#"{"linux":{"pkgName":"selenium-webdriver-at-spi"}}"#
-        ));
-        assert!(
-            !appium_driver_list_has_linux_driver("{}"),
-            "an installed Appium binary without the Linux driver is not usable for tree commands"
-        );
-        assert!(!appium_driver_list_has_linux_driver("not json"));
-    }
-
-    #[test]
-    fn tree_dependencies_report_linux_atspi_runtime_name() {
-        let entry = build_tree_entry("tree.read", true, true, false, false, true);
+    fn tree_dependencies_report_kde_atspi_runtime_name() {
+        let entry = build_tree_entry("tree.read", true, false, false);
 
         assert_eq!(entry.state, CapabilityState::Unavailable);
         assert_eq!(
             entry.details.as_deref(),
-            Some("Missing: appium-linux-driver, appium-server")
+            Some("Missing: selenium-webdriver-at-spi, webdriver-server")
         );
         assert!(
-            !entry.requires.iter().any(|dep| dep == "selenium-webdriver-at-spi"),
-            "doctor output should not treat the standalone AT-SPI runner as an Appium driver"
+            !entry.requires.iter().any(|dep| dep == "appium-linux-driver"),
+            "Linux tree automation uses the pinned KDE AT-SPI WebDriver runtime, not a mutable Appium extension install"
         );
     }
 
     #[test]
-    fn tree_dependencies_require_appium_linux_driver_even_when_server_runs() {
-        let entry = build_tree_entry("tree.read", true, true, false, true, true);
+    fn tree_dependencies_require_running_webdriver_server_even_when_runtime_exists() {
+        let entry = build_tree_entry("tree.read", true, true, false);
 
         assert_eq!(entry.state, CapabilityState::Unavailable);
         assert_eq!(
             entry.details.as_deref(),
-            Some("Missing: appium-linux-driver"),
-            "a reachable Appium server is not enough unless the linux automation driver is installed"
+            Some("Missing: webdriver-server"),
+            "the packaged runtime is not enough unless a WebDriver-compatible endpoint is running"
         );
     }
 
