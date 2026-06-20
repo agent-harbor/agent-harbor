@@ -1983,10 +1983,7 @@ fn acquire_profile_lock(
 }
 
 fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
-    let tmp_path = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name().and_then(|name| name.to_str()).unwrap_or(PROFILE_LOCK_FILE)
-    ));
+    let tmp_path = profile_lock_tmp_path(path, lock);
     let body = serde_json::to_vec_pretty(lock)?;
     let mut file =
         fs::File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
@@ -1994,8 +1991,36 @@ fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
         .with_context(|| format!("writing {}", tmp_path.display()))?;
     file.sync_all().with_context(|| format!("syncing {}", tmp_path.display()))?;
     drop(file);
-    fs::rename(&tmp_path, path).with_context(|| format!("renaming {}", path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "renaming {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
     Ok(())
+}
+
+fn profile_lock_tmp_path(path: &Path, lock: &BrowserProfileLock) -> PathBuf {
+    let lock_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(PROFILE_LOCK_FILE);
+    let instance_id = lock
+        .instance_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    path.with_file_name(format!(".{lock_name}.{}.{}.tmp", lock.pid, instance_id))
 }
 
 fn read_profile_lock(path: &Path) -> Result<BrowserProfileLock> {

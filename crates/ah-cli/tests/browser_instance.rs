@@ -363,6 +363,82 @@ fn e2e_browser_concurrent_profile_lock_rejected() {
 }
 
 #[test]
+fn e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock() {
+    let env = TestEnv::new("e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock");
+    env.create_profile("chatgpt-main", &["https://chatgpt.com".to_string()]);
+
+    let mut eval = env.command();
+    eval.args([
+        "browser",
+        "eval",
+        "--json",
+        "--new",
+        "--profile",
+        "chatgpt-main",
+        "--url",
+        "about:blank",
+        "--js",
+        "1 + 1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut network = env.command();
+    network
+        .args([
+            "browser",
+            "network",
+            "--json",
+            "--new",
+            "--profile",
+            "chatgpt-main",
+            "--url",
+            "about:blank",
+            "--duration",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let eval_child = eval.spawn().expect("spawn eval");
+    let network_child = network.spawn().expect("spawn network");
+    let eval_output = eval_child.wait_with_output().expect("wait eval");
+    let network_output = network_child.wait_with_output().expect("wait network");
+
+    env.log_output(
+        "concurrent-eval",
+        &["browser", "eval", "--new", "--profile", "chatgpt-main"],
+        &eval_output,
+    );
+    env.log_output(
+        "concurrent-network",
+        &["browser", "network", "--new", "--profile", "chatgpt-main"],
+        &network_output,
+    );
+
+    for output in [&eval_output, &network_output] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("updating profile lock")
+                && !stderr.contains(".ah-browser.lock")
+                && !stderr.contains("No such file or directory"),
+            "concurrent browser commands must not corrupt profile lock files; stderr={stderr}"
+        );
+        assert!(
+            output.status.success() || output.status.code() == Some(75),
+            "concurrent browser command should either run or report tempfail; status={:?}, stderr={stderr}",
+            output.status.code()
+        );
+    }
+
+    let kill = env.output(
+        "kill-all-after-concurrent-new-commands",
+        &["browser", "instance", "kill", "--all"],
+    );
+    env.assert_success("kill all", &kill);
+}
+
+#[test]
 #[cfg(unix)]
 fn e2e_browser_instance_start_shell_env_var() {
     use std::os::unix::fs::PermissionsExt;
