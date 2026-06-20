@@ -3154,14 +3154,33 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
 /// `\\?\C:\Users\u\code`        → `Users\u\code`
 /// `/home/u/proj`               → `home/u/proj`
 fn drive_relative_components(path: &Path) -> PathBuf {
-    use std::path::Component;
+    // Normalize manually rather than via `Path::components()`: on a POSIX host
+    // the standard parser treats a Windows-shaped path such as
+    // `D:\ah\dev\agent-harbor` as a single opaque `Normal` component (it does
+    // not recognise `\` as a separator nor `D:` as a drive `Prefix`), so it
+    // cannot strip the drive. Since this path math runs on Linux/macOS to lay
+    // out branch exec paths for Windows workspaces (and vice versa), split on
+    // BOTH separators and drop a verbatim (`\\?\`) prefix, a leading
+    // drive-letter (`X:`) component, and root / `.` / `..` segments — host
+    // independently. Re-pushing the kept segments yields the platform's own
+    // separator (forward slash on POSIX, backslash on Windows).
+    let raw = path.to_string_lossy();
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(_) | Component::RootDir => {}
-            Component::Normal(s) => out.push(s),
-            Component::CurDir | Component::ParentDir => {}
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
         }
+        // Drop a leading drive-letter component (`C:`, `D:`, …); it can only
+        // appear as the first segment, so only strip it while `out` is empty.
+        if out.as_os_str().is_empty()
+            && seg.len() == 2
+            && seg.as_bytes()[1] == b':'
+            && seg.as_bytes()[0].is_ascii_alphabetic()
+        {
+            continue;
+        }
+        out.push(seg);
     }
     out
 }

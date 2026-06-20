@@ -2397,6 +2397,11 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(logs.clone())
             .without_time()
+            // Disable ANSI styling: otherwise the captured buffer interleaves
+            // escape codes (`\x1b[3mprompt_present\x1b[0m\x1b[2m=\x1b[0mtrue`)
+            // and the literal `prompt_present=true` substring check never
+            // matches the formatted field.
+            .with_ansi(false)
             .finish();
         let _subscriber_guard = tracing::subscriber::set_default(subscriber);
 
