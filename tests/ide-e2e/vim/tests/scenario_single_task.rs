@@ -150,15 +150,18 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     -- Driven pass: the Rust loop has settled the daemon and passed its event
     -- count; converge the panel up to it. If late sub-agent fan-out advanced
     -- the daemon again, the Rust loop re-settles and re-drives with a higher
-    -- target.
-    if idle and count >= expected_count and diff_count == last_diff_count then
+    -- target. The daemon count is already final here, so the panel reaching it
+    -- (count >= expected_count) with a stable diff IS convergence — do NOT also
+    -- require the async sweep to be idle: under heavy host load the panel
+    -- refreshes continuously (progress.refreshing never clears between the
+    -- 200ms ticks), so an idle gate would never trip and the wait would time
+    -- out even though the panel already holds the settled count.
+    if count >= expected_count and diff_count == last_diff_count then
       stable = stable + 1
     else
       stable = 0
     end
-    if idle then
-      last_diff_count = diff_count
-    end
+    last_diff_count = diff_count
     return stable >= 2
   end
   -- Discovery pass: settle on the panel's own plateau so the Rust loop can
