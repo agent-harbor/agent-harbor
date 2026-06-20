@@ -62,6 +62,13 @@ pub enum WorkspaceMountMode {
     InPlaceReadWrite,
 }
 
+/// Host interface used for devcontainer port publishing.
+///
+/// The in-container access point can bind broadly inside the container, but
+/// host-side publication must stay loopback-only unless a future API adds an
+/// explicit remote exposure mode with authentication.
+const LOCALHOST_BIND_IP: &str = "127.0.0.1";
+
 /// Output captured from a command executed inside the devcontainer.
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
@@ -592,7 +599,7 @@ impl DevcontainerManager {
 
         // Always publish the REST access point port.
         published_ports.push(PortMap {
-            host_ip: None,
+            host_ip: Some(LOCALHOST_BIND_IP.to_string()),
             host: self.access_point_port,
             container: DEFAULT_ACCESS_POINT_PORT,
             protocol: "tcp".to_string(),
@@ -605,7 +612,7 @@ impl DevcontainerManager {
                 continue;
             }
             published_ports.push(PortMap {
-                host_ip: None,
+                host_ip: Some(LOCALHOST_BIND_IP.to_string()),
                 host: port,
                 container: port,
                 protocol: "tcp".to_string(),
@@ -1115,5 +1122,38 @@ mod tests {
             .expect("read-only source mounts are portable");
         validate_workspace_mount_mode_for_os(WorkspaceMountMode::ReadOnlySource, "windows")
             .expect("read-only source mounts are portable");
+    }
+
+    #[test]
+    fn devcontainer_published_ports_bind_to_loopback_only() {
+        let config = DevcontainerConfig::from_json(
+            r#"{ "image": "alpine:latest", "forwardPorts": [8080] }"#,
+        )
+        .expect("config should parse");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/workspace"),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct");
+
+        let container_config =
+            manager.to_container_config().expect("container config should be generated");
+        let ports = &container_config.network.published_ports;
+
+        assert_eq!(
+            ports.len(),
+            2,
+            "REST access point plus requested forwardPort"
+        );
+        for port in ports {
+            assert_eq!(
+                port.host_ip.as_deref(),
+                Some("127.0.0.1"),
+                "published port {}->{} must not listen on all host interfaces",
+                port.host,
+                port.container
+            );
+        }
     }
 }
