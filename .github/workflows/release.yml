@@ -861,15 +861,12 @@ jobs:
             exit 1
           fi
 
-          # Export the keychain password too: on the headless CI runner the
-          # unlock done here does not persist into the later signing step, so
-          # that step must re-unlock the keychain before codesign can use the
-          # identity. ($GITHUB_ENV is job-scoped; the password is a per-run
-          # random value, not a long-lived secret.)
+          # The app is signed with rcodesign --pem-source (keychain-free), so the
+          # keychain identity below is not used for signing on the headless
+          # runner; we still surface the path/identity for any diagnostics.
           {
             echo "MACOS_KEYCHAIN_PATH=$KEYCHAIN_PATH"
             echo "MACOS_SIGNING_IDENTITY=$SIGNING_IDENTITY"
-            echo "MACOS_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD"
           } >> "$GITHUB_ENV"
 
           echo "PEM certificate extracted to $CERT_DIR/"
@@ -1051,42 +1048,29 @@ jobs:
           }
 
           EXTENSION_BUNDLE="$(find_extension_bundle "$APP")"
+          # Bundle-relative path to the .appex for rcodesign's scoped settings,
+          # e.g. "Contents/Extensions/AgentFSKitExtension.appex".
+          EXTENSION_REL="${EXTENSION_BUNDLE#"$APP"/}"
 
-          # Re-establish keychain access in this step. The signing keychain was
-          # created and unlocked in "Prepare Code Signing Certificate", but on the
-          # headless macOS runner that unlock does not carry across steps, so
-          # codesign (used here for the FSKit ExtensionKit .appex — rcodesign
-          # cannot sign that bundle type) otherwise fails with "no identity
-          # found" even though the identity is present. Re-unlock, ensure the
-          # keychain is in the search list, and re-authorize codesign to use the
-          # private key without an interactive prompt.
-          if [[ -n "${MACOS_KEYCHAIN_PASSWORD:-}" ]]; then
-            /usr/bin/security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$MACOS_KEYCHAIN_PATH"
-            /usr/bin/security set-keychain-settings -lut 21600 "$MACOS_KEYCHAIN_PATH"
-            EXISTING_KEYCHAINS=$(
-              /usr/bin/security list-keychains -d user \
-                | /usr/bin/sed 's/^[[:space:]]*"//; s/"$//'
-            )
-            /usr/bin/security list-keychains -d user -s "$MACOS_KEYCHAIN_PATH" $EXISTING_KEYCHAINS
-            /usr/bin/security set-key-partition-list \
-                -S apple-tool:,apple:,codesign: \
-                -s -k "$MACOS_KEYCHAIN_PASSWORD" "$MACOS_KEYCHAIN_PATH" >/dev/null 2>&1 || true
-          fi
-
-          echo "🔐 Signing extension bundle..."
-          /usr/bin/codesign --force \
-              --sign "$MACOS_SIGNING_IDENTITY" \
-              --keychain "$MACOS_KEYCHAIN_PATH" \
-              --timestamp \
-              --options runtime \
-              --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
-              "$EXTENSION_BUNDLE"
-
-          echo "🔐 Signing app bundle..."
+          # Sign the whole app with rcodesign (keychain-free, --pem-source). The
+          # FSKit ExtensionKit .appex needs its OWN entitlements, applied via a
+          # scoped --entitlements-xml-file keyed on the bundle-relative path;
+          # rcodesign signs nested bundles inside-out automatically (TN2206), so a
+          # single invocation signs the extension then the app.
+          #
+          # We deliberately do NOT use Apple `codesign` + a temporary keychain
+          # here: the agent-harbor macOS runner is headless (no Aqua login
+          # session), so a code-signing identity imported into a keychain in an
+          # earlier step is not accessible to `codesign` in this step's separate
+          # process ("no identity found"), even though `security find-identity`
+          # sees it. rcodesign reads the PEM directly and is unaffected. (Verified
+          # on the runner that rcodesign 0.29 signs the ExtensionKit .appex.)
+          echo "🔐 Signing app bundle (inside-out, rcodesign)..."
           nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
+              --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
               "$APP"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
