@@ -20,6 +20,9 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+// session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
+// UnixStream), so it is Unix-only. Nothing references it on Windows.
+#[cfg(unix)]
 pub mod session_moments;
 pub mod snapshot_association;
 pub mod snapshot_payload;
