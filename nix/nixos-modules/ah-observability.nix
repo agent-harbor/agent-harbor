@@ -57,6 +57,12 @@
 
 let
   cfg = config.services.agent-harbor.observability;
+  grafanaGeneratedSecretKeyFile = "/var/lib/grafana/agent-harbor-secret-key";
+  grafanaSecretKeyFile =
+    if cfg.grafana.secretKeyFile != null then
+      cfg.grafana.secretKeyFile
+    else
+      grafanaGeneratedSecretKeyFile;
 
   # Grafana dashboard JSON files
   # Dashboard: Access Point Overview
@@ -953,6 +959,21 @@ in
         '';
       };
 
+      secretKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/secrets/grafana-secret-key";
+        description = ''
+          Path to a file containing Grafana's security.secret_key.
+
+          Grafana uses this key to encrypt secrets in its database. When this
+          option is unset, the module generates a persistent local key at
+          ${grafanaGeneratedSecretKeyFile} during Grafana startup and references
+          it through Grafana's file provider. For production deployments, set
+          this to a secret-managed runtime path such as a sops-nix secret.
+        '';
+      };
+
       dashboards = {
         accessPoint = lib.mkOption {
           type = lib.types.bool;
@@ -1452,6 +1473,7 @@ in
 
         security = {
           admin_user = cfg.grafana.adminUser;
+          secret_key = "$__file{${grafanaSecretKeyFile}}";
           admin_password = lib.mkIf (
             cfg.grafana.adminPasswordFile != null
           ) "$__file{${cfg.grafana.adminPasswordFile}}";
@@ -1499,6 +1521,20 @@ in
         ];
       };
     };
+
+    systemd.services.grafana.preStart =
+      lib.mkIf (cfg.grafana.enable && cfg.grafana.secretKeyFile == null)
+        (
+          lib.mkBefore ''
+            secret_key_file=${lib.escapeShellArg grafanaGeneratedSecretKeyFile}
+            if [ ! -s "$secret_key_file" ]; then
+              umask 077
+              ${pkgs.coreutils}/bin/head -c 48 /dev/urandom | ${pkgs.coreutils}/bin/base64 > "$secret_key_file"
+              ${pkgs.coreutils}/bin/chown grafana:grafana "$secret_key_file"
+              ${pkgs.coreutils}/bin/chmod 0600 "$secret_key_file"
+            fi
+          ''
+        );
 
     # Create dashboard files in Grafana's dashboard directory
     systemd.tmpfiles.rules = lib.mkIf cfg.grafana.enable (
@@ -1597,7 +1633,7 @@ in
         Type = "simple";
         User = "tempo";
         Group = "tempo";
-        ExecStart = "${pkgs.grafana-tempo}/bin/tempo -config.file=${tempoConfig}";
+        ExecStart = "${pkgs.tempo}/bin/tempo -config.file=${tempoConfig}";
         Restart = "always";
         RestartSec = 5;
 

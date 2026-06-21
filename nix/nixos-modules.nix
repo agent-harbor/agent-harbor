@@ -8,6 +8,7 @@
 # - nixosModules.default: Same as agent-harbor (convenience alias)
 # - darwinModules.agent-harbor: nix-darwin service module for Agent Harbor
 # - checks.ah-access-point-test: NixOS VM test for the access point service
+# - checks.ah-observability-test: NixOS VM test for observability services
 
 { inputs, ... }:
 {
@@ -79,8 +80,13 @@
           ah-m5-failover-check = self'.packages.ah-m5-failover-check or null;
         };
 
-        # ah-autoscaler-test and ah-observability-test are not yet implemented
-        # TODO: Create test files when the modules are ready for testing
+        # Test the observability stack module
+        ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
+          inherit pkgs system;
+        };
+
+        # ah-autoscaler-test is not yet implemented
+        # TODO: Create test file when the module is ready for testing
       };
     };
 }
