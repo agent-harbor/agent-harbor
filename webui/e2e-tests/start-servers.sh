@@ -53,14 +53,41 @@ cd webui/e2e-tests
 echo "Started mock REST API server (PID: $MOCK_API_PID)"
 echo "DEBUG: Mock log file exists=$(test -f "$TEST_RUN_DIR/mock-api-server.log" && echo yes || echo no)"
 
-# Wait for mock API server to be ready
+# Wait for mock API server to be ready.
+#
+# Probe a Mock Control endpoint (/__mock__/requests), NOT /api/v1/sessions: a
+# real `ah` server left running by another worktree/session can occupy port
+# 3001 and answers /api/v1/sessions, which would fool the readiness check into
+# proceeding against the wrong server — every /__mock__/* call then 404s and
+# hundreds of tests fail misleadingly. /__mock__/* only exists on our mock.
+MOCK_READY=""
 for i in {1..10}; do
-  if curl -s http://localhost:3001/api/v1/sessions >/dev/null 2>&1; then
+  # If the mock process we launched has already exited (e.g. it failed to bind
+  # because the port is in use), stop immediately rather than probing a foreign
+  # server that happens to answer.
+  if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
+    break
+  fi
+  if curl -s -o /dev/null -w "%{http_code}" http://localhost:3001/__mock__/requests 2>/dev/null | grep -qE "200|405"; then
+    MOCK_READY=1
     echo "Mock REST API server ready!"
     break
   fi
   sleep 1
 done
+if [ -z "$MOCK_READY" ]; then
+  echo "ERROR: mock server did not become ready on 127.0.0.1:3001." >&2
+  if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
+    echo "ERROR: the mock_server process exited — port 3001 is likely held by another" >&2
+    echo "       process (e.g. a stray 'ah server' from another worktree). Free it and retry:" >&2
+    echo "         lsof -i :3001" >&2
+  else
+    echo "ERROR: a server is answering on 3001 but it is not our mock (no /__mock__ API)." >&2
+  fi
+  echo "--- mock-api-server.log ---" >&2
+  tail -20 "$TEST_RUN_DIR/mock-api-server.log" >&2 2>/dev/null || true
+  exit 1
+fi
 
 # Start SSR sidecar (port 3002) with quiet mode
 # Note: `yarn dev` handles building automatically, no need for separate build step
