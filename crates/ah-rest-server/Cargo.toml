@@ -62,6 +62,14 @@ ah-logging = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
+# Platform commercial API foundation (M0b/M0d).  Lives in the `platform/`
+# git submodule, which is its own Cargo workspace; referenced here by a
+# cross-workspace `path` dependency (Cargo treats it as a non-member
+# package).  Provides the authoritative platform schema runner
+# (`schema::run_migrations`) and the hosted-mode forced-RLS / four-role boot
+# assertion (`security::ensure_hosted_db_safe`) that the real hosted server
+# runs on startup so the M0b foundation is no longer runtime-dead.
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }

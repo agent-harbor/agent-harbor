@@ -108,6 +108,18 @@ impl Server {
     /// Construct a server from an already-built app state (used for custom dependencies)
     pub async fn with_state(config: ServerConfig, mut state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
+        // M0d — wire the M0b RLS foundation into the REAL hosted-server
+        // startup.  On a hosted (multi-tenant) PostgreSQL deployment this
+        // applies the authoritative platform schema + forced-RLS / four-role
+        // layer and then runs the boot assertion, FAILING CLOSED (refusing to
+        // construct a serving `Server`) if tenant isolation is not actually
+        // enforced.  This is the first production caller of
+        // `ah_platform_api::schema::run_migrations` +
+        // `security::ensure_hosted_db_safe`; before M0d those were exercised
+        // only by tests.  Local single-user / SQLite deployments are skipped
+        // (RLS is a PostgreSQL-only mechanism), so this never runs on the OSS
+        // single-node path.
+        ensure_hosted_db_foundation(&config, &state).await?;
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
         // inject one now so outbound replies on the platform bot path
@@ -1875,6 +1887,86 @@ fn shutdown_scheduled_tasks_runner_from_state(state: &AppState) {
         // returns Err; that's a successful no-op for our purposes.
         let _ = tx.send(());
     }
+}
+
+/// Apply the M0b platform schema + forced-RLS foundation and run the hosted
+/// boot assertion on the real hosted-server startup path.
+///
+/// This is the production wiring for milestone M0d's "Wire the M0b foundation
+/// into the REAL hosted-server startup" deliverable.  Called from
+/// [`Server::with_state`] (and therefore from [`Server::new`]) on every server
+/// boot.  It is a no-op unless the deployment is BOTH multi-tenant (hosted) AND
+/// backed by PostgreSQL:
+///
+///   * Single-user / SQLite (the OSS local-node path) returns `Ok(())`
+///     immediately — Row-Level Security is a PostgreSQL-only mechanism and the
+///     local node serves a single tenant, so the hosted boot assertion does not
+///     apply.
+///
+/// On a hosted PostgreSQL deployment it:
+///
+///   1. runs [`ah_platform_api::schema::run_migrations`] against the server's
+///      live pool, which on PostgreSQL applies the authoritative platform table
+///      set AND the forced-RLS / four-role / org-context layer; then
+///   2. runs [`ah_platform_api::security::ensure_hosted_db_safe`], which
+///      inspects the live catalog and returns
+///      [`ah_platform_api::security::HostedBootError::Unsafe`] if any tenant
+///      table lacks ENABLE+FORCE RLS / a policy, if the request/worker role owns
+///      a tenant table or holds superuser/BYPASSRLS, etc.
+///
+/// Step 2's failure is propagated as a [`ServerError`], so the server REFUSES to
+/// finish constructing (and therefore never binds/serves) when tenant isolation
+/// is not genuinely enforced — the hosted server fails closed.
+async fn ensure_hosted_db_foundation(
+    config: &ServerConfig,
+    state: &AppState,
+) -> ServerResult<()> {
+    // Only the hosted multi-tenant plane requires the RLS foundation.  The
+    // local single-user node serves tenant zero and runs on SQLite, where RLS
+    // does not exist.
+    if config.deployment_mode != crate::config::DeploymentMode::MultiTenant {
+        return Ok(());
+    }
+
+    let pool = state.db.pool();
+
+    // RLS is PostgreSQL-only.  A multi-tenant deployment can still be wired
+    // against SQLite in tests / dev fixtures (e.g. the hosted-readiness mock
+    // server); for those we skip the migration + assertion rather than failing,
+    // because there is no RLS mechanism to assert against.  Production hosted
+    // cells run on PostgreSQL, where the assertion below actually fires.
+    let is_postgres = ah_platform_api::schema::pool_is_postgres(pool).await.map_err(|err| {
+        ServerError::Internal(format!(
+            "hosted boot: failed to probe database backend for the RLS foundation: {err}"
+        ))
+    })?;
+    if !is_postgres {
+        return Ok(());
+    }
+
+    info!(
+        "hosted boot: applying authoritative platform schema + forced-RLS foundation \
+         and running the hosted DB safety assertion"
+    );
+
+    // 1. Apply the single authoritative platform schema (tables + RLS layer).
+    ah_platform_api::schema::run_migrations(pool).await.map_err(|err| {
+        ServerError::Internal(format!(
+            "hosted boot: applying the authoritative platform schema failed: {err}"
+        ))
+    })?;
+
+    // 2. Refuse to serve unless forced RLS / the four-role model / org-context
+    //    are actually in place.  Fail closed otherwise.
+    ah_platform_api::security::ensure_hosted_db_safe(pool).await.map_err(|err| {
+        ServerError::Internal(format!(
+            "hosted boot: the database is UNSAFE to serve a multi-tenant deployment \
+             (tenant isolation is not enforced); refusing to start: {err}"
+        ))
+    })?;
+
+    info!("hosted boot: forced-RLS foundation verified — the database is safe to serve");
+    Ok(())
 }
 
 fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {

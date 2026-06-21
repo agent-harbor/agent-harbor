@@ -1160,7 +1160,10 @@ mod integration_tests {
         )
         .await;
 
-        // Verify users table
+        // Verify users table. M0d reconciliation: the single-column oauth
+        // fields (oauth_provider/oauth_provider_id) were removed — linked
+        // external identities now live in the authoritative platform-api
+        // schema's dedicated `user_identities` table, not as columns here.
         verify_table_columns(
             pool,
             "users",
@@ -1171,8 +1174,6 @@ mod integration_tests {
                 "password_hash",
                 "name",
                 "avatar_url",
-                "oauth_provider",
-                "oauth_provider_id",
                 "created_at",
                 "updated_at",
             ],
@@ -1196,131 +1197,45 @@ mod integration_tests {
         verify_index_exists(pool, "refresh_tokens", "idx_refresh_tokens_user_id").await;
         verify_index_exists(pool, "refresh_tokens", "idx_refresh_tokens_expires_at").await;
 
-        // Verify org_members table
-        verify_table_columns(
-            pool,
+        // M0d reconciliation: the commercial platform tables (org_members,
+        // invitations, subscriptions, payment_methods, invoices,
+        // managed_executors, executor_usage_records) are NO LONGER created by
+        // the ah-local-db platform migration. They are owned exclusively by the
+        // authoritative, RLS-bearing platform-api schema
+        // (platform/crates/ah-platform-api/src/schema/), so there is no second
+        // RLS-free definition of the same tenant tables in this store. This
+        // block proves the duplicate has been retired here: none of the
+        // commercial tables exist after the ah-local-db migrations run.
+        async fn assert_table_absent(pool: &sqlx::AnyPool, table: &str) {
+            use sqlx::Row;
+            let row = sqlx::query(
+                "SELECT count(*) AS c FROM sqlite_master WHERE type='table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let c: i64 = row.get("c");
+            assert_eq!(
+                c, 0,
+                "commercial table '{}' must NOT be created by ah-local-db (it is owned by the authoritative platform-api schema)",
+                table
+            );
+        }
+        for table in [
             "org_members",
-            &["id", "org_id", "user_id", "role", "invited_by", "joined_at"],
-        )
-        .await;
-
-        // Verify invitations table
-        verify_table_columns(
-            pool,
             "invitations",
-            &[
-                "id",
-                "org_id",
-                "email",
-                "role",
-                "token",
-                "invited_by",
-                "expires_at",
-                "accepted_at",
-                "created_at",
-            ],
-        )
-        .await;
-
-        // Verify subscriptions table
-        verify_table_columns(
-            pool,
             "subscriptions",
-            &[
-                "id",
-                "org_id",
-                "stripe_subscription_id",
-                "stripe_price_id",
-                "plan",
-                "status",
-                "current_period_start",
-                "current_period_end",
-                "cancel_at_period_end",
-                "created_at",
-                "updated_at",
-            ],
-        )
-        .await;
-
-        // Verify payment_methods table
-        verify_table_columns(
-            pool,
             "payment_methods",
-            &[
-                "id",
-                "org_id",
-                "stripe_payment_method_id",
-                "card_brand",
-                "card_last4",
-                "card_exp_month",
-                "card_exp_year",
-                "is_default",
-                "created_at",
-            ],
-        )
-        .await;
-
-        // Verify invoices table
-        verify_table_columns(
-            pool,
             "invoices",
-            &[
-                "id",
-                "org_id",
-                "stripe_invoice_id",
-                "number",
-                "amount_due",
-                "amount_paid",
-                "currency",
-                "status",
-                "period_start",
-                "period_end",
-                "pdf_url",
-                "created_at",
-            ],
-        )
-        .await;
-
-        // Verify managed_executors table
-        verify_table_columns(
-            pool,
             "managed_executors",
-            &[
-                "id",
-                "org_id",
-                "machine_class",
-                "os",
-                "region",
-                "name",
-                "status",
-                "provisioned_at",
-                "terminated_at",
-                "hourly_rate_cents",
-                "created_at",
-                "updated_at",
-            ],
-        )
-        .await;
-
-        // Verify executor_usage_records table
-        verify_table_columns(
-            pool,
             "executor_usage_records",
-            &[
-                "id",
-                "org_id",
-                "executor_id",
-                "period_start",
-                "period_end",
-                "duration_seconds",
-                "reported_to_stripe",
-                "stripe_usage_record_id",
-                "created_at",
-            ],
-        )
-        .await;
+        ] {
+            assert_table_absent(pool, table).await;
+        }
 
-        // Verify we can insert into the new tables (smoke test)
+        // The retained foundation tables (users, refresh_tokens) still accept
+        // inserts.
         sqlx::query("INSERT INTO users (id, email) VALUES ('usr-001', 'test@example.com')")
             .execute(pool)
             .await
@@ -1333,59 +1248,6 @@ mod integration_tests {
         .await
         .unwrap();
 
-        // Use the default tenant for org_id
-        sqlx::query(
-            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ('om-001', '00000000-0000-0000-0000-000000000000', 'usr-001', 'owner')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO invitations (id, org_id, email, token, expires_at) VALUES ('inv-001', '00000000-0000-0000-0000-000000000000', 'invite@example.com', 'tok-abc', '2026-12-31T00:00:00Z')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO subscriptions (id, org_id, plan, status) VALUES ('sub-001', '00000000-0000-0000-0000-000000000000', 'pro', 'active')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO payment_methods (id, org_id) VALUES ('pm-001', '00000000-0000-0000-0000-000000000000')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO invoices (id, org_id) VALUES ('inv-bill-001', '00000000-0000-0000-0000-000000000000')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO managed_executors (id, org_id) VALUES ('exec-001', '00000000-0000-0000-0000-000000000000')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO executor_usage_records (org_id, executor_id, period_start) VALUES ('00000000-0000-0000-0000-000000000000', 'exec-001', '2026-01-01T00:00:00Z')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-
-        // Verify cascade delete works (delete tenant should cascade)
-        // We won't actually delete the default tenant since other tests depend on it,
-        // but we can verify the foreign key relationship by checking that the insert succeeded.
         let user_count: (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM users").fetch_one(pool).await.unwrap();
         assert_eq!(user_count.0, 1);
@@ -1395,12 +1257,6 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(refresh_token_count.0, 1);
-
-        let member_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM org_members")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        assert_eq!(member_count.0, 1);
     }
 
     /// Test: Migration adds the starting_points table correctly.

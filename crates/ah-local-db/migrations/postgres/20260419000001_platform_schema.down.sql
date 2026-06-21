@@ -1,12 +1,9 @@
--- M0: Revert platform schema (PostgreSQL).
+-- M0: Revert platform foundation tables (PostgreSQL).
+--
+-- The commercial platform tables (org_members, subscriptions, …) are no longer
+-- created by this migration — they are owned by the authoritative platform-api
+-- schema — so they are not dropped here either.
 
-DROP TABLE IF EXISTS executor_usage_records;
-DROP TABLE IF EXISTS managed_executors;
-DROP TABLE IF EXISTS invoices;
-DROP TABLE IF EXISTS payment_methods;
-DROP TABLE IF EXISTS subscriptions;
-DROP TABLE IF EXISTS invitations;
-DROP TABLE IF EXISTS org_members;
 DROP TABLE IF EXISTS users;
 
 DROP INDEX IF EXISTS idx_tenants_stripe_customer_id;

@@ -863,6 +863,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-auth"
+version = "0.0.1"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chrono",
+ "jsonwebtoken 9.3.1",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-authenticator"
 version = "0.2.0"
 dependencies = [
@@ -936,7 +950,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
- "jsonwebtoken",
+ "jsonwebtoken 10.4.0",
  "lettre",
  "mail-parser",
  "mailparse",
@@ -1864,7 +1878,7 @@ dependencies = [
  "async-trait",
  "futures",
  "futures-core",
- "jsonwebtoken",
+ "jsonwebtoken 10.4.0",
  "notify",
  "pin-project-lite",
  "quinn",
@@ -2147,6 +2161,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-platform-api"
+version = "0.0.1"
+dependencies = [
+ "ah-auth",
+ "ah-vault-sync",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "http-body-util",
+ "jsonwebtoken 9.3.1",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-proc-contain"
 version = "0.2.0"
 dependencies = [
@@ -2399,6 +2437,7 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-notification-routing",
+ "ah-platform-api",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -2435,7 +2474,7 @@ dependencies = [
  "futures",
  "httpdate",
  "hyper 1.10.1",
- "jsonwebtoken",
+ "jsonwebtoken 10.4.0",
  "lettre",
  "libc",
  "mailparse",
@@ -2922,6 +2961,26 @@ dependencies = [
  "thiserror 1.0.69",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "ah-vault-sync"
+version = "0.0.1"
+dependencies = [
+ "ah-auth",
+ "axum 0.7.9",
+ "chrono",
+ "futures",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -10049,6 +10108,21 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid-simd",
+]
+
+[[package]]
+name = "jsonwebtoken"
+version = "9.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
+dependencies = [
+ "base64 0.22.1",
+ "js-sys",
+ "pem",
+ "ring",
+ "serde",
+ "serde_json",
+ "simple_asn1",
 ]
 
 [[package]]
