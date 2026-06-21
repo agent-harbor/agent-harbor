@@ -8,8 +8,9 @@ import { Buffer } from 'node:buffer';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import nodePath from 'node:path';
-import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 
+const MOCK_API_BASE_URL = getMockApiBaseUrl();
 const taskId = 'task-rest-m11-session-files';
 const sessionId = 'rest-m11-session-files';
 
@@ -17,7 +18,7 @@ type SnapshotResponse = { id: string; contentId: string };
 type BranchResponse = { id: string; name?: string };
 
 async function postApi<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(`http://localhost:3001/api/v1${path}`, {
+  const response = await fetch(`${MOCK_API_BASE_URL}/api/v1${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -33,7 +34,7 @@ async function postApi<T>(path: string, body: unknown): Promise<T> {
 async function proxyToMockRest(route: Route) {
   const request = route.request();
   const url = new URL(request.url());
-  const upstream = `http://localhost:3001${url.pathname}${url.search}`;
+  const upstream = `${MOCK_API_BASE_URL}${url.pathname}${url.search}`;
   const headers: Record<string, string> = {};
   const accept = request.headers()['accept'];
   const range = request.headers()['range'];
@@ -59,7 +60,7 @@ async function proxySessionDiffWithoutUsefulAggregate(route: Route) {
     return;
   }
 
-  const upstream = `http://localhost:3001${url.pathname}${url.search}`;
+  const upstream = `${MOCK_API_BASE_URL}${url.pathname}${url.search}`;
   const response = await fetch(upstream, {
     method: request.method(),
     headers: { Accept: request.headers()['accept'] ?? 'application/json' },
@@ -166,7 +167,7 @@ test.describe('Complete REST M11 Session File Browsing', () => {
   test('e2e_complete_rest_m11_binary_file_preview', async ({ page }) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m11-binary-file-preview');
-    const defaultContext = new TestContext('http://localhost:3001', 'default');
+    const defaultContext = new TestContext(MOCK_API_BASE_URL, 'default');
     const seenRequests: string[] = [];
     const workspaceRoot = await mkdtemp(nodePath.join(tmpdir(), 'ah-rest-m11-e2e-'));
     const prompt = 'Complete REST M11 browser file preview';

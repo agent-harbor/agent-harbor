@@ -7,6 +7,9 @@ import { expect, test, type Page } from '@playwright/test';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import nodePath from 'node:path';
+import { getMockApiBaseUrl } from '../test-helpers/mock-server';
+
+const MOCK_API_BASE_URL = getMockApiBaseUrl();
 
 type PlatformMode = 'local' | 'self_hosted' | 'hosted';
 type IdePreference = 'vscode' | 'cursor' | 'windsurf';
@@ -31,7 +34,7 @@ type CreateTaskResponse = {
 };
 
 async function postApi<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(`http://localhost:3001/api/v1${path}`, {
+  const response = await fetch(`${MOCK_API_BASE_URL}/api/v1${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

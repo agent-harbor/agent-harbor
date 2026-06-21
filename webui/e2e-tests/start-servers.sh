@@ -28,23 +28,30 @@ echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || 
 echo "Killing any existing server processes..."
 if command -v pkill >/dev/null 2>&1; then
   pkill -f "yarn.*dev" || true
-  pkill -f "mock_server.*3001" || true
 fi
-# Also kill by port to handle processes that don't match the pattern
+# Also kill the SSR sidecar by its (fixed) port to handle processes that don't
+# match the pattern. We deliberately do NOT touch the mock REST API port: it is
+# now dynamically allocated (bind 127.0.0.1:0), so there is no fixed port to
+# free, and a foreign `ah server` on 3001 left by another worktree must not be
+# killed.
 if command -v lsof >/dev/null 2>&1; then
-  lsof -ti :3001 | xargs kill 2>/dev/null || true
   lsof -ti :3002 | xargs kill 2>/dev/null || true
 fi
 sleep 2
 
-# Start Rust mock server (port 3001)
-# This server provides a programmable mock API with mock control endpoints
-# Tests use the Mock Control API (/__mock__/*) to set up test-specific state
-echo "Starting Rust mock REST API server..."
+# Start Rust mock server on a dynamically allocated ephemeral port.
+#
+# Binding to 127.0.0.1:0 lets the OS pick a free port, which avoids colliding
+# with a real `ah server` that another worktree/session may be running on the
+# old hard-coded 3001 (the collision used to make the mock fail to bind and
+# hundreds of /__mock__/* calls 404 against the foreign server). The mock
+# announces its bound port on stdout via PORT_ANNOUNCEMENT_PREFIX; we scan the
+# log for it below.
+echo "Starting Rust mock REST API server (dynamic port)..."
 # Go up to repo root (from webui/e2e-tests -> repo root is ../..)
 cd ../..
 target/debug/mock_server \
-  --bind 127.0.0.1:3001 \
+  --bind 127.0.0.1:0 \
   --cors \
   --log-level info \
   >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
@@ -53,22 +60,58 @@ cd webui/e2e-tests
 echo "Started mock REST API server (PID: $MOCK_API_PID)"
 echo "DEBUG: Mock log file exists=$(test -f "$TEST_RUN_DIR/mock-api-server.log" && echo yes || echo no)"
 
-# Wait for mock API server to be ready.
-#
-# Probe a Mock Control endpoint (/__mock__/requests), NOT /api/v1/sessions: a
-# real `ah` server left running by another worktree/session can occupy port
-# 3001 and answers /api/v1/sessions, which would fool the readiness check into
-# proceeding against the wrong server — every /__mock__/* call then 404s and
-# hundreds of tests fail misleadingly. /__mock__/* only exists on our mock.
-MOCK_READY=""
-for i in {1..10}; do
-  # If the mock process we launched has already exited (e.g. it failed to bind
-  # because the port is in use), stop immediately rather than probing a foreign
-  # server that happens to answer.
+# Discover the actual port the mock bound to by scanning its log for the
+# announcement line printed by ah-rest-server:
+#   [ah-rest-server] Server listening on port <N>
+# (kept in sync with PORT_ANNOUNCEMENT_PREFIX in crates/ah-rest-server/src/server.rs)
+PORT_ANNOUNCEMENT_PREFIX="[ah-rest-server] Server listening on port "
+MOCK_API_PORT=""
+for i in {1..30}; do
+  # If the mock process we launched has already exited (e.g. it failed to bind),
+  # stop immediately rather than waiting for an announcement that will never come.
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
     break
   fi
-  if curl -s -o /dev/null -w "%{http_code}" http://localhost:3001/__mock__/requests 2>/dev/null | grep -qE "200|405"; then
+  MOCK_API_PORT="$(sed -nE 's@^\[ah-rest-server\] Server listening on port ([0-9]+).*@\1@p' "$TEST_RUN_DIR/mock-api-server.log" | tail -1 || true)"
+  if [ -n "$MOCK_API_PORT" ]; then
+    break
+  fi
+  sleep 1
+done
+if [ -z "$MOCK_API_PORT" ]; then
+  echo "ERROR: mock server did not announce its port." >&2
+  if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
+    echo "ERROR: the mock_server process exited before announcing a port." >&2
+  else
+    echo "ERROR: the mock_server process is alive but never printed '$PORT_ANNOUNCEMENT_PREFIX<N>'." >&2
+  fi
+  echo "--- mock-api-server.log ---" >&2
+  tail -20 "$TEST_RUN_DIR/mock-api-server.log" >&2 2>/dev/null || true
+  exit 1
+fi
+
+# Export the discovered URL so the SSR sidecar, the Playwright fixture, and the
+# spec files all target the same dynamically allocated mock.
+export MOCK_API_PORT
+export MOCK_API_BASE_URL="http://localhost:${MOCK_API_PORT}"
+# The SSR sidecar resolves its upstream REST API from API_SERVER_URL
+# (see webui/app/src/lib/api-target.ts).
+export API_SERVER_URL="$MOCK_API_BASE_URL"
+echo "Mock REST API server bound on port $MOCK_API_PORT (MOCK_API_BASE_URL=$MOCK_API_BASE_URL)"
+
+# Wait for the mock API server to be ready.
+#
+# Probe a Mock Control endpoint (/__mock__/*), NOT /api/v1/sessions:
+# /__mock__/* only exists on our mock, so a 200 confirms our process (not some
+# foreign server) is answering on the discovered port. /__mock__/requests
+# requires a tenant_id query param (it 400s without one), so we pass a probe
+# tenant to elicit a clean 200.
+MOCK_READY=""
+for i in {1..10}; do
+  if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
+    break
+  fi
+  if curl -s -o /dev/null -w "%{http_code}" "$MOCK_API_BASE_URL/__mock__/requests?tenant_id=__readiness_probe__" 2>/dev/null | grep -qE "200|405"; then
     MOCK_READY=1
     echo "Mock REST API server ready!"
     break
@@ -76,13 +119,11 @@ for i in {1..10}; do
   sleep 1
 done
 if [ -z "$MOCK_READY" ]; then
-  echo "ERROR: mock server did not become ready on 127.0.0.1:3001." >&2
+  echo "ERROR: mock server did not become ready on $MOCK_API_BASE_URL." >&2
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
-    echo "ERROR: the mock_server process exited — port 3001 is likely held by another" >&2
-    echo "       process (e.g. a stray 'ah server' from another worktree). Free it and retry:" >&2
-    echo "         lsof -i :3001" >&2
+    echo "ERROR: the mock_server process exited after announcing port $MOCK_API_PORT." >&2
   else
-    echo "ERROR: a server is answering on 3001 but it is not our mock (no /__mock__ API)." >&2
+    echo "ERROR: a server is answering on $MOCK_API_PORT but it is not our mock (no /__mock__ API)." >&2
   fi
   echo "--- mock-api-server.log ---" >&2
   tail -20 "$TEST_RUN_DIR/mock-api-server.log" >&2 2>/dev/null || true

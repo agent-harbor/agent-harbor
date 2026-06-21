@@ -4,13 +4,13 @@
  */
 
 import { expect, test } from '@playwright/test';
-import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 
 test.describe('Complete REST M1 Task Details', () => {
   test('e2e_complete_rest_m1_task_details_prompt_and_stop', async ({ page }) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m1-task-details');
-    const defaultContext = new TestContext('http://localhost:3001', 'default');
+    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
     const taskId = 'task-rest-m1';
     const leafSessionId = 'implementation-leaf-session';
     const promptRequests: unknown[] = [];

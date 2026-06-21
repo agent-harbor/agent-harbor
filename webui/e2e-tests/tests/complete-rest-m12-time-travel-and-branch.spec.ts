@@ -7,6 +7,9 @@ import { expect, test, type Route } from '@playwright/test';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import nodePath from 'node:path';
+import { getMockApiBaseUrl } from '../test-helpers/mock-server';
+
+const MOCK_API_BASE_URL = getMockApiBaseUrl();
 
 type CreateTaskResponse = {
   id?: string;
@@ -41,7 +44,7 @@ type SessionBranchResponse = {
 };
 
 async function postApi<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(`http://localhost:3001/api/v1${path}`, {
+  const response = await fetch(`${MOCK_API_BASE_URL}/api/v1${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -55,7 +58,7 @@ async function postApi<T>(path: string, body: unknown): Promise<T> {
 }
 
 async function getApiText(path: string): Promise<string> {
-  const response = await fetch(`http://localhost:3001/api/v1${path}`);
+  const response = await fetch(`${MOCK_API_BASE_URL}/api/v1${path}`);
   const body = await response.text();
   if (!response.ok) {
     throw new Error(`GET ${path} failed: ${response.status} ${body}`);
@@ -66,7 +69,7 @@ async function getApiText(path: string): Promise<string> {
 async function proxyToMockRest(route: Route) {
   const request = route.request();
   const url = new URL(request.url());
-  const upstream = `http://localhost:3001${url.pathname}${url.search}`;
+  const upstream = `${MOCK_API_BASE_URL}${url.pathname}${url.search}`;
   const response = await fetch(upstream, {
     method: request.method(),
     headers: {
@@ -220,7 +223,7 @@ test.describe('Complete REST M12 Session Time Travel', () => {
       ) as SessionBranchFromMomentRequest;
       const request = route.request();
       const url = new URL(request.url());
-      const response = await fetch(`http://localhost:3001${url.pathname}${url.search}`, {
+      const response = await fetch(`${MOCK_API_BASE_URL}${url.pathname}${url.search}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: request.postData(),

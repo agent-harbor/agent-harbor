@@ -115,6 +115,19 @@ export interface RequestMatcher {
 }
 
 /**
+ * Base URL of the mock REST API server.
+ *
+ * The e2e harness (start-servers.sh) launches the mock on a dynamically
+ * allocated ephemeral port and exports the resolved URL as MOCK_API_BASE_URL.
+ * This avoids colliding with a real `ah server` that another worktree may be
+ * running on the legacy 3001. The 3001 fallback is only for non-e2e/manual use
+ * where the harness did not set the env var.
+ */
+export function getMockApiBaseUrl(): string {
+  return process.env.MOCK_API_BASE_URL ?? 'http://localhost:3001';
+}
+
+/**
  * Mock Server Client
  *
  * Main entry point for test setup. Create test contexts with isolated state.
@@ -122,7 +135,7 @@ export interface RequestMatcher {
 export class MockServerClient {
   private baseUrl: string;
 
-  constructor(baseUrl: string = 'http://localhost:3001') {
+  constructor(baseUrl: string = getMockApiBaseUrl()) {
     this.baseUrl = baseUrl;
   }
 

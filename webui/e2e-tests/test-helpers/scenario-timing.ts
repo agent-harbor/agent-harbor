@@ -5,6 +5,7 @@
 
 import * as YAML from 'yaml';
 import * as fs from 'fs';
+import { getMockApiBaseUrl } from './mock-server';
 
 export interface RecordedEvent {
   type: string;
@@ -37,7 +38,7 @@ export class ScenarioTimingValidator {
   private startTime: number = 0;
   private scenario: any = null;
 
-  constructor(private baseUrl: string = 'http://localhost:3001') {}
+  constructor(private baseUrl: string = getMockApiBaseUrl()) {}
 
   /**
    * Load and parse a scenario file
@@ -229,7 +230,7 @@ export class ScenarioTimingValidator {
  */
 export async function recordScenarioEvents(
   sessionId: string,
-  _baseUrl: string = 'http://localhost:3001',
+  _baseUrl: string = getMockApiBaseUrl(),
   duration: number = 10000,
 ): Promise<RecordedEvent[]> {
   const events: RecordedEvent[] = [];

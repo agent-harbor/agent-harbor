@@ -7,6 +7,9 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import nodePath from 'node:path';
+import { getMockApiBaseUrl } from '../test-helpers/mock-server';
+
+const MOCK_API_BASE_URL = getMockApiBaseUrl();
 
 type FeedbackState = {
   taskId: string;
@@ -56,7 +59,7 @@ async function requestApi<T>(
     body instanceof Blob ||
     body instanceof FormData ||
     typeof body === 'string';
-  const response = await fetch(`http://localhost:3001/api/v1${path}`, {
+  const response = await fetch(`${MOCK_API_BASE_URL}/api/v1${path}`, {
     method,
     headers: {
       ...(isRawBody ? {} : { 'Content-Type': 'application/json' }),
@@ -107,7 +110,7 @@ async function proxyToRest(route: Route) {
   const request = route.request();
   const url = new URL(request.url());
   const requestBody = request.postDataBuffer();
-  const response = await fetch(`http://localhost:3001${url.pathname}${url.search}`, {
+  const response = await fetch(`${MOCK_API_BASE_URL}${url.pathname}${url.search}`, {
     method: request.method(),
     headers: {
       Accept: request.headers()['accept'] ?? '*/*',

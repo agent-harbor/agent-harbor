@@ -5,7 +5,7 @@
 
 import { expect, test, type Download, type Page, type TestInfo } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
-import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 
 const taskId = 'task-rest-m5-export';
 const leafSessionId = 'completed-export-leaf-session';
@@ -31,7 +31,7 @@ test.describe('Complete REST M5 Conversation Export Downloads', () => {
   test('e2e_complete_rest_m5_conversation_export_downloads', async ({ page }, testInfo) => {
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m5-conversation-export-downloads');
-    const defaultContext = new TestContext('http://localhost:3001', 'default');
+    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
     let pdfExport = false;
     const rawExportContentTypes: Record<string, string | undefined> = {};
 

@@ -132,7 +132,11 @@ export default defineConfig({
       name: 'api-tests',
       testMatch: '**/api-contract.spec.ts',
       use: {
-        baseURL: process.env.API_BASE_URL || 'http://localhost:3001',
+        // These contract tests hit the mock REST API directly. The harness
+        // (start-servers.sh) allocates the mock on a dynamic port and exports
+        // MOCK_API_BASE_URL; fall back to the legacy 3001 for manual runs.
+        baseURL:
+          process.env.API_BASE_URL || process.env.MOCK_API_BASE_URL || 'http://localhost:3001',
       },
     },
     {
