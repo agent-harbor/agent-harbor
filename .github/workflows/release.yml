@@ -962,6 +962,21 @@ jobs:
           # Verify swift works after any reconfiguration
           /usr/bin/swift --version
 
+      # Derive a valid semver for the build. On a tag push GITHUB_REF_NAME is
+      # like "v0.4.0" -> "0.4.0". On a dry-run branch dispatch it is the branch
+      # name (e.g. "main"), which electron-builder rejects as an invalid
+      # version; fall back to a placeholder dev version so dry-runs still build.
+      # The real release always builds from a tag and uses the real version.
+      - name: Resolve build version
+        run: |
+          RAW="${GITHUB_REF_NAME#v}"
+          if printf '%s' "$RAW" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "MAC_VERSION=$RAW" >> "$GITHUB_ENV"
+          else
+            echo "MAC_VERSION=0.0.0-dev" >> "$GITHUB_ENV"
+            echo "::notice::Non-tag ref '$RAW'; using placeholder version 0.0.0-dev for the macOS build."
+          fi
+
       # Build the Electron app bundle with all components:
       #   - WebUI (static client build)
       #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
@@ -979,7 +994,7 @@ jobs:
           SKIP_CODESIGN: 1
           PROVISION_PROFILE_APP: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarborFS.provisionprofile
-        run: just build-macos-electron-app "${GITHUB_REF_NAME#v}"
+        run: just build-macos-electron-app "${MAC_VERSION}"
 
       # Sign the Electron app bundle inside-out per Apple TN2206:
       #   1. Sign the ExtensionKit .appex with Apple's codesign.
@@ -992,7 +1007,7 @@ jobs:
       - name: Sign App Bundle
         run: |
           CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${MAC_VERSION}"
           ARCH="$(uname -m)"
           case "$ARCH" in
             arm64) ARCH_NAME="arm64" ;;
@@ -1068,7 +1083,7 @@ jobs:
       # DMG itself so that Gatekeeper can verify it before mounting.
       - name: Create DMG
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${MAC_VERSION}"
           ARCH="$(uname -m)"
           case "$ARCH" in
             arm64) ARCH_NAME="arm64" ;;
