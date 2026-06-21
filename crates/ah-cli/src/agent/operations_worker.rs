@@ -188,8 +188,13 @@ async fn process_create(
     };
 
     // The I2 tag map (ah-lease-id + ah-owner) the adapter stamps onto the
-    // resource, so the reconciler can adopt-by-tag.
-    let tags = lease_tags(deployment_id, &lease_id, []);
+    // resource, so the reconciler can adopt-by-tag. M10: merge the always-on
+    // tenant labeling (tenant label, disk encryption, egress policy, isolation
+    // boundary) the launcher recorded on the lease attributes so the
+    // worker-created disk/snapshot/instance is tenant-labelled + encrypted and
+    // carries its boundary on the substrate, exactly as the inline path does.
+    let labeling = labeling_tags_from_attributes(lease.attributes.as_deref());
+    let tags = lease_tags(deployment_id, &lease_id, labeling);
     // The STABLE provider idempotency token derived from operation_id — a retry
     // (even from another replica) is a provider no-op.
     let token = op.provider_idempotency_key.clone();
@@ -330,6 +335,46 @@ async fn process_delete(
             let _ = ops.requeue(&op.operation_id, 15).await;
         }
     }
+}
+
+/// M10: reconstruct the always-on tenant-labeling tags from the isolation
+/// posture the launcher recorded on the lease `attributes` JSON. The
+/// `attributes` blob has the shape
+/// `{"isolation":{"boundary":..,"tenant_label":..,"encrypt_local_disks":..,
+/// "egress_policy":..}}`. Returns the tenant/disk-encryption/egress/boundary
+/// tag map (empty when the lease carried no isolation attributes — e.g. a
+/// non-launcher producer). Reserved owner/lease-id tags are added by
+/// [`lease_tags`] on top of these.
+fn labeling_tags_from_attributes(attributes: Option<&str>) -> BTreeMap<String, String> {
+    use crate::agent::session_isolation::{
+        AH_DISK_ENCRYPTION_TAG, AH_EGRESS_POLICY_TAG, AH_ISOLATION_BOUNDARY_TAG, AH_TENANT_TAG,
+    };
+    let mut tags = BTreeMap::new();
+    let Some(raw) = attributes else {
+        return tags;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return tags;
+    };
+    let Some(iso) = value.get("isolation") else {
+        return tags;
+    };
+    if let Some(label) = iso.get("tenant_label").and_then(|v| v.as_str()) {
+        tags.insert(AH_TENANT_TAG.to_string(), label.to_string());
+    }
+    if let Some(enc) = iso.get("encrypt_local_disks").and_then(|v| v.as_bool()) {
+        tags.insert(
+            AH_DISK_ENCRYPTION_TAG.to_string(),
+            if enc { "on" } else { "off" }.to_string(),
+        );
+    }
+    if let Some(egress) = iso.get("egress_policy").and_then(|v| v.as_str()) {
+        tags.insert(AH_EGRESS_POLICY_TAG.to_string(), egress.to_string());
+    }
+    if let Some(boundary) = iso.get("boundary").and_then(|v| v.as_str()) {
+        tags.insert(AH_ISOLATION_BOUNDARY_TAG.to_string(), boundary.to_string());
+    }
+    tags
 }
 
 /// Build the BI1 bootstrap payload the operations worker passes to the adapter

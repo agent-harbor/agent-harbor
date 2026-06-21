@@ -611,6 +611,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                         team_id: "default".to_string(),
                         region: std::env::var("AH_CLOUD_REGION").ok(),
+                        // M10: tenants are mutually untrusted by default — the
+                        // conservative posture. An operator asserts same-org
+                        // trust (and enables bare-executor sharing) via the
+                        // explicit AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING
+                        // knob, which the launcher resolves from the env.
+                        tenant_trust:
+                            crate::agent::session_isolation::SessionIsolationConfig::from_env()
+                                .resolved_tenant_trust(),
                     };
                     let l =
                         crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(

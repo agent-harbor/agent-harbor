@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M10
+  :current_milestone: M10 (completed — all non-deferred durable-HA milestones M1–M10 done; M11 is deferred)
   :END:
 
 * Introduction
@@ -891,7 +891,7 @@
 
 ** M10: Multi-tenant executor isolation posture (advisory + defaults)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Per product direction, the open software preserves the operator's freedom
@@ -901,23 +901,44 @@
    deployments.
 
 *** Deliverables
-    - [ ] Conservative default for mutually-untrusted tenants sharing
+    - [X] Conservative default for mutually-untrusted tenants sharing
       capacity: fresh VM/microVM per session; no writable caches, home dirs,
       agent config, process/IPC namespaces, or credential files persisting
       across tenants; per-session credentials delivered post-placement and
-      destroyed at teardown.
-    - [ ] Operator opt-in to relax (e.g. shared bare executor for trusted
-      same-org work) gated behind an explicit, clearly-warned setting.
-    - [ ] Always-on labeling: tenant-labelled, encrypted local disks/
+      destroyed at teardown. Implemented as the DEFAULT
+      `SessionIsolationConfig` (no config ⇒ `PerSessionFreshBoundary` for
+      untrusted tenants) in `crates/ah-cli/src/agent/session_isolation.rs`,
+      wired into the real placement/launch path
+      (`CloudVmSessionLauncher::{intend_via_outbox,intend_and_create}`) and
+      per-session credential teardown
+      (`CloudVmSessionLauncher::{teardown_via_outbox,teardown}` →
+      `session_isolation::record_credential_teardown`).
+    - [X] Operator opt-in to relax (e.g. shared bare executor for trusted
+      same-org work) gated behind an explicit, clearly-warned setting:
+      `SessionIsolationConfig::allow_cross_tenant_bare_executor_sharing`
+      (env `AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING`), never the silent
+      default; emits the documented co-tenancy warning to log + durable audit
+      (`session_isolation::{CO_TENANCY_WARNING,emit_co_tenancy_warning}`).
+    - [X] Always-on labeling: tenant-labelled, encrypted local disks/
       snapshots; per-session egress policy; documented risk of co-tenancy.
+      `IsolationDecision::labeling_tags` stamps `ah-tenant` /
+      `ah-disk-encryption` / `ah-egress-policy` / `ah-isolation-boundary`
+      onto every substrate create (inline + operations-worker create paths),
+      on by default regardless of the sharing knob.
 
 *** Verification
     - test_name: default_untrusted_tenants_get_per_session_microvm
       description: with default settings, two mutually-untrusted tenants never share a bare executor OS; each session gets a fresh isolated boundary.
+      status: passing
+      impl: default_untrusted_tenants_get_per_session_microvm in crates/ah-cli/tests/durable_execution_m10.rs
     - test_name: relaxed_sharing_requires_explicit_optin_and_warns
       description: enabling cross-tenant bare-executor sharing requires the explicit setting and emits the documented co-tenancy warning; it is never the silent default.
+      status: passing
+      impl: relaxed_sharing_requires_explicit_optin_and_warns in crates/ah-cli/tests/durable_execution_m10.rs
     - test_name: no_tenant_state_persists_across_sessions
       description: caches, home dirs, credentials, and namespaces from one tenant's session are absent in the next tenant's session on the same host.
+      status: passing
+      impl: no_tenant_state_persists_across_sessions in crates/ah-cli/tests/durable_execution_m10.rs
 
 ** M11: Team-actor shard ownership (deferred — only when load justifies it)
    :PROPERTIES:

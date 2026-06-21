@@ -17,6 +17,7 @@ pub mod fuzzy_select;
 pub mod models;
 pub mod operations_worker;
 pub mod reconciler;
+pub mod session_isolation;
 pub mod start;
 pub mod status;
 pub mod vm_provisioning;

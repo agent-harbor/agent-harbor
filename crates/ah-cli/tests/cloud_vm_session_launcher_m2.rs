@@ -281,6 +281,7 @@ fn identity() -> LeaseIdentity {
         tenant_id: "tenant-1".to_string(),
         team_id: "org-1".to_string(),
         region: Some("us-east-1".to_string()),
+        tenant_trust: ah_cli::agent::session_isolation::TenantTrust::MutuallyUntrusted,
     }
 }
 

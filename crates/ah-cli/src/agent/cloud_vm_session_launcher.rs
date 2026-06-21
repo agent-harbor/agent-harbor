@@ -89,6 +89,10 @@ use ah_vm::VmCreateOptions;
 use async_trait::async_trait;
 use tracing::{debug, info};
 
+use crate::agent::session_isolation::{
+    self, IsolationDecision, SessionIsolationConfig, TenantTrust,
+};
+
 /// The set of cloud orchestrator ids this launcher serves. These are the
 /// substrates with a tagged `list` + remote `delete` lifecycle, i.e.
 /// everything that is NOT a local hypervisor (`tart`/`lima`/`qemu`) and
@@ -129,6 +133,13 @@ pub struct LeaseIdentity {
     pub team_id: String,
     /// Region hint persisted on the lease, when known.
     pub region: Option<String>,
+    /// Durable-Execution-State-and-HA **M10**: the trust relationship between
+    /// this tenant and the others that may share executor capacity. Defaults
+    /// to [`TenantTrust::MutuallyUntrusted`] — the safe assumption. Only an
+    /// operator who has asserted same-org trust (and explicitly enabled
+    /// bare-executor sharing) lands a session on a shared bare executor
+    /// without the documented co-tenancy warning.
+    pub tenant_trust: TenantTrust,
 }
 
 /// Errors surfaced by the cloud launcher's write-through steps.
@@ -163,21 +174,69 @@ pub struct CloudVmSessionLauncher {
     pool: AnyPool,
     /// Deployment-wide lease identity / tag values.
     identity: LeaseIdentity,
+    /// Durable-Execution-State-and-HA **M10**: the operator's session
+    /// isolation posture. The DEFAULT ([`SessionIsolationConfig::default`]) is
+    /// the conservative per-session boundary for untrusted tenants; the
+    /// relaxation knob is opt-in only.
+    isolation: SessionIsolationConfig,
 }
 
 impl CloudVmSessionLauncher {
     /// Construct a launcher around a cloud orchestrator, a connection
-    /// pool, and the deployment-wide lease identity.
+    /// pool, and the deployment-wide lease identity. The session-isolation
+    /// posture is resolved from the deployment environment
+    /// ([`SessionIsolationConfig::from_env`]); with no env vars set this is
+    /// the conservative per-session boundary for untrusted tenants (M10).
     pub fn new(
         orchestrator: Arc<dyn CloudOrchestrator>,
         pool: AnyPool,
         identity: LeaseIdentity,
     ) -> Arc<Self> {
+        Self::with_isolation(orchestrator, pool, identity, SessionIsolationConfig::from_env())
+    }
+
+    /// Construct a launcher with an explicit session-isolation posture (M10).
+    /// Used by callers/tests that supply the config directly rather than via
+    /// the environment.
+    pub fn with_isolation(
+        orchestrator: Arc<dyn CloudOrchestrator>,
+        pool: AnyPool,
+        identity: LeaseIdentity,
+        isolation: SessionIsolationConfig,
+    ) -> Arc<Self> {
         Arc::new(Self {
             orchestrator,
             pool,
             identity,
+            isolation,
         })
+    }
+
+    /// The resolved session-isolation posture this launcher enforces (M10).
+    pub fn isolation(&self) -> &SessionIsolationConfig {
+        &self.isolation
+    }
+
+    /// Durable-Execution-State-and-HA **M10**: decide the isolation boundary
+    /// for a session placement and, when the operator has opted into
+    /// cross-tenant bare-executor sharing of mutually-untrusted tenants, emit
+    /// the documented co-tenancy warning to the log + durable audit facility
+    /// BEFORE the lease intent is committed. The returned [`IsolationDecision`]
+    /// carries the always-on labeling (tenant label, disk encryption, egress
+    /// policy) that is stamped onto the lease attributes + substrate tags.
+    async fn decide_and_warn(&self, spec: &VmLaunchSpec) -> IsolationDecision {
+        // The disks/snapshots/instances are labelled with the tenant id so a
+        // co-tenant cannot mistake another tenant's resources for its own.
+        let tenant_label = &self.identity.tenant_id;
+        let decision =
+            session_isolation::decide_isolation(&self.isolation, self.identity.tenant_trust, tenant_label);
+        if decision.co_tenancy_warned {
+            // Persist + log the documented warning. The session id is the VM
+            // name (the executor key the in-guest daemon enrolls under).
+            session_isolation::emit_co_tenancy_warning(&self.pool, &spec.vm_name, tenant_label)
+                .await;
+        }
+        decision
     }
 
     /// The cloud id of the wrapped orchestrator (e.g. `"aws-ec2"`).
@@ -283,6 +342,16 @@ impl CloudVmSessionLauncher {
     ) -> Result<CloudLaunchHandle, CloudLaunchError> {
         let lease_id = Self::lease_id_for(spec);
 
+        // ---- M10: decide the isolation boundary + emit the co-tenancy
+        //          warning (if opted into untrusted sharing) BEFORE the lease
+        //          intent, and record the posture + labeling on the lease. ----
+        let decision = self.decide_and_warn(spec).await;
+        let attributes = serde_json::to_string(&decision.to_attributes_json()).map_err(|e| {
+            CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
+                "serialize isolation attributes: {e}"
+            )))
+        })?;
+
         // ---- (1) I1: intent before action. Commit the `creating` row
         //          BEFORE any substrate call so a crash leaves a trace. ----
         let store = LeaseStore::new(&self.pool);
@@ -297,7 +366,7 @@ impl CloudVmSessionLauncher {
                 session_group_id: None,
                 shard_id: None,
                 region: self.identity.region.clone(),
-                attributes: None,
+                attributes: Some(attributes),
             })
             .await?;
         info!(
@@ -317,7 +386,15 @@ impl CloudVmSessionLauncher {
         // DigitalOcean droplet tags, …). The reconciler then matches a
         // discovered resource back to its lease by tag even if the
         // returned id is never persisted.
-        let tags = lease_tags(&self.identity.deployment_id, &lease_id, []);
+        // M10: merge the always-on tenant labeling (tenant label, disk
+        // encryption, egress policy, isolation boundary) into the I2 tag map so
+        // the created disk/snapshot/instance is tenant-labelled + encrypted and
+        // its egress policy + boundary are attributable on the substrate.
+        let tags = lease_tags(
+            &self.identity.deployment_id,
+            &lease_id,
+            decision.labeling_tags(),
+        );
         //
         // The cloud adapters' `create_vm_with_bootstrap` is a synchronous
         // blocking HTTP call, so it runs on a blocking thread (the same
@@ -371,6 +448,19 @@ impl CloudVmSessionLauncher {
         identity: &IdentityTuple,
     ) -> Result<String, CloudLaunchError> {
         let lease_id = Self::lease_id_for(spec);
+
+        // ---- M10: resolve the isolation boundary for this placement and emit
+        //          the documented co-tenancy warning if the operator opted into
+        //          sharing untrusted tenants. The decision (boundary + always-on
+        //          labeling) is recorded on the lease attributes so every
+        //          session durably carries its posture. ----
+        let decision = self.decide_and_warn(spec).await;
+        let attributes = serde_json::to_string(&decision.to_attributes_json()).map_err(|e| {
+            CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
+                "serialize isolation attributes: {e}"
+            )))
+        })?;
+
         let params = IntendParams {
             lease_id: lease_id.clone(),
             tenant_id: self.identity.tenant_id.clone(),
@@ -381,7 +471,7 @@ impl CloudVmSessionLauncher {
             session_group_id: None,
             shard_id: Some(identity.shard_id.clone()),
             region: self.identity.region.clone(),
-            attributes: None,
+            attributes: Some(attributes),
         };
         // Serialize the REAL BI1 bootstrap payload into the op so the worker
         // creates the VM with the same enrollment carrier (server_url, fleet
@@ -462,6 +552,17 @@ impl CloudVmSessionLauncher {
             ah_local_db::OpError::Db(e) => CloudLaunchError::Lease(ah_local_db::LeaseError::Db(e)),
             other => CloudLaunchError::Substrate(ah_vm::VmError::Other(other.to_string())),
         })?;
+        // M10: the per-session credential (the bootstrap JWT delivered to the
+        // placed VM + any in-guest credential files) is destroyed when the VM
+        // is reaped by the delete op above. Record that destruction durably so
+        // the teardown half of the per-session-credential lifecycle is
+        // observable in the audit log.
+        session_isolation::record_credential_teardown(
+            &self.pool,
+            &handle.lease_id,
+            &self.identity.tenant_id,
+        )
+        .await;
         info!(
             lease_id = %handle.lease_id,
             operation_id = %op_id,
@@ -551,6 +652,13 @@ impl CloudVmSessionLauncher {
         }
 
         store.mark_terminated(&handle.lease_id, true).await?;
+        // M10: per-session credentials destroyed with the reaped VM — record it.
+        session_isolation::record_credential_teardown(
+            &self.pool,
+            &handle.lease_id,
+            &self.identity.tenant_id,
+        )
+        .await;
         info!(
             lease_id = %handle.lease_id,
             vm_id = %handle.vm_id,
