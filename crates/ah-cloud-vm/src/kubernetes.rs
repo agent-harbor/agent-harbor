@@ -518,6 +518,10 @@ impl CloudOrchestrator for KubernetesOrchestrator {
                     state: k8s_phase_to_vmstate(phase),
                     tags,
                     session_group_id: None,
+                    created_at: meta
+                        .and_then(|m| m.get("creationTimestamp"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                 });
             }
         }

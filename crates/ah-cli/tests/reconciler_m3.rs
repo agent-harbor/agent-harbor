@@ -43,6 +43,9 @@ struct MockResource {
     vm_id: String,
     state: VmState,
     tags: BTreeMap<String, String>,
+    /// Provider-reported creation time (RFC-3339), when seeded. Used by the
+    /// restore-runbook path; `None` for the ordinary M3 reconcile tests.
+    created_at: Option<String>,
 }
 
 struct MockCloud {
@@ -72,6 +75,7 @@ impl MockCloud {
             vm_id: vm_id.to_string(),
             state,
             tags,
+            created_at: None,
         });
     }
 
@@ -84,6 +88,7 @@ impl MockCloud {
             vm_id: vm_id.to_string(),
             state,
             tags,
+            created_at: None,
         });
     }
 
@@ -227,6 +232,7 @@ impl CloudOrchestrator for MockCloud {
                 state: r.state,
                 tags: r.tags.clone(),
                 session_group_id: None,
+                created_at: r.created_at.clone(),
             })
             .collect())
     }

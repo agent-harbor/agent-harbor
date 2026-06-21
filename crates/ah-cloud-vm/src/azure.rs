@@ -479,6 +479,10 @@ impl CloudOrchestrator for AzureVmOrchestrator {
                     state,
                     tags,
                     session_group_id: None,
+                    // Azure surfaces VM creation time only via a separate
+                    // instance-view call; not fetched on the list path, so the
+                    // restore runbook treats it as creation-time-unknown.
+                    created_at: None,
                 });
             }
         }

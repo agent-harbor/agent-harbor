@@ -1591,6 +1591,13 @@ lint-specs:
 lint-milestone-files:
     cargo run -q -p ah-cli --bin ah -- lint --check-tests specs/Public
 
+# Evidence-derived milestone status gate (Durable-Execution-State-and-HA M8):
+# fail the build when a milestone whose :status: is `completed` has any linked
+# verification test that is not `passing`. Status must be evidence-derived, not
+# a hand-set label. Runs over every discovered .milestones.org/.plan.org file.
+lint-milestone-status-gate:
+    cargo run -q -p ah-cli --bin ah -- lint --status-gate specs
+
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}}

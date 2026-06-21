@@ -142,6 +142,15 @@ pub struct TaggedResource {
     pub tags: std::collections::BTreeMap<String, String>,
     /// Batch/fleet grouping (adapter `session_group_id`), when set.
     pub session_group_id: Option<String>,
+    /// Provider-reported resource creation time (RFC-3339 UTC), when the
+    /// adapter exposes it. Used by the DB-restore runbook
+    /// (Durable-Execution-State-and-HA §3): a resource created *after* the
+    /// restored DB horizon is the EXPECTED kind of unknown (created by work the
+    /// restore rewound), whereas one created *before* the horizon should have a
+    /// matching lease. `None` means the adapter does not surface a creation
+    /// time, in which case the runbook conservatively routes the resource into
+    /// the operator-approval set rather than assuming it is safe.
+    pub created_at: Option<String>,
 }
 
 /// The durable-lease OWNER tag key (`ah-owner`), stamped by M2 and used as the

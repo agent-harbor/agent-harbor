@@ -827,6 +827,7 @@ fn parse_describe_instances(body: &str) -> Vec<TaggedResource> {
             state,
             tags,
             session_group_id: None,
+            created_at: None,
         });
     }
     out

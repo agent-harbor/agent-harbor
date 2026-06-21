@@ -234,6 +234,7 @@ impl CloudOrchestrator for IdempotentMockCloud {
                     state: VmState::Running,
                     tags: tags.clone(),
                     session_group_id: None,
+                    created_at: None,
                 });
             }
         }

@@ -309,6 +309,12 @@ pub struct ExecutorRecord {
     pub state: PresenceState,
     /// Running sessions on this executor. Indexed by session_id.
     pub sessions: HashMap<String, SessionEntry>,
+    /// The durable instance-lease id this executor backs, when known. The
+    /// periodic checkpoint ([`ExecutorPresenceRegistry::checkpoint_presence`])
+    /// writes the minimum durable state — `last_seen_at` — for this lease, so
+    /// transient health stays in memory and only a periodic checkpoint reaches
+    /// the OLTP primary (Durable-Execution-State-and-HA §4 / M8d).
+    pub lease_id: Option<String>,
 }
 
 impl ExecutorRecord {
@@ -318,7 +324,62 @@ impl ExecutorRecord {
             vm_id: vm_id.into(),
             state: PresenceState::newly_available(now),
             sessions: HashMap::new(),
+            lease_id: None,
         }
+    }
+
+    /// Builder: attach the durable lease id the periodic checkpoint touches.
+    pub fn with_lease_id(mut self, lease_id: impl Into<String>) -> Self {
+        self.lease_id = Some(lease_id.into());
+        self
+    }
+}
+
+/// Sink for the periodic minimum-durable-state checkpoint of executor presence
+/// (Durable-Execution-State-and-HA §4: "Do not synchronously persist every
+/// executor heartbeat or live event to the OLTP primary. Transient health lives
+/// in gateway memory; only the minimum durable state is checkpointed
+/// periodically").
+///
+/// The registry NEVER writes to the OLTP primary on a heartbeat — heartbeats
+/// only mutate in-memory FSM rows. Instead, on a slow periodic timer, the
+/// registry calls [`PresenceCheckpointSink::checkpoint_last_seen`] ONCE per live
+/// executor to persist the minimum durable state (its lease `last_seen_at`).
+/// This is the only presence write the OLTP primary sees, and it happens at the
+/// checkpoint cadence (seconds–minutes), not the heartbeat cadence.
+///
+/// Production wires this to the instance-lease store's `set_last_seen`; tests
+/// install a counting sink to prove a heartbeat burst produces ZERO OLTP writes
+/// and that only the periodic checkpoint writes.
+#[async_trait::async_trait]
+pub trait PresenceCheckpointSink: Send + Sync {
+    /// Persist the minimum durable presence state for `lease_id`. Called only
+    /// from the periodic checkpoint, never from the heartbeat path.
+    async fn checkpoint_last_seen(&self, lease_id: &str) -> Result<(), String>;
+}
+
+/// Production checkpoint sink: writes `last_seen_at` to the durable
+/// instance-lease store. This is the minimum durable state — it does NOT
+/// persist per-beat health, only the periodic "still alive" watermark the
+/// reconciler's salvage window reads.
+pub struct LeaseLastSeenCheckpointSink {
+    db: Arc<Database>,
+}
+
+impl LeaseLastSeenCheckpointSink {
+    pub fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait::async_trait]
+impl PresenceCheckpointSink for LeaseLastSeenCheckpointSink {
+    async fn checkpoint_last_seen(&self, lease_id: &str) -> Result<(), String> {
+        // Strong/primary write (the lease store is pinned to the writer pool by
+        // the read-routing policy). One write per live executor per checkpoint
+        // tick — never one per heartbeat.
+        let store = ah_local_db::LeaseStore::new(self.db.pool());
+        store.set_last_seen(lease_id).await.map_err(|e| e.to_string())
     }
 }
 
@@ -360,6 +421,12 @@ pub struct ExecutorPresenceRegistry {
     /// pull-RPC calls (e.g. `ExecuteAgent`) into the executor over the
     /// existing QUIC channel.
     connections: RwLock<HashMap<String, quinn::Connection>>,
+    /// M8d: periodic minimum-durable-state checkpoint sink. `None` means no
+    /// durable checkpoint (pure in-memory tests / single-node). When set, the
+    /// periodic [`checkpoint_presence`](Self::checkpoint_presence) call persists
+    /// `last_seen_at` for each live executor's lease — the ONLY presence write
+    /// the OLTP primary ever sees. Heartbeats never touch this.
+    checkpoint_sink: RwLock<Option<Arc<dyn PresenceCheckpointSink>>>,
 }
 
 impl ExecutorPresenceRegistry {
@@ -370,7 +437,69 @@ impl ExecutorPresenceRegistry {
             db: None,
             activator: RwLock::new(None),
             connections: RwLock::new(HashMap::new()),
+            checkpoint_sink: RwLock::new(None),
         }
+    }
+
+    /// Install the periodic minimum-durable-state checkpoint sink (M8d). After
+    /// this, a periodic [`checkpoint_presence`](Self::checkpoint_presence) call
+    /// persists each live executor's lease `last_seen_at`. Heartbeats remain
+    /// in-memory only.
+    pub async fn set_checkpoint_sink(&self, sink: Arc<dyn PresenceCheckpointSink>) {
+        *self.checkpoint_sink.write().await = Some(sink);
+    }
+
+    /// M8d (§4): the periodic minimum-durable-state checkpoint. Walks the live,
+    /// non-Lost/Reaped executors and persists ONE `last_seen_at` per executor
+    /// (the minimum durable state) through the installed
+    /// [`PresenceCheckpointSink`]. This is the ONLY presence write the OLTP
+    /// primary sees — transient heartbeat health never reaches it. Returns the
+    /// number of executors checkpointed.
+    ///
+    /// Callers run this on a SLOW timer (production: tens of seconds), decoupled
+    /// from the heartbeat cadence, so a burst of N heartbeats produces zero
+    /// writes and only the periodic tick produces (at most) one write per live
+    /// executor — never N.
+    pub async fn checkpoint_presence(&self) -> usize {
+        let sink = {
+            let guard = self.checkpoint_sink.read().await;
+            match guard.clone() {
+                Some(s) => s,
+                None => return 0,
+            }
+        };
+
+        // Snapshot the (lease_id) of every executor still considered present.
+        // Lost/Reaped executors are excluded — their durable resolution is the
+        // reaper's job, not the liveness checkpoint.
+        let to_checkpoint: Vec<String> = {
+            let rows = self.rows.read().await;
+            rows.values()
+                .filter(|r| {
+                    !matches!(
+                        r.state.presence,
+                        ExecutorPresence::Lost | ExecutorPresence::Reaped
+                    )
+                })
+                .filter_map(|r| r.lease_id.clone())
+                .collect()
+        };
+
+        let mut checkpointed = 0usize;
+        for lease_id in to_checkpoint {
+            match sink.checkpoint_last_seen(&lease_id).await {
+                Ok(()) => checkpointed += 1,
+                Err(e) => {
+                    warn!(
+                        component = "executor-presence",
+                        lease_id = %lease_id,
+                        error = %e,
+                        "presence checkpoint write failed; will retry next tick"
+                    );
+                }
+            }
+        }
+        checkpointed
     }
 
     /// SC7: stash the live QUIC connection for `executor_id` so REST
@@ -438,6 +567,23 @@ impl ExecutorPresenceRegistry {
         rows.insert(
             executor_id.to_string(),
             ExecutorRecord::new(executor_id, vm_id, now),
+        );
+    }
+
+    /// Register a freshly-enrolled executor together with the durable lease id
+    /// it backs, so the periodic checkpoint (M8d) can persist its minimum
+    /// durable state. Otherwise identical to [`register`](Self::register).
+    pub async fn register_with_lease(
+        &self,
+        executor_id: &str,
+        vm_id: &str,
+        lease_id: &str,
+        now: Instant,
+    ) {
+        let mut rows = self.rows.write().await;
+        rows.insert(
+            executor_id.to_string(),
+            ExecutorRecord::new(executor_id, vm_id, now).with_lease_id(lease_id),
         );
     }
 

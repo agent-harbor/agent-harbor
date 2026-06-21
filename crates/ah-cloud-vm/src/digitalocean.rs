@@ -404,6 +404,7 @@ impl CloudOrchestrator for DigitalOceanOrchestrator {
                     state,
                     tags,
                     session_group_id: None,
+                    created_at: d.get("created_at").and_then(|v| v.as_str()).map(str::to_string),
                 });
             }
         }

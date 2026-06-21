@@ -186,6 +186,14 @@ pub struct CommandStore<'a> {
     pool: &'a AnyPool,
 }
 
+// Read-routing policy (§4): the command queue is claimed + redelivered
+// read-after-write (FOR UPDATE SKIP LOCKED on the primary); a replica read
+// could re-dispatch an already-claimed command. Strong/primary only.
+impl crate::connection::RoutedReads for CommandStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
+}
+
 impl<'a> CommandStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
         Self { pool }

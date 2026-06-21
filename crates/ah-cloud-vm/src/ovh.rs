@@ -426,6 +426,7 @@ impl CloudOrchestrator for OvhCloudOrchestrator {
                 // No tag surface: identity is matched by recorded vm_id.
                 tags: std::collections::BTreeMap::new(),
                 session_group_id: None,
+                created_at: inst.get("created").and_then(|v| v.as_str()).map(str::to_string),
             });
         }
         Ok(out)

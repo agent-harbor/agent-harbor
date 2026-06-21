@@ -100,7 +100,110 @@ pub struct ReconcileConfig {
     pub quarantine_min_scans: i64,
     /// When set, destructive reconciliation is disabled (quarantine-only
     /// mode) — the DB-restore runbook (§3) brings the server up like this.
+    /// This is the deletion kill-switch the [`RestoreRunbook`] toggles: it
+    /// stays `true` for the entire runbook and only flips to `false` (resuming
+    /// normal reaping) once reconciliation completes AND the operator has
+    /// approved the remaining unknown set.
     pub quarantine_only: bool,
+    /// When `Some`, the reconciler is operating the DB-restore runbook (§3):
+    /// it came up after a PITR/restore, so a tagged resource with no lease can
+    /// legitimately be live work the restore rewound. Destructive reconcile is
+    /// force-disabled while this is set regardless of `quarantine_only`, and
+    /// the runbook drives the explicit inventory→compare→reconstruct→approve→
+    /// resume sequence.
+    pub restore: Option<RestoreMode>,
+}
+
+/// DB-restore runbook state (Durable-Execution-State-and-HA §3 / M8d).
+///
+/// Realizes the operational restore procedure as a switchable MODE rather than
+/// an automatic reap:
+///
+/// 1. bring up in **quarantine-only mode** — destructive reconciliation is
+///    disabled (enforced by [`Reconciler`] whenever `restore.is_some()`);
+/// 2. **inventory every provider account/region** before re-enabling deletion;
+/// 3. compare each resource's **creation time against the restored DB
+///    horizon** — resources newer than the horizon are EXPECTED to be unknown;
+/// 4. **reconstruct leases** wherever ownership can be proven from tags
+///    (`ah-lease-id`) / recorded handles;
+/// 5. require **operator approval** for the remaining unknown set;
+/// 6. resume normal reaping **only after** reconciliation completes.
+#[derive(Debug, Clone)]
+pub struct RestoreMode {
+    /// The restored database horizon (RFC-3339 UTC): the point-in-time the DB
+    /// was restored to. A resource created strictly after this is the expected
+    /// kind of "unknown" — work the restore rewound — and must NOT be reaped.
+    pub db_horizon: String,
+    /// Operator approval for the remaining unknown set (resources that are
+    /// older than the horizon AND could not be lease-reconstructed). Deletion
+    /// stays disabled until this is `true` — the human gate in step 5.
+    pub operator_approved_unknown_set: bool,
+    /// Set to `true` by [`Reconciler::run_restore_runbook`] once a full
+    /// inventory + compare + reconstruct pass has completed. Normal reaping may
+    /// only resume when this AND `operator_approved_unknown_set` are both true.
+    pub reconciliation_complete: bool,
+}
+
+impl RestoreMode {
+    /// Start a restore runbook at the given restored DB horizon. Approval and
+    /// completion both start `false` — the runbook must run + the operator must
+    /// approve before normal reaping resumes.
+    pub fn new(db_horizon: impl Into<String>) -> Self {
+        Self {
+            db_horizon: db_horizon.into(),
+            operator_approved_unknown_set: false,
+            reconciliation_complete: false,
+        }
+    }
+
+    /// Whether normal destructive reaping is allowed to resume: reconciliation
+    /// has completed AND the operator approved the remaining unknown set.
+    pub fn may_resume_reaping(&self) -> bool {
+        self.reconciliation_complete && self.operator_approved_unknown_set
+    }
+}
+
+/// The disposition of one tagged-but-unleased resource under the restore
+/// runbook (§3 step 3/4/5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreDisposition {
+    /// Created strictly after the restored DB horizon → EXPECTED unknown (work
+    /// the restore rewound). Never reaped; recorded + alerted, left running.
+    NewerThanHorizon,
+    /// Ownership proven from the `ah-lease-id` tag (or recorded vm_id handle):
+    /// the lease can be reconstructed, so the resource is adopted, not reaped.
+    LeaseReconstructable,
+    /// Older than the horizon AND not lease-reconstructable: goes into the
+    /// operator-approval set. Deletion requires explicit approval.
+    RequiresOperatorApproval,
+}
+
+/// One entry in the restore-runbook report: a tagged resource and how the
+/// runbook classified it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreFinding {
+    pub orchestrator: String,
+    pub vm_id: String,
+    pub lease_id: Option<String>,
+    pub created_at: Option<String>,
+    pub disposition: RestoreDisposition,
+}
+
+/// Summary of one restore-runbook pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreRunbookReport {
+    /// Orchestrators whose inventory returned "state unknown" (exit 47) — the
+    /// runbook cannot complete while any account is un-inventoried.
+    pub deferred_orchestrators: Vec<String>,
+    /// Every tagged-but-unleased resource and its disposition.
+    pub findings: Vec<RestoreFinding>,
+    /// Leases reconstructed (adopted) from proven ownership this pass.
+    pub reconstructed_leases: Vec<String>,
+    /// The remaining unknown set requiring operator approval before deletion.
+    pub requires_operator_approval: Vec<String>,
+    /// `true` once a full inventory completed with no deferred orchestrator —
+    /// the precondition for resuming reaping (with operator approval).
+    pub reconciliation_complete: bool,
 }
 
 impl ReconcileConfig {
@@ -115,7 +218,29 @@ impl ReconcileConfig {
             quarantine_min_age: Duration::from_secs(3600),
             quarantine_min_scans: 2,
             quarantine_only: false,
+            restore: None,
         }
+    }
+
+    /// Enter the DB-restore runbook mode at the given restored DB horizon. This
+    /// force-disables destructive reconciliation (sets `quarantine_only`) until
+    /// the runbook completes and the operator approves the unknown set.
+    pub fn with_restore_mode(mut self, restore: RestoreMode) -> Self {
+        self.quarantine_only = true;
+        self.restore = Some(restore);
+        self
+    }
+
+    /// Whether destructive reaping is currently permitted. Reaping is disabled
+    /// while `quarantine_only` is set OR while a restore runbook is active and
+    /// not yet cleared to resume (reconciliation complete + operator approval).
+    pub fn destructive_reaping_allowed(&self) -> bool {
+        if let Some(restore) = &self.restore {
+            if !restore.may_resume_reaping() {
+                return false;
+            }
+        }
+        !self.quarantine_only
     }
 
     /// Set the salvage window, clamped up to `reattach_window` so it can
@@ -262,6 +387,217 @@ impl Reconciler {
     pub async fn run_startup_pass(&self) -> ReconcileReport {
         info!("M3: running reconciler startup pass before admitting new launches");
         self.reconcile_once().await
+    }
+
+    /// Run the **DB-restore runbook** (Durable-Execution-State-and-HA §3 /
+    /// M8d). Requires the reconciler to be in restore mode
+    /// ([`ReconcileConfig::with_restore_mode`]); returns an error report
+    /// otherwise so this can never run destructively by accident.
+    ///
+    /// The runbook performs, as a single switchable mode:
+    ///
+    /// 1. **quarantine-only**: destructive reconcile is force-disabled for the
+    ///    whole pass (`quarantine_only` is set by `with_restore_mode`);
+    /// 2. **inventory every provider account/region** — a `StateUnknown`
+    ///    (exit 47) or list error on ANY orchestrator leaves it deferred and
+    ///    blocks `reconciliation_complete`;
+    /// 3. **compare creation time vs the restored DB horizon** — a resource
+    ///    created strictly after the horizon is the EXPECTED unknown
+    ///    ([`RestoreDisposition::NewerThanHorizon`]) and is never reaped;
+    /// 4. **reconstruct leases** for resources whose ownership is provable from
+    ///    the `ah-lease-id` tag (or recorded vm_id handle)
+    ///    ([`RestoreDisposition::LeaseReconstructable`]);
+    /// 5. the remaining unknowns (older than the horizon, not reconstructable)
+    ///    go into the operator-approval set
+    ///    ([`RestoreDisposition::RequiresOperatorApproval`]) — deletion is
+    ///    withheld until the operator approves.
+    ///
+    /// It records every unknown resource in the durable quarantine store +
+    /// alerts (reusing the §3 quarantine path) and NEVER deletes — even past
+    /// the normal threshold — so a restore can never reap live cloud work.
+    pub async fn run_restore_runbook(&self) -> RestoreRunbookReport {
+        let mut report = RestoreRunbookReport::default();
+
+        let restore = match &self.config.restore {
+            Some(r) => r.clone(),
+            None => {
+                warn!(
+                    "M8d: run_restore_runbook called without restore mode active; refusing to run"
+                );
+                return report;
+            }
+        };
+
+        info!(
+            db_horizon = %restore.db_horizon,
+            "M8d: running DB-restore runbook (quarantine-only; will not reap live cloud resources)"
+        );
+
+        let scan_id = ah_local_db::instance_leases::now_iso8601_pub();
+        let mut all_inventoried = true;
+
+        for (orchestrator_id, adapter) in &self.orchestrators {
+            // Step 2: inventory THIS provider account/region.
+            let filter = ListFilter {
+                tags: owner_tags(&self.config.deployment_id).into_iter().collect(),
+            };
+            let discovered = match list_tagged_resource_inventory(adapter, filter).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        orchestrator = %orchestrator_id,
+                        error = %e,
+                        "M8d: restore-runbook inventory failed; cannot complete reconciliation while an account is un-inventoried"
+                    );
+                    report.deferred_orchestrators.push(orchestrator_id.clone());
+                    all_inventoried = false;
+                    continue;
+                }
+            };
+
+            let store = LeaseStore::new(&self.pool);
+            let leases = match store.list_active_by_orchestrator(orchestrator_id).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(orchestrator = %orchestrator_id, error = %e, "M8d: restore-runbook lease list failed");
+                    report.deferred_orchestrators.push(orchestrator_id.clone());
+                    all_inventoried = false;
+                    continue;
+                }
+            };
+            let known_lease_ids: std::collections::HashSet<String> =
+                leases.iter().map(|l| l.lease_id.clone()).collect();
+            let known_vm_ids: std::collections::HashSet<String> = leases
+                .iter()
+                .filter_map(|l| l.vm_id.clone())
+                .filter(|id| !id.is_empty())
+                .collect();
+
+            for r in &discovered {
+                let lease_tag = r.tags.get(AH_LEASE_TAG).cloned();
+                // A resource that maps to a live lease is already tracked —
+                // nothing for the runbook to classify.
+                let is_known = lease_tag
+                    .as_ref()
+                    .map(|lid| known_lease_ids.contains(lid))
+                    .unwrap_or(false)
+                    || known_vm_ids.contains(&r.vm_id);
+                if is_known {
+                    continue;
+                }
+
+                // Record + alert in the durable quarantine store (NEVER delete
+                // in restore mode), reusing the §3 discipline.
+                let mut total_quarantined = 0u64;
+                self.handle_unknown(
+                    adapter,
+                    orchestrator_id,
+                    r,
+                    &scan_id,
+                    &mut ReconcileReport::default(),
+                    &mut total_quarantined,
+                )
+                .await;
+
+                // Step 3/4/5: classify this unknown resource.
+                let disposition = if created_after_horizon(&r.created_at, &restore.db_horizon) {
+                    RestoreDisposition::NewerThanHorizon
+                } else if lease_tag.is_some() {
+                    // Ownership provable from the I2 tag → reconstruct the lease.
+                    if let Some(lid) = &lease_tag {
+                        if self.reconstruct_lease_from_tag(orchestrator_id, r, lid).await {
+                            report.reconstructed_leases.push(lid.clone());
+                        }
+                    }
+                    RestoreDisposition::LeaseReconstructable
+                } else {
+                    // Older than horizon (or creation time unknown) AND no
+                    // provable ownership → the operator-approval set.
+                    report.requires_operator_approval.push(r.vm_id.clone());
+                    RestoreDisposition::RequiresOperatorApproval
+                };
+
+                report.findings.push(RestoreFinding {
+                    orchestrator: orchestrator_id.clone(),
+                    vm_id: r.vm_id.clone(),
+                    lease_id: lease_tag,
+                    created_at: r.created_at.clone(),
+                    disposition,
+                });
+            }
+        }
+
+        // Step 6 precondition: reconciliation is only "complete" when every
+        // account was inventoried. Normal reaping additionally requires the
+        // operator to have approved the unknown set (checked by
+        // `RestoreMode::may_resume_reaping`).
+        report.reconciliation_complete = all_inventoried;
+
+        info!(
+            findings = report.findings.len(),
+            reconstructed = report.reconstructed_leases.len(),
+            requires_approval = report.requires_operator_approval.len(),
+            deferred = report.deferred_orchestrators.len(),
+            reconciliation_complete = report.reconciliation_complete,
+            "M8d: DB-restore runbook pass complete (no resources reaped)"
+        );
+        report
+    }
+
+    /// Reconstruct (adopt) a durable lease for a tagged-but-unleased resource
+    /// whose ownership is proven by its `ah-lease-id` tag — §3 step 4. Records
+    /// the lease in `creating`/`running` so the next normal reconcile renews it
+    /// instead of quarantining it. Returns `true` on a successful adopt.
+    async fn reconstruct_lease_from_tag(
+        &self,
+        orchestrator_id: &str,
+        resource: &TaggedResource,
+        lease_id: &str,
+    ) -> bool {
+        let store = LeaseStore::new(&self.pool);
+        // If the lease already exists (e.g. partial restore), nothing to do.
+        if matches!(store.get(lease_id).await, Ok(Some(_))) {
+            return true;
+        }
+        let tenant = resource
+            .tags
+            .get("ah-tenant")
+            .cloned()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        let team = resource.tags.get("ah-team").cloned().unwrap_or_else(|| tenant.clone());
+        let params = ah_local_db::IntendParams {
+            lease_id: lease_id.to_string(),
+            tenant_id: tenant,
+            team_id: team,
+            orchestrator: orchestrator_id.to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            session_id: resource.session_group_id.clone(),
+            session_group_id: resource.session_group_id.clone(),
+            shard_id: None,
+            region: None,
+            attributes: None,
+        };
+        if let Err(e) = store.intend(&params).await {
+            warn!(orchestrator = %orchestrator_id, lease_id = %lease_id, error = %e, "M8d: lease reconstruction (intend) failed");
+            return false;
+        }
+        // Adopt the substrate id + drive to running so the next normal pass
+        // renews rather than re-quarantines it.
+        let _ = store
+            .record_substrate_id(
+                lease_id,
+                Some(resource.vm_id.as_str()),
+                resource.cloud_resource_uri.as_deref(),
+            )
+            .await;
+        let _ = store.mark_running(lease_id, None).await;
+        info!(
+            orchestrator = %orchestrator_id,
+            lease_id = %lease_id,
+            vm_id = %resource.vm_id,
+            "M8d: reconstructed lease from proven ownership tag (adopted, not reaped)"
+        );
+        true
     }
 
     /// M6 (§6): the EFFECTIVE salvage window for the current pass. It is the
@@ -752,6 +1088,36 @@ impl Reconciler {
             None => false,
         }
     }
+}
+
+/// Parse an RFC-3339 / ISO-8601 timestamp to a UTC datetime, tolerating both a
+/// `Z`-suffixed `%Y-%m-%dT%H:%M:%S%.fZ` form and a full RFC-3339 with offset.
+fn parse_iso8601_utc(iso: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.fZ")
+                .ok()
+                .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+        })
+}
+
+/// DB-restore runbook (§3 step 3): is the resource's creation time strictly
+/// AFTER the restored DB horizon? `true` means it is the EXPECTED kind of
+/// unknown — work the restore rewound — and must never be reaped. An absent or
+/// unparseable creation time returns `false` (creation-time-unknown is treated
+/// conservatively: it does NOT qualify for the safe "newer than horizon"
+/// disposition, so it falls through to lease-reconstruction or the
+/// operator-approval set).
+fn created_after_horizon(created_at: &Option<String>, db_horizon: &str) -> bool {
+    let (Some(created), Some(horizon)) = (
+        created_at.as_deref().and_then(parse_iso8601_utc),
+        parse_iso8601_utc(db_horizon),
+    ) else {
+        return false;
+    };
+    created > horizon
 }
 
 /// Parse an ISO-8601 timestamp and return the age from now (UTC).

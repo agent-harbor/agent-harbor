@@ -203,6 +203,7 @@ impl CloudOrchestrator for MockCloud {
                 state: r.state,
                 tags: r.tags.clone(),
                 session_group_id: None,
+                created_at: None,
             })
             .collect())
     }

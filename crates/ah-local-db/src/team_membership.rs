@@ -33,6 +33,15 @@ pub struct TeamMembershipStore<'a> {
     pool: &'a AnyPool,
 }
 
+// Read-routing policy (Durable-Execution-State-and-HA §4): membership is an
+// authorization input, so its reads MUST be strong/primary — a replica's lag
+// could otherwise admit a just-revoked member. `Database::store_pool` pins this
+// store to the writer pool.
+impl crate::connection::RoutedReads for TeamMembershipStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
+}
+
 impl<'a> TeamMembershipStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
         Self { pool }
