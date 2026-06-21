@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use ah_ipc::{BoxedIpcStream, IpcListener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
@@ -80,8 +80,8 @@ pub enum EnrollmentStatusState {
 /// `0600` and only the daemon's own UID can connect. M11's production
 /// startup uses [`bind_control_socket_secure`] to widen the group to
 /// `ah-enroll-admin` per Executor-Enrollment.md §2.3.1.
-pub fn bind_control_socket(path: &Path) -> Result<UnixListener> {
-    let listener = bind_unix_listener(path)?;
+pub fn bind_control_socket(path: &Path) -> Result<IpcListener> {
+    let listener = bind_listener(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -101,8 +101,8 @@ pub fn bind_control_socket_secure(
     path: &Path,
     backend: &dyn crate::server::perm_setup::PermBackend,
     groups: &crate::server::perm_setup::GroupIds,
-) -> Result<UnixListener> {
-    let listener = bind_unix_listener(path)?;
+) -> Result<IpcListener> {
+    let listener = bind_listener(path)?;
     crate::server::perm_setup::apply_perm_spec(
         backend,
         path,
@@ -115,21 +115,21 @@ pub fn bind_control_socket_secure(
 
 /// Shared bind / mkdir-parent / stale-cleanup helper used by both the
 /// M9 and M11 entry points above.
-fn bind_unix_listener(path: &Path) -> Result<UnixListener> {
+fn bind_listener(path: &Path) -> Result<IpcListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create runtime dir {}", parent.display()))?;
     }
-    // Stale socket from a previous run.
+    // Stale socket from a previous run (no-op for Windows named pipes).
     let _ = std::fs::remove_file(path);
 
-    UnixListener::bind(path).with_context(|| format!("bind unix socket at {}", path.display()))
+    IpcListener::bind(path).with_context(|| format!("bind IPC listener at {}", path.display()))
 }
 
 /// Daemon-side accept loop. Returns when `shutdown` is notified or the
 /// listener errors fatally.
 pub async fn serve(
-    listener: UnixListener,
+    mut listener: IpcListener,
     state: Arc<DaemonState>,
     registry_path: PathBuf,
     shutdown: Arc<Notify>,
@@ -142,7 +142,7 @@ pub async fn serve(
             }
             accept = listener.accept() => {
                 match accept {
-                    Ok((stream, _)) => {
+                    Ok(stream) => {
                         let state = state.clone();
                         let registry_path = registry_path.clone();
                         let shutdown = shutdown.clone();
@@ -168,7 +168,7 @@ pub async fn serve(
 }
 
 async fn handle_connection(
-    mut stream: UnixStream,
+    mut stream: BoxedIpcStream,
     state: Arc<DaemonState>,
     registry_path: PathBuf,
     shutdown: Arc<Notify>,
@@ -232,7 +232,7 @@ async fn handle_connection(
 /// one response, closes. Returns an error if the daemon is not
 /// reachable (so callers can fall back to on-disk reads).
 pub async fn send_request(socket: &Path, request: &ControlRequest) -> Result<ControlResponse> {
-    let mut stream = UnixStream::connect(socket)
+    let mut stream = ah_ipc::connect(socket)
         .await
         .with_context(|| format!("connect to control socket {}", socket.display()))?;
     write_frame(&mut stream, request).await?;
@@ -240,7 +240,7 @@ pub async fn send_request(socket: &Path, request: &ControlRequest) -> Result<Con
     Ok(resp)
 }
 
-async fn write_frame<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<()> {
+async fn write_frame<T: Serialize>(stream: &mut BoxedIpcStream, msg: &T) -> Result<()> {
     let payload = serde_json::to_vec(msg).context("serialize control frame")?;
     let len = u32::try_from(payload.len()).context("control frame too large")?;
     if len > MAX_FRAME_LEN {
@@ -252,7 +252,7 @@ async fn write_frame<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(
     Ok(())
 }
 
-async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut BoxedIpcStream) -> Result<T> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await.context("read frame length")?;
     let len = u32::from_be_bytes(len_buf);
