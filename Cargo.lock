@@ -1975,6 +1975,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-m8-faults-check"
+version = "0.2.0"
+dependencies = [
+ "ah-cli",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
+ "ah-local-db",
+ "ah-vm",
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ah-macos-launcher"
 version = "0.2.0"
 dependencies = [

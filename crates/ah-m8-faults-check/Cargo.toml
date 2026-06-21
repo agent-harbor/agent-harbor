@@ -1,0 +1,34 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-m8-faults-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Durable-Execution-State-and-HA M8 fault-injection gate harness binary. Each
+# subcommand is one M8 gate scenario, driven against the REAL durable-HA
+# stores (`ah_local_db`), the REAL operations worker + reconciler (`ah_cli`),
+# and a substrate mock orchestrator (`tests/mock-cloud` semantics, in-process),
+# against a shared Postgres so the multi-node NixOS cell harness can inject
+# deterministic faults (kill -9, nftables partition, DB failover/PITR,
+# clock-step, connection-budget saturation, rolling mixed-schema upgrade) and
+# assert each gate's real property end to end.
+
+[[bin]]
+name = "ah-m8-faults-check"
+path = "src/main.rs"
+
+[dependencies]
+ah-local-db = { path = "../ah-local-db" }
+ah-cli = { path = "../ah-cli" }
+ah-cloud-vm = { path = "../ah-cloud-vm" }
+ah-vm = { path = "../ah-vm" }
+ah-cloud-bootstrap = { path = "../ah-cloud-bootstrap" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }

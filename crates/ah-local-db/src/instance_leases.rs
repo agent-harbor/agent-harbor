@@ -623,6 +623,41 @@ impl<'a> LeaseStore<'a> {
         Ok(())
     }
 
+    /// Backdate a lease's `created_at` (and `updated_at`) to DB-now plus
+    /// `offset_secs` (use a negative offset to make a `creating` lease provably
+    /// past its create-TTL). Test-only helper: it uses DB time so the resulting
+    /// age is correct regardless of any host/DB clock skew (the reconciler's
+    /// create-TTL check is the consumer). Mirrors the `set_deadline_for_test`
+    /// hooks on the shard / gateway / command stores.
+    pub async fn set_created_at_for_test(
+        &self,
+        lease_id: &str,
+        offset_secs: i64,
+    ) -> LeaseResult<()> {
+        let ts = crate::db_time::db_now_plus(self.pool, offset_secs).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE instance_leases
+               SET created_at = ?,
+                   updated_at = ?
+             WHERE lease_id = ?
+            "#,
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(&ts)
+            .bind(&ts)
+            .bind(lease_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(LeaseError::NotFound(lease_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Read a single lease by id.
     pub async fn get(&self, lease_id: &str) -> LeaseResult<Option<InstanceLease>> {
         let sql = portable(self.pool, SELECT_COLUMNS).await?;

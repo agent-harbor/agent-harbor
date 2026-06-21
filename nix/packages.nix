@@ -1206,6 +1206,50 @@
         };
       };
 
+      # Durable-Execution-State-and-HA M8 fault-injection gate harness binary.
+      # Drives the REAL durable-HA stores/operations-worker/reconciler against a
+      # shared Postgres so the multi-node NixOS cell harness can inject
+      # deterministic faults (kill -9, nftables partition, DB failover/PITR,
+      # clock-step, connection-budget saturation, rolling mixed-schema upgrade)
+      # and assert each M8 gate's real property end to end.
+      ah-m8-faults-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-m8-faults-check";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        # The harness depends on the full `ah-cli` (real operations worker +
+        # reconciler), which transitively pulls onnxruntime + alsa — so mirror
+        # the `ah` binary's system deps.
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        };
+        cargoBuildFlags = [
+          "-p"
+          "ah-m8-faults-check"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor M8 fault-injection gate harness";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-m8-faults-check";
+          platforms = platforms.linux;
+        };
+      };
+
       # Musl-based static ah-fs-snapshots-daemon binary
       # Fully static binary with no external dependencies.
       ah-fs-snapshots-daemon-musl =
@@ -1485,6 +1529,8 @@
         ah-admin-api = ah-admin-api-binary;
         # Durable-Execution-State-and-HA M5: two-replica failover system-test harness
         ah-m5-failover-check = ah-m5-failover-check-binary;
+        # Durable-Execution-State-and-HA M8: fault-injection gate harness
+        ah-m8-faults-check = ah-m8-faults-check-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;

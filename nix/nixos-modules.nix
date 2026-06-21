@@ -85,6 +85,18 @@
           inherit pkgs system;
         };
 
+        # Durable-Execution-State-and-HA M8: the multi-node cell fault-injection
+        # harness — HA Postgres pair (primary + streaming standby) behind a
+        # balancer, two cell replicas running the REAL durable-HA stores/
+        # workers/reconciler via `ah-m8-faults-check`, with deterministic fault
+        # injectors (kill -9, nftables partition, standby promotion/failover)
+        # covering the full M8 gate matrix
+        # (nixos_test_m8_fault_injection_cell).
+        ah-m8-faults-test = import ./nixos-modules/tests/ah-m8-faults-test.nix {
+          inherit pkgs system;
+          ah-m8-faults-check = self'.packages.ah-m8-faults-check or null;
+        };
+
         # ah-autoscaler-test is not yet implemented
         # TODO: Create test file when the module is ready for testing
       };
