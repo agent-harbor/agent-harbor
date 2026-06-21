@@ -260,6 +260,14 @@ pub struct LeaseStore<'a> {
     pool: &'a AnyPool,
 }
 
+// Read-routing policy (§4): lease state is in the strong-read set — reaping,
+// renewal, and fencing all read-after-write the same lease rows, so a replica
+// read could reap a still-live lease or skip a stale one.
+impl crate::connection::RoutedReads for LeaseStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
+}
+
 impl<'a> LeaseStore<'a> {
     /// Construct a store over the given connection pool.
     pub fn new(pool: &'a AnyPool) -> Self {

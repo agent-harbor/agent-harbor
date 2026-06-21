@@ -514,6 +514,7 @@ impl CloudOrchestrator for OpenStackOrchestrator {
                     state: openstack_status_to_vmstate(nova_status),
                     tags,
                     session_group_id: None,
+                    created_at: srv.get("created").and_then(|v| v.as_str()).map(str::to_string),
                 });
             }
         }

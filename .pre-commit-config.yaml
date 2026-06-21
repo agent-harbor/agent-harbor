@@ -297,6 +297,26 @@ repos:
         files: \.(milestones|plan)\.org$
         types: [file]
 
+      - id: milestone-status-gate
+        name: Milestone status gate (evidence-derived)
+        # Durable-Execution-State-and-HA M8 CI status gate: a milestone may only
+        # claim `:status: completed` when every linked verification test is
+        # `passing`. Status must be evidence-derived, not a hand-set label, so a
+        # `completed` milestone with any `pending`/`failing` verification test
+        # fails the build.
+        #
+        # The gate is general-purpose (`ah lint --status-gate <path>` works on
+        # any milestone file or directory). It is enforced here on the
+        # Durable-Execution-State-and-HA milestones file — the file M8 owns and
+        # the canonical place the evidence-derived-status rule is asserted.
+        # Other initiative milestone files carry pre-existing pending-test debt;
+        # run `just lint-milestone-status-gate` to gate the whole tree once that
+        # debt is cleared, then widen this hook to `specs`.
+        entry: ah lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
+        language: system
+        files: ^specs/Public/Durable-Execution-State-and-HA\.milestones\.org$
+        pass_filenames: false
+
       # ========================================================================
       # TOML formatting
       # ========================================================================

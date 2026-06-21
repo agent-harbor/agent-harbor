@@ -659,6 +659,11 @@ impl CloudOrchestrator for KubeVirtOrchestrator {
                     state: kubevirt_phase_to_vmstate(phase),
                     tags,
                     session_group_id: None,
+                    created_at: item
+                        .get("metadata")
+                        .and_then(|m| m.get("creationTimestamp"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                 });
             }
         }

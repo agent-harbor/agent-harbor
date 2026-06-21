@@ -72,7 +72,8 @@ impl Error {
 
 /// Database connection and management.
 pub use connection::{
-    Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
+    Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig,
+    ReadConsistency, RoutedReads, SslMode,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and

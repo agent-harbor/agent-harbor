@@ -18,6 +18,7 @@
 
 mod parser;
 mod rules;
+pub mod status_gate;
 
 use clap::Args;
 use colored::Colorize;
@@ -37,6 +38,14 @@ pub struct LintArgs {
     /// Only validate test name references (milestone files)
     #[arg(long)]
     pub check_tests: bool,
+
+    /// Run the evidence-derived milestone status gate: fail the build when a
+    /// milestone whose `:status:` is `completed` has any linked verification
+    /// test that is not `passing`. This is the CI status-gate deliverable
+    /// (Durable-Execution-State-and-HA M8); status must be evidence-derived,
+    /// not a hand-set label. Combinable with the ordinary structure lint.
+    #[arg(long)]
+    pub status_gate: bool,
 
     /// Output format
     #[arg(long, value_enum, default_value = "text")]
@@ -90,15 +99,53 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     let mut total_errors = 0;
     let mut total_warnings = 0;
 
-    for file_path in &files {
-        let result = lint_file(file_path, check_tests, check_paths)?;
+    // The structural lint (sections/properties/vocabulary/test-existence) is
+    // the default. `--status-gate` is a FOCUSED check that runs ONLY the
+    // evidence-derived status gate, so a CI gate job reports exactly the
+    // completed-but-failing violations without being conflated with unrelated
+    // structural debt. The two checks are still composable: run `ah lint`
+    // (structure) and `ah lint --status-gate` (status) as separate steps.
+    if !args.status_gate {
+        for file_path in &files {
+            let result = lint_file(file_path, check_tests, check_paths)?;
 
-        if let LintOutputFormat::Text = &args.format {
-            print_result(file_path, &result);
+            if let LintOutputFormat::Text = &args.format {
+                print_result(file_path, &result);
+            }
+
+            total_errors += result.errors.len();
+            total_warnings += result.warnings.len();
         }
+    }
 
-        total_errors += result.errors.len();
-        total_warnings += result.warnings.len();
+    // Evidence-derived status gate (M8 deliverable): a milestone may only
+    // claim `:status: completed` when every linked verification test is
+    // passing. Each violation counts as a hard error.
+    if args.status_gate {
+        for file_path in &files {
+            // The gate only judges milestone files; `.plan.org` / `.status.org`
+            // are still parsed by the same tree, so the section walk is a no-op
+            // for files without a `* Milestones` section.
+            let violations = status_gate::check_path(file_path)?;
+            for v in &violations {
+                if let LintOutputFormat::Text = &args.format {
+                    println!(
+                        "\n{}:",
+                        file_path.display().to_string().bold()
+                    );
+                    println!(
+                        "  {} {}:{}: milestone '{}' is :status: completed but verification test '{}' is '{}' (not passing); status must be evidence-derived",
+                        "[STATUS-GATE]".red().bold(),
+                        "Line".dimmed(),
+                        v.test_line,
+                        v.milestone_title,
+                        v.test_name,
+                        v.test_status,
+                    );
+                }
+            }
+            total_errors += violations.len();
+        }
     }
 
     if let LintOutputFormat::Text = &args.format {

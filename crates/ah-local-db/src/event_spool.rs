@@ -328,12 +328,29 @@ pub enum AppendOutcome {
 /// cumulative ack ONLY after the append is durable. Both dialects (SQLite local
 /// + PostgreSQL HA) via [`portable`].
 pub struct EventAppendStore<'a> {
+    /// Writer/primary pool. ALL durability + ack + dedup reads use this — they
+    /// are read-after-write for the replay contract and must never observe a
+    /// lagging replica.
     pool: &'a AnyPool,
+    /// Optional replica reader pool for the explicitly stale-tolerant history
+    /// projection rebuild ([`read_history_after`](Self::read_history_after)).
+    /// `None` falls back to the primary. Set via [`with_reader`](Self::with_reader).
+    reader: Option<&'a AnyPool>,
 }
 
 impl<'a> EventAppendStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self { pool, reader: None }
+    }
+
+    /// Attach a replica reader pool used ONLY by the stale-tolerant history
+    /// projection read [`read_history_after`](Self::read_history_after). The
+    /// durability/ack/dedup path keeps using the primary. Pass the pool that
+    /// [`crate::Database::reader_pool`] returns for
+    /// [`crate::connection::ReadConsistency::StaleTolerant`].
+    pub fn with_reader(mut self, reader: &'a AnyPool) -> Self {
+        self.reader = Some(reader);
+        self
     }
 
     /// Append one frame durably. Returns [`AppendOutcome::Deduped`] without a
@@ -540,6 +557,71 @@ impl<'a> EventAppendStore<'a> {
             })
             .collect()
     }
+
+    /// Read durable frames after a cursor sequence for the **stale-tolerant
+    /// history / projection-rebuild** view (§4 read-routing policy: replicas
+    /// are allowed only for explicitly stale-tolerant history/analytics).
+    ///
+    /// Unlike [`read_after`](Self::read_after) — which serves the gap-free
+    /// resume on the primary so the replay contract is exact — this read serves
+    /// after-the-fact history browsing where a few seconds of replica lag is
+    /// acceptable. It routes to the configured replica reader pool when one was
+    /// attached with [`with_reader`](Self::with_reader), and falls back to the
+    /// primary otherwise. The high-volume `event_append_log` is the
+    /// time-partition target for this read path (see the migration notes).
+    pub async fn read_history_after(
+        &self,
+        session_id: &str,
+        stream_id: &str,
+        producer_epoch: i64,
+        after_sequence: i64,
+    ) -> SpoolResult<Vec<EventFrame>> {
+        let read_pool = self.reader.unwrap_or(self.pool);
+        let sql = portable(
+            read_pool,
+            r#"SELECT session_id, stream_id, producer_epoch, sequence_number,
+                      data_class, kind, payload
+                 FROM event_append_log
+                WHERE session_id = ? AND stream_id = ?
+                  AND producer_epoch = ? AND sequence_number > ?
+                ORDER BY sequence_number ASC"#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(stream_id)
+            .bind(producer_epoch)
+            .bind(after_sequence)
+            .fetch_all(read_pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let dc: String = row.try_get("data_class")?;
+                Ok(EventFrame {
+                    id: FrameId {
+                        session_id: row.try_get("session_id")?,
+                        stream_id: row.try_get("stream_id")?,
+                        producer_epoch: row.try_get("producer_epoch")?,
+                        sequence_number: row.try_get("sequence_number")?,
+                    },
+                    data_class: DataClass::from_str_opt(&dc)
+                        .ok_or_else(|| SpoolError::Corrupt(format!("data_class {dc}")))?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                })
+            })
+            .collect()
+    }
+}
+
+// Read-routing policy (§4): the append store's CRITICAL reads (ack watermark,
+// dedup pre-check, resume `read_after`) are read-after-write for the replay
+// contract → Strong/primary. Its one stale-tolerant read,
+// `read_history_after`, opts into the replica explicitly via `with_reader`, so
+// the store as a whole declares Strong (the safe default for `store_pool`).
+impl crate::connection::RoutedReads for EventAppendStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
 }
 
 // ===========================================================================

@@ -418,6 +418,10 @@ impl CloudOrchestrator for NomadOrchestrator {
                 state: nomad_status_to_vmstate(job_status),
                 tags,
                 session_group_id: None,
+                // Nomad reports SubmitTime as epoch-nanoseconds, not RFC-3339;
+                // not normalized on the list path, so the restore runbook treats
+                // it as creation-time-unknown.
+                created_at: None,
             });
         }
         Ok(out)

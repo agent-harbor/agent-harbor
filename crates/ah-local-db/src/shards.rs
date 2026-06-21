@@ -122,6 +122,13 @@ pub struct ServerNodeStore<'a> {
     pool: &'a AnyPool,
 }
 
+// Read-routing policy (§4): node liveness participates in shard-ownership
+// decisions, a strong/primary read.
+impl crate::connection::RoutedReads for ServerNodeStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
+}
+
 impl<'a> ServerNodeStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
         Self { pool }
@@ -265,6 +272,14 @@ impl<'a> SalvageWindowStore<'a> {
 /// Leaderless shard ownership coordinator over the `shards` table.
 pub struct ShardStore<'a> {
     pool: &'a AnyPool,
+}
+
+// Read-routing policy (§4): shard ownership is in the strong-read set — an
+// owner check off a lagging replica could let two replicas believe they own
+// the same shard.
+impl crate::connection::RoutedReads for ShardStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
 }
 
 impl<'a> ShardStore<'a> {

@@ -566,6 +566,10 @@ impl CloudOrchestrator for GcpComputeOrchestrator {
                     state,
                     tags,
                     session_group_id: None,
+                    created_at: inst
+                        .get("creationTimestamp")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                 });
             }
         }

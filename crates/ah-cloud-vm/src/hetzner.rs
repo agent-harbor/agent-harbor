@@ -511,6 +511,7 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
                     state,
                     tags,
                     session_group_id: None,
+                    created_at: srv.get("created").and_then(|v| v.as_str()).map(str::to_string),
                 });
             }
         }

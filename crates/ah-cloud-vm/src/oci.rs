@@ -397,6 +397,7 @@ impl CloudOrchestrator for OciComputeOrchestrator {
                 state: oci_state_to_vmstate(lifecycle),
                 tags,
                 session_group_id: None,
+                created_at: inst.get("timeCreated").and_then(|v| v.as_str()).map(str::to_string),
             });
         }
         Ok(out)

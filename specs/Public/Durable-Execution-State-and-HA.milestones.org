@@ -760,6 +760,20 @@
       description: a load run measures each capacity-envelope dimension (executor conns/gateway + drain rate, API sustained/burst, claim-latency p95/p99, queue churn/bloat, per-workload conn budgets, per-org concurrency+fairness, event-backlog bytes/age + recovery, reconciliation delay) and asserts each against its SLO; staying on Postgres queues is justified only while the envelope holds.
     - test_name: ci_rejects_completed_with_failing_tests
       description: a milestone marked completed whose linked test is not passing fails the status-gate CI check.
+      status: passing
+      impl: ci_rejects_completed_with_failing_tests in crates/ah-cli/tests/durable_execution_m8d.rs (status gate in crates/ah-cli/src/lint/status_gate.rs; wired via `ah lint --status-gate`, the `milestone-status-gate` pre-commit hook, and `just lint-milestone-status-gate`)
+    - test_name: read_routing_strong_reads_go_to_primary
+      description: the read-routing policy (M8d) pins strong reads (authz/membership/shard-ownership/lease/operation state, read-after-write) to the writer/primary and never a replica; stale-tolerant history reads may use a configured replica reader, falling back to the primary when none is configured. Each store declares its required consistency via RoutedReads.
+      status: passing
+      impl: read_routing_strong_reads_go_to_primary in crates/ah-cli/tests/durable_execution_m8d.rs (ReadConsistency/RoutedReads + Database::reader_pool/store_pool in crates/ah-local-db/src/connection.rs)
+    - test_name: transient_health_checkpointed_not_per_heartbeat
+      description: executor heartbeats live in gateway memory and never synchronously hit the OLTP primary (M8d); a burst of N heartbeats produces ZERO OLTP writes and only the periodic checkpoint persists the minimum durable state (one write per live executor per tick, not per beat).
+      status: passing
+      impl: transient_health_checkpointed_not_per_heartbeat in crates/ah-cli/tests/durable_execution_m8d.rs (ExecutorPresenceRegistry::checkpoint_presence + PresenceCheckpointSink in crates/ah-rest-server/src/executor_presence.rs)
+    - test_name: restore_runbook_quarantine_only_does_not_reap
+      description: in the DB-restore runbook mode (M8d / §3) an unknown tagged resource is NOT deleted even past the normal quarantine threshold; the runbook inventories all accounts, compares creation time vs the restored DB horizon, reconstructs provable leases, routes the rest to the operator-approval set, and resumes reaping only after reconciliation completes AND the operator approves.
+      status: passing
+      impl: restore_runbook_quarantine_only_does_not_reap in crates/ah-cli/tests/durable_execution_m8d.rs (RestoreMode + Reconciler::run_restore_runbook in crates/ah-cli/src/agent/reconciler.rs)
     - test_name: cross_tenant_attack_matrix
       description: scripted cross-tenant access attempts across Postgres (RLS), object storage + signed URLs, caches, search indices, SSE/event streams, and executor filesystems all fail; no plane leaks another tenant's data.
 

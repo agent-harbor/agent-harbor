@@ -47,6 +47,61 @@ fn ensure_drivers_installed() {
     });
 }
 
+/// Read-routing consistency requirement (Durable-Execution-State-and-HA §4,
+/// the "Read routing policy" M8 deliverable).
+///
+/// The shared HA Postgres has a single **writer/primary** and zero or more
+/// **read replicas** that may lag behind it. A read that requires the freshest
+/// authoritative state MUST go to the primary; only reads the spec explicitly
+/// declares stale-tolerant may be served from a replica.
+///
+/// This enum is the in-code statement of that requirement. Every store read
+/// declares the consistency it needs, and [`Database::reader_pool`] enforces
+/// it: a [`ReadConsistency::Strong`] read is ALWAYS routed to the writer pool —
+/// it can never silently land on a replica — while a
+/// [`ReadConsistency::StaleTolerant`] read may use the replica reader pool when
+/// one is configured (falling back to the writer when none is).
+///
+/// Per §4 the strong-read set is: **authorization, membership, shard
+/// ownership, lease/operation state, and anything read-after-write**. The
+/// stale-tolerant set is **history/analytics** views only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadConsistency {
+    /// Must observe the latest committed write. Routed to the writer/primary,
+    /// never a replica. The default — a read is strong unless it explicitly
+    /// opts into staleness, so a new read can never accidentally weaken
+    /// consistency by omission.
+    #[default]
+    Strong,
+    /// Explicitly tolerates replica lag (history/analytics). May be served
+    /// from a configured read replica; falls back to the primary when no
+    /// replica endpoint is configured.
+    StaleTolerant,
+}
+
+impl ReadConsistency {
+    /// Human-readable label for logs/metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadConsistency::Strong => "strong",
+            ReadConsistency::StaleTolerant => "stale-tolerant",
+        }
+    }
+}
+
+/// A store type that declares the [`ReadConsistency`] its reads require, so the
+/// read-routing policy is enforced in code rather than by convention.
+///
+/// The owning [`Database`] routes a store's pool with [`Database::store_pool`]
+/// according to this constant: a `READ_CONSISTENCY = Strong` store can never be
+/// handed a replica pool, while a `StaleTolerant` store may be. The constant is
+/// the single source of truth for which plane a store reads from, and it is
+/// asserted by the read-routing verification test.
+pub trait RoutedReads {
+    /// The consistency this store's reads require.
+    const READ_CONSISTENCY: ReadConsistency;
+}
+
 /// Database backend type detected from URL
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseBackend {
@@ -350,6 +405,12 @@ impl PoolConfig {
 pub struct Database {
     pool: AnyPool,
     backend: DatabaseBackend,
+    /// Optional read-replica pool (the reader endpoint). When present,
+    /// [`ReadConsistency::StaleTolerant`] reads are routed here; strong reads
+    /// always use `pool` (the writer/primary). `None` means "no replica
+    /// configured" and every read falls back to the primary — the safe
+    /// default that can never serve a stale strong read.
+    reader_pool: Option<AnyPool>,
     /// Optional SQLite pool kept alive for shared memory databases.
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
@@ -700,6 +761,7 @@ impl Database {
         Ok(Self {
             pool,
             backend,
+            reader_pool: None,
             _sqlite_pool_keeper: sqlite_pool_keeper,
         })
     }
@@ -729,8 +791,65 @@ impl Database {
     }
 
     /// Get a reference to the underlying connection pool.
+    ///
+    /// This is the **writer/primary** pool. Strong reads and all writes use it.
+    /// Stale-tolerant history/analytics reads should instead route through
+    /// [`Database::reader_pool`] so they can use a replica when one is
+    /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// Attach a read-replica (reader endpoint) pool to this `Database`.
+    ///
+    /// Once set, [`ReadConsistency::StaleTolerant`] reads route to this pool
+    /// while [`ReadConsistency::Strong`] reads (authz, membership, shard
+    /// ownership, lease/operation state, read-after-write) keep using the
+    /// primary. Consumes + returns `self` for builder-style wiring. When this
+    /// is never called, every read transparently falls back to the primary —
+    /// the safe default.
+    pub fn with_reader_pool(mut self, reader: AnyPool) -> Self {
+        self.reader_pool = Some(reader);
+        self
+    }
+
+    /// Whether a replica reader endpoint is configured.
+    pub fn has_reader(&self) -> bool {
+        self.reader_pool.is_some()
+    }
+
+    /// Route a read to the correct pool for its required consistency
+    /// (Durable-Execution-State-and-HA §4 read-routing policy).
+    ///
+    /// - [`ReadConsistency::Strong`] → **always** the writer/primary pool. A
+    ///   strong read can NEVER be served from a replica, so there is no path by
+    ///   which an authz/membership/shard-ownership/lease-state/read-after-write
+    ///   read silently observes a lagging replica.
+    /// - [`ReadConsistency::StaleTolerant`] → the replica reader pool when one
+    ///   is configured, otherwise the primary (safe fallback).
+    ///
+    /// Stores call this with the consistency each read requires, so the routing
+    /// policy is enforced in code rather than relying on convention.
+    pub fn reader_pool(&self, consistency: ReadConsistency) -> &AnyPool {
+        match consistency {
+            // Strong reads are pinned to the primary — the load-bearing
+            // invariant of the read-routing policy.
+            ReadConsistency::Strong => &self.pool,
+            ReadConsistency::StaleTolerant => self.reader_pool.as_ref().unwrap_or(&self.pool),
+        }
+    }
+
+    /// Route the connection pool for a store `S` according to its declared
+    /// [`RoutedReads::READ_CONSISTENCY`]. This is how callers obtain the
+    /// correct pool to build a store from: a strong-read store
+    /// (authz/membership/shard ownership/lease/operation state) always gets
+    /// the primary; a stale-tolerant store may get the replica reader.
+    ///
+    /// Because the consistency is a type-level constant, the routing decision
+    /// is fixed by the store type and cannot be overridden at the call site —
+    /// you cannot accidentally route an authorization read at a replica.
+    pub fn store_pool<S: RoutedReads>(&self) -> &AnyPool {
+        self.reader_pool(S::READ_CONSISTENCY)
     }
 
     /// Get the database backend type.
@@ -915,6 +1034,7 @@ impl Database {
         Ok(Self {
             pool,
             backend,
+            reader_pool: None,
             _sqlite_pool_keeper: None,
         })
     }

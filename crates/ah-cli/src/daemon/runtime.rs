@@ -796,6 +796,61 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        // Durable-Execution-State-and-HA M8d (§4): keep transient executor
+        // health OFF the OLTP hot path. Heartbeats only ever mutate the
+        // in-memory `ExecutorPresenceRegistry`; the ONLY presence write the
+        // primary sees is a PERIODIC minimum-durable-state checkpoint
+        // (`last_seen_at` per live executor). Install the checkpoint sink and
+        // spawn the slow checkpoint loop, decoupled from the heartbeat cadence,
+        // so a heartbeat burst never produces a write.
+        {
+            match ah_local_db::Database::open(
+                &format!("sqlite:{lease_db_path}"),
+                &Default::default(),
+            )
+            .await
+            {
+                Ok(db) => {
+                    let presence = state.executor_presence.clone();
+                    let sink = std::sync::Arc::new(
+                        ah_rest_server::executor_presence::LeaseLastSeenCheckpointSink::new(
+                            std::sync::Arc::new(db),
+                        ),
+                    );
+                    presence.set_checkpoint_sink(sink).await;
+                    let interval_secs = std::env::var("AH_PRESENCE_CHECKPOINT_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(30);
+                    tokio::spawn(async move {
+                        let mut tick =
+                            tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tick.tick().await;
+                            let n = presence.checkpoint_presence().await;
+                            if n > 0 {
+                                tracing::debug!(
+                                    checkpointed = n,
+                                    "M8d: periodic presence checkpoint wrote minimum durable state"
+                                );
+                            }
+                        }
+                    });
+                    tracing::info!(
+                        interval_secs,
+                        "M8d: presence checkpoint loop running (transient health stays in-memory)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M8d: could not open the lease DB; presence checkpoint loop not started"
+                    );
+                }
+            }
+        }
+
         // Durable-Execution-State-and-HA M4: register this replica in
         // `server_nodes` and spawn the operations-outbox worker. The worker
         // drains `operations` rows (the §5 fenced create/delete effects),

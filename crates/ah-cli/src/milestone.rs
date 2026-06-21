@@ -161,6 +161,7 @@ async fn check_milestone(
         files: vec![path.clone()],
         fix: false,
         check_tests: false,
+        status_gate: false,
         format: crate::lint::LintOutputFormat::Text,
     };
     match crate::lint::run(&lint_args, repo_root).await {

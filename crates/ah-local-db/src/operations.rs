@@ -173,6 +173,14 @@ pub struct OperationsStore<'a> {
     pool: &'a AnyPool,
 }
 
+// Read-routing policy (§4): operation state is in the strong-read set — a
+// worker claims + resumes operations read-after-write, and resolving a
+// `creating` lease against the ledger must see the latest committed op state.
+impl crate::connection::RoutedReads for OperationsStore<'_> {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
+}
+
 impl<'a> OperationsStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
         Self { pool }
