@@ -10,9 +10,16 @@
 import { createSignal, onMount, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A, useSearchParams } from '@solidjs/router';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
 import type { AuthFormState } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
-export default function VerifyEmailRoute() {
+/**
+ * Email-verification result view. Authentication is a platform feature, so the
+ * default route export wraps this in a `PlatformOnly` guard — in local/OSS mode
+ * it renders the UpgradeCTA and the verification fetch never fires (the inner
+ * component, with its `onMount` request, is only mounted when auth is enabled).
+ */
+function VerifyEmailContent() {
   const [searchParams] = useSearchParams();
 
   const [state, setState] = createSignal<AuthFormState>('idle');
@@ -50,9 +57,7 @@ export default function VerifyEmailRoute() {
   });
 
   return (
-    <>
-      <Title>Email Verification - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
+    <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
@@ -98,7 +103,17 @@ export default function VerifyEmailRoute() {
             </Show>
           </div>
         </div>
-      </div>
+    </div>
+  );
+}
+
+export default function VerifyEmailRoute() {
+  return (
+    <>
+      <Title>Email Verification - Agent Harbor</Title>
+      <PlatformOnly feature="auth" featureLabel="Authentication">
+        <VerifyEmailContent />
+      </PlatformOnly>
     </>
   );
 }

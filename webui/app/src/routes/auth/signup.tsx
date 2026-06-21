@@ -12,6 +12,7 @@ import { createSignal, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
 import { apiClient } from '~/lib/api';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
 import {
   validateSignUpForm,
   getPasswordStrength,
@@ -19,7 +20,12 @@ import {
   type SignUpFormData,
 } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
-export default function SignUpRoute() {
+/**
+ * The interactive registration form. Authentication is a platform feature, so
+ * the default route export wraps this in a `PlatformOnly` guard — in local/OSS
+ * mode it renders the UpgradeCTA instead of the form.
+ */
+function SignUpForm() {
   const [name, setName] = createSignal('');
   const [email, setEmail] = createSignal('');
   const [password, setPassword] = createSignal('');
@@ -83,9 +89,7 @@ export default function SignUpRoute() {
   }
 
   return (
-    <>
-      <Title>Sign Up - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
+    <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
@@ -263,7 +267,17 @@ export default function SignUpRoute() {
             </Show>
           </div>
         </div>
-      </div>
+    </div>
+  );
+}
+
+export default function SignUpRoute() {
+  return (
+    <>
+      <Title>Sign Up - Agent Harbor</Title>
+      <PlatformOnly feature="auth" featureLabel="Authentication">
+        <SignUpForm />
+      </PlatformOnly>
     </>
   );
 }

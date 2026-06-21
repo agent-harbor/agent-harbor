@@ -18,6 +18,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import DeviceVerificationRoute from '../../routes/auth/device';
+import { PlatformProvider } from '../../contexts/PlatformContext';
 
 // =============================================================================
 // Helpers
@@ -31,6 +32,21 @@ function historyAt(path: string) {
 }
 
 /**
+ * Auth-enabled capabilities payload. The auth route shells are gated behind
+ * `PlatformOnly feature="auth"`, so these stories run with a PlatformProvider
+ * whose /api/v1/platform/capabilities response enables auth (the commercial
+ * rendering path). The local-mode degradation is covered by the unit tests.
+ */
+const AUTH_ENABLED_CAPABILITIES = {
+  mode: 'hosted',
+  auth: true,
+  billing: true,
+  teams: true,
+  managedExecutors: true,
+  pdfExport: true,
+};
+
+/**
  * Decorator that provides a MemoryRouter at a given URL and mocks fetch() for
  * the device approve/deny endpoints.
  */
@@ -42,6 +58,12 @@ function withDeviceVerification(opts: {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/platform/capabilities')) {
+        return new Response(JSON.stringify(AUTH_ENABLED_CAPABILITIES), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       if (url.includes('/api/v1/auth/device/')) {
         if (opts.fetchResponse) {
           return new Response(JSON.stringify(opts.fetchResponse.body ?? {}), {
@@ -60,9 +82,11 @@ function withDeviceVerification(opts: {
       '/auth/device?user_code=BCDF-GHJK&device_name=ci-runner-7&fingerprint=SHA256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
 
     return (
-      <MemoryRouter history={historyAt(url)}>
-        <Route path="*" component={DeviceVerificationRoute} />
-      </MemoryRouter>
+      <PlatformProvider>
+        <MemoryRouter history={historyAt(url)}>
+          <Route path="*" component={DeviceVerificationRoute} />
+        </MemoryRouter>
+      </PlatformProvider>
     );
   };
 }

@@ -11,6 +11,7 @@
 import { createSignal, onMount, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A, useParams } from '@solidjs/router';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
 import type { AuthFormState } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
 interface InvitationDetails {
@@ -19,7 +20,13 @@ interface InvitationDetails {
   email?: string;
 }
 
-export default function AcceptInviteRoute() {
+/**
+ * Invitation-acceptance view. Accepting an invite funnels into sign-in/sign-up,
+ * so it depends on the platform `auth` feature; the default route export wraps
+ * this in a `PlatformOnly` guard — in local/OSS mode it renders the UpgradeCTA
+ * and the invitation lookup fetch never fires.
+ */
+function AcceptInviteContent() {
   const params = useParams();
 
   const [state, setState] = createSignal<AuthFormState>('idle');
@@ -53,9 +60,7 @@ export default function AcceptInviteRoute() {
   });
 
   return (
-    <>
-      <Title>Accept Invitation - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
+    <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
@@ -124,7 +129,17 @@ export default function AcceptInviteRoute() {
             </Show>
           </div>
         </div>
-      </div>
+    </div>
+  );
+}
+
+export default function AcceptInviteRoute() {
+  return (
+    <>
+      <Title>Accept Invitation - Agent Harbor</Title>
+      <PlatformOnly feature="auth" featureLabel="Authentication">
+        <AcceptInviteContent />
+      </PlatformOnly>
     </>
   );
 }

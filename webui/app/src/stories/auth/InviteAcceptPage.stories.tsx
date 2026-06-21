@@ -18,6 +18,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import AcceptInviteRoute from '../../routes/auth/invite/[token]';
+import { PlatformProvider } from '../../contexts/PlatformContext';
 
 // =============================================================================
 // Helpers
@@ -31,6 +32,21 @@ function historyAt(path: string) {
 }
 
 /**
+ * Auth-enabled capabilities payload. The auth route shells are gated behind
+ * `PlatformOnly feature="auth"`, so these stories run with a PlatformProvider
+ * whose /api/v1/platform/capabilities response enables auth (the commercial
+ * rendering path). The local-mode degradation is covered by the unit tests.
+ */
+const AUTH_ENABLED_CAPABILITIES = {
+  mode: 'hosted',
+  auth: true,
+  billing: true,
+  teams: true,
+  managedExecutors: true,
+  pdfExport: true,
+};
+
+/**
  * Decorator that provides a MemoryRouter with a :token route param
  * and mocks fetch() for the invitations endpoint.
  */
@@ -42,6 +58,12 @@ function withInvite(opts: {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/platform/capabilities')) {
+        return new Response(JSON.stringify(AUTH_ENABLED_CAPABILITIES), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       if (url.includes('/api/v1/auth/invitations/')) {
         if (opts.fetchResponse) {
           return new Response(JSON.stringify(opts.fetchResponse.body ?? {}), {
@@ -58,16 +80,20 @@ function withInvite(opts: {
     if (!opts.token) {
       // No token => wildcard route, useParams() won't have token
       return (
-        <MemoryRouter>
-          <Route path="*" component={AcceptInviteRoute} />
-        </MemoryRouter>
+        <PlatformProvider>
+          <MemoryRouter>
+            <Route path="*" component={AcceptInviteRoute} />
+          </MemoryRouter>
+        </PlatformProvider>
       );
     }
 
     return (
-      <MemoryRouter history={historyAt(`/auth/invite/${opts.token}`)}>
-        <Route path="/auth/invite/:token" component={AcceptInviteRoute} />
-      </MemoryRouter>
+      <PlatformProvider>
+        <MemoryRouter history={historyAt(`/auth/invite/${opts.token}`)}>
+          <Route path="/auth/invite/:token" component={AcceptInviteRoute} />
+        </MemoryRouter>
+      </PlatformProvider>
     );
   };
 }

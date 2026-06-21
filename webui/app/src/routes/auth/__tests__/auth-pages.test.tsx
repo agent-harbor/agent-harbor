@@ -38,6 +38,34 @@ vi.mock('~/lib/api', () => ({
   },
 }));
 
+// The auth routes are platform features gated behind `PlatformOnly feature="auth"`.
+// These component tests exercise the *commercial* (auth-enabled) rendering path,
+// so we provide a PlatformContext whose `auth` capability is true. The
+// complementary local-mode degradation (auth=false → UpgradeCTA) is asserted by
+// `local-mode-shell.test.tsx::e2e_local_mode_auth_cta`.
+vi.mock('~/contexts/PlatformContext', () => {
+  const authEnabled = {
+    mode: 'hosted' as const,
+    auth: true,
+    billing: true,
+    teams: true,
+    managedExecutors: true,
+    pdfExport: true,
+  };
+  return {
+    usePlatform: () => ({
+      capabilities: () => authEnabled,
+      loading: () => false,
+      user: () => null,
+      authStatus: () => 'authenticated' as const,
+      sessionLoading: () => false,
+      authRequired: () => true,
+      authenticated: () => true,
+      isPlatformAdmin: () => false,
+    }),
+  };
+});
+
 import LoginRoute from '../login';
 import SignUpRoute from '../signup';
 import ResetPasswordRoute from '../reset-password';

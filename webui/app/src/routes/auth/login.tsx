@@ -13,12 +13,19 @@ import { createSignal, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A, useNavigate } from '@solidjs/router';
 import { apiClient } from '~/lib/api';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
 import {
   validateSignInForm,
   type AuthFormState,
 } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
-export default function LoginRoute() {
+/**
+ * The interactive sign-in form. Authentication is a platform feature, so the
+ * default route export wraps this in a `PlatformOnly` guard — in local/OSS mode
+ * (capabilities.auth === false) the route renders the UpgradeCTA instead of the
+ * form (milestone test `e2e_local_mode_auth_cta`).
+ */
+function LoginForm() {
   const navigate = useNavigate();
 
   const [email, setEmail] = createSignal('');
@@ -50,9 +57,7 @@ export default function LoginRoute() {
   }
 
   return (
-    <>
-      <Title>Sign In - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
+    <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
@@ -163,7 +168,17 @@ export default function LoginRoute() {
             </p>
           </div>
         </div>
-      </div>
+    </div>
+  );
+}
+
+export default function LoginRoute() {
+  return (
+    <>
+      <Title>Sign In - Agent Harbor</Title>
+      <PlatformOnly feature="auth" featureLabel="Authentication">
+        <LoginForm />
+      </PlatformOnly>
     </>
   );
 }

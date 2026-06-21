@@ -18,6 +18,7 @@
 import { createSignal, onMount, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A, useSearchParams } from '@solidjs/router';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
 import {
   submitDeviceDecision,
   normalizeUserCode,
@@ -27,7 +28,12 @@ import {
   type RequestingDevice,
 } from '@agent-harbor/platform-contract/viewmodel/device-verification-vm';
 
-export default function DeviceVerificationRoute() {
+/**
+ * Device-approval view (RFC 8628). The approving user must be authenticated
+ * against the platform, so the default route export wraps this in a
+ * `PlatformOnly` guard — in local/OSS mode it renders the UpgradeCTA instead.
+ */
+function DeviceVerificationContent() {
   const [searchParams] = useSearchParams();
 
   const seed = initialModel();
@@ -63,9 +69,7 @@ export default function DeviceVerificationRoute() {
   }
 
   return (
-    <>
-      <Title>Approve Device - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
+    <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
@@ -187,7 +191,17 @@ export default function DeviceVerificationRoute() {
             </Show>
           </div>
         </div>
-      </div>
+    </div>
+  );
+}
+
+export default function DeviceVerificationRoute() {
+  return (
+    <>
+      <Title>Approve Device - Agent Harbor</Title>
+      <PlatformOnly feature="auth" featureLabel="Authentication">
+        <DeviceVerificationContent />
+      </PlatformOnly>
     </>
   );
 }
