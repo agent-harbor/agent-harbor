@@ -734,6 +734,10 @@ pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
 ) -> Result<String> {
     use std::process::Command;
 
+    if orch.id() == "docker" {
+        return run_container_image_shell(&args.image, args.user.as_deref());
+    }
+
     let ephemeral_name = ephemeral_shell_name(&args.image);
     let opts = ah_vm::VmCreateOptions {
         name: Some(&ephemeral_name),
@@ -804,6 +808,146 @@ pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
         "ah vm shell {}: ephemeral '{ephemeral_name}' booted; ssh session {exit_label}; ephemeral torn down\n",
         args.image
     ))
+}
+
+fn run_container_image_shell(image: &str, user: Option<&str>) -> Result<String> {
+    let runtime = resolve_container_runtime_for_image(image)?;
+    let ephemeral_name = ephemeral_shell_name(image);
+    let create_args = container_runtime_create_args(&ephemeral_name, image);
+    let create_output = std::process::Command::new(&runtime)
+        .args(&create_args)
+        .output()
+        .with_context(|| format!("invoke {runtime} {}", create_args.join(" ")))?;
+    if !create_output.status.success() {
+        bail!(
+            "{} {} failed: {}",
+            runtime,
+            create_args.join(" "),
+            String::from_utf8_lossy(&create_output.stderr).trim()
+        );
+    }
+
+    let vm_id = String::from_utf8_lossy(&create_output.stdout).trim().to_string();
+    let vm_id = if vm_id.is_empty() {
+        ephemeral_name.clone()
+    } else {
+        vm_id
+    };
+
+    let cleanup_runtime = runtime.clone();
+    let cleanup_id = vm_id.clone();
+    let _guard = scopeguard::guard((), move |()| {
+        let status = std::process::Command::new(&cleanup_runtime)
+            .args(["rm", "-f", cleanup_id.as_str()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Err(error) = status {
+            tracing::warn!(
+                container = %cleanup_id,
+                error = %error,
+                "ah vm shell: container cleanup failed to start"
+            );
+        }
+    });
+
+    let start_output = std::process::Command::new(&runtime)
+        .args(["start", vm_id.as_str()])
+        .output()
+        .with_context(|| format!("invoke {runtime} start {vm_id}"))?;
+    if !start_output.status.success() {
+        bail!(
+            "{} start {} failed with status {}: {}",
+            runtime,
+            vm_id,
+            start_output.status,
+            String::from_utf8_lossy(&start_output.stderr).trim()
+        );
+    }
+
+    let status = run_container_runtime_shell(&runtime, &vm_id, user)
+        .with_context(|| format!("open container shell for '{ephemeral_name}'"))?;
+    let exit_label = status
+        .code()
+        .map(|c| format!("exit {c}"))
+        .unwrap_or_else(|| "signal-killed".to_string());
+    Ok(format!(
+        "ah vm shell {image}: ephemeral '{ephemeral_name}' booted; container shell {exit_label}; ephemeral torn down\n"
+    ))
+}
+
+fn run_container_runtime_shell(
+    runtime: &str,
+    vm_id: &str,
+    user: Option<&str>,
+) -> Result<std::process::ExitStatus> {
+    use std::io::IsTerminal as _;
+    use std::process::Command;
+
+    let allocate_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let args = container_runtime_shell_args(vm_id, user, allocate_tty);
+    Command::new(runtime)
+        .args(&args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .with_context(|| format!("invoke {runtime} {}", args.join(" ")))
+}
+
+fn resolve_container_runtime_for_image(image: &str) -> Result<String> {
+    if let Ok(runtime) = std::env::var("AH_VM_CONTAINER_RUNTIME") {
+        let trimmed = runtime.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    for candidate in ["docker", "podman", "nerdctl"] {
+        if std::process::Command::new(candidate)
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+
+    bail!("container runtime for image '{image}' not found; tried docker, podman, and nerdctl")
+}
+
+fn container_runtime_create_args(name: &str, image: &str) -> Vec<String> {
+    vec![
+        "create".to_string(),
+        "--name".to_string(),
+        name.to_string(),
+        "--entrypoint".to_string(),
+        "/bin/sh".to_string(),
+        image.to_string(),
+        "-lc".to_string(),
+        "trap 'exit 0' TERM INT; while :; do sleep 3600; done".to_string(),
+    ]
+}
+
+fn container_runtime_shell_args(
+    vm_id: &str,
+    user: Option<&str>,
+    allocate_tty: bool,
+) -> Vec<String> {
+    let mut args = vec!["exec".to_string()];
+    args.push(if allocate_tty { "-it" } else { "-i" }.to_string());
+    if let Some(user) = user {
+        args.push("--user".to_string());
+        args.push(user.to_string());
+    }
+    args.push(vm_id.to_string());
+    args.push("/bin/sh".to_string());
+    args.push("-lc".to_string());
+    args.push("exec \"${SHELL:-/bin/sh}\" -l".to_string());
+    args
 }
 
 /// SC22 C1b: deterministic-but-unique ephemeral VM name. Includes the
@@ -1269,6 +1413,174 @@ tags = ["latest"]
         assert!(
             !name.contains(':') && !name.contains('/') && !name.contains('@'),
             "got: {name}"
+        );
+    }
+
+    #[test]
+    fn run_vm_shell_uses_container_exec_for_docker_backend() {
+        use ah_vm::{
+            ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo,
+            VmOrchestrator, VmState,
+        };
+
+        struct EnvGuard {
+            key: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+
+        impl EnvGuard {
+            fn set(key: &'static str, value: &Path) -> Self {
+                let previous = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self { key, previous }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.previous.as_ref() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        struct DockerShellOrchestrator;
+
+        impl VmOrchestrator for DockerShellOrchestrator {
+            fn id(&self) -> &'static str {
+                "docker"
+            }
+
+            fn name(&self) -> &'static str {
+                "Docker"
+            }
+
+            fn supported_platforms(&self) -> &'static [&'static str] {
+                &["linux"]
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn list_images(&self) -> Result<Vec<String>, VmError> {
+                Ok(vec!["image:latest".to_string()])
+            }
+
+            fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+                panic!("docker vm shell must not call create_vm for {}", opts.image);
+            }
+
+            fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+                panic!("docker vm shell must not call start_vm for {vm}");
+            }
+
+            fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+                panic!("docker vm shell must not call stop_vm for {vm}:{force}");
+            }
+
+            fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+                panic!("docker vm shell must not call delete_vm for {vm}:{force}");
+            }
+
+            fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+                Ok(VmInfo {
+                    id: vm.clone(),
+                    name: vm.clone(),
+                    state: VmState::Running,
+                    arch: None,
+                    os: Some("linux".to_string()),
+                    ssh_endpoint: None,
+                })
+            }
+
+            fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+                Ok(Vec::new())
+            }
+
+            fn exec(
+                &self,
+                _vm: &VmId,
+                _cmd: &[&str],
+                _opts: &ExecOptions,
+            ) -> Result<ExecResult, VmError> {
+                unreachable!("ah vm shell should attach an interactive container exec")
+            }
+
+            fn copy_to_vm(
+                &self,
+                _vm: &VmId,
+                _host_path: &Path,
+                _guest_path: &str,
+            ) -> Result<(), VmError> {
+                Ok(())
+            }
+
+            fn copy_from_vm(
+                &self,
+                _vm: &VmId,
+                _guest_path: &str,
+                _host_path: &Path,
+            ) -> Result<(), VmError> {
+                Ok(())
+            }
+
+            fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
+                panic!("Docker-backed vm shell must not request ssh_endpoint");
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join(format!(
+            "ah-test-vm-shell-docker-{}.log",
+            std::process::id()
+        ));
+        let runtime_path = tmp.path().join("fake-container-runtime.sh");
+        write_file(
+            &runtime_path,
+            &format!(
+                "#!/bin/sh\nprintf 'CALL:' >> '{}'\nprintf '%s ' \"$@\" >> '{}'\nprintf '\\n' >> '{}'\ncase \"$1\" in\n  create) echo fake-container ;;\n  start|exec|rm) exit 0 ;;\n  *) exit 64 ;;\nesac\n",
+                log_path.display(),
+                log_path.display(),
+                log_path.display()
+            ),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&runtime_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&runtime_path, perms).unwrap();
+        }
+        let _guard = EnvGuard::set("AH_VM_CONTAINER_RUNTIME", &runtime_path);
+
+        let orch = Arc::new(DockerShellOrchestrator);
+        let args = VmShellArgs {
+            image: "image:latest".to_string(),
+            user: Some("agent".to_string()),
+            tag: None,
+        };
+        let out = run_vm_shell(orch.clone(), &args).expect("docker shell path should run");
+        let runtime_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+
+        assert!(
+            out.contains("container shell exit 0"),
+            "unexpected output: {out}; log={} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            runtime_log.contains("CALL:create --name ah-shell-image-latest-")
+                && runtime_log.contains("--entrypoint /bin/sh image:latest -lc")
+                && runtime_log.contains("CALL:start fake-container")
+                && runtime_log.contains("CALL:exec -i --user agent fake-container /bin/sh -lc")
+                && runtime_log.contains("CALL:rm -f fake-container"),
+            "runtime args did not use docker exec shape; log={} ({} bytes):\n{}",
+            log_path.display(),
+            log_size,
+            runtime_log
         );
     }
 

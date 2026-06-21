@@ -13,10 +13,11 @@ last_updated: 2026-06-18
 
 The AH server provisions execution substrate on demand — ephemeral
 cloud VMs (one per session, via the SC13 Cloud-VM-Adapters), devcontainers,
-local VMs, and (for k8s/Nomad) pods/jobs. Today the binding between a
+local VMs, ZFS/Btrfs/AgentFS filesystem resources created for isolated
+workspaces, and (for k8s/Nomad) pods/jobs. Today the binding between a
 session and the instance it provisioned lives **in memory** and is, per
-[State-Persistence.md](State-Persistence.md), *"volatile by design — lost
-on server restart or crash."* That creates three coupled problems:
+[State-Persistence.md](State-Persistence.md), _"volatile by design — lost
+on server restart or crash."_ That creates three coupled problems:
 
 1. **Leaked instances.** If the server crashes (or is hot-upgraded)
    between "instance created" and "instance destroyed", the instance
@@ -38,7 +39,7 @@ a time, which keeps the durable state safe without per-row distributed
 consensus.
 It also records the decision to **not build a custom node autoscaler**
 and to delegate node scaling to standard substrate tooling while AH owns
-session *placement* and an optional predictive *warm pool*.
+session _placement_ and an optional predictive _warm pool_.
 
 The adapter substrate for the reconciler already exists: the
 [Cloud-VM-Adapter-Protocol](Cloud-VM-Adapter-Protocol.md) defines a
@@ -54,7 +55,9 @@ table, the reconcile loop that consumes it, and the fencing discipline.
 
 - No orphaned billable resource survives a crash/upgrade undetected:
   every instance that might cost money or need cleanup has a durable
-  record *before* it is created, and is provably reaped if abandoned.
+  record _before_ it is created, and is provably reaped if abandoned.
+  This includes non-billable but capacity-consuming local resources such
+  as ZFS clone datasets and snapshots.
 - Multiple AH server replicas run **active-active** against one shared
   state store; ownership is **sharded by team** (each team owned by one
   replica at a time), so no two replicas ever double-act on the same
@@ -79,6 +82,17 @@ create something that must eventually be destroyed." One lease per
 provisioned unit (cloud VM, devcontainer, pod, Nomad alloc, local VM). It
 is the single source of truth for cleanup and the join key for
 reconciliation.
+
+Local filesystem resources use the same safety invariants even when they are
+not represented by this exact table in the first release. A ZFS isolated
+workspace creates at least a snapshot and a clone dataset, both of which can
+consume disk indefinitely after a crash. The filesystem provider therefore has
+to record the planned resource names before creation, expose enough metadata to
+match them back to the owning session/snapshot, and provide an inventory/reap
+path. The local operator surface is `ah gc zfs-snapshots`, which inventories
+AH-owned ZFS resource names, previews by default, destroys clones before their
+backing snapshots, and requires explicit opt-in before considering
+`ah_session_*` time-travel snapshots.
 
 ```sql
 CREATE TABLE instance_leases (
@@ -137,11 +151,11 @@ running ──▶ draining ──▶ terminating ──▶ terminated   (DB term
 Three invariants make this crash-tight:
 
 - **I1 — Intent before action (write-ahead).** Insert the lease with
-  `state=creating, desired=running` and **commit** *before* calling the
+  `state=creating, desired=running` and **commit** _before_ calling the
   adapter's create. A crash during create therefore always leaves a
   durable trace.
 - **I2 — Tag idempotency (close the create race).** The create may
-  succeed on the substrate and then we crash *before* recording the
+  succeed on the substrate and then we crash _before_ recording the
   returned id. So the server **stamps `lease_id` into the create request
   as a tag** (the adapter protocol's `tags` map). Reconciliation then
   matches a discovered substrate resource back to its lease via the tag
@@ -259,7 +273,7 @@ one long-lived QUIC connection, Executor-Enrollment) and therefore its
 connection cannot belong to any single team owner:
 
 1. **Team/session ownership — sharded by a splittable partition key.** Each
-   shard is owned by exactly one replica at a time, the *single writer* for
+   shard is owned by exactly one replica at a time, the _single writer_ for
    that partition's sessions and instance leases. This avoids per-session
    distributed coordination. The shard key is **not** the raw team id; it is
 
@@ -273,16 +287,17 @@ connection cannot belong to any single team owner:
    or stable hash bucket — its first heavy customer must not become an
    un-splittable noisy neighbour. Splitting and merging shards are
    themselves **durable state machines with a cutover epoch**: the old owner
-   quiesces at epoch *e*, the new partition owners start at *e+1*, and any
-   in-flight operation carrying epoch ≤ *e* is fenced exactly like an
+   quiesces at epoch _e_, the new partition owners start at _e+1_, and any
+   in-flight operation carrying epoch ≤ _e_ is fenced exactly like an
    ordinary stale-owner operation (see the operations ledger below). We
    start every org at one partition and split only when DB load or session
    concurrency justifies it; the routing and schema never assume one
    partition per org.
+
 2. **Executor-connection ownership — sharded by `executor_id`.** An
    **executor gateway** owns the QUIC connection for each executor it
    holds, independent of which teams that executor serves. Gateway is a
-   *role* (it may share the binary), but in **hosted production it runs as a
+   _role_ (it may share the binary), but in **hosted production it runs as a
    separate deployment pool** from the HTTP/API replicas (Finding from
    review): long-lived QUIC gateways and stateless HTTP have different
    scaling, network, rollout, and graceful-drain needs, and co-locating them
@@ -300,8 +315,8 @@ connection cannot belong to any single team owner:
 **First release defers team-actor ownership (Finding from review).** The two
 axes are not equally necessary. Axis 2 (executor-connection ownership) is
 **unavoidable** — a QUIC connection physically terminates at exactly one
-replica. Axis 1 (a long-lived in-memory *actor* that single-writes a team's
-sessions) is only needed for actor locality or serialization *beyond* what
+replica. Axis 1 (a long-lived in-memory _actor_ that single-writes a team's
+sessions) is only needed for actor locality or serialization _beyond_ what
 durable DB state transitions already give. So the **first production
 release** runs the simpler model:
 
@@ -320,7 +335,7 @@ demonstrably hot org can later be given actor ownership (a
 `PostgresShardCoordinator`) **without an API change** — but that coordinator
 is added only when load measurements justify per-org serialization, not at
 launch. The fencing machinery below (epochs, the operations ledger,
-executor-side epoch checks) applies to *both* models; under the first-release
+executor-side epoch checks) applies to _both_ models; under the first-release
 model the "epoch" is simply the CAS `version` rather than an owner-lease
 epoch.
 
@@ -329,8 +344,9 @@ epoch.
 `epoch`, and a `lease_deadline` the owner renews by heartbeat. Replicas
 claim unowned/expired rows leaderlessly with `SELECT … FOR UPDATE SKIP
 LOCKED` (bumping `epoch`); on owner death a peer claims and runs reconcile
-+ salvage (§3, §6). `SKIP LOCKED` is used only for this queue-style
-claiming, not for general reads.
+
+- salvage (§3, §6). `SKIP LOCKED` is used only for this queue-style
+  claiming, not for general reads.
 
 Lease deadlines are computed and compared in **database time, never on
 application-host clocks** (Finding from review) — VM suspension, NTP
@@ -351,20 +367,20 @@ operation identity and downstream validation, below; lease timing alone is
 never the safety boundary.)
 
 **Fencing external side effects — the operations ledger (Finding from
-review).** A shard `epoch` checked *inside a DB transaction* does **not**
+review).** A shard `epoch` checked _inside a DB transaction_ does **not**
 prevent a paused ex-owner from calling the cloud after its shard was
 reassigned (epoch valid → pause → lease expires → peer claims → both
 provision). The guarantee we actually provide is **at-least-once delivery with
 idempotent or reconciled effects** — not unconditional exactly-once
 execution, which no cloud provider offers. Every state-changing substrate
-call goes through a durable **operations** outbox, made *effectively* once
+call goes through a durable **operations** outbox, made _effectively_ once
 at the provider via a provider-native idempotency token plus reconciliation:
 
 - The owning replica writes the `operations` row **in the same
   transaction** as the lease/state change (epoch stamped on it).
 - A worker executes it **only while its shard epoch is still current**,
   using a **stable provider idempotency token derived from `operation_id`**
-  (AWS `ClientToken`, GCP `requestId`, etc.) — *never* a freshly generated
+  (AWS `ClientToken`, GCP `requestId`, etc.) — _never_ a freshly generated
   value — so a duplicate call from a stale owner is a no-op at the
   provider, not a second VM.
 - An ambiguous timeout sets the op `uncertain`; reconciliation resolves it
@@ -380,8 +396,8 @@ at the provider via a provider-native idempotency token plus reconciliation:
   resource is safe to delete.
 - **Executor-side validation:** every executor RPC carries the canonical
   tuple `{cell_id, shard_id, shard_epoch, operation_id}`, and the executor
-  **rejects any `shard_epoch` lower than the highest it has accepted *for
-  that `(cell_id, shard_id)`***. The accepted-epoch state is persisted
+  **rejects any `shard_epoch` lower than the highest it has accepted _for
+  that `(cell_id, shard_id)`_**. The accepted-epoch state is persisted
   keyed by `(cell_id, shard_id)` — never by team and never as one global
   value — so a buffered command from an old owner of shard A cannot execute,
   while shard B's independent epoch is unaffected.
@@ -413,7 +429,7 @@ herd): executor reconnect uses backoff `1,2,5,10,30,60`s with **full jitter
 (0.5×–1.5×)**; gateways may return a signed `RetryAfter`; each gateway
 **rate-limits new handshakes independently** of its active-connection count;
 **ownership is committed only after successful executor auth + `Hello`**;
-during a Postgres outage a gateway may hold *provisional in-memory presence*
+during a Postgres outage a gateway may hold _provisional in-memory presence_
 but **does not dispatch newly-created normal commands**. Rollout **drain**:
 mark draining → remove from new-connection LB → notify ~5% of executors every
 10s (they reconnect with jitter) → wait for streams to quiesce → force-close
@@ -432,7 +448,7 @@ private replica endpoints, and they race ownership changes mid-redirect. So
    to the owner (not a client redirect);
 4. on a stale-owner response it refreshes ownership and **retries once**.
 
-Sticky LB hashing on the shard key is allowed only as an *optimization* to
+Sticky LB hashing on the shard key is allowed only as an _optimization_ to
 reduce proxy hops — never as the reliability mechanism. SSE/WebSocket
 consumers reconnect to any replica and resume from a **durable event
 cursor**; stickiness is not a substitute for durable cursors. Executor QUIC
@@ -445,7 +461,7 @@ The internal forward is itself authenticated: the proxied call carries a
 user-controlled forwarded header. For **destructive or privileged**
 actions the receiving owner **re-checks current membership and permissions
 against the DB** rather than trusting a cached role or the forwarded claim —
-a forwarded request is an authenticated *hint*, never the authorization.
+a forwarded request is an authenticated _hint_, never the authorization.
 
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness
@@ -495,7 +511,7 @@ CREATE TABLE commands (                 -- session workflow → executor gateway
 ```
 
 **Canonical identity tuple (Finding from review).** An epoch is meaningful
-*only* relative to the exact shard whose ownership generated it: "epoch 12
+_only_ relative to the exact shard whose ownership generated it: "epoch 12
 of shard A" says nothing about "epoch 7 of shard B", so once an org splits
 into partitions a single highest-epoch compared by team or globally is
 **wrong**. Every lease, operation, command, executor RPC, dedupe entry, and
@@ -506,8 +522,8 @@ cell_id · org_id · shard_id (= org_id:shard_kind:partition_id) · shard_epoch 
 ```
 
 `org_id` is for scoping/authorization; **`(cell_id, shard_id)` is the
-fencing key** and `shard_epoch` is only ever compared *within the same
-`(cell_id, shard_id)`*. `instance_leases` shards on `shard_id` (carrying
+fencing key** and `shard_epoch` is only ever compared _within the same
+`(cell_id, shard_id)`_. `instance_leases` shards on `shard_id` (carrying
 `team_id`/`org_id` for scoping); per-lease `owner_node`/`fence` are dropped —
 ownership/fencing live on `shards`, external-effect fencing on `operations`.
 
@@ -515,7 +531,7 @@ ownership/fencing live on `shards`, external-effect fencing on `operations`.
 a real work queue, with explicit rules rather than a bare insert/consume:
 
 - **Claiming.** A gateway claims rows for executors it owns with `FOR UPDATE
-  SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
+SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   gateway dies, its claims expire and a peer reclaims them — the same
   leaderless pattern as shards.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
@@ -537,8 +553,8 @@ a real work queue, with explicit rules rather than a bare insert/consume:
   restart followed by an old buffered command.
 - **Non-idempotent commands need a journal, not just a result cache (Finding
   from review).** A result cache only helps when the executor lives long
-  enough to persist the result; a crash can occur *after* an irreversible
-  side effect but *before* the result is written, and redelivery then cannot
+  enough to persist the result; a crash can occur _after_ an irreversible
+  side effect but _before_ the result is written, and redelivery then cannot
   tell whether the effect happened. So a non-idempotent `exec` is tracked in
   a durable **executor-local journal** with states
   `received → started → succeeded | failed | outcome_unknown`. After a crash
@@ -574,7 +590,7 @@ production database requirements are therefore explicit:
 The shared primary is the **single largest failure domain**: every replica,
 shard/gateway lease, operations worker, command poller, billing reporter,
 authorization lookup, and reconciler can converge on it. So the database is
-protected by admission control *before* it is exhausted, not just sized
+protected by admission control _before_ it is exhausted, not just sized
 larger (Finding from review):
 
 - **Per-workload connection budgets**, not one global pool max — the
@@ -596,7 +612,7 @@ larger (Finding from review):
   events are written to **partitioned append storage**, not the primary's
   hot path.
 
-The queue claiming (`SKIP LOCKED`) is correct for *consumers* but gives an
+The queue claiming (`SKIP LOCKED`) is correct for _consumers_ but gives an
 inconsistent view and no ordering, so it is paired with explicit queue
 hygiene (Finding from review):
 
@@ -604,7 +620,7 @@ hygiene (Finding from review):
   cannot starve others out of the operations/commands queues.
 - **Age-based anti-starvation** so an old item is eventually served.
 - **Partial indexes on actionable states** (e.g. `WHERE state IN
-  ('queued','claimed')`), **bounded claim batches**, explicit **retention**
+('queued','claimed')`), **bounded claim batches**, explicit **retention**
   of completed rows, and a **vacuum/bloat plan** for the high-churn queue
   tables.
 
@@ -614,42 +630,42 @@ load-tested envelope. Each dimension has a required limit/SLO that the
 saturation gate measures; a broker is adopted only once measurements show one
 of these is the binding constraint:
 
-| Dimension                                | Required limit / SLO                          |
-| ---------------------------------------- | --------------------------------------------- |
-| Active executor connections per gateway  | Tested hard ceiling + drain rate              |
-| API transactions                         | Sustained + burst throughput                  |
-| Operation/command claim latency          | p95/p99 by priority                           |
-| Queue table size & churn                 | Retention + bloat + autovacuum budget         |
-| Database connections                     | Per-workload reserved budgets                 |
-| Per-organization concurrency             | Hard quota + weighted fairness                |
-| Event backlog                            | Max bytes/age + recovery rate                 |
-| Reconciliation delay                     | Max time to discover a leaked/orphaned resource |
-| Durability                               | **Numeric RPO + RTO**, incl. a rehearsed PITR target |
+| Dimension                               | Required limit / SLO                                 |
+| --------------------------------------- | ---------------------------------------------------- |
+| Active executor connections per gateway | Tested hard ceiling + drain rate                     |
+| API transactions                        | Sustained + burst throughput                         |
+| Operation/command claim latency         | p95/p99 by priority                                  |
+| Queue table size & churn                | Retention + bloat + autovacuum budget                |
+| Database connections                    | Per-workload reserved budgets                        |
+| Per-organization concurrency            | Hard quota + weighted fairness                       |
+| Event backlog                           | Max bytes/age + recovery rate                        |
+| Reconciliation delay                    | Max time to discover a leaked/orphaned resource      |
+| Durability                              | **Numeric RPO + RTO**, incl. a rehearsed PITR target |
 
-These are *decisions to be made and load-tested before launch*, not values to
+These are _decisions to be made and load-tested before launch_, not values to
 infer from production incidents.
 
 **Degraded-mode matrix (DB failure).** When Postgres is unavailable or in
 admission-shed, behavior is defined per operation, not left to chance:
 
-| During DB outage / shed     | Behavior                                          |
-| --------------------------- | ------------------------------------------------- |
-| Running sessions            | Continue; executors keep running, events buffered |
-| Executor reconnect          | Accepted by gateways (in-memory) within liveness window; durable catch-up on recovery |
-| New session launch          | **Shed/queued** (hard admission), not half-created |
-| Stop / terminate instance   | **Allowed** (cost-reducing/safety path preserved) |
-| Read-only / status views    | Served from replica/last-known where safe         |
-| Billing/projection writes   | Deferred to outbox; reconciled on recovery        |
+| During DB outage / shed   | Behavior                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| Running sessions          | Continue; executors keep running, events buffered                                     |
+| Executor reconnect        | Accepted by gateways (in-memory) within liveness window; durable catch-up on recovery |
+| New session launch        | **Shed/queued** (hard admission), not half-created                                    |
+| Stop / terminate instance | **Allowed** (cost-reducing/safety path preserved)                                     |
+| Read-only / status views  | Served from replica/last-known where safe                                             |
+| Billing/projection writes | Deferred to outbox; reconciled on recovery                                            |
 
 **"Stop/terminate stays available" → an independent safety-action store, not a
-custom WAL (Finding from review).** A *newly requested* termination during a
+custom WAL (Finding from review).** A _newly requested_ termination during a
 DB outage cannot follow the normal persist-before-external-effect rule. We do
 **not** answer this with a peer-replicated gateway WAL (that is a second
 consensus + recovery subsystem). Instead a brand-new stop/terminate during a
 Postgres outage goes through a narrow `SafetyActionStore` backed by a
 **strongly-consistent object/KV store with conditional creation** (the same
 object tier; MinIO with replicated quorum for the local/on-prem harness) — an
-*emergency ledger*, not a broker:
+_emergency ledger_, not a broker:
 
 ```rust
 trait SafetyActionStore {
@@ -666,7 +682,7 @@ A new emergency stop/terminate proceeds **only when all four hold**, else only
 already-persisted stop/terminate workflows continue (no provider mutation
 without a durable record):
 
-1. a valid server-signed **`CostControlCapability`** (minted only *after* the
+1. a valid server-signed **`CostControlCapability`** (minted only _after_ the
    normal live-membership + named-permission check; ≤5-min TTL; carries
    `user_id`/`org_id`/perms/`session_id`/JTI; grants **only**
    `executor.stop`/`executor.terminate` — never start/resize/restore/provision/
@@ -685,7 +701,7 @@ verify capability → load descriptor → conditional `request/{action_id}.json`
 → `202` → provider call keyed by `action_id` → append `result/...` → import
 into the operations ledger on Postgres recovery. The accepted trade-off is a
 deliberate **≤5-min revocation lag** during an outage, for cost-reducing
-actions only — stated explicitly. This emergency path covers *Postgres*
+actions only — stated explicitly. This emergency path covers _Postgres_
 unavailability while the safety store + provider APIs are reachable; it is
 not an availability promise during a full cell/regional outage. (Hosted SLOs
 for this path live in the platform spec.)
@@ -723,8 +739,8 @@ acked tuple** on reconnect (duplicate retransmission is expected and
 deduped). A gateway may buffer for batching but **acknowledges only after the
 append store / object-segment manifest is durable** — gateway memory is never
 the sole durable copy of an acked event. On a full spool the drop policy is by
-**data class**: audit / command-outcome / lifecycle events are *never*
-dropped; required AHR/PTY recording *pauses or safely stops the session*
+**data class**: audit / command-outcome / lifecycle events are _never_
+dropped; required AHR/PTY recording _pauses or safely stops the session_
 rather than dropping; best-effort metrics aggregate-or-drop with counters;
 reconstructable UI projections are dropped and rebuilt. (Concrete per-session/
 per-org spool limits + high/critical/hard marks are a hosted profile in the
@@ -821,14 +837,14 @@ API-contract change (and `cell_id` already rides on every fencing tuple).
 
 ### Multi-tenant executors: isolation is a deployment choice (Finding from review)
 
-Letting one executor serve multiple teams solves *connection routing* (via
+Letting one executor serve multiple teams solves _connection routing_ (via
 gateways + the command queue); it does **not** by itself isolate one
 tenant's code and secrets from another tenant that runs on the same
 executor host. That isolation is a real boundary, and Agent Harbor's stance
 is deliberate: **the software does not force one policy — it gives the
 operator the freedom to choose, and it makes the risks explicit.**
 
-- **Default conservatively.** The shipped default for *mutually-untrusted*
+- **Default conservatively.** The shipped default for _mutually-untrusted_
   tenants sharing physical capacity is a **strong per-session boundary**
   (a fresh VM / microVM per session), with no writable caches, home
   directories, agent configuration, process/IPC namespaces, or credential
@@ -850,7 +866,7 @@ A managed/hosted deployment may choose a **stronger, non-negotiable** default
 (e.g. per-session microVM for untrusted tenants, dedicated pools for
 regulated customers); that is a product decision of the deployment, layered
 on top of — not baked into — the open software. Control-plane RLS (below)
-protects the *database*; it does not protect tenant A from tenant B's code on
+protects the _database_; it does not protect tenant A from tenant B's code on
 a shared executor, which is why this is a placement decision, not an RLS one.
 
 ## 5. CloudVmSessionLauncher writes through the lease layer
@@ -936,7 +952,7 @@ M6 and [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) Phase 4b.
 
 **AH does not build a custom node/VM autoscaler.** Rationale:
 
-- **VPS / cloud-VM-per-session.** The on-demand launcher *is* the scaler:
+- **VPS / cloud-VM-per-session.** The on-demand launcher _is_ the scaler:
   one instance per session, scale-to-zero when idle, capacity supplied by
   the cloud provider. Nothing to add.
 - **Kubernetes.** Delegate node scaling to **Karpenter** (or Cluster
@@ -950,7 +966,7 @@ predictive warm pool** — decisions a generic, reactive node autoscaler
 cannot make because it lacks AH's signals:
 
 - **Predictive pre-warm** from the [Scheduled-Tasks](Scheduled-Tasks.md)
-  queue — AH knows tasks fire at time *T* and can warm capacity before
+  queue — AH knows tasks fire at time _T_ and can warm capacity before
   pods go pending, hiding cold-start latency.
 - **Starting-point/snapshot locality** — prefer capacity that already has
   the repo's [Session-Starting-Points](Session-Starting-Points.md)
@@ -1018,7 +1034,7 @@ partitions, PostgreSQL transaction/`SKIP LOCKED` semantics, or failover, so
 every HA/security gate above runs against PostgreSQL, not SQLite.
 
 Faults are injected deterministically against this topology, which is what
-makes each gate a *demonstrated* property rather than a claim:
+makes each gate a _demonstrated_ property rather than a claim:
 
 - **process death** — `kill -9` a shard worker / gateway before and after a
   provider create;
@@ -1033,7 +1049,7 @@ makes each gate a *demonstrated* property rather than a claim:
 
 The same Incus topology, brought up in **hosted mode**, is the substrate for
 the **adversarial-agent penetration tests**: agents are tasked from the
-security-review specs to find and *confirm* cross-tenant, RLS, admin-plane,
+security-review specs to find and _confirm_ cross-tenant, RLS, admin-plane,
 billing, and executor-isolation vulnerabilities with reproductions (the
 commercial side of this is planned in the platform repo). The cross-tenant
 attack matrix (`cross_tenant_attack_matrix`) and the per-gate `nixos_test_*`

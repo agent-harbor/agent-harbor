@@ -477,11 +477,9 @@ impl Reconciler {
                 let lease_tag = r.tags.get(AH_LEASE_TAG).cloned();
                 // A resource that maps to a live lease is already tracked —
                 // nothing for the runbook to classify.
-                let is_known = lease_tag
-                    .as_ref()
-                    .map(|lid| known_lease_ids.contains(lid))
-                    .unwrap_or(false)
-                    || known_vm_ids.contains(&r.vm_id);
+                let is_known =
+                    lease_tag.as_ref().map(|lid| known_lease_ids.contains(lid)).unwrap_or(false)
+                        || known_vm_ids.contains(&r.vm_id);
                 if is_known {
                     continue;
                 }
@@ -1099,7 +1097,9 @@ fn parse_iso8601_utc(iso: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .or_else(|| {
             chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.fZ")
                 .ok()
-                .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+                .map(|ndt| {
+                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc)
+                })
         })
 }
 

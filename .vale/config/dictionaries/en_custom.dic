@@ -1,4 +1,4 @@
-2668
+2702
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -161,6 +161,7 @@ EISDIR
 EMFILE
 EMoam
 ENAMETOOLONG
+ENEEDAUTH
 ENFILE
 ENODEV
 ENOENT
@@ -236,6 +237,8 @@ Gitea
 Groq
 Gstatus
 HKCU
+HKDF
+HKLM
 HMAC
 HPET
 HSTS
@@ -537,6 +540,7 @@ Serialize
 Serv
 Serv's
 Sexp
+Shamir
 Shellwords
 Shouty
 Sidechain
@@ -741,6 +745,7 @@ argmin
 argparse
 args
 argstr
+artefact
 artefacts
 asar
 asciinema
@@ -765,11 +770,13 @@ autoloads
 automatable
 automations
 automount
+autoninja
 autopep
 autopush
 autoread
 autoreleasepool
 autorun
+autoscalers
 autosync
 autotools
 autounattend
@@ -808,6 +815,7 @@ bitfield
 bitfields
 bitlists
 bitmask
+bitness
 bitvector
 blkdev
 blockmap
@@ -999,6 +1007,7 @@ datavolumes
 datetime
 datname
 daytona
+dbghelp
 dbname
 deallocates
 deamon
@@ -1160,6 +1169,7 @@ expectrl
 extensionless
 extmark
 extmarks
+extractall
 faccessat
 fallocate
 fanotify
@@ -1257,6 +1267,7 @@ futimens
 futimes
 gbac
 gdbus
+generalise
 generalises
 genisoimage
 genkey
@@ -1323,6 +1334,7 @@ greppable
 groq
 groupadd
 gsettings
+gsutil
 gtema
 guestfwd
 guix
@@ -1337,6 +1349,8 @@ headful
 headlessly
 healthcheck
 healthz
+heartbeated
+heartbeating
 hexdigest
 hexdump
 hgignore
@@ -1488,6 +1502,7 @@ launchbadge
 lazygit
 lchflags
 lchown
+leaderlessly
 leakable
 learnprompting
 lgetxattr
@@ -1563,6 +1578,7 @@ lsetxattr
 lsign
 luaeval
 lume
+lxdbr
 lynchpin
 lzap
 macfuse
@@ -1606,6 +1622,7 @@ minibuffer
 minisign
 misconfig
 misframing
+misroute
 missingok
 mkcp
 mkdirat
@@ -1677,6 +1694,7 @@ narinfo
 nchanges
 ndjson
 ndrwxr
+neighbour
 neighbouring
 neogit
 nerdfont
@@ -1735,6 +1753,7 @@ nomount
 nonblocking
 noninteractive
 noout
+norestart
 northeurope
 nosandbox
 nosniff
@@ -1923,6 +1942,7 @@ preemptible
 preexec
 prefs
 prek
+prereq
 prereqs
 prerm
 presign
@@ -2023,11 +2043,15 @@ realpath
 reanchor
 reanchored
 reannounce
+reattachable
+rebaseall
 rebindable
 rebornix
 recentering
 recognise
 recompiles
+reconnections
+reconstructable
 rects
 recvfrom
 recvmsg
@@ -2049,6 +2073,7 @@ relname
 reloadable
 remarshals
 remediations
+remoteexec
 removexattr
 renameat
 renameatx
@@ -2239,6 +2264,7 @@ spindump
 spinlocks
 spinners
 spki
+splittable
 sqlalchemy
 sqlx
 squashfs
@@ -2256,6 +2282,7 @@ stackable
 stackwalk
 standardised
 starlark
+startingpoint
 startswith
 statefulset
 statfs
@@ -2414,6 +2441,7 @@ tracefs
 tracepoint
 trackpad
 trafficmanager
+transactionally
 treefmt
 treesit
 triager
@@ -2445,6 +2473,7 @@ unallowed
 unasserted
 unattend
 uncollectible
+unconfigured
 unddownloaded
 underspecified
 undock
@@ -2455,6 +2484,7 @@ uniffi
 unikernels
 uninit
 unistd
+unittests
 unixepoch
 unixio
 unlimiteds
@@ -2547,6 +2577,8 @@ vitest
 vkms
 vmlinux
 vmmap
+vmpackage
+vmpackages
 vmstate
 vmtemplate
 vncdo
@@ -2602,10 +2634,12 @@ winit
 winrestview
 winrt
 winsaveview
+winsdksetup
 winstaller
 winterm
 winternl
 wiremock
+wiremocks
 wmctrl
 wmkdir
 wopen

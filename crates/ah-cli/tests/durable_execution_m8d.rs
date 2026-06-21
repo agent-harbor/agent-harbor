@@ -35,7 +35,7 @@ use ah_local_db::{
     AnyPool, Database, InstanceLease, LeaseStore, ReadConsistency, RoutedReads, TeamMembershipStore,
 };
 use ah_rest_server::executor_presence::{
-    ExecutorPresenceRegistry, PresenceConfig, PresenceCheckpointSink,
+    ExecutorPresenceRegistry, PresenceCheckpointSink, PresenceConfig,
 };
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -131,8 +131,11 @@ fn ci_rejects_completed_with_failing_tests() {
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // --- The failing fixture: a completed milestone with a pending test. ---
-    let failing =
-        write_fixture(tmp.path(), "failing.milestones.org", FIXTURE_COMPLETED_BUT_FAILING);
+    let failing = write_fixture(
+        tmp.path(),
+        "failing.milestones.org",
+        FIXTURE_COMPLETED_BUT_FAILING,
+    );
     let violations = status_gate::check_path(&failing).expect("gate runs");
     assert_eq!(
         violations.len(),
@@ -349,9 +352,7 @@ async fn transient_health_checkpointed_not_per_heartbeat() {
     // A burst of N heartbeats — the OLTP hot path must stay untouched.
     const N: u64 = 100;
     for i in 0..N {
-        registry
-            .record_heartbeat("exec-1", now + Duration::from_millis(i))
-            .await;
+        registry.record_heartbeat("exec-1", now + Duration::from_millis(i)).await;
     }
     assert_eq!(
         writes.load(Ordering::SeqCst),
@@ -371,9 +372,7 @@ async fn transient_health_checkpointed_not_per_heartbeat() {
 
     // More heartbeats after the checkpoint still don't write.
     for i in 0..N {
-        registry
-            .record_heartbeat("exec-1", now + Duration::from_millis(1000 + i))
-            .await;
+        registry.record_heartbeat("exec-1", now + Duration::from_millis(1000 + i)).await;
     }
     assert_eq!(
         writes.load(Ordering::SeqCst),
@@ -600,7 +599,11 @@ async fn restore_runbook_quarantine_only_does_not_reap() {
     cloud.seed("vm-new", None, Some("2026-06-16T12:00:00Z"));
     // (b) created BEFORE the horizon, with a provable lease-id tag → can be
     //     reconstructed.
-    cloud.seed("vm-owned", Some("lease-owned"), Some("2026-06-15T00:00:00Z"));
+    cloud.seed(
+        "vm-owned",
+        Some("lease-owned"),
+        Some("2026-06-15T00:00:00Z"),
+    );
     // (c) created BEFORE the horizon, no lease tag → operator-approval set.
     cloud.seed("vm-orphan", None, Some("2026-06-15T00:00:00Z"));
 
@@ -630,7 +633,10 @@ async fn restore_runbook_quarantine_only_does_not_reap() {
     );
     assert!(cloud.present("vm-new"));
     assert!(cloud.present("vm-orphan"));
-    assert!(second.reconciliation_complete, "second pass also completes with no deletion");
+    assert!(
+        second.reconciliation_complete,
+        "second pass also completes with no deletion"
+    );
 
     // The runbook classified each unknown resource correctly on the first pass.
     let find = |vm: &str| report.findings.iter().find(|f| f.vm_id == vm).cloned();
@@ -659,7 +665,10 @@ async fn restore_runbook_quarantine_only_does_not_reap() {
     // reaps, it).
     let store = LeaseStore::new(&pool);
     let adopted = store.get("lease-owned").await.unwrap();
-    assert!(adopted.is_some(), "the provable-ownership lease was reconstructed");
+    assert!(
+        adopted.is_some(),
+        "the provable-ownership lease was reconstructed"
+    );
     assert_eq!(adopted.unwrap().vm_id.as_deref(), Some("vm-owned"));
 
     // Reaping must NOT resume until BOTH reconciliation is complete AND the
@@ -681,13 +690,12 @@ async fn restore_runbook_quarantine_only_does_not_reap() {
 
     // Once reconciliation is complete AND the operator approves, normal reaping
     // is permitted again.
-    let approved = ReconcileConfig::new(DEPLOYMENT, Duration::from_secs(120)).with_restore_mode(
-        RestoreMode {
+    let approved =
+        ReconcileConfig::new(DEPLOYMENT, Duration::from_secs(120)).with_restore_mode(RestoreMode {
             db_horizon: horizon.to_string(),
             operator_approved_unknown_set: true,
             reconciliation_complete: true,
-        },
-    );
+        });
     // The runbook flips quarantine_only on, but with approval + completion the
     // resume gate opens, so destructive reaping is allowed again only here.
     assert!(

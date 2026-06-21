@@ -47,6 +47,7 @@
 //! - When `docker run` fails, the captured stderr is returned to the
 //!   handler in the error string.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ah_cloud_bootstrap::{
@@ -55,6 +56,7 @@ use ah_cloud_bootstrap::{
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use async_trait::async_trait;
 use base64::Engine as _;
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 /// Production launcher backed by the host's Docker / Podman runtime.
@@ -64,6 +66,7 @@ use tracing::{debug, info, warn};
 /// `launch()` calls reuse the resolved binary.
 pub struct DevcontainerSessionLauncher {
     runtime_bin: String,
+    launched_containers: Mutex<HashMap<String, String>>,
 }
 
 impl DevcontainerSessionLauncher {
@@ -74,11 +77,13 @@ impl DevcontainerSessionLauncher {
         if which::which("docker").is_ok() {
             return Some(Arc::new(Self {
                 runtime_bin: "docker".to_string(),
+                launched_containers: Mutex::new(HashMap::new()),
             }));
         }
         if which::which("podman").is_ok() {
             return Some(Arc::new(Self {
                 runtime_bin: "podman".to_string(),
+                launched_containers: Mutex::new(HashMap::new()),
             }));
         }
         None
@@ -90,6 +95,7 @@ impl DevcontainerSessionLauncher {
     pub fn with_runtime(runtime_bin: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             runtime_bin: runtime_bin.into(),
+            launched_containers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -146,8 +152,7 @@ impl DevcontainerSessionLauncher {
     pub fn build_run_argv(&self, spec: &VmLaunchSpec, env_b64: &str) -> Vec<String> {
         let image = std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE")
             .unwrap_or_else(|_| spec.vm_name.clone());
-        let jti_prefix: String = spec.bootstrap_jti.chars().take(8).collect();
-        let container_name = format!("ah-dc-{}-{}", sanitize_name(&spec.vm_name), jti_prefix);
+        let container_name = container_name_for_spec(spec);
 
         // `--network host` lets the in-container enrollment-daemon
         // dial the host's fleet QUIC port without per-port forwarding
@@ -182,6 +187,50 @@ impl DevcontainerSessionLauncher {
 
         argv.push(image);
         argv
+    }
+
+    async fn remember_launched_container(&self, spec: &VmLaunchSpec) {
+        self.launched_containers
+            .lock()
+            .await
+            .insert(spec.bootstrap_jti.clone(), container_name_for_spec(spec));
+    }
+
+    async fn take_launched_container(&self, spec: &VmLaunchSpec) -> String {
+        self.launched_containers
+            .lock()
+            .await
+            .remove(&spec.bootstrap_jti)
+            .unwrap_or_else(|| container_name_for_spec(spec))
+    }
+
+    async fn remove_container(
+        &self,
+        spec: &VmLaunchSpec,
+        container_name: &str,
+    ) -> Result<(), String> {
+        let output = tokio::process::Command::new(&self.runtime_bin)
+            .args(["rm", "-f", container_name])
+            .output()
+            .await
+            .map_err(|e| format!("spawn {} rm -f {container_name}: {e}", self.runtime_bin))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = format!(
+            "{} rm -f '{}' for devcontainer session '{}' failed: {} (stdout: {}; stderr: {})",
+            self.runtime_bin,
+            container_name,
+            spec.vm_name,
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+        Err(detail)
     }
 }
 
@@ -223,6 +272,15 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let container_name = container_name_for_spec(spec);
+            if let Err(err) = self.remove_container(spec, &container_name).await {
+                debug!(
+                    vm_id = %spec.vm_name,
+                    container = %container_name,
+                    error = %err,
+                    "SC10: best-effort cleanup after failed devcontainer run did not complete"
+                );
+            }
             warn!(
                 vm_id = %spec.vm_name,
                 status = ?output.status,
@@ -237,7 +295,19 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
                 stderr.trim()
             ));
         }
+        self.remember_launched_container(spec).await;
         Ok(())
+    }
+
+    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        let container_name = self.take_launched_container(spec).await;
+        info!(
+            vm_id = %spec.vm_name,
+            container = %container_name,
+            runtime = %self.runtime_bin,
+            "SC10: tearing down devcontainer session"
+        );
+        self.remove_container(spec, &container_name).await
     }
 }
 
@@ -373,6 +443,11 @@ fn sanitize_name(s: &str) -> String {
     out
 }
 
+fn container_name_for_spec(spec: &VmLaunchSpec) -> String {
+    let jti_prefix: String = spec.bootstrap_jti.chars().take(8).collect();
+    format!("ah-dc-{}-{}", sanitize_name(&spec.vm_name), jti_prefix)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -381,6 +456,12 @@ fn sanitize_name(s: &str) -> String {
 mod tests {
     use super::*;
     use ah_cloud_bootstrap::SCHEMA_VERSION;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {
@@ -479,5 +560,72 @@ mod tests {
         );
         assert_eq!(sanitize_name("---weird"), "weird");
         assert_eq!(sanitize_name(""), "sandbox");
+    }
+
+    /// Regression: the unified REST handler calls `teardown()` after an
+    /// enrollment timeout. A devcontainer launch creates an actual
+    /// Docker/Podman container whose name is derived from the image and
+    /// bootstrap JTI, so teardown must remove that container rather than
+    /// trying to remove the image ref carried in `spec.vm_name`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_removes_container_created_for_bootstrap_jti() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-test-devcontainer-teardown-{}.log",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&log_path);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime_path = temp.path().join("fake-docker");
+        let mut script = fs::File::create(&runtime_path).expect("create fake runtime");
+        writeln!(
+            script,
+            r#"#!/bin/sh
+LOG='{}'
+printf '%s\n' "$*" >> "$LOG"
+case "$1" in
+  run)
+    printf 'fake-container-id\n'
+    exit 0
+    ;;
+  rm)
+    exit 0
+    ;;
+  *)
+    printf 'unexpected command: %s\n' "$*" >&2
+    exit 64
+    ;;
+esac
+"#,
+            log_path.display()
+        )
+        .expect("write fake runtime");
+        drop(script);
+        let mut perms = fs::metadata(&runtime_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&runtime_path, perms).expect("chmod fake runtime");
+
+        let launcher =
+            DevcontainerSessionLauncher::with_runtime(runtime_path.display().to_string());
+        let spec = sample_spec();
+        let expected_container = container_name_for_spec(&spec);
+
+        launcher.launch(&spec).await.expect("launch");
+        launcher.teardown(&spec).await.expect("teardown");
+
+        let log = fs::read_to_string(&log_path).expect("read test log");
+        assert!(
+            log.contains(&format!("--name {expected_container}")),
+            "run command should use deterministic session container name; log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|line| line == format!("rm -f {expected_container}")),
+            "teardown must remove the session container by name; log:\n{log}"
+        );
+        assert!(
+            !log.lines().any(|line| line == format!("rm -f {}", spec.vm_name)),
+            "teardown must not try to remove the image ref as a container; log:\n{log}"
+        );
     }
 }

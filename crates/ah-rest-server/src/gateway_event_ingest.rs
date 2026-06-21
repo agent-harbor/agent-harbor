@@ -51,16 +51,16 @@ pub fn classify(event: &SessionEvent) -> DataClass {
         | SessionEvent::SubAgent(_)
         | SessionEvent::FleetFence(_) => DataClass::Lifecycle,
         // Command/tool outcomes + errors — never dropped (audit/command-outcome).
-        SessionEvent::ToolResult(_)
-        | SessionEvent::Error(_)
-        | SessionEvent::TurnComplete(_) => DataClass::CommandOutcome,
+        SessionEvent::ToolResult(_) | SessionEvent::Error(_) | SessionEvent::TurnComplete(_) => {
+            DataClass::CommandOutcome
+        }
         // LLM request capture is audit-grade.
         SessionEvent::LlmRequest(_) => DataClass::Audit,
         // Diff / file edits / reads underpin required recording + reconstruction;
         // treat as required recording so they pause rather than silently drop.
-        SessionEvent::Diff(_)
-        | SessionEvent::FileEdit(_)
-        | SessionEvent::FileRead(_) => DataClass::RequiredRecording,
+        SessionEvent::Diff(_) | SessionEvent::FileEdit(_) | SessionEvent::FileRead(_) => {
+            DataClass::RequiredRecording
+        }
         // Everything else (logs, thoughts, tool-use start, plan, context files,
         // orchestration, fleet-host, user input) is reconstructable UI/projection.
         _ => DataClass::ReconstructableUi,
@@ -103,12 +103,7 @@ pub async fn ingest_durably(
     // Cumulative ack ONLY after the durable append (step 3). Monotonic; a
     // deduped replay still advances/reaffirms the watermark harmlessly.
     store
-        .advance_ack(
-            session_id,
-            EVENT_STREAM_ID,
-            producer_epoch,
-            sequence_number,
-        )
+        .advance_ack(session_id, EVENT_STREAM_ID, producer_epoch, sequence_number)
         .await?;
     if matches!(outcome, AppendOutcome::Deduped) {
         warn!(

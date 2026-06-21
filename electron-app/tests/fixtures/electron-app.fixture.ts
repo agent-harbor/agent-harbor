@@ -14,6 +14,8 @@
 import { test as base, _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page } from 'playwright';
 import { join, dirname } from 'path';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 import { resolveElectronExecutable } from '../helpers/electron-path';
 import { spawnMockServer, type MockServer } from '../helpers/mock-server';
@@ -62,11 +64,15 @@ export const test = base.extend<ElectronFixture>({
   electronApp: async ({ mode }, use) => {
     let mockServer: MockServer | null = null;
     let electronApp: ElectronApplication | undefined;
+    let userDataDir: string | null = null;
 
     const electronExecutable = resolveElectronExecutable();
     const distElectronPath = join(__dirname, '../../dist-electron/index.js');
 
     try {
+      userDataDir = await mkdtemp(join(tmpdir(), 'ah-electron-test-'));
+      const userDataArg = `--user-data-dir=${userDataDir}`;
+
       if (mode === 'mock') {
         // Mock mode: Start mock server on dynamic port and use WEBUI_URL override.
         console.log('[fixture] Starting in mock mode...');
@@ -75,7 +81,7 @@ export const test = base.extend<ElectronFixture>({
 
         electronApp = await electron.launch({
           executablePath: electronExecutable,
-          args: [...ciChromiumArgs, distElectronPath],
+          args: [...ciChromiumArgs, distElectronPath, userDataArg],
           timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
           env: {
             ...process.env,
@@ -103,7 +109,7 @@ export const test = base.extend<ElectronFixture>({
 
         electronApp = await electron.launch({
           executablePath: electronExecutable,
-          args: [...ciChromiumArgs, distElectronPath],
+          args: [...ciChromiumArgs, distElectronPath, userDataArg],
           timeout: ELECTRON_LAUNCH_TIMEOUT_MS,
           env: {
             ...process.env,
@@ -123,6 +129,9 @@ export const test = base.extend<ElectronFixture>({
       if (mockServer) {
         mockServer.kill();
       }
+      if (userDataDir) {
+        await rm(userDataDir, { recursive: true, force: true });
+      }
     }
   },
 
@@ -130,14 +139,14 @@ export const test = base.extend<ElectronFixture>({
     // Wait for the first window
     const page = await electronApp.firstWindow();
 
-    // Wait for app to be ready
-    await page.waitForLoadState('domcontentloaded');
+    // The Electron window may already be past domcontentloaded by the time
+    // firstWindow() resolves. The stable readiness contract for both the mock
+    // WebUI and production WebUI is the mounted app root.
+    await page.waitForSelector('#app', { timeout: mode === 'production' ? 30000 : 15000 });
 
-    // In production mode, wait longer for ah webui to start and WebUI to load
     if (mode === 'production') {
-      // Wait for WebUI to fully load (ah webui subprocess startup + page render)
-      await page.waitForSelector('#app', { timeout: 30000 });
-      // Give extra time for hydration
+      // Give extra time for hydration after the bundled ah webui subprocess
+      // serves the static shell.
       await page.waitForTimeout(2000);
     }
 

@@ -167,6 +167,17 @@ impl ZfsProvider {
         out
     }
 
+    fn temporary_clone_mountpoint(clone_dataset: &str) -> PathBuf {
+        PathBuf::from("/tmp/ah-zfs-clones").join(Self::sanitize_mount_dir_component(clone_dataset))
+    }
+
+    fn zfs_clone_suffix(dataset: &str) -> Option<&str> {
+        dataset
+            .rsplit('-')
+            .next()
+            .filter(|suffix| suffix.starts_with("ah_clone_") || suffix.starts_with("ah_branch_"))
+    }
+
     fn running_as_root() -> bool {
         #[cfg(unix)]
         {
@@ -254,21 +265,17 @@ impl ZfsProvider {
             return Ok(mountpoint);
         }
 
-        let mount_root = "/tmp/ah-zfs-clones";
-        let mountpoint = format!(
-            "{}/{}",
-            mount_root,
-            Self::sanitize_mount_dir_component(clone_dataset)
-        );
+        let mountpoint = Self::temporary_clone_mountpoint(clone_dataset);
 
         std::fs::create_dir_all(&mountpoint).map_err(|e| {
             ah_fs_snapshots_traits::Error::provider(format!(
                 "Failed to create ZFS clone mountpoint {}: {}",
-                mountpoint, e
+                mountpoint.display(),
+                e
             ))
         })?;
 
-        let mountpoint_arg = format!("mountpoint={}", mountpoint);
+        let mountpoint_arg = format!("mountpoint={}", mountpoint.display());
         let output = Self::run_privileged_command("zfs", &["set", &mountpoint_arg, clone_dataset])?;
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
@@ -296,7 +303,7 @@ impl ZfsProvider {
         }
 
         Self::get_mounted_dataset_mountpoint(clone_dataset)?
-            .or_else(|| Some(PathBuf::from(mountpoint)))
+            .or_else(|| Some(mountpoint.clone()))
             .ok_or_else(|| {
                 ah_fs_snapshots_traits::Error::provider(
                     "ZFS clone mounted but mountpoint could not be discovered",
@@ -1233,19 +1240,10 @@ impl FsSnapshotProvider for ZfsProvider {
                 // Unmount the clone via daemon (handles checking if mounted)
                 let _ = self.daemon_client.unmount_zfs(clone);
 
-                // Clean up temporary mount directory if it exists
-                if let Some(clone_suffix) = clone.rsplit('-').next() {
-                    if clone_suffix.starts_with("ah_clone_") {
-                        let mount_dir = dirs::cache_dir()
-                            .unwrap_or_else(|| PathBuf::from("/tmp"))
-                            .join("ah")
-                            .join("zfs")
-                            .join(format!(
-                                "ah_zfs_mount_{}",
-                                clone_suffix.strip_prefix("ah_clone_").unwrap_or(clone_suffix)
-                            ));
-                        let _ = std::fs::remove_dir_all(&mount_dir);
-                    }
+                // Clean up the temporary mount directory used by the daemon
+                // and provider fallback for legacy/none mountpoint clones.
+                if Self::zfs_clone_suffix(clone).is_some() {
+                    let _ = std::fs::remove_dir_all(Self::temporary_clone_mountpoint(clone));
                 }
                 // Destroy clone first, then snapshot via daemon
                 let _ = self.daemon_client.delete_zfs(clone);
@@ -1259,24 +1257,10 @@ impl FsSnapshotProvider for ZfsProvider {
             // Unmount the clone via daemon (handles checking if mounted)
             let _ = self.daemon_client.unmount_zfs(clone);
 
-            // Clean up temporary mount directory if it exists
-            if let Some(clone_suffix) = clone.rsplit('-').next() {
-                if clone_suffix.starts_with("ah_clone_") || clone_suffix.starts_with("ah_branch_") {
-                    let prefix = if clone_suffix.starts_with("ah_clone_") {
-                        "ah_clone_"
-                    } else {
-                        "ah_branch_"
-                    };
-                    let mount_dir = dirs::cache_dir()
-                        .unwrap_or_else(|| PathBuf::from("/tmp"))
-                        .join("ah")
-                        .join("zfs")
-                        .join(format!(
-                            "ah_zfs_mount_{}",
-                            clone_suffix.strip_prefix(prefix).unwrap_or(clone_suffix)
-                        ));
-                    let _ = std::fs::remove_dir_all(&mount_dir);
-                }
+            // Clean up the temporary mount directory used by the daemon and
+            // provider fallback for legacy/none mountpoint clones.
+            if Self::zfs_clone_suffix(clone).is_some() {
+                let _ = std::fs::remove_dir_all(Self::temporary_clone_mountpoint(clone));
             }
 
             let _ = self.daemon_client.delete_zfs(clone);
@@ -1419,6 +1403,31 @@ mod tests {
 
         // Should succeed (no-op)
         assert!(result.is_ok());
+    }
+
+    /// Verifies that cleanup removes the temporary clone mountpoint path
+    /// used by the ZFS daemon/provider fallback.
+    #[test]
+    fn test_cleanup_removes_temporary_clone_mountpoint() {
+        let _log = std::fs::File::create(format!(
+            "/tmp/ah-test-zfs-cleanup-mountpoint-{}.log",
+            std::process::id()
+        ))
+        .expect("create test log");
+        let provider = ZfsProvider::new();
+        let clone = format!("pool/ds-ah_branch_cleanup_{}", std::process::id());
+        let mountpoint = ZfsProvider::temporary_clone_mountpoint(&clone);
+        std::fs::create_dir_all(&mountpoint).expect("create temporary clone mountpoint");
+        std::fs::write(mountpoint.join("marker"), "temporary mount").expect("write marker");
+
+        let result = provider.cleanup(&format!("zfs:branch:{clone}"));
+
+        assert!(result.is_ok());
+        assert!(
+            !mountpoint.exists(),
+            "cleanup must remove temporary ZFS clone mountpoint {}",
+            mountpoint.display()
+        );
     }
 
     /// Verifies that generated unique IDs are distinct and contain process ID.

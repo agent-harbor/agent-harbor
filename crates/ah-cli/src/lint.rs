@@ -129,10 +129,7 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
             let violations = status_gate::check_path(file_path)?;
             for v in &violations {
                 if let LintOutputFormat::Text = &args.format {
-                    println!(
-                        "\n{}:",
-                        file_path.display().to_string().bold()
-                    );
+                    println!("\n{}:", file_path.display().to_string().bold());
                     println!(
                         "  {} {}:{}: milestone '{}' is :status: completed but verification test '{}' is '{}' (not passing); status must be evidence-derived",
                         "[STATUS-GATE]".red().bold(),

@@ -214,8 +214,8 @@ pub use session_events::{SessionEvent, SessionEventError, SessionEventResult, Se
 /// gateway→executor backpressure signal.
 pub use event_spool::{
     AdmitOutcome, AppendOutcome, Backpressure, DataClass, EventAppendStore, EventFrame,
-    ExecutorSpool, FrameId, SpoolCounters, SpoolError, SpoolMarks, SpoolResult, SymmetricKey,
-    KEY_LEN as SPOOL_KEY_LEN,
+    ExecutorSpool, FrameId, KEY_LEN as SPOOL_KEY_LEN, SpoolCounters, SpoolError, SpoolMarks,
+    SpoolResult, SymmetricKey,
 };
 
 /// Team-membership authority (Durable-Execution-State-and-HA M5 §4): the live DB

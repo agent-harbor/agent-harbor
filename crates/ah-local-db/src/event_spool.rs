@@ -60,12 +60,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use ah_vault_crypto::aead::{open, seal, DEFAULT_ALG};
-pub use ah_vault_crypto::key::KEY_LEN;
 pub use ah_vault_crypto::SymmetricKey;
+use ah_vault_crypto::aead::{DEFAULT_ALG, open, seal};
+pub use ah_vault_crypto::key::KEY_LEN;
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::db_now;
@@ -487,11 +487,7 @@ impl<'a> EventAppendStore<'a> {
     /// across both the append log and the ack table (0 when none). A new runner
     /// generation opens at `max_producer_epoch + 1` so its sequence space never
     /// collides with a prior generation's.
-    pub async fn max_producer_epoch(
-        &self,
-        session_id: &str,
-        stream_id: &str,
-    ) -> SpoolResult<i64> {
+    pub async fn max_producer_epoch(&self, session_id: &str, stream_id: &str) -> SpoolResult<i64> {
         let sql = portable(
             self.pool,
             r#"SELECT COALESCE(MAX(e), 0) AS max_epoch FROM (
@@ -942,10 +938,7 @@ impl ExecutorSpool {
     /// resume-from-last-ack set; duplicates of already-appended frames are
     /// expected and deduped by the append store on the tuple.
     pub fn unacked(&self) -> Vec<EventFrame> {
-        self.pending
-            .range((self.last_acked + 1)..)
-            .map(|(_, f)| f.clone())
-            .collect()
+        self.pending.range((self.last_acked + 1)..).map(|(_, f)| f.clone()).collect()
     }
 
     /// Apply a cumulative ack through `acked_sequence` (received from the gateway
@@ -956,11 +949,8 @@ impl ExecutorSpool {
         if acked_sequence <= self.last_acked {
             return Ok(0);
         }
-        let to_delete: Vec<i64> = self
-            .pending
-            .range(..=acked_sequence)
-            .map(|(&seq, _)| seq)
-            .collect();
+        let to_delete: Vec<i64> =
+            self.pending.range(..=acked_sequence).map(|(&seq, _)| seq).collect();
         let mut deleted = 0;
         for seq in to_delete {
             if let Some(frame) = self.pending.remove(&seq) {
@@ -1014,7 +1004,11 @@ mod tests {
         SymmetricKey::from_bytes([0x42; KEY_LEN])
     }
 
-    fn open_spool(dir: &Path, epoch: i64, marks: SpoolMarks) -> (ExecutorSpool, Arc<SpoolCounters>) {
+    fn open_spool(
+        dir: &Path,
+        epoch: i64,
+        marks: SpoolMarks,
+    ) -> (ExecutorSpool, Arc<SpoolCounters>) {
         let counters = Arc::new(SpoolCounters::default());
         let tenant_bytes = Arc::new(AtomicU64::new(0));
         let spool = ExecutorSpool::open(

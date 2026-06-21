@@ -15,9 +15,11 @@ import {
   stopAhWebui,
   onStatusUpdate,
   getWebuiStatus,
+  getWebuiUrl,
   requestRestartAhWebui,
 } from './ah-webui-subprocess';
-import { createTray, updateTrayStatus, destroyTray } from './tray';
+import { createTray, updateTrayStatus, updateTrayActivity, destroyTray } from './tray';
+import { createTrayMetricsFeed } from './tray-metrics-feed';
 import {
   getWebuiConfig,
   getWebuiConfigValue,
@@ -102,7 +104,7 @@ if (!isAutomationMode && !isTestMode) {
 // the 'second-instance' event and can handle the deep link in the existing instance.
 // This is required for proper protocol handling on Windows and Linux.
 
-if (!isAutomationMode) {
+if (!isAutomationMode && !isTestMode) {
   const gotLock = app.requestSingleInstanceLock();
 
   if (!gotLock) {
@@ -135,6 +137,8 @@ if (!isAutomationMode) {
       }
     });
   }
+} else if (isTestMode) {
+  console.log('[main] Skipping single-instance lock in test mode');
 }
 
 // ============================================================================
@@ -195,6 +199,7 @@ if (!isAutomationMode) {
 
 // Keep a global reference of the window object
 let mainWindow: BrowserWindow | null = null;
+const trayMetricsFeed = !isAutomationMode ? createTrayMetricsFeed(updateTrayActivity) : null;
 
 // Application constants
 const APP_NAME = 'Agent Harbor';
@@ -324,6 +329,7 @@ function createMainWindow(): void {
 
     // Load the WebUI URL
     if (webuiUrl) {
+      trayMetricsFeed?.start(webuiUrl);
       mainWindow
         ?.loadURL(webuiUrl)
         .then(() => {
@@ -728,6 +734,14 @@ if (!isAutomationMode) {
 
     // Update system tray icon based on status
     updateTrayStatus(update.status);
+    if (update.status === 'ready') {
+      const webuiUrl = process.env.WEBUI_URL ?? getWebuiUrl();
+      if (webuiUrl) {
+        trayMetricsFeed?.start(webuiUrl);
+      }
+    } else {
+      trayMetricsFeed?.stop();
+    }
 
     // Show OS notifications for significant status changes (M6)
     // Only notify when transitioning to certain states (not on every update)
@@ -924,6 +938,7 @@ app.on('window-all-closed', () => {
 // Clean up resources before quitting
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
+  trayMetricsFeed?.stop();
   // Destroy system tray
   destroyTray();
   // Stop ah webui subprocess
@@ -934,6 +949,7 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   // Unregister global shortcuts to avoid orphaned shortcut registrations
   unregisterGlobalShortcuts();
+  trayMetricsFeed?.stop();
   stopAhWebui();
 });
 

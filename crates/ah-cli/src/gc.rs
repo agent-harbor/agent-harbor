@@ -44,6 +44,8 @@
 //! ```
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
 
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use anyhow::{Context, Result};
@@ -218,6 +220,9 @@ pub enum GcCommands {
     /// Garbage-collect the starting-points cache
     #[command(name = "starting-points")]
     StartingPoints(GcStartingPointsArgs),
+    /// Inspect or remove AH-created ZFS temporary snapshots and clones
+    #[command(name = "zfs-snapshots")]
+    ZfsSnapshots(GcZfsSnapshotsArgs),
 }
 
 /// Arguments for `ah gc starting-points`.
@@ -254,11 +259,36 @@ pub struct GcStartingPointsArgs {
     pub known_repos: Option<Vec<String>>,
 }
 
+/// Arguments for `ah gc zfs-snapshots`.
+#[derive(Debug, Clone, Args)]
+pub struct GcZfsSnapshotsArgs {
+    /// Actually destroy matching resources. Without this flag the command is a dry run.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Also include `ah_session_*` ZFS snapshots.
+    ///
+    /// These may be legitimate time-travel snapshots when recorded in the AH
+    /// database, so the default sweep only includes temporary workspace
+    /// snapshots (`ah_snapshot_*`) plus AH clone datasets.
+    #[arg(long)]
+    pub include_session_snapshots: bool,
+
+    /// Restrict matching resources to this ZFS dataset prefix. Repeatable.
+    #[arg(long = "dataset-prefix")]
+    pub dataset_prefixes: Vec<String>,
+
+    /// Output a machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+}
+
 impl GcArgs {
     /// Dispatch to the appropriate GC subcommand using the default database.
     pub async fn run(self) -> Result<()> {
         match self.command {
             GcCommands::StartingPoints(args) => args.run().await,
+            GcCommands::ZfsSnapshots(args) => args.run().await,
         }
     }
 }
@@ -316,6 +346,345 @@ impl GcStartingPointsArgs {
 
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// ZFS temporary snapshot/clone GC
+// ---------------------------------------------------------------------------
+
+const AH_ZFS_TEMP_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+
+trait ZfsGcCommandRunner {
+    fn zfs_list(&self, resource_type: &str) -> Result<String>;
+    fn zfs_run(&self, args: &[&str]) -> std::result::Result<(), String>;
+}
+
+struct SystemZfsGcCommandRunner;
+
+impl ZfsGcCommandRunner for SystemZfsGcCommandRunner {
+    fn zfs_list(&self, resource_type: &str) -> Result<String> {
+        let output = std::process::Command::new("zfs")
+            .args(["list", "-H", "-t", resource_type, "-o", "name,used"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("failed to invoke zfs list for {resource_type}"))?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "zfs list -t {resource_type} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    fn zfs_run(&self, args: &[&str]) -> std::result::Result<(), String> {
+        let output = std::process::Command::new("zfs")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| format!("failed to invoke zfs {}: {err}", args.join(" ")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "zfs {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZfsGcResourceKind {
+    Clone,
+    Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ZfsGcResource {
+    pub kind: ZfsGcResourceKind,
+    pub name: String,
+    pub used: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ZfsGcError {
+    pub operation: String,
+    pub resource: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ZfsGcReport {
+    pub dry_run: bool,
+    pub include_session_snapshots: bool,
+    pub dataset_prefixes: Vec<String>,
+    pub candidates: Vec<ZfsGcResource>,
+    pub destroyed: Vec<ZfsGcResource>,
+    pub errors: Vec<ZfsGcError>,
+}
+
+impl GcZfsSnapshotsArgs {
+    pub async fn run(&self) -> Result<()> {
+        let runner = SystemZfsGcCommandRunner;
+        let report = run_zfs_snapshot_gc(self, &runner)?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", format_zfs_gc_text(&report));
+        }
+        Ok(())
+    }
+}
+
+fn run_zfs_snapshot_gc(
+    args: &GcZfsSnapshotsArgs,
+    runner: &dyn ZfsGcCommandRunner,
+) -> Result<ZfsGcReport> {
+    let mut report = ZfsGcReport {
+        dry_run: !args.apply,
+        include_session_snapshots: args.include_session_snapshots,
+        dataset_prefixes: args.dataset_prefixes.clone(),
+        candidates: collect_zfs_gc_candidates(args, runner)?,
+        destroyed: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    if report.dry_run {
+        return Ok(report);
+    }
+
+    let clones: Vec<ZfsGcResource> = report
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == ZfsGcResourceKind::Clone)
+        .cloned()
+        .collect();
+    let snapshots: Vec<ZfsGcResource> = report
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == ZfsGcResourceKind::Snapshot)
+        .cloned()
+        .collect();
+
+    for clone in clones {
+        let _ = runner.zfs_run(&["unmount", &clone.name]);
+        match runner.zfs_run(&["destroy", "-r", &clone.name]) {
+            Ok(()) => {
+                remove_zfs_temp_mountpoint(&clone.name);
+                report.destroyed.push(clone);
+            }
+            Err(message) => report.errors.push(ZfsGcError {
+                operation: "destroy-clone".to_string(),
+                resource: clone.name,
+                message,
+            }),
+        }
+    }
+
+    for snapshot in snapshots {
+        match runner.zfs_run(&["destroy", &snapshot.name]) {
+            Ok(()) => report.destroyed.push(snapshot),
+            Err(message) => report.errors.push(ZfsGcError {
+                operation: "destroy-snapshot".to_string(),
+                resource: snapshot.name,
+                message,
+            }),
+        }
+    }
+
+    Ok(report)
+}
+
+fn collect_zfs_gc_candidates(
+    args: &GcZfsSnapshotsArgs,
+    runner: &dyn ZfsGcCommandRunner,
+) -> Result<Vec<ZfsGcResource>> {
+    let mut candidates = Vec::new();
+
+    for (name, used) in parse_zfs_list_output(&runner.zfs_list("filesystem")?) {
+        let Some(base_dataset) = zfs_clone_base_dataset(&name) else {
+            continue;
+        };
+        if !matches_dataset_prefix(base_dataset, &args.dataset_prefixes) {
+            continue;
+        }
+        let reason = if name.contains("-ah_branch_") {
+            "AH branch clone dataset".to_string()
+        } else {
+            "AH temporary workspace clone dataset".to_string()
+        };
+        candidates.push(ZfsGcResource {
+            kind: ZfsGcResourceKind::Clone,
+            name,
+            used,
+            reason,
+        });
+    }
+
+    for (name, used) in parse_zfs_list_output(&runner.zfs_list("snapshot")?) {
+        let Some((dataset, snapshot_name)) = name.split_once('@') else {
+            continue;
+        };
+        if !matches_dataset_prefix(dataset, &args.dataset_prefixes) {
+            continue;
+        }
+
+        let reason = if snapshot_name.starts_with("ah_snapshot_") {
+            Some("AH temporary workspace snapshot".to_string())
+        } else if args.include_session_snapshots && snapshot_name.starts_with("ah_session_") {
+            Some("AH session time-travel snapshot".to_string())
+        } else {
+            None
+        };
+
+        if let Some(reason) = reason {
+            candidates.push(ZfsGcResource {
+                kind: ZfsGcResourceKind::Snapshot,
+                name,
+                used,
+                reason,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        (zfs_kind_sort_key(a.kind), &a.name).cmp(&(zfs_kind_sort_key(b.kind), &b.name))
+    });
+    Ok(candidates)
+}
+
+fn zfs_kind_sort_key(kind: ZfsGcResourceKind) -> u8 {
+    match kind {
+        ZfsGcResourceKind::Clone => 0,
+        ZfsGcResourceKind::Snapshot => 1,
+    }
+}
+
+fn parse_zfs_list_output(output: &str) -> Vec<(String, Option<String>)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let used = fields.next().map(|value| value.trim().to_string());
+            Some((name.to_string(), used))
+        })
+        .collect()
+}
+
+fn zfs_clone_base_dataset(name: &str) -> Option<&str> {
+    for marker in ["-ah_clone_", "-ah_branch_"] {
+        if let Some(index) = name.find(marker) {
+            return Some(&name[..index]);
+        }
+    }
+    None
+}
+
+fn matches_dataset_prefix(dataset: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return true;
+    }
+    prefixes.iter().any(|prefix| {
+        let prefix = prefix.trim_end_matches('/');
+        dataset == prefix || dataset.starts_with(&format!("{prefix}/"))
+    })
+}
+
+fn sanitize_zfs_mount_dir_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    out.truncate(128);
+    out
+}
+
+fn remove_zfs_temp_mountpoint(clone_dataset: &str) {
+    let mountpoint =
+        PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT).join(sanitize_zfs_mount_dir_component(clone_dataset));
+    let _ = std::fs::remove_dir_all(mountpoint);
+}
+
+pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
+    let mut out = String::new();
+    if report.dry_run {
+        out.push_str("ZFS Snapshot GC Dry Run\n");
+        out.push_str("=======================\n");
+        out.push_str("(no changes were made; pass --apply to destroy candidates)\n\n");
+    } else {
+        out.push_str("ZFS Snapshot GC Report\n");
+        out.push_str("======================\n\n");
+    }
+
+    if !report.dataset_prefixes.is_empty() {
+        out.push_str("Dataset prefixes:\n");
+        for prefix in &report.dataset_prefixes {
+            out.push_str(&format!("  - {prefix}\n"));
+        }
+        out.push('\n');
+    }
+
+    if report.candidates.is_empty() {
+        out.push_str("No AH-created ZFS temporary snapshots or clones matched.\n");
+    } else {
+        out.push_str(&format!("Candidates: {}\n", report.candidates.len()));
+        for candidate in &report.candidates {
+            let kind = match candidate.kind {
+                ZfsGcResourceKind::Clone => "clone",
+                ZfsGcResourceKind::Snapshot => "snapshot",
+            };
+            let used =
+                candidate.used.as_deref().map(|value| format!(" ({value})")).unwrap_or_default();
+            out.push_str(&format!(
+                "  - {kind}: {}{} — {}\n",
+                candidate.name, used, candidate.reason
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !report.destroyed.is_empty() {
+        out.push_str(&format!("Destroyed: {}\n", report.destroyed.len()));
+        for resource in &report.destroyed {
+            out.push_str(&format!("  - {}\n", resource.name));
+        }
+        out.push('\n');
+    }
+
+    if !report.include_session_snapshots {
+        out.push_str(
+            "Note: ah_session_* snapshots are excluded by default; pass \
+             --include-session-snapshots only after confirming they are not \
+             needed for time-travel.\n",
+        );
+    }
+
+    if !report.errors.is_empty() {
+        out.push('\n');
+        out.push_str(&format!("Errors: {}\n", report.errors.len()));
+        for error in &report.errors {
+            out.push_str(&format!(
+                "  - {} {}: {}\n",
+                error.operation, error.resource, error.message
+            ));
+        }
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,4 +1431,152 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod zfs_gc_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct FakeZfsRunner {
+        lists: HashMap<String, String>,
+        commands: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl FakeZfsRunner {
+        fn with_list(mut self, resource_type: &str, output: &str) -> Self {
+            self.lists.insert(resource_type.to_string(), output.to_string());
+            self
+        }
+
+        fn commands(&self) -> Vec<Vec<String>> {
+            self.commands.borrow().clone()
+        }
+    }
+
+    impl ZfsGcCommandRunner for FakeZfsRunner {
+        fn zfs_list(&self, resource_type: &str) -> Result<String> {
+            Ok(self.lists.get(resource_type).cloned().unwrap_or_default())
+        }
+
+        fn zfs_run(&self, args: &[&str]) -> std::result::Result<(), String> {
+            self.commands
+                .borrow_mut()
+                .push(args.iter().map(|value| value.to_string()).collect());
+            Ok(())
+        }
+    }
+
+    fn test_log(name: &str) -> std::fs::File {
+        std::fs::File::create(format!(
+            "/tmp/ah-test-gc-zfs-{name}-{}.log",
+            std::process::id()
+        ))
+        .expect("create test log")
+    }
+
+    #[test]
+    fn zfs_gc_default_excludes_session_snapshots() {
+        let _log = test_log("default-excludes-session");
+        let runner = FakeZfsRunner::default()
+            .with_list(
+                "filesystem",
+                "rpool/ds-ah_clone_ah_1\t128K\nrpool/ds-ah_branch_ah_2\t256K\nrpool/ds-normal\t512K\n",
+            )
+            .with_list(
+                "snapshot",
+                "rpool/ds@ah_snapshot_ah_1\t4K\nrpool/ds@ah_session_ah_2\t8K\nrpool/ds@manual\t16K\n",
+            );
+        let args = GcZfsSnapshotsArgs {
+            apply: false,
+            include_session_snapshots: false,
+            dataset_prefixes: Vec::new(),
+            json: false,
+        };
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "rpool/ds-ah_branch_ah_2",
+                "rpool/ds-ah_clone_ah_1",
+                "rpool/ds@ah_snapshot_ah_1",
+            ]
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("@ah_session_")),
+            "session snapshots must require --include-session-snapshots"
+        );
+        assert!(report.dry_run);
+        assert!(runner.commands().is_empty());
+    }
+
+    #[test]
+    fn zfs_gc_dataset_prefix_filters_candidates() {
+        let _log = test_log("dataset-prefix");
+        let runner = FakeZfsRunner::default()
+            .with_list(
+                "filesystem",
+                "rpool/keep-ah_clone_ah_1\t128K\nrpool/drop-ah_clone_ah_2\t256K\n",
+            )
+            .with_list(
+                "snapshot",
+                "rpool/keep@ah_snapshot_ah_1\t4K\nrpool/drop@ah_snapshot_ah_2\t8K\n",
+            );
+        let args = GcZfsSnapshotsArgs {
+            apply: false,
+            include_session_snapshots: false,
+            dataset_prefixes: vec!["rpool/keep".to_string()],
+            json: false,
+        };
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec!["rpool/keep-ah_clone_ah_1", "rpool/keep@ah_snapshot_ah_1"]
+        );
+    }
+
+    #[test]
+    fn zfs_gc_apply_destroys_clones_before_snapshots() {
+        let _log = test_log("destroy-order");
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", "rpool/ds-ah_clone_ah_1\t128K\n")
+            .with_list("snapshot", "rpool/ds@ah_snapshot_ah_1\t4K\n");
+        let args = GcZfsSnapshotsArgs {
+            apply: true,
+            include_session_snapshots: false,
+            dataset_prefixes: Vec::new(),
+            json: false,
+        };
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert_eq!(
+            runner.commands(),
+            vec![
+                vec!["unmount", "rpool/ds-ah_clone_ah_1"],
+                vec!["destroy", "-r", "rpool/ds-ah_clone_ah_1"],
+                vec!["destroy", "rpool/ds@ah_snapshot_ah_1"],
+            ]
+        );
+        assert_eq!(
+            report
+                .destroyed
+                .iter()
+                .map(|resource| resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_ah_1", "rpool/ds@ah_snapshot_ah_1"]
+        );
+    }
 }

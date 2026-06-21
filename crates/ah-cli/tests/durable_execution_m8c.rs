@@ -26,12 +26,12 @@
 //! segments past the ack + resumes from the last acked tuple on reconnect
 //! (duplicate retransmission is expected + deduped on the tuple).
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_local_db::{
-    AdmitOutcome, AppendOutcome, Backpressure, Database, DataClass, EventAppendStore, EventFrame,
-    ExecutorSpool, FrameId, SpoolCounters, SpoolMarks, SymmetricKey, SPOOL_KEY_LEN,
+    AdmitOutcome, AppendOutcome, Backpressure, DataClass, Database, EventAppendStore, EventFrame,
+    ExecutorSpool, FrameId, SPOOL_KEY_LEN, SpoolCounters, SpoolMarks, SymmetricKey,
 };
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 
@@ -119,7 +119,12 @@ async fn gateway_loss_after_receive_before_append_does_not_lose_event() {
     for frame in spool.unacked() {
         assert_eq!(store.append(&frame).await.unwrap(), AppendOutcome::Appended);
         store
-            .advance_ack(&frame.id.session_id, STREAM, frame.id.producer_epoch, frame.id.sequence_number)
+            .advance_ack(
+                &frame.id.session_id,
+                STREAM,
+                frame.id.producer_epoch,
+                frame.id.sequence_number,
+            )
             .await
             .unwrap();
     }
@@ -155,7 +160,9 @@ async fn gateway_loss_after_append_before_ack_causes_deduped_replay() {
     let store = EventAppendStore::new(db.pool());
 
     // Spool + transmit; the gateway DURABLY APPENDS the frame ...
-    let (_, id) = spool.offer(DataClass::CommandOutcome, "tool_result", Some("ok".into())).unwrap();
+    let (_, id) = spool
+        .offer(DataClass::CommandOutcome, "tool_result", Some("ok".into()))
+        .unwrap();
     let frame = spool.unacked().into_iter().next().unwrap();
     assert_eq!(store.append(&frame).await.unwrap(), AppendOutcome::Appended);
     // ... but crashes BEFORE advancing the cumulative ack to the executor.
@@ -169,12 +176,17 @@ async fn gateway_loss_after_append_before_ack_causes_deduped_replay() {
     let replay = spool.unacked();
     assert_eq!(replay.len(), 1);
     assert_eq!(replay[0].id, id);
-    assert_eq!(store.append(&replay[0]).await.unwrap(), AppendOutcome::Deduped);
+    assert_eq!(
+        store.append(&replay[0]).await.unwrap(),
+        AppendOutcome::Deduped
+    );
     assert_eq!(store.row_count("sess-2", STREAM).await.unwrap(), 1);
 
     // Now the gateway successfully acks; the executor frees the segment.
     store.advance_ack("sess-2", STREAM, 1, 1).await.unwrap();
-    spool.apply_ack(store.acked_sequence("sess-2", STREAM, 1).await.unwrap()).unwrap();
+    spool
+        .apply_ack(store.acked_sequence("sess-2", STREAM, 1).await.unwrap())
+        .unwrap();
     assert_eq!(spool.pending_len(), 0);
     // Still exactly one durable row for the tuple.
     assert_eq!(store.row_count("sess-2", STREAM).await.unwrap(), 1);
@@ -302,14 +314,19 @@ async fn required_recording_pauses_instead_of_silent_drop() {
     assert_eq!(spool.backpressure(), Backpressure::Hard);
 
     // Best-effort metric at the hard mark: dropped with a counter (not paused).
-    let (out, _) = spool.offer(DataClass::BestEffortMetric, "metric", Some(payload.clone())).unwrap();
+    let (out, _) = spool
+        .offer(DataClass::BestEffortMetric, "metric", Some(payload.clone()))
+        .unwrap();
     assert_eq!(out, AdmitOutcome::Dropped(DataClass::BestEffortMetric));
     assert_eq!(counters.dropped_best_effort.load(Ordering::Relaxed), 1);
 
     // Reconstructable UI projection at the hard mark: dropped + rebuilt later.
     let (out, _) = spool.offer(DataClass::ReconstructableUi, "ui", Some(payload.clone())).unwrap();
     assert_eq!(out, AdmitOutcome::Dropped(DataClass::ReconstructableUi));
-    assert_eq!(counters.dropped_reconstructable_ui.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        counters.dropped_reconstructable_ui.load(Ordering::Relaxed),
+        1
+    );
 
     // Required AHR/PTY recording at the hard mark: PAUSE the session, NEVER a
     // silent drop. The sequence is not consumed (re-offered after drain).
@@ -317,7 +334,11 @@ async fn required_recording_pauses_instead_of_silent_drop() {
     let (out, _) = spool.offer(DataClass::RequiredRecording, "ahr", Some(payload.clone())).unwrap();
     assert_eq!(out, AdmitOutcome::PauseSession);
     assert_eq!(counters.session_paused.load(Ordering::Relaxed), 1);
-    assert_eq!(spool.next_sequence(), seq_before, "paused frame keeps its sequence for re-offer");
+    assert_eq!(
+        spool.next_sequence(),
+        seq_before,
+        "paused frame keeps its sequence for re-offer"
+    );
 
     // Audit + lifecycle are NEVER dropped, even past the hard mark.
     let (out, _) = spool.offer(DataClass::Audit, "llm_request", Some(payload.clone())).unwrap();
@@ -335,7 +356,11 @@ async fn required_recording_pauses_instead_of_silent_drop() {
     assert_eq!(spool.pending_len(), 0);
     assert_eq!(spool.backpressure(), Backpressure::None);
     let (out, _) = spool.offer(DataClass::RequiredRecording, "ahr", Some("z".repeat(10))).unwrap();
-    assert_eq!(out, AdmitOutcome::Spooled, "required recording resumes after drain");
+    assert_eq!(
+        out,
+        AdmitOutcome::Spooled,
+        "required recording resumes after drain"
+    );
 }
 
 // ===========================================================================
@@ -386,7 +411,13 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
 
         // Live ingestion continues during recovery.
         for _ in 0..live_rate {
-            spool.offer(DataClass::Lifecycle, "status", Some(format!("l{next_payload}"))).unwrap();
+            spool
+                .offer(
+                    DataClass::Lifecycle,
+                    "status",
+                    Some(format!("l{next_payload}")),
+                )
+                .unwrap();
             next_payload += 1;
         }
 
@@ -408,7 +439,10 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
         if spool.pending_len() == 0 {
             break;
         }
-        assert!(ticks_to_drain < 100, "spool failed to drain; not keeping up with ingest");
+        assert!(
+            ticks_to_drain < 100,
+            "spool failed to drain; not keeping up with ingest"
+        );
     }
 
     // The backlog drained. With drain_rate = 2 * live_rate, the net drain per
@@ -435,7 +469,7 @@ async fn spool_recovery_drains_at_twice_live_ingest() {
 /// recorder/task-manager socket path in `ah_rest_server::executor` invokes.
 #[tokio::test]
 async fn gateway_ingest_helper_durably_appends_and_dedups() {
-    use ah_rest_server::gateway_event_ingest::{classify, ingest_durably, EVENT_STREAM_ID};
+    use ah_rest_server::gateway_event_ingest::{EVENT_STREAM_ID, classify, ingest_durably};
 
     let db = fresh_db().await;
     let pool = db.pool();
@@ -458,5 +492,8 @@ async fn gateway_ingest_helper_durably_appends_and_dedups() {
     );
     let store = EventAppendStore::new(pool);
     assert_eq!(store.row_count("sess-x", EVENT_STREAM_ID).await.unwrap(), 1);
-    assert_eq!(store.acked_sequence("sess-x", EVENT_STREAM_ID, 1).await.unwrap(), 1);
+    assert_eq!(
+        store.acked_sequence("sess-x", EVENT_STREAM_ID, 1).await.unwrap(),
+        1
+    );
 }

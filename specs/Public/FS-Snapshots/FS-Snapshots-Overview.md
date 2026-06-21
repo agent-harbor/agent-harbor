@@ -168,6 +168,31 @@ This record is created before the agent process starts and updated as snapshots/
 
 4. Branch from snapshot (intervene): create a new writable workspace using `branch_from_snapshot`
 
+### ZFS Resource Reconciliation
+
+ZFS workspaces create real datasets and snapshots that can consume disk until
+they are destroyed. The `cleanup_token` is the normal teardown handle, but it is
+not sufficient by itself when the AH process, the agent process, or the
+filesystem-snapshots daemon crashes before cleanup runs. ZFS resources therefore
+follow the same durable-resource safety principles as cloud/local VM leases in
+[Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md):
+
+- intent before action: the orchestrator records the intended snapshot/clone
+  names before creating them;
+- confirm before terminal: cleanup is complete only after the clone/snapshot is
+  no longer listed by ZFS;
+- reconciliation: AH can inventory resources named with the provider-owned
+  prefixes (`ah_snapshot_`, `ah_clone_`, `ah_branch_`, and explicitly
+  opted-in `ah_session_`) and compare them with live session/snapshot metadata.
+
+The operator/debugging CLI surface for local reconciliation is
+`ah gc zfs-snapshots`. It performs a dry run by default, destroys clone
+datasets before backing snapshots when `--apply` is passed, supports
+`--dataset-prefix` scoping, and excludes `ah_session_*` snapshots unless
+`--include-session-snapshots` is set. Session snapshots may be legitimate
+time-travel anchors, so automated reapers must consult the session/snapshot
+metadata store before deleting them.
+
 ## Git‑Based Snapshots (Summary)
 
 Git provider captures the working state as a commit without mutating the user’s branch, then uses `git worktree` for writable workspaces. Details are in "[Git-Based-Snapshots.md](Git-Based-Snapshots.md)". Key properties:
