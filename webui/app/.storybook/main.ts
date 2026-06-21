@@ -35,10 +35,47 @@ const config: StorybookConfig = {
     // Mirror the tsconfig "paths" aliases so Storybook's Vite build can resolve
     // imports like `~/services/clock` which map to `./src/*` in the project.
     config.resolve = config.resolve || {};
+    const platformSubmoduleSrc = resolve(__dirname, '../../../platform/src');
+    const platformSubmodulePresent = existsSync(
+      resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'),
+    );
+    // Platform feature-slot seam (mirrors app.config.ts / vitest.config.ts).
+    // When the private submodule is present, the contract viewmodel subpaths are
+    // aliased to the commercial implementations; otherwise the contract package
+    // resolves to its open-source stubs. Storybook only renders platform
+    // *stories* when the submodule is present (see the `stories` glob above), so
+    // these aliases never dangle.
+    const PLATFORM_CONTRACT_VIEWMODELS = [
+      'auth-vm',
+      'team-vm',
+      'billing-vm',
+      'subscription-vm',
+      'onboarding-vm',
+      'executors-vm',
+      'org-settings-vm',
+      'usage-vm',
+      'admin-customers-vm',
+      'admin-revenue-vm',
+      'device-verification-vm',
+      'security-vm',
+    ];
+    const platformContractAliases: Record<string, string> = platformSubmodulePresent
+      ? Object.fromEntries(
+          PLATFORM_CONTRACT_VIEWMODELS.map(name => [
+            `@agent-harbor/platform-contract/viewmodel/${name}`,
+            resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
+          ]),
+        )
+      : {};
     config.resolve.alias = {
       ...(config.resolve.alias as Record<string, string>),
       '~': resolve(__dirname, '../src'),
-      '@agent-harbor/platform': resolve(__dirname, '../../../platform'),
+      ...platformContractAliases,
+      // The bare `@agent-harbor/platform` alias is installed only when the
+      // submodule is present (platform stories import its page components).
+      ...(platformSubmodulePresent
+        ? { '@agent-harbor/platform': resolve(__dirname, '../../../platform') }
+        : {}),
       // Pure SVG-rendering module from the Electron app — no Electron deps,
       // safe to import in a browser/Storybook context.
       '@agent-harbor/tray-activity': resolve(

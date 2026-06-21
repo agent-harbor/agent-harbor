@@ -11,6 +11,7 @@
       "apps/docs.agent-harbor.com",
       "apps/agent-harbor.com",
       "packages/loop-driver",
+      "js-libs/platform-contract",
       "js-libs/rest-client",
       "js-libs/sdk",
       "js-libs/sse-client",

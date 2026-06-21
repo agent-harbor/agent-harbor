@@ -12,11 +12,11 @@ import { createSignal, For, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
 import { PlatformOnly } from '~/components/platform/PlatformOnly';
-import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
+import { formatCurrency } from '@agent-harbor/platform-contract/viewmodel/billing-vm';
 import {
   getCustomerStatusBadge,
   formatMrr,
-} from '@agent-harbor/platform/src/viewmodel/admin-customers-vm';
+} from '@agent-harbor/platform-contract/viewmodel/admin-customers-vm';
 import type { AdminCustomerDetail } from '~/lib/api';
 
 // =============================================================================

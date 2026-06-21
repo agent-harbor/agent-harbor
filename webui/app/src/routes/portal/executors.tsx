@@ -24,8 +24,8 @@ import {
   formatHourlyRate,
   validateProvisionForm,
   type ExecutorTab,
-} from '@agent-harbor/platform/src/viewmodel/executors-vm';
-import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
+} from '@agent-harbor/platform-contract/viewmodel/executors-vm';
+import { formatCurrency } from '@agent-harbor/platform-contract/viewmodel/billing-vm';
 import { apiClient } from '~/lib/api';
 import type { ManagedExecutor, MachineClass, ProvisionExecutorRequest } from '~/lib/api';
 

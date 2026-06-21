@@ -10,7 +10,7 @@
 import { createSignal, onMount, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A, useSearchParams } from '@solidjs/router';
-import type { AuthFormState } from '@agent-harbor/platform/src/viewmodel/auth-vm';
+import type { AuthFormState } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
 export default function VerifyEmailRoute() {
   const [searchParams] = useSearchParams();

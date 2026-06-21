@@ -20,6 +20,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # M0a: build the open dashboard with the private platform/ submodule PRESENT
+  # and ABSENT. Proves the @agent-harbor/platform-contract seam resolves to the
+  # OSS stubs when the submodule is absent (no bare @agent-harbor/platform
+  # import that the bundler would fail to resolve). Backs the milestone test
+  # `build_matrix_submodule_present_and_absent`.
+  build-matrix:
+    name: Build Matrix (platform submodule ${{ matrix.platform }})
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [present, absent]
+
+    steps:
+      - name: Checkout code (with platform submodule)
+        if: matrix.platform == 'present'
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Checkout code (without platform submodule)
+        if: matrix.platform == 'absent'
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Install JS deps
+        run: yarn install
+
+      # The script's "absent" pass relocates the submodule itself, so on the
+      # `present` runner we exercise the PRESENT config and on the `absent`
+      # runner (checked out without the submodule) we exercise the ABSENT
+      # config. Each matrix leg builds client + SSR + production packaging and
+      # runs the platform-seam unit tests.
+      - name: Build + test (${{ matrix.platform }} config)
+        run: just webui-build-matrix ${{ matrix.platform }}
+        timeout-minutes: 12
+
   unit-tests:
     name: Unit Tests
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
@@ -28,6 +76,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -216,6 +266,7 @@ jobs:
     name: All Tests Complete
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     needs:
+      - build-matrix
       - unit-tests
       - scenario-tests
       - e2e-tests
@@ -227,6 +278,10 @@ jobs:
       - name: Check test results
         run: |
           # Required tests (must pass)
+          if [ "${{ needs.build-matrix.result }}" != "success" ]; then
+            echo "Build matrix (submodule present/absent) failed"
+            exit 1
+          fi
           if [ "${{ needs.unit-tests.result }}" != "success" ]; then
             echo "Unit tests failed"
             exit 1

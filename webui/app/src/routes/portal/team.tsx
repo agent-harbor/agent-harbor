@@ -22,7 +22,7 @@ import {
   validateInviteEmail,
   type TeamTab,
   type MemberRole,
-} from '@agent-harbor/platform/src/viewmodel/team-vm';
+} from '@agent-harbor/platform-contract/viewmodel/team-vm';
 import { apiClient } from '~/lib/api';
 import type { OrgMember, Invitation } from '~/lib/api';
 

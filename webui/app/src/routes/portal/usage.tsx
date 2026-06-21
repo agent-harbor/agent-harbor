@@ -19,8 +19,8 @@ import {
   generateCsvContent,
   type UsageTab,
   type DateRange,
-} from '@agent-harbor/platform/src/viewmodel/usage-vm';
-import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
+} from '@agent-harbor/platform-contract/viewmodel/usage-vm';
+import { formatCurrency } from '@agent-harbor/platform-contract/viewmodel/billing-vm';
 import type { SeatUsageData, ExecutorUsageData, UsageDataPoint } from '~/lib/api';
 
 // =============================================================================

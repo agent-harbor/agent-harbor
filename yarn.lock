@@ -120,6 +120,15 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/platform-contract@workspace:*, @agent-harbor/platform-contract@workspace:js-libs/platform-contract":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/platform-contract@workspace:js-libs/platform-contract"
+  dependencies:
+    "@agent-harbor/rest-client": "workspace:*"
+    typescript: "npm:5.9.3"
+  languageName: unknown
+  linkType: soft
+
 "@agent-harbor/platform@workspace:platform":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/platform@workspace:platform"
@@ -9769,6 +9778,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "ah-webui-ssr-sidecar@workspace:webui/app"
   dependencies:
+    "@agent-harbor/platform-contract": "workspace:*"
     "@agent-harbor/rest-client": "workspace:*"
     "@agent-harbor/sse-client": "workspace:*"
     "@agent-harbor/webui-shared": "workspace:*"

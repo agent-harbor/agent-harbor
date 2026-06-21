@@ -19,7 +19,7 @@ import {
   formatPeriodEnd,
   formatCardDisplay,
   type PlanTier,
-} from '@agent-harbor/platform/src/viewmodel/subscription-vm';
+} from '@agent-harbor/platform-contract/viewmodel/subscription-vm';
 import { apiClient } from '~/lib/api';
 import type { SubscriptionInfo, PaymentMethod } from '~/lib/api';
 

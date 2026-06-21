@@ -19,8 +19,8 @@ import {
   getCustomerStatusBadge,
   type CustomerSortKey,
   type SortDirection,
-} from '@agent-harbor/platform/src/viewmodel/admin-customers-vm';
-import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
+} from '@agent-harbor/platform-contract/viewmodel/admin-customers-vm';
+import { formatCurrency } from '@agent-harbor/platform-contract/viewmodel/billing-vm';
 import type { AdminCustomer } from '~/lib/api';
 
 // =============================================================================

@@ -17,7 +17,7 @@ import {
   getPasswordStrength,
   type AuthFormState,
   type SignUpFormData,
-} from '@agent-harbor/platform/src/viewmodel/auth-vm';
+} from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
 export default function SignUpRoute() {
   const [name, setName] = createSignal('');

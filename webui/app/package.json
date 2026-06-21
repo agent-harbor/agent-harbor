@@ -56,6 +56,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@agent-harbor/platform-contract": "workspace:*",
     "@agent-harbor/rest-client": "workspace:*",
     "@agent-harbor/sse-client": "workspace:*",
     "@agent-harbor/webui-shared": "workspace:*",

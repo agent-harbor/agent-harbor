@@ -49,6 +49,108 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
+/// M0a `test_capabilities_endpoint_local`: in local mode (platform disabled)
+/// the capabilities endpoint reports every platform feature as false.
+///
+/// Named to match the M0a verification list in
+/// `platform/specs/Platform-Commercial.milestones.org`. It asserts the same
+/// invariant as [`test_capabilities_local_mode`] but is the canonical,
+/// milestone-named entry point exercising the REAL server stack.
+#[tokio::test]
+#[serial(ah_home)]
+async fn test_capabilities_endpoint_local() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("port");
+    drop(listener);
+
+    let temp_dir_for_db = TempDir::new().unwrap();
+    let db_path = temp_dir_for_db.path().join("test.db");
+    let db_url = format!("sqlite:{}", db_path.display());
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        enable_cors: true,
+        database_path: db_url,
+        // platform.enabled defaults to false → local mode.
+        ..Default::default()
+    };
+
+    let (base_url, _temp_dir, _handle) = spawn_test_server_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .get(format!("{}/api/v1/platform/capabilities", base_url))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let json: Value = response.json().await.unwrap();
+
+    assert_eq!(json["mode"], "local");
+    assert_eq!(json["auth"], false);
+    assert_eq!(json["billing"], false);
+    assert_eq!(json["teams"], false);
+    assert_eq!(json["managedExecutors"], false);
+    // pdfExport is an infrastructure capability, not a commercial feature, and
+    // is false unless a server-side PDF renderer is configured (it is not here).
+    assert_eq!(json["pdfExport"], false);
+}
+
+/// M0a `test_platform_router_not_merged_local`: in local mode the conditional
+/// platform router is NOT merged, so a platform-only route (`/api/v1/orgs`)
+/// returns 404 — proving platform endpoints do not exist when platform mode is
+/// disabled.
+#[tokio::test]
+#[serial(ah_home)]
+async fn test_platform_router_not_merged_local() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("port");
+    drop(listener);
+
+    let temp_dir_for_db = TempDir::new().unwrap();
+    let db_path = temp_dir_for_db.path().join("test.db");
+    let db_url = format!("sqlite:{}", db_path.display());
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        enable_cors: true,
+        database_path: db_url,
+        // platform.enabled defaults to false → the platform router block in
+        // server.rs is skipped.
+        ..Default::default()
+    };
+
+    let (base_url, _temp_dir, _handle) = spawn_test_server_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // The platform-only `POST /api/v1/orgs` route lives exclusively inside the
+    // `if config.platform.enabled { ... }` block in server.rs, so in local mode
+    // it must not be routed.
+    let response = client
+        .post(format!("{}/api/v1/orgs", base_url))
+        .json(&serde_json::json!({ "name": "Acme", "slug": "acme" }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "platform routes must 404 when platform mode is disabled",
+    );
+
+    // The always-available capabilities endpoint is still reachable, confirming
+    // the 404 above is the conditional-merge behaviour and not a dead server.
+    let caps = client
+        .get(format!("{}/api/v1/platform/capabilities", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(caps.status(), reqwest::StatusCode::OK);
+}
+
 #[tokio::test]
 #[serial(ah_home)]
 async fn test_capabilities_local_mode() {

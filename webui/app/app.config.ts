@@ -6,6 +6,7 @@
 import { defineConfig } from '@solidjs/start/config';
 import tailwindcss from '@tailwindcss/vite';
 import { dirname, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
@@ -13,6 +14,64 @@ import { resolveServerApiTarget } from './src/lib/api-target';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const sharedSourceRoot = resolve(configDir, '../shared/src');
+
+// -----------------------------------------------------------------------------
+// Platform feature-slot seam (M0a — Architectural Separation)
+//
+// The open-source dashboard's thin route shells import the ALWAYS-PRESENT
+// contract package `@agent-harbor/platform-contract`, never a bare
+// `@agent-harbor/platform/...` specifier. The private `platform/` git submodule
+// is optional: open-source users never check it out.
+//
+// We do NOT rely on `import(...).catch()` for the seam: `.catch()` only handles
+// a *runtime* promise rejection, but the bundler (Rollup/Vite) still has to
+// *resolve* every static/dynamic specifier at build time when it builds the
+// module graph. A bare `@agent-harbor/platform/...` import would therefore fail
+// the build whenever the submodule is absent — regardless of any `.catch()`.
+//
+// Instead we alias the contract's implementation:
+//   - submodule PRESENT  → contract subpaths resolve to the commercial
+//                          `@agent-harbor/platform` viewmodels.
+//   - submodule ABSENT   → no alias is installed; the contract resolves to its
+//                          own open-source stub viewmodels (always present in
+//                          this open repo). The dashboard builds and runs.
+//
+// CI builds the full matrix (client + SSR + tests + production packaging) in
+// BOTH configurations via `just webui-build-matrix`, so "works without the
+// platform package" is a verified build, not an assumption.
+// -----------------------------------------------------------------------------
+const platformSubmoduleRoot = resolve(configDir, '../../platform');
+const platformSubmoduleSrc = resolve(platformSubmoduleRoot, 'src');
+// The submodule is considered "present" only when its source tree is actually
+// checked out (an empty submodule directory is treated as absent).
+const platformSubmodulePresent = existsSync(
+  resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'),
+);
+
+// Viewmodel contract subpaths exposed by `@agent-harbor/platform-contract`.
+// When the submodule is present, each is aliased to the matching commercial
+// implementation in `platform/src/viewmodel/<name>-vm.ts`.
+const PLATFORM_CONTRACT_VIEWMODELS = [
+  'auth-vm',
+  'team-vm',
+  'billing-vm',
+  'subscription-vm',
+  'onboarding-vm',
+  'executors-vm',
+  'org-settings-vm',
+  'usage-vm',
+  'admin-customers-vm',
+  'admin-revenue-vm',
+  'device-verification-vm',
+  'security-vm',
+] as const;
+
+const platformContractAliases = platformSubmodulePresent
+  ? PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
+      find: `@agent-harbor/platform-contract/viewmodel/${name}`,
+      replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
+    }))
+  : [];
 
 // Suppress specific SolidJS Start warnings in quiet mode
 if (process.env['QUIET_MODE'] === 'true') {
@@ -73,7 +132,14 @@ export default defineConfig({
     },
     resolve: {
       alias: [
-        { find: '@agent-harbor/platform', replacement: resolve(configDir, '../../platform') },
+        // Platform feature-slot seam: when the private submodule is present,
+        // the contract's viewmodel subpaths resolve to the commercial
+        // implementations; when absent, these aliases are empty and the
+        // contract resolves to its own open-source stubs (see the
+        // `platformContractAliases` definition above). Place the more specific
+        // contract subpath aliases first so they win over the bare
+        // `@agent-harbor/platform-contract` package resolution.
+        ...platformContractAliases,
         {
           find: '@agent-harbor/rest-client',
           replacement: resolve(configDir, '../../js-libs/rest-client/src/index.ts'),

@@ -18,8 +18,8 @@ import {
   getInvoiceStatusLabel,
   formatPeriodRange,
   formatHours,
-} from '@agent-harbor/platform/src/viewmodel/billing-vm';
-import { formatCardDisplay } from '@agent-harbor/platform/src/viewmodel/subscription-vm';
+} from '@agent-harbor/platform-contract/viewmodel/billing-vm';
+import { formatCardDisplay } from '@agent-harbor/platform-contract/viewmodel/subscription-vm';
 import { apiClient } from '~/lib/api';
 import type { Invoice, BillingPeriodSummary, PaymentMethod } from '~/lib/api';
 

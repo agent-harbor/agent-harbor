@@ -7,7 +7,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@solidjs/testing-library';
-import { generateSlug } from '@agent-harbor/platform/src/viewmodel/onboarding-vm';
+import { generateSlug } from '@agent-harbor/platform-contract/viewmodel/onboarding-vm';
 
 describe('Onboarding Page', () => {
   afterEach(() => {

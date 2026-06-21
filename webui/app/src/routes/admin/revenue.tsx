@@ -11,12 +11,12 @@
 import { createSignal } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { PlatformOnly } from '~/components/platform/PlatformOnly';
-import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
+import { formatCurrency } from '@agent-harbor/platform-contract/viewmodel/billing-vm';
 import {
   formatRevenueSplit,
   formatGrowthRate,
   calculateGrowthRate,
-} from '@agent-harbor/platform/src/viewmodel/admin-revenue-vm';
+} from '@agent-harbor/platform-contract/viewmodel/admin-revenue-vm';
 import type { RevenueMetrics } from '~/lib/api';
 
 // =============================================================================

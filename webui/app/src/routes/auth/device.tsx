@@ -25,7 +25,7 @@ import {
   isTerminal,
   type DeviceVerificationState,
   type RequestingDevice,
-} from '@agent-harbor/platform/src/viewmodel/device-verification-vm';
+} from '@agent-harbor/platform-contract/viewmodel/device-verification-vm';
 
 export default function DeviceVerificationRoute() {
   const [searchParams] = useSearchParams();

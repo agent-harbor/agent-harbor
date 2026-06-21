@@ -2251,6 +2251,14 @@ webui-build: webui-build-libs
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
 
+# M0a build matrix: build the open dashboard (client + SSR + tests + production
+# packaging) with the private platform/ submodule PRESENT and ABSENT, proving
+# the @agent-harbor/platform-contract seam resolves to stubs when the submodule
+# is absent. Backs the `build_matrix_submodule_present_and_absent` milestone
+# test. Pass `present`, `absent`, or `both` (default) as an argument.
+webui-build-matrix mode="both":
+    ./scripts/webui-build-matrix.sh {{mode}}
+
 # Build Rust mock server for E2E tests
 webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server

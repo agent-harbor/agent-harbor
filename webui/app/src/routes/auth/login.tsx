@@ -16,7 +16,7 @@ import { apiClient } from '~/lib/api';
 import {
   validateSignInForm,
   type AuthFormState,
-} from '@agent-harbor/platform/src/viewmodel/auth-vm';
+} from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 
 export default function LoginRoute() {
   const navigate = useNavigate();

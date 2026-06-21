@@ -15,7 +15,7 @@ import {
   validateOrgName,
   validateDeleteConfirmation,
   formatOrgCreatedDate,
-} from '@agent-harbor/platform/src/viewmodel/org-settings-vm';
+} from '@agent-harbor/platform-contract/viewmodel/org-settings-vm';
 import { apiClient } from '~/lib/api';
 import type { OrgSettings } from '~/lib/api';
 

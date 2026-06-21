@@ -20,7 +20,7 @@ import {
   type OnboardingStep,
   type PlanChoice,
   type InviteEntry,
-} from '@agent-harbor/platform/src/viewmodel/onboarding-vm';
+} from '@agent-harbor/platform-contract/viewmodel/onboarding-vm';
 
 const STEPS: OnboardingStep[] = ['create-org', 'choose-plan', 'invite-team'];
 const STEP_LABELS: Record<OnboardingStep, string> = {

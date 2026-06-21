@@ -1,0 +1,35 @@
+{
+  "name": "@agent-harbor/platform-contract",
+  "version": "0.1.0",
+  "description": "Always-present public API surface (contract) for Agent Harbor platform features. Resolves to the open-source stub implementations when the private platform/ submodule is absent, and is bundler-aliased to @agent-harbor/platform when the submodule is present.",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./viewmodel/auth-vm": "./src/viewmodel/auth-vm.ts",
+    "./viewmodel/team-vm": "./src/viewmodel/team-vm.ts",
+    "./viewmodel/billing-vm": "./src/viewmodel/billing-vm.ts",
+    "./viewmodel/subscription-vm": "./src/viewmodel/subscription-vm.ts",
+    "./viewmodel/onboarding-vm": "./src/viewmodel/onboarding-vm.ts",
+    "./viewmodel/executors-vm": "./src/viewmodel/executors-vm.ts",
+    "./viewmodel/org-settings-vm": "./src/viewmodel/org-settings-vm.ts",
+    "./viewmodel/usage-vm": "./src/viewmodel/usage-vm.ts",
+    "./viewmodel/admin-customers-vm": "./src/viewmodel/admin-customers-vm.ts",
+    "./viewmodel/admin-revenue-vm": "./src/viewmodel/admin-revenue-vm.ts",
+    "./viewmodel/device-verification-vm": "./src/viewmodel/device-verification-vm.ts",
+    "./viewmodel/security-vm": "./src/viewmodel/security-vm.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agent-harbor/rest-client": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  },
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only"
+}
