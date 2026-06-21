@@ -861,9 +861,15 @@ jobs:
             exit 1
           fi
 
+          # Export the keychain password too: on the headless CI runner the
+          # unlock done here does not persist into the later signing step, so
+          # that step must re-unlock the keychain before codesign can use the
+          # identity. ($GITHUB_ENV is job-scoped; the password is a per-run
+          # random value, not a long-lived secret.)
           {
             echo "MACOS_KEYCHAIN_PATH=$KEYCHAIN_PATH"
             echo "MACOS_SIGNING_IDENTITY=$SIGNING_IDENTITY"
+            echo "MACOS_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD"
           } >> "$GITHUB_ENV"
 
           echo "PEM certificate extracted to $CERT_DIR/"
@@ -1045,6 +1051,27 @@ jobs:
           }
 
           EXTENSION_BUNDLE="$(find_extension_bundle "$APP")"
+
+          # Re-establish keychain access in this step. The signing keychain was
+          # created and unlocked in "Prepare Code Signing Certificate", but on the
+          # headless macOS runner that unlock does not carry across steps, so
+          # codesign (used here for the FSKit ExtensionKit .appex — rcodesign
+          # cannot sign that bundle type) otherwise fails with "no identity
+          # found" even though the identity is present. Re-unlock, ensure the
+          # keychain is in the search list, and re-authorize codesign to use the
+          # private key without an interactive prompt.
+          if [[ -n "${MACOS_KEYCHAIN_PASSWORD:-}" ]]; then
+            /usr/bin/security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$MACOS_KEYCHAIN_PATH"
+            /usr/bin/security set-keychain-settings -lut 21600 "$MACOS_KEYCHAIN_PATH"
+            EXISTING_KEYCHAINS=$(
+              /usr/bin/security list-keychains -d user \
+                | /usr/bin/sed 's/^[[:space:]]*"//; s/"$//'
+            )
+            /usr/bin/security list-keychains -d user -s "$MACOS_KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+            /usr/bin/security set-key-partition-list \
+                -S apple-tool:,apple:,codesign: \
+                -s -k "$MACOS_KEYCHAIN_PASSWORD" "$MACOS_KEYCHAIN_PATH" >/dev/null 2>&1 || true
+          fi
 
           echo "🔐 Signing extension bundle..."
           /usr/bin/codesign --force \
