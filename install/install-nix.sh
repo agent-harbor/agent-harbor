@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Agent Harbor Nix-based installation script
-# Installs Agent Harbor CLI using Nix + Cachix binary cache
+# Installs Agent Harbor CLI using Nix + Attic binary cache
 #
 # Usage:
 #   ./install-nix.sh [version]
@@ -54,9 +54,9 @@ run_nix_install_internal() {
   if ! store_path=$(get_store_path); then
     error "No store path available for this platform"
     error ""
-    error "The installer requires pre-built binaries from the Cachix binary cache."
+    error "The installer requires pre-built binaries from the Attic binary cache."
     error "To build from source instead, clone the repository:"
-    error "  git clone https://github.com/blocksense-network/agent-harbor"
+    error "  git clone https://github.com/agent-harbor/agent-harbor"
     error "  cd agent-harbor && nix build .#ah"
     return 1
   fi
