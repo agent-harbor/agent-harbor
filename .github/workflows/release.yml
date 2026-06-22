@@ -1636,8 +1636,9 @@ jobs:
         build-and-upload-repos,
         generate-install-script,
       ]
-    # Use always() so this job runs even if optional jobs (macOS) fail.
-    # The explicit success checks ensure we don't publish if required Linux jobs fail.
+    # Use always() so this job evaluates its explicit success checks regardless of
+    # individual job conclusions. All platforms are required: we do not publish
+    # unless Linux, macOS (incl. its Homebrew staging) AND Windows all succeed.
     if: >-
       always()
       && !inputs.dry_run
@@ -1645,7 +1646,9 @@ jobs:
       && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
-      && (needs.build-macos.result != 'success' || needs.stage-homebrew-tap-release-assets.result == 'success')
+      && needs.build-macos.result == 'success'
+      && needs.stage-homebrew-tap-release-assets.result == 'success'
+      && needs.build-windows.result == 'success'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
       contents: write
