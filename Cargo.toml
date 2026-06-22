@@ -265,7 +265,7 @@ exclude = ["PoC", "tests/agentfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.4.0"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
