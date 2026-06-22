@@ -1148,26 +1148,35 @@ export class ApiClient {
     // Organization Operations
     // ===========================================================================
     /**
-     * Creates a new organization.
+     * Creates a new organization (the org auto-creates its tenant on the backend).
+     *
+     * Onboarding runs in the browser immediately after a cookie-session sign-in,
+     * so this mutating call uses the cookie-session + CSRF transport
+     * (`requestWithCookies`) — exactly like the M2 browser auth flows — rather than
+     * a bearer token. The ambient `__Host-ah_session` cookie authenticates the
+     * request and the readable `__Host-ah_csrf` cookie is echoed as the
+     * `X-CSRF-Token` header.
      *
      * @param data - Organization creation request data
      * @returns Created organization details
      */
     async createOrg(data) {
-        return this.request('/orgs', {
+        return this.requestWithCookies('/orgs', {
             method: 'POST',
             body: JSON.stringify(data),
         });
     }
     /**
-     * Invites members to an organization.
+     * Invites members to an organization (cookie-session + CSRF transport, same
+     * rationale as {@link createOrg} — the invite step runs in the onboarding
+     * browser session).
      *
      * @param orgId - Organization ID
      * @param data - Invitation request with email/role pairs
      * @returns Message response
      */
     async inviteMembers(orgId, data) {
-        return this.request(`/orgs/${orgId}/invitations`, {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/invitations`, {
             method: 'POST',
             body: JSON.stringify(data),
         });

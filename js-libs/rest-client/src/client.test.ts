@@ -279,5 +279,65 @@ describe('ApiClient', () => {
         'http://example.test/api/v1/auth/oauth/github/start',
       );
     });
+
+    it('createOrg POSTs the org payload via the cookie-session + CSRF transport', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson({
+          id: 'org-9',
+          name: 'Acme Corp',
+          slug: 'acme-corp',
+          plan: 'free',
+          createdAt: '2026-01-01T00:00:00.000Z',
+        }),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=onboard-csrf' });
+
+      const res = await client.createOrg({ name: 'Acme Corp', slug: 'acme-corp', plan: 'free' });
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs');
+      expect(init.method).toBe('POST');
+      // Mutating call on the cookie-session model: ambient cookies + CSRF echo.
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('onboard-csrf');
+      expect(JSON.parse(init.body as string)).toEqual({
+        name: 'Acme Corp',
+        slug: 'acme-corp',
+        plan: 'free',
+      });
+      expect(res.id).toBe('org-9');
+      expect(res.plan).toBe('free');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('inviteMembers POSTs to the org invitations path with the CSRF header', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(okJson({ message: '1 invitation(s) sent' }));
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=invite-csrf' });
+
+      await client.inviteMembers('org 9', {
+        invitations: [{ email: 'teammate@example.com', role: 'operator' }],
+      });
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      // The orgId is URL-encoded into the path.
+      expect(url).toBe('http://example.test/api/v1/orgs/org%209/invitations');
+      expect(init.method).toBe('POST');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('invite-csrf');
+      expect(JSON.parse(init.body as string)).toEqual({
+        invitations: [{ email: 'teammate@example.com', role: 'operator' }],
+      });
+
+      vi.unstubAllGlobals();
+    });
   });
 });

@@ -42,6 +42,11 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/auth',
         replacement: resolve(platformSubmoduleSrc, 'auth/index.ts'),
       },
+      // Commercial onboarding wizard (M3) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/onboarding',
+        replacement: resolve(platformSubmoduleSrc, 'onboarding/index.ts'),
+      },
       ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
         find: `@agent-harbor/platform-contract/viewmodel/${name}`,
         replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),

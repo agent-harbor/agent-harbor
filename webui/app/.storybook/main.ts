@@ -63,6 +63,11 @@ const config: StorybookConfig = {
       ? {
           // Commercial auth page components (M2) — mirrors app.config.ts.
           '@agent-harbor/platform-contract/auth': resolve(platformSubmoduleSrc, 'auth/index.ts'),
+          // Commercial onboarding wizard (M3) — mirrors app.config.ts.
+          '@agent-harbor/platform-contract/onboarding': resolve(
+            platformSubmoduleSrc,
+            'onboarding/index.ts',
+          ),
           ...Object.fromEntries(
             PLATFORM_CONTRACT_VIEWMODELS.map(name => [
               `@agent-harbor/platform-contract/viewmodel/${name}`,

@@ -191,6 +191,11 @@ export default defineConfig({
         '**/auth-signup-signin.spec.ts',
         '**/auth-password-reset.spec.ts',
         '**/auth-oauth-signin.spec.ts',
+        // M3: Onboarding flow (sign-up → create org → free plan → dashboard) and
+        // platform-shell nav injection, driven against the real SSR routes with
+        // stateful in-test M1/M3 endpoint doubles installed via `page.route`.
+        '**/onboarding-flow.spec.ts',
+        '**/platform-nav-items.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component
