@@ -41,6 +41,20 @@ export interface PlatformUser {
   platformRole?: string;
   role?: string;
   roles?: string[];
+  /**
+   * The user's primary active organization id, as resolved by the backend from
+   * `org_members` (the M1 identity model — never a token claim). Used by the M5
+   * Team Management route shell to scope its API calls; absent for users who do
+   * not yet belong to an org.
+   */
+  orgId?: string;
+  /** The user's role within {@link orgId} (e.g. `owner`/`admin`/`viewer`). */
+  orgRole?: string;
+  /**
+   * The org's plan seat entitlement (`tenants.plan_seats_limit`), or null for an
+   * unlimited plan. Drives the M5 Team page's seat-limit header + invite gating.
+   */
+  orgSeatLimit?: number | null;
 }
 
 export type PlatformAuthStatus = 'disabled' | 'loading' | 'authenticated' | 'unauthenticated';

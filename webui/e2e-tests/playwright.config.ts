@@ -196,6 +196,11 @@ export default defineConfig({
         // stateful in-test M1/M3 endpoint doubles installed via `page.route`.
         '**/onboarding-flow.spec.ts',
         '**/platform-nav-items.spec.ts',
+        // M5: Team Management UI (invite member, change role, remove member,
+        // seat-limit warning), driven against the real SSR /portal/team route
+        // with stateful CSRF-checked in-test M4 team/invitation doubles
+        // installed via `page.route`.
+        '**/team-management.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

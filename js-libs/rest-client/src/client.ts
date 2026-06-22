@@ -1596,6 +1596,22 @@ export class ApiClient {
   // ===========================================================================
   // Team Management Operations (M5)
   // ===========================================================================
+  //
+  // The M5 Team Management UI runs in the authenticated browser session, so all
+  // of these calls use the cookie-session + CSRF transport (`requestWithCookies`)
+  // — exactly like the M2 auth flows and M3 onboarding — rather than a bearer
+  // token. The ambient `__Host-ah_session` cookie authenticates the request and
+  // the JS-readable `__Host-ah_csrf` mirror cookie is echoed as `X-CSRF-Token`
+  // on every mutating verb. The browser never holds a long-lived bearer token.
+  //
+  // Paths and verbs mirror the M4 backend router
+  // (`platform/crates/ah-platform-api/src/lib.rs::team_router`):
+  //   GET    /orgs/:orgId/members
+  //   PATCH  /orgs/:orgId/members/:userId            (change role)
+  //   DELETE /orgs/:orgId/members/:userId            (remove member)
+  //   GET    /orgs/:orgId/team/invitations           (list pending)
+  //   POST   /orgs/:orgId/team/invitations           (send invitation)
+  //   DELETE /orgs/:orgId/team/invitations/:inviteId (revoke)
 
   /**
    * Lists members of an organization.
@@ -1604,11 +1620,12 @@ export class ApiClient {
    * @returns Array of organization members
    */
   async listMembers(orgId: string): Promise<OrgMember[]> {
-    return this.request(`/orgs/${orgId}/members`);
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/members`);
   }
 
   /**
-   * Changes a member's role in an organization.
+   * Changes a member's role in an organization (admins/owners only — the backend
+   * enforces RBAC; non-admin callers receive `403`).
    *
    * @param orgId - Organization ID
    * @param userId - User ID of the member to update
@@ -1620,58 +1637,72 @@ export class ApiClient {
     userId: string,
     data: ChangeRoleRequest,
   ): Promise<OrgMember> {
-    return this.request(`/orgs/${orgId}/members/${userId}/role`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    });
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      },
+    );
   }
 
   /**
-   * Removes a member from an organization.
+   * Removes a member from an organization (admins/owners only).
    *
    * @param orgId - Organization ID
    * @param userId - User ID of the member to remove
    */
   async removeMember(orgId: string, userId: string): Promise<void> {
-    await this.request(`/orgs/${orgId}/members/${userId}`, {
-      method: 'DELETE',
-    });
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   /**
-   * Lists pending invitations for an organization.
+   * Lists pending (un-accepted, un-expired) invitations for an organization.
    *
    * @param orgId - Organization ID
    * @returns Array of pending invitations
    */
   async listInvitations(orgId: string): Promise<Invitation[]> {
-    return this.request(`/orgs/${orgId}/invitations`);
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/team/invitations`);
   }
 
   /**
-   * Sends a single invitation to join an organization.
+   * Sends a single invitation to join an organization (admins/owners only).
+   *
+   * The backend rejects the call with `403` when the org is already at its seat
+   * limit (members + pending invitations >= `tenants.plan_seats_limit`); the UI
+   * additionally disables the invite button up-front via the team viewmodel's
+   * `isAtSeatLimit` so the user gets immediate feedback.
    *
    * @param orgId - Organization ID
    * @param data - Invitation details (email and role)
-   * @returns Created invitation
+   * @returns Created invitation (includes the raw single-use accept token)
    */
   async sendInvitation(orgId: string, data: SendInvitationRequest): Promise<Invitation> {
-    return this.request(`/orgs/${orgId}/invitations/send`, {
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/team/invitations`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
   /**
-   * Revokes a pending invitation.
+   * Revokes a pending invitation (admins/owners only).
    *
    * @param orgId - Organization ID
    * @param invitationId - Invitation ID to revoke
    */
   async revokeInvitation(orgId: string, invitationId: string): Promise<void> {
-    await this.request(`/orgs/${orgId}/invitations/${invitationId}`, {
-      method: 'DELETE',
-    });
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/team/invitations/${encodeURIComponent(invitationId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================

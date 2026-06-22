@@ -10,6 +10,7 @@
     ".": "./src/index.ts",
     "./auth": "./src/auth/index.tsx",
     "./onboarding": "./src/onboarding/index.tsx",
+    "./team": "./src/team/index.tsx",
     "./viewmodel/auth-vm": "./src/viewmodel/auth-vm.ts",
     "./viewmodel/team-vm": "./src/viewmodel/team-vm.ts",
     "./viewmodel/billing-vm": "./src/viewmodel/billing-vm.ts",

@@ -1765,17 +1765,31 @@ export interface InviteMembersRequest {
 // =============================================================================
 
 /**
+ * An organization role, as enforced by the M4 backend
+ * (`platform/crates/ah-platform-api/src/middleware.rs::role_grants`).
+ *
+ * `owner` is assigned only at org creation and `billing_admin` is a billing
+ * scope; the Team Management UI surfaces `admin`/`operator`/`viewer` for
+ * assignment, but the type accepts every server role so a member who already
+ * holds `owner`/`billing_admin` renders correctly.
+ */
+export type OrgRole = 'owner' | 'admin' | 'billing_admin' | 'operator' | 'viewer';
+
+/**
  * An organization member with role information.
+ *
+ * Mirrors `team_handlers::MemberResponse` (camelCase) — `name` is nullable
+ * because a user may not have set a display name.
  */
 export interface OrgMember {
   /** User identifier */
   userId: string;
   /** User email address */
   email: string;
-  /** User display name */
-  name: string;
+  /** User display name (null when the user has not set one) */
+  name: string | null;
   /** Member role in the organization */
-  role: 'admin' | 'operator' | 'viewer';
+  role: OrgRole;
   /** ISO 8601 timestamp of when the user joined */
   joinedAt: string;
 }
@@ -1785,11 +1799,16 @@ export interface OrgMember {
  */
 export interface ChangeRoleRequest {
   /** New role to assign */
-  role: 'admin' | 'operator' | 'viewer';
+  role: OrgRole;
 }
 
 /**
  * An invitation to join an organization.
+ *
+ * Mirrors `invitation_handlers::InvitationResponse` (camelCase). The `token`
+ * field is the RAW single-use accept token; the backend surfaces it ONLY in the
+ * create-invitation response (so the admin can re-share the link) and never on
+ * the list endpoint, so it is optional here.
  */
 export interface Invitation {
   /** Unique invitation identifier */
@@ -1798,8 +1817,11 @@ export interface Invitation {
   email: string;
   /** Role the invitee will receive */
   role: string;
-  /** Name or ID of the user who sent the invitation */
-  invitedBy: string;
+  /**
+   * RAW single-use accept token, present ONLY on the create-invitation
+   * response — never re-exposed by the list endpoint.
+   */
+  token?: string;
   /** ISO 8601 expiration timestamp */
   expiresAt: string;
   /** ISO 8601 creation timestamp */

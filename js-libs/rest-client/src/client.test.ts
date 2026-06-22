@@ -339,5 +339,159 @@ describe('ApiClient', () => {
 
       vi.unstubAllGlobals();
     });
+
+    // -------------------------------------------------------------------------
+    // M5 Team Management — all team/invitation calls ride the cookie-session +
+    // CSRF transport (no bearer) and hit the M4 backend routes verbatim.
+    // -------------------------------------------------------------------------
+
+    it('listMembers GETs the org members path over the cookie session (no CSRF on GET)', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson([
+          { userId: 'u-1', email: 'a@b.co', name: 'Alice', role: 'admin', joinedAt: 'x' },
+        ]),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=team-csrf' });
+
+      const res = await client.listMembers('org 1');
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs/org%201/members');
+      expect(init.method ?? 'GET').toBe('GET');
+      expect(init.credentials).toBe('include');
+      // A read is non-mutating: no CSRF header is attached.
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined();
+      expect(res).toHaveLength(1);
+      expect(res[0]!.role).toBe('admin');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('changeMemberRole PATCHes the member path with the CSRF header and role body', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson({ userId: 'u-2', email: 'b@b.co', name: 'Bob', role: 'operator', joinedAt: 'x' }),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=role-csrf' });
+
+      const res = await client.changeMemberRole('org-1', 'u-2', { role: 'operator' });
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs/org-1/members/u-2');
+      expect(init.method).toBe('PATCH');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('role-csrf');
+      expect(JSON.parse(init.body as string)).toEqual({ role: 'operator' });
+      expect(res.role).toBe('operator');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('removeMember DELETEs the member path with the CSRF header', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 204,
+        headers: new Headers(),
+        text: async () => '',
+      });
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=remove-csrf' });
+
+      await client.removeMember('org-1', 'u-3');
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs/org-1/members/u-3');
+      expect(init.method).toBe('DELETE');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('remove-csrf');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('listInvitations GETs the team invitations path over the cookie session', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson([
+          { id: 'inv-1', email: 'p@b.co', role: 'viewer', expiresAt: 'x', createdAt: 'y' },
+        ]),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      const res = await client.listInvitations('org-1');
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs/org-1/team/invitations');
+      expect(init.method ?? 'GET').toBe('GET');
+      expect(init.credentials).toBe('include');
+      expect(res[0]!.id).toBe('inv-1');
+    });
+
+    it('sendInvitation POSTs to the team invitations path with the CSRF header', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson({
+          id: 'inv-9',
+          email: 'new@b.co',
+          role: 'operator',
+          token: 'raw-accept-token',
+          expiresAt: 'x',
+          createdAt: 'y',
+        }),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=send-csrf' });
+
+      const res = await client.sendInvitation('org-1', { email: 'new@b.co', role: 'operator' });
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs/org-1/team/invitations');
+      expect(init.method).toBe('POST');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('send-csrf');
+      expect(JSON.parse(init.body as string)).toEqual({ email: 'new@b.co', role: 'operator' });
+      expect(res.id).toBe('inv-9');
+      // The raw accept token is surfaced ONLY on the create response.
+      expect(res.token).toBe('raw-accept-token');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('revokeInvitation DELETEs the team invitation path with the CSRF header', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 204,
+        headers: new Headers(),
+        text: async () => '',
+      });
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=revoke-csrf' });
+
+      await client.revokeInvitation('org-1', 'inv-9');
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/orgs/org-1/team/invitations/inv-9');
+      expect(init.method).toBe('DELETE');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('revoke-csrf');
+
+      vi.unstubAllGlobals();
+    });
   });
 });

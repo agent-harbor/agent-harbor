@@ -159,6 +159,7 @@ export type {
   UpdateOrgRequest,
   DeleteOrgConfirmation,
   // Team management types (M5)
+  OrgRole,
   OrgMember,
   ChangeRoleRequest,
   Invitation,

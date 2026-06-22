@@ -582,7 +582,8 @@ export declare class ApiClient {
      */
     listMembers(orgId: string): Promise<OrgMember[]>;
     /**
-     * Changes a member's role in an organization.
+     * Changes a member's role in an organization (admins/owners only — the backend
+     * enforces RBAC; non-admin callers receive `403`).
      *
      * @param orgId - Organization ID
      * @param userId - User ID of the member to update
@@ -591,29 +592,34 @@ export declare class ApiClient {
      */
     changeMemberRole(orgId: string, userId: string, data: ChangeRoleRequest): Promise<OrgMember>;
     /**
-     * Removes a member from an organization.
+     * Removes a member from an organization (admins/owners only).
      *
      * @param orgId - Organization ID
      * @param userId - User ID of the member to remove
      */
     removeMember(orgId: string, userId: string): Promise<void>;
     /**
-     * Lists pending invitations for an organization.
+     * Lists pending (un-accepted, un-expired) invitations for an organization.
      *
      * @param orgId - Organization ID
      * @returns Array of pending invitations
      */
     listInvitations(orgId: string): Promise<Invitation[]>;
     /**
-     * Sends a single invitation to join an organization.
+     * Sends a single invitation to join an organization (admins/owners only).
+     *
+     * The backend rejects the call with `403` when the org is already at its seat
+     * limit (members + pending invitations >= `tenants.plan_seats_limit`); the UI
+     * additionally disables the invite button up-front via the team viewmodel's
+     * `isAtSeatLimit` so the user gets immediate feedback.
      *
      * @param orgId - Organization ID
      * @param data - Invitation details (email and role)
-     * @returns Created invitation
+     * @returns Created invitation (includes the raw single-use accept token)
      */
     sendInvitation(orgId: string, data: SendInvitationRequest): Promise<Invitation>;
     /**
-     * Revokes a pending invitation.
+     * Revokes a pending invitation (admins/owners only).
      *
      * @param orgId - Organization ID
      * @param invitationId - Invitation ID to revoke
