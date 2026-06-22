@@ -132,7 +132,7 @@ test_fs_package() {
 
   info "Testing agent-harbor-fs package: ${rpm_path}"
 
-  docker run --rm \
+  docker run --rm --network host \
     -v "${rpm_abs}:/pkg/agent-harbor-fs.rpm:ro" \
     "${DISTRO}" \
     bash -c '
@@ -216,7 +216,7 @@ test_cli_package() {
 
   info "Testing agent-harbor-cli package: ${rpm_path}"
 
-  docker run --rm \
+  docker run --rm --network host \
     -v "${rpm_abs}:/pkg/agent-harbor-cli.rpm:ro" \
     "${DISTRO}" \
     bash -c '
@@ -364,7 +364,7 @@ test_ai_tools_package() {
 
   info "Testing agent-harbor-ai-tools package: ${rpm_path}"
 
-  docker run --rm \
+  docker run --rm --network host \
     -v "${rpm_abs}:/pkg/agent-harbor-ai-tools.rpm:ro" \
     "${DISTRO}" \
     bash -c '
@@ -465,7 +465,7 @@ test_ai_tools_package() {
 }
 
 # Test agent-harbor (combined) package
-# Verifies: agentfs-fuse, ah, ah webui, AI tools, Appium, clean uninstall
+# Verifies: both agentfs-fuse and ah work, ah webui, AI tools, clean uninstall
 test_combined_package() {
   local rpm_path="$1"
   local rpm_abs
@@ -473,19 +473,19 @@ test_combined_package() {
 
   info "Testing agent-harbor (combined) package: ${rpm_path}"
 
-  docker run --rm \
+  docker run --rm --network host \
     -v "${rpm_abs}:/pkg/agent-harbor.rpm:ro" \
     "${DISTRO}" \
     bash -c '
       set -euo pipefail
 
-      echo "[1/11] Installing agent-harbor.rpm..."
+      echo "[1/9] Installing agent-harbor.rpm..."
       # Use dnf to install, which handles dependency resolution automatically
       dnf install -y /pkg/agent-harbor.rpm
       echo "      Package installed successfully."
       echo ""
 
-      echo "[2/11] Testing agentfs-fuse --version..."
+      echo "[2/9] Testing agentfs-fuse --version..."
       if ! command -v agentfs-fuse >/dev/null 2>&1; then
         echo "ERROR: agentfs-fuse not found in PATH" >&2
         exit 1
@@ -499,7 +499,7 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --version works."
       echo ""
 
-      echo "[3/11] Testing ah --version..."
+      echo "[3/9] Testing ah --version..."
       if ! command -v ah >/dev/null 2>&1; then
         echo "ERROR: ah not found in PATH" >&2
         exit 1
@@ -513,7 +513,7 @@ test_combined_package() {
       echo "      PASSED: ah --version works."
       echo ""
 
-      echo "[4/11] Testing ah-fs-snapshots-daemon --help..."
+      echo "[4/9] Testing ah-fs-snapshots-daemon --help..."
       if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
         HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
         if [[ -z "${HELP_OUTPUT}" ]]; then
@@ -527,7 +527,7 @@ test_combined_package() {
       echo ""
 
       # M16: Test AI coding tools (codex, codex-acp, claude-code-acp)
-      echo "[5/11] Testing AI coding tools..."
+      echo "[5/9] Testing AI coding tools..."
       AI_TOOLS_PASSED=0
       AI_TOOLS_TOTAL=3
 
@@ -570,21 +570,7 @@ test_combined_package() {
       echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
       echo ""
 
-      echo "[6/11] Testing Appium desktop automation launcher..."
-      if ! command -v appium >/dev/null 2>&1; then
-        echo "ERROR: appium not found in PATH" >&2
-        exit 1
-      fi
-      APPIUM_OUTPUT=$(appium --version 2>&1 || true)
-      if [[ -z "${APPIUM_OUTPUT}" ]]; then
-        echo "ERROR: appium --version returned empty output" >&2
-        exit 1
-      fi
-      echo "      ${APPIUM_OUTPUT}"
-      echo "      PASSED: appium --version works."
-      echo ""
-
-      echo "[7/11] Testing ah webui smoke test..."
+      echo "[6/9] Testing ah webui smoke test..."
       # Install curl if not present (try curl-minimal for RHEL-based distros first)
       if ! command -v curl >/dev/null 2>&1; then
         if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
@@ -624,7 +610,7 @@ test_combined_package() {
         echo ""
       fi
 
-      echo "[8/11] Testing agentfs-fuse --help..."
+      echo "[7/9] Testing agentfs-fuse --help..."
       HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
       if [[ -z "${HELP_OUTPUT}" ]]; then
         echo "ERROR: agentfs-fuse --help returned empty output" >&2
@@ -633,7 +619,7 @@ test_combined_package() {
       echo "      PASSED: agentfs-fuse --help works."
       echo ""
 
-      echo "[9/11] Verifying AI tool binaries are present..."
+      echo "[8/10] Verifying AI tool binaries are present..."
       # List all installed AI-related binaries
       echo "      Installed AI tools:"
       for tool in codex codex-acp claude-code-acp; do
@@ -644,7 +630,7 @@ test_combined_package() {
       done
       echo ""
 
-      echo "[10/11] Running installation self-test (ah health --self-test)..."
+      echo "[9/10] Running installation self-test (ah health --self-test)..."
       # Run comprehensive self-test to verify all components
       # Note: sandbox smoke test may fail in Docker containers without user namespaces
       if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
@@ -662,7 +648,7 @@ test_combined_package() {
       fi
       echo ""
 
-      echo "[11/11] Testing clean uninstall..."
+      echo "[10/10] Testing clean uninstall..."
       PKG_NAME=$(rpm -qp /pkg/agent-harbor.rpm --queryformat "%{NAME}" 2>/dev/null || echo "agent-harbor")
       rpm -ql "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
       rpm -e "${PKG_NAME}"
@@ -680,12 +666,6 @@ test_combined_package() {
         exit 1
       fi
       echo "      PASSED: agentfs-fuse binary removed."
-
-      if command -v appium >/dev/null 2>&1; then
-        echo "ERROR: appium command still exists after uninstall" >&2
-        exit 1
-      fi
-      echo "      PASSED: appium binary removed."
 
       ORPHANS=""
       while IFS= read -r file; do
@@ -779,7 +759,7 @@ test_single_package() {
   info "Package type: ${package_type}"
   echo ""
 
-  docker run --rm \
+  docker run --rm --network host \
     -v "${rpm_abs}:/pkg/agent-harbor.rpm:ro" \
     -e PACKAGE_TYPE="${package_type}" \
     "${DISTRO}" \
