@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1782157553773,
+  "lastUpdate": 1782171666368,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -2374,6 +2374,132 @@ window.BENCHMARK_DATA = {
           {
             "name": "ah CLI tarball (arm64-darwin)",
             "value": 36439110,
+            "unit": "bytes",
+            "extra": "34.8 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "5a365f5d2837d201128cb42d1169d8f31d484c16",
+          "message": "fix(release): exclude >2 GiB assets from the GitHub release upload\n\nThe Nix-bundler full-closure RPM (~2.36 GiB) exceeds GitHub's 2 GiB per-asset\nlimit and failed the release upload. Move any file >= 2 GiB out of dist/ before\nthe release + public-mirror uploads; those closure packages ship via the R2\napt/yum repos. (Applied onto the validated v0.4.0 build commit for a clean re-cut.)\n\nCo-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>",
+          "timestamp": "2026-06-22T23:40:30+03:00",
+          "tree_id": "b2fcf7a2c7aaa29f433a4839c86b368895002846",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/5a365f5d2837d201128cb42d1169d8f31d484c16"
+        },
+        "date": 1782171664938,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 199231934,
+            "unit": "bytes",
+            "extra": "190.0 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 104665842,
+            "unit": "bytes",
+            "extra": "99.8 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.4.0-1_amd64.deb",
+            "value": 149935414,
+            "unit": "bytes",
+            "extra": "143.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 44246104,
+            "unit": "bytes",
+            "extra": "42.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1210384,
+            "unit": "bytes",
+            "extra": "1.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 19078752,
+            "unit": "bytes",
+            "extra": "18.2 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 127885820,
+            "unit": "bytes",
+            "extra": "122.0 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 199990556,
+            "unit": "bytes",
+            "extra": "190.7 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 2361735985,
+            "unit": "bytes",
+            "extra": "2.2 GB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.4.0-1.x86_64.rpm",
+            "value": 151036508,
+            "unit": "bytes",
+            "extra": "144.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 44252536,
+            "unit": "bytes",
+            "extra": "42.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1211488,
+            "unit": "bytes",
+            "extra": "1.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 19197126,
+            "unit": "bytes",
+            "extra": "18.3 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 110414217,
+            "unit": "bytes",
+            "extra": "105.3 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 43871095,
+            "unit": "bytes",
+            "extra": "41.8 MB"
+          },
+          {
+            "name": "AgentHarbor.dmg (arm64)",
+            "value": 324130980,
+            "unit": "bytes",
+            "extra": "309.1 MB"
+          },
+          {
+            "name": "ah CLI tarball (arm64-darwin)",
+            "value": 36439070,
             "unit": "bytes",
             "extra": "34.8 MB"
           }
