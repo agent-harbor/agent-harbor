@@ -108,6 +108,15 @@
   # of the submodule content differs between local checkouts and CI environments.
   # Always reference the upstream GitHub URL directly (e.g., `github:owner/repo`).
   inputs = {
+    # Include git submodule content (notably `platform/`, whose crates are
+    # cross-workspace path deps of ah-rest-server — M0d) in the flake's own
+    # source. Without this, the flake source is git-tracked-files-only and
+    # excludes submodule content, so the Rust nix builds cannot read
+    # platform/crates/*/Cargo.toml. This uses the superproject's gitlink revs
+    # (no separate input, so no CI narHash mismatch — unlike the git+file
+    # subflake inputs warned against above).
+    self.submodules = true;
+
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
@@ -152,9 +161,9 @@
   };
 
   nixConfig = {
-    extra-substituters = [ "https://cache.metacraft-labs.com/agent-harbor" ];
+    extra-substituters = [ "https://agent-harbor.cachix.org" ];
     extra-trusted-public-keys = [
-      "agent-harbor:MjT3Kx9Dimt/yD8cTA4UwZbZV+b4esSFcnzIplbkJ1o="
+      "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
     ];
   };
 }
