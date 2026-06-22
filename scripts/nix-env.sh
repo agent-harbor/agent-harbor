@@ -4,6 +4,19 @@
 
 set -euo pipefail
 
+# Make every recipe (and the scripts it invokes) point the `platform` flake
+# input at the on-disk checked-out submodule for nix build/bundle. M0d's
+# ah-rest-server -> ah-platform-api path dep lives in the platform submodule,
+# which the flake source excludes; see scripts/nix-override-shim.sh. BASH_ENV is
+# sourced by every non-interactive bash, so the `nix` wrapper applies to recipes
+# and the scripts they call without per-site edits.
+_nix_env_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_nix_env_repo_root="$(cd "${_nix_env_script_dir}/.." && pwd)"
+if [ -d "${_nix_env_repo_root}/platform/crates" ]; then
+  export AH_PLATFORM_DIR="${_nix_env_repo_root}/platform"
+  export BASH_ENV="${_nix_env_script_dir}/nix-override-shim.sh"
+fi
+
 # If direnv or an existing dev-shell already exported the marker, skip re-entering.
 # Ensure AH_DEV_MODE is set for worktree-isolated daemon paths (may not be set if
 # the direnv cache predates the shellHook that exports it).

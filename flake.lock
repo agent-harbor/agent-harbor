@@ -2168,6 +2168,18 @@
         "type": "github"
       }
     },
+    "platform": {
+      "flake": false,
+      "locked": {
+        "path": "./platform",
+        "type": "path"
+      },
+      "original": {
+        "path": "./platform",
+        "type": "path"
+      },
+      "parent": []
+    },
     "pre-commit-hooks": {
       "inputs": {
         "flake-compat": [
@@ -2249,6 +2261,7 @@
         ],
         "osx-kvm": "osx-kvm",
         "pjdfstest-src": "pjdfstest-src",
+        "platform": "platform",
         "rust-overlay": "rust-overlay_2",
         "sosumi-docs-downloader": "sosumi-docs-downloader"
       }
