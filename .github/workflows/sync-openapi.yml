@@ -9,7 +9,7 @@
 #
 # Prerequisites (GitHub Secrets):
 #   CROSS_REPO_TOKEN       - PAT with contents:write scope on agent-harbor/agent-harbor
-#   CACHIX_AUTH_TOKEN       - Nix binary cache authentication
+#   ATTIC_TOKEN                   - Attic binary cache authentication
 #
 # Repository Variables:
 #   ENABLE_PUBLIC_RELEASE  - Set to 'true' to enable sync
@@ -49,8 +49,6 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default

@@ -340,7 +340,7 @@ File: `lib/iso-fetchers.nix`
 }
 ```
 
-**Key Decision**: Cache ISOs in binary cache (Cachix) to avoid re-downloads in CI.
+**Key Decision**: Cache ISOs in binary cache (Attic) to avoid re-downloads in CI.
 
 #### 1.3 QEMU Configuration Library
 
@@ -1292,14 +1292,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: cachix/install-nix-action@v24
+      - uses: DeterminateSystems/nix-installer-action@v24
         with:
           nix_path: nixpkgs=channel:nixos-unstable
 
-      - uses: cachix/cachix-action@v13
+      - uses: attic push via attic-client@v13
         with:
           name: agent-harbor
-          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
 
       # Build VM image (or fetch from cache)
       - name: Build ${{ matrix.os_variant }}
@@ -1323,7 +1323,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: cachix/install-nix-action@v24
+      - uses: DeterminateSystems/nix-installer-action@v24
 
       # Download all VM images
       - uses: actions/download-artifact@v4
@@ -1356,7 +1356,7 @@ jobs:
           path: target/test-logs/
 ```
 
-#### 6.2 Cachix Binary Cache Strategy
+#### 6.2 Attic Binary Cache Strategy
 
 **Challenge**: VM images are large (20-60 GB).
 
@@ -1366,11 +1366,11 @@ jobs:
 2. **Built VM images**: Cached for 30 days, rebuilt monthly
 3. **Test snapshots**: Ephemeral, CI-only
 
-File: `cachix.dhall`
+File: `attic.dhall`
 
 ```dhall
 { name = "agent-harbor"
-, publicKey = "agent-harbor.cachix.org-1:..."
+, publicKey = "agent-harbor:MjT3Kx9Dimt/yD8cTA4UwZbZV+b4esSFcnzIplbkJ1o="
 , compressionLevel = 3  -- Balance size vs. speed
 , priorityRegex =
     [ (".*-follower$", 90)        -- VM images: high priority
@@ -1429,7 +1429,7 @@ nix build .#windows-11-follower \
 | 3. Windows VM Builder   | 2-3 weeks      | **High**   | autounattend.xml, PowerShell |
 | 4. Linux VM Builder     | 1-2 weeks      | Low        | Cloud-init (standard)        |
 | 5. Harness Integration  | 1-2 weeks      | Medium     | Rust, SSH, fleet protocol    |
-| 6. CI/CD Setup          | 1-2 weeks      | Medium     | GitHub Actions, Cachix       |
+| 6. CI/CD Setup          | 1-2 weeks      | Medium     | GitHub Actions, Attic       |
 | **Total**               | **8-14 weeks** |            |                              |
 
 **Critical Path**: macOS and Windows builders (phases 2-3) due to UI automation complexity.
@@ -1478,7 +1478,7 @@ nix build .#windows-11-follower \
 **Mitigation**:
 
 - Use QCOW2 sparse images (50 GB logical, ~15 GB actual)
-- Compress images in Cachix (3:1 ratio → ~5 GB per image)
+- Compress images in Attic (3:1 ratio → ~5 GB per image)
 - Garbage-collect old VM images after 30 days
 - Estimate cost: 15 GB × 3 VMs × $0.02/GB/month = $0.90/month
 

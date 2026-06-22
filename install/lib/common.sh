@@ -16,9 +16,9 @@ set -euo pipefail
 # Configuration
 # ============================================================================
 
-# Cachix configuration
-CACHIX_URL="${CACHIX_URL:-https://agent-harbor.cachix.org}"
-CACHIX_KEY="${CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}"
+# Attic cache configuration
+ATTIC_SUBSTITUTER="${ATTIC_SUBSTITUTER:-https://cache.metacraft-labs.com/agent-harbor}"
+ATTIC_TRUSTED_PUBLIC_KEY="${ATTIC_TRUSTED_PUBLIC_KEY:-agent-harbor:MjT3Kx9Dimt/yD8cTA4UwZbZV+b4esSFcnzIplbkJ1o=}"
 NIXPKGS_KEY="${NIXPKGS_KEY:-cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=}"
 
 # Allow disabling colors
@@ -454,12 +454,12 @@ prompt_agent_install() {
   n | no)
     info "Skipping AI agent installation"
     info "You can install agents later with:"
-    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    info "  nix profile add github:agent-harbor/agent-harbor#ah-agents"
     ;;
   *)
     warn "Invalid choice, skipping agent installation"
     info "You can install agents later with:"
-    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    info "  nix profile add github:agent-harbor/agent-harbor#ah-agents"
     ;;
   esac
 }
@@ -477,7 +477,7 @@ install_agents() {
   if [[ -z "$agents_store_path" ]]; then
     warn "Agent bundle not available in this install script"
     info "You can install agents manually after the repo is public:"
-    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    info "  nix profile add github:agent-harbor/agent-harbor#ah-agents"
     return 1
   fi
 
@@ -851,7 +851,7 @@ will allow Agent Harbor to be installed from our binary cache.
 After installation, Nix will:
 - Create /nix directory for storing packages
 - Configure the Nix daemon and nixbld users for multi-user builds
-- Add Cachix binary cache for faster Agent Harbor installs"
+- Add Attic binary cache for faster Agent Harbor installs"
 
   # Confirm before installing Nix
   if ! confirm_danger "$full_intent" "$nix_installer_cmd" "y"; then
@@ -894,8 +894,8 @@ After installation, Nix will:
 
   cat >>~/.config/nix/nix.conf <<EOF
 experimental-features = nix-command flakes
-extra-substituters = $CACHIX_URL
-extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
+extra-substituters = $ATTIC_SUBSTITUTER
+extra-trusted-public-keys = $NIXPKGS_KEY $ATTIC_TRUSTED_PUBLIC_KEY
 narinfo-cache-negative-ttl = 0
 EOF
 
@@ -1110,7 +1110,7 @@ maybe_offer_nix_trust_self_heal() {
   current_user="$(id -un 2>/dev/null || echo "<your-user>")"
   config_file="$(nix_system_config_file)"
   warn "Nix daemon does not trust user '$current_user'."
-  warn "This can block Cachix and fail installation."
+  warn "This can block Attic and fail installation."
 
   if [[ "${NO_CONFIRM:-false}" == "true" ]]; then
     warn "Skipping automatic trust fix in --yes/--no-confirm mode."
@@ -1173,8 +1173,8 @@ ensure_tmux_installed() {
       --print-out-paths \
       --no-link \
       "nixpkgs#tmux" \
-      --option extra-substituters "$CACHIX_URL" \
-      --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
+      --option extra-substituters "$ATTIC_SUBSTITUTER" \
+      --option trusted-public-keys "$NIXPKGS_KEY $ATTIC_TRUSTED_PUBLIC_KEY" \
       --option narinfo-cache-negative-ttl 0 \
       --extra-experimental-features "nix-command flakes" \
       2> >(tee "$nix_err_file" >&2)
@@ -1233,7 +1233,7 @@ print_nix_untrusted_user_fix_inner() {
   current_user="$(id -un 2>/dev/null || echo "<your-user>")"
   config_file="$(nix_system_config_file)"
 
-  "$log_fn" "Nix rejected Cachix cache settings because '$current_user' is not a trusted user."
+  "$log_fn" "Nix rejected Attic cache settings because '$current_user' is not a trusted user."
   "$log_fn" "Fix this once, then rerun the installer:"
   "$log_fn" "  sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'"
   case "$(uname -s | tr '[:upper:]' '[:lower:]')" in
@@ -1270,14 +1270,14 @@ install_from_store_path() {
   local nix_output=""
 
   info "Installing from store path: $store_path"
-  debug "Cachix URL: $CACHIX_URL"
+  debug "Attic substituter: $ATTIC_SUBSTITUTER"
 
   # Fetch from binary cache
   debug "Fetching from binary cache with nix-store -r..."
   nix_err_file="$(mktemp)"
   if ! nix-store -r "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
+    --option extra-substituters "$ATTIC_SUBSTITUTER" \
+    --option trusted-public-keys "$NIXPKGS_KEY $ATTIC_TRUSTED_PUBLIC_KEY" \
     --option narinfo-cache-negative-ttl 0 2> >(tee "$nix_err_file" >&2); then
     nix_output="$(cat "$nix_err_file")"
     rm -f "$nix_err_file"
@@ -1292,8 +1292,8 @@ install_from_store_path() {
   # Add to user profile
   nix_err_file="$(mktemp)"
   if ! nix_profile_install "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" 2> >(tee "$nix_err_file" >&2); then
+    --option extra-substituters "$ATTIC_SUBSTITUTER" \
+    --option trusted-public-keys "$NIXPKGS_KEY $ATTIC_TRUSTED_PUBLIC_KEY" 2> >(tee "$nix_err_file" >&2); then
     nix_output="$(cat "$nix_err_file")"
     rm -f "$nix_err_file"
     if nix_output_indicates_untrusted_user "$nix_output"; then
@@ -1490,5 +1490,5 @@ setup_snapshot_daemon_launchd_for_macos() {
 # The installer only supports binary cache installation via nix-store.
 # This ensures fast, reproducible installs without requiring source builds.
 # To install from source, clone the repository and build manually:
-#   git clone https://github.com/blocksense-network/agent-harbor
+#   git clone https://github.com/agent-harbor/agent-harbor
 #   cd agent-harbor && nix build .#ah

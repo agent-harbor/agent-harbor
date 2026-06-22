@@ -115,7 +115,7 @@ cat >>"$OUTPUT_DIR/install.sh" <<'BACKEND_MARKER'
 # PART 2: Embedded install-nix.sh (backend functions)
 # ============================================================================
 
-# Nix installation backend - installs using Nix + Cachix binary cache
+# Nix installation backend - installs using Nix + Attic binary cache
 # Embed all functions, rename entry point to run_nix_backend
 BACKEND_MARKER
 
