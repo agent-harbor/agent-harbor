@@ -1742,6 +1742,20 @@ jobs:
           auto-push: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # GitHub release assets must be < 2 GiB. The Nix-bundler full-closure
+      # packages (versioned 1.0, carrying the whole /nix/store closure) can
+      # exceed that; they are distributed via the apt/yum repositories on R2
+      # instead. Move any oversized file out of dist/ so neither this release
+      # upload nor the public-repository mirror below fails on it.
+      - name: Exclude oversized assets from the GitHub release
+        run: |
+          mkdir -p dist-oversized
+          # -size +2147483647c matches files strictly larger than 2 GiB - 1 byte
+          # (i.e. >= 2147483648, GitHub's hard limit).
+          find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
+          echo "Release assets after exclusion:"
+          ls -la dist/ | tail -n +2 | awk '{printf "  %12s  %s\n", $5, $NF}'
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
