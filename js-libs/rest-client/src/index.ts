@@ -36,6 +36,10 @@
 export {
   ApiClient,
   createApiClient,
+  // Browser cookie-session CSRF helpers
+  CSRF_COOKIE_NAME,
+  CSRF_HEADER,
+  readCookie,
   // Task executor helper functions
   isElectronContext,
   getDefaultTaskExecutor,
@@ -138,6 +142,10 @@ export type {
   SignUpRequest,
   SignInRequest,
   SignInResponse,
+  AuthClientType,
+  AuthUser,
+  BrowserSignInResponse,
+  AcceptInvitationResponse,
   RefreshTokenRequest,
   ResetPasswordRequest,
   ResetPasswordConfirmRequest,

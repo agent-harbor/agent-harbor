@@ -185,6 +185,12 @@ export default defineConfig({
         // M17: WebUI /auth/device verification view, driven with a WebAuthn
         // virtual authenticator (CDP) + a stateful device-grant mock.
         '**/device-verification.spec.ts',
+        // M2: Authentication UI flows (sign-up→verify→sign-in, password reset,
+        // OAuth), driven against the real SSR auth routes with stateful in-test
+        // auth-endpoint doubles installed via `page.route`.
+        '**/auth-signup-signin.spec.ts',
+        '**/auth-password-reset.spec.ts',
+        '**/auth-oauth-signin.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

@@ -193,4 +193,91 @@ describe('ApiClient', () => {
 
     expect(error).toHaveBeenCalledWith('SSE connection closed with error:', expect.any(Event));
   });
+
+  // ===========================================================================
+  // Browser cookie-session auth flow
+  // ===========================================================================
+  describe('browser cookie-session auth', () => {
+    function okJson(body: unknown) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify(body),
+      };
+    }
+
+    it('signinBrowser sends clientType:"browser", credentials:include, and returns only the user (no bearer)', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okJson({ user: { id: 'u-1', email: 'a@b.co', name: 'A' } }),
+      );
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      const res = await client.signinBrowser({ email: 'a@b.co', password: 'Secret1x' });
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/auth/signin');
+      expect(init.method).toBe('POST');
+      expect(init.credentials).toBe('include');
+      expect(JSON.parse(init.body as string)).toEqual({
+        email: 'a@b.co',
+        password: 'Secret1x',
+        clientType: 'browser',
+      });
+      // The response carries ONLY the identity — never a long-lived bearer token.
+      expect(res).toEqual({ user: { id: 'u-1', email: 'a@b.co', name: 'A' } });
+      expect((res as unknown as Record<string, unknown>)['accessToken']).toBeUndefined();
+      expect((res as unknown as Record<string, unknown>)['refreshToken']).toBeUndefined();
+    });
+
+    it('attaches the X-CSRF-Token header from the readable __Host-ah_csrf cookie on mutating cookie-session calls', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(okJson({ message: 'joined', orgId: 'org-1' }));
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      // Simulate the JS-readable CSRF mirror cookie set at login. The client
+      // reads `document.cookie`; this test runs in Node, so stub a document.
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=csrf-secret-123; other=x' });
+
+      await client.acceptInvitation('tok-xyz');
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/auth/invite/tok-xyz/accept');
+      expect(init.method).toBe('POST');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-secret-123');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('verifyEmail issues a GET to the token path and omits the CSRF header (non-mutating)', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(okJson({ message: 'Email verified' }));
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=csrf-secret-123' });
+
+      await client.verifyEmail('verify-tok');
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/auth/verify-email/verify-tok');
+      expect(init.method).toBe('GET');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined();
+
+      vi.unstubAllGlobals();
+    });
+
+    it('oauthStartUrl builds the provider start URL for a top-level navigation', () => {
+      const client = new ApiClient({ baseUrl: 'http://example.test/api/v1' });
+      expect(client.oauthStartUrl('github')).toBe(
+        'http://example.test/api/v1/auth/oauth/github/start',
+      );
+    });
+  });
 });

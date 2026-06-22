@@ -67,10 +67,18 @@ const PLATFORM_CONTRACT_VIEWMODELS = [
 ] as const;
 
 const platformContractAliases = platformSubmodulePresent
-  ? PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
-      find: `@agent-harbor/platform-contract/viewmodel/${name}`,
-      replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
-    }))
+  ? [
+      // Commercial auth page components (M2). The route shells import
+      // `@agent-harbor/platform-contract/auth` and inject router + apiClient.
+      {
+        find: '@agent-harbor/platform-contract/auth',
+        replacement: resolve(platformSubmoduleSrc, 'auth/index.ts'),
+      },
+      ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
+        find: `@agent-harbor/platform-contract/viewmodel/${name}`,
+        replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
+      })),
+    ]
   : [];
 
 // Suppress specific SolidJS Start warnings in quiet mode

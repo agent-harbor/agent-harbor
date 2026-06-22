@@ -1410,6 +1410,20 @@ export interface SignUpRequest {
     name: string;
 }
 /**
+ * Selects the credential-delivery model for sign-in.
+ *
+ * - `"browser"` → the server establishes a `__Host-` cookie session
+ *   (HttpOnly/Secure session cookie + a JS-readable `__Host-ah_csrf` mirror)
+ *   and returns NO long-lived bearer token to JavaScript. This is the model the
+ *   web dashboard MUST use so browser JS never holds a long-lived bearer.
+ * - `"cli"` / `"device"` / `"service"` (or absent) → the server returns the
+ *   bearer access+refresh pair for non-browser callers.
+ *
+ * Mirrors the `clientType` field consumed by `POST /api/v1/auth/signin`
+ * (see platform/crates/ah-platform-api/src/auth_handlers.rs::SigninRequest).
+ */
+export type AuthClientType = 'browser' | 'cli' | 'device' | 'service';
+/**
  * Request body for user sign-in.
  */
 export interface SignInRequest {
@@ -1417,9 +1431,24 @@ export interface SignInRequest {
     email: string;
     /** User password */
     password: string;
+    /**
+     * Credential-delivery model. Omit (or use a non-`browser` value) to receive
+     * the bearer token pair; use `"browser"` for the cookie-session flow. The
+     * dedicated {@link ApiClient.signinBrowser} helper always sends `"browser"`.
+     */
+    clientType?: AuthClientType;
 }
 /**
- * Response from successful sign-in.
+ * Authenticated user identity returned by the auth endpoints.
+ */
+export interface AuthUser {
+    id: string;
+    email: string;
+    /** Display name. The browser cookie-session response may omit it (null). */
+    name: string | null;
+}
+/**
+ * Response from a bearer (CLI/device/service) sign-in.
  */
 export interface SignInResponse {
     /** JWT access token */
@@ -1432,6 +1461,27 @@ export interface SignInResponse {
         email: string;
         name: string;
     };
+}
+/**
+ * Response from a browser cookie-session sign-in.
+ *
+ * Carries ONLY the user identity — NEVER a long-lived bearer token. The
+ * credentials are delivered out-of-band as `Set-Cookie` headers
+ * (`__Host-ah_session` + `__Host-ah_csrf`). Mirrors
+ * `BrowserSigninResponse` in the platform auth handlers.
+ */
+export interface BrowserSignInResponse {
+    /** Authenticated user identity. */
+    user: AuthUser;
+}
+/**
+ * Result of accepting an organization invitation by token.
+ */
+export interface AcceptInvitationResponse {
+    /** Human-readable confirmation message. */
+    message: string;
+    /** Organization the invitee joined, when reported by the server. */
+    orgId?: string;
 }
 /**
  * Request body for refreshing an access token.

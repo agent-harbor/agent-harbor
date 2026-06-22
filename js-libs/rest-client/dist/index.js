@@ -33,6 +33,8 @@
  */
 // Re-export client class and factory function
 export { ApiClient, createApiClient, 
+// Browser cookie-session CSRF helpers
+CSRF_COOKIE_NAME, CSRF_HEADER, readCookie, 
 // Task executor helper functions
 isElectronContext, getDefaultTaskExecutor, createNativeExecutor, createAgentHarborExecutor, } from './client.js';
 // Re-export error types

@@ -60,12 +60,16 @@ const config: StorybookConfig = {
       'security-vm',
     ];
     const platformContractAliases: Record<string, string> = platformSubmodulePresent
-      ? Object.fromEntries(
-          PLATFORM_CONTRACT_VIEWMODELS.map(name => [
-            `@agent-harbor/platform-contract/viewmodel/${name}`,
-            resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
-          ]),
-        )
+      ? {
+          // Commercial auth page components (M2) — mirrors app.config.ts.
+          '@agent-harbor/platform-contract/auth': resolve(platformSubmoduleSrc, 'auth/index.ts'),
+          ...Object.fromEntries(
+            PLATFORM_CONTRACT_VIEWMODELS.map(name => [
+              `@agent-harbor/platform-contract/viewmodel/${name}`,
+              resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
+            ]),
+          ),
+        }
       : {};
     config.resolve.alias = {
       ...(config.resolve.alias as Record<string, string>),

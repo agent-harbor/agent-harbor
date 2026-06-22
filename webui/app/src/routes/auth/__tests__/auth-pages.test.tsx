@@ -11,6 +11,22 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
+// Shared test doubles. `vi.mock` factories are hoisted above the module body,
+// so the spies/state they reference must be created via `vi.hoisted`.
+const harness = vi.hoisted(() => ({
+  navigateSpy: vi.fn(),
+  searchParamsStore: { current: {} as Record<string, string> },
+  apiMock: {
+    signup: vi.fn(),
+    signinBrowser: vi.fn(),
+    resetPassword: vi.fn(),
+    confirmResetPassword: vi.fn(),
+    verifyEmail: vi.fn(),
+    acceptInvitation: vi.fn(),
+  },
+}));
+const { navigateSpy, apiMock } = harness;
+
 // Mock @solidjs/router
 vi.mock('@solidjs/router', () => ({
   A: ({ children, href, ...props }: any) => (
@@ -18,8 +34,8 @@ vi.mock('@solidjs/router', () => ({
       {children}
     </a>
   ),
-  useNavigate: () => vi.fn(),
-  useSearchParams: () => [{}],
+  useNavigate: () => harness.navigateSpy,
+  useSearchParams: () => [harness.searchParamsStore.current],
   useParams: () => ({ token: 'test-token' }),
 }));
 
@@ -28,14 +44,10 @@ vi.mock('@solidjs/meta', () => ({
   Title: ({ children }: any) => <title>{children}</title>,
 }));
 
-// Mock api client
+// Mock api client — the M2 pages use the browser cookie-session methods
+// (signinBrowser / verifyEmail / acceptInvitation) plus signup / reset.
 vi.mock('~/lib/api', () => ({
-  apiClient: {
-    signin: vi.fn(),
-    signup: vi.fn(),
-    resetPassword: vi.fn(),
-    confirmResetPassword: vi.fn(),
-  },
+  apiClient: harness.apiMock,
 }));
 
 // The auth routes are platform features gated behind `PlatformOnly feature="auth"`.
@@ -70,10 +82,15 @@ import LoginRoute from '../login';
 import SignUpRoute from '../signup';
 import ResetPasswordRoute from '../reset-password';
 import DeviceVerificationRoute from '../device';
+import VerifyEmailRoute from '../verify-email';
 
 describe('M2: Auth Page Tests', () => {
   afterEach(() => {
     cleanup();
+    navigateSpy.mockReset();
+    harness.searchParamsStore.current = {};
+    for (const fn of Object.values(apiMock)) fn.mockReset();
+    vi.unstubAllGlobals();
   });
 
   // ===========================================================================
@@ -121,6 +138,71 @@ describe('M2: Auth Page Tests', () => {
       expect(screen.getByText('Email is required')).toBeTruthy();
       // Should show password error
       expect(screen.getByText('Password is required')).toBeTruthy();
+    });
+
+    it('signs in via the browser cookie-session flow (no bearer) and navigates to the dashboard', async () => {
+      apiMock.signinBrowser.mockResolvedValue({
+        user: { id: 'u-1', email: 'user@example.com', name: 'User' },
+      });
+      render(() => <LoginRoute />);
+
+      await fireEvent.input(screen.getByLabelText('Email'), {
+        target: { value: 'user@example.com' },
+      });
+      await fireEvent.input(screen.getByLabelText('Password'), {
+        target: { value: 'Secret1x' },
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+
+      // The page used the cookie-session method, NOT a bearer signin.
+      expect(apiMock.signinBrowser).toHaveBeenCalledWith({
+        email: 'user@example.com',
+        password: 'Secret1x',
+      });
+      await vi.waitFor(() => expect(navigateSpy).toHaveBeenCalledWith('/', { replace: true }));
+    });
+
+    it('surfaces a server error when sign-in is rejected', async () => {
+      apiMock.signinBrowser.mockRejectedValue(new Error('Invalid credentials'));
+      render(() => <LoginRoute />);
+
+      await fireEvent.input(screen.getByLabelText('Email'), {
+        target: { value: 'user@example.com' },
+      });
+      await fireEvent.input(screen.getByLabelText('Password'), {
+        target: { value: 'WrongPass1' },
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+
+      expect(await screen.findByText('Invalid credentials')).toBeTruthy();
+      expect(navigateSpy).not.toHaveBeenCalled();
+    });
+
+    it('OAuth buttons start a top-level navigation to the provider start endpoint', async () => {
+      // The page's default OAuth navigation sets `window.location.href`. Replace
+      // location with a stub that records assignments so we can assert the URL.
+      const externalNav: string[] = [];
+      const originalLocation = window.location;
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: {
+          ...originalLocation,
+          set href(v: string) {
+            externalNav.push(v);
+          },
+        },
+      });
+
+      try {
+        render(() => <LoginRoute />);
+        await fireEvent.click(screen.getByRole('button', { name: 'Continue with GitHub' }));
+        expect(externalNav).toContain('/api/v1/auth/oauth/github/start');
+      } finally {
+        Object.defineProperty(window, 'location', {
+          configurable: true,
+          value: originalLocation,
+        });
+      }
     });
   });
 
@@ -267,6 +349,29 @@ describe('M2: Auth Page Tests', () => {
       expect(await screen.findByText(/expired or was already used/i)).toBeTruthy();
 
       vi.unstubAllGlobals();
+    });
+  });
+
+  // ===========================================================================
+  // Email Verification Page
+  // ===========================================================================
+  describe('VerifyEmailRoute', () => {
+    it('verifies the email via GET /auth/verify-email/:token on mount and shows success', async () => {
+      harness.searchParamsStore.current = { token: 'verify-tok' };
+      apiMock.verifyEmail.mockResolvedValue({ message: 'Email verified successfully' });
+
+      render(() => <VerifyEmailRoute />);
+
+      expect(await screen.findByText(/verified successfully/i)).toBeTruthy();
+      expect(apiMock.verifyEmail).toHaveBeenCalledWith('verify-tok');
+    });
+
+    it('shows an error when no token is present', async () => {
+      harness.searchParamsStore.current = {};
+      render(() => <VerifyEmailRoute />);
+
+      expect(await screen.findByText(/No verification token found/i)).toBeTruthy();
+      expect(apiMock.verifyEmail).not.toHaveBeenCalled();
     });
   });
 });

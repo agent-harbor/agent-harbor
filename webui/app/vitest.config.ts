@@ -36,10 +36,17 @@ const PLATFORM_CONTRACT_VIEWMODELS = [
   'security-vm',
 ] as const;
 const platformContractAliases = platformSubmodulePresent
-  ? PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
-      find: `@agent-harbor/platform-contract/viewmodel/${name}`,
-      replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
-    }))
+  ? [
+      // Commercial auth page components (M2) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/auth',
+        replacement: resolve(platformSubmoduleSrc, 'auth/index.ts'),
+      },
+      ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
+        find: `@agent-harbor/platform-contract/viewmodel/${name}`,
+        replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
+      })),
+    ]
   : [];
 
 export default defineConfig({
@@ -54,6 +61,19 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // Default include (the app's own *.test.* files) PLUS the commercial
+    // platform viewmodel unit tests when the submodule is checked out. The
+    // platform/ package has no test runner of its own; its pure viewmodel
+    // tests (e.g. the M2 auth state-machine tests `test_signup_form_validation`
+    // / `test_signin_form_state`) run here, through the same contract-seam
+    // aliases the route shells use. When the submodule is absent the glob
+    // matches nothing, so the open dashboard's suite is unaffected.
+    include: [
+      'src/**/*.{test,spec}.?(c|m)[jt]s?(x)',
+      ...(platformSubmodulePresent
+        ? ['../../platform/src/**/__tests__/*.{test,spec}.?(c|m)[jt]s?(x)']
+        : []),
+    ],
   },
   resolve: {
     alias: [

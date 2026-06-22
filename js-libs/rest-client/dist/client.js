@@ -29,6 +29,47 @@
  * ```
  */
 import { ApiClientError } from './errors.js';
+/**
+ * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
+ * session cookie by the browser cookie-session flow. The SPA reads it and
+ * echoes the value back in the {@link CSRF_HEADER} on every mutating request.
+ * Kept in sync with `CSRF_COOKIE_NAME` in
+ * platform/crates/ah-auth/src/csrf.rs.
+ */
+export const CSRF_COOKIE_NAME = '__Host-ah_csrf';
+/**
+ * Request header the SPA echoes the CSRF token in (synchronizer-token pattern).
+ * Kept in sync with `CSRF_HEADER` in platform/crates/ah-auth/src/csrf.rs.
+ */
+export const CSRF_HEADER = 'X-CSRF-Token';
+/**
+ * Reads the value of a cookie from a cookie string (defaults to
+ * `document.cookie` in a browser). Returns `undefined` when the cookie is
+ * absent or no cookie jar is available (e.g. SSR / Node).
+ *
+ * Exported so the browser cookie-session flow can locate the readable CSRF
+ * mirror cookie without pulling in a cookie-parsing dependency.
+ */
+export function readCookie(name, cookieString) {
+    const jar = cookieString ??
+        (typeof document !== 'undefined' && typeof document.cookie === 'string'
+            ? document.cookie
+            : undefined);
+    if (!jar) {
+        return undefined;
+    }
+    for (const part of jar.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq === -1) {
+            continue;
+        }
+        const key = part.slice(0, eq).trim();
+        if (key === name) {
+            return decodeURIComponent(part.slice(eq + 1).trim());
+        }
+    }
+    return undefined;
+}
 const AHR_CONTENT_TYPE = 'application/vnd.ah.ahr';
 const AHR_FRAMES_CONTENT_TYPE = 'application/vnd.ah.ahr-frames';
 const HEADER_LAST_EVENT_SEQ = 'X-AH-Last-Event-Seq';
@@ -507,6 +548,58 @@ export class ApiClient {
         }
         return response;
     }
+    /**
+     * Makes a request as part of the browser cookie-session flow.
+     *
+     * Differs from {@link request} in two security-relevant ways:
+     *   1. `credentials: 'include'` — so the browser attaches the `__Host-`
+     *      session cookie (and sends the response `Set-Cookie` for login). Without
+     *      this the ambient cookie is never sent/stored cross-fetch.
+     *   2. On mutating verbs it attaches the CSRF token (read from the JS-readable
+     *      `__Host-ah_csrf` mirror cookie) in the `X-CSRF-Token` header so the
+     *      server's synchronizer-token check passes. A cross-site attacker can
+     *      cause the cookie to ride along but cannot read the mirror to forge the
+     *      header (same-origin policy) — which is the whole point of the pattern.
+     *
+     * This is the ONLY auth path the web dashboard uses, ensuring browser JS never
+     * holds a long-lived bearer token.
+     */
+    async requestWithCookies(endpoint, options = {}) {
+        const url = `${this.baseUrl}${endpoint}`;
+        const method = (options.method ?? 'GET').toUpperCase();
+        const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+        const csrfHeader = {};
+        if (isMutating) {
+            const token = readCookie(CSRF_COOKIE_NAME);
+            if (token) {
+                csrfHeader[CSRF_HEADER] = token;
+            }
+        }
+        const response = await this.fetchFn(url, {
+            ...options,
+            // Send + accept the `__Host-` session/CSRF cookies for the cookie-session
+            // model. Same-origin in production (the SPA is served from the same
+            // origin as the API), so this carries the ambient session safely.
+            credentials: 'include',
+            headers: {
+                'Content-Type': 'application/json',
+                ...this.headers,
+                ...csrfHeader,
+                ...options.headers,
+            },
+        });
+        if (!response.ok) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        if (response.status === 204) {
+            return undefined;
+        }
+        const text = await response.text();
+        if (text.length === 0) {
+            return undefined;
+        }
+        return JSON.parse(text);
+    }
     // ===========================================================================
     // Task Operations
     // ===========================================================================
@@ -982,6 +1075,74 @@ export class ApiClient {
             method: 'POST',
             body: JSON.stringify(data),
         });
+    }
+    /**
+     * Signs in using the BROWSER cookie-session model.
+     *
+     * Sends `clientType: "browser"` so the server establishes a `__Host-` session
+     * cookie (HttpOnly/Secure) plus the readable `__Host-ah_csrf` mirror and
+     * returns ONLY the user identity — NEVER a long-lived bearer token. The
+     * request uses `credentials: 'include'` so the browser stores the
+     * `Set-Cookie` credentials. This is the sign-in path the web dashboard MUST
+     * use (no bearer token ever reaches browser JS).
+     *
+     * @param data - Sign-in credentials (clientType is forced to "browser")
+     * @returns The authenticated user identity (no tokens)
+     */
+    async signinBrowser(data) {
+        return this.requestWithCookies('/auth/signin', {
+            method: 'POST',
+            body: JSON.stringify({ ...data, clientType: 'browser' }),
+        });
+    }
+    /**
+     * Verifies an email address using the single-use token from the verification
+     * email link.
+     *
+     * Calls `GET /api/v1/auth/verify-email/:token` (the token is a path segment,
+     * matching the platform route). Idempotent from the caller's perspective: a
+     * server error surfaces as an {@link ApiClientError}.
+     *
+     * @param token - Raw verification token from the email link
+     * @returns Message response
+     */
+    async verifyEmail(token) {
+        return this.requestWithCookies(`/auth/verify-email/${encodeURIComponent(token)}`, {
+            method: 'GET',
+        });
+    }
+    /**
+     * Accepts an organization invitation by its single-use token.
+     *
+     * Calls `POST /api/v1/auth/invite/:token/accept`. The caller must already be
+     * authenticated (browser cookie session), so this goes through the
+     * cookie-session path (credentials + CSRF header).
+     *
+     * @param token - Raw invitation token from the invite link
+     * @returns Acceptance confirmation
+     */
+    async acceptInvitation(token) {
+        return this.requestWithCookies(`/auth/invite/${encodeURIComponent(token)}/accept`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Builds the absolute URL the browser navigates to in order to start an OAuth
+     * sign-in. The server (`GET /api/v1/auth/oauth/:provider/start`) mints a
+     * single-use `state` and 302-redirects to the provider's authorize page; the
+     * provider then redirects back to `.../oauth/:provider/callback`, which the
+     * server handles (server-side code exchange) and issues a `__Host-` browser
+     * session cookie. The browser only ever follows redirects — it never sees
+     * provider tokens.
+     *
+     * Returning a URL (rather than fetching) is deliberate: OAuth start is a
+     * top-level browser navigation, not an XHR.
+     *
+     * @param provider - OAuth provider slug (e.g. "github", "google")
+     * @returns Absolute URL for the OAuth start endpoint
+     */
+    oauthStartUrl(provider) {
+        return `${this.baseUrl}/auth/oauth/${encodeURIComponent(provider)}/start`;
     }
     // ===========================================================================
     // Organization Operations

@@ -28,7 +28,29 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+/**
+ * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
+ * session cookie by the browser cookie-session flow. The SPA reads it and
+ * echoes the value back in the {@link CSRF_HEADER} on every mutating request.
+ * Kept in sync with `CSRF_COOKIE_NAME` in
+ * platform/crates/ah-auth/src/csrf.rs.
+ */
+export declare const CSRF_COOKIE_NAME = "__Host-ah_csrf";
+/**
+ * Request header the SPA echoes the CSRF token in (synchronizer-token pattern).
+ * Kept in sync with `CSRF_HEADER` in platform/crates/ah-auth/src/csrf.rs.
+ */
+export declare const CSRF_HEADER = "X-CSRF-Token";
+/**
+ * Reads the value of a cookie from a cookie string (defaults to
+ * `document.cookie` in a browser). Returns `undefined` when the cookie is
+ * absent or no cookie jar is available (e.g. SSR / Node).
+ *
+ * Exported so the browser cookie-session flow can locate the readable CSRF
+ * mirror cookie without pulling in a cookie-parsing dependency.
+ */
+export declare function readCookie(name: string, cookieString?: string): string | undefined;
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -169,6 +191,23 @@ export declare class ApiClient {
      * `text/html` and `application/pdf`.
      */
     private requestRaw;
+    /**
+     * Makes a request as part of the browser cookie-session flow.
+     *
+     * Differs from {@link request} in two security-relevant ways:
+     *   1. `credentials: 'include'` — so the browser attaches the `__Host-`
+     *      session cookie (and sends the response `Set-Cookie` for login). Without
+     *      this the ambient cookie is never sent/stored cross-fetch.
+     *   2. On mutating verbs it attaches the CSRF token (read from the JS-readable
+     *      `__Host-ah_csrf` mirror cookie) in the `X-CSRF-Token` header so the
+     *      server's synchronizer-token check passes. A cross-site attacker can
+     *      cause the cookie to ride along but cannot read the mirror to forge the
+     *      header (same-origin policy) — which is the whole point of the pattern.
+     *
+     * This is the ONLY auth path the web dashboard uses, ensuring browser JS never
+     * holds a long-lived bearer token.
+     */
+    private requestWithCookies;
     /**
      * Creates a new task.
      *
@@ -434,6 +473,59 @@ export declare class ApiClient {
      * @returns Message response
      */
     confirmResetPassword(data: ResetPasswordConfirmRequest): Promise<AuthMessageResponse>;
+    /**
+     * Signs in using the BROWSER cookie-session model.
+     *
+     * Sends `clientType: "browser"` so the server establishes a `__Host-` session
+     * cookie (HttpOnly/Secure) plus the readable `__Host-ah_csrf` mirror and
+     * returns ONLY the user identity — NEVER a long-lived bearer token. The
+     * request uses `credentials: 'include'` so the browser stores the
+     * `Set-Cookie` credentials. This is the sign-in path the web dashboard MUST
+     * use (no bearer token ever reaches browser JS).
+     *
+     * @param data - Sign-in credentials (clientType is forced to "browser")
+     * @returns The authenticated user identity (no tokens)
+     */
+    signinBrowser(data: SignInRequest): Promise<BrowserSignInResponse>;
+    /**
+     * Verifies an email address using the single-use token from the verification
+     * email link.
+     *
+     * Calls `GET /api/v1/auth/verify-email/:token` (the token is a path segment,
+     * matching the platform route). Idempotent from the caller's perspective: a
+     * server error surfaces as an {@link ApiClientError}.
+     *
+     * @param token - Raw verification token from the email link
+     * @returns Message response
+     */
+    verifyEmail(token: string): Promise<AuthMessageResponse>;
+    /**
+     * Accepts an organization invitation by its single-use token.
+     *
+     * Calls `POST /api/v1/auth/invite/:token/accept`. The caller must already be
+     * authenticated (browser cookie session), so this goes through the
+     * cookie-session path (credentials + CSRF header).
+     *
+     * @param token - Raw invitation token from the invite link
+     * @returns Acceptance confirmation
+     */
+    acceptInvitation(token: string): Promise<AcceptInvitationResponse>;
+    /**
+     * Builds the absolute URL the browser navigates to in order to start an OAuth
+     * sign-in. The server (`GET /api/v1/auth/oauth/:provider/start`) mints a
+     * single-use `state` and 302-redirects to the provider's authorize page; the
+     * provider then redirects back to `.../oauth/:provider/callback`, which the
+     * server handles (server-side code exchange) and issues a `__Host-` browser
+     * session cookie. The browser only ever follows redirects — it never sees
+     * provider tokens.
+     *
+     * Returning a URL (rather than fetching) is deliberate: OAuth start is a
+     * top-level browser navigation, not an XHR.
+     *
+     * @param provider - OAuth provider slug (e.g. "github", "google")
+     * @returns Absolute URL for the OAuth start endpoint
+     */
+    oauthStartUrl(provider: string): string;
     /**
      * Creates a new organization.
      *
