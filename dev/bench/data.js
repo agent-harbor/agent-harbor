@@ -1,6 +1,6 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1773046471287,
-  "repoUrl": "https://github.com/blocksense-network/agent-harbor",
+  "lastUpdate": 1782157553773,
+  "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
       {
@@ -2250,6 +2250,132 @@ window.BENCHMARK_DATA = {
             "value": 18509192,
             "unit": "bytes",
             "extra": "17.7 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "c34dc7342312db53c0f7135491bfb79d8db842cf",
+          "message": "chore: bump workspace version to 0.4.0 for the v0.4.0 release\n\nBumps [workspace.package] version 0.2.0 -> 0.4.0 (inherited by all workspace\ncrates via version.workspace = true) and the corresponding Cargo.lock entries\n(`cargo update -w`; only workspace-member versions change, no dependency\nupdates). The release version is tag-derived, so this is cosmetic — it just\naligns the binaries' reported version with the v0.4.0 tag. Verified:\n`nix build .#ah-portable` succeeds at 0.4.0.\n\nCo-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>",
+          "timestamp": "2026-06-22T18:59:06+03:00",
+          "tree_id": "01353085d629a807ac6c3d989434ba3127ab1ea6",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/c34dc7342312db53c0f7135491bfb79d8db842cf"
+        },
+        "date": 1782157551866,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 199232016,
+            "unit": "bytes",
+            "extra": "190.0 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 1605728160,
+            "unit": "bytes",
+            "extra": "1.5 GB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.4.0-1_amd64.deb",
+            "value": 149935414,
+            "unit": "bytes",
+            "extra": "143.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 44246104,
+            "unit": "bytes",
+            "extra": "42.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1210384,
+            "unit": "bytes",
+            "extra": "1.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 19078752,
+            "unit": "bytes",
+            "extra": "18.2 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 127885848,
+            "unit": "bytes",
+            "extra": "122.0 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 199990516,
+            "unit": "bytes",
+            "extra": "190.7 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 2361735985,
+            "unit": "bytes",
+            "extra": "2.2 GB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.4.0-1.x86_64.rpm",
+            "value": 151036508,
+            "unit": "bytes",
+            "extra": "144.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 44252536,
+            "unit": "bytes",
+            "extra": "42.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1211488,
+            "unit": "bytes",
+            "extra": "1.2 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 19197126,
+            "unit": "bytes",
+            "extra": "18.3 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 110416933,
+            "unit": "bytes",
+            "extra": "105.3 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 43868488,
+            "unit": "bytes",
+            "extra": "41.8 MB"
+          },
+          {
+            "name": "AgentHarbor.dmg (arm64)",
+            "value": 322525541,
+            "unit": "bytes",
+            "extra": "307.6 MB"
+          },
+          {
+            "name": "ah CLI tarball (arm64-darwin)",
+            "value": 36439110,
+            "unit": "bytes",
+            "extra": "34.8 MB"
           }
         ]
       }
