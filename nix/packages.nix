@@ -106,9 +106,6 @@
         ../specs
         ../vendor/agent-client-protocol-schema
         ../ide-plugins/vscode/package.json
-        (fs.maybeMissing ../platform/crates/ah-platform-api)
-        (fs.maybeMissing ../platform/crates/ah-auth)
-        (fs.maybeMissing ../platform/crates/ah-vault-sync)
       ];
 
       # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
@@ -117,10 +114,33 @@
 
       rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
 
-      rustWorkspaceSource = fs.toSource {
+      rustWorkspaceFilesetSource = fs.toSource {
         root = ../.;
         fileset = rustWorkspaceFiles;
       };
+
+      # Overlay the `platform` submodule's path-dependency crates into the
+      # workspace source at platform/crates/ so cargo can resolve M0d's
+      # `ah-rest-server -> ah-platform-api -> {ah-auth, ah-vault-sync}` deps.
+      # `inputs.platform` is the on-disk submodule when the build recipe passes
+      # `--override-input platform path:$PWD/platform`; otherwise it is the
+      # (empty) submodule dir in the flake source, in which case we skip the
+      # overlay — builds that don't need these crates are unaffected, and builds
+      # that do (ah-cli via ah-rest-server) fail later with a clear cargo error
+      # unless the override was supplied.
+      rustWorkspaceSource =
+        pkgs.runCommandLocal "ah-rust-workspace-src" { } ''
+          cp -a ${rustWorkspaceFilesetSource} "$out"
+          chmod -R u+w "$out"
+          mkdir -p "$out/platform/crates"
+          for crate in ah-platform-api ah-auth ah-vault-sync; do
+            if [ -d "${inputs.platform}/crates/$crate" ]; then
+              cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
+            else
+              echo "note: platform crate '$crate' absent from inputs.platform; skipping overlay" >&2
+            fi
+          done
+        '';
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
       sandbox-tools = pkgs.symlinkJoin {

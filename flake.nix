@@ -108,15 +108,6 @@
   # of the submodule content differs between local checkouts and CI environments.
   # Always reference the upstream GitHub URL directly (e.g., `github:owner/repo`).
   inputs = {
-    # Include git submodule content (notably `platform/`, whose crates are
-    # cross-workspace path deps of ah-rest-server — M0d) in the flake's own
-    # source. Without this, the flake source is git-tracked-files-only and
-    # excludes submodule content, so the Rust nix builds cannot read
-    # platform/crates/*/Cargo.toml. This uses the superproject's gitlink revs
-    # (no separate input, so no CI narHash mismatch — unlike the git+file
-    # subflake inputs warned against above).
-    self.submodules = true;
-
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
@@ -140,6 +131,22 @@
     };
     osx-kvm = {
       url = "github:kholia/OSX-KVM";
+      flake = false;
+    };
+
+    # The `platform` git submodule, exposed so the Rust nix builds can reach its
+    # crates (M0d: ah-rest-server -> ah-platform-api, a cross-workspace path dep
+    # in platform/crates). The flake's own source excludes submodule content, and
+    # `self.submodules` would force nix to RE-FETCH every submodule from its git
+    # remote (fails in CI for the private agent-harbor-public with no nix token).
+    # Instead the portable/musl build recipes pass
+    # `--override-input platform path:$PWD/platform` to use the on-disk
+    # checked-out submodule (at the superproject gitlink rev) — no remote fetch,
+    # no auth, and only `platform` (not agent-harbor-public). The default below
+    # is an empty placeholder (the submodule dir in the flake source); the
+    # overlay in packages.nix tolerates it being empty when not overridden.
+    platform = {
+      url = "path:./platform";
       flake = false;
     };
 
