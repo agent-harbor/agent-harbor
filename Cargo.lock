@@ -1980,6 +1980,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-m0-hosted-cell-check"
+version = "0.2.0"
+dependencies = [
+ "ah-auth",
+ "ah-cli",
+ "ah-executor-control-proto",
+ "ah-local-db",
+ "ah-platform-api",
+ "ah-rest-server",
+ "ah-vm",
+ "anyhow",
+ "async-trait",
+ "axum 0.7.9",
+ "quinn",
+ "rcgen",
+ "rustls 0.23.40",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "ah-m5-failover-check"
 version = "0.2.0"
 dependencies = [

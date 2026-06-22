@@ -136,6 +136,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                    lease_deadline = ?
              WHERE cell_id = ? AND executor_id = ?
                AND ( owner_node IS NULL
+                     OR owner_node = ?
                      OR lease_deadline IS NULL
                      OR lease_deadline < ? )
             "#,
@@ -146,6 +147,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             .bind(&deadline)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(node_id)
             .bind(&now)
             .execute(self.pool)
             .await?
@@ -352,5 +354,36 @@ mod tests {
         // Release makes it claimable again.
         assert!(store.release("c", "exec-1", "g2", 2).await.unwrap());
         assert_eq!(store.owner_of("c", "exec-1").await.unwrap(), None);
+    }
+
+    /// The owning node may re-affirm its OWN live lease via `claim` (the
+    /// documented "already owned by this node" case): on reconnect — e.g. after
+    /// a Postgres failover where the lease row survives with a still-future
+    /// deadline — the gateway re-claims the executors it already owns. A
+    /// re-claim wins (it does not spuriously report a lost claim) and advances
+    /// the epoch; a DIFFERENT node still cannot steal a live lease.
+    #[tokio::test]
+    async fn gateway_owner_reclaims_its_own_live_lease() {
+        let db = Database::open_in_memory().await.unwrap();
+        let nodes = ServerNodeStore::new(db.pool());
+        nodes.register("g1", "v", "e").await.unwrap();
+        nodes.register("g2", "v", "e").await.unwrap();
+        let store = ExecutorGatewayStore::new(db.pool());
+
+        let first = store.claim("c", "exec-1", "g1", 300).await.unwrap();
+        assert!(first.claimed);
+        assert_eq!(first.epoch, 1);
+
+        // Same node re-claims its own still-live lease (the failover-reconnect
+        // shape) → wins, epoch advances.
+        let reaffirm = store.claim("c", "exec-1", "g1", 300).await.unwrap();
+        assert!(reaffirm.claimed, "owner must be able to re-claim its own live lease");
+        assert_eq!(reaffirm.epoch, 2);
+        assert_eq!(reaffirm.owner_node.as_deref(), Some("g1"));
+
+        // A peer still cannot steal the live lease.
+        let thief = store.claim("c", "exec-1", "g2", 300).await.unwrap();
+        assert!(!thief.claimed);
+        assert_eq!(thief.owner_node.as_deref(), Some("g1"));
     }
 }

@@ -117,6 +117,11 @@ members = [
   # REAL durable-HA stores/reconciler/workers under deterministic faults for the
   # multi-node cell harness gate tests).
   "crates/ah-m8-faults-check",
+  # Platform M0 minimal-hosted-cell multi-node harness (drives the REAL
+  # hosted-cell boot, the L4 executor-gateway exec ingress, a genuine
+  # per-session microVM, and the Postgres failover smoke for the
+  # ah-m0-hosted-cell-test NixOS VM test / minimal_hosted_cell_incus_harness).
+  "crates/ah-m0-hosted-cell-check",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",

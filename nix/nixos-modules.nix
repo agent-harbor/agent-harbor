@@ -97,6 +97,18 @@
           ah-m8-faults-check = self'.packages.ah-m8-faults-check or null;
         };
 
+        # Platform M0: the minimal hosted-cell multi-node Incus/NixOS harness —
+        # forced-RLS Postgres (HA pair behind a balancer, M8-style) + one API
+        # replica booted through the production hosted-cell path + one executor
+        # gateway on the SEPARATE L4 (UDP/QUIC, TCP-fallback) exec ingress + one
+        # genuine per-session microVM, plus a Postgres failover smoke. Proves
+        # the L4 exec ingress + per-session microVM isolation compose at the M0
+        # foundation stage (minimal_hosted_cell_incus_harness).
+        ah-m0-hosted-cell-test = import ./nixos-modules/tests/ah-m0-hosted-cell-test.nix {
+          inherit pkgs system;
+          ah-m0-hosted-cell-check = self'.packages.ah-m0-hosted-cell-check or null;
+        };
+
         # ah-autoscaler-test is not yet implemented
         # TODO: Create test file when the module is ready for testing
       };

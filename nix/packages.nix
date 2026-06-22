@@ -120,10 +120,52 @@
 
       rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
 
-      rustWorkspaceSource = fs.toSource {
+      rustWorkspaceBaseSource = fs.toSource {
         root = ../.;
         fileset = rustWorkspaceFiles;
       };
+
+      # The `platform/` commercial submodule is its OWN Cargo workspace,
+      # referenced by outer crates (e.g. `ah-rest-server`, the M0 hosted-cell
+      # harness) through cross-workspace `path` dependencies on
+      # `ah-platform-api` / `ah-auth`. The main flake source is a git export
+      # that EXCLUDES submodule content, so those path deps cannot be resolved
+      # from `rustWorkspaceBaseSource` alone. The submodule IS present on disk as
+      # its own git repo, so we materialise its committed tree as a store path
+      # and overlay it into the workspace source at `platform/`. This is read-only
+      # consumption of the existing submodule — the submodule itself is not
+      # modified.
+      # `--impure` is required for `nix build` of platform-dependent packages so
+      # `fetchGit` can read the on-disk submodule's detached HEAD. The submodule
+      # repo lives at `<repo-root>/platform`; `ref = "HEAD"` materialises its
+      # currently checked-out commit (the same tree the parent gitlink points
+      # at). The repo root is taken from `AH_FLAKE_ROOT` when set, otherwise from
+      # the build's `PWD` (so `nix build --impure` run from the repo root just
+      # works).
+      repoRoot =
+        let
+          explicit = builtins.getEnv "AH_FLAKE_ROOT";
+        in
+        if explicit != "" then explicit else builtins.getEnv "PWD";
+
+      platformSrc = builtins.fetchGit {
+        url = "file://" + repoRoot + "/platform";
+        ref = "HEAD";
+        shallow = true;
+      };
+
+      # Overlay the platform Cargo workspace onto the base workspace source so the
+      # cross-workspace `path` deps resolve. Used as `src` by every package that
+      # (transitively) depends on a platform crate.
+      rustWorkspaceSource =
+        pkgs.runCommand "ah-rust-workspace-src-with-platform" { }
+          ''
+            cp -a ${rustWorkspaceBaseSource} $out
+            chmod -R u+w $out
+            rm -rf $out/platform
+            cp -a ${platformSrc} $out/platform
+            chmod -R u+w $out/platform
+          '';
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
       sandbox-tools = pkgs.symlinkJoin {
@@ -1250,6 +1292,49 @@
         };
       };
 
+      # Platform M0 minimal-hosted-cell multi-node harness binary. Drives the
+      # REAL hosted-cell boot (forced-RLS Postgres + one API replica), the
+      # executor gateway on the separate L4 (UDP/QUIC) exec ingress, a genuine
+      # per-session microVM, and the Postgres failover smoke for the
+      # ah-m0-hosted-cell-test NixOS VM test (minimal_hosted_cell_incus_harness).
+      # It depends on the full `ah-cli` (real command-dispatch worker) and on
+      # `ah-platform-api` (the hosted-cell boot path), so it mirrors the M8
+      # harness's system deps (onnxruntime + alsa via ah-cli).
+      ah-m0-hosted-cell-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-m0-hosted-cell-check";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        };
+        cargoBuildFlags = [
+          "-p"
+          "ah-m0-hosted-cell-check"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor M0 minimal hosted-cell multi-node harness";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-m0-hosted-cell-check";
+          platforms = platforms.linux;
+        };
+      };
+
       # Musl-based static ah-fs-snapshots-daemon binary
       # Fully static binary with no external dependencies.
       ah-fs-snapshots-daemon-musl =
@@ -1531,6 +1616,8 @@
         ah-m5-failover-check = ah-m5-failover-check-binary;
         # Durable-Execution-State-and-HA M8: fault-injection gate harness
         ah-m8-faults-check = ah-m8-faults-check-binary;
+        # Platform M0: minimal hosted-cell multi-node harness
+        ah-m0-hosted-cell-check = ah-m0-hosted-cell-check-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;

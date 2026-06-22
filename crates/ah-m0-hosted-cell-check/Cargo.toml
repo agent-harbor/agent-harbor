@@ -1,0 +1,72 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-m0-hosted-cell-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Platform M0 minimal-hosted-cell multi-node harness binary
+# (`minimal_hosted_cell_incus_harness`). Each subcommand is ONE component of the
+# minimal hosted cell, driven against the REAL production code on the shared
+# multi-node NixOS-in-Incus harness (the same topology M5/M8 use):
+#
+#   * `api-replica`     — boots one API replica through the PRODUCTION hosted-cell
+#                         boot path (`ah_platform_api::hosted_cell::boot_hosted_cell_in`)
+#                         against the forced-RLS PostgreSQL, applying the single
+#                         authoritative platform schema + RLS + four-role layer,
+#                         running the boot assertion, then serving the public
+#                         catalog route through the non-superuser `ah_request`
+#                         role (RLS genuinely enforced).
+#   * `exec-ingress`    — stands up the executor gateway on the SEPARATE L4 (UDP,
+#                         QUIC / TCP-fallback) exec ingress using the REAL
+#                         `serve_connection_fenced` serving path, an executor that
+#                         connects over the L4 channel, and the REAL
+#                         command-dispatch worker that delivers a session command
+#                         over that connection — proving exec traffic rides the L4
+#                         ingress, NOT the HTTP route.
+#   * `per-session-vm`  — launches ONE genuine per-session microVM via the REAL
+#                         `ah_vm::backends::qemu_kvm::QemuKvmOrchestrator` (a real
+#                         separate QEMU/KVM machine = a real isolation boundary),
+#                         driven through the production per-session isolation
+#                         decision, and asserts the session workload runs inside
+#                         its own VM.
+#   * `failover-recheck`— after the harness promotes the standby, re-proves the
+#                         forced-RLS posture still holds on the recovered DB
+#                         (`hosted_cell::recheck_hosted_db_safe_in`) and the API
+#                         replica keeps serving — the Postgres failover smoke.
+#
+# It is invoked by the `ah-m0-hosted-cell-test` NixOS VM test, which composes
+# the components across nodes and injects the failover.
+
+[[bin]]
+name = "ah-m0-hosted-cell-check"
+path = "src/main.rs"
+
+[dependencies]
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-cli = { path = "../ah-cli" }
+ah-local-db = { path = "../ah-local-db" }
+ah-rest-server = { path = "../ah-rest-server" }
+ah-vm = { path = "../ah-vm" }
+ah-executor-control-proto = { path = "../ah-executor-control-proto" }
+axum = { version = "0.7", features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tower = { version = "0.5", features = ["util"] }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "postgres",
+  "any",
+  "migrate",
+] }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+serde_json = { workspace = true }
