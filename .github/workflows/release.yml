@@ -1753,8 +1753,8 @@ jobs:
           # -size +2147483647c matches files strictly larger than 2 GiB - 1 byte
           # (i.e. >= 2147483648, GitHub's hard limit).
           find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
-          echo "Release assets after exclusion:"
-          ls -la dist/ | tail -n +2 | awk '{printf "  %12s  %s\n", $5, $NF}'
+          echo "Release assets retained for the GitHub release:"
+          ls -la dist/ || true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
