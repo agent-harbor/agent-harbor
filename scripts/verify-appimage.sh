@@ -48,7 +48,7 @@ echo ""
 # --privileged is needed because AppImage may use FUSE to mount itself,
 # and the nix-appimage variant uses User Namespaces which require
 # unprivileged user namespaces to be enabled in the kernel.
-docker run --rm \
+docker run --rm --network host \
   --privileged \
   -v "${APPIMAGE_ABS}:/pkg/agent-harbor.AppImage:ro" \
   ubuntu:24.04 \

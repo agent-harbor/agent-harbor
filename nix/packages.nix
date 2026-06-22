@@ -18,12 +18,6 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
-      inherit (config.legacyPackages)
-        appium
-        atSpi2Core
-        seleniumWebdriverAtSpi
-        wf-recorder-patched
-        ;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -112,6 +106,9 @@
         ../specs
         ../vendor/agent-client-protocol-schema
         ../ide-plugins/vscode/package.json
+        (fs.maybeMissing ../platform/crates/ah-platform-api)
+        (fs.maybeMissing ../platform/crates/ah-auth)
+        (fs.maybeMissing ../platform/crates/ah-vault-sync)
       ];
 
       # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
@@ -120,52 +117,10 @@
 
       rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
 
-      rustWorkspaceBaseSource = fs.toSource {
+      rustWorkspaceSource = fs.toSource {
         root = ../.;
         fileset = rustWorkspaceFiles;
       };
-
-      # The `platform/` commercial submodule is its OWN Cargo workspace,
-      # referenced by outer crates (e.g. `ah-rest-server`, the M0 hosted-cell
-      # harness) through cross-workspace `path` dependencies on
-      # `ah-platform-api` / `ah-auth`. The main flake source is a git export
-      # that EXCLUDES submodule content, so those path deps cannot be resolved
-      # from `rustWorkspaceBaseSource` alone. The submodule IS present on disk as
-      # its own git repo, so we materialise its committed tree as a store path
-      # and overlay it into the workspace source at `platform/`. This is read-only
-      # consumption of the existing submodule — the submodule itself is not
-      # modified.
-      # `--impure` is required for `nix build` of platform-dependent packages so
-      # `fetchGit` can read the on-disk submodule's detached HEAD. The submodule
-      # repo lives at `<repo-root>/platform`; `ref = "HEAD"` materialises its
-      # currently checked-out commit (the same tree the parent gitlink points
-      # at). The repo root is taken from `AH_FLAKE_ROOT` when set, otherwise from
-      # the build's `PWD` (so `nix build --impure` run from the repo root just
-      # works).
-      repoRoot =
-        let
-          explicit = builtins.getEnv "AH_FLAKE_ROOT";
-        in
-        if explicit != "" then explicit else builtins.getEnv "PWD";
-
-      platformSrc = builtins.fetchGit {
-        url = "file://" + repoRoot + "/platform";
-        ref = "HEAD";
-        shallow = true;
-      };
-
-      # Overlay the platform Cargo workspace onto the base workspace source so the
-      # cross-workspace `path` deps resolve. Used as `src` by every package that
-      # (transitively) depends on a platform crate.
-      rustWorkspaceSource =
-        pkgs.runCommand "ah-rust-workspace-src-with-platform" { }
-          ''
-            cp -a ${rustWorkspaceBaseSource} $out
-            chmod -R u+w $out
-            rm -rf $out/platform
-            cp -a ${platformSrc} $out/platform
-            chmod -R u+w $out/platform
-          '';
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
       sandbox-tools = pkgs.symlinkJoin {
@@ -625,15 +580,11 @@
       #
       # M3: Hard runtime dependencies for computer-use features:
       # - sway, cage, wayland-utils — Wayland compositors (headless desktop sessions)
-      # - wtype — Wayland keyboard input for managed sway sessions
       # - at-spi2-core, at-spi2-atk — accessibility bus (desktop automation)
       # - rustdesk — remote desktop intervention (--allow-desktop-sharing)
-      # - ffmpeg-full — video processing / fallback capture
-      # - grim — Wayland screenshot capture (ah desktop screenshot/ocr)
-      # - wf-recorder — Wayland video recording (ah desktop record*)
+      # - ffmpeg-full — video recording (session recording in desktop mode)
       # - tesseract — OCR (ah desktop ocr)
       # - appium wrapper — automation server (desktop automation)
-      # - selenium-webdriver-at-spi — Linux AT-SPI WebDriver endpoint
       #
       # For lightweight installations, use agent-harbor-fs (FUSE only)
       # or agent-harbor-ai-tools (AI agents only).
@@ -646,16 +597,11 @@
             pkgs.sway # Headless Wayland compositor for desktop sessions
             pkgs.cage # Fallback wlroots compositor
             pkgs.wayland-utils # wayland-info for debugging
-            pkgs.wtype # Wayland keyboard input for managed sway sessions
-            atSpi2Core # AT-SPI2 accessibility bus
+            pkgs.at-spi2-core # AT-SPI2 accessibility bus
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2
             pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
-            pkgs.ffmpeg-full # Video processing / fallback capture
-            pkgs.grim # Wayland-native screenshots for desktop inspection/OCR
-            wf-recorder-patched # Wayland video recording for desktop sessions
+            pkgs.ffmpeg-full # Video recording / streaming
             pkgs.tesseract # OCR engine
-            appium # Appium 3 automation server
-            seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime
           ];
         in
         pkgs.runCommand "agent-harbor"
@@ -925,35 +871,10 @@
       # ==========================================================================
 
       # Portable codex binary.
-      #
-      # `pkgs.codex` is a makeCWrapper: a small wrapper that execs the real
-      # `.codex-wrapped` ELF (with `--prefix PATH` for ripgrep + bubblewrap). Both
-      # the wrapper's exec target and the inner ELF's interpreter/RPATH point at
-      # /nix/store, so neither runs on a stock Debian/RPM box. Repackage portably:
-      # take the real `.codex-wrapped`, patchelf it to the system dynamic linker
-      # and drop the Nix RPATH, and install it directly as `codex` (argv0 is then
-      # naturally `codex`). ripgrep + bubblewrap are provided by the package's
-      # declared Depends on the target system rather than the wrapper's PATH prefix.
-      codex-portable = pkgs.runCommand "codex-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
-        mkdir -p $out/bin
-        cp ${pkgs.codex}/bin/.codex-wrapped $out/bin/codex
-        chmod +w $out/bin/codex
-        patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
-        patchelf --remove-rpath $out/bin/codex || true
-        chmod -w $out/bin/codex
-      '';
+      codex-portable = pkgs.codex;
 
-      # Portable codex-acp binary (single ELF, no wrapper — just patchelf it).
-      codex-acp-portable =
-        pkgs.runCommand "codex-acp-portable" { nativeBuildInputs = [ pkgs.patchelf ]; }
-          ''
-            mkdir -p $out/bin
-            cp ${pkgs.codex-acp}/bin/codex-acp $out/bin/codex-acp
-            chmod +w $out/bin/codex-acp
-            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
-            patchelf --remove-rpath $out/bin/codex-acp || true
-            chmod -w $out/bin/codex-acp
-          '';
+      # Portable codex-acp binary.
+      codex-acp-portable = pkgs.codex-acp;
 
       # claude-code-acp portable package for lightweight Linux packaging.
       # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a
@@ -1335,6 +1256,7 @@
         };
       };
 
+
       # Musl-based static ah-fs-snapshots-daemon binary
       # Fully static binary with no external dependencies.
       ah-fs-snapshots-daemon-musl =
@@ -1531,11 +1453,6 @@
         # in `nix/sc28-devcontainer-images.nix`. Same anti-recursion
         # rationale as `ah-followerd` above.
         ah-binary = ah-binary;
-        # SC28: surface the privileged filesystem/snapshot helpers for
-        # the devcontainer base image without routing through
-        # perSystem.packages and creating a self-reference cycle.
-        ah-fs-snapshot-daemon-binary = ah-fs-snapshot-daemon-binary;
-        agentfs-fuse-binary = agentfs-fuse-binary;
         # SC31: surface the in-VM AgentFS daemon for the same image so
         # the entrypoint shim can `command -v agentfs-daemon` and fork
         # it into the background at container start.

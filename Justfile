@@ -2251,14 +2251,6 @@ webui-build: webui-build-libs
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
 
-# M0a build matrix: build the open dashboard (client + SSR + tests + production
-# packaging) with the private platform/ submodule PRESENT and ABSENT, proving
-# the @agent-harbor/platform-contract seam resolves to stubs when the submodule
-# is absent. Backs the `build_matrix_submodule_present_and_absent` milestone
-# test. Pass `present`, `absent`, or `both` (default) as an argument.
-webui-build-matrix mode="both":
-    ./scripts/webui-build-matrix.sh {{mode}}
-
 # Build Rust mock server for E2E tests
 webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
@@ -5414,21 +5406,21 @@ provision-voice-models-windows:
 build-electron-windows-x64: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --win --x64
+    cd electron-app && yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows x64
 build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --win nsis --x64
+    cd electron-app && yarn electron-builder --publish never --win nsis --x64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && yarn electron-builder --win msi --x64
+    cd electron-app && yarn electron-builder --publish never --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
 # Build portable sandbox-tools for macOS Electron bundle.
