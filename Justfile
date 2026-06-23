@@ -4820,10 +4820,6 @@ docker-load-and-tag version owner arch="amd64":
 docker-push-ghcr version owner arch="amd64":
     ./scripts/docker-push-ghcr.sh {{version}} {{owner}} {{arch}}
 
-# Mirror the arch-tagged image to the public GHCR + :latest (GHCR_TOKEN/GHCR_ACTOR via env).
-docker-push-public-ghcr version public-repo owner arch="amd64":
-    ./scripts/docker-push-public-ghcr.sh {{version}} {{public-repo}} {{owner}} {{arch}}
-
 # Build and load the Admin API Docker image into the local Docker daemon
 load-docker-admin-api: build-docker-admin-api
     docker load < result-docker-admin-api
