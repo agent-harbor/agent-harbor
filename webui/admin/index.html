@@ -1,0 +1,23 @@
+<!--
+  Copyright 2025 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  Entry HTML for the SEPARATE Agent Harbor admin-plane artifact (M12).
+  This is a DISTINCT deployable from the tenant WebUI: it is built by
+  scripts/webui-admin-build.sh into webui/admin/dist and served on its own
+  operator origin. It never ships the tenant routes; it mounts only the admin
+  pages, which call the operator-audience-gated /admin/* backend.
+-->
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Agent Harbor Admin</title>
+  </head>
+  <body>
+    <div id="admin-root"></div>
+    <script type="module" src="/src/entry-admin.tsx"></script>
+  </body>
+</html>

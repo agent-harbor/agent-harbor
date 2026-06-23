@@ -2247,6 +2247,11 @@ ide-publish-vscode *args:
 webui-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build
 
+# Build the SEPARATE admin-plane artifact (M12). Distinct deployable + origin
+# from the tenant WebUI; emits to webui/admin/dist.
+webui-admin-build:
+    ./scripts/webui-admin-build.sh
+
 # Build WebUI application in static mode for Electron embedding
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build

@@ -246,6 +246,15 @@ export default defineConfig({
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },
+      // Admin-plane specs, including the M12 admin panel suite:
+      //   - e2e_admin_customer_list      (customer table + search/plan filter)
+      //   - e2e_admin_revenue_dashboard  (MRR + seat/executor revenue split)
+      //   - e2e_admin_fleet_overview     (cross-tenant executor fleet table)
+      //   - admin_artifact_separation    (the build/config half of
+      //     `admin_plane_is_separate_artifact_and_rejects_tenant_creds`; the
+      //     credential-rejection + two-person-approval half is the Rust test
+      //     platform/crates/ah-platform-api/tests/admin_plane_boundary.rs)
+      // All four live under tests/admin/ and are matched by the glob below.
       testMatch: ['**/admin/**/*.spec.ts'],
     },
     {

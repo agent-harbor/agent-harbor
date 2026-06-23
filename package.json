@@ -5,6 +5,7 @@
     "packages": [
       "electron-app",
       "webui/app",
+      "webui/admin",
       "webui/shared",
       "webui/mock-server",
       "webui/e2e-tests",

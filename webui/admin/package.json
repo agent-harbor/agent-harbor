@@ -1,0 +1,27 @@
+{
+  "name": "@agent-harbor/webui-admin",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Separate Agent Harbor admin-plane build artifact (M12). Distinct deployable + origin from the tenant WebUI; mounts only the operator-audience-gated admin pages.",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agent-harbor/platform-contract": "workspace:*",
+    "@agent-harbor/rest-client": "workspace:*",
+    "@solidjs/meta": "*",
+    "@solidjs/router": "*",
+    "solid-js": "*"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "*",
+    "typescript": "5.9.3",
+    "vite": "*",
+    "vite-plugin-solid": "*"
+  },
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only"
+}
