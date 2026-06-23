@@ -662,8 +662,8 @@ jobs:
   # --------------------------------------------------------------------------
   create-docker-manifest:
     name: Create Docker multi-arch manifest
-    needs: [build-docker-amd64, build-docker-arm64]
-    if: false # Disabled: requires arm64 image for multi-arch manifest
+    needs: [build-docker-amd64]
+    if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
       contents: read
@@ -676,24 +676,25 @@ jobs:
         run: |
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Create and push multi-arch manifest
+      - name: Create and push friendly tags (:<version> and :latest)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           IMAGE_BASE="ghcr.io/${{ github.repository_owner }}/agent-harbor"
 
-          # Create manifest for versioned tag
+          # Only amd64 is built today (build-docker-arm64 is disabled — no arm64
+          # runner). Point the friendly tags at the amd64 image so users can
+          # `docker pull ...:${VERSION}` / `:latest` without the -amd64 suffix.
+          # When arm64 returns: re-add build-docker-arm64 to `needs`, and add
+          # "${IMAGE_BASE}:${VERSION}-arm64" to each `docker manifest create`.
           docker manifest create "${IMAGE_BASE}:${VERSION}" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
+            "${IMAGE_BASE}:${VERSION}-amd64"
           docker manifest push "${IMAGE_BASE}:${VERSION}"
 
-          # Create manifest for latest tag
           docker manifest create "${IMAGE_BASE}:latest" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
+            "${IMAGE_BASE}:${VERSION}-amd64"
           docker manifest push "${IMAGE_BASE}:latest"
 
-          echo "Multi-arch manifest created for ${IMAGE_BASE}:${VERSION} and ${IMAGE_BASE}:latest"
+          echo "Tagged ${IMAGE_BASE}:${VERSION} and :latest from ${VERSION}-amd64"
 
   # --------------------------------------------------------------------------
   # macOS Electron App Bundle (Agent Harbor.app)
