@@ -75,6 +75,11 @@ const config: StorybookConfig = {
             platformSubmoduleSrc,
             'subscription/index.ts',
           ),
+          // Commercial Billing & Invoices page (M8) — mirrors app.config.ts.
+          '@agent-harbor/platform-contract/billing': resolve(
+            platformSubmoduleSrc,
+            'billing/index.ts',
+          ),
           ...Object.fromEntries(
             PLATFORM_CONTRACT_VIEWMODELS.map(name => [
               `@agent-harbor/platform-contract/viewmodel/${name}`,

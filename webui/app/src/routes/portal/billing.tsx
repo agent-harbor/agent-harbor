@@ -2,452 +2,71 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Billing & Invoices Page (M8)
+ * Billing & Invoices Page (thin route shell, M8).
  *
- * Displays current period charges summary, payment methods management,
- * and invoice history with PDF download links.
+ * Gates on the `billing` platform capability (UpgradeCTA in local/non-platform
+ * mode) and, in commercial mode, renders the real `BillingPage` from the
+ * platform submodule via the `@agent-harbor/platform-contract/billing` seam. The
+ * shell injects the `apiClient`, the org id resolved from the platform context,
+ * and a Stripe loader built from the capabilities' publishable key; all billing
+ * logic (load, invoice sorting/filtering, cost summary, payment-method
+ * management, the Stripe-Elements add-card flow) lives in the commercial
+ * component + its viewmodel.
+ *
+ * Stripe is owned here at the route-shell boundary: this shell builds the
+ * `StripeLoader` (the only place `@stripe/stripe-js` is imported, via
+ * `~/lib/stripe`) and passes it down, so the platform submodule never depends on
+ * the Stripe SDK directly — exactly the M7 subscription pattern.
  */
 
-import { createSignal, For, Show } from 'solid-js';
+import { Show, createMemo } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
-import {
-  formatCurrency,
-  formatInvoiceDate,
-  getInvoiceStatusColor,
-  getInvoiceStatusLabel,
-  formatPeriodRange,
-  formatHours,
-} from '@agent-harbor/platform-contract/viewmodel/billing-vm';
-import { formatCardDisplay } from '@agent-harbor/platform-contract/viewmodel/subscription-vm';
+import { BillingPage } from '@agent-harbor/platform-contract/billing';
 import { apiClient } from '~/lib/api';
-import type { Invoice, BillingPeriodSummary, PaymentMethod } from '~/lib/api';
+import { makeStripeLoader } from '~/lib/stripe';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
+import { usePlatform } from '~/contexts/PlatformContext';
 
-// =============================================================================
-// Mock data — will be replaced with real API calls once org context is wired
-// =============================================================================
-
-const MOCK_ORG_ID = 'org-1';
-
-const MOCK_BILLING_SUMMARY: BillingPeriodSummary = {
-  seatCharges: { count: 5, ratePerSeat: 1500, total: 7500 },
-  executorCharges: [
-    { machineClass: 'small (2 vCPU)', hours: 24.5, ratePerHour: 50, total: 1225 },
-    { machineClass: 'large (8 vCPU)', hours: 8, ratePerHour: 200, total: 1600 },
-  ],
-  totalEstimate: 10325,
-  periodStart: '2026-04-01T00:00:00Z',
-  periodEnd: '2026-04-30T00:00:00Z',
-};
-
-const MOCK_PAYMENT_METHODS: PaymentMethod[] = [
-  {
-    id: 'pm-1',
-    cardBrand: 'visa',
-    cardLast4: '4242',
-    cardExpMonth: 12,
-    cardExpYear: 2027,
-    isDefault: true,
-  },
-  {
-    id: 'pm-2',
-    cardBrand: 'mastercard',
-    cardLast4: '5555',
-    cardExpMonth: 6,
-    cardExpYear: 2028,
-    isDefault: false,
-  },
-];
-
-const MOCK_INVOICES: Invoice[] = [
-  {
-    id: 'inv-3',
-    number: 'INV-0003',
-    amountDue: 9800,
-    amountPaid: 0,
-    currency: 'usd',
-    status: 'open',
-    periodStart: '2026-03-01T00:00:00Z',
-    periodEnd: '2026-03-31T00:00:00Z',
-    pdfUrl: null,
-    createdAt: '2026-04-01T00:00:00Z',
-  },
-  {
-    id: 'inv-2',
-    number: 'INV-0002',
-    amountDue: 8500,
-    amountPaid: 8500,
-    currency: 'usd',
-    status: 'paid',
-    periodStart: '2026-02-01T00:00:00Z',
-    periodEnd: '2026-02-28T00:00:00Z',
-    pdfUrl: 'https://stripe.com/invoice/inv-2.pdf',
-    createdAt: '2026-03-01T00:00:00Z',
-  },
-  {
-    id: 'inv-1',
-    number: 'INV-0001',
-    amountDue: 7500,
-    amountPaid: 7500,
-    currency: 'usd',
-    status: 'paid',
-    periodStart: '2026-01-01T00:00:00Z',
-    periodEnd: '2026-01-31T00:00:00Z',
-    pdfUrl: 'https://stripe.com/invoice/inv-1.pdf',
-    createdAt: '2026-02-01T00:00:00Z',
-  },
-];
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-function statusBadgeClasses(color: string): string {
-  switch (color) {
-    case 'green':
-      return 'bg-green-900/40 text-green-400 border-green-700';
-    case 'yellow':
-      return 'bg-yellow-900/40 text-yellow-400 border-yellow-700';
-    case 'red':
-      return 'bg-red-900/40 text-red-400 border-red-700';
-    default:
-      return 'bg-surface-hover text-secondary border-bdr';
-  }
-}
-
-// =============================================================================
-// Component
-// =============================================================================
-
-export default function BillingRoute() {
-  const [billingSummary] = createSignal<BillingPeriodSummary>(MOCK_BILLING_SUMMARY);
-  const [paymentMethods, setPaymentMethods] = createSignal<PaymentMethod[]>(MOCK_PAYMENT_METHODS);
-  const [invoices, setInvoices] = createSignal<Invoice[]>(MOCK_INVOICES);
-  const [actionError, setActionError] = createSignal('');
-  const [loadingMore, setLoadingMore] = createSignal(false);
-
-  // ---------------------------------------------------------------------------
-  // Handlers
-  // ---------------------------------------------------------------------------
-
-  async function handleManageInStripe() {
-    setActionError('');
-    try {
-      const { url } = await apiClient.createPortalSession(MOCK_ORG_ID);
-      window.location.href = url;
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to open billing portal');
-    }
-  }
-
-  async function handleSetDefault(paymentMethodId: string) {
-    setActionError('');
-    try {
-      await apiClient.setDefaultPaymentMethod(MOCK_ORG_ID, paymentMethodId);
-      setPaymentMethods(prev => prev.map(pm => ({ ...pm, isDefault: pm.id === paymentMethodId })));
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to set default payment method');
-    }
-  }
-
-  async function handleRemovePaymentMethod(paymentMethodId: string) {
-    setActionError('');
-    try {
-      await apiClient.removePaymentMethod(MOCK_ORG_ID, paymentMethodId);
-      setPaymentMethods(prev => prev.filter(pm => pm.id !== paymentMethodId));
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to remove payment method');
-    }
-  }
-
-  async function handleAddPaymentMethod() {
-    setActionError('');
-    try {
-      // In a real implementation this would open a Stripe Elements form
-      // using the returned client secret
-      await apiClient.addPaymentMethod(MOCK_ORG_ID);
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to add payment method');
-    }
-  }
-
-  async function handleLoadMore() {
-    setLoadingMore(true);
-    try {
-      const more = await apiClient.listInvoices(MOCK_ORG_ID, {
-        limit: 10,
-        offset: invoices().length,
-      });
-      setInvoices(prev => [...prev, ...more]);
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to load invoices');
-    } finally {
-      setLoadingMore(false);
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Render
-  // ---------------------------------------------------------------------------
+function BillingContent() {
+  const { user, capabilities } = usePlatform();
+  const orgId = () => user()?.orgId ?? '';
+  // Build the Stripe loader once from the publishable key the access point
+  // surfaces in the capabilities payload. Undefined when Stripe is unconfigured.
+  const stripeLoader = createMemo(() =>
+    makeStripeLoader(capabilities().stripePublishableKey ?? undefined),
+  );
+  // Only forward `stripeLoader` when one is available — the prop is optional and
+  // the app compiles with `exactOptionalPropertyTypes`, so an explicit
+  // `undefined` is not assignable. Absent → the page hides the add-card button
+  // and uses the Stripe Customer Portal instead.
+  const loaderProp = createMemo(() => {
+    const loader = stripeLoader();
+    return loader ? { stripeLoader: loader } : {};
+  });
 
   return (
-    <>
-      <Title>Billing & Invoices - Agent Harbor</Title>
-      <PlatformOnly feature="billing" featureLabel="Billing & Invoices">
+    <Show
+      when={orgId()}
+      fallback={
         <div class="mx-auto max-w-5xl px-4 py-8">
-          {/* Header */}
-          <div class="mb-6">
-            <h1 class="font-mono text-2xl font-bold text-primary">Billing & Invoices</h1>
-            <p class="mt-1 font-mono text-sm text-secondary">
-              View charges, manage payment methods, and download invoices
-            </p>
-          </div>
-
-          {/* Action error */}
-          <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
-              {actionError()}
-            </div>
-          </Show>
-
-          {/* Current Period Summary Section */}
-          <div
-            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
-            data-testid="current-period-section"
-          >
-            <div class="mb-4 flex items-center justify-between">
-              <h2 class="font-mono text-lg font-semibold text-primary">Current Period Estimate</h2>
-              <span class="font-mono text-xs text-muted">
-                {formatPeriodRange(billingSummary().periodStart, billingSummary().periodEnd)}
-              </span>
-            </div>
-
-            {/* Seat charges */}
-            <div class="mb-4">
-              <div class="mb-2 flex items-center justify-between">
-                <span class="font-mono text-sm text-secondary">Seat Charges</span>
-                <span class="font-mono text-sm text-primary">
-                  {formatCurrency(billingSummary().seatCharges.total)}
-                </span>
-              </div>
-              <p class="font-mono text-xs text-muted">
-                {billingSummary().seatCharges.count} seats ×{' '}
-                {formatCurrency(billingSummary().seatCharges.ratePerSeat)}/seat
-              </p>
-            </div>
-
-            {/* Executor charges */}
-            <Show when={billingSummary().executorCharges.length > 0}>
-              <div class="mb-4">
-                <span class="mb-2 block font-mono text-sm text-secondary">Executor Charges</span>
-                <table class="w-full">
-                  <thead>
-                    <tr class="border-b border-bdr-subtle">
-                      <th class="pb-2 text-left font-mono text-xs font-semibold uppercase text-muted">
-                        Machine Class
-                      </th>
-                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-muted">
-                        Hours
-                      </th>
-                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-muted">
-                        Rate
-                      </th>
-                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-muted">
-                        Subtotal
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <For each={billingSummary().executorCharges}>
-                      {charge => (
-                        <tr class="border-b border-bdr-subtle last:border-0">
-                          <td class="py-2 font-mono text-xs text-primary">{charge.machineClass}</td>
-                          <td class="py-2 text-right font-mono text-xs text-secondary">
-                            {formatHours(charge.hours)}
-                          </td>
-                          <td class="py-2 text-right font-mono text-xs text-secondary">
-                            {formatCurrency(charge.ratePerHour)}/hr
-                          </td>
-                          <td class="py-2 text-right font-mono text-xs text-primary">
-                            {formatCurrency(charge.total)}
-                          </td>
-                        </tr>
-                      )}
-                    </For>
-                  </tbody>
-                </table>
-              </div>
-            </Show>
-
-            {/* Total */}
-            <div class="border-t border-bdr pt-3">
-              <div class="flex items-center justify-between">
-                <span class="font-mono text-sm font-semibold text-primary">Estimated Total</span>
-                <span class="font-mono text-lg font-bold text-brand-primary">
-                  {formatCurrency(billingSummary().totalEstimate)}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Payment Methods Section */}
-          <div
-            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
-            data-testid="payment-methods-section"
-          >
-            <div class="mb-4 flex items-center justify-between">
-              <h2 class="font-mono text-lg font-semibold text-primary">Payment Methods</h2>
-              <div class="flex gap-2">
-                <button
-                  type="button"
-                  onClick={handleAddPaymentMethod}
-                  class="rounded-md border border-bdr px-3 py-1.5 font-mono text-xs text-primary transition-colors hover:text-heading"
-                >
-                  Add Payment Method
-                </button>
-                <button
-                  type="button"
-                  onClick={handleManageInStripe}
-                  class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
-                >
-                  Manage in Stripe
-                </button>
-              </div>
-            </div>
-            <Show
-              when={paymentMethods().length > 0}
-              fallback={<p class="font-mono text-sm text-muted">No payment methods on file</p>}
-            >
-              <div class="space-y-3">
-                <For each={paymentMethods()}>
-                  {pm => (
-                    <div class="flex items-center justify-between rounded-md border border-bdr bg-surface-overlay/50 px-4 py-3">
-                      <div class="flex items-center gap-3">
-                        <span class="font-mono text-sm text-primary">
-                          {formatCardDisplay(pm.cardBrand, pm.cardLast4)}
-                        </span>
-                        <span class="font-mono text-xs text-muted">
-                          Exp {pm.cardExpMonth.toString().padStart(2, '0')}/{pm.cardExpYear}
-                        </span>
-                        <Show when={pm.isDefault}>
-                          <span class="rounded-full bg-cyan-900/40 px-2 py-0.5 font-mono text-xs text-cyan-400 border border-cyan-700">
-                            Default
-                          </span>
-                        </Show>
-                      </div>
-                      <div class="flex items-center gap-2">
-                        <Show when={!pm.isDefault}>
-                          <button
-                            type="button"
-                            onClick={() => handleSetDefault(pm.id)}
-                            class="rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:text-brand-primary"
-                          >
-                            Set Default
-                          </button>
-                        </Show>
-                        <Show when={!pm.isDefault}>
-                          <button
-                            type="button"
-                            onClick={() => handleRemovePaymentMethod(pm.id)}
-                            class="rounded px-2 py-1 font-mono text-xs text-status-error transition-colors hover:bg-red-900/30"
-                          >
-                            Remove
-                          </button>
-                        </Show>
-                      </div>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </Show>
-          </div>
-
-          {/* Invoice History Section */}
-          <div
-            class="rounded-lg border border-bdr bg-surface-card p-6"
-            data-testid="invoice-history-section"
-          >
-            <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Invoice History</h2>
-            <div class="overflow-x-auto">
-              <table class="w-full">
-                <thead>
-                  <tr class="border-b border-bdr">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
-                      Invoice #
-                    </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
-                      Date
-                    </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
-                      Amount
-                    </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
-                      Status
-                    </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
-                      Actions
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={invoices()}>
-                    {invoice => (
-                      <tr class="border-b border-bdr-subtle last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-primary">
-                          {invoice.number ?? '—'}
-                        </td>
-                        <td class="px-4 py-3 font-mono text-sm text-secondary">
-                          {formatInvoiceDate(invoice.createdAt)}
-                        </td>
-                        <td class="px-4 py-3 font-mono text-sm text-primary">
-                          {formatCurrency(invoice.amountDue, invoice.currency)}
-                        </td>
-                        <td class="px-4 py-3">
-                          <span
-                            class={`inline-block rounded border px-2 py-0.5 font-mono text-xs ${statusBadgeClasses(getInvoiceStatusColor(invoice.status))}`}
-                          >
-                            {getInvoiceStatusLabel(invoice.status)}
-                          </span>
-                        </td>
-                        <td class="px-4 py-3">
-                          <Show when={invoice.pdfUrl}>
-                            <a
-                              href={invoice.pdfUrl!}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              class="font-mono text-xs text-brand-primary transition-colors hover:text-brand-hover"
-                            >
-                              Download PDF
-                            </a>
-                          </Show>
-                        </td>
-                      </tr>
-                    )}
-                  </For>
-                  <Show when={invoices().length === 0}>
-                    <tr>
-                      <td colspan="5" class="px-4 py-8 text-center font-mono text-sm text-muted">
-                        No invoices yet
-                      </td>
-                    </tr>
-                  </Show>
-                </tbody>
-              </table>
-            </div>
-
-            {/* Load More */}
-            <div class="mt-4 flex justify-center">
-              <button
-                type="button"
-                disabled={loadingMore()}
-                onClick={handleLoadMore}
-                class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary disabled:opacity-50"
-              >
-                {loadingMore() ? 'Loading...' : 'Load More'}
-              </button>
-            </div>
-          </div>
+          <h1 class="font-mono text-2xl font-bold text-primary">Billing &amp; Invoices</h1>
+          <p class="mt-4 font-mono text-sm text-secondary">
+            You are not part of an organization yet.
+          </p>
         </div>
+      }
+    >
+      <BillingPage api={apiClient} orgId={orgId()} {...loaderProp()} />
+    </Show>
+  );
+}
+
+export default function BillingRoute() {
+  return (
+    <>
+      <Title>Billing &amp; Invoices - Agent Harbor</Title>
+      <PlatformOnly feature="billing" featureLabel="Billing & Invoices">
+        <BillingContent />
       </PlatformOnly>
     </>
   );

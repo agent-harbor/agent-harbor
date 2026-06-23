@@ -683,16 +683,43 @@ export declare class ApiClient {
     /**
      * Lists invoices for an organization.
      *
+     * The billing surface (M8) is part of the web dashboard and is reached over
+     * the cookie-session + CSRF transport (`requestWithCookies`) — exactly like
+     * the M7 subscription flows — so browser JS never holds a long-lived bearer
+     * token for billing reads.
+     *
      * @param orgId - Organization ID
-     * @param params - Optional pagination parameters
+     * @param params - Optional pagination + date-range filter. `startDate`/`endDate`
+     *   are ISO 8601 instants; the server filters invoices whose creation falls in
+     *   `[startDate, endDate]` (inclusive). All fields are optional.
      * @returns Array of invoices
      */
     listInvoices(orgId: string, params?: {
         limit?: number;
         offset?: number;
+        startDate?: string;
+        endDate?: string;
     }): Promise<Invoice[]>;
     /**
+     * Builds the absolute URL the browser uses to download a single invoice PDF.
+     *
+     * The PDF itself is streamed by the billing service over the same
+     * cookie-session origin, so the anchor the UI renders simply points the
+     * browser at this same-origin endpoint (the ambient `__Host-` session cookie
+     * rides along on the navigation). Prefer the Stripe-hosted `pdfUrl` from the
+     * {@link Invoice} when present; this fallback covers invoices whose hosted PDF
+     * link is not (yet) populated.
+     *
+     * @param orgId - Organization ID
+     * @param invoiceId - Invoice ID
+     * @returns Absolute URL to the invoice PDF
+     */
+    getInvoicePdfUrl(orgId: string, invoiceId: string): string;
+    /**
      * Gets the billing period summary for an organization.
+     *
+     * Like {@link listInvoices}, this read goes over the cookie-session + CSRF
+     * transport so the dashboard never relies on a bearer token for billing data.
      *
      * @param orgId - Organization ID
      * @returns Current billing period summary with estimated charges

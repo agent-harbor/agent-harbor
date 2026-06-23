@@ -207,6 +207,12 @@ export default defineConfig({
         // CSRF-checked in-test ah-billing doubles + a Stripe.js double installed
         // at the `~/lib/stripe` boundary via `page.addInitScript`.
         '**/subscription-management.spec.ts',
+        // M8: Billing & Invoices UI (view invoice history with date filter,
+        // download invoice PDF, current-period cost summary matching seats +
+        // executor hours), driven against the real SSR /portal/billing route
+        // with stateful CSRF-checked in-test ah-billing doubles installed via
+        // `page.route` (including an application/pdf invoice-PDF endpoint).
+        '**/billing-invoices.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component
