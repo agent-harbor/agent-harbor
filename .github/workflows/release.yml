@@ -1814,7 +1814,9 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          ./scripts/upload-linux-portable-cloudflare.sh \
+          # Run via the dev shell so rclone (used by the script) is on PATH.
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-linux-portable-cloudflare.sh \
             --version "${GITHUB_REF_NAME#v}" \
             --artifact-dir dist
 
