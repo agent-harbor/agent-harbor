@@ -67,6 +67,11 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/usage',
         replacement: resolve(platformSubmoduleSrc, 'usage/index.ts'),
       },
+      // Commercial Managed Executors page (M11) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/executors',
+        replacement: resolve(platformSubmoduleSrc, 'executors/index.ts'),
+      },
       ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
         find: `@agent-harbor/platform-contract/viewmodel/${name}`,
         replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),

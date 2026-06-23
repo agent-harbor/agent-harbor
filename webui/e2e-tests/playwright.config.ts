@@ -219,6 +219,12 @@ export default defineConfig({
         // CSRF-checked in-test platform usage doubles installed via `page.route`
         // (including a text/csv usage-export endpoint).
         '**/usage-dashboard.spec.ts',
+        // M11: Managed Executor UI (provision via modal → executor appears,
+        // stop/start flip status, running cost = uptime × per-second rate),
+        // driven against the real SSR /portal/executors route with stateful
+        // CSRF-checked in-test managed-executor doubles installed via `page.route`
+        // (machine-class catalog + executor CRUD/start/stop/terminate).
+        '**/executor-rental.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

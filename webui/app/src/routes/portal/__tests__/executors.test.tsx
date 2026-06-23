@@ -2,152 +2,246 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * M11: Managed Executors UI Tests
+ * M11: Managed Executors Page (route shell) tests.
  *
- * Tests that the executors route component renders the Active Executors and
- * History tabs, the provision button, and executor table with correct headers.
+ * Exercises the thin route shell + the real `ExecutorsPage` rendered through the
+ * `@agent-harbor/platform-contract/executors` seam (aliased to the platform
+ * submodule in vitest.config.ts). The shell resolves the org id from the platform
+ * context and injects the `apiClient`; here both are mocked so the test drives the
+ * genuine load → render → action flow without a backend, mirroring the M8 billing
+ * route test.
  */
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { render, screen, cleanup, waitFor, fireEvent } from '@solidjs/testing-library';
+import type { MachineClass, ManagedExecutor } from '@agent-harbor/rest-client';
 
-// Mock @solidjs/meta
 vi.mock('@solidjs/meta', () => ({
   Title: ({ children }: any) => <title>{children}</title>,
 }));
 
-// Mock api client
-vi.mock('~/lib/api', () => ({
-  apiClient: {
-    listMachineClasses: vi.fn(),
-    listExecutors: vi.fn(),
-    provisionExecutor: vi.fn(),
-    stopExecutor: vi.fn(),
-    startExecutor: vi.fn(),
-    terminateExecutor: vi.fn(),
-  },
-}));
-
-// Mock PlatformOnly to always show children
+// PlatformOnly always shows children (the `managedExecutors` capability is on).
 vi.mock('~/components/platform/PlatformOnly', () => ({
   PlatformOnly: ({ children }: any) => <>{children}</>,
 }));
 
+// The shell reads orgId from usePlatform().
+vi.mock('~/contexts/PlatformContext', () => ({
+  usePlatform: () => ({
+    user: () => ({ id: 'u-1', email: 'admin@example.com', orgId: 'org-1', orgRole: 'admin' }),
+    capabilities: () => ({ mode: 'hosted', managedExecutors: true }),
+  }),
+}));
+
+const listMachineClasses = vi.fn();
+const listExecutors = vi.fn();
+const provisionExecutor = vi.fn();
+const stopExecutor = vi.fn();
+const startExecutor = vi.fn();
+const terminateExecutor = vi.fn();
+
+vi.mock('~/lib/api', () => ({
+  apiClient: {
+    listMachineClasses: (...a: unknown[]) => listMachineClasses(...a),
+    listExecutors: (...a: unknown[]) => listExecutors(...a),
+    provisionExecutor: (...a: unknown[]) => provisionExecutor(...a),
+    stopExecutor: (...a: unknown[]) => stopExecutor(...a),
+    startExecutor: (...a: unknown[]) => startExecutor(...a),
+    terminateExecutor: (...a: unknown[]) => terminateExecutor(...a),
+  },
+}));
+
 import ExecutorsRoute from '../executors';
 
-describe('M11: Managed Executors UI', () => {
+const MACHINE_CLASSES: MachineClass[] = [
+  {
+    id: 'standard',
+    name: 'Standard',
+    vcpus: 4,
+    ramGb: 16,
+    storageGb: 100,
+    storageType: 'SSD',
+    perSecondRateMicros: 139,
+    availableCpuArch: ['x86_64', 'arm64'],
+    availableOs: ['linux', 'windows'],
+    availableRegions: ['us-east', 'eu-west'],
+  },
+];
+
+// 1 hour ago → 3600 s of uptime for the running executor.
+const provisionedAt = new Date(Date.now() - 3600 * 1000).toISOString();
+
+const EXECUTORS: ManagedExecutor[] = [
+  {
+    id: 'exec-running',
+    orgId: 'org-1',
+    machineClass: 'standard',
+    os: 'linux',
+    cpuArch: 'x86_64',
+    region: 'us-east',
+    name: 'ci-runner',
+    status: 'running',
+    perSecondRateMicros: 139,
+    createdAt: provisionedAt,
+    provisionedAt,
+    terminatedAt: null,
+  },
+  {
+    id: 'exec-stopped',
+    orgId: 'org-1',
+    machineClass: 'standard',
+    os: 'windows',
+    cpuArch: 'x86_64',
+    region: 'eu-west',
+    name: 'staging',
+    status: 'stopped',
+    perSecondRateMicros: 139,
+    createdAt: provisionedAt,
+    provisionedAt,
+    terminatedAt: null,
+  },
+  {
+    id: 'exec-terminated',
+    orgId: 'org-1',
+    machineClass: 'standard',
+    os: 'linux',
+    cpuArch: 'x86_64',
+    region: 'us-east',
+    name: 'old-box',
+    status: 'terminated',
+    perSecondRateMicros: 139,
+    createdAt: provisionedAt,
+    provisionedAt,
+    terminatedAt: new Date().toISOString(),
+  },
+];
+
+describe('M11: Managed Executors route shell', () => {
+  beforeEach(() => {
+    listMachineClasses.mockResolvedValue(MACHINE_CLASSES);
+    listExecutors.mockResolvedValue(EXECUTORS);
+  });
+
   afterEach(() => {
     cleanup();
+    vi.clearAllMocks();
   });
 
-  // ===========================================================================
-  // Tab rendering
-  // ===========================================================================
-  describe('Tab rendering', () => {
-    it('renders Active Executors tab', () => {
-      render(() => <ExecutorsRoute />);
-      expect(screen.getByText('Active Executors')).toBeTruthy();
-    });
+  it('loads executors + catalog for the resolved org and renders the active tab', async () => {
+    render(() => <ExecutorsRoute />);
+    await waitFor(() => expect(screen.getByTestId('tab-active')).toBeTruthy());
 
-    it('renders History tab', () => {
-      render(() => <ExecutorsRoute />);
-      expect(screen.getByText('History')).toBeTruthy();
-    });
+    expect(listExecutors).toHaveBeenCalledWith('org-1');
+    expect(listMachineClasses).toHaveBeenCalled();
 
-    it('shows active executors table by default', () => {
-      render(() => <ExecutorsRoute />);
-      const table = screen.getByTestId('active-executors-table');
-      expect(table).toBeTruthy();
-    });
-
-    it('switches to history tab on click', async () => {
-      render(() => <ExecutorsRoute />);
-      const historyTab = screen.getByText('History');
-      await fireEvent.click(historyTab);
-      const table = screen.getByTestId('history-table');
-      expect(table).toBeTruthy();
-    });
+    // Active tab shows the two non-terminated executors only.
+    const rows = screen.getAllByTestId('executor-row');
+    expect(rows.length).toBe(2);
+    expect(screen.getByText('ci-runner')).toBeTruthy();
+    expect(screen.getByText('staging')).toBeTruthy();
+    expect(screen.queryByText('old-box')).toBeNull();
   });
 
-  // ===========================================================================
-  // Provision button
-  // ===========================================================================
-  describe('Provision button', () => {
-    it('renders provision button', () => {
-      render(() => <ExecutorsRoute />);
-      expect(screen.getByTestId('provision-button')).toBeTruthy();
-      expect(screen.getByText('Provision Executor')).toBeTruthy();
-    });
+  it('renders status badges and cost = uptime × per-second rate', async () => {
+    render(() => <ExecutorsRoute />);
+    await waitFor(() => expect(screen.getByTestId('tab-active')).toBeTruthy());
+
+    const statuses = screen.getAllByTestId('executor-status').map(s => s.textContent);
+    expect(statuses).toContain('Running');
+    expect(statuses).toContain('Stopped');
+
+    // 3600 s × 139 µ$/s = 500_400 µ$ ≈ $0.50.
+    const costs = screen.getAllByTestId('executor-cost').map(c => c.textContent);
+    expect(costs[0]).toBe('$0.50');
   });
 
-  // ===========================================================================
-  // Active executors table
-  // ===========================================================================
-  describe('Active executors table', () => {
-    it('renders table headers', () => {
-      render(() => <ExecutorsRoute />);
-      const table = screen.getByTestId('active-executors-table');
-      expect(table.textContent).toContain('Name');
-      expect(table.textContent).toContain('Machine Class');
-      expect(table.textContent).toContain('OS');
-      expect(table.textContent).toContain('Region');
-      expect(table.textContent).toContain('Status');
-      expect(table.textContent).toContain('Uptime');
-      expect(table.textContent).toContain('Running Cost');
-      expect(table.textContent).toContain('Actions');
-    });
+  it('shows the History tab with terminated executors only', async () => {
+    render(() => <ExecutorsRoute />);
+    await waitFor(() => expect(screen.getByTestId('tab-history')).toBeTruthy());
 
-    it('renders executor rows from mock data', () => {
-      render(() => <ExecutorsRoute />);
-      // Active executors (non-terminated) from mock data
-      expect(screen.getByText('Dev Build Server')).toBeTruthy();
-      expect(screen.getByText('CI Runner')).toBeTruthy();
-    });
-
-    it('shows status badges', () => {
-      render(() => <ExecutorsRoute />);
-      expect(screen.getByText('Running')).toBeTruthy();
-      expect(screen.getByText('Provisioning')).toBeTruthy();
-      expect(screen.getByText('Stopped')).toBeTruthy();
-    });
-
-    it('shows action buttons based on status', () => {
-      render(() => <ExecutorsRoute />);
-      // Running executor has Stop and Terminate
-      const stopButtons = screen.getAllByText('Stop');
-      expect(stopButtons.length).toBeGreaterThan(0);
-
-      // Stopped executor has Start and Terminate
-      const startButtons = screen.getAllByText('Start');
-      expect(startButtons.length).toBeGreaterThan(0);
-
-      const terminateButtons = screen.getAllByText('Terminate');
-      expect(terminateButtons.length).toBeGreaterThan(0);
-    });
+    await fireEvent.click(screen.getByTestId('tab-history'));
+    const rows = screen.getAllByTestId('executor-row');
+    expect(rows.length).toBe(1);
+    expect(screen.getByText('old-box')).toBeTruthy();
   });
 
-  // ===========================================================================
-  // History table
-  // ===========================================================================
-  describe('History table', () => {
-    it('renders history table headers', async () => {
-      render(() => <ExecutorsRoute />);
-      const historyTab = screen.getByText('History');
-      await fireEvent.click(historyTab);
+  it('exposes start/stop/terminate actions per status', async () => {
+    render(() => <ExecutorsRoute />);
+    await waitFor(() => expect(screen.getByTestId('tab-active')).toBeTruthy());
 
-      const table = screen.getByTestId('history-table');
-      expect(table.textContent).toContain('Name');
-      expect(table.textContent).toContain('Machine Class');
-      expect(table.textContent).toContain('Total Runtime');
-      expect(table.textContent).toContain('Total Cost');
-    });
+    // Running executor exposes Stop; stopped executor exposes Start; both
+    // expose Terminate.
+    expect(screen.getAllByTestId('executor-stop-button').length).toBe(1);
+    expect(screen.getAllByTestId('executor-start-button').length).toBe(1);
+    expect(screen.getAllByTestId('executor-terminate-button').length).toBe(2);
+  });
 
-    it('shows terminated executors in history', async () => {
-      render(() => <ExecutorsRoute />);
-      const historyTab = screen.getByText('History');
-      await fireEvent.click(historyTab);
+  it('calls stopExecutor and re-lists when Stop is clicked', async () => {
+    stopExecutor.mockResolvedValue(undefined);
+    render(() => <ExecutorsRoute />);
+    await waitFor(() => expect(screen.getByTestId('tab-active')).toBeTruthy());
 
-      expect(screen.getByText('Test Runner')).toBeTruthy();
-    });
+    await fireEvent.click(screen.getByTestId('executor-stop-button'));
+    await waitFor(() => expect(stopExecutor).toHaveBeenCalledWith('org-1', 'exec-running'));
+    // The action triggers a refresh re-list.
+    await waitFor(() => expect(listExecutors).toHaveBeenCalledTimes(2));
+  });
+
+  it('opens the provision modal and submits a provision request', async () => {
+    provisionExecutor.mockResolvedValue({
+      id: 'exec-new',
+      orgId: 'org-1',
+      machineClass: 'standard',
+      os: 'linux',
+      cpuArch: 'x86_64',
+      region: 'us-east',
+      name: 'fresh',
+      status: 'running',
+      perSecondRateMicros: 139,
+      createdAt: new Date().toISOString(),
+      provisionedAt: new Date().toISOString(),
+      terminatedAt: null,
+    } satisfies ManagedExecutor);
+
+    render(() => <ExecutorsRoute />);
+    // Wait for the catalog to load so the modal's class options are populated.
+    await waitFor(() => expect(screen.getByTestId('tab-active')).toBeTruthy());
+
+    await fireEvent.click(screen.getByTestId('provision-button'));
+    expect(screen.getByTestId('provision-modal')).toBeTruthy();
+
+    const mcSelect = screen.getByTestId('provision-machine-class') as HTMLSelectElement;
+    await waitFor(() => expect(mcSelect.options.length).toBeGreaterThan(1));
+    await fireEvent.change(mcSelect, { target: { value: 'standard' } });
+    // Selecting the class enables the OS/region selects (driven by its catalog).
+    const osSelect = screen.getByTestId('provision-os') as HTMLSelectElement;
+    await waitFor(() => expect(osSelect.disabled).toBe(false));
+    await fireEvent.change(osSelect, { target: { value: 'linux' } });
+    const regionSelect = screen.getByTestId('provision-region') as HTMLSelectElement;
+    await fireEvent.change(regionSelect, { target: { value: 'us-east' } });
+    // Ensure the controlled signals reflect the selections before submitting.
+    await waitFor(() => expect(osSelect.value).toBe('linux'));
+    await waitFor(() => expect(regionSelect.value).toBe('us-east'));
+
+    await fireEvent.click(screen.getByTestId('provision-submit'));
+
+    await waitFor(() =>
+      expect(provisionExecutor).toHaveBeenCalledWith('org-1', {
+        machineClass: 'standard',
+        os: 'linux',
+        region: 'us-east',
+      }),
+    );
+  });
+
+  it('blocks submit and shows validation errors when fields are empty', async () => {
+    render(() => <ExecutorsRoute />);
+    await waitFor(() => expect(screen.getByTestId('provision-button')).toBeTruthy());
+
+    await fireEvent.click(screen.getByTestId('provision-button'));
+    await fireEvent.click(screen.getByTestId('provision-submit'));
+
+    expect(screen.getByTestId('error-machineClass')).toBeTruthy();
+    expect(provisionExecutor).not.toHaveBeenCalled();
   });
 });

@@ -1589,13 +1589,19 @@ export class ApiClient {
     // ===========================================================================
     // Managed Executor Operations (M11)
     // ===========================================================================
+    //
+    // The M11 Managed Executor UI runs in the authenticated browser session, so
+    // every call uses the cookie-session + CSRF transport (`requestWithCookies`)
+    // — the `__Host-` session cookie carries identity and the mutating verbs
+    // attach the `X-CSRF-Token` mirror — exactly like the M7/M8/M9 dashboards.
+    // Browser JS never holds a bearer token for these reads or actions.
     /**
      * Lists available machine classes for provisioning executors.
      *
      * @returns Array of machine classes
      */
     async listMachineClasses() {
-        return this.request('/machine-classes');
+        return this.requestWithCookies('/catalog/machine-classes');
     }
     /**
      * Lists managed executors for an organization.
@@ -1604,7 +1610,7 @@ export class ApiClient {
      * @returns Array of managed executors
      */
     async listExecutors(orgId) {
-        return this.request(`/orgs/${orgId}/executors`);
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/executors`);
     }
     /**
      * Provisions a new managed executor.
@@ -1614,7 +1620,7 @@ export class ApiClient {
      * @returns Created managed executor
      */
     async provisionExecutor(orgId, data) {
-        return this.request(`/orgs/${orgId}/executors`, {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/executors`, {
             method: 'POST',
             body: JSON.stringify(data),
         });
@@ -1626,9 +1632,7 @@ export class ApiClient {
      * @param executorId - Executor ID
      */
     async stopExecutor(orgId, executorId) {
-        await this.request(`/orgs/${orgId}/executors/${executorId}/stop`, {
-            method: 'POST',
-        });
+        await this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/executors/${encodeURIComponent(executorId)}/stop`, { method: 'POST' });
     }
     /**
      * Starts a stopped managed executor.
@@ -1637,9 +1641,7 @@ export class ApiClient {
      * @param executorId - Executor ID
      */
     async startExecutor(orgId, executorId) {
-        await this.request(`/orgs/${orgId}/executors/${executorId}/start`, {
-            method: 'POST',
-        });
+        await this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/executors/${encodeURIComponent(executorId)}/start`, { method: 'POST' });
     }
     /**
      * Terminates a managed executor permanently.
@@ -1648,9 +1650,7 @@ export class ApiClient {
      * @param executorId - Executor ID
      */
     async terminateExecutor(orgId, executorId) {
-        await this.request(`/orgs/${orgId}/executors/${executorId}/terminate`, {
-            method: 'POST',
-        });
+        await this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/executors/${encodeURIComponent(executorId)}`, { method: 'DELETE' });
     }
     // ===========================================================================
     // Executor Operations (origin/main)

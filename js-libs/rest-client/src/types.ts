@@ -2060,6 +2060,11 @@ export interface UsageExportParams {
 
 /**
  * A machine class available for provisioning managed executors.
+ *
+ * Mirrors the platform catalog at `GET /api/v1/catalog/machine-classes`
+ * (`executor_catalog::MachineClass`). Pricing is stored as whole micro-USD
+ * per second (`perSecondRateMicros`) — the canonical accrual unit — so the
+ * UI never round-trips through a lossy hourly rate.
  */
 export interface MachineClass {
   /** Unique machine class identifier */
@@ -2074,8 +2079,10 @@ export interface MachineClass {
   storageGb: number;
   /** Storage type (e.g., 'SSD', 'NVMe') */
   storageType: string;
-  /** Hourly rate in cents */
-  hourlyRateCents: number;
+  /** Price in micro-USD per second (1 cent = 10,000 micro-USD) */
+  perSecondRateMicros: number;
+  /** CPU architectures this class is offered on (first entry is the default) */
+  availableCpuArch: string[];
   /** Available operating systems */
   availableOs: string[];
   /** Available deployment regions */
@@ -2084,32 +2091,42 @@ export interface MachineClass {
 
 /**
  * A managed executor instance.
+ *
+ * Mirrors `executor_handlers::ExecutorResponse`. The per-second micro-USD
+ * rate is snapshotted onto the row at provision time, so cost over a window
+ * is `uptimeSeconds * perSecondRateMicros`.
  */
 export interface ManagedExecutor {
   /** Unique executor identifier */
   id: string;
+  /** Organization that owns this executor */
+  orgId: string;
   /** Machine class ID */
   machineClass: string;
   /** Operating system */
   os: string;
+  /** CPU architecture */
+  cpuArch: string;
   /** Deployment region */
   region: string;
   /** Optional display name */
   name: string | null;
   /** Current executor status */
   status: 'provisioning' | 'running' | 'stopped' | 'terminated';
-  /** ISO 8601 timestamp when the executor was provisioned */
+  /** Price in micro-USD per second snapshotted at provision time */
+  perSecondRateMicros: number;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+  /** ISO 8601 timestamp when the executor was provisioned (running) */
   provisionedAt: string | null;
   /** ISO 8601 timestamp when the executor was terminated */
   terminatedAt: string | null;
-  /** Hourly rate in cents */
-  hourlyRateCents: number;
-  /** ISO 8601 creation timestamp */
-  createdAt: string;
 }
 
 /**
  * Request body for provisioning a new managed executor.
+ *
+ * Mirrors `executor_handlers::ProvisionExecutorRequest`.
  */
 export interface ProvisionExecutorRequest {
   /** Machine class ID */
@@ -2120,6 +2137,8 @@ export interface ProvisionExecutorRequest {
   region: string;
   /** Optional display name */
   name?: string;
+  /** Optional CPU architecture (defaults to the class's default arch) */
+  cpuArch?: string;
 }
 
 // =============================================================================
