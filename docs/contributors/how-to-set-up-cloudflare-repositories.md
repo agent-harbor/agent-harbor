@@ -94,6 +94,19 @@ Repeat with:
 
 - **Bucket name:** `arch-agent-harbor`
 
+### Create the Downloads Bucket (portable tarballs)
+
+Repeat with:
+
+- **Bucket name:** `downloads-agent-harbor`
+
+> This bucket hosts the **portable Linux tarballs** uploaded by
+> `release.yml`'s "Upload Linux portable tarballs to Cloudflare R2" step
+> (`scripts/upload-linux-portable-cloudflare.sh`, served at
+> `downloads.agent-harbor.com/linux/...`). It is **not** a package repository, but
+> the release pipeline expects it to exist and be writable by the R2 token below —
+> omitting it makes that step fail with `S3 403 Forbidden`.
+
 ## Step 2 — Enable Public Access
 
 For each bucket, enable public access so users can download packages without
@@ -113,6 +126,10 @@ Repeat for the `yum-agent-harbor` bucket.
 ### Configure apk-agent-harbor and arch-agent-harbor Buckets
 
 Repeat for the `apk-agent-harbor` and `arch-agent-harbor` buckets.
+
+### Configure downloads-agent-harbor Bucket
+
+Repeat for the `downloads-agent-harbor` bucket (portable tarballs are public downloads).
 
 > **Note:** Public access means anyone can read files, but only authenticated
 > API calls can write. This is the correct configuration for package repositories.
@@ -147,15 +164,20 @@ Repeat for `apk.agent-harbor.com` on the `apk-agent-harbor` bucket.
 
 Repeat for `arch.agent-harbor.com` on the `arch-agent-harbor` bucket.
 
+### Add Domain to Downloads Bucket
+
+Repeat for `downloads.agent-harbor.com` on the `downloads-agent-harbor` bucket.
+
 ### Manual DNS Configuration
 
 If not using Cloudflare DNS, add these CNAME records:
 
 ```
-apt.agent-harbor.com   CNAME  pub-<account-id>.r2.dev
-yum.agent-harbor.com   CNAME  pub-<account-id>.r2.dev
-apk.agent-harbor.com   CNAME  pub-<account-id>.r2.dev
-arch.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
+apt.agent-harbor.com        CNAME  pub-<account-id>.r2.dev
+yum.agent-harbor.com        CNAME  pub-<account-id>.r2.dev
+apk.agent-harbor.com        CNAME  pub-<account-id>.r2.dev
+arch.agent-harbor.com       CNAME  pub-<account-id>.r2.dev
+downloads.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
 ```
 
 The exact R2 public hostname is shown in the bucket settings under **Public URL**.
@@ -172,7 +194,7 @@ The CI/CD pipeline needs API credentials to upload files to R2.
 4. Configure the token:
    - **Token name:** `agent-harbor-release-pipeline`
    - **Permissions:** Object Read & Write
-   - **Specify bucket(s):** Select all four: `apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`, and `arch-agent-harbor`
+   - **Specify bucket(s):** Select all five: `apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`, `arch-agent-harbor`, and `downloads-agent-harbor` (the last one is required for the portable-tarball upload step; omitting it causes `S3 403 Forbidden`)
    - **TTL:** No expiration (or set a reminder to rotate)
 5. Click **Create API Token**
 6. **Copy both credentials immediately** (shown only once):
@@ -231,6 +253,10 @@ curl -I https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
 
 # Test Arch Linux repository
 curl -I https://arch.agent-harbor.com/gpg-key.asc
+# Should return: HTTP/2 200
+
+# Test portable-tarball downloads (after a release has run)
+curl -I https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz
 # Should return: HTTP/2 200
 ```
 
