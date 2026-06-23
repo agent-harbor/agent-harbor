@@ -2196,6 +2196,7 @@ name = "ah-platform-api"
 version = "0.0.1"
 dependencies = [
  "ah-auth",
+ "ah-local-db",
  "ah-vault-sync",
  "async-trait",
  "axum 0.7.9",
