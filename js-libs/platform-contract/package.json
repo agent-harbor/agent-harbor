@@ -15,6 +15,7 @@
     "./billing": "./src/billing/index.tsx",
     "./usage": "./src/usage/index.tsx",
     "./executors": "./src/executors/index.tsx",
+    "./settings": "./src/settings/index.tsx",
     "./admin": "./src/admin/index.tsx",
     "./viewmodel/auth-vm": "./src/viewmodel/auth-vm.ts",
     "./viewmodel/team-vm": "./src/viewmodel/team-vm.ts",

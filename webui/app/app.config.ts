@@ -116,6 +116,13 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/executors',
         replacement: resolve(platformSubmoduleSrc, 'executors/index.ts'),
       },
+      // Commercial Organization Settings page (M13). The settings route shell
+      // imports `@agent-harbor/platform-contract/settings` and injects apiClient
+      // + the resolved org id; the deletion saga + danger zone live here.
+      {
+        find: '@agent-harbor/platform-contract/settings',
+        replacement: resolve(platformSubmoduleSrc, 'settings/index.ts'),
+      },
       // Commercial Admin pages (M12). The thin `/admin/*` route shells import
       // `@agent-harbor/platform-contract/admin` and inject the admin apiClient
       // slice + the resolved org id. In production these pages also back the

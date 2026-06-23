@@ -225,6 +225,13 @@ export default defineConfig({
         // CSRF-checked in-test managed-executor doubles installed via `page.route`
         // (machine-class catalog + executor CRUD/start/stop/terminate).
         '**/executor-rental.spec.ts',
+        // M13: Organization Settings UI (update name + default settings; delete
+        // organization via type-to-confirm that starts a deletion SAGA/JOB and
+        // shows the cutover/retained/failures/completion status — NOT an instant
+        // delete), driven against the real SSR /portal/settings route with
+        // stateful CSRF-checked in-test org-settings + deletion-job doubles
+        // installed via `page.route`.
+        '**/org-settings.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

@@ -158,6 +158,8 @@ export type {
   OrgSettings,
   UpdateOrgRequest,
   DeleteOrgConfirmation,
+  OrgDeletionJob,
+  OrgDeletionFailure,
   // Team management types (M5)
   OrgRole,
   OrgMember,

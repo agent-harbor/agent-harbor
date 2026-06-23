@@ -1912,6 +1912,10 @@ export interface OrgSettings {
     plan: string;
     /** ISO 8601 creation timestamp */
     createdAt: string;
+    /** Logo URL (from settings.logoUrl), absent when unset */
+    logoUrl?: string;
+    /** Org-wide default settings (from settings.defaults), absent when unset */
+    defaults?: Record<string, unknown>;
 }
 /**
  * Request body for updating organization settings.
@@ -1919,6 +1923,10 @@ export interface OrgSettings {
 export interface UpdateOrgRequest {
     /** New organization name (optional) */
     name?: string;
+    /** New logo URL (optional); an empty string clears it */
+    logoUrl?: string;
+    /** Org-wide default settings to merge (optional) */
+    defaults?: Record<string, unknown>;
 }
 /**
  * Confirmation payload for deleting an organization.
@@ -1927,6 +1935,52 @@ export interface UpdateOrgRequest {
 export interface DeleteOrgConfirmation {
     /** Must match the organization slug exactly */
     confirmSlug: string;
+}
+/**
+ * A recorded operator-action failure during the org-deletion saga. Surfaced so
+ * an operator knows what needs manual follow-up; never blocks the cutover/purge.
+ */
+export interface OrgDeletionFailure {
+    /** The saga step that recorded the failure (e.g. "closing_billing") */
+    step: string;
+    /** Human-readable description of what could not be completed */
+    message: string;
+}
+/**
+ * Status of an org-deletion saga JOB, returned by DELETE /api/v1/orgs/:org_id
+ * (HTTP 202) and GET /api/v1/orgs/:org_id/deletion/:job_id.
+ *
+ * Deleting an org is NOT an instant delete: it starts a durable saga that drains
+ * sessions, confirms managed-executor termination, closes billing, retains
+ * compliance evidence, and only then purges the tenant data. This status reports
+ * the saga's progress so the UI can show the irreversible cutover point, the
+ * retained categories, any operator-action failures, and final completion —
+ * never "rows disappeared".
+ */
+export interface OrgDeletionJob {
+    /** Unique deletion-job identifier */
+    id: string;
+    /** The organization being deleted */
+    orgId: string;
+    /** The organization slug (echoed for display) */
+    orgSlug: string;
+    /**
+     * Saga state: queued | draining_sessions | terminating_executors |
+     * closing_billing | retaining_evidence | purging | completed.
+     */
+    state: string;
+    /** True once the irreversible cutover (billing closed) has been crossed */
+    pastCutover: boolean;
+    /** ISO 8601 timestamp of the irreversible cutover, or null/absent until crossed */
+    cutoverAt?: string | null;
+    /** Evidence categories retained past purge (audit/usage/billing records) */
+    retainedCategories: string[];
+    /** Operator-action failures requiring manual follow-up (may be empty) */
+    failures: OrgDeletionFailure[];
+    /** True once the saga reached completion */
+    completed: boolean;
+    /** ISO 8601 completion timestamp, or null/absent until completed */
+    completedAt?: string | null;
 }
 /**
  * Admin view of a customer organization.

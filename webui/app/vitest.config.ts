@@ -72,6 +72,11 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/executors',
         replacement: resolve(platformSubmoduleSrc, 'executors/index.ts'),
       },
+      // Commercial Organization Settings page (M13) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/settings',
+        replacement: resolve(platformSubmoduleSrc, 'settings/index.ts'),
+      },
       // Commercial Admin pages (M12).
       {
         find: '@agent-harbor/platform-contract/admin',

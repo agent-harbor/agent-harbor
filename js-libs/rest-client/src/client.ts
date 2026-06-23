@@ -108,6 +108,7 @@ import type {
   ManagedExecutor,
   ManagerVoiceDescriptorsResponse,
   MilestoneProgressResponse,
+  OrgDeletionJob,
   OrgMember,
   OrgResponse,
   OrgSettings,
@@ -1563,36 +1564,54 @@ export class ApiClient {
    * @returns Organization settings
    */
   async getOrgSettings(orgId: string): Promise<OrgSettings> {
-    return this.request(`/orgs/${orgId}`);
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}`);
   }
 
   /**
-   * Updates organization settings.
+   * Updates organization settings (name, logo, and org-wide defaults).
+   *
+   * Runs in the authenticated browser session, so it uses the cookie-session +
+   * CSRF transport (`requestWithCookies`) — exactly like the M5 team flows.
    *
    * @param orgId - Organization ID
    * @param data - Fields to update
    * @returns Updated organization settings
    */
   async updateOrgSettings(orgId: string, data: UpdateOrgRequest): Promise<OrgSettings> {
-    return this.request(`/orgs/${orgId}`, {
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   /**
-   * Deletes an organization.
-   *
-   * The caller must provide the org slug as confirmation.
+   * Starts the organization-deletion saga (a durable JOB — NOT an instant
+   * delete). The caller must provide the org slug as type-to-confirm. Returns
+   * the deletion job's status (HTTP 202): the saga drains sessions, confirms
+   * managed-executor termination, closes billing, retains evidence, then purges.
    *
    * @param orgId - Organization ID
    * @param confirmation - Deletion confirmation with slug
+   * @returns The deletion job status
    */
-  async deleteOrg(orgId: string, confirmation: DeleteOrgConfirmation): Promise<void> {
-    await this.request(`/orgs/${orgId}`, {
+  async deleteOrg(orgId: string, confirmation: DeleteOrgConfirmation): Promise<OrgDeletionJob> {
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}`, {
       method: 'DELETE',
       body: JSON.stringify(confirmation),
     });
+  }
+
+  /**
+   * Reads the status of an in-flight or completed org-deletion saga job.
+   *
+   * @param orgId - Organization ID
+   * @param jobId - Deletion job ID returned by {@link deleteOrg}
+   * @returns The current deletion job status
+   */
+  async getOrgDeletionStatus(orgId: string, jobId: string): Promise<OrgDeletionJob> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/deletion/${encodeURIComponent(jobId)}`,
+    );
   }
 
   // ===========================================================================
