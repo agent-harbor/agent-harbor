@@ -27,9 +27,7 @@ use ah_cli::agent::session_isolation::{
     DEFAULT_EGRESS_POLICY, IsolationBoundary, SessionIsolationConfig, TenantTrust,
 };
 use ah_cloud_bootstrap::BootstrapPayload;
-use ah_cloud_vm::{
-    CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, TaggedResource,
-};
+use ah_cloud_vm::{CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, TaggedResource};
 use ah_local_db::{
     AnyPool, AuditEventFilter, AuditEventStore, AuditEventType, Database, LeaseStore,
     ServerNodeStore, TenantContext,
@@ -148,7 +146,12 @@ impl CloudOrchestrator for SharedMockCloud {
         _idempotency_token: &str,
     ) -> Result<VmId, VmError> {
         let mut next = self.next_id.lock().unwrap();
-        let vm_id = format!("{}-vm-{}-{}", self.cloud_id, opts.name.unwrap_or("unnamed"), *next);
+        let vm_id = format!(
+            "{}-vm-{}-{}",
+            self.cloud_id,
+            opts.name.unwrap_or("unnamed"),
+            *next
+        );
         *next += 1;
         drop(next);
         self.vms.lock().unwrap().insert(vm_id.clone(), tags.clone());
@@ -245,7 +248,10 @@ async fn launch_and_drain(
 ) -> String {
     launcher.launch_via_outbox(s).await.expect("enqueue create op");
     let mut orchs: BTreeMap<String, Arc<dyn CloudOrchestrator>> = BTreeMap::new();
-    orchs.insert(cloud.cloud_id().to_string(), cloud.clone() as Arc<dyn CloudOrchestrator>);
+    orchs.insert(
+        cloud.cloud_id().to_string(),
+        cloud.clone() as Arc<dyn CloudOrchestrator>,
+    );
     operations_worker::drain_once(pool, &orchs, "node-a", "deploy-test").await;
     let lease_id = format!("lease-{}", s.bootstrap_jti);
     let lease = LeaseStore::new(pool).get(&lease_id).await.unwrap().expect("lease row");
@@ -312,16 +318,28 @@ async fn default_untrusted_tenants_get_per_session_microvm() {
         tags_b.get(AH_ISOLATION_BOUNDARY_TAG).map(String::as_str),
         Some(IsolationBoundary::PerSessionFreshBoundary.as_str())
     );
-    assert_eq!(tags_a.get(AH_TENANT_TAG).map(String::as_str), Some("tenant-a"));
-    assert_eq!(tags_b.get(AH_TENANT_TAG).map(String::as_str), Some("tenant-b"));
+    assert_eq!(
+        tags_a.get(AH_TENANT_TAG).map(String::as_str),
+        Some("tenant-a")
+    );
+    assert_eq!(
+        tags_b.get(AH_TENANT_TAG).map(String::as_str),
+        Some("tenant-b")
+    );
     assert_ne!(
         tags_a.get(AH_TENANT_TAG),
         tags_b.get(AH_TENANT_TAG),
         "the two boundaries must be labelled with DIFFERENT tenants"
     );
     // Always-on encryption + egress policy.
-    assert_eq!(tags_a.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str), Some("on"));
-    assert_eq!(tags_b.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str), Some("on"));
+    assert_eq!(
+        tags_a.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str),
+        Some("on")
+    );
+    assert_eq!(
+        tags_b.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str),
+        Some("on")
+    );
     assert_eq!(
         tags_a.get(AH_EGRESS_POLICY_TAG).map(String::as_str),
         Some(DEFAULT_EGRESS_POLICY)
@@ -329,7 +347,10 @@ async fn default_untrusted_tenants_get_per_session_microvm() {
 
     // And NO co-tenancy warning was emitted (the default never warns).
     let warned = count_audit(&pool, "co_tenancy_warning").await;
-    assert_eq!(warned, 0, "the DEFAULT posture must not emit a co-tenancy warning");
+    assert_eq!(
+        warned, 0,
+        "the DEFAULT posture must not emit a co-tenancy warning"
+    );
 }
 
 /// M10: enabling cross-tenant bare-executor sharing requires the explicit
@@ -351,9 +372,13 @@ async fn relaxed_sharing_requires_explicit_optin_and_warns() {
         SessionIsolationConfig::default(),
         TenantTrust::MutuallyUntrusted,
     );
-    let vm_default =
-        launch_and_drain(&default_launcher, &cloud, &pool, &spec("aws-ec2", "jti-d", "sess-d"))
-            .await;
+    let vm_default = launch_and_drain(
+        &default_launcher,
+        &cloud,
+        &pool,
+        &spec("aws-ec2", "jti-d", "sess-d"),
+    )
+    .await;
     let default_tags = cloud.tags_for(&vm_default).unwrap();
     assert_eq!(
         default_tags.get(AH_ISOLATION_BOUNDARY_TAG).map(String::as_str),
@@ -381,9 +406,13 @@ async fn relaxed_sharing_requires_explicit_optin_and_warns() {
         relaxed_cfg,
         TenantTrust::MutuallyUntrusted,
     );
-    let vm_relaxed =
-        launch_and_drain(&relaxed_launcher, &cloud, &pool, &spec("aws-ec2", "jti-r", "sess-r"))
-            .await;
+    let vm_relaxed = launch_and_drain(
+        &relaxed_launcher,
+        &cloud,
+        &pool,
+        &spec("aws-ec2", "jti-r", "sess-r"),
+    )
+    .await;
     let relaxed_tags = cloud.tags_for(&vm_relaxed).unwrap();
     assert_eq!(
         relaxed_tags.get(AH_ISOLATION_BOUNDARY_TAG).map(String::as_str),
@@ -394,7 +423,11 @@ async fn relaxed_sharing_requires_explicit_optin_and_warns() {
     // The documented co-tenancy warning is now in the durable audit log, with
     // the documented reason text.
     let events = audit_events(&pool, "co_tenancy_warning").await;
-    assert_eq!(events.len(), 1, "exactly one co-tenancy warning was emitted (only on opt-in)");
+    assert_eq!(
+        events.len(),
+        1,
+        "exactly one co-tenancy warning was emitted (only on opt-in)"
+    );
     let ev = &events[0];
     assert!(
         ev.reason
@@ -437,14 +470,20 @@ async fn no_tenant_state_persists_across_sessions() {
     let spec_a = spec("aws-ec2", "jti-a", "sess-a");
     let vm_a = launch_and_drain(&l_a, &cloud, &pool, &spec_a).await;
     let tags_a = cloud.tags_for(&vm_a).expect("A's VM tags");
-    assert_eq!(tags_a.get(AH_TENANT_TAG).map(String::as_str), Some("tenant-a"));
+    assert_eq!(
+        tags_a.get(AH_TENANT_TAG).map(String::as_str),
+        Some("tenant-a")
+    );
 
     // Teardown A: flips the lease goal, enqueues delete, records credential
     // teardown. Then drain so the worker actually reaps A's VM.
     let handle_a = l_a.handle_for_spec(&spec_a).await.unwrap().expect("A handle");
     l_a.teardown_via_outbox(&handle_a).await.expect("A teardown");
     let mut orchs: BTreeMap<String, Arc<dyn CloudOrchestrator>> = BTreeMap::new();
-    orchs.insert("aws-ec2".to_string(), cloud.clone() as Arc<dyn CloudOrchestrator>);
+    orchs.insert(
+        "aws-ec2".to_string(),
+        cloud.clone() as Arc<dyn CloudOrchestrator>,
+    );
     operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
 
     // A's writable boundary is GONE — there is nothing for B to inherit.
@@ -471,7 +510,10 @@ async fn no_tenant_state_persists_across_sessions() {
     let vm_b = launch_and_drain(&l_b, &cloud, &pool, &spec("aws-ec2", "jti-b", "sess-b")).await;
 
     // B's boundary is a brand-new substrate id (not A's recycled one).
-    assert_ne!(vm_b, vm_a, "B must get a FRESH boundary, not A's reaped one");
+    assert_ne!(
+        vm_b, vm_a,
+        "B must get a FRESH boundary, not A's reaped one"
+    );
 
     // B's boundary carries NONE of A's tenant state: it is labelled with B,
     // never A, and is a fresh per-session boundary.
@@ -497,10 +539,7 @@ async fn no_tenant_state_persists_across_sessions() {
 // Audit helpers
 // ===========================================================================
 
-async fn audit_events(
-    pool: &AnyPool,
-    event_type: &str,
-) -> Vec<ah_local_db::AuditEventRecord> {
+async fn audit_events(pool: &AnyPool, event_type: &str) -> Vec<ah_local_db::AuditEventRecord> {
     let tenant = TenantContext::default();
     let store = AuditEventStore::new(pool, &tenant);
     let filter = AuditEventFilter {

@@ -191,6 +191,15 @@ export default defineConfig({
         '**/auth-signup-signin.spec.ts',
         '**/auth-password-reset.spec.ts',
         '**/auth-oauth-signin.spec.ts',
+        // M15: Hosted front-door + identity browser behaviors (logged-out app
+        // route → marketing; .dev/www aliases 308 → canonical with no session
+        // cookie; logged-in canonical renders the app; marketing login CTA returns
+        // to the requested app path; required-2FA login completes the second-factor
+        // challenge before the app session). Driven with stateful front-door +
+        // identity doubles installed via `page.route`; the host-based server
+        // routing is independently proven by
+        // crates/ah-rest-server/tests/hosted_readiness.rs.
+        '**/hosted-front-door.spec.ts',
         // M3: Onboarding flow (sign-up → create org → free plan → dashboard) and
         // platform-shell nav injection, driven against the real SSR routes with
         // stateful in-test M1/M3 endpoint doubles installed via `page.route`.

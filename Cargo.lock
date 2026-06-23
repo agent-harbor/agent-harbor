@@ -866,6 +866,7 @@ dependencies = [
 name = "ah-auth"
 version = "0.0.1"
 dependencies = [
+ "aes-gcm",
  "argon2",
  "async-trait",
  "base64 0.22.1",
@@ -877,6 +878,8 @@ dependencies = [
  "p256",
  "rand 0.8.6",
  "reqwest 0.12.28",
+ "roxmltree",
+ "rsa",
  "serde",
  "serde_json",
  "sha1",
@@ -886,6 +889,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]
@@ -2211,6 +2215,8 @@ dependencies = [
  "jsonwebtoken 9.3.1",
  "lettre",
  "rand 0.8.6",
+ "roxmltree",
+ "rsa",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -14212,6 +14218,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature",
  "spki",
  "subtle",

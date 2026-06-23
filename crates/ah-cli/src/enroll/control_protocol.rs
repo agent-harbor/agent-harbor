@@ -18,9 +18,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ah_ipc::{BoxedIpcStream, IpcListener};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use ah_ipc::{BoxedIpcStream, IpcListener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};

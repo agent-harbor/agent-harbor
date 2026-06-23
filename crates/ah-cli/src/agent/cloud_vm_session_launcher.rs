@@ -192,7 +192,12 @@ impl CloudVmSessionLauncher {
         pool: AnyPool,
         identity: LeaseIdentity,
     ) -> Arc<Self> {
-        Self::with_isolation(orchestrator, pool, identity, SessionIsolationConfig::from_env())
+        Self::with_isolation(
+            orchestrator,
+            pool,
+            identity,
+            SessionIsolationConfig::from_env(),
+        )
     }
 
     /// Construct a launcher with an explicit session-isolation posture (M10).
@@ -228,8 +233,11 @@ impl CloudVmSessionLauncher {
         // The disks/snapshots/instances are labelled with the tenant id so a
         // co-tenant cannot mistake another tenant's resources for its own.
         let tenant_label = &self.identity.tenant_id;
-        let decision =
-            session_isolation::decide_isolation(&self.isolation, self.identity.tenant_trust, tenant_label);
+        let decision = session_isolation::decide_isolation(
+            &self.isolation,
+            self.identity.tenant_trust,
+            tenant_label,
+        );
         if decision.co_tenancy_warned {
             // Persist + log the documented warning. The session id is the VM
             // name (the executor key the in-guest daemon enrolls under).

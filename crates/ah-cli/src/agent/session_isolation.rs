@@ -63,8 +63,7 @@ pub const AH_ISOLATION_BOUNDARY_TAG: &str = "ah-isolation-boundary";
 /// Environment variable an operator sets to *explicitly* opt into sharing a
 /// bare executor OS across teams (relaxing the conservative default). Any of
 /// `1`/`true`/`yes`/`on` (case-insensitive) enables it.
-pub const ENV_ALLOW_CROSS_TENANT_SHARING: &str =
-    "AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING";
+pub const ENV_ALLOW_CROSS_TENANT_SHARING: &str = "AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING";
 /// Environment variable overriding the default per-session egress policy
 /// label. Defaults to [`DEFAULT_EGRESS_POLICY`].
 pub const ENV_EGRESS_POLICY: &str = "AH_SESSION_EGRESS_POLICY";
@@ -245,7 +244,12 @@ impl IsolationDecision {
         tags.insert(AH_TENANT_TAG.to_string(), self.tenant_label.clone());
         tags.insert(
             AH_DISK_ENCRYPTION_TAG.to_string(),
-            if self.encrypt_local_disks { "on" } else { "off" }.to_string(),
+            if self.encrypt_local_disks {
+                "on"
+            } else {
+                "off"
+            }
+            .to_string(),
         );
         tags.insert(AH_EGRESS_POLICY_TAG.to_string(), self.egress_policy.clone());
         tags.insert(
@@ -330,6 +334,134 @@ pub fn decide_isolation(
         tenant_label: label,
         encrypt_local_disks: config.encrypt_local_disks,
         egress_policy: config.egress_policy.clone(),
+    }
+}
+
+/// The deployment mode the executor fleet runs in.
+///
+/// In **self-hosted** mode the operator keeps the freedom this module preserves
+/// (the relaxation knob can place trusted same-org work on a shared bare
+/// executor). In **hosted** (Agent Harbor managed multi-tenant) mode that
+/// freedom is removed: the per-session fresh boundary is MANDATORY and the
+/// relaxed sharing option is unavailable, because the hosted platform serves
+/// mutually-untrusted tenants by definition (M15
+/// `hosted_untrusted_tenants_never_share_bare_executor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeploymentMode {
+    /// Operator-run fleet; the relaxation knob applies.
+    #[default]
+    SelfHosted,
+    /// Agent Harbor hosted multi-tenant; per-session fresh boundary is forced.
+    Hosted,
+}
+
+impl DeploymentMode {
+    /// Resolve from the environment. Hosted mode is signalled by
+    /// `AH_DEPLOYMENT_MODE=hosted` (or the platform's `AH_HOSTED=1`).
+    pub fn from_env() -> Self {
+        let explicit =
+            std::env::var("AH_DEPLOYMENT_MODE").ok().map(|v| v.trim().to_ascii_lowercase());
+        if explicit.as_deref() == Some("hosted") {
+            return DeploymentMode::Hosted;
+        }
+        if std::env::var("AH_HOSTED").ok().map(|v| is_truthy(&v)).unwrap_or(false) {
+            return DeploymentMode::Hosted;
+        }
+        DeploymentMode::SelfHosted
+    }
+
+    /// Whether the relaxed cross-tenant bare-executor sharing option is available
+    /// at all. It is UNAVAILABLE in hosted mode.
+    pub fn relaxed_sharing_available(self) -> bool {
+        matches!(self, DeploymentMode::SelfHosted)
+    }
+}
+
+/// Decide the isolation boundary, honouring the deployment mode.
+///
+/// In hosted mode this ALWAYS returns [`IsolationBoundary::PerSessionFreshBoundary`]
+/// regardless of the config knob or asserted trust — two mutually-untrusted
+/// tenants therefore always get a fresh per-session VM/microVM and never share a
+/// bare executor. In self-hosted mode it delegates to [`decide_isolation`] so the
+/// operator's freedom is preserved.
+pub fn decide_isolation_for_mode(
+    mode: DeploymentMode,
+    config: &SessionIsolationConfig,
+    trust: TenantTrust,
+    tenant_label: &str,
+) -> IsolationDecision {
+    if mode == DeploymentMode::Hosted {
+        // Hosted mode: the relaxation knob is INERT — force the fresh boundary.
+        if config.allow_cross_tenant_bare_executor_sharing {
+            warn!(
+                tenant = %tenant_label,
+                "hosted mode: ignoring AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING — \
+                 per-session fresh boundary is mandatory for untrusted tenants"
+            );
+        }
+        return IsolationDecision {
+            boundary: IsolationBoundary::PerSessionFreshBoundary,
+            co_tenancy_warned: false,
+            tenant_label: tenant_label.to_string(),
+            encrypt_local_disks: config.encrypt_local_disks,
+            egress_policy: config.egress_policy.clone(),
+        };
+    }
+    decide_isolation(config, trust, tenant_label)
+}
+
+/// A short-lived per-session access capability minted AFTER placement and bound
+/// to a single session. The hosted platform grants a session access through THIS
+/// capability — never through the executor host's long-lived machine identity —
+/// so a leaked/abused executor identity cannot be replayed to reach another
+/// tenant's session, and the capability expires quickly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCapability {
+    /// The session this capability authorizes (and only this session).
+    pub session_id: String,
+    /// The tenant the session belongs to.
+    pub tenant_id: String,
+    /// Opaque high-entropy token bytes (hex). Single-session scoped.
+    pub token: String,
+    /// Unix seconds when the capability was issued.
+    pub issued_at: i64,
+    /// Unix seconds when the capability expires (short TTL).
+    pub expires_at: i64,
+}
+
+/// Maximum lifetime of a session capability. Deliberately short so a capability
+/// cannot serve as a durable machine credential.
+pub const SESSION_CAPABILITY_TTL_SECS: i64 = 900; // 15 minutes
+
+impl SessionCapability {
+    /// Mint a fresh, short-lived capability for a session at `now` (unix secs).
+    /// The token is 256 bits of randomness; the capability is NOT derived from
+    /// any executor/machine identity.
+    pub fn mint(session_id: &str, tenant_id: &str, now: i64) -> Self {
+        use rand_core::{OsRng, RngCore};
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        Self {
+            session_id: session_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            token,
+            issued_at: now,
+            expires_at: now + SESSION_CAPABILITY_TTL_SECS,
+        }
+    }
+
+    /// Whether this capability is valid for `session_id` at `now`: it must match
+    /// the session, be unexpired, and (crucially) NOT be a long-lived identity.
+    pub fn authorizes(&self, session_id: &str, now: i64) -> bool {
+        self.session_id == session_id && now < self.expires_at && !self.is_long_lived()
+    }
+
+    /// A capability whose lifetime exceeds the short-TTL bound is treated as a
+    /// long-lived (machine-identity-like) credential and is REJECTED — session
+    /// access must use a short-lived capability, never a durable identity.
+    pub fn is_long_lived(&self) -> bool {
+        self.expires_at - self.issued_at > SESSION_CAPABILITY_TTL_SECS
     }
 }
 
@@ -439,8 +571,14 @@ mod tests {
         assert!(!d.co_tenancy_warned);
         // Always-on labeling present.
         let tags = d.labeling_tags();
-        assert_eq!(tags.get(AH_TENANT_TAG).map(String::as_str), Some("tenant-a"));
-        assert_eq!(tags.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str), Some("on"));
+        assert_eq!(
+            tags.get(AH_TENANT_TAG).map(String::as_str),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            tags.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str),
+            Some("on")
+        );
         assert_eq!(
             tags.get(AH_EGRESS_POLICY_TAG).map(String::as_str),
             Some(DEFAULT_EGRESS_POLICY)
@@ -466,7 +604,10 @@ mod tests {
         };
         let d = decide_isolation(&c, TenantTrust::TrustedSameOrg, "tenant-a");
         assert_eq!(d.boundary, IsolationBoundary::SharedBareExecutor);
-        assert!(!d.co_tenancy_warned, "trusted same-org sharing is the documented opt-in case");
+        assert!(
+            !d.co_tenancy_warned,
+            "trusted same-org sharing is the documented opt-in case"
+        );
     }
 
     #[test]
@@ -477,5 +618,101 @@ mod tests {
         for v in ["0", "false", "no", "off", ""] {
             assert!(!is_truthy(v), "{v} should be falsy");
         }
+    }
+
+    /// M15: in hosted mode two mutually-untrusted tenants ALWAYS get a fresh
+    /// per-session boundary; the relaxed self-hosted sharing knob is inert; and
+    /// session access uses a short-lived capability, not a long-lived machine
+    /// identity.
+    #[test]
+    fn hosted_untrusted_tenants_never_share_bare_executor() {
+        // Even with the relaxation knob explicitly ON and "trusted same-org"
+        // asserted, hosted mode forces the fresh per-session boundary for BOTH
+        // tenants — neither can land on a shared bare executor.
+        let relaxed = SessionIsolationConfig {
+            allow_cross_tenant_bare_executor_sharing: true,
+            ..SessionIsolationConfig::default()
+        };
+        for (tenant, trust) in [
+            ("tenant-a", TenantTrust::MutuallyUntrusted),
+            ("tenant-b", TenantTrust::MutuallyUntrusted),
+            ("tenant-c", TenantTrust::TrustedSameOrg), // even an asserted-trust claim is ignored
+        ] {
+            let d = decide_isolation_for_mode(DeploymentMode::Hosted, &relaxed, trust, tenant);
+            assert_eq!(
+                d.boundary,
+                IsolationBoundary::PerSessionFreshBoundary,
+                "hosted mode MUST give {tenant} a fresh per-session boundary"
+            );
+            assert!(d.boundary.is_fresh_per_session());
+            assert!(
+                !d.co_tenancy_warned,
+                "there is no co-tenancy in hosted mode — the boundary is fresh, not shared"
+            );
+            // No cross-tenant state persists: a fresh boundary stamps the tenant
+            // label + on-disk encryption, and the boundary tag is the fresh one.
+            let tags = d.labeling_tags();
+            assert_eq!(
+                tags.get(AH_ISOLATION_BOUNDARY_TAG).map(String::as_str),
+                Some("per-session-fresh-boundary")
+            );
+            assert_eq!(tags.get(AH_TENANT_TAG).map(String::as_str), Some(tenant));
+            assert_eq!(
+                tags.get(AH_DISK_ENCRYPTION_TAG).map(String::as_str),
+                Some("on")
+            );
+        }
+
+        // The relaxed sharing option is UNAVAILABLE in hosted mode (but available
+        // self-hosted — proving the gate is mode-based, not a blanket deny).
+        assert!(!DeploymentMode::Hosted.relaxed_sharing_available());
+        assert!(DeploymentMode::SelfHosted.relaxed_sharing_available());
+
+        // Self-hosted with the knob CAN share (the freedom is preserved there) —
+        // counter-proof that the hosted forcing above is genuinely mode-driven.
+        let self_hosted = decide_isolation_for_mode(
+            DeploymentMode::SelfHosted,
+            &relaxed,
+            TenantTrust::TrustedSameOrg,
+            "tenant-a",
+        );
+        assert_eq!(self_hosted.boundary, IsolationBoundary::SharedBareExecutor);
+
+        // Session access uses a SHORT-LIVED capability, not a long-lived machine
+        // identity: it is scoped to one session, expires, and a capability whose
+        // lifetime exceeds the short-TTL bound is rejected as long-lived.
+        let now = 1_700_000_000;
+        let cap = SessionCapability::mint("sess-1", "tenant-a", now);
+        assert!(
+            cap.authorizes("sess-1", now + 10),
+            "fresh capability authorizes its session"
+        );
+        assert!(
+            !cap.authorizes("sess-2", now + 10),
+            "capability is scoped to ONE session"
+        );
+        assert!(
+            !cap.authorizes("sess-1", now + SESSION_CAPABILITY_TTL_SECS + 1),
+            "an expired capability does not authorize"
+        );
+        assert!(
+            !cap.is_long_lived(),
+            "a freshly minted capability is short-lived"
+        );
+        assert_eq!(cap.expires_at - cap.issued_at, SESSION_CAPABILITY_TTL_SECS);
+
+        // A forged long-lived "capability" (machine-identity-like) is rejected.
+        let forged = SessionCapability {
+            session_id: "sess-1".into(),
+            tenant_id: "tenant-a".into(),
+            token: "deadbeef".into(),
+            issued_at: now,
+            expires_at: now + SESSION_CAPABILITY_TTL_SECS * 100, // long-lived
+        };
+        assert!(forged.is_long_lived());
+        assert!(
+            !forged.authorizes("sess-1", now + 10),
+            "a long-lived (machine-identity-like) credential must NOT authorize session access"
+        );
     }
 }

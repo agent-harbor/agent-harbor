@@ -2916,3 +2916,62 @@ fn saml_issuer(provider: &str) -> String {
 fn saml_destination(provider: &str) -> String {
     format!("http://app.agent-harbor.local/api/v1/auth/sso/{provider}/saml/acs")
 }
+
+/// M15 `executor_ingress_uses_separate_l4_path`: executors connect over
+/// `exec.agent-harbor.com` on the L4 UDP/QUIC (TCP fallback) path to the
+/// gateways; the HTTP Worker route does not carry executor QUIC traffic and the
+/// L4 path does not carry browser HTTP. The two planes never overlap.
+#[test]
+fn executor_ingress_uses_separate_l4_path() {
+    use ah_rest_server::handlers::hosted_platform::{
+        EXEC_INGRESS_HOST, HostedTransportPlane, hosted_transport_plane, is_executor_l4_ingress,
+        is_http_worker_route,
+    };
+
+    // The executor ingress host is on the L4/QUIC plane, NOT the HTTP Worker route.
+    assert_eq!(EXEC_INGRESS_HOST, "exec.agent-harbor.com");
+    assert_eq!(
+        hosted_transport_plane(EXEC_INGRESS_HOST),
+        Some(HostedTransportPlane::ExecutorL4Quic)
+    );
+    assert!(is_executor_l4_ingress(EXEC_INGRESS_HOST));
+    assert!(
+        !is_http_worker_route(EXEC_INGRESS_HOST),
+        "the exec ingress must NOT be served by the HTTP Worker route"
+    );
+
+    // Every browser/API app origin + alias is on the HTTP Worker route, NOT L4.
+    for app_host in [
+        "agent-harbor.com",
+        "www.agent-harbor.com",
+        "agent-harbor.dev",
+        "www.agent-harbor.dev",
+    ] {
+        assert_eq!(
+            hosted_transport_plane(app_host),
+            Some(HostedTransportPlane::HttpWorker),
+            "{app_host} must be the HTTP Worker plane"
+        );
+        assert!(is_http_worker_route(app_host));
+        assert!(
+            !is_executor_l4_ingress(app_host),
+            "the HTTP Worker route ({app_host}) must NOT carry executor QUIC traffic"
+        );
+    }
+
+    // The planes are disjoint: no host is classified as both.
+    for host in [
+        EXEC_INGRESS_HOST,
+        "agent-harbor.com",
+        "agent-harbor.dev",
+        "www.agent-harbor.com",
+    ] {
+        assert!(
+            !(is_executor_l4_ingress(host) && is_http_worker_route(host)),
+            "{host} must belong to at most one transport plane"
+        );
+    }
+
+    // An unrelated host belongs to neither plane (fail-closed classification).
+    assert_eq!(hosted_transport_plane("evil.example.com"), None);
+}

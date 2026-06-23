@@ -1417,6 +1417,47 @@ fn hosted_app_host_kind(host: &str) -> Option<HostedAppHostKind> {
     }
 }
 
+/// The executor L4 (UDP/QUIC, TCP fallback) ingress host. Executors connect here
+/// to reach the durable-HA gateways over the L4 path — NOT the HTTP Worker route.
+/// See `platform/specs/Hosted-Front-Door-Worker-Contract.md` §"Executor ingress
+/// separation".
+pub const EXEC_INGRESS_HOST: &str = "exec.agent-harbor.com";
+
+/// The transport plane a hosted hostname is served on. The HTTP Worker route
+/// (browser/API traffic on the app origins) and the executor L4 QUIC route are
+/// strictly separate: the HTTP Worker route never carries executor QUIC traffic,
+/// and the L4 path never carries browser HTTP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostedTransportPlane {
+    /// Browser/API traffic over the HTTP Worker route (the app origins/aliases).
+    HttpWorker,
+    /// Executor traffic over the L4 UDP/QUIC (TCP fallback) path to the gateways.
+    ExecutorL4Quic,
+}
+
+/// Classify a hostname into the transport plane that serves it. `exec.agent-harbor.com`
+/// is the executor L4/QUIC plane; the app origins/aliases are the HTTP Worker
+/// plane. A host belongs to AT MOST one plane (the two never overlap).
+pub fn hosted_transport_plane(host: &str) -> Option<HostedTransportPlane> {
+    if host == EXEC_INGRESS_HOST {
+        return Some(HostedTransportPlane::ExecutorL4Quic);
+    }
+    if hosted_app_host_kind(host).is_some() {
+        return Some(HostedTransportPlane::HttpWorker);
+    }
+    None
+}
+
+/// Whether `host` carries executor QUIC/UDP traffic (the L4 exec-ingress plane).
+pub fn is_executor_l4_ingress(host: &str) -> bool {
+    hosted_transport_plane(host) == Some(HostedTransportPlane::ExecutorL4Quic)
+}
+
+/// Whether `host` is served by the HTTP Worker route (browser/API).
+pub fn is_http_worker_route(host: &str) -> bool {
+    hosted_transport_plane(host) == Some(HostedTransportPlane::HttpWorker)
+}
+
 /// An allowlist of path prefixes that may be preserved across the alias→canonical
 /// 308 redirect. Anything else collapses to `/` so an alias can never carry an
 /// arbitrary attacker-chosen path onto the authenticated origin.
