@@ -41,12 +41,12 @@ jobs:
 
     steps:
       - name: Checkout private repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: private
 
       - name: Checkout public repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
           token: ${{ secrets.CROSS_REPO_TOKEN }}

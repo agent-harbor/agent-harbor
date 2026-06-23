@@ -43,7 +43,7 @@ jobs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -64,7 +64,7 @@ jobs:
 
       - name: Deploy ${{ inputs.label }} to Cloudflare Pages
         id: deploy-site
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
