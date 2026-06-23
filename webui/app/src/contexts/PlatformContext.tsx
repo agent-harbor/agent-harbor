@@ -24,6 +24,14 @@ export interface PlatformCapabilities {
   teams: boolean;
   managedExecutors: boolean;
   pdfExport: boolean;
+  /**
+   * Stripe publishable key for the hosted billing UI (M7). Surfaced by the
+   * access point so the subscription page can initialise Stripe.js / Elements
+   * for the add-payment-method flow. Absent when Stripe is not configured, in
+   * which case the UI hides the in-app add-card button and uses the Customer
+   * Portal instead. A publishable key is safe to expose to the browser.
+   */
+  stripePublishableKey?: string | null;
 }
 
 /**

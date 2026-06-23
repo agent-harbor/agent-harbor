@@ -201,6 +201,12 @@ export default defineConfig({
         // with stateful CSRF-checked in-test M4 team/invitation doubles
         // installed via `page.route`.
         '**/team-management.spec.ts',
+        // M7: Subscription & Plan UI (view current plan, upgrade Free→Team via
+        // Stripe Checkout, add payment method via Stripe Elements SetupIntent),
+        // driven against the real SSR /portal/subscription route with stateful
+        // CSRF-checked in-test ah-billing doubles + a Stripe.js double installed
+        // at the `~/lib/stripe` boundary via `page.addInitScript`.
+        '**/subscription-management.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

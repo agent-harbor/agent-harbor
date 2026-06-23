@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PlanInfo, PortalSessionResponse, SetupIntentResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
  * session cookie by the browser cookie-session flow. The SPA reads it and
@@ -626,6 +626,14 @@ export declare class ApiClient {
      */
     revokeInvitation(orgId: string, invitationId: string): Promise<void>;
     /**
+     * Lists the subscribable plans advertised by the billing service. Drives the
+     * plan-comparison feature matrix + pricing so the UI never hard-codes prices.
+     *
+     * @param orgId - Organization ID (plan availability can be org-scoped)
+     * @returns Array of plans in display order
+     */
+    listPlans(orgId: string): Promise<PlanInfo[]>;
+    /**
      * Gets the current subscription for an organization.
      *
      * @param orgId - Organization ID
@@ -633,13 +641,25 @@ export declare class ApiClient {
      */
     getSubscription(orgId: string): Promise<SubscriptionInfo>;
     /**
-     * Creates a Stripe Checkout session for upgrading to a plan.
+     * Creates a Stripe Checkout session for upgrading to a paid plan. The caller
+     * redirects the browser to the returned URL; on completion Stripe redirects
+     * back and the subscription state is reconciled via webhook by ah-billing.
      *
      * @param orgId - Organization ID
      * @param plan - Target plan tier (e.g., 'team')
      * @returns Checkout session URL and ID
      */
     createCheckoutSession(orgId: string, plan: string): Promise<CheckoutSessionResponse>;
+    /**
+     * Changes the plan of an existing paid subscription in place (upgrade or
+     * downgrade between paid tiers), without a new checkout. ah-billing applies the
+     * change with proration and returns the updated subscription.
+     *
+     * @param orgId - Organization ID
+     * @param plan - Target plan tier
+     * @returns Updated subscription information
+     */
+    changePlan(orgId: string, plan: string): Promise<SubscriptionInfo>;
     /**
      * Cancels the current subscription at the end of the billing period.
      *
@@ -679,14 +699,15 @@ export declare class ApiClient {
      */
     getBillingPeriodSummary(orgId: string): Promise<BillingPeriodSummary>;
     /**
-     * Adds a new payment method via Stripe SetupIntent.
+     * Begins adding a new payment method. ah-billing creates a Stripe SetupIntent
+     * and returns its client secret; the browser then confirms the card with
+     * Stripe.js (Stripe Elements) so the raw PAN never reaches our servers. Uses
+     * the cookie-session + CSRF transport like the rest of the billing surface.
      *
      * @param orgId - Organization ID
-     * @returns Client secret for Stripe.js confirmation
+     * @returns SetupIntent client secret for Stripe.js confirmation
      */
-    addPaymentMethod(orgId: string): Promise<{
-        clientSecret: string;
-    }>;
+    addPaymentMethod(orgId: string): Promise<SetupIntentResponse>;
     /**
      * Removes a saved payment method.
      *

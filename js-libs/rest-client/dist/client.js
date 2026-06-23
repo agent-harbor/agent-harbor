@@ -1314,7 +1314,27 @@ export class ApiClient {
     }
     // ===========================================================================
     // Subscription & Billing Operations (M7)
+    //
+    // The web dashboard's subscription & plan UI talks to the standalone
+    // `ah-billing` service (M6) THROUGH the access-point proxy, which forwards
+    // `/api/v1/orgs/:orgId/subscription*` and `/api/v1/orgs/:orgId/payment-methods*`
+    // to ah-billing. Because these are browser-originated calls, every one uses the
+    // cookie-session + CSRF transport (`requestWithCookies`) — the `__Host-`
+    // session cookie rides along on the credentialed request and the JS-readable
+    // `__Host-ah_csrf` mirror cookie is echoed as `X-CSRF-Token` on mutations —
+    // exactly like the M2 auth flows and the M5 team calls. Browser JS never holds
+    // a bearer token. Path segments are `encodeURIComponent`-escaped.
     // ===========================================================================
+    /**
+     * Lists the subscribable plans advertised by the billing service. Drives the
+     * plan-comparison feature matrix + pricing so the UI never hard-codes prices.
+     *
+     * @param orgId - Organization ID (plan availability can be org-scoped)
+     * @returns Array of plans in display order
+     */
+    async listPlans(orgId) {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/subscription/plans`);
+    }
     /**
      * Gets the current subscription for an organization.
      *
@@ -1322,18 +1342,35 @@ export class ApiClient {
      * @returns Current subscription information
      */
     async getSubscription(orgId) {
-        return this.request(`/orgs/${orgId}/subscription`);
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/subscription`);
     }
     /**
-     * Creates a Stripe Checkout session for upgrading to a plan.
+     * Creates a Stripe Checkout session for upgrading to a paid plan. The caller
+     * redirects the browser to the returned URL; on completion Stripe redirects
+     * back and the subscription state is reconciled via webhook by ah-billing.
      *
      * @param orgId - Organization ID
      * @param plan - Target plan tier (e.g., 'team')
      * @returns Checkout session URL and ID
      */
     async createCheckoutSession(orgId, plan) {
-        return this.request(`/orgs/${orgId}/subscription/checkout`, {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/subscription/checkout`, {
             method: 'POST',
+            body: JSON.stringify({ plan }),
+        });
+    }
+    /**
+     * Changes the plan of an existing paid subscription in place (upgrade or
+     * downgrade between paid tiers), without a new checkout. ah-billing applies the
+     * change with proration and returns the updated subscription.
+     *
+     * @param orgId - Organization ID
+     * @param plan - Target plan tier
+     * @returns Updated subscription information
+     */
+    async changePlan(orgId, plan) {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/subscription`, {
+            method: 'PATCH',
             body: JSON.stringify({ plan }),
         });
     }
@@ -1343,7 +1380,7 @@ export class ApiClient {
      * @param orgId - Organization ID
      */
     async cancelSubscription(orgId) {
-        await this.request(`/orgs/${orgId}/subscription`, {
+        await this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/subscription`, {
             method: 'DELETE',
         });
     }
@@ -1354,7 +1391,7 @@ export class ApiClient {
      * @returns Array of payment methods
      */
     async listPaymentMethods(orgId) {
-        return this.request(`/orgs/${orgId}/payment-methods`);
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/payment-methods`);
     }
     /**
      * Creates a Stripe Customer Portal session for managing billing.
@@ -1363,7 +1400,7 @@ export class ApiClient {
      * @returns Portal session URL
      */
     async createPortalSession(orgId) {
-        return this.request(`/orgs/${orgId}/subscription/portal`, {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/subscription/portal`, {
             method: 'POST',
         });
     }
@@ -1396,13 +1433,16 @@ export class ApiClient {
         return this.request(`/orgs/${orgId}/billing/summary`);
     }
     /**
-     * Adds a new payment method via Stripe SetupIntent.
+     * Begins adding a new payment method. ah-billing creates a Stripe SetupIntent
+     * and returns its client secret; the browser then confirms the card with
+     * Stripe.js (Stripe Elements) so the raw PAN never reaches our servers. Uses
+     * the cookie-session + CSRF transport like the rest of the billing surface.
      *
      * @param orgId - Organization ID
-     * @returns Client secret for Stripe.js confirmation
+     * @returns SetupIntent client secret for Stripe.js confirmation
      */
     async addPaymentMethod(orgId) {
-        return this.request(`/orgs/${orgId}/payment-methods`, {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/payment-methods`, {
             method: 'POST',
         });
     }
@@ -1413,7 +1453,7 @@ export class ApiClient {
      * @param paymentMethodId - Payment method ID to remove
      */
     async removePaymentMethod(orgId, paymentMethodId) {
-        await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}`, {
+        await this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/payment-methods/${encodeURIComponent(paymentMethodId)}`, {
             method: 'DELETE',
         });
     }
@@ -1424,7 +1464,7 @@ export class ApiClient {
      * @param paymentMethodId - Payment method ID to set as default
      */
     async setDefaultPaymentMethod(orgId, paymentMethodId) {
-        await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}/default`, {
+        await this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/payment-methods/${encodeURIComponent(paymentMethodId)}/default`, {
             method: 'PUT',
         });
     }

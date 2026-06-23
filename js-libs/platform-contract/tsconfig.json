@@ -6,6 +6,10 @@
     "baseUrl": ".",
     "jsx": "preserve",
     "jsxImportSource": "solid-js",
+    // The seam stubs are SolidJS components and the subscription seam's
+    // StripeLoader type references DOM `HTMLElement` (the Stripe Elements mount
+    // target), so the contract package needs the DOM lib like the app does.
+    "lib": ["ES2024", "DOM"],
     "noEmit": true
   },
   "include": ["src"],

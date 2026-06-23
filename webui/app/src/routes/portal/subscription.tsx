@@ -2,328 +2,70 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Subscription & Plan Management Page (M7)
+ * Subscription & Plan Management Page (thin route shell, M7).
  *
- * Displays current plan info, seat usage, plan comparison cards,
- * and payment method management via Stripe Customer Portal.
+ * Gates on the `billing` platform capability (UpgradeCTA in local/non-platform
+ * mode) and, in commercial mode, renders the real `SubscriptionPage` from the
+ * platform submodule via the `@agent-harbor/platform-contract/subscription` seam.
+ * The shell injects the `apiClient`, the org id resolved from the platform
+ * context, and a Stripe loader built from the capabilities' publishable key; all
+ * subscription logic (load, plan-change routing, proration, Stripe-Elements
+ * add-card flow) lives in the commercial component + its viewmodel.
+ *
+ * Stripe is owned here at the route-shell boundary: this shell builds the
+ * `StripeLoader` (the only place `@stripe/stripe-js` is imported, via
+ * `~/lib/stripe`) and passes it down, so the platform submodule never depends on
+ * the Stripe SDK directly.
  */
 
-import { createSignal, For, Show } from 'solid-js';
+import { Show, createMemo } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
-import {
-  PLANS,
-  getUpgradeAction,
-  formatSeatUsage,
-  getSeatUsagePercent,
-  formatPeriodEnd,
-  formatCardDisplay,
-  type PlanTier,
-} from '@agent-harbor/platform-contract/viewmodel/subscription-vm';
+import { SubscriptionPage } from '@agent-harbor/platform-contract/subscription';
 import { apiClient } from '~/lib/api';
-import type { SubscriptionInfo, PaymentMethod } from '~/lib/api';
+import { makeStripeLoader } from '~/lib/stripe';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
+import { usePlatform } from '~/contexts/PlatformContext';
 
-// =============================================================================
-// Mock data — will be replaced with real API calls once org context is wired
-// =============================================================================
+function SubscriptionContent() {
+  const { user, capabilities } = usePlatform();
+  const orgId = () => user()?.orgId ?? '';
+  // Build the Stripe loader once from the publishable key the access point
+  // surfaces in the capabilities payload. Undefined when Stripe is unconfigured.
+  const stripeLoader = createMemo(() =>
+    makeStripeLoader(capabilities().stripePublishableKey ?? undefined),
+  );
+  // Only forward `stripeLoader` when one is available — the prop is optional and
+  // the app compiles with `exactOptionalPropertyTypes`, so an explicit
+  // `undefined` is not assignable. Absent → the page hides the add-card button
+  // and uses the Stripe Customer Portal instead.
+  const loaderProp = createMemo(() => {
+    const loader = stripeLoader();
+    return loader ? { stripeLoader: loader } : {};
+  });
 
-const MOCK_ORG_ID = 'org-1';
-
-const MOCK_SUBSCRIPTION: SubscriptionInfo = {
-  id: 'sub-1',
-  plan: 'team',
-  status: 'active',
-  seatsUsed: 3,
-  seatsLimit: 10,
-  currentPeriodEnd: '2026-05-19T00:00:00Z',
-  cancelAtPeriodEnd: false,
-};
-
-const MOCK_PAYMENT_METHODS: PaymentMethod[] = [
-  {
-    id: 'pm-1',
-    cardBrand: 'visa',
-    cardLast4: '4242',
-    cardExpMonth: 12,
-    cardExpYear: 2027,
-    isDefault: true,
-  },
-];
-
-// =============================================================================
-// Component
-// =============================================================================
+  return (
+    <Show
+      when={orgId()}
+      fallback={
+        <div class="mx-auto max-w-5xl px-4 py-8">
+          <h1 class="font-mono text-2xl font-bold text-primary">Subscription Management</h1>
+          <p class="mt-4 font-mono text-sm text-secondary">
+            You are not part of an organization yet.
+          </p>
+        </div>
+      }
+    >
+      <SubscriptionPage api={apiClient} orgId={orgId()} {...loaderProp()} />
+    </Show>
+  );
+}
 
 export default function SubscriptionRoute() {
-  const [subscription, setSubscription] = createSignal<SubscriptionInfo>(MOCK_SUBSCRIPTION);
-  const [paymentMethods] = createSignal<PaymentMethod[]>(MOCK_PAYMENT_METHODS);
-  const [showCancelConfirm, setShowCancelConfirm] = createSignal(false);
-  const [actionError, setActionError] = createSignal('');
-  const [cancelling, setCancelling] = createSignal(false);
-
-  const currentPlan = () => subscription().plan;
-  const isPaidPlan = () => currentPlan() !== 'free';
-
-  // ---------------------------------------------------------------------------
-  // Handlers
-  // ---------------------------------------------------------------------------
-
-  async function handleUpgrade(plan: PlanTier) {
-    setActionError('');
-    try {
-      const { url } = await apiClient.createCheckoutSession(MOCK_ORG_ID, plan);
-      window.location.href = url;
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to start checkout');
-    }
-  }
-
-  async function handleCancelSubscription() {
-    setActionError('');
-    setCancelling(true);
-    try {
-      await apiClient.cancelSubscription(MOCK_ORG_ID);
-      setSubscription(prev => ({ ...prev, cancelAtPeriodEnd: true }));
-      setShowCancelConfirm(false);
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to cancel subscription');
-    } finally {
-      setCancelling(false);
-    }
-  }
-
-  async function handleManagePaymentMethods() {
-    setActionError('');
-    try {
-      const { url } = await apiClient.createPortalSession(MOCK_ORG_ID);
-      window.location.href = url;
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to open billing portal');
-    }
-  }
-
-  function handleContactSales() {
-    window.location.href = 'mailto:sales@agent-harbor.com?subject=Enterprise Plan Inquiry';
-  }
-
-  // ---------------------------------------------------------------------------
-  // Render
-  // ---------------------------------------------------------------------------
-
-  const planTiers: PlanTier[] = ['free', 'team', 'enterprise'];
-
   return (
     <>
       <Title>Subscription Management - Agent Harbor</Title>
       <PlatformOnly feature="billing" featureLabel="Subscription Management">
-        <div class="mx-auto max-w-5xl px-4 py-8">
-          {/* Header */}
-          <div class="mb-6">
-            <h1 class="font-mono text-2xl font-bold text-primary">Subscription Management</h1>
-            <p class="mt-1 font-mono text-sm text-secondary">
-              Manage your plan, seats, and payment methods
-            </p>
-          </div>
-
-          {/* Action error */}
-          <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
-              {actionError()}
-            </div>
-          </Show>
-
-          {/* Current Plan Section */}
-          <div
-            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
-            data-testid="current-plan-section"
-          >
-            <div class="mb-4 flex items-center justify-between">
-              <div class="flex items-center gap-3">
-                <h2 class="font-mono text-lg font-semibold text-primary">Current Plan</h2>
-                <span class="rounded-full bg-cyan-900/40 px-3 py-0.5 font-mono text-xs font-semibold text-cyan-400 border border-cyan-700">
-                  {PLANS[currentPlan()].name}
-                </span>
-              </div>
-              <Show when={isPaidPlan() && !subscription().cancelAtPeriodEnd}>
-                <button
-                  type="button"
-                  onClick={() => setShowCancelConfirm(true)}
-                  class="rounded-md border border-red-800 px-3 py-1.5 font-mono text-xs text-status-error transition-colors hover:bg-red-900/30"
-                >
-                  Cancel Subscription
-                </button>
-              </Show>
-              <Show when={subscription().cancelAtPeriodEnd}>
-                <span class="font-mono text-xs text-status-warning">Cancels at end of period</span>
-              </Show>
-            </div>
-
-            {/* Seat usage bar */}
-            <div class="mb-3">
-              <div class="mb-1 flex items-center justify-between">
-                <span class="font-mono text-sm text-secondary">Seat Usage</span>
-                <span class="font-mono text-sm text-primary">
-                  {formatSeatUsage(subscription().seatsUsed, subscription().seatsLimit)}
-                </span>
-              </div>
-              <div class="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
-                <div
-                  class="h-full rounded-full bg-brand-primary transition-all"
-                  style={{
-                    width: `${getSeatUsagePercent(subscription().seatsUsed, subscription().seatsLimit)}%`,
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Renewal date */}
-            <p class="font-mono text-sm text-secondary">
-              {formatPeriodEnd(subscription().currentPeriodEnd)}
-            </p>
-          </div>
-
-          {/* Plan Comparison Section */}
-          <div class="mb-8" data-testid="plan-comparison-section">
-            <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Plans</h2>
-            <div class="grid gap-4 md:grid-cols-3">
-              <For each={planTiers}>
-                {tier => {
-                  const plan = PLANS[tier];
-                  const action = () => getUpgradeAction(currentPlan(), tier);
-                  return (
-                    <div
-                      class={`rounded-lg border p-6 ${
-                        plan.highlighted
-                          ? 'border-cyan-700 bg-cyan-900/10'
-                          : 'border-bdr bg-surface-card'
-                      }`}
-                      data-testid={`plan-card-${tier}`}
-                    >
-                      <h3 class="mb-1 font-mono text-lg font-bold text-primary">{plan.name}</h3>
-                      <p class="mb-4 font-mono text-sm text-secondary">{plan.price}</p>
-                      <ul class="mb-6 space-y-2">
-                        <For each={plan.features}>
-                          {feature => (
-                            <li class="flex items-start gap-2 font-mono text-sm text-primary">
-                              <span class="mt-0.5 text-brand-primary">&#10003;</span>
-                              {feature}
-                            </li>
-                          )}
-                        </For>
-                      </ul>
-                      {action() === 'current' ? (
-                        <button
-                          type="button"
-                          disabled
-                          class="w-full rounded-md bg-surface-hover px-4 py-2 font-mono text-sm font-semibold text-muted cursor-not-allowed"
-                        >
-                          Current Plan
-                        </button>
-                      ) : action() === 'upgrade' ? (
-                        <button
-                          type="button"
-                          onClick={() => handleUpgrade(tier)}
-                          class="w-full rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
-                        >
-                          Upgrade
-                        </button>
-                      ) : action() === 'contact' ? (
-                        <button
-                          type="button"
-                          onClick={handleContactSales}
-                          class="w-full rounded-md border border-bdr px-4 py-2 font-mono text-sm font-semibold text-primary transition-colors hover:text-heading"
-                        >
-                          Contact Sales
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleUpgrade(tier)}
-                          class="w-full rounded-md border border-bdr px-4 py-2 font-mono text-sm font-semibold text-primary transition-colors hover:text-heading"
-                        >
-                          Downgrade
-                        </button>
-                      )}
-                    </div>
-                  );
-                }}
-              </For>
-            </div>
-          </div>
-
-          {/* Payment Methods Section */}
-          <div
-            class="rounded-lg border border-bdr bg-surface-card p-6"
-            data-testid="payment-methods-section"
-          >
-            <div class="mb-4 flex items-center justify-between">
-              <h2 class="font-mono text-lg font-semibold text-primary">Payment Methods</h2>
-              <button
-                type="button"
-                onClick={handleManagePaymentMethods}
-                class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
-              >
-                Manage Payment Methods
-              </button>
-            </div>
-            <Show
-              when={paymentMethods().length > 0}
-              fallback={<p class="font-mono text-sm text-muted">No payment methods on file</p>}
-            >
-              <div class="space-y-3">
-                <For each={paymentMethods()}>
-                  {pm => (
-                    <div class="flex items-center justify-between rounded-md border border-bdr bg-surface-overlay/50 px-4 py-3">
-                      <div class="flex items-center gap-3">
-                        <span class="font-mono text-sm text-primary">
-                          {formatCardDisplay(pm.cardBrand, pm.cardLast4)}
-                        </span>
-                        <span class="font-mono text-xs text-muted">
-                          Exp {pm.cardExpMonth.toString().padStart(2, '0')}/{pm.cardExpYear}
-                        </span>
-                      </div>
-                      <Show when={pm.isDefault}>
-                        <span class="rounded-full bg-cyan-900/40 px-2 py-0.5 font-mono text-xs text-cyan-400 border border-cyan-700">
-                          Default
-                        </span>
-                      </Show>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </Show>
-          </div>
-
-          {/* Cancel Confirmation Modal */}
-          <Show when={showCancelConfirm()}>
-            <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6">
-                <h2 class="mb-2 font-mono text-lg font-bold text-primary">Cancel Subscription?</h2>
-                <p class="mb-4 font-mono text-sm text-secondary">
-                  Your subscription will remain active until the end of the current billing period.
-                  After that, you'll be downgraded to the Free plan.
-                </p>
-                <div class="flex justify-end gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setShowCancelConfirm(false)}
-                    class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
-                  >
-                    Keep Subscription
-                  </button>
-                  <button
-                    type="button"
-                    disabled={cancelling()}
-                    onClick={handleCancelSubscription}
-                    class="rounded-md bg-red-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-red-500 disabled:opacity-50"
-                  >
-                    {cancelling() ? 'Cancelling...' : 'Confirm Cancel'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </Show>
-        </div>
+        <SubscriptionContent />
       </PlatformOnly>
     </>
   );

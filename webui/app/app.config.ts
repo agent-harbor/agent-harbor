@@ -88,6 +88,13 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/team',
         replacement: resolve(platformSubmoduleSrc, 'team/index.ts'),
       },
+      // Commercial Subscription & Plan page (M7). The subscription route shell
+      // imports `@agent-harbor/platform-contract/subscription` and injects
+      // apiClient + the resolved org context + the Stripe loader.
+      {
+        find: '@agent-harbor/platform-contract/subscription',
+        replacement: resolve(platformSubmoduleSrc, 'subscription/index.ts'),
+      },
       ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
         find: `@agent-harbor/platform-contract/viewmodel/${name}`,
         replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
@@ -151,6 +158,14 @@ export default defineConfig({
     define: {
       'import.meta.env.VITE_STATIC_BUILD': JSON.stringify(isStaticBuild ? 'true' : 'false'),
       'import.meta.env.VITE_AH_PLATFORM': JSON.stringify(process.env['AH_PLATFORM'] || 'false'),
+    },
+    // Pre-bundle Stripe.js at dev-server start (M7 subscription UI). Without
+    // this, the dev server lazily optimises `@stripe/stripe-js` on first import
+    // and triggers a full-page reload, which can interrupt an in-flight e2e test
+    // on a cold `.vinxi` cache. Pre-including it makes the first navigation
+    // deterministic.
+    optimizeDeps: {
+      include: ['@stripe/stripe-js'],
     },
     resolve: {
       alias: [

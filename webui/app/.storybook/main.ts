@@ -68,6 +68,13 @@ const config: StorybookConfig = {
             platformSubmoduleSrc,
             'onboarding/index.ts',
           ),
+          // Commercial Team Management page (M5) — mirrors app.config.ts.
+          '@agent-harbor/platform-contract/team': resolve(platformSubmoduleSrc, 'team/index.ts'),
+          // Commercial Subscription & Plan page (M7) — mirrors app.config.ts.
+          '@agent-harbor/platform-contract/subscription': resolve(
+            platformSubmoduleSrc,
+            'subscription/index.ts',
+          ),
           ...Object.fromEntries(
             PLATFORM_CONTRACT_VIEWMODELS.map(name => [
               `@agent-harbor/platform-contract/viewmodel/${name}`,

@@ -2,130 +2,119 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * M7: Subscription & Plan UI Tests
+ * M7: Subscription & Plan Page (route shell) tests.
  *
- * Tests that the subscription route component renders plan comparison cards,
- * current plan section, and payment methods section.
+ * Exercises the thin route shell + the real `SubscriptionPage` rendered through
+ * the `@agent-harbor/platform-contract/subscription` seam (aliased to the
+ * platform submodule in vitest.config.ts). The shell resolves the org id from
+ * the platform context and injects the `apiClient` + a Stripe loader; here both
+ * are mocked so the test drives the genuine load → render flow without a backend.
  */
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@solidjs/testing-library';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { render, screen, cleanup, waitFor } from '@solidjs/testing-library';
+import type { SubscriptionInfo, PaymentMethod } from '@agent-harbor/rest-client';
 
-// Mock @solidjs/meta
 vi.mock('@solidjs/meta', () => ({
   Title: ({ children }: any) => <title>{children}</title>,
 }));
 
-// Mock api client
-vi.mock('~/lib/api', () => ({
-  apiClient: {
-    getSubscription: vi.fn(),
-    createCheckoutSession: vi.fn(),
-    cancelSubscription: vi.fn(),
-    listPaymentMethods: vi.fn(),
-    createPortalSession: vi.fn(),
-  },
-}));
-
-// Mock PlatformOnly to always show children
+// PlatformOnly always shows children (the `billing` capability is assumed on).
 vi.mock('~/components/platform/PlatformOnly', () => ({
   PlatformOnly: ({ children }: any) => <>{children}</>,
 }));
 
+// The shell reads orgId + capabilities (stripe key) from usePlatform().
+vi.mock('~/contexts/PlatformContext', () => ({
+  usePlatform: () => ({
+    user: () => ({ id: 'u-1', email: 'admin@example.com', orgId: 'org-1', orgRole: 'admin' }),
+    // No publishable key → add-card button hidden, portal-only (keeps the unit
+    // test independent of the Stripe SDK).
+    capabilities: () => ({ mode: 'hosted', billing: true, stripePublishableKey: null }),
+  }),
+}));
+
+const getSubscription = vi.fn();
+const listPaymentMethods = vi.fn();
+const createCheckoutSession = vi.fn();
+const changePlan = vi.fn();
+const cancelSubscription = vi.fn();
+const createPortalSession = vi.fn();
+const addPaymentMethod = vi.fn();
+const setDefaultPaymentMethod = vi.fn();
+const removePaymentMethod = vi.fn();
+
+vi.mock('~/lib/api', () => ({
+  apiClient: {
+    getSubscription: (...a: unknown[]) => getSubscription(...a),
+    listPaymentMethods: (...a: unknown[]) => listPaymentMethods(...a),
+    createCheckoutSession: (...a: unknown[]) => createCheckoutSession(...a),
+    changePlan: (...a: unknown[]) => changePlan(...a),
+    cancelSubscription: (...a: unknown[]) => cancelSubscription(...a),
+    createPortalSession: (...a: unknown[]) => createPortalSession(...a),
+    addPaymentMethod: (...a: unknown[]) => addPaymentMethod(...a),
+    setDefaultPaymentMethod: (...a: unknown[]) => setDefaultPaymentMethod(...a),
+    removePaymentMethod: (...a: unknown[]) => removePaymentMethod(...a),
+  },
+}));
+
 import SubscriptionRoute from '../subscription';
 
-describe('M7: Subscription & Plan UI', () => {
+const SUBSCRIPTION: SubscriptionInfo = {
+  id: 'sub-1',
+  plan: 'team',
+  status: 'active',
+  seatsUsed: 3,
+  seatsLimit: 10,
+  currentPeriodEnd: '2026-05-19T00:00:00Z',
+  cancelAtPeriodEnd: false,
+};
+
+const CARDS: PaymentMethod[] = [
+  { id: 'pm-1', cardBrand: 'visa', cardLast4: '4242', cardExpMonth: 12, cardExpYear: 2027, isDefault: true },
+];
+
+describe('M7: Subscription route shell', () => {
+  beforeEach(() => {
+    getSubscription.mockResolvedValue(SUBSCRIPTION);
+    listPaymentMethods.mockResolvedValue(CARDS);
+  });
+
   afterEach(() => {
     cleanup();
+    vi.clearAllMocks();
   });
 
-  // ===========================================================================
-  // Current plan section
-  // ===========================================================================
-  describe('Current plan section', () => {
-    it('renders current plan badge and seat usage', () => {
-      render(() => <SubscriptionRoute />);
+  it('loads the subscription for the resolved org and renders current plan + seat usage', async () => {
+    render(() => <SubscriptionRoute />);
 
-      const section = screen.getByTestId('current-plan-section');
-      expect(section).toBeTruthy();
-      expect(section.textContent).toContain('Current Plan');
-      expect(section.textContent).toContain('Team');
-      expect(screen.getByText('3 / 10 seats')).toBeTruthy();
-    });
-
-    it('shows cancel subscription button for paid plan', () => {
-      render(() => <SubscriptionRoute />);
-
-      expect(screen.getByText('Cancel Subscription')).toBeTruthy();
-    });
+    await waitFor(() => expect(screen.getByTestId('current-plan-section')).toBeTruthy());
+    expect(getSubscription).toHaveBeenCalledWith('org-1');
+    expect(listPaymentMethods).toHaveBeenCalledWith('org-1');
+    expect(screen.getByTestId('current-plan-badge').textContent).toContain('Team');
+    expect(screen.getByTestId('seat-usage').textContent).toBe('3 / 10 seats');
   });
 
-  // ===========================================================================
-  // Plan comparison section
-  // ===========================================================================
-  describe('Plan comparison section', () => {
-    it('shows 3 plan cards', () => {
-      render(() => <SubscriptionRoute />);
+  it('renders the three plan cards with the current plan disabled', async () => {
+    render(() => <SubscriptionRoute />);
+    await waitFor(() => expect(screen.getByTestId('plan-card-team')).toBeTruthy());
 
-      expect(screen.getByTestId('plan-card-free')).toBeTruthy();
-      expect(screen.getByTestId('plan-card-team')).toBeTruthy();
-      expect(screen.getByTestId('plan-card-enterprise')).toBeTruthy();
-    });
-
-    it('shows plan names and prices', () => {
-      render(() => <SubscriptionRoute />);
-
-      const freeCard = screen.getByTestId('plan-card-free');
-      expect(freeCard.textContent).toContain('Free');
-      expect(freeCard.textContent).toContain('$0/month');
-
-      const teamCard = screen.getByTestId('plan-card-team');
-      expect(teamCard.textContent).toContain('Team');
-      expect(teamCard.textContent).toContain('$15/seat/month');
-
-      const enterpriseCard = screen.getByTestId('plan-card-enterprise');
-      expect(enterpriseCard.textContent).toContain('Enterprise');
-      expect(enterpriseCard.textContent).toContain('Custom');
-    });
-
-    it('shows Current Plan button for active plan', () => {
-      render(() => <SubscriptionRoute />);
-
-      // The team card should have a disabled "Current Plan" button
-      const teamCard = screen.getByTestId('plan-card-team');
-      expect(teamCard.textContent).toContain('Current Plan');
-    });
-
-    it('shows Contact Sales for enterprise', () => {
-      render(() => <SubscriptionRoute />);
-
-      expect(screen.getByText('Contact Sales')).toBeTruthy();
-    });
+    expect(screen.getByTestId('plan-card-free').textContent).toContain('$0/month');
+    expect(screen.getByTestId('plan-card-team').textContent).toContain('$15/seat/month');
+    expect(screen.getByTestId('plan-card-enterprise').textContent).toContain('Custom');
+    // The active (team) plan's action is the disabled "Current Plan".
+    const teamAction = screen.getByTestId('plan-action-team') as HTMLButtonElement;
+    expect(teamAction.disabled).toBe(true);
+    expect(teamAction.textContent).toContain('Current Plan');
   });
 
-  // ===========================================================================
-  // Payment methods section
-  // ===========================================================================
-  describe('Payment methods section', () => {
-    it('renders payment methods section', () => {
-      render(() => <SubscriptionRoute />);
+  it('renders the payment-method list from the API', async () => {
+    render(() => <SubscriptionRoute />);
+    await waitFor(() => expect(screen.getByTestId('payment-methods-section')).toBeTruthy());
 
-      const section = screen.getByTestId('payment-methods-section');
-      expect(section).toBeTruthy();
-      expect(screen.getByText('Payment Methods')).toBeTruthy();
-    });
-
-    it('shows card info', () => {
-      render(() => <SubscriptionRoute />);
-
-      expect(screen.getByText('Visa ending in 4242')).toBeTruthy();
-      expect(screen.getByText('Default')).toBeTruthy();
-    });
-
-    it('shows manage button', () => {
-      render(() => <SubscriptionRoute />);
-
-      expect(screen.getByText('Manage Payment Methods')).toBeTruthy();
-    });
+    expect(screen.getByText('Visa ending in 4242')).toBeTruthy();
+    expect(screen.getByText('Default')).toBeTruthy();
+    // No publishable key → the in-app add-card button is hidden.
+    expect(screen.queryByTestId('add-card-button')).toBeNull();
   });
 });

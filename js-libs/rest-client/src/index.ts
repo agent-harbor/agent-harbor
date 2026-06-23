@@ -169,6 +169,8 @@ export type {
   PaymentMethod,
   CheckoutSessionResponse,
   PortalSessionResponse,
+  PlanInfo,
+  SetupIntentResponse,
   // Billing & invoice types (M8)
   Invoice,
   BillingPeriodSummary,

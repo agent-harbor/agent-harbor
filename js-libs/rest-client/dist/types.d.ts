@@ -1673,6 +1673,36 @@ export interface PortalSessionResponse {
     url: string;
 }
 /**
+ * Subscribable plan as advertised by the ah-billing service (M6). The plan
+ * comparison matrix in the subscription UI is driven from this list so pricing
+ * and entitlements stay in lock-step with the billing backend rather than being
+ * hard-coded in the dashboard.
+ */
+export interface PlanInfo {
+    /** Plan tier identifier (`free` | `team` | `enterprise`). */
+    tier: 'free' | 'team' | 'enterprise';
+    /** Display name (e.g. "Team"). */
+    name: string;
+    /** Per-seat price in the smallest currency unit (cents); null for $0/custom. */
+    pricePerSeatCents: number | null;
+    /** Seat entitlement, or null for an unlimited plan. */
+    seatsLimit: number | null;
+    /** Marketing feature bullets shown on the plan card. */
+    features: string[];
+    /** Whether self-serve checkout is available for this plan. */
+    selfServe: boolean;
+}
+/**
+ * Response from initiating an add-payment-method flow. The ah-billing service
+ * creates a Stripe SetupIntent and returns its client secret; the browser then
+ * confirms the card with Stripe.js (Stripe Elements) directly — the raw card
+ * data never touches our servers (PCI scope minimisation).
+ */
+export interface SetupIntentResponse {
+    /** Stripe SetupIntent client secret used by Stripe.js to confirm the card. */
+    clientSecret: string;
+}
+/**
  * An invoice from Stripe.
  */
 export interface Invoice {

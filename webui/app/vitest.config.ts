@@ -52,6 +52,11 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/team',
         replacement: resolve(platformSubmoduleSrc, 'team/index.ts'),
       },
+      // Commercial Subscription & Plan page (M7) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/subscription',
+        replacement: resolve(platformSubmoduleSrc, 'subscription/index.ts'),
+      },
       ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
         find: `@agent-harbor/platform-contract/viewmodel/${name}`,
         replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
