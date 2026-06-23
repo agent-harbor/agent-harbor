@@ -951,6 +951,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-billing"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "chrono",
+ "form_urlencoded",
+ "hex",
+ "hmac",
+ "http-body-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "ah-bot-manager"
 version = "0.4.0"
 dependencies = [
@@ -2016,6 +2042,26 @@ dependencies = [
  "sqlx",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "ah-m16-redteam-check"
+version = "0.4.0"
+dependencies = [
+ "ah-auth",
+ "ah-billing",
+ "ah-cli",
+ "ah-platform-api",
+ "ah-vault-sync",
+ "anyhow",
+ "axum 0.7.9",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]

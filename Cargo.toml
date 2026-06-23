@@ -122,6 +122,11 @@ members = [
   # per-session microVM, and the Postgres failover smoke for the
   # ah-m0-hosted-cell-test NixOS VM test / minimal_hosted_cell_incus_harness).
   "crates/ah-m0-hosted-cell-check",
+  # Platform M16 local hosted-cell harness + adversarial-agent penetration tests
+  # (drives the REAL forced-RLS / admin-plane / billing / per-session-isolation
+  # code through a red-team runner + independent verifier for the
+  # ah-m16-hosted-cell-test NixOS VM test and the redteam_* verification tests).
+  "crates/ah-m16-redteam-check",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",

@@ -1,0 +1,67 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-m16-redteam-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Platform **M16** local hosted-cell harness + adversarial-agent penetration
+# tests. This crate is BOTH a library and a binary:
+#
+#   * The LIBRARY (`src/lib.rs` + `src/attacks/`, `src/runner.rs`,
+#     `src/gate.rs`) implements the M16 deliverables: the structured
+#     attack-brief catalog (one brief per security guarantee), the red-team
+#     RUNNER that executes every brief against the live hosted cell, the
+#     independent VERIFIER that re-runs a confirmed probe before it is filed,
+#     and the release GATE that blocks on any open confirmed critical/high
+#     cross-tenant or privilege-escalation finding. Every probe drives the REAL
+#     production security code (M1 forced-RLS + acting-org, M6 ah-billing
+#     monotonic projection + replay protection, M10 per-session isolation, M12
+#     admin plane / operator audience / two-person approval), never a
+#     reimplementation.
+#
+#   * The BINARY (`src/main.rs`) is the in-VM driver for the
+#     `ah-m16-hosted-cell-test` NixOS VM test (the `hosted-cell-boot` and
+#     `redteam-run` subcommands), composed across the hosted-cell Incus nodes.
+#
+# The four `redteam_*` verification tests live in `tests/m16_redteam.rs` and
+# run as fast in-process PostgreSQL integration tests (DATABASE_URL), so they
+# exercise the real RLS/admin/billing code in CI without the full VM build; the
+# `nixos_test_hosted_cell_boots_in_hosted_mode` system test runs against the
+# real multi-node hosted cell in the NixOS VM.
+
+[lib]
+name = "ah_m16_redteam_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-m16-redteam-check"
+path = "src/main.rs"
+
+[dependencies]
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-billing = { path = "../../platform/crates/ah-billing" }
+ah-cli = { path = "../ah-cli" }
+ah-vault-sync = { path = "../../platform/crates/ah-vault-sync" }
+axum = { version = "0.7", features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "postgres",
+  "any",
+  "migrate",
+] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

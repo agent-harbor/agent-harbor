@@ -133,7 +133,7 @@
           cp -a ${rustWorkspaceFilesetSource} "$out"
           chmod -R u+w "$out"
           mkdir -p "$out/platform/crates"
-          for crate in ah-platform-api ah-auth ah-vault-sync; do
+          for crate in ah-platform-api ah-auth ah-vault-sync ah-billing; do
             if [ -d "${inputs.platform}/crates/$crate" ]; then
               cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
             else
@@ -1301,6 +1301,52 @@
         };
       };
 
+      # Platform M16 local hosted-cell adversarial-pen-test harness binary. Drives
+      # the REAL hosted-cell boot (forced-RLS Postgres), the red-team runner +
+      # independent verifier over the attack-brief catalog (cross-tenant data
+      # planes, privilege escalation, admin-plane reachability, billing
+      # replay/reorder, machine-identity exfiltration, .dev→.com, RLS bypass), and
+      # the release gate for the ah-m16-hosted-cell-test NixOS VM test
+      # (nixos_test_hosted_cell_boots_in_hosted_mode). It depends on the full
+      # `ah-cli` (per-session isolation decision) + `ah-platform-api` (the
+      # hosted-cell boot path + admin plane) + `ah-billing` (the projection /
+      # entitlement guards), so it mirrors the M0/M8 harness system deps
+      # (onnxruntime + alsa via ah-cli).
+      ah-m16-redteam-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-m16-redteam-check";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        };
+        cargoBuildFlags = [
+          "-p"
+          "ah-m16-redteam-check"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor M16 hosted-cell adversarial penetration-test harness";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-m16-redteam-check";
+          platforms = platforms.linux;
+        };
+      };
+
 
       # Musl-based static ah-fs-snapshots-daemon binary
       # Fully static binary with no external dependencies.
@@ -1580,6 +1626,8 @@
         ah-m8-faults-check = ah-m8-faults-check-binary;
         # Platform M0: minimal hosted-cell multi-node harness
         ah-m0-hosted-cell-check = ah-m0-hosted-cell-check-binary;
+        # Platform M16: hosted-cell adversarial penetration-test harness
+        ah-m16-redteam-check = ah-m16-redteam-check-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
         llm-api-proxy-musl = llm-api-proxy-musl;
         llm-api-proxy-portable = llm-api-proxy-portable;

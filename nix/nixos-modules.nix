@@ -109,6 +109,20 @@
           ah-m0-hosted-cell-check = self'.packages.ah-m0-hosted-cell-check or null;
         };
 
+        # Platform M16: the local hosted-cell adversarial-pen-test harness — the
+        # forced-RLS HA Postgres pair behind a balancer (M0/M8-style) + a
+        # hosted-mode cell node that boots the full hosted cell through the
+        # production path (forced RLS + admin plane on its own audience + billing
+        # + per-session isolation, health-green) and runs the red-team campaign
+        # (runner + independent verifier) over the attack-brief catalog, asserting
+        # the release gate passes. Reuses the M0 hosted-cell composition and
+        # extends it into the full adversarial lane
+        # (nixos_test_hosted_cell_boots_in_hosted_mode).
+        ah-m16-hosted-cell-test = import ./nixos-modules/tests/ah-m16-hosted-cell-test.nix {
+          inherit pkgs system;
+          ah-m16-redteam-check = self'.packages.ah-m16-redteam-check or null;
+        };
+
         # ah-autoscaler-test is not yet implemented
         # TODO: Create test file when the module is ready for testing
       };
