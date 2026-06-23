@@ -27,6 +27,8 @@ USER_AH_ENROLL="ah-enroll"
 # without relying on a one-shot service.
 RUNTIME_DIR="/run/agent-harbor"
 TMPFILES_FRAGMENT="/usr/lib/tmpfiles.d/agent-harbor-enrollment-daemon.conf"
+SUDOERS_DIR="/etc/sudoers.d"
+SUDOERS_FRAGMENT="$SUDOERS_DIR/agent-harbor-ah-enroll-agent"
 
 group_exists() {
   getent group "$1" >/dev/null 2>&1
@@ -70,6 +72,21 @@ ensure_user() {
   fi
 }
 
+ensure_user_in_group() {
+  user="$1"
+  group="$2"
+  if command -v gpasswd >/dev/null 2>&1; then
+    gpasswd -a "$user" "$group" >/dev/null
+  elif command -v usermod >/dev/null 2>&1; then
+    usermod -a -G "$group" "$user"
+  elif command -v addgroup >/dev/null 2>&1; then
+    addgroup "$user" "$group" >/dev/null
+  else
+    echo "ERROR: no gpasswd, usermod, or addgroup found; cannot add '$user' to '$group'" >&2
+    return 1
+  fi
+}
+
 ensure_tmpfiles_fragment() {
   # Without systemd-tmpfiles we still try to create the runtime dir
   # directly so the daemon can write to it immediately after install.
@@ -92,6 +109,23 @@ EOF
   fi
 }
 
+ensure_sudoers_fragment() {
+  if [ ! -d /etc ]; then
+    return 0
+  fi
+
+  mkdir -p "$SUDOERS_DIR"
+  cat >"$SUDOERS_FRAGMENT" <<EOF
+# Created by agent-harbor enrollment-daemon postinstall.
+# Allows the ah-enrollment-daemon service account to run only the
+# internal helper that immediately drops privileges to the agent user.
+Defaults:$USER_AH_ENROLL env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *
+$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *
+EOF
+  chmod 0440 "$SUDOERS_FRAGMENT"
+}
+
 main() {
   if [ "$(id -u)" != "0" ]; then
     echo "ERROR: enrollment-daemon postinstall must run as root" >&2
@@ -102,7 +136,10 @@ main() {
   ensure_group "$GROUP_AH_ENROLL_ADMIN"
   ensure_group "$GROUP_AH_ENROLL_CLIENT"
   ensure_user "$USER_AH_ENROLL" "$GROUP_AH_ENROLL"
+  ensure_user_in_group "$USER_AH_ENROLL" "$GROUP_AH_ENROLL_ADMIN"
+  ensure_user_in_group "$USER_AH_ENROLL" "$GROUP_AH_ENROLL_CLIENT"
   ensure_tmpfiles_fragment
+  ensure_sudoers_fragment
 
   cat <<'EOM'
 

@@ -13,7 +13,8 @@
 #                               [--rebuild-from STAGE]
 #
 # --stage   How far to go: toolchain | project | starting-point (default)
-# --clean   Stage 3 from a clean HEAD; default is --dirty
+# --clean   Stage 3 from a clean HEAD; this is the default
+# --dirty   Stage 3 from an already-applied ah-workspace-delta state
 # --no-cache  Ignore existing snapshots; redo every stage
 # --rebuild-from STAGE  Invalidate this stage + all downstream
 #
@@ -36,7 +37,7 @@ source "$SCRIPT_DIR/lib/cache-key.sh"
 # ── Defaults / args ─────────────────────────────────────────────────────
 WORK_VM="ah-test-runner-macos"
 TARGET_STAGE="starting-point"
-DIRTY_MODE="dirty"
+DIRTY_MODE="clean"
 NO_CACHE=0
 REBUILD_FROM=""
 

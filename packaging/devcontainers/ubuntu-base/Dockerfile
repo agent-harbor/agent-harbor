@@ -91,6 +91,7 @@ RUN set -eux; \
     fi; \
     if ! getent group ah-enroll-admin  >/dev/null; then groupadd ah-enroll-admin; fi; \
     if ! getent group ah-enroll-client >/dev/null; then groupadd ah-enroll-client; fi; \
+    usermod -a -G ah-enroll-admin,ah-enroll-client ah-enroll; \
     # The upstream devcontainer base ships a `ubuntu` user at UID 1000; SC28
     # adds the AH `agent` system user at the canonical SC27 UID 605 alongside
     # so downstream substrates have a stable target.
@@ -107,6 +108,17 @@ RUN set -eux; \
 # with that convention.
 RUN echo 'agent ALL=(root) NOPASSWD: ALL' >/etc/sudoers.d/agent \
     && chmod 0440 /etc/sudoers.d/agent
+
+# The enrollment daemon runs as ah-enroll. It may only elevate to run
+# Agent Harbor's internal privilege-drop helper, which immediately
+# switches to the unprivileged agent user before spawning third-party
+# coding agents.
+RUN { \
+        echo 'Defaults:ah-enroll env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
+        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *'; \
+        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'; \
+    } >/etc/sudoers.d/ah-enroll-agent \
+    && chmod 0440 /etc/sudoers.d/ah-enroll-agent
 
 # ─── 5. SC17 MITM dev CA + command-trace shim ──────────────────────────────
 # Same shape as the SC11 nix-on-ubuntu-base hybrid: bake the MITM dev CA

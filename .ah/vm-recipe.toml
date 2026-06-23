@@ -47,11 +47,13 @@ timeout_secs = 1800
 # host_file / share) so the strict-TOML reader attaches them to the
 # enclosing [[stage]], not to the most recent sub-table.
 #
-# The SC5 bootstrap only depends on the stage script itself plus the
-# repo metadata that determines what a clone produces. No FSKit ext
-# sources (we don't build it); no lib/ helpers (the script is
-# self-contained, no `source`s).
-cache_key_inputs = ["scripts/dev-vm/stages/agent-harbor-bootstrap.sh"]
+# The substrate wrapper sources the shared Agent Harbor project
+# bootstrap component from the read-only repo share, so both scripts
+# must participate in the cache key.
+cache_key_inputs = [
+  "scripts/dev-vm/stages/agent-harbor-bootstrap.sh",
+  "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+]
 
 [stage.env]
 APPLE_DEVELOPMENT_TEAM = "22N368X833"

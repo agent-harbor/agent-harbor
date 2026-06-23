@@ -27,14 +27,16 @@
 #   * starting-point materialization for a specific commit
 #
 # Expected env:
-#   AH_PROJECT_ROOT — defaults to `/mnt/workspaces`. This is the
-#                     read-only project source share supplied by the
-#                     recipe driver.
-#   AH_PROJECT_BUILD_ROOT — defaults to `/workspaces/agent-harbor`.
-#                           The script copies AH_PROJECT_ROOT here
-#                           before running Linux build tools, so
-#                           host worktrees are never modified by
-#                           devcontainer image preparation.
+#   AH_PROJECT_SOURCE_ROOT — read-only source checkout mounted/copied
+#                            by the recipe driver. Defaults to
+#                            `/mnt/workspaces`.
+#   AH_PROJECT_BUILD_ROOT  — writable guest-local checkout used for
+#                            warmups and generated artifacts. Defaults
+#                            to `$HOME/agent-harbor`.
+#   AH_WORKSPACE_ISOLATION_MODE — defaults to `isolated`. Setting this
+#                            to `in-place` is the only way to allow
+#                            AH_PROJECT_BUILD_ROOT == AH_PROJECT_SOURCE_ROOT.
+#   AH_PROJECT_ROOT        — deprecated alias for AH_PROJECT_BUILD_ROOT.
 #   AH_SKIP_DEVSHELL_WARMUP — set to "1" to skip the nix-develop
 #                             warmup (useful when the operator is
 #                             iterating on the bootstrap stage
@@ -53,58 +55,82 @@ if [[ "$BASE_FLAVOR" == "ubuntu" ]]; then
   NIX_REQUIRED=0
 fi
 
-export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
+export PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
-SOURCE_ROOT="${AH_PROJECT_ROOT:-/mnt/workspaces}"
-PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-/workspaces/agent-harbor}"
+SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
+PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
+ISOLATION_MODE="${AH_WORKSPACE_ISOLATION_MODE:-isolated}"
+COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 
-can_sudo() {
-  command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1
-}
+if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" && "$ISOLATION_MODE" != "in-place" ]]; then
+  echo "FAIL: AH_PROJECT_BUILD_ROOT must not equal AH_PROJECT_SOURCE_ROOT unless AH_WORKSPACE_ISOLATION_MODE=in-place" >&2
+  echo "      source/build root: $PROJECT_ROOT" >&2
+  exit 2
+fi
 
-run_nix() {
-  if [[ "$(id -u)" == "0" ]]; then
-    env "NIX_CONFIG=$NIX_CONFIG" nix "$@"
-  elif can_sudo; then
-    sudo -n env "PATH=$PATH" "HOME=/root" "NIX_CONFIG=$NIX_CONFIG" nix "$@"
-  else
-    env "NIX_CONFIG=$NIX_CONFIG" nix "$@"
-  fi
-}
-
-run_nix_develop() {
-  run_nix develop . --accept-flake-config --command "$@" ||
-    run_nix develop path:. --accept-flake-config --command "$@"
-}
-
-chown_if_needed() {
-  if [[ "$(id -u)" == "0" ]] || ! can_sudo; then
-    return
-  fi
-  for path in "$@"; do
-    if [[ -e "$path" ]]; then
-      sudo -n chown -R "$(id -u):$(id -g)" "$path"
-    fi
-  done
-}
+if [[ ! -r "$COMMON" ]]; then
+  echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
+  exit 2
+fi
+# shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
+source "$COMMON"
 
 echo "==> [SC28 bootstrap] starting on $(hostname) as $USER_NAME" >&2
 echo "    base flavor:  $BASE_FLAVOR" >&2
 echo "    source root:  $SOURCE_ROOT" >&2
 echo "    project root: $PROJECT_ROOT" >&2
 
-if [[ ! -d "$SOURCE_ROOT" ]]; then
-  echo "FAIL: project source '$SOURCE_ROOT' is missing" >&2
-  exit 2
-fi
-
-if [[ "$SOURCE_ROOT" != "$PROJECT_ROOT" ]]; then
-  echo ">>> copying read-only project source into image-local workspace..." >&2
-  mkdir -p "$PROJECT_ROOT"
-  find "$PROJECT_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-  cp -a "$SOURCE_ROOT"/. "$PROJECT_ROOT"/
-fi
+ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
 cd "$PROJECT_ROOT"
+
+ah_devcontainer_ensure_group_member() {
+  local group="$1"
+  local user="$2"
+  local name passwd gid members tmp updated=0 found=0
+
+  if [[ ! -r /etc/group ]] || ! ah_project_can_sudo; then
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  while IFS=: read -r name passwd gid members || [[ -n "$name" ]]; do
+    if [[ "$name" == "$group" ]]; then
+      found=1
+      case ",$members," in
+      *,"$user",*) ;;
+      *)
+        if [[ -z "$members" ]]; then
+          members="$user"
+        else
+          members="$members,$user"
+        fi
+        updated=1
+        ;;
+      esac
+    fi
+    printf '%s:%s:%s:%s\n' "$name" "$passwd" "$gid" "$members"
+  done </etc/group >"$tmp"
+
+  if [[ "$found" != "1" ]]; then
+    rm -f "$tmp"
+    echo "WARN: group '$group' is missing; enrollment daemon may fail secure socket setup" >&2
+    return 0
+  fi
+
+  if [[ "$updated" != "1" ]]; then
+    rm -f "$tmp"
+    return 0
+  fi
+
+  echo ">>> adding $user to $group for enrollment-daemon socket ownership" >&2
+  sudo -n install -m 0644 "$tmp" /etc/group
+  rm -f "$tmp"
+}
+
+if id ah-enroll >/dev/null 2>&1; then
+  ah_devcontainer_ensure_group_member ah-enroll-admin ah-enroll
+  ah_devcontainer_ensure_group_member ah-enroll-client ah-enroll
+fi
 
 # 1. Sanity-check that the agentic toolchain inherited from
 # Layer-2.5 is available.
@@ -113,6 +139,34 @@ if ! command -v ah >/dev/null 2>&1; then
   exit 3
 fi
 echo "    ah:     $(command -v ah || echo '(missing)')" >&2
+ah --version >&2
+
+# Keep the project devcontainer's control-plane binary in lockstep with
+# the host checkout used to build the image. The Layer-2 base carries the
+# released `ah`, but dogfood review sessions often exercise protocol changes
+# in the local branch before the next base image exists.
+HOST_AH="${AH_HOST_AH_BINARY:-$SOURCE_ROOT/target/debug/ah}"
+if [[ ! -x "$HOST_AH" && -x /tmp/ah-vm-build/host-ah ]]; then
+  HOST_AH=/tmp/ah-vm-build/host-ah
+fi
+if [[ -x "$HOST_AH" ]]; then
+  BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"
+  echo ">>> installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
+  sudo -n install -d -m 0755 /usr/local/bin
+  sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
+  if [[ -d /etc/sudoers.d ]]; then
+    sudo -n install -m 0755 -d /etc/sudoers.d
+    {
+      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+      echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'
+    } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
+    sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
+  fi
+  echo "    ah:     $(command -v ah) (after host override)" >&2
+  ah --version >&2
+else
+  echo "WARN: host-side target/debug/ah missing; keeping base-image binary" >&2
+fi
 
 if [[ "$NIX_REQUIRED" == "1" ]]; then
   if ! command -v nix >/dev/null 2>&1; then
@@ -122,16 +176,7 @@ if [[ "$NIX_REQUIRED" == "1" ]]; then
 
   # Source whichever Nix profile exists so subsequent commands see
   # the same PATH and SSL settings as a login shell.
-  for nix_profile in \
-    "$USER_HOME/.nix-profile/etc/profile.d/nix.sh" \
-    /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh \
-    /etc/profile.d/nix.sh; do
-    if [[ -r "$nix_profile" ]]; then
-      # shellcheck disable=SC1090
-      source "$nix_profile"
-      break
-    fi
-  done
+  ah_project_source_nix_profiles "$USER_HOME" || true
 
   echo "    nix:    $(command -v nix) ($(nix --version 2>&1 | head -1))" >&2
 else
@@ -149,7 +194,8 @@ fi
 if [[ "$NIX_REQUIRED" == "1" && "${AH_SKIP_DEVSHELL_WARMUP:-0}" != "1" ]]; then
   echo ">>> warming nix develop (heavy on cold cache)..." >&2
   if [[ -f flake.nix ]]; then
-    run_nix_develop true
+    ah_project_warm_nix_develop "$PROJECT_ROOT"
+    ah_project_install_cached_devshell "$PROJECT_ROOT"
   else
     echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
     exit 5
@@ -160,23 +206,14 @@ fi
 # without this every ide-e2e-harness::* test fails for "Couldn't
 # find the node_modules state file".
 if [[ -f package.json && -f yarn.lock ]]; then
-  echo ">>> running yarn install..." >&2
-  if [[ "$NIX_REQUIRED" == "1" ]]; then
-    run_nix_develop yarn install --immutable
-  elif command -v yarn >/dev/null 2>&1; then
-    yarn install --immutable
-  else
-    echo "FAIL: package.json/yarn.lock present but yarn is not available" >&2
-    exit 6
-  fi
-  chown_if_needed node_modules .yarn/install-state.gz
+  ah_project_yarn_install "$PROJECT_ROOT" "$NIX_REQUIRED"
 fi
 
 # 6. Verification probe.
 echo ">>> [SC28 bootstrap] verification" >&2
 if [[ "$NIX_REQUIRED" == "1" ]]; then
   # nix-develop must produce a usable bash that can run `true`.
-  run_nix_develop true >/dev/null
+  ah_project_run_nix_develop true >/dev/null
   echo "    nix develop: usable" >&2
 fi
 if [[ -f package.json && -f yarn.lock ]]; then

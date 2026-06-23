@@ -17,6 +17,7 @@ Type=simple
 ExecStart=/usr/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
 User=ah-enroll
 Group=ah-enroll
+SupplementaryGroups=ah-enroll-admin ah-enroll-client
 
 RuntimeDirectory=agent-harbor
 RuntimeDirectoryMode=0755
