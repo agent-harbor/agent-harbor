@@ -134,6 +134,15 @@ ah-tui-fuzz-soak = { max-threads = 1 }
 # misses its deadline (they pass cleanly solo / at -j1). Cap concurrency so the
 # whole family stays deterministic under the full-workspace run.
 daemon-spawn-heavy = { max-threads = 2 }
+# The hosted_rls_boot tests drive the REAL hosted-server boot path against
+# PostgreSQL, which provisions/alters the CLUSTER-GLOBAL four roles
+# (ah_schema_owner / ah_request / ah_worker / ah_maintenance) via the platform
+# `run_migrations` (production role names, NOT per-test-suffixed). Two of these
+# tests running concurrently issue `CREATE ROLE` / `ALTER ROLE` against the same
+# shared `pg_authid` rows and PostgreSQL aborts one with `tuple concurrently
+# updated`. Each test still isolates its own DATABASE, so serializing the binary
+# (not the whole suite) removes the only shared-catalog contention point.
+hosted-rls-boot = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -143,6 +152,13 @@ daemon-spawn-heavy = { max-threads = 2 }
 filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Serialize the hosted_rls_boot binary: its tests share the cluster-global PG
+# roles (see the `hosted-rls-boot` group note) and otherwise race on
+# `pg_authid` with `tuple concurrently updated`.
+filter = 'package(ah-rest-server) & binary(hosted_rls_boot)'
+test-group = 'hosted-rls-boot'
 
 [[profile.default.overrides]]
 # ah-starting-point host_fs_agentfs tests exercise a shared AgentFS daemon/FUSE

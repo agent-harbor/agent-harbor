@@ -52,7 +52,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_rest_server::{DeploymentMode, Server, ServerConfig, config::PlatformConfig};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
-use sqlx::AnyPool;
+use sqlx::{AnyPool, Row};
 use std::sync::Once;
 
 const TEST_JWT_SECRET: &str = "hosted-rls-boot-test-secret-long-enough-for-hmac";
@@ -225,6 +225,98 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
     assert!(
         served,
         "the hosted server booted against forced-RLS PostgreSQL must serve /api/v1/healthz",
+    );
+}
+
+// ============================================================================
+// (a2) Co-application: the ah-local-db task `sessions` table and the platform
+//      cookie `auth_sessions` table must COEXIST on one hosted database.
+//
+// Regression for the hosted-correctness bug where the platform browser-cookie
+// session table was also named `sessions`: at boot `Database::open` applies the
+// ah-local-db migrations (creating the TASK `sessions` table with `task_id`),
+// then `ensure_hosted_db_foundation` applies the platform schema. When the
+// platform table shared the name, its `CREATE TABLE IF NOT EXISTS sessions`
+// NO-OPed against the task table and the follow-on
+// `CREATE INDEX ... ON sessions(user_id)` ERRORED (no `user_id` column) —
+// breaking M1 cookie-session auth on hosted. Renaming the platform table to
+// `auth_sessions` removes the collision; this test proves BOTH tables exist on
+// the SAME booted database with their DISTINCT identifying columns.
+// ============================================================================
+
+#[tokio::test]
+async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
+    let Some(admin_url) = admin_postgres_url() else {
+        eprintln!(
+            "task_sessions_and_auth_sessions_coexist_on_hosted_boot: DATABASE_URL not set to a \
+             PostgreSQL URL — skipping"
+        );
+        return;
+    };
+
+    let dbname = format!("rlsboot_coexist_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+
+    // Drive the REAL production hosted boot path: `Server::new` opens the
+    // ah-local-db `Database` (running its migrations, which create the TASK
+    // `sessions` table) and then runs `ensure_hosted_db_foundation`, which
+    // applies the platform schema (`auth_sessions`) on the SAME pool. Before the
+    // rename this boot failed on the duplicate `sessions` table.
+    let server = Server::new(hosted_config(&db_url)).await;
+    let server = match server {
+        Ok(s) => s,
+        Err(e) => {
+            drop_test_database(&admin_url, &dbname).await;
+            panic!(
+                "hosted server must boot with both ah-local-db task sessions and platform \
+                 auth_sessions co-applied to one database, got: {e}"
+            );
+        }
+    };
+
+    // The boot succeeded, which already proves the collision is gone (before the
+    // rename, the platform `CREATE INDEX ... ON sessions(user_id)` errored on the
+    // task `sessions` table and `Server::new` returned `Err`). Now inspect the
+    // live catalog on the SAME database the server migrated to prove the two
+    // tables are distinct, non-colliding entities with their identifying columns.
+    let probe = admin_pool(&db_url).await;
+    let column_count = |pool: AnyPool, table: &'static str, column: &'static str| async move {
+        let sql = format!(
+            "SELECT count(*) AS c FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = '{table}' AND column_name = '{column}'"
+        );
+        sqlx::query(&sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("catalog probe for {table}.{column} failed: {e}"))
+            .get::<i64, _>("c")
+    };
+
+    let task_sessions_task_id = column_count(probe.clone(), "sessions", "task_id").await;
+    let task_sessions_user_id = column_count(probe.clone(), "sessions", "user_id").await;
+    let auth_sessions_user_id = column_count(probe.clone(), "auth_sessions", "user_id").await;
+    let auth_sessions_task_id = column_count(probe.clone(), "auth_sessions", "task_id").await;
+    probe.close().await;
+    drop(server);
+
+    drop_test_database(&admin_url, &dbname).await;
+
+    assert_eq!(
+        task_sessions_task_id, 1,
+        "the ah-local-db task `sessions` table must exist with its `task_id` column",
+    );
+    assert_eq!(
+        task_sessions_user_id, 0,
+        "the task `sessions` table must NOT carry the cookie-session `user_id` column \
+         (that would mean the platform table collided onto it)",
+    );
+    assert_eq!(
+        auth_sessions_user_id, 1,
+        "the platform `auth_sessions` table must exist with its `user_id` column",
+    );
+    assert_eq!(
+        auth_sessions_task_id, 0,
+        "the platform `auth_sessions` table must NOT carry the task `task_id` column",
     );
 }
 
