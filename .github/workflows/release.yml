@@ -581,24 +581,15 @@ jobs:
           GHCR_ACTOR: ${{ github.actor }}
         run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
 
-      # M5: Push to public repository GHCR (agent-harbor/agent-harbor-public).
-      # Guarded by ENABLE_PUBLIC_RELEASE.
-      #
-      # NOTE: this step uses a classic PAT (PUBLIC_GHCR_PAT), NOT the CI Token
-      # Provider App. GitHub Apps cannot authenticate to ghcr.io at all — an App
-      # installation token can neither read nor write Packages, even with
-      # packages:write (platform limitation, confirmed 2026). Only GITHUB_TOKEN
-      # (same-repo only) or a PAT work against GHCR. Since this push is cross-repo
-      # (agent-harbor -> agent-harbor-public), GITHUB_TOKEN is out, so a PAT with
-      # write:packages on the agent-harbor org is required. The App is still used
-      # for all API-side cross-repo work (public release upload, content sync,
-      # submodule PR). See docs/contributors/how-to-set-up-cross-repo-github-app.md.
-      - name: Push to public GHCR
-        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
-        env:
-          GHCR_TOKEN: ${{ secrets.PUBLIC_GHCR_PAT }}
-          GHCR_ACTOR: ${{ vars.PUBLIC_GHCR_ACTOR || github.actor }}
-        run: just docker-push-public-ghcr "${GITHUB_REF_NAME#v}" "${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}" "${{ github.repository_owner }}"
+      # The public container image is the SAME package this job already pushed
+      # above (ghcr.io/<owner>/agent-harbor) with the ephemeral GITHUB_TOKEN — we
+      # do NOT maintain a separate agent-harbor-public image. GHCR package
+      # visibility is independent of repo visibility, so going public is a one-time
+      # visibility flip on that package at launch (Phase C), needing no stored or
+      # expiring credential. GitHub Apps cannot authenticate to ghcr.io at all, and
+      # a cross-repo GITHUB_TOKEN/PAT push would just reintroduce a long-lived
+      # secret — both avoided by publishing the existing package directly.
+      # See docs/contributors/how-to-set-up-cross-repo-github-app.md (Step 5).
 
       - name: Verify Docker image
         run: |
