@@ -90,6 +90,114 @@ pub struct InternalSession {
     pub fleet_assignment: Option<ah_rest_api_contract::FleetAssignment>,
 }
 
+fn starting_point_snapshot_reference(id: &str) -> SnapshotReference {
+    SnapshotReference {
+        kind: "starting-point".to_string(),
+        id: id.to_string(),
+        content_id: String::new(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct PersistedSessionRuntimeParts {
+    runtime: Option<RuntimeConfig>,
+    workspace: Option<WorkspaceInfo>,
+    sandbox: Option<SandboxConfig>,
+    tenant_id: Option<String>,
+    project_id: Option<String>,
+}
+
+fn default_runtime_config() -> RuntimeConfig {
+    RuntimeConfig {
+        runtime_type: RuntimeType::Local,
+        devcontainer_path: None,
+        resources: None,
+    }
+}
+
+fn persisted_runtime_config_json(session: &Session) -> String {
+    let mut value =
+        serde_json::to_value(&session.runtime).unwrap_or_else(|_| serde_json::json!({}));
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert(
+            "runtime".to_string(),
+            serde_json::to_value(&session.runtime).unwrap_or(serde_json::Value::Null),
+        );
+        map.insert(
+            "workspace".to_string(),
+            serde_json::to_value(&session.workspace).unwrap_or(serde_json::Value::Null),
+        );
+        if let Some(sandbox) = session.sandbox.as_ref() {
+            map.insert(
+                "sandbox".to_string(),
+                serde_json::to_value(sandbox).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let Some(tenant_id) = session.tenant_id.as_ref() {
+            map.insert("tenant_id".to_string(), serde_json::json!(tenant_id));
+        }
+        if let Some(project_id) = session.project_id.as_ref() {
+            map.insert("project_id".to_string(), serde_json::json!(project_id));
+        }
+    }
+    serde_json::to_string(&value)
+        .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
+}
+
+fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeParts {
+    let Some(raw) = raw else {
+        return PersistedSessionRuntimeParts::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return PersistedSessionRuntimeParts::default();
+    };
+
+    let runtime = value
+        .get("runtime")
+        .and_then(|runtime| serde_json::from_value::<RuntimeConfig>(runtime.clone()).ok())
+        .or_else(|| serde_json::from_value::<RuntimeConfig>(value.clone()).ok());
+    let workspace = value
+        .get("workspace")
+        .and_then(|workspace| serde_json::from_value::<WorkspaceInfo>(workspace.clone()).ok());
+    let sandbox = value
+        .get("sandbox")
+        .and_then(|sandbox| serde_json::from_value::<SandboxConfig>(sandbox.clone()).ok());
+    let tenant_id = value
+        .get("tenant_id")
+        .or_else(|| value.get("tenantId"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let project_id = value
+        .get("project_id")
+        .or_else(|| value.get("projectId"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    PersistedSessionRuntimeParts {
+        runtime,
+        workspace,
+        sandbox,
+        tenant_id,
+        project_id,
+    }
+}
+
+fn parse_task_labels(raw: Option<&str>) -> HashMap<String, String> {
+    let Some(raw) = raw else {
+        return HashMap::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HashMap::new();
+    }
+
+    serde_json::from_str::<HashMap<String, String>>(trimmed).unwrap_or_else(|_| {
+        let mut labels = HashMap::new();
+        labels.insert("task".to_string(), raw.to_string());
+        labels
+    })
+}
+
 /// Session store interface
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
@@ -239,6 +347,13 @@ fn is_legacy_unscoped_session_tenant(tenant_id: &str) -> bool {
     tenant_id == "default" || TenantId::new(tenant_id).is_err()
 }
 
+fn session_record_matches_status_filter(record: &SessionRecord, filters: &FilterQuery) -> bool {
+    filters
+        .status
+        .as_ref()
+        .is_none_or(|status_filter| record.status.eq_ignore_ascii_case(status_filter.as_str()))
+}
+
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
@@ -339,7 +454,10 @@ impl SessionStore for InMemorySessionStore {
                     continues_from: None,
                     forked_from: None,
                     agentfs_branch_id: None,
-                    base_snapshot: None,
+                    base_snapshot: request
+                        .from_snapshot
+                        .as_deref()
+                        .map(starting_point_snapshot_reference),
                     head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -806,9 +924,7 @@ impl DatabaseSessionStore {
             agent_config: Some(
                 serde_json::to_string(&session.session.agent).unwrap_or("{}".to_string()),
             ),
-            runtime_config: Some(
-                serde_json::to_string(&session.session.runtime).unwrap_or("{}".to_string()),
-            ),
+            runtime_config: Some(persisted_runtime_config_json(&session.session)),
             parent_session_ids: Some(
                 serde_json::to_string(&session.session.parent_session_ids)
                     .unwrap_or_else(|_| "[]".to_string()),
@@ -852,15 +968,7 @@ impl DatabaseSessionStore {
             TaskInfo {
                 prompt: task_record.prompt.clone(),
                 attachments: HashMap::new(), // TODO: Implement attachments
-                labels: if let Some(ref labels_str) = task_record.labels {
-                    // Parse labels as JSON or simple key=value format
-                    // For now, create a simple label
-                    let mut labels = HashMap::new();
-                    labels.insert("task".to_string(), labels_str.to_string());
-                    labels
-                } else {
-                    HashMap::new()
-                },
+                labels: parse_task_labels(task_record.labels.as_deref()),
             }
         } else {
             TaskInfo {
@@ -870,18 +978,14 @@ impl DatabaseSessionStore {
             }
         };
 
-        // Extract sandbox config from runtime_config JSON.
-        // The create_session handler stores an ExtendedRuntimeConfig with sandbox field.
-        let sandbox_config: Option<SandboxConfig> =
-            record.runtime_config.as_ref().and_then(|config| {
-                #[derive(serde::Deserialize)]
-                struct ExtendedRuntimeConfig {
-                    sandbox: Option<SandboxConfig>,
-                }
-                serde_json::from_str::<ExtendedRuntimeConfig>(config)
-                    .ok()
-                    .and_then(|ext| ext.sandbox)
-            });
+        let persisted = parse_persisted_runtime_config(record.runtime_config.as_deref());
+        let runtime = persisted.runtime.clone().unwrap_or_else(default_runtime_config);
+        let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
+            snapshot_provider: "in_place".to_string(),
+            mount_path: record.workspace_path.clone().unwrap_or("/tmp/workspace".to_string()),
+            host: None,
+            devcontainer_details: None,
+        });
 
         let session_id = record.id.clone();
         let parent_session_ids = record
@@ -917,8 +1021,8 @@ impl DatabaseSessionStore {
         InternalSession {
             session: Session {
                 id: record.id,
-                tenant_id: None,  // TODO: Implement tenant lookup
-                project_id: None, // TODO: Implement project lookup
+                tenant_id: persisted.tenant_id,
+                project_id: persisted.project_id,
                 task: task_info,
                 agent: record
                     .agent_config
@@ -935,21 +1039,8 @@ impl DatabaseSessionStore {
                         display_name: None,
                         acp_stdio_launch_command: None,
                     }),
-                runtime: record
-                    .runtime_config
-                    .as_ref()
-                    .and_then(|config| serde_json::from_str(config).ok())
-                    .unwrap_or(RuntimeConfig {
-                        runtime_type: RuntimeType::Local,
-                        devcontainer_path: None,
-                        resources: None,
-                    }),
-                workspace: WorkspaceInfo {
-                    snapshot_provider: "in_place".to_string(),
-                    mount_path: record.workspace_path.unwrap_or("/tmp/workspace".to_string()),
-                    host: None,
-                    devcontainer_details: None,
-                },
+                runtime,
+                workspace,
                 vcs: task
                     .as_ref()
                     .map(|task_record| VcsInfo {
@@ -962,7 +1053,7 @@ impl DatabaseSessionStore {
                         branch: None,
                         commit: None,
                     }),
-                sandbox: sandbox_config,
+                sandbox: persisted.sandbox,
                 // TODO: Persist and retrieve llm_provider from database
                 llm_provider: None,
                 status: Self::string_to_session_status(&record.status),
@@ -1174,7 +1265,10 @@ impl SessionStore for DatabaseSessionStore {
                         continues_from: None,
                         forked_from: None,
                         agentfs_branch_id: None,
-                        base_snapshot: None,
+                        base_snapshot: request
+                            .from_snapshot
+                            .as_deref()
+                            .map(starting_point_snapshot_reference),
                         head_snapshot: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1194,6 +1288,7 @@ impl SessionStore for DatabaseSessionStore {
                     snapshot_provider = %internal_session.session.workspace.snapshot_provider,
                     "create_session: caching session with snapshot_provider"
                 );
+                let runtime_config_json = persisted_runtime_config_json(&internal_session.session);
                 self.sessions.write().await.insert(session_id.clone(), internal_session);
 
                 // Seed per-session event history and broadcaster (in-memory)
@@ -1240,9 +1335,7 @@ impl SessionStore for DatabaseSessionStore {
                         agent_config: Some(
                             serde_json::to_string(agent_config).unwrap_or("{}".to_string()),
                         ),
-                        runtime_config: Some(
-                            serde_json::to_string(&request.runtime).unwrap_or("{}".to_string()),
-                        ),
+                        runtime_config: Some(runtime_config_json),
                         parent_session_ids: Some(
                             serde_json::to_string(
                                 &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
@@ -1254,7 +1347,7 @@ impl SessionStore for DatabaseSessionStore {
                         forked_from_moment_id: None,
                         forked_from_snapshot_id: None,
                         agentfs_branch_id: None,
-                        base_snapshot_id: None,
+                        base_snapshot_id: request.from_snapshot.clone(),
                         head_snapshot_id: None,
                     };
                     session_store.insert(&session_record).await?;
@@ -1565,20 +1658,30 @@ impl SessionStore for DatabaseSessionStore {
 
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
+        } else if let Some(ref status) = filters.status {
+            session_store.list_by_status(&status.to_lowercase()).await?
         } else {
             session_store.list().await?
         };
 
-        for record in session_records {
-            if !sessions_map.contains_key(&record.id) {
-                // Session not in cache - reconstruct from DB
-                let task_record = task_store.get_by_session(&record.id).await?;
-                let internal_session = Self::record_to_internal_session(record, task_record);
-                sessions_map.insert(
-                    internal_session.session.id.clone(),
-                    internal_session.session,
-                );
-            }
+        let missing_records = session_records
+            .into_iter()
+            .filter(|record| {
+                !sessions_map.contains_key(&record.id)
+                    && session_record_matches_status_filter(record, filters)
+            })
+            .collect::<Vec<_>>();
+        let missing_session_ids =
+            missing_records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+        let task_records = task_store.list_by_sessions(&missing_session_ids).await?;
+
+        for record in missing_records {
+            let task_record = task_records.get(&record.id).cloned();
+            let internal_session = Self::record_to_internal_session(record, task_record);
+            sessions_map.insert(
+                internal_session.session.id.clone(),
+                internal_session.session,
+            );
         }
 
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
@@ -1627,20 +1730,31 @@ impl SessionStore for DatabaseSessionStore {
 
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
+        } else if let Some(ref status) = filters.status {
+            session_store.list_by_status(&status.to_lowercase()).await?
         } else {
             session_store.list().await?
         };
 
-        for record in session_records {
-            if !sessions_map.contains_key(&record.id) {
-                let task_record = task_store.get_by_session(&record.id).await?;
-                let mut internal_session = Self::record_to_internal_session(record, task_record);
-                internal_session.session.tenant_id = Some(tenant_id.to_string());
-                sessions_map.insert(
-                    internal_session.session.id.clone(),
-                    internal_session.session,
-                );
-            }
+        let missing_records = session_records
+            .into_iter()
+            .filter(|record| {
+                !sessions_map.contains_key(&record.id)
+                    && session_record_matches_status_filter(record, filters)
+            })
+            .collect::<Vec<_>>();
+        let missing_session_ids =
+            missing_records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+        let task_records = task_store.list_by_sessions(&missing_session_ids).await?;
+
+        for record in missing_records {
+            let task_record = task_records.get(&record.id).cloned();
+            let mut internal_session = Self::record_to_internal_session(record, task_record);
+            internal_session.session.tenant_id = Some(tenant_id.to_string());
+            sessions_map.insert(
+                internal_session.session.id.clone(),
+                internal_session.session,
+            );
         }
 
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
@@ -1854,6 +1968,211 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn database_store_preserves_from_snapshot_as_starting_point_base() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut request = test_request(None);
+        request.from_snapshot = Some("clean".to_string());
+
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let cached = store.get_session(&session_id).await?.expect("cached session");
+        let base = cached
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("fromSnapshot should be retained on the session");
+
+        assert_eq!(base.kind, "starting-point");
+        assert_eq!(base.id, "clean");
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(record.base_snapshot_id.as_deref(), Some("clean"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_db_fallback_preserves_vm_workspace_metadata() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let now = Utc::now();
+        let session_id = "vm-session-devcontainer-db-fallback";
+        let prompt = "validate devcontainer monitoring metadata";
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let owner_url = "http://127.0.0.1:3001";
+        let mut labels = HashMap::new();
+        labels.insert("ah.owner_rest_base_url".to_string(), owner_url.to_string());
+        labels.insert("review.focus".to_string(), "devcontainer".to_string());
+
+        let internal = InternalSession {
+            session: Session {
+                id: session_id.to_string(),
+                tenant_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                project_id: Some("project-devcontainer".to_string()),
+                task: TaskInfo {
+                    prompt: prompt.to_string(),
+                    attachments: HashMap::new(),
+                    labels: labels.clone(),
+                },
+                agent: AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "default".to_string(),
+                    count: 1,
+                    settings: HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+                runtime: RuntimeConfig {
+                    runtime_type: RuntimeType::Devcontainer,
+                    devcontainer_path: Some(image.to_string()),
+                    resources: None,
+                },
+                workspace: WorkspaceInfo {
+                    snapshot_provider: "devcontainer".to_string(),
+                    mount_path: "/home/agent/agent-harbor".to_string(),
+                    host: Some(image.to_string()),
+                    devcontainer_details: None,
+                },
+                vcs: VcsInfo {
+                    repo_url: None,
+                    branch: None,
+                    commit: None,
+                },
+                sandbox: None,
+                llm_provider: None,
+                status: SessionStatus::Running,
+                started_at: Some(now),
+                ended_at: None,
+                parent_session_ids: Vec::new(),
+                continues_from: None,
+                forked_from: None,
+                agentfs_branch_id: None,
+                base_snapshot: None,
+                head_snapshot: None,
+                links: SessionLinks {
+                    self_link: format!("/api/v1/sessions/{session_id}"),
+                    events: format!("/api/v1/sessions/{session_id}/events"),
+                    logs: format!("/api/v1/sessions/{session_id}/logs"),
+                },
+            },
+            created_at: now,
+            updated_at: now,
+            logs: Vec::new(),
+            events: Vec::new(),
+            observed_timeline: None,
+            fleet_assignment: None,
+        };
+        let launch_params = TaskLaunchParamsRecord {
+            id: 0,
+            session_id: session_id.to_string(),
+            prompt: prompt.to_string(),
+            repo_url: None,
+            branch: None,
+            commit: None,
+            delivery: None,
+            instances: None,
+            labels: Some(serde_json::to_string(&labels)?),
+            browser_automation: 1,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        };
+
+        store.insert_session(internal, None, Some(launch_params)).await?;
+
+        let fresh_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let loaded = fresh_store
+            .get_session(session_id)
+            .await?
+            .expect("session should load from DB fallback");
+
+        assert_eq!(loaded.session.task.prompt, prompt);
+        assert_eq!(
+            loaded.session.tenant_id.as_deref(),
+            Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        );
+        assert_eq!(
+            loaded.session.project_id.as_deref(),
+            Some("project-devcontainer")
+        );
+        assert_eq!(
+            loaded.session.runtime.runtime_type,
+            RuntimeType::Devcontainer
+        );
+        assert_eq!(
+            loaded.session.runtime.devcontainer_path.as_deref(),
+            Some(image)
+        );
+        assert_eq!(loaded.session.workspace.snapshot_provider, "devcontainer");
+        assert_eq!(
+            loaded.session.workspace.mount_path,
+            "/home/agent/agent-harbor"
+        );
+        assert_eq!(loaded.session.workspace.host.as_deref(), Some(image));
+        assert_eq!(
+            loaded.session.task.labels.get("ah.owner_rest_base_url").map(String::as_str),
+            Some(owner_url)
+        );
+        assert_eq!(
+            loaded.session.task.labels.get("review.focus").map(String::as_str),
+            Some("devcontainer")
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_list_sessions_for_tenant_filters_status_from_persisted_rows()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("list-sessions-for-tenant-status-filter")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+
+        let mut running_request = test_request(None);
+        running_request.prompt = "running session prompt".to_string();
+        let running_id =
+            store.create_session(&running_request).await?.pop().expect("running session id");
+        let mut running =
+            store.get_session(&running_id).await?.expect("running session should be cached");
+        running.session.status = SessionStatus::Running;
+        store.update_session(&running_id, &running).await?;
+        log.record(format!("created running session {running_id}"))?;
+
+        let mut stopped_request = test_request(None);
+        stopped_request.prompt = "stopped session prompt".to_string();
+        let stopped_id =
+            store.create_session(&stopped_request).await?.pop().expect("stopped session id");
+        let mut stopped =
+            store.get_session(&stopped_id).await?.expect("stopped session should be cached");
+        stopped.session.status = SessionStatus::Stopped;
+        store.update_session(&stopped_id, &stopped).await?;
+        log.record(format!("marked session {stopped_id} stopped"))?;
+
+        let fresh_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let filters = FilterQuery {
+            status: Some("running".to_string()),
+            ..FilterQuery::default()
+        };
+        let tenant = TenantContext::default();
+        let sessions = fresh_store
+            .list_sessions_for_tenant(&filters, tenant.tenant_id().as_str(), false)
+            .await?;
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, running_id);
+        assert_eq!(sessions[0].task.prompt, "running session prompt");
+        assert_eq!(sessions[0].status, SessionStatus::Running);
+        assert_ne!(sessions[0].id, stopped_id);
+
+        Ok(())
     }
 
     #[tokio::test]

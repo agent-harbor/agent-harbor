@@ -232,7 +232,7 @@ fn test_cli_parsing_review_security_suite_jobs_multiplexer() {
     assert_eq!(args.common.jobs, Some(4));
     assert_eq!(
         args.common.multiplexer,
-        Some(ah_cli::review::ReviewMultiplexer::Tmux)
+        Some(ah_cli::tui::TerminalMultiplexer::Tmux)
     );
     assert_eq!(
         args.common.working_copy.map(|mode| mode.as_str()),

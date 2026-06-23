@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::{AnyPool, Row};
+use std::collections::HashMap;
 use std::str::FromStr;
 
 // =============================================================================
@@ -1038,6 +1039,36 @@ impl<'a> SessionStore<'a> {
         }
         Ok(result)
     }
+
+    /// List sessions with the given status ordered by start time (newest first).
+    ///
+    /// Only returns sessions that belong to the current tenant. This uses the
+    /// `sessions(tenant_id, status)` index and is intended for dashboard and
+    /// monitoring paths that commonly ask for only active sessions.
+    pub async fn list_by_status(&self, status: &str) -> crate::Result<Vec<SessionRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                   mux_session, mux_window, pane_left, pane_right, pid_agent, status,
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+            FROM sessions
+            WHERE tenant_id = ? AND status = ?
+            ORDER BY started_at DESC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(status)
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        Ok(result)
+    }
 }
 
 /// Per-session AHR recording index row.
@@ -1278,23 +1309,68 @@ impl<'a> TaskLaunchParamsStore<'a> {
         .await?;
 
         match row {
-            Some(row) => Ok(Some(TaskLaunchParamsRecord {
-                id: row.try_get(0)?,
-                session_id: row.try_get(1)?,
-                prompt: row.try_get(2)?,
-                repo_url: row.try_get(3)?,
-                branch: row.try_get(4)?,
-                commit: row.try_get(5)?,
-                delivery: row.try_get(6)?,
-                instances: row.try_get(7)?,
-                labels: row.try_get(8)?,
-                browser_automation: row.try_get(9)?,
-                browser_profile: row.try_get(10)?,
-                chatgpt_username: row.try_get(11)?,
-                codex_workspace: row.try_get(12)?,
-            })),
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Get task launch parameters for many session IDs in one tenant-scoped query.
+    ///
+    /// Session list endpoints often reconstruct dozens or thousands of sessions at
+    /// once. Fetching launch params one session at a time turns those endpoints
+    /// into an avoidable N+1 query pattern, which is especially visible in the
+    /// live monitoring UI.
+    pub async fn list_by_sessions(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashMap<String, TaskLaunchParamsRecord>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut records = HashMap::new();
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                r#"
+                SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
+                FROM task_launch_params
+                WHERE tenant_id = ? AND session_id IN ({placeholders})
+                "#
+            );
+            let mut query = sqlx::query(&sql).bind(self.tenant.tenant_id().as_str());
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+
+            let rows = query.fetch_all(self.pool).await?;
+            for row in rows {
+                let record = Self::map_row(&row)?;
+                records.insert(record.session_id.clone(), record);
+            }
+        }
+
+        Ok(records)
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<TaskLaunchParamsRecord> {
+        Ok(TaskLaunchParamsRecord {
+            id: row.try_get(0)?,
+            session_id: row.try_get(1)?,
+            prompt: row.try_get(2)?,
+            repo_url: row.try_get(3)?,
+            branch: row.try_get(4)?,
+            commit: row.try_get(5)?,
+            delivery: row.try_get(6)?,
+            instances: row.try_get(7)?,
+            labels: row.try_get(8)?,
+            browser_automation: row.try_get(9)?,
+            browser_profile: row.try_get(10)?,
+            chatgpt_username: row.try_get(11)?,
+            codex_workspace: row.try_get(12)?,
+        })
     }
 }
 
@@ -2804,8 +2880,42 @@ impl<'a> AuditEventStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Database, TenantContext};
+    use crate::{Database, TenantContext, TenantId};
     use std::io::Write;
+    use std::path::PathBuf;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-local-db-test-logs");
+            std::fs::create_dir_all(&dir).expect("create test log dir");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::File::create(&path).expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
 
     /// Helper to create an in-memory database for testing.
     async fn setup_test_db() -> Database {
@@ -2826,6 +2936,59 @@ mod tests {
             })
             .await
             .expect("Failed to insert test task");
+    }
+
+    #[tokio::test]
+    async fn task_launch_params_list_by_sessions_is_tenant_scoped() {
+        let mut log = TestLog::new("task-launch-params-list-by-sessions");
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = TaskLaunchParamsStore::new(db.pool(), &tenant_a);
+        let store_b = TaskLaunchParamsStore::new(db.pool(), &tenant_b);
+        test_insert_minimal_session_row(db.pool(), "session-a", tenant_a.tenant_id().as_str())
+            .await
+            .expect("insert tenant a session");
+        test_insert_minimal_session_row(db.pool(), "session-b", tenant_b.tenant_id().as_str())
+            .await
+            .expect("insert tenant b session");
+
+        let record_a = TaskLaunchParamsRecord {
+            id: 0,
+            session_id: "session-a".to_string(),
+            prompt: "tenant a prompt".to_string(),
+            repo_url: Some("https://example.invalid/a.git".to_string()),
+            branch: Some("main".to_string()),
+            commit: None,
+            delivery: None,
+            instances: Some(1),
+            labels: None,
+            browser_automation: 0,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        };
+        let record_b = TaskLaunchParamsRecord {
+            session_id: "session-b".to_string(),
+            prompt: "tenant b prompt".to_string(),
+            ..record_a.clone()
+        };
+        store_a.insert(&record_a).await.expect("insert tenant a params");
+        store_b.insert(&record_b).await.expect("insert tenant b params");
+        log.record("inserted task launch params for two tenants");
+
+        let found = store_a
+            .list_by_sessions(&["session-a".to_string(), "session-b".to_string()])
+            .await
+            .expect("bulk lookup");
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found.get("session-a").map(|record| record.prompt.as_str()),
+            Some("tenant a prompt")
+        );
+        assert!(!found.contains_key("session-b"));
     }
 
     #[tokio::test]
@@ -2874,6 +3037,58 @@ mod tests {
         assert_eq!(
             already_stopped.ended_at.as_deref(),
             Some("2026-06-01T00:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_store_list_by_status_is_tenant_scoped() {
+        let mut log = TestLog::new("session-store-list-by-status");
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = SessionStore::new(db.pool(), &tenant_a);
+        let store_b = SessionStore::new(db.pool(), &tenant_b);
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-running",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant a running session");
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-stopped",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant a stopped session");
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-b-running",
+            tenant_b.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant b running session");
+        store_a
+            .update_status("tenant-a-stopped", "stopped", Some("2026-06-01T00:00:00Z"))
+            .await
+            .expect("mark tenant a control session stopped");
+        log.record("inserted running/stopped sessions across tenants");
+
+        let tenant_a_running =
+            store_a.list_by_status("running").await.expect("list tenant a running sessions");
+        let tenant_b_running =
+            store_b.list_by_status("running").await.expect("list tenant b running sessions");
+
+        assert_eq!(
+            tenant_a_running.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec!["tenant-a-running"]
+        );
+        assert_eq!(
+            tenant_b_running.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec!["tenant-b-running"]
         );
     }
 

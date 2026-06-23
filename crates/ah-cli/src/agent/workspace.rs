@@ -13,7 +13,11 @@
 
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::WorkspacePrepareOutput;
+use ah_domain_types::starting_point::StorageBackend;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
+use ah_local_db::{
+    Database, StartingPointFilter, StartingPointRecord, StartingPointStore, TenantContext,
+};
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::io::{self, Write};
@@ -65,6 +69,15 @@ pub struct WorkspacePrepareArgs {
     /// Working directory to prepare workspace from
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+
+    /// Starting point mode or ID to restore before creating the writable workspace.
+    ///
+    /// Accepted values are `clean`, `dirty`, or a specific starting-point ID.
+    /// `clean` resolves to the newest clean-build starting point for the current
+    /// repository and HEAD commit. `dirty` resolves to the newest dirty starting
+    /// point for the current repository.
+    #[arg(long)]
+    pub from_snapshot: Option<String>,
 
     /// Output result as JSON for scripting
     #[arg(long)]
@@ -154,6 +167,13 @@ impl WorkspacePrepareArgs {
             self.fs_snapshots
         );
 
+        if self.from_snapshot.is_some() && self.working_copy == WorkingCopyMode::InPlace {
+            anyhow::bail!(
+                "--from-snapshot cannot be combined with --working-copy in-place; \
+                 use --working-copy worktree or an isolated CoW mode"
+            );
+        }
+
         // Handle in-place mode - just output the current directory
         if self.working_copy == WorkingCopyMode::InPlace {
             let cwd = self
@@ -213,6 +233,61 @@ impl WorkspacePrepareArgs {
             "Preparing workspace from repository path: {}",
             repo_path.display()
         );
+
+        if let Some(ref selector) = self.from_snapshot {
+            let record = resolve_starting_point_record(selector, &repo_path).await?;
+            let snapshot = snapshot_ref_from_record(&record)?;
+            let provider = provider_for_snapshot_kind(&snapshot.provider)?;
+            let branch_mode =
+                branch_mode_for_snapshot(snapshot.provider.clone(), self.working_copy);
+
+            if branch_mode != self.working_copy {
+                #[allow(clippy::disallowed_methods)]
+                {
+                    eprintln!(
+                        "warning: starting point '{}' was created by Git; restoring with worktree mode",
+                        record.id
+                    );
+                }
+            }
+
+            let workspace = provider.branch_from_snapshot(&snapshot, branch_mode).map_err(|e| {
+                anyhow::anyhow!("Failed to restore starting point '{}': {}", record.id, e)
+            })?;
+
+            let task_branch = if let Some(ref task_id) = self.task_id {
+                tracing::info!(
+                    task_id = %task_id,
+                    workspace_path = %workspace.exec_path.display(),
+                    base_branch = ?self.base_branch,
+                    "Creating task branch in restored starting-point workspace"
+                );
+                match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref())
+                {
+                    Ok(()) => Some(task_id.clone()),
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            task_id = %task_id,
+                            "Failed to create task branch"
+                        );
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+
+            emit_workspace_prepare_output(
+                self.json,
+                &workspace.exec_path,
+                branch_mode.as_str(),
+                &format!("{:?}", workspace.provider).to_lowercase(),
+                Some(&workspace.cleanup_token),
+                task_branch.as_deref(),
+            )?;
+            return Ok(());
+        }
 
         let (effective_fs_snapshots, diagnostic) = resolve_workspace_prepare_fs_snapshots(
             self.fs_snapshots,
@@ -475,6 +550,206 @@ impl WorkspacePrepareArgs {
         // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
+    }
+}
+
+fn emit_workspace_prepare_output(
+    json: bool,
+    exec_path: &Path,
+    working_copy: &str,
+    provider: &str,
+    cleanup_token: Option<&str>,
+    task_branch: Option<&str>,
+) -> anyhow::Result<()> {
+    if json {
+        let result = WorkspacePrepareOutput {
+            exec_path: exec_path.to_path_buf(),
+            working_copy: working_copy.to_string(),
+            provider: provider.to_string(),
+            cleanup_token: cleanup_token.map(str::to_string),
+            task_branch: task_branch.map(str::to_string),
+        };
+        writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
+    } else {
+        writeln!(
+            io::stdout(),
+            "Prepared workspace at: {}",
+            exec_path.display()
+        )?;
+        writeln!(io::stdout(), "Working copy mode: {working_copy}")?;
+        writeln!(io::stdout(), "Provider: {provider}")?;
+        match cleanup_token {
+            Some(token) => writeln!(io::stdout(), "Cleanup token: {token}")?,
+            None => writeln!(io::stdout(), "Cleanup token: (none)")?,
+        }
+        if let Some(branch) = task_branch {
+            writeln!(io::stdout(), "Task branch: {branch}")?;
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_starting_point_record(
+    selector: &str,
+    repo_path: &Path,
+) -> anyhow::Result<StartingPointRecord> {
+    let db = Database::open_default()
+        .await
+        .context("Failed to open starting-point database")?;
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+
+    match selector {
+        "clean" => {
+            let repo_url = canonical_repo_url(repo_path)?;
+            let commit = resolve_head_commit(repo_path)?;
+            let mut records = store
+                .find_by_commit(
+                    &repo_url,
+                    &commit,
+                    &StartingPointFilter {
+                        kind: Some("clean-build".to_string()),
+                        limit: Some(1),
+                    },
+                )
+                .await
+                .context("Failed to query clean starting points")?;
+            records.pop().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No clean-build starting point found for {} at {}; create one with \
+                     `ah starting-points create {}` before using --from-snapshot clean",
+                    repo_url,
+                    commit,
+                    repo_url
+                )
+            })
+        }
+        "dirty" => {
+            let repo_url = canonical_repo_url(repo_path)?;
+            let records = store
+                .list_by_repo(&repo_url)
+                .await
+                .context("Failed to query dirty starting points")?;
+            records.into_iter().find(|record| record.kind == "dirty").ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No dirty starting point found for {}; capture one with \
+                         `ah starting-points capture {}` before using --from-snapshot dirty",
+                    repo_url,
+                    repo_url
+                )
+            })
+        }
+        id => store
+            .get(id)
+            .await
+            .with_context(|| format!("Failed to query starting point '{id}'"))?
+            .ok_or_else(|| anyhow::anyhow!("Starting point '{id}' not found")),
+    }
+}
+
+fn canonical_repo_url(repo_path: &Path) -> anyhow::Result<String> {
+    let repo_path = std::fs::canonicalize(repo_path)
+        .with_context(|| format!("Failed to resolve repository path: {}", repo_path.display()))?;
+    repo_path
+        .to_str()
+        .map(str::to_string)
+        .context("Repository path is not valid UTF-8")
+}
+
+fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_path)
+        .output()
+        .with_context(|| format!("Failed to resolve HEAD in {}", repo_path.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "Failed to resolve HEAD in {}: {}",
+            repo_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn snapshot_ref_from_record(
+    record: &StartingPointRecord,
+) -> anyhow::Result<ah_fs_snapshots::SnapshotRef> {
+    let storage: StorageBackend =
+        serde_json::from_str(&record.storage_json).with_context(|| {
+            format!(
+                "Starting point '{}' has invalid storage metadata",
+                record.id
+            )
+        })?;
+    match storage {
+        StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            snapshot_meta,
+        } => Ok(ah_fs_snapshots::SnapshotRef {
+            id: snapshot_id,
+            label: Some(record.id.clone()),
+            provider: provider_kind,
+            meta: snapshot_meta,
+        }),
+    }
+}
+
+fn provider_for_snapshot_kind(
+    kind: &ah_fs_snapshots::SnapshotProviderKind,
+) -> anyhow::Result<Box<dyn FsSnapshotProvider>> {
+    match kind {
+        ah_fs_snapshots::SnapshotProviderKind::Git => {
+            Ok(Box::new(ah_fs_snapshots::GitProvider::new()))
+        }
+        ah_fs_snapshots::SnapshotProviderKind::AgentFs => {
+            Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+        }
+        ah_fs_snapshots::SnapshotProviderKind::Zfs => {
+            #[cfg(feature = "zfs")]
+            {
+                Ok(Box::new(ah_fs_snapshots::ZfsProvider::new()))
+            }
+            #[cfg(not(feature = "zfs"))]
+            {
+                anyhow::bail!(
+                    "Starting point uses ZFS, but this binary was built without ZFS support"
+                )
+            }
+        }
+        ah_fs_snapshots::SnapshotProviderKind::Btrfs => {
+            #[cfg(feature = "btrfs")]
+            {
+                Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new()))
+            }
+            #[cfg(not(feature = "btrfs"))]
+            {
+                anyhow::bail!(
+                    "Starting point uses Btrfs, but this binary was built without Btrfs support"
+                )
+            }
+        }
+        ah_fs_snapshots::SnapshotProviderKind::Auto
+        | ah_fs_snapshots::SnapshotProviderKind::Disable => {
+            anyhow::bail!(
+                "Starting point has unsupported snapshot provider kind: {:?}",
+                kind
+            )
+        }
+    }
+}
+
+fn branch_mode_for_snapshot(
+    provider_kind: ah_fs_snapshots::SnapshotProviderKind,
+    requested: WorkingCopyMode,
+) -> WorkingCopyMode {
+    if provider_kind == ah_fs_snapshots::SnapshotProviderKind::Git
+        && requested != WorkingCopyMode::Worktree
+    {
+        WorkingCopyMode::Worktree
+    } else {
+        requested
     }
 }
 

@@ -70,6 +70,15 @@ impl RestTargetArgs {
     pub async fn client_or_start_local_daemon(&self, config: &Config) -> Result<RestTarget> {
         RestTarget::from_args_or_start_local_daemon(self, config).await
     }
+
+    pub fn client_for_base_url(&self, base_url: &str) -> Result<RestTarget> {
+        validate_auth_args(self)?;
+        RestTarget::from_base_url(base_url, resolve_auth(self))
+    }
+
+    pub fn has_configured_base_url(&self, config: &Config) -> bool {
+        configured_base_url(self, config).is_some()
+    }
 }
 
 impl RestTarget {
@@ -121,6 +130,10 @@ impl RestTarget {
 
     pub fn rest_client(&self) -> &RestClient {
         &self.client
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -679,6 +692,7 @@ mod tests {
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: recorded_control_sock.clone(),
                 rest: None,
+                fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
             },
@@ -706,6 +720,7 @@ mod tests {
                     host: "127.0.0.1@192.0.2.10".to_string(),
                     port: 8080,
                 }),
+                fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
             },
@@ -736,6 +751,7 @@ mod tests {
                     host: "169.254.169.254".to_string(),
                     port: 80,
                 }),
+                fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
             },
@@ -766,6 +782,7 @@ mod tests {
                     host: "::1".to_string(),
                     port: 4317,
                 }),
+                fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
             },

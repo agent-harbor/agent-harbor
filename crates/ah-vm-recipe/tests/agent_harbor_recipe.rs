@@ -13,9 +13,15 @@
 // `crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs` (gated behind
 // `feature = "real-tart"`).
 
-use std::path::PathBuf;
+use std::{
+    fs,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::PathBuf,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use ah_vm_recipe::{CacheInputs, ExprContext, Recipe, compute_cache_key};
+use ah_vm_recipe::{BaseKind, CacheInputs, ExprContext, Recipe, compute_cache_key};
 
 fn repo_root() -> PathBuf {
     // CARGO_MANIFEST_DIR points at crates/ah-vm-recipe/; walk up two
@@ -65,6 +71,13 @@ fn agent_harbor_recipe_parses_and_keys() {
         "stage script path MUST appear in cache_key_inputs so edits invalidate the cache"
     );
     assert!(
+        bootstrap
+            .cache_key_inputs
+            .iter()
+            .any(|g| g == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+        "shared Agent Harbor project component MUST appear in cache_key_inputs"
+    );
+    assert!(
         bootstrap.shares.iter().any(|s| s.host == "." && s.tag == "host-ah"),
         "bootstrap stage must mount the repo root at tag=host-ah"
     );
@@ -103,4 +116,1235 @@ fn agent_harbor_recipe_cache_key_is_stable() {
     let k2 = compute_cache_key(&inputs).expect("compute key #2");
     assert_eq!(k1, k2, "cache key must be stable across runs");
     assert_eq!(k1.len(), 64, "cache key is a hex sha256");
+}
+
+#[test]
+fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
+    let repo = repo_root();
+    for recipe_name in [
+        ".ah/devcontainer-recipe.toml",
+        ".ah/devcontainer-recipe-ubuntu.toml",
+    ] {
+        let recipe_path = repo.join(recipe_name);
+        let text = std::fs::read_to_string(&recipe_path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", recipe_path.display()));
+        let recipe = Recipe::from_str(&text)
+            .unwrap_or_else(|error| panic!("failed to parse {}: {error}", recipe_path.display()));
+
+        assert_eq!(
+            recipe.base.kind,
+            BaseKind::Devcontainer,
+            "{recipe_name} must be a devcontainer recipe"
+        );
+        let stage = recipe
+            .stages
+            .first()
+            .unwrap_or_else(|| panic!("{recipe_name} must declare a bootstrap stage"));
+        assert_eq!(
+            stage.script,
+            "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+        );
+        assert!(
+            stage
+                .cache_key_inputs
+                .iter()
+                .any(|g| g == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+            "{recipe_name} must include the shared project component in cache_key_inputs"
+        );
+
+        let source_root = stage
+            .env
+            .0
+            .get("AH_PROJECT_SOURCE_ROOT")
+            .unwrap_or_else(|| panic!("{recipe_name} must declare AH_PROJECT_SOURCE_ROOT"));
+        let build_root = stage
+            .env
+            .0
+            .get("AH_PROJECT_BUILD_ROOT")
+            .unwrap_or_else(|| panic!("{recipe_name} must declare AH_PROJECT_BUILD_ROOT"));
+        let embedded_context =
+            stage.env.0.get("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT").unwrap_or_else(|| {
+                panic!("{recipe_name} must declare AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT")
+            });
+        let build_command =
+            stage.env.0.get("AH_STARTING_POINT_BUILD_COMMAND").unwrap_or_else(|| {
+                panic!("{recipe_name} must declare AH_STARTING_POINT_BUILD_COMMAND")
+            });
+        assert_ne!(
+            source_root, build_root,
+            "{recipe_name} must not build in the mounted source checkout"
+        );
+        assert!(
+            build_root.starts_with("/home/agent/"),
+            "{recipe_name} must use an agent-owned guest-local build root, got {build_root}"
+        );
+        assert_eq!(
+            embedded_context, "1",
+            "{recipe_name} must mark the Docker-copied source context so bootstrap moves it instead of cloning it"
+        );
+        assert!(
+            stage.shares.iter().any(|share| share.tag == "workspaces" && share.mode == "ro"),
+            "{recipe_name} must mount the host checkout read-only"
+        );
+        assert!(
+            stage.host_files.iter().any(|host_file| {
+                host_file.source == "target/debug/ah"
+                    && host_file.dest == "/tmp/ah-vm-build/host-ah"
+                    && host_file.mode == "0755"
+                    && host_file.strip
+                    && host_file.optional
+            }),
+            "{recipe_name} must copy only a stripped target/debug/ah as an optional host_file instead of copying target/"
+        );
+        assert!(
+            build_command.contains("cargo check --workspace --all-targets")
+                && !build_command.contains("cargo build --workspace --tests"),
+            "{recipe_name} must use a lean starting-point build command, got {build_command}"
+        );
+
+        let bootstrap_script = fs::read_to_string(
+            repo.join("scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"),
+        )
+        .expect("read devcontainer bootstrap script");
+        assert!(
+            bootstrap_script
+                .contains("HOST_AH=\"${AH_HOST_AH_BINARY:-$SOURCE_ROOT/target/debug/ah}\"")
+                && bootstrap_script.contains("HOST_AH=/tmp/ah-vm-build/host-ah")
+                && bootstrap_script.contains("install -d -m 0755 /usr/local/bin")
+                && bootstrap_script.contains("install -m 0755 \"$HOST_AH\" /usr/local/bin/ah"),
+            "devcontainer bootstrap must install the host-built ah binary when present"
+        );
+        assert!(
+            bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")
+                && bootstrap_script.contains("/usr/local/bin/ah server drop-privs-exec *"),
+            "devcontainer bootstrap must grant the narrow drop-privs bridge for the host-built ah binary"
+        );
+        assert!(
+            bootstrap_script
+                .contains("ah_devcontainer_ensure_group_member ah-enroll-admin ah-enroll")
+                && bootstrap_script
+                    .contains("ah_devcontainer_ensure_group_member ah-enroll-client ah-enroll"),
+            "devcontainer bootstrap must repair stale Layer-2 bases where ah-enroll is missing from the socket ownership groups"
+        );
+        assert!(
+            bootstrap_script
+                .contains("ah_project_checkout_from_source \"$SOURCE_ROOT\" \"$PROJECT_ROOT\" 1"),
+            "devcontainer bootstrap must use the shared checkout helper so embedded contexts are moved instead of cloned"
+        );
+        assert!(
+            !bootstrap_script.contains("awk"),
+            "devcontainer bootstrap group repair must not depend on awk; minimal bases only guarantee shell/coreutils"
+        );
+    }
+}
+
+#[test]
+fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
+    let repo = repo_root();
+    let stage_path = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let stage = std::fs::read_to_string(&stage_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", stage_path.display()));
+    let common_path = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let common = std::fs::read_to_string(&common_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", common_path.display()));
+
+    assert!(
+        stage.contains("AH_WORKSPACE_DELTA_APPLIED"),
+        "dirty starting-point stage must require explicit delta application"
+    );
+    assert!(
+        stage.contains("POST /api/v1/delta/apply"),
+        "dirty starting-point stage must point operators at the REST delta endpoint"
+    );
+    assert!(
+        common.contains("AH_NIX_DEVSHELL") && common.contains("--accept-flake-config"),
+        "starting-point stage must honor the configured Nix devshell warmed by the Layer-3 recipe"
+    );
+    assert!(
+        common.contains("ah_project_run_devshell_command")
+            && common.contains("ah-agent-devshell-exec"),
+        "shared project helper must expose cached devshell command execution"
+    );
+    assert!(
+        stage.contains("ah_project_run_devshell_command"),
+        "starting-point stage must run build and verify commands through the cached devshell wrapper"
+    );
+    assert!(
+        !stage.contains("ah_project_run_nix_develop bash -lc"),
+        "starting-point build and verify commands must not run through sudo-capable nix develop"
+    );
+    assert!(
+        common.contains("AH_PROJECT_NIX_USE_SUDO"),
+        "project Nix helper must expose the sudo policy used for Nix store access"
+    );
+    assert!(
+        stage.contains("AH_STARTING_POINT_BUILD_COMMAND")
+            && stage.contains("AH_STARTING_POINT_VERIFY_COMMAND"),
+        "starting-point stage must honor the spec-defined configurable build and verification commands"
+    );
+    assert!(
+        !stage.contains("cargo build --workspace --tests"),
+        "devcontainer starting-point stage must not hard-code the full test build into every image"
+    );
+    assert!(
+        !stage.contains("proceeding with snapshot")
+            && !stage.contains("starting point will still be tagged"),
+        "starting-point stage must fail closed when build or verification fails"
+    );
+    assert!(
+        !stage.contains("rsync"),
+        "dirty starting-point stage must not copy the host share into the guest workspace"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let submodule_source = temp.path().join("platform-source");
+    let superproject = temp.path().join("agent-harbor");
+
+    fs::create_dir_all(&submodule_source).expect("create submodule source");
+    run_command_for_test(
+        "git init submodule source",
+        Command::new("git").arg("-C").arg(&submodule_source).arg("init"),
+    );
+    fs::write(submodule_source.join("platform.txt"), "pinned\n").expect("write pinned file");
+    run_command_for_test(
+        "git add pinned submodule file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&submodule_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&submodule_source, "pinned platform commit");
+    let pinned_platform_commit = command_stdout_for_test(
+        "git rev-parse pinned platform commit",
+        Command::new("git").arg("-C").arg(&submodule_source).args(["rev-parse", "HEAD"]),
+    );
+
+    run_command_for_test(
+        "git checkout unrelated platform branch",
+        Command::new("git").arg("-C").arg(&submodule_source).args([
+            "checkout",
+            "--orphan",
+            "security-platform-review-fixes",
+        ]),
+    );
+    run_command_for_test(
+        "git remove pinned submodule file from orphan branch",
+        Command::new("git")
+            .arg("-C")
+            .arg(&submodule_source)
+            .args(["rm", "-f", "platform.txt"]),
+    );
+    fs::write(submodule_source.join("platform.txt"), "newer\n").expect("write newer file");
+    run_command_for_test(
+        "git add newer submodule file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&submodule_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&submodule_source, "newer platform commit");
+    let newer_platform_commit = command_stdout_for_test(
+        "git rev-parse newer platform commit",
+        Command::new("git").arg("-C").arg(&submodule_source).args(["rev-parse", "HEAD"]),
+    );
+
+    fs::create_dir_all(&superproject).expect("create superproject");
+    run_command_for_test(
+        "git init superproject",
+        Command::new("git").arg("-C").arg(&superproject).arg("init"),
+    );
+    let common_dest = superproject
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common parent"))
+        .expect("create common script parent");
+    fs::copy(&common_script, &common_dest).expect("copy common script fixture");
+    run_command_for_test(
+        "git add platform submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&submodule_source)
+            .arg("platform"),
+    );
+    run_command_for_test(
+        "checkout pinned platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject.join("platform"))
+            .args(["checkout", pinned_platform_commit.trim()]),
+    );
+    run_command_for_test(
+        "git add superproject fixture",
+        Command::new("git").arg("-C").arg(&superproject).args([
+            "add",
+            ".gitmodules",
+            "platform",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&superproject, "pin platform submodule");
+
+    run_command_for_test(
+        "dirty platform submodule checkout",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject.join("platform"))
+            .args(["checkout", newer_platform_commit.trim()]),
+    );
+    run_command_for_test(
+        "point submodule config at credentialed remote",
+        Command::new("git").arg("-C").arg(&superproject).args([
+            "config",
+            "submodule.platform.url",
+            "https://github.com/agent-harbor/platform.git",
+        ]),
+    );
+    run_command_for_test(
+        "point submodule origin at credentialed remote",
+        Command::new("git").arg("-C").arg(superproject.join("platform")).args([
+            "config",
+            "remote.origin.url",
+            "https://github.com/agent-harbor/platform.git",
+        ]),
+    );
+    let dirty_status = command_stdout_for_test(
+        "git status before clean starting-point stage",
+        Command::new("git").arg("-C").arg(&superproject).args(["status", "--short"]),
+    );
+    assert!(
+        dirty_status.contains("platform"),
+        "fixture must start with a dirty submodule gitlink; status={dirty_status:?}"
+    );
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &superproject)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks",
+            &output,
+        );
+        panic!(
+            "starting-point stage failed; full output written to {}",
+            log.display()
+        );
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("platform ->") && stderr.contains("(local object)"),
+        "clean starting point should reset dirty submodules from local objects before trying credentialed remotes; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("could not read Username"),
+        "clean starting point must not require network credentials when the pinned submodule object is local; stderr={stderr}"
+    );
+
+    let clean_status = command_stdout_for_test(
+        "git status after clean starting-point stage",
+        Command::new("git").arg("-C").arg(&superproject).args(["status", "--short"]),
+    );
+    assert_eq!(
+        clean_status.trim(),
+        "",
+        "clean starting point must leave the superproject and submodules clean"
+    );
+    let actual_platform_commit = command_stdout_for_test(
+        "git rev-parse cleaned platform commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject.join("platform"))
+            .args(["rev-parse", "HEAD"]),
+    );
+    assert_eq!(
+        actual_platform_commit.trim(),
+        pinned_platform_commit.trim(),
+        "clean starting point must reset platform to the superproject gitlink"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_prefers_cached_devshell_exec_for_commands() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+
+    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &devshell_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'devshell\n'
+  printf 'shell=%s\n' "${AH_AGENT_NIX_DEVSHELL:-}"
+  printf 'args=%s\n' "$*"
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake devshell wrapper");
+    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake devshell wrapper");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+printf 'nix\n' >> "$AH_TEST_NIX_LOG"
+exit 42
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+printf 'sudo\n' >> "$AH_TEST_NIX_LOG"
+exit 42
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --workspace'
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .output()
+        .expect("run helper with fake devshell wrapper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_prefers_cached_devshell_exec_for_commands",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read invocation log");
+    assert!(
+        log.contains("devshell\n"),
+        "helper should use the cached devshell wrapper; log={log:?}"
+    );
+    assert!(
+        log.contains("shell=lean"),
+        "helper should pass the configured devshell name to the wrapper; log={log:?}"
+    );
+    assert!(
+        log.contains("args=bash -lc cargo check --workspace"),
+        "helper should preserve command arguments for the cached wrapper; log={log:?}"
+    );
+    assert!(
+        !log.contains("nix\n") && !log.contains("sudo\n"),
+        "cached devshell execution must not call nix or sudo; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+    let nix_state_dir = temp.path().join("nix-var-nix");
+    let daemon_dir = nix_state_dir.join("daemon-socket");
+    let daemon_socket = daemon_dir.join("socket");
+    let store_dir = temp.path().join("nix-store");
+    fs::create_dir_all(&nix_state_dir).expect("create fake /nix/var/nix");
+    fs::create_dir_all(&daemon_dir).expect("create fake daemon socket dir");
+    fs::create_dir_all(&store_dir).expect("create fake /nix/store");
+    let _daemon_listener = UnixListener::bind(&daemon_socket).expect("bind fake Nix daemon socket");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'nix\n'
+  printf 'uid=%s\n' "$(id -u)"
+  printf 'home=%s\n' "${HOME:-}"
+  printf 'args=%s\n' "$*"
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+printf 'sudo\n' >> "$AH_TEST_NIX_LOG"
+exit 42
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_run_nix develop path:. --command true
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
+        .env("AH_PROJECT_NIX_DAEMON_SOCKET", &daemon_socket)
+        .env("AH_PROJECT_NIX_STORE_DIR", &store_dir)
+        .env_remove("AH_PROJECT_NIX_USE_SUDO")
+        .output()
+        .expect("run helper with fake nix");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert!(
+        log.contains("nix\n"),
+        "helper should invoke nix directly; log={log:?}"
+    );
+    assert!(
+        !log.contains("sudo\n"),
+        "helper must not switch to sudo when multi-user Nix state is present; log={log:?}"
+    );
+    assert!(
+        log.contains("args=develop path:. --command true"),
+        "helper should preserve nix arguments; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_uses_sudo_for_root_owned_nix_state_without_daemon() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+    let nix_state_dir = temp.path().join("nix-var-nix");
+    let nix_db_dir = nix_state_dir.join("db");
+    let store_dir = temp.path().join("nix-store");
+    fs::create_dir_all(&nix_db_dir).expect("create fake Nix DB");
+    fs::create_dir_all(&store_dir).expect("create fake Nix store");
+    fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o555))
+        .expect("make fake Nix DB read-only");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))
+        .expect("make fake Nix store read-only");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'nix\n'
+  printf 'home=%s\n' "${HOME:-}"
+  printf 'args=%s\n' "$*"
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+printf 'sudo args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "$1" == "-n" && "$2" == "true" ]]; then
+  exit 0
+fi
+if [[ "$1" == "-n" && "$2" == "env" ]]; then
+  shift 2
+  exec env "$@"
+fi
+exit 42
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
+        .env(
+            "AH_PROJECT_NIX_DAEMON_SOCKET",
+            temp.path().join("missing-daemon-socket"),
+        )
+        .env("AH_PROJECT_NIX_STORE_DIR", &store_dir)
+        .env_remove("AH_PROJECT_NIX_USE_SUDO")
+        .output()
+        .expect("run helper with fake nix");
+
+    fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore fake Nix DB permissions");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore fake Nix store permissions");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_uses_sudo_for_root_owned_nix_state_without_daemon",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert!(
+        log.contains("sudo args=-n true") && log.contains("sudo args=-n env"),
+        "helper should use sudo when Nix state is root-owned and no daemon socket exists; log={log:?}"
+    );
+    assert!(
+        log.contains("home=/root"),
+        "privileged Nix store access must keep root caches out of the agent home; log={log:?}"
+    );
+    assert!(
+        log.contains("args=print-dev-env path:.#lean --accept-flake-config"),
+        "helper should preserve print-dev-env arguments through sudo env; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_uses_sudo_for_docker_chroot_nix_fallback() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+    let missing_nix_state_dir = temp.path().join("missing-nix-var-nix");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'nix\n'
+  printf 'home=%s\n' "${HOME:-}"
+  printf 'args=%s\n' "$*"
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+printf 'sudo args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "$1" == "-n" && "$2" == "true" ]]; then
+  exit 0
+fi
+if [[ "$1" == "-n" && "$2" == "env" ]]; then
+  shift 2
+  exec env "$@"
+fi
+exit 42
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_run_nix develop path:. --command true
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &missing_nix_state_dir)
+        .env_remove("AH_PROJECT_NIX_USE_SUDO")
+        .output()
+        .expect("run helper with fake nix");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_uses_sudo_for_docker_chroot_nix_fallback",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert!(
+        log.contains("sudo args=-n true") && log.contains("sudo args=-n env"),
+        "helper should use sudo in Docker-style images without /nix/var/nix; log={log:?}"
+    );
+    assert!(
+        log.contains("home=/root"),
+        "privileged Nix store access must keep root caches out of the agent home; log={log:?}"
+    );
+    assert!(
+        log.contains("args=develop path:. --command true"),
+        "helper should preserve nix arguments through sudo env; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_moves_embedded_source_context_without_cloning() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    let build_root = temp.path().join("home").join("agent").join("agent-harbor");
+    fs::create_dir_all(source_root.join(".git")).expect("create source git dir");
+    fs::create_dir_all(source_root.join("platform").join(".git")).expect("create platform git dir");
+    fs::write(source_root.join("tracked.txt"), "source\n").expect("write source file");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3" 1
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&build_root)
+        .output()
+        .expect("run embedded context checkout helper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_moves_embedded_source_context_without_cloning",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    assert!(
+        build_root.join("tracked.txt").is_file(),
+        "embedded source must be moved into the writable build root"
+    );
+    assert!(
+        build_root.join("platform").join(".git").exists(),
+        "platform submodule metadata must remain available after the move"
+    );
+    assert!(
+        fs::symlink_metadata(&source_root)
+            .expect("source root symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "source root should remain as a symlink for scripts that inspect it later"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_build_root_that_contains_source_root() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let broad_workspace = temp.path().join("workspace-root");
+    let source_root = broad_workspace.join("mnt").join("workspaces");
+    let marker = broad_workspace.join("do-not-delete.txt");
+    fs::create_dir_all(source_root.join(".git")).expect("create source git dir");
+    fs::create_dir_all(source_root.join("platform").join(".git")).expect("create platform git dir");
+    fs::write(&marker, "must survive\n").expect("write marker");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3" 1
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&broad_workspace)
+        .output()
+        .expect("run embedded context checkout helper");
+
+    assert!(
+        !output.status.success(),
+        "checkout helper must reject a build root that contains the source root"
+    );
+    assert!(
+        marker.is_file(),
+        "rejected build root must not be deleted before validation"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .expect("stderr utf-8")
+            .contains("contains source root"),
+        "helper should explain the unsafe build root rejection"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_user_home_as_build_root() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    fs::create_dir_all(source_root.join(".git")).expect("create source git dir");
+    fs::create_dir_all(source_root.join("platform").join(".git")).expect("create platform git dir");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" /home/agent 1
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .output()
+        .expect("run embedded context checkout helper");
+
+    assert!(
+        !output.status.success(),
+        "checkout helper must reject a user home directory as the disposable build root"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .expect("stderr utf-8")
+            .contains("unsafe project build root"),
+        "helper should explain the unsafe build root rejection"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_accepts_embedded_source_symlink_to_build_root() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    let build_root = temp.path().join("home").join("agent").join("agent-harbor");
+    fs::create_dir_all(build_root.join(".git")).expect("create build git dir");
+    fs::create_dir_all(build_root.join("platform").join(".git")).expect("create platform git dir");
+    fs::write(build_root.join("tracked.txt"), "source\n").expect("write source file");
+    fs::create_dir_all(source_root.parent().expect("source parent")).expect("create /mnt parent");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&build_root, &source_root).expect("symlink source to build root");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&build_root, &source_root)
+        .expect("symlink source to build root");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3" 1
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&build_root)
+        .output()
+        .expect("run embedded context checkout helper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_accepts_embedded_source_symlink_to_build_root",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    assert!(
+        build_root.join("tracked.txt").is_file(),
+        "symlinked embedded source must be accepted without moving the build root"
+    );
+    assert!(
+        fs::symlink_metadata(&source_root)
+            .expect("source root symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "source root symlink should remain intact"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .expect("stderr utf-8")
+            .contains("already materialized"),
+        "helper should report that the symlinked source/build roots are already materialized"
+    );
+}
+
+#[test]
+fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
+    let repo = repo_root();
+
+    let nix_module = fs::read_to_string(repo.join("nix/nixos-modules/ah-enrollment-daemon.nix"))
+        .expect("read ah-enrollment-daemon module");
+    assert!(
+        nix_module.contains("extraGroups = [")
+            && nix_module.contains("cfg.adminGroup")
+            && nix_module.contains("cfg.clientGroup"),
+        "NixOS module must put the ah-enroll user in the admin/client groups so unprivileged socket chgrp works"
+    );
+    assert!(
+        nix_module.contains("SupplementaryGroups = [")
+            && nix_module.contains("cfg.adminGroup")
+            && nix_module.contains("cfg.clientGroup"),
+        "NixOS service must start with admin/client supplementary groups"
+    );
+    assert!(
+        nix_module.contains("security.sudo.extraConfig")
+            && nix_module.contains("drop-privs-exec *")
+            && nix_module.contains("NoNewPrivileges = false"),
+        "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
+    );
+
+    let nix_base =
+        fs::read_to_string(repo.join("nix/ah-linux-nixos-base.nix")).expect("read NixOS base");
+    assert!(
+        nix_base.contains("\"ah-enroll-admin\"") && nix_base.contains("\"ah-enroll-client\""),
+        "NixOS VM base must give ah-enroll the admin/client supplementary groups"
+    );
+
+    let sc28 = fs::read_to_string(repo.join("nix/sc28-devcontainer-images.nix"))
+        .expect("read SC28 devcontainer image");
+    assert!(
+        sc28.contains("ah-enroll-admin:x:603:ah-enroll")
+            && sc28.contains("ah-enroll-client:x:604:ah-enroll,agent"),
+        "NixOS devcontainer passwd/group layer must include ah-enroll in the admin/client groups"
+    );
+    assert!(
+        sc28.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /bin/ah server drop-privs-exec *"),
+        "NixOS devcontainer sudoers must permit ah-enroll to run only the internal drop-privs helper"
+    );
+    assert!(
+        sc28.contains(
+            "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
+        ) && sc28.contains("\"PATH=/usr/local/bin:/bin:/usr/bin\""),
+        "NixOS devcontainer base must prefer and permit the /usr/local/bin ah override"
+    );
+
+    for dockerfile in [
+        "packaging/devcontainers/ubuntu-base/Dockerfile",
+        "packaging/sc27-base-images/ubuntu/Dockerfile",
+    ] {
+        let text = fs::read_to_string(repo.join(dockerfile))
+            .unwrap_or_else(|error| panic!("read {dockerfile}: {error}"));
+        assert!(
+            text.contains("usermod -a -G ah-enroll-admin,ah-enroll-client ah-enroll"),
+            "{dockerfile} must add ah-enroll to the admin/client groups"
+        );
+        assert!(
+            text.contains(
+                "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *"
+            ) && text.contains(
+                "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
+            ),
+            "{dockerfile} must grant only the internal drop-privs helper to ah-enroll"
+        );
+    }
+
+    let postinstall =
+        fs::read_to_string(repo.join("packaging/linux/postinstall.sh")).expect("read postinstall");
+    assert!(
+        postinstall.contains("ensure_user_in_group \"$USER_AH_ENROLL\" \"$GROUP_AH_ENROLL_ADMIN\"")
+            && postinstall
+                .contains("ensure_user_in_group \"$USER_AH_ENROLL\" \"$GROUP_AH_ENROLL_CLIENT\""),
+        "Linux postinstall must make ah-enroll a member of the groups it assigns to daemon sockets"
+    );
+    assert!(
+        postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *")
+            && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
+        "Linux postinstall must install the same narrow drop-privs sudoers bridge"
+    );
+
+    let unit = fs::read_to_string(
+        repo.join("packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service"),
+    )
+    .expect("read Ubuntu enrollment-agent unit");
+    assert!(
+        unit.contains("SupplementaryGroups=ah-enroll-admin ah-enroll-client"),
+        "Ubuntu enrollment-agent unit must start with admin/client supplementary groups"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rewrites_all_available_submodules_from_source() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("source");
+    let build_root = temp.path().join("build");
+    fs::create_dir_all(&source_root).expect("create source root");
+    fs::create_dir_all(&build_root).expect("create build root");
+    run_command_for_test(
+        "git init build repo",
+        Command::new("git").arg("-C").arg(&build_root).arg("init"),
+    );
+
+    fs::write(
+        build_root.join(".gitmodules"),
+        r#"[submodule "platform"]
+	path = platform
+	url = https://github.com/agent-harbor/platform.git
+[submodule "agent-harbor-public"]
+	path = agent-harbor-public
+	url = https://github.com/agent-harbor/agent-harbor-public.git
+"#,
+    )
+    .expect("write .gitmodules fixture");
+    fs::create_dir_all(source_root.join("platform/.git")).expect("create platform git dir");
+    fs::create_dir_all(source_root.join("agent-harbor-public/.git"))
+        .expect("create public git dir");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_rewrite_submodule_urls_from_source "$2" "$3" 1
+git -C "$3" config --get submodule.platform.url
+git -C "$3" config --get submodule.agent-harbor-public.url
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&build_root)
+        .output()
+        .expect("run project common helper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_rewrites_all_available_submodules_from_source",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stdout = String::from_utf8(output.stdout).expect("helper stdout is utf-8");
+    let urls: Vec<_> = stdout.lines().collect();
+    assert_eq!(
+        urls,
+        vec![
+            source_root.join("platform").display().to_string(),
+            source_root.join("agent-harbor-public").display().to_string(),
+        ],
+        "all submodules present in the source checkout must be rewritten to local paths"
+    );
+}
+
+fn run_command_for_test(label: &str, command: &mut Command) {
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run {label}: {error}"));
+    if !output.status.success() {
+        let log = write_test_log(label, &output);
+        panic!("{label} failed; full output written to {}", log.display());
+    }
+}
+
+fn command_stdout_for_test(label: &str, command: &mut Command) -> String {
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run {label}: {error}"));
+    if !output.status.success() {
+        let log = write_test_log(label, &output);
+        panic!("{label} failed; full output written to {}", log.display());
+    }
+    String::from_utf8(output.stdout)
+        .unwrap_or_else(|error| panic!("{label} produced non-utf8 stdout: {error}"))
+}
+
+fn git_commit_all_for_test(repo: &std::path::Path, message: &str) {
+    run_command_for_test(
+        &format!("git commit {message}"),
+        Command::new("git").arg("-C").arg(repo).args([
+            "-c",
+            "user.name=Agent Harbor Test",
+            "-c",
+            "user.email=agent-harbor-test@example.invalid",
+            "commit",
+            "-m",
+            message,
+        ]),
+    );
+}
+
+fn write_test_log(label: &str, output: &std::process::Output) -> PathBuf {
+    let safe_label = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after unix epoch")
+        .as_nanos();
+    let log_dir = repo_root().join("target").join("test-logs");
+    fs::create_dir_all(&log_dir).expect("create test log dir");
+    let log_path = log_dir.join(format!("{safe_label}-{}-{now}.log", std::process::id()));
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("status: {}\n\nstdout:\n", output.status).as_bytes());
+    body.extend_from_slice(&output.stdout);
+    body.extend_from_slice(b"\n\nstderr:\n");
+    body.extend_from_slice(&output.stderr);
+    fs::write(&log_path, body).expect("write test log");
+    log_path
 }

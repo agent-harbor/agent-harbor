@@ -24,6 +24,8 @@ pub struct DaemonPidFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<RestEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<RestEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_sock: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_manager_sock: Option<PathBuf>,
@@ -166,6 +168,7 @@ mod tests {
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
             rest: None,
+            fleet: None,
             acp_sock: None,
             task_manager_sock: None,
         };
@@ -188,6 +191,32 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 3001,
             }),
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: None,
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let parsed = read_pid_file(&path).unwrap();
+        assert_eq!(parsed, contents);
+    }
+
+    #[test]
+    fn pid_file_with_fleet_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let contents = DaemonPidFile {
+            pid: 4242,
+            version: "0.0.0-test".into(),
+            started_at: "2026-05-01T00:00:00Z".into(),
+            control_sock: PathBuf::from("/tmp/test.sock"),
+            rest: Some(RestEndpoint {
+                host: "127.0.0.1".into(),
+                port: 3001,
+            }),
+            fleet: Some(RestEndpoint {
+                host: "127.0.0.1".into(),
+                port: 4433,
+            }),
             acp_sock: None,
             task_manager_sock: None,
         };
@@ -206,6 +235,7 @@ mod tests {
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
             rest: None,
+            fleet: None,
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: None,
         };
@@ -224,6 +254,7 @@ mod tests {
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
             rest: None,
+            fleet: None,
             acp_sock: None,
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
         };

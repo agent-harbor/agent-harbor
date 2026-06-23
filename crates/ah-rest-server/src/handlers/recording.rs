@@ -162,20 +162,26 @@ pub async fn append_recording(
     // be re-streaming those, the diff-recovery suffix is the AgentEvent
     // stream.
     let hwm: u64 = row.acknowledged_seq.max(0) as u64;
+    let inferred_first_seq =
+        inferred_first_frame_seq(request.expected_last_event_seq, batch.frame_count)
+            .map_err(IntoResponse::into_response)?;
     let mut written_count: usize = 0;
     let mut max_written_seq: u64 = hwm;
-    for record in batch.records {
-        let event_seq: Option<u64> = if let Record::AgentEvent(ref ev) = record {
+    let frame_count = batch.frame_count;
+    for (index, record) in batch.records.into_iter().enumerate() {
+        let fallback_seq = if let Record::AgentEvent(ref ev) = record {
             Some(ev.event_idx as u64)
         } else {
             None
         };
-        if let Some(ev_seq) = event_seq {
-            if ev_seq <= hwm {
-                trace_skip(&session_id, ev_seq, hwm);
+        let frame_seq =
+            inferred_first_seq.map(|first_seq| first_seq + index as u64).or(fallback_seq);
+        if let Some(seq) = frame_seq {
+            if seq <= hwm {
+                trace_skip(&session_id, seq, hwm);
                 continue;
             }
-            max_written_seq = max_written_seq.max(ev_seq);
+            max_written_seq = max_written_seq.max(seq);
         }
         registry.write_raw_record(&session_id, record).map_err(|e| {
             warn!(
@@ -205,7 +211,7 @@ pub async fn append_recording(
         session_id = %session_id,
         acknowledged_seq = max_written_seq,
         written = written_count,
-        frame_count = batch.frame_count,
+        frame_count,
         previous_hwm = hwm,
         "recording append: persisted batch"
     );
@@ -216,13 +222,37 @@ pub async fn append_recording(
 }
 
 #[inline]
-fn trace_skip(session_id: &str, ev_seq: u64, hwm: u64) {
+fn trace_skip(session_id: &str, frame_seq: u64, hwm: u64) {
     debug!(
         session_id = %session_id,
-        event_idx = ev_seq,
+        frame_seq,
         acknowledged_seq = hwm,
-        "recording append: dropping retransmit (event_idx <= HWM)"
+        "recording append: dropping retransmit (frame_seq <= HWM)"
     );
+}
+
+fn inferred_first_frame_seq(
+    expected_last_event_seq: Option<u64>,
+    frame_count: usize,
+) -> ServerResult<Option<u64>> {
+    let Some(last_seq) = expected_last_event_seq else {
+        return Ok(None);
+    };
+    if frame_count == 0 {
+        return Ok(Some(last_seq));
+    }
+    let next_seq = last_seq.checked_add(1).ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "{HEADER_LAST_EVENT_SEQ} is too large to infer the first frame sequence"
+        ))
+    })?;
+    let count = frame_count as u64;
+    if count > next_seq {
+        return Err(ServerError::BadRequest(format!(
+            "{HEADER_LAST_EVENT_SEQ} ({last_seq}) is smaller than the decoded frame count ({frame_count})"
+        )));
+    }
+    Ok(Some(next_seq - count))
 }
 
 /// Mark the session's recording as finalized by updating the

@@ -19,13 +19,23 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_vm::{VmInfo, VmOrchestrator};
-use ah_vm_recipe::{BuildOptions, Recipe, RecipeDriver};
+use ah_vm_recipe::{BaseKind, BuildOptions, Recipe, RecipeDriver, Stage, StageEnv, StageHostFile};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
+
+const AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT: &str =
+    "scripts/dev-vm/stages/agent-harbor-starting-point.sh";
+const AGENT_HARBOR_PROJECT_COMMON_SCRIPT: &str =
+    "scripts/dev-vm/stages/agent-harbor-project-common.sh";
+const STARTING_POINT_BUNDLE_DIR: &str = "target/ah-vm-starting-point/git-bundles";
+const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
+const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
+    "/tmp/ah-vm-build/git-bundles/superproject.bundle";
 
 // ---------------------------------------------------------------------------
 // Args
@@ -170,21 +180,20 @@ pub struct VmListFamilyArgs {
 
 /// Arguments for `ah vm starting-point` (SC11 Layer-4).
 ///
-/// Materialises a per-commit / per-dirty-state image on top of a
-/// Layer-3 project image. See
+/// Materialises a per-commit image on top of a Layer-3 project image. See
 /// `specs/Public/Session-Starting-Points.md §"Starting Point
 /// Lifecycle"` for the model.
 ///
 /// Two modes:
 ///   --clean (default): check out HEAD on top of the Layer-3 image
 ///                       and run the project's build command.
-///   --dirty           : rsync the host's uncommitted changes from
-///                       the workspace bind-mount and skip the
-///                       checkout.
+///   --dirty           : use a dirty state already materialized by
+///                       the cross-environment ah-workspace-delta path.
 ///
 /// The output image is tagged
-/// `<recipe.name>-startingpoint-<short-sha>` so multiple per-commit
-/// starting points can co-exist locally without name collisions.
+/// `<recipe.name>-startingpoint-<short-sha>-<materialization-hash>` so
+/// multiple per-commit starting points can co-exist locally without
+/// collisions when the materialization recipe changes.
 #[derive(Debug, Clone, Args)]
 pub struct VmStartingPointArgs {
     /// Path to `.ah/devcontainer-recipe.toml` (or `.ah/vm-recipe.toml`
@@ -198,8 +207,8 @@ pub struct VmStartingPointArgs {
     #[arg(long, conflicts_with = "dirty")]
     pub clean: bool,
 
-    /// Materialize from the host's uncommitted worktree. Rsync's the
-    /// dirty tree into the image before tagging.
+    /// Materialize from a dirty state applied through ah-workspace-delta.
+    /// Direct host-share copying is intentionally not supported.
     #[arg(long, conflicts_with = "clean")]
     pub dirty: bool,
 
@@ -268,6 +277,28 @@ pub fn discover_recipe(start_dir: Option<&Path>) -> Result<PathBuf> {
             ),
         }
     }
+}
+
+fn recipe_root_for_path(recipe_path: &Path) -> PathBuf {
+    recipe_path
+        .parent()
+        .map(|parent| {
+            if parent.file_name().and_then(|n| n.to_str()) == Some(".ah") {
+                // Walk one more level up so `script = "scripts/..."`
+                // resolves against the project root, not against `.ah/`.
+                // Handle both `Some("")` (relative path) and `None`
+                // (absolute path with no further parent) by falling
+                // back to `.`.
+                match parent.parent() {
+                    Some(grand) if grand.as_os_str().is_empty() => PathBuf::from("."),
+                    Some(grand) => grand.to_path_buf(),
+                    None => PathBuf::from("."),
+                }
+            } else {
+                parent.to_path_buf()
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Auto-select a backend from a recipe's `base.family`.
@@ -340,25 +371,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     // `.ah/scripts/...` which doesn't exist). For ad-hoc recipes
     // outside an `.ah/` directory we fall back to the recipe's
     // immediate parent.
-    let recipe_root = recipe_path
-        .parent()
-        .map(|parent| {
-            if parent.file_name().and_then(|n| n.to_str()) == Some(".ah") {
-                // Walk one more level up so `script = "scripts/..."`
-                // resolves against the project root, not against `.ah/`.
-                // Handle both `Some("")` (relative path) and `None`
-                // (absolute path with no further parent) by falling
-                // back to `.`.
-                match parent.parent() {
-                    Some(grand) if grand.as_os_str().is_empty() => PathBuf::from("."),
-                    Some(grand) => grand.to_path_buf(),
-                    None => PathBuf::from("."),
-                }
-            } else {
-                parent.to_path_buf()
-            }
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
+    let recipe_root = recipe_root_for_path(&recipe_path);
     let recipe_bytes = std::fs::read(&recipe_path)
         .with_context(|| format!("read recipe {}", recipe_path.display()))?;
     let recipe =
@@ -1019,8 +1032,8 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
 /// Implementation of `ah vm starting-point` (SC11 Layer-4).
 ///
 /// Drives the Layer-3 project recipe + materialises a Layer-4
-/// per-commit / per-dirty-state image tagged
-/// `<recipe.name>-startingpoint-<sha>`. The substance mirrors
+/// per-commit image tagged
+/// `<recipe.name>-startingpoint-<sha>-<materialization-hash>`. The substance mirrors
 /// `scripts/dev-vm/stage3-starting-point.sh` for the VM case and
 /// `scripts/dev-vm/stages/agent-harbor-starting-point.sh` for the
 /// devcontainer case.
@@ -1058,29 +1071,37 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let workdir = start_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let sha_output = std::process::Command::new("git")
-        .args(["rev-parse", "--short", target_ref.as_str()])
-        .current_dir(&workdir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
+    let resolved_commit = resolve_git_commit(&workdir, &target_ref);
+    let materialized_ref = resolved_commit.as_deref().unwrap_or(target_ref.as_str());
+    let sha_output = resolved_commit
+        .as_deref()
+        .and_then(|commit| short_git_commit(&workdir, commit))
         .unwrap_or_else(|| "unknown".to_string());
 
-    let tag_suffix = match mode {
-        "clean" => format!("startingpoint-{sha_output}"),
-        "dirty" => format!("startingpoint-{sha_output}-dirty"),
-        _ => unreachable!(),
-    };
+    let recipe_bytes = std::fs::read(&recipe_path)
+        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    let recipe =
+        Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
+            .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
+    let recipe_root = recipe_root_for_path(&recipe_path);
+    let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+    let dry_run_materialization_key =
+        starting_point_materialization_key(StartingPointMaterializationKeyInput {
+            recipe_bytes: &recipe_bytes,
+            recipe: &recipe,
+            recipe_root: &recipe_root,
+            mode,
+            target_ref: materialized_ref,
+            sha_output: &sha_output,
+            layer3_fingerprint: None,
+            ah_digest: &ah_digest,
+            additional_host_files: &[],
+        });
+    let dry_run_tag_suffix =
+        starting_point_tag_suffix(mode, &sha_output, &dry_run_materialization_key);
 
     // 3. In dry-run mode, render the plan and exit.
     if args.dry_run {
-        let recipe_bytes = std::fs::read(&recipe_path)
-            .with_context(|| format!("read recipe {}", recipe_path.display()))?;
-        let recipe =
-            Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
-                .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
         let kind = match recipe.base.kind {
             ah_vm_recipe::BaseKind::Devcontainer => "devcontainer",
             ah_vm_recipe::BaseKind::Vm => "vm",
@@ -1096,13 +1117,20 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 },
                 "mode": mode,
                 "ref": target_ref,
+                "resolved_ref": materialized_ref,
                 "sha": sha_output,
-                "tag": tag_suffix,
-                "stage": "scripts/dev-vm/stages/agent-harbor-starting-point.sh",
+                "tag": dry_run_tag_suffix,
+                "materialization_key": dry_run_materialization_key,
+                "stage": AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT,
                 "env": {
                     "AH_STARTING_POINT_MODE": "<mode>",
-                    "AH_STARTING_POINT_REF": "<ref>",
+                    "AH_STARTING_POINT_REF": materialized_ref,
+                    "AH_STARTING_POINT_BUILD_COMMAND": recipe_stage_env_value(&recipe, "AH_STARTING_POINT_BUILD_COMMAND")
+                        .unwrap_or_else(|| "cargo check --workspace --all-targets --locked".to_string()),
+                    "AH_STARTING_POINT_BUNDLE_MANIFEST": STARTING_POINT_BUNDLE_MANIFEST_DEST,
+                    "AH_WORKSPACE_DELTA_APPLIED": "<required for dirty mode after POST /api/v1/delta/apply>",
                 },
+                "dirty_source_provisioning": "ah-workspace-delta via the target environment REST API; direct host-share rsync is not supported",
             }))? + "\n");
         }
 
@@ -1115,61 +1143,502 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             mode,
             target_ref,
             sha_output,
-            tag_suffix,
+            dry_run_tag_suffix,
         ));
         out.push_str(
             "\nIn-container stage that would be invoked: \
              scripts/dev-vm/stages/agent-harbor-starting-point.sh\n\
-             with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n",
+             with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n\
+             Dirty mode requires prior ah-workspace-delta application through \
+             POST /api/v1/delta/apply; direct host-share rsync is not supported.\n",
         );
         return Ok(out);
     }
 
-    // 4. Delegate to run_vm_build with the per-commit tag override.
-    // The recipe driver's cache-key path correctly factors the tag
-    // override into the per-build identity so multiple starting
-    // points at different commits don't collide in the image cache.
-    let build_args = VmBuildArgs {
+    if mode == "dirty" {
+        bail!(
+            "dirty VM/container starting points require the cross-environment \
+             ah-workspace-delta application path before image materialization; \
+             direct host-share rsync was removed. Use --clean for this command \
+             until `ah vm starting-point --dirty` is wired to POST /api/v1/delta/apply."
+        );
+    }
+
+    if recipe.base.kind != BaseKind::Devcontainer {
+        bail!(
+            "VM recipe starting-point materialization is not wired to a VM-specific \
+             Layer-4 stage yet; use a devcontainer recipe or --dry-run until the \
+             VM path invokes scripts/dev-vm/stage3-starting-point.sh"
+        );
+    }
+    let resolved_commit = resolved_commit.with_context(|| {
+        format!(
+            "resolve clean starting-point ref '{}' in {}",
+            target_ref,
+            workdir.display()
+        )
+    })?;
+    let git_bundle_host_files =
+        prepare_starting_point_git_bundles(&recipe_root, &resolved_commit, &sha_output)?;
+
+    // 4. Ensure the Layer-3 project image exists. This is intentionally
+    // a normal recipe build/cache lookup against the original recipe.
+    let layer3_args = VmBuildArgs {
         recipe: Some(recipe_path.clone()),
         backend: args.backend.clone(),
-        tag: Some(tag_suffix.clone()),
+        tag: None,
         cache_from: None,
         from_stage: None,
-        // For dirty mode, force a fresh stage execution so the
-        // rsync'd worktree actually ends up in the image (cache hits
-        // would skip the bootstrap stage entirely).
-        no_cache: mode == "dirty",
+        no_cache: false,
         rebuild: false,
         keep_on_failure: false,
         auto: true,
     };
+    let layer3_out = run_vm_build(orch.clone(), &layer3_args, start_dir, true)?;
+    let layer3_build: serde_json::Value =
+        serde_json::from_str(layer3_out.trim()).context("parse Layer-3 build JSON output")?;
+    let layer3_image = layer3_build["image"]
+        .as_str()
+        .context("Layer-3 build JSON did not include image")?
+        .to_string();
+    let layer3_fingerprint = layer3_build["cache_key"]
+        .as_str()
+        .or_else(|| layer3_build["image"].as_str())
+        .unwrap_or(&layer3_image);
+    let materialization_key =
+        starting_point_materialization_key(StartingPointMaterializationKeyInput {
+            recipe_bytes: &recipe_bytes,
+            recipe: &recipe,
+            recipe_root: &recipe_root,
+            mode,
+            target_ref: &resolved_commit,
+            sha_output: &sha_output,
+            layer3_fingerprint: Some(layer3_fingerprint),
+            ah_digest: &ah_digest,
+            additional_host_files: &git_bundle_host_files,
+        });
+    let tag_suffix = starting_point_tag_suffix(mode, &sha_output, &materialization_key);
 
-    // Set the env vars the in-container starting-point stage reads
-    // for mode + ref, then run the build.
-    // SAFETY: single-threaded CLI; no other threads racing on env.
-    unsafe {
-        std::env::set_var("AH_STARTING_POINT_MODE", mode);
-        std::env::set_var("AH_STARTING_POINT_REF", &target_ref);
-    }
+    // 5. Materialize Layer 4 by deriving a one-stage recipe from the
+    // Layer-3 image. A tag override on the original recipe is not enough:
+    // the starting-point stage must run on top of the already-primed
+    // project image.
+    let mut sp_recipe = recipe.clone();
+    sp_recipe.base.image = layer3_image.clone();
+    sp_recipe.output.tags = vec![tag_suffix.clone()];
+    sp_recipe.output.produce_running_variant = false;
+    sp_recipe.stages = vec![derived_starting_point_stage_with_host_files(
+        &recipe,
+        mode,
+        &resolved_commit,
+        git_bundle_host_files,
+    )];
+    let sp_recipe_bytes = toml::to_string(&sp_recipe)
+        .context("serialize derived starting-point recipe")?
+        .into_bytes();
+    let work_dir = std::env::temp_dir().join("ah-vm-starting-point");
+    let _ = std::fs::create_dir_all(&work_dir);
+    let driver = RecipeDriver::new(orch, work_dir);
+    let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+    let sp_outcome = driver.build(
+        &sp_recipe,
+        &sp_recipe_bytes,
+        recipe_root,
+        BuildOptions {
+            no_cache: false,
+            from_stage: None,
+            keep_on_failure: false,
+            tag_override: Some(tag_suffix.clone()),
+            verbose: false,
+        },
+        &ah_digest,
+    )?;
+    let sp_image = sp_outcome.image_name.clone();
+    let sp_cache_key = sp_outcome.cache_key.clone();
+    let starting_point_build = serde_json::json!({
+        "image": sp_image.clone(),
+        "cache_key": sp_cache_key,
+        "cache_hit": sp_outcome.cache_hit,
+        "status": if sp_outcome.cache_hit { "cache-hit" } else { "built" },
+        "stages": sp_outcome.stages.iter().map(|stage| serde_json::json!({
+            "name": stage.name,
+            "skipped": stage.skipped,
+            "duration_ms": stage.duration_ms,
+            "exit_code": stage.exit_code,
+        })).collect::<Vec<_>>(),
+    });
 
-    let out = run_vm_build(orch, &build_args, start_dir, json)?;
     if json {
-        let build: serde_json::Value =
-            serde_json::from_str(out.trim()).context("parse build JSON output")?;
         Ok(serde_json::to_string_pretty(&serde_json::json!({
             "command": "ah vm starting-point",
             "dry_run": false,
             "mode": mode,
             "ref": target_ref,
+            "resolved_ref": resolved_commit,
             "sha": sha_output,
             "tag": tag_suffix,
-            "build": build,
+            "materialization_key": materialization_key,
+            "layer3": layer3_build,
+            "build": starting_point_build,
         }))? + "\n")
     } else {
         Ok(format!(
-            "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n{out}"
+            "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n\
+             layer3 image: {layer3_image}\n\
+             starting-point image: {}\n",
+            sp_image
         ))
     }
+}
+
+fn starting_point_tag_suffix(mode: &str, sha_output: &str, materialization_key: &str) -> String {
+    match mode {
+        "clean" => format!("startingpoint-{sha_output}-{materialization_key}"),
+        "dirty" => format!("startingpoint-{sha_output}-dirty-{materialization_key}"),
+        _ => unreachable!(),
+    }
+}
+
+fn resolve_git_commit(workdir: &Path, target_ref: &str) -> Option<String> {
+    git_stdout(
+        workdir,
+        &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
+    )
+}
+
+fn short_git_commit(workdir: &Path, commit: &str) -> Option<String> {
+    git_stdout(workdir, &["rev-parse", "--short", commit])
+}
+
+fn git_stdout(workdir: &Path, args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(workdir)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn prepare_starting_point_git_bundles(
+    recipe_root: &Path,
+    target_commit: &str,
+    sha_output: &str,
+) -> Result<Vec<StageHostFile>> {
+    let recipe_root_abs = recipe_root
+        .canonicalize()
+        .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
+    let bundle_root_rel =
+        PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(sanitize_bundle_component(sha_output));
+    let bundle_root = recipe_root_abs.join(&bundle_root_rel);
+    if bundle_root.exists() {
+        std::fs::remove_dir_all(&bundle_root)
+            .with_context(|| format!("remove stale git bundle dir {}", bundle_root.display()))?;
+    }
+    std::fs::create_dir_all(&bundle_root)
+        .with_context(|| format!("create git bundle dir {}", bundle_root.display()))?;
+
+    let superproject_bundle_rel = bundle_root_rel.join("superproject.bundle");
+    let superproject_bundle = recipe_root_abs.join(&superproject_bundle_rel);
+    create_git_bundle(&recipe_root_abs, &superproject_bundle, target_commit).with_context(
+        || format!("create superproject bundle for clean starting-point commit {target_commit}"),
+    )?;
+
+    let mut manifest = String::new();
+    let mut host_files = vec![StageHostFile {
+        source: superproject_bundle_rel.display().to_string(),
+        dest: STARTING_POINT_SUPERPROJECT_BUNDLE_DEST.to_string(),
+        mode: "0644".to_string(),
+        strip: false,
+        optional: false,
+    }];
+
+    for submodule_path in submodule_paths_at_commit(&recipe_root_abs, target_commit)? {
+        let Some(commit) = gitlink_commit_at_ref(&recipe_root_abs, target_commit, &submodule_path)?
+        else {
+            continue;
+        };
+        let submodule_root = recipe_root_abs.join(&submodule_path);
+        if !git_commit_exists(&submodule_root, &commit)? {
+            bail!(
+                "clean starting-point commit {target_commit} references submodule '{}' at {}, \
+                 but the local checkout at {} does not contain that commit; sync the submodule \
+                 before materializing the VM/devcontainer starting point",
+                submodule_path,
+                commit,
+                submodule_root.display()
+            );
+        }
+
+        let bundle_name = format!(
+            "submodule-{}.bundle",
+            sanitize_bundle_component(&submodule_path)
+        );
+        let bundle_rel = bundle_root_rel.join(&bundle_name);
+        let bundle_abs = recipe_root_abs.join(&bundle_rel);
+        create_git_bundle(&submodule_root, &bundle_abs, &commit).with_context(|| {
+            format!(
+                "create submodule bundle for {} at {}",
+                submodule_path, commit
+            )
+        })?;
+        let dest = format!("/tmp/ah-vm-build/git-bundles/{bundle_name}");
+        manifest.push_str(&format!("{submodule_path}\t{dest}\t{commit}\n"));
+        host_files.push(StageHostFile {
+            source: bundle_rel.display().to_string(),
+            dest,
+            mode: "0644".to_string(),
+            strip: false,
+            optional: false,
+        });
+    }
+
+    let manifest_rel = bundle_root_rel.join("manifest.tsv");
+    let manifest_abs = recipe_root_abs.join(&manifest_rel);
+    std::fs::write(&manifest_abs, manifest)
+        .with_context(|| format!("write git bundle manifest {}", manifest_abs.display()))?;
+    host_files.push(StageHostFile {
+        source: manifest_rel.display().to_string(),
+        dest: STARTING_POINT_BUNDLE_MANIFEST_DEST.to_string(),
+        mode: "0644".to_string(),
+        strip: false,
+        optional: false,
+    });
+
+    Ok(host_files)
+}
+
+fn create_git_bundle(repo_root: &Path, bundle_path: &Path, commit: &str) -> Result<()> {
+    let temp_ref = format!(
+        "refs/ah-starting-points/{}",
+        sanitize_bundle_component(commit)
+    );
+    run_git_status(repo_root, &["update-ref", &temp_ref, commit])
+        .with_context(|| format!("create temporary bundle ref {temp_ref}"))?;
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("bundle")
+        .arg("create")
+        .arg(bundle_path)
+        .arg(&temp_ref)
+        .status()
+        .with_context(|| format!("spawn git bundle in {}", repo_root.display()))?;
+    let _ = run_git_status(repo_root, &["update-ref", "-d", &temp_ref]);
+    if !status.success() {
+        bail!(
+            "git bundle create {} {} failed with status {}",
+            bundle_path.display(),
+            temp_ref,
+            status
+        );
+    }
+    Ok(())
+}
+
+fn run_git_status(repo_root: &Path, args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .status()
+        .with_context(|| format!("spawn git {args:?} in {}", repo_root.display()))?;
+    if !status.success() {
+        bail!(
+            "git {args:?} failed in {} with status {}",
+            repo_root.display(),
+            status
+        );
+    }
+    Ok(())
+}
+
+fn submodule_paths_at_commit(repo_root: &Path, target_commit: &str) -> Result<Vec<String>> {
+    let Some(gitmodules) = git_stdout(
+        repo_root,
+        &["show", &format!("{target_commit}:.gitmodules")],
+    ) else {
+        return Ok(Vec::new());
+    };
+    let paths = gitmodules
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("path").map(str::trim))
+        .filter_map(|line| line.strip_prefix('=').map(str::trim))
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(paths)
+}
+
+fn gitlink_commit_at_ref(repo_root: &Path, target_ref: &str, path: &str) -> Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", target_ref, "--", path])
+        .output()
+        .with_context(|| format!("git ls-tree {target_ref} -- {path}"))?;
+    if !output.status.success() {
+        bail!(
+            "git ls-tree {target_ref} -- {path} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut parts = stdout.split_whitespace();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("160000"), Some("commit"), Some(commit)) => Ok(Some(commit.to_string())),
+        _ => Ok(None),
+    }
+}
+
+fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+        .output()
+        .with_context(|| format!("git cat-file in {}", repo_root.display()))?;
+    Ok(output.status.success())
+}
+
+fn sanitize_bundle_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized
+    }
+}
+
+struct StartingPointMaterializationKeyInput<'a> {
+    recipe_bytes: &'a [u8],
+    recipe: &'a Recipe,
+    recipe_root: &'a Path,
+    mode: &'a str,
+    target_ref: &'a str,
+    sha_output: &'a str,
+    layer3_fingerprint: Option<&'a str>,
+    ah_digest: &'a str,
+    additional_host_files: &'a [StageHostFile],
+}
+
+fn starting_point_materialization_key(input: StartingPointMaterializationKeyInput<'_>) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ah-starting-point-v2\n");
+    hasher.update(b"mode=");
+    hasher.update(input.mode.as_bytes());
+    hasher.update(b"\nref=");
+    hasher.update(input.target_ref.as_bytes());
+    hasher.update(b"\nsha=");
+    hasher.update(input.sha_output.as_bytes());
+    hasher.update(b"\nah=");
+    hasher.update(input.ah_digest.as_bytes());
+    hasher.update(b"\nlayer3=");
+    hasher.update(input.layer3_fingerprint.unwrap_or("<dry-run>").as_bytes());
+    hasher.update(b"\nrecipe=\n");
+    hasher.update(input.recipe_bytes);
+
+    let derived_stage = derived_starting_point_stage_with_host_files(
+        input.recipe,
+        input.mode,
+        input.target_ref,
+        input.additional_host_files.to_vec(),
+    );
+    if let Ok(stage_toml) = toml::to_string(&derived_stage) {
+        hasher.update(b"\nderived-stage=\n");
+        hasher.update(stage_toml.as_bytes());
+    }
+
+    for rel in [
+        AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT,
+        AGENT_HARBOR_PROJECT_COMMON_SCRIPT,
+    ] {
+        hasher.update(b"\nfile:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\n");
+        match std::fs::read(input.recipe_root.join(rel)) {
+            Ok(bytes) => hasher.update(bytes),
+            Err(error) => hasher.update(format!("<missing:{error}>").as_bytes()),
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(12);
+    for byte in digest.iter().take(6) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn derived_starting_point_stage_with_host_files(
+    recipe: &Recipe,
+    mode: &str,
+    target_ref: &str,
+    additional_host_files: Vec<StageHostFile>,
+) -> Stage {
+    let env = derived_starting_point_stage_env(recipe, mode, target_ref);
+    let mut host_files = vec![StageHostFile {
+        source: AGENT_HARBOR_PROJECT_COMMON_SCRIPT.to_string(),
+        dest: "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh".to_string(),
+        mode: "0755".to_string(),
+        strip: false,
+        optional: false,
+    }];
+    host_files.extend(additional_host_files);
+
+    Stage {
+        name: "agent-harbor-starting-point".to_string(),
+        script: AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT.to_string(),
+        user: Some("agent".to_string()),
+        only_if: None,
+        timeout_secs: 3600,
+        cache_key_inputs: vec![
+            "flake.lock".to_string(),
+            "flake.nix".to_string(),
+            AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT.to_string(),
+            AGENT_HARBOR_PROJECT_COMMON_SCRIPT.to_string(),
+        ],
+        env: StageEnv(env),
+        secrets: Vec::new(),
+        host_files,
+        shares: Vec::new(),
+    }
+}
+
+fn recipe_stage_env_value(recipe: &Recipe, key: &str) -> Option<String> {
+    recipe.stages.iter().find_map(|stage| stage.env.0.get(key)).cloned()
+}
+
+fn derived_starting_point_stage_env(
+    recipe: &Recipe,
+    mode: &str,
+    target_ref: &str,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in [
+        "AH_PROJECT_BUILD_ROOT",
+        "AH_NIX_DEVSHELL",
+        "AH_STARTING_POINT_BUILD_COMMAND",
+        "AH_STARTING_POINT_VERIFY_COMMAND",
+        "AH_STARTING_POINT_CARGO_INCREMENTAL",
+    ] {
+        if let Some(value) = recipe_stage_env_value(recipe, key) {
+            env.insert(key.to_string(), value);
+        }
+    }
+    env.insert("AH_STARTING_POINT_MODE".to_string(), mode.to_string());
+    env.insert("AH_STARTING_POINT_REF".to_string(), target_ref.to_string());
+    env.insert(
+        "AH_STARTING_POINT_BUNDLE_MANIFEST".to_string(),
+        STARTING_POINT_BUNDLE_MANIFEST_DEST.to_string(),
+    );
+    env
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,6 +1657,23 @@ mod tests {
         }
         let mut f = std::fs::File::create(p).unwrap();
         f.write_all(content.as_bytes()).unwrap();
+    }
+
+    fn run_git_for_test(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("spawn git {args:?} in {}: {error}", root.display()));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}; stdout={:?}; stderr={:?}",
+            root.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     const SIMPLE_RECIPE: &str = r#"
@@ -1341,8 +1827,315 @@ tags = ["latest"]
         assert_eq!(parsed["mode"], "dirty");
         assert_eq!(parsed["base"]["kind"], "vm");
         assert_eq!(
+            parsed["materialization_key"].as_str().expect("materialization key").len(),
+            12
+        );
+        assert!(
+            parsed["tag"]
+                .as_str()
+                .expect("tag")
+                .contains(parsed["materialization_key"].as_str().unwrap()),
+            "starting-point tag must include materialization key"
+        );
+        assert_eq!(
             parsed["stage"],
             "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+        );
+        assert!(
+            parsed["env"]["AH_WORKSPACE_DELTA_APPLIED"]
+                .as_str()
+                .unwrap()
+                .contains("POST /api/v1/delta/apply")
+        );
+        assert_eq!(
+            parsed["env"]["AH_STARTING_POINT_BUILD_COMMAND"],
+            "cargo check --workspace --all-targets --locked"
+        );
+        assert!(
+            parsed["dirty_source_provisioning"]
+                .as_str()
+                .unwrap()
+                .contains("ah-workspace-delta")
+        );
+    }
+
+    #[test]
+    fn starting_point_materialization_key_changes_with_stage_helper_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/usr/bin/env bash\necho stage-v1\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/usr/bin/env bash\necho common-v1\n",
+        );
+        let recipe = Recipe::from_str(SIMPLE_RECIPE).expect("recipe parses");
+
+        let before = starting_point_materialization_key(StartingPointMaterializationKeyInput {
+            recipe_bytes: SIMPLE_RECIPE.as_bytes(),
+            recipe: &recipe,
+            recipe_root: root,
+            mode: "clean",
+            target_ref: "HEAD",
+            sha_output: "abc1234",
+            layer3_fingerprint: Some("layer3-cache-key"),
+            ah_digest: "ah-digest",
+            additional_host_files: &[],
+        });
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/usr/bin/env bash\necho common-v2\n",
+        );
+        let after = starting_point_materialization_key(StartingPointMaterializationKeyInput {
+            recipe_bytes: SIMPLE_RECIPE.as_bytes(),
+            recipe: &recipe,
+            recipe_root: root,
+            mode: "clean",
+            target_ref: "HEAD",
+            sha_output: "abc1234",
+            layer3_fingerprint: Some("layer3-cache-key"),
+            ah_digest: "ah-digest",
+            additional_host_files: &[],
+        });
+
+        assert_ne!(
+            before, after,
+            "starting-point image identity must change when helper content changes"
+        );
+        assert_eq!(before.len(), 12);
+        assert_eq!(after.len(), 12);
+    }
+
+    #[test]
+    fn starting_point_git_bundle_advances_cached_checkout_to_resolved_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git_for_test(&root, &["init", "--quiet"]);
+        run_git_for_test(&root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(&root, &["config", "user.name", "ah-test"]);
+
+        write_file(&root.join("tracked.txt"), "old\n");
+        run_git_for_test(&root, &["add", "tracked.txt"]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "old"]);
+        let old_commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+
+        write_file(&root.join("tracked.txt"), "new\n");
+        run_git_for_test(&root, &["add", "tracked.txt"]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "new"]);
+        let new_commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+
+        let host_files =
+            prepare_starting_point_git_bundles(&root, &new_commit, "newcommit").unwrap();
+        let superproject_bundle = host_files
+            .iter()
+            .find(|host_file| host_file.dest == STARTING_POINT_SUPERPROJECT_BUNDLE_DEST)
+            .expect("superproject bundle host file");
+        assert!(
+            !Path::new(&superproject_bundle.source).is_absolute(),
+            "bundle source must remain recipe-relative so cache keys are stable"
+        );
+        assert!(
+            host_files
+                .iter()
+                .any(|host_file| host_file.dest == STARTING_POINT_BUNDLE_MANIFEST_DEST),
+            "bundle manifest must be copied into the starting-point stage"
+        );
+
+        let stale_checkout = tmp.path().join("stale-checkout");
+        let clone_status = std::process::Command::new("git")
+            .arg("clone")
+            .arg("--quiet")
+            .arg(&root)
+            .arg(&stale_checkout)
+            .status()
+            .expect("clone stale checkout");
+        assert!(clone_status.success());
+        run_git_for_test(&stale_checkout, &["checkout", "--quiet", &old_commit]);
+        assert_eq!(
+            run_git_for_test(&stale_checkout, &["rev-parse", "HEAD"]),
+            old_commit
+        );
+
+        let bundle_abs = root.join(&superproject_bundle.source);
+        let bundle_arg = bundle_abs.to_string_lossy().to_string();
+        run_git_for_test(
+            &stale_checkout,
+            &["fetch", "--no-tags", &bundle_arg, &new_commit],
+        );
+        run_git_for_test(&stale_checkout, &["reset", "--hard", "FETCH_HEAD"]);
+
+        assert_eq!(
+            run_git_for_test(&stale_checkout, &["rev-parse", "HEAD"]),
+            new_commit,
+            "clean Layer-4 materialization must advance a cached checkout to the requested host commit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stale_checkout.join("tracked.txt")).unwrap(),
+            "new\n"
+        );
+    }
+
+    #[test]
+    fn derived_starting_point_stage_env_propagates_project_build_command() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "demo:latest"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+
+[stage.env]
+AH_PROJECT_BUILD_ROOT = "/workspace/demo"
+AH_NIX_DEVSHELL = "lean"
+AH_STARTING_POINT_BUILD_COMMAND = "just warm-starting-point"
+AH_STARTING_POINT_VERIFY_COMMAND = "just verify-starting-point"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("recipe parses");
+
+        let env = derived_starting_point_stage_env(&recipe, "clean", "HEAD");
+
+        assert_eq!(
+            env.get("AH_STARTING_POINT_BUILD_COMMAND").map(String::as_str),
+            Some("just warm-starting-point")
+        );
+        assert_eq!(
+            env.get("AH_STARTING_POINT_VERIFY_COMMAND").map(String::as_str),
+            Some("just verify-starting-point")
+        );
+        assert_eq!(
+            env.get("AH_PROJECT_BUILD_ROOT").map(String::as_str),
+            Some("/workspace/demo")
+        );
+        assert_eq!(
+            env.get("AH_STARTING_POINT_MODE").map(String::as_str),
+            Some("clean")
+        );
+        assert_eq!(
+            env.get("AH_STARTING_POINT_BUNDLE_MANIFEST").map(String::as_str),
+            Some(STARTING_POINT_BUNDLE_MANIFEST_DEST)
+        );
+    }
+
+    #[test]
+    fn derived_starting_point_stage_uses_recipe_relative_host_files() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "demo:latest"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("recipe parses");
+
+        let stage =
+            derived_starting_point_stage_with_host_files(&recipe, "clean", "HEAD", Vec::new());
+
+        assert_eq!(stage.script, AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT);
+        assert!(stage.cache_key_inputs.contains(&AGENT_HARBOR_PROJECT_COMMON_SCRIPT.to_string()));
+        assert_eq!(stage.host_files.len(), 1);
+        assert_eq!(
+            stage.host_files[0].source,
+            AGENT_HARBOR_PROJECT_COMMON_SCRIPT
+        );
+        assert!(
+            !Path::new(&stage.host_files[0].source).is_absolute(),
+            "derived starting-point recipes must not bake absolute source paths into cache-keyed TOML"
+        );
+    }
+
+    #[test]
+    fn run_vm_starting_point_dirty_requires_workspace_delta_plumbing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe.toml")),
+            clean: false,
+            dirty: true,
+            r#ref: None,
+            backend: None,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let err = run_vm_starting_point(mock, &args, Some(root), false)
+            .expect_err("dirty starting points must not fall back to host-share copying");
+        let msg = err.to_string();
+        assert!(msg.contains("ah-workspace-delta"), "got: {msg}");
+        assert!(
+            msg.contains("direct host-share rsync was removed"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn run_vm_starting_point_clean_vm_recipe_fails_closed_until_vm_stage_is_wired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: None,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let err = run_vm_starting_point(mock, &args, Some(root), false)
+            .expect_err("VM starting points must not be reported as built by tag override alone");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("VM recipe starting-point materialization is not wired"),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("stage3-starting-point.sh"),
+            "diagnostic should name the missing VM stage path, got: {msg}"
         );
     }
 

@@ -204,6 +204,18 @@ pub async fn apply_delta_handler(
             }))
         }
         Err(apply_err) => {
+            if let DeltaApplyError::InvalidPath { path, reason } = &apply_err {
+                warn!(
+                    path = path.as_str(),
+                    reason = reason.as_str(),
+                    "delta application rejected an invalid file path"
+                );
+                return Err(ServerError::BadRequest(format!(
+                    "invalid delta path '{}': {}",
+                    path, reason
+                )));
+            }
+
             // Extract conflict information when available.
             let (error_msg, conflict_layer) = match &apply_err {
                 DeltaApplyError::PatchConflict { layer, details } => {
@@ -231,6 +243,7 @@ pub async fn apply_delta_handler(
                     );
                     (format!("IO error: {}", io_err), None)
                 }
+                DeltaApplyError::InvalidPath { .. } => unreachable!("handled above"),
             };
 
             // Return a 200 response with success=false rather than an HTTP

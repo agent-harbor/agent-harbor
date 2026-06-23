@@ -146,6 +146,10 @@ in
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.user;
+      extraGroups = [
+        cfg.adminGroup
+        cfg.clientGroup
+      ];
       description = "Agent Harbor enrollment-daemon service user";
       home = cfg.stateDir;
       createHome = false;
@@ -174,6 +178,12 @@ in
     # `wantedBy` is intentionally `[ ]` so `systemctl enable` is the
     # explicit opt-in; if the user flipped `cfg.enable = true` we add
     # `multi-user.target` so a `nixos-rebuild switch` brings the unit up.
+    security.sudo.extraConfig = ''
+      Defaults:${cfg.user} env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+      ${cfg.user} ALL=(root) NOPASSWD: SETENV: ${cfg.package}/bin/ah server drop-privs-exec *
+      ${cfg.user} ALL=(root) NOPASSWD: SETENV: /run/current-system/sw/bin/ah server drop-privs-exec *
+    '';
+
     systemd.services.ah-enrollment-daemon = {
       description = "Agent Harbor enrollment-daemon";
       documentation = [
@@ -196,6 +206,10 @@ in
 
         User = cfg.user;
         Group = cfg.user;
+        SupplementaryGroups = [
+          cfg.adminGroup
+          cfg.clientGroup
+        ];
 
         # Systemd-managed runtime tree. `RuntimeDirectory=agent-harbor`
         # creates `/run/agent-harbor` on start and removes it on stop.
@@ -217,7 +231,13 @@ in
         # baseline; tuned for a long-lived network daemon that needs
         # outbound QUIC connections but no host filesystem access
         # beyond its state + runtime dirs).
-        NoNewPrivileges = true;
+        # The daemon normally runs as ah-enroll, but in-VM ExecuteAgent
+        # needs a narrowly scoped sudoers bridge to run
+        # `ah server drop-privs-exec` as root before that helper
+        # immediately drops to the unprivileged `agent` user. Setting
+        # NoNewPrivileges=true would neuter sudo's setuid transition and
+        # make VM sessions fail before the agent starts.
+        NoNewPrivileges = false;
         PrivateTmp = true;
         PrivateDevices = true;
         ProtectSystem = "strict";

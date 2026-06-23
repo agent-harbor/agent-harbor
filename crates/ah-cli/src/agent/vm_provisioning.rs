@@ -72,7 +72,10 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_domain_types::AgentSoftware;
-use ah_executor_control_proto::{AgentExitPayload, PullRpcRequest, PullRpcResponse, unary_call};
+use ah_executor_control_proto::{
+    AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, PullRpcRequest,
+    PullRpcResponse, unary_call,
+};
 use ah_rest_server::enrollment::tokens::{
     BootstrapTokenClaims, BootstrapTokenIssuer, BootstrapTokenScope,
 };
@@ -86,10 +89,11 @@ use anyhow::{Context, Result, anyhow};
 use super::start::AgentStartArgs;
 
 /// Default tenant id stamped onto a minted bootstrap token when the
-/// caller hasn't pinned one. Mirrors the dev-default in
-/// `EnrollmentService::new_for_tests` so the same daemon round-trips
-/// for both.
-const DEFAULT_TENANT_ID: &str = "ah-local";
+/// caller hasn't pinned one.
+///
+/// Must match the fleet server's dev/default tenant so the
+/// post-enrollment Hello is accepted after JWT redemption.
+const DEFAULT_TENANT_ID: &str = ah_local_db::DEFAULT_TENANT_ID;
 
 /// Default project id stamped onto a minted bootstrap token. Kept
 /// distinct from the tenant so the minted JWT looks similar to one a
@@ -264,6 +268,7 @@ impl AgentStartArgs {
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
             home_isolation: super::start::HomeIsolationMode::Isolated,
             cwd: None,
+            collect_output_files: Vec::new(),
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,
@@ -752,12 +757,16 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
         args: &AgentStartArgs,
     ) -> Result<ExitStatus> {
         let request = PullRpcRequest::ExecuteAgent {
+            session_id: None,
             agent: agent.to_string().to_ascii_lowercase(),
             prompt: args.prompt.clone(),
             cwd: args.cwd.as_ref().map(|p| p.display().to_string()),
             model: args.model.clone(),
             non_interactive: args.non_interactive,
             fs_snapshots: Some(args.fs_snapshots.as_config_str().to_string()),
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: args.collect_output_files_as_wire_paths()?,
         };
         tracing::info!(
             vm_id = %vm_id,
@@ -814,6 +823,11 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub cwd: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<&'a str>,
+    /// Snapshot provider requested for the executor-side workspace. The
+    /// remote daemon interprets `auto` as "try AgentFS inside the guest and
+    /// fall back when unavailable".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fs_snapshots: Option<&'a str>,
     pub server_url: &'a str,
     /// SC3: explicit fleet QUIC URL for the in-VM daemon's mTLS dial.
     /// When `None`, the daemon falls back to `server_url` (pre-SC3
@@ -827,6 +841,12 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub project_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enrollment_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_files: Vec<AgentCredentialFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_env: Vec<AgentCredentialEnv>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<String>,
 }
 
 /// LR3 response body mirroring
@@ -849,6 +869,8 @@ pub struct VmSessionLaunchRestResponse {
     /// SC7: captured agent stderr.
     #[serde(default)]
     pub stderr: Option<String>,
+    #[serde(default)]
+    pub output_files: Vec<AgentOutputFile>,
 }
 
 /// POST to the daemon's LR3 endpoint and wait for the response. The
@@ -885,11 +907,8 @@ pub async fn launch_vm_session_via_rest(
 
 /// Synthesize a `std::process::ExitStatus` for `code`. There is no
 /// public constructor on the stdlib type, so we use the platform's
-/// `ExitStatusExt::from_raw` on Unix and an actual child invocation
-/// elsewhere — but since both `tokio::process` and `std::process`
-/// produce real statuses by running a child, and tests need a status
-/// without invoking one, we shell out to `true` / `false` to get a
-/// known exit status. This stays out of the dispatch hot path.
+/// `ExitStatusExt::from_raw` on Unix and Windows. Other targets fall
+/// back to a real child status.
 fn synthesize_exit_status(code: i32) -> ExitStatus {
     #[cfg(unix)]
     {
@@ -909,5 +928,37 @@ fn synthesize_exit_status(code: i32) -> ExitStatus {
         std::process::Command::new("true")
             .status()
             .unwrap_or_else(|_| std::process::Command::new("false").status().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_launch_request_serializes_fs_snapshots() {
+        let request = VmSessionLaunchRestRequest {
+            vm_orchestrator: "devcontainer",
+            vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
+            agent: "claude",
+            prompt: Some("review"),
+            cwd: Some("/home/agent/agent-harbor"),
+            model: Some("claude-sonnet-4"),
+            fs_snapshots: Some("agentfs"),
+            server_url: "http://127.0.0.1:3001",
+            fleet_url: Some("https://127.0.0.1:4433"),
+            server_ca_pin_sha256: "",
+            tenant_id: Some("tenant"),
+            project_id: Some("project"),
+            enrollment_timeout_ms: Some(1_000),
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: vec!["target/ah-review/report.json".to_string()],
+        };
+
+        let encoded = serde_json::to_value(&request).expect("serialize launch request");
+
+        assert_eq!(encoded["fs_snapshots"], "agentfs");
+        assert_eq!(encoded["output_files"][0], "target/ah-review/report.json");
     }
 }

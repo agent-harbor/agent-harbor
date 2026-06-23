@@ -1676,6 +1676,9 @@ impl TaskExecutor {
         if let Some(provider) = fs_snapshots {
             cmd.arg("--fs-snapshots").arg(provider);
         }
+        if let Some(starting_point) = session_starting_point_selector(session) {
+            cmd.arg("--from-snapshot").arg(starting_point);
+        }
 
         debug!("Executing workspace prepare: {:?}", cmd);
 
@@ -3439,6 +3442,14 @@ fn should_update_timeline(core_event: &ah_core::task_manager::SessionEvent) -> b
     )
 }
 
+fn session_starting_point_selector(session: &Session) -> Option<&str> {
+    session
+        .base_snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.kind == "starting-point")
+        .map(|snapshot| snapshot.id.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4092,6 +4103,36 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn session_starting_point_selector_uses_rest_from_snapshot_only() -> anyhow::Result<()> {
+        let store = InMemorySessionStore::new();
+        let mut request = make_request();
+        request.from_snapshot = Some("clean".to_string());
+
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let internal = store.get_session(&session_id).await?.expect("cached session");
+
+        assert_eq!(
+            session_starting_point_selector(&internal.session),
+            Some("clean"),
+            "REST fromSnapshot should be forwarded to workspace prepare"
+        );
+
+        let mut ordinary_snapshot_session = internal.session.clone();
+        ordinary_snapshot_session.base_snapshot = Some(ah_rest_api_contract::SnapshotReference {
+            kind: "snapshot".to_string(),
+            id: "snap-ordinary".to_string(),
+            content_id: String::new(),
+        });
+        assert_eq!(
+            session_starting_point_selector(&ordinary_snapshot_session),
+            None,
+            "ordinary AgentFS base snapshots are not starting-point records"
+        );
+
+        Ok(())
     }
 
     #[tokio::test]

@@ -274,6 +274,13 @@ pub struct StageHostFile {
     #[serde(default = "default_mode")]
     pub mode: String,
 
+    /// Strip symbols/debug sections from the copied blob before it enters the
+    /// VM/devcontainer transfer context. Intended for executable override
+    /// blobs such as a locally built `ah` binary where debug symbols would
+    /// otherwise dominate Docker build contexts.
+    #[serde(default)]
+    pub strip: bool,
+
     /// When `true`, a missing or unresolvable `source` is silently
     /// skipped rather than aborting the build. Mirrors the
     /// `[[stage.secret]].optional` semantics for blob inputs (e.g. an
@@ -309,6 +316,12 @@ pub struct StageShare {
 pub struct Output {
     /// Tags applied to the finalized image.
     pub tags: Vec<String>,
+
+    /// Non-secret environment variables persisted into the finalized
+    /// devcontainer image. Stage-local values belong in `[stage.env]`;
+    /// secrets must use `[[stage.secret]]` or runtime injection instead.
+    #[serde(default)]
+    pub env: StageEnv,
 
     /// Optional retention policy.
     #[serde(default)]
@@ -738,7 +751,7 @@ min_ah_version = "1.6.0"
 
 [[stage]]
 name = "bootstrap-from-host-share"
-script = "scripts/dev-vm/stage2-project.sh"
+script = "scripts/dev-vm/stages/agent-harbor-bootstrap.sh"
 user = "admin"
 only_if = "platform == \"macos\""
 timeout_secs = 7200
@@ -748,8 +761,8 @@ cache_key_inputs = [
   "flake.nix",
   "Cargo.lock",
   "yarn.lock",
-  "scripts/dev-vm/stage2-project.sh",
-  "scripts/dev-vm/lib/**",
+  "scripts/dev-vm/stages/agent-harbor-bootstrap.sh",
+  "scripts/dev-vm/stages/agent-harbor-project-common.sh",
   "crates/agentfs-fskit-extension/**",
 ]
 

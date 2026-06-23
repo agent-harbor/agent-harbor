@@ -32,6 +32,7 @@
 //! This module never calls git (or any other VCS) commands directly.
 
 use ah_repo::VcsRepo;
+use std::path::{Component, Path, PathBuf};
 use tracing::{debug, trace, warn};
 
 use crate::compute::{BinaryFileEntry, DeltaLayer, UntrackedFile, WorkspaceDelta};
@@ -106,6 +107,15 @@ pub enum DeltaApplyError {
     /// An I/O error occurred while writing files to the filesystem.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// A delta entry tried to write outside the repository.
+    #[error("invalid delta path '{path}': {reason}")]
+    InvalidPath {
+        /// The attacker-controlled path from the delta payload.
+        path: String,
+        /// Why the path was rejected.
+        reason: String,
+    },
 }
 
 /// Apply a workspace delta to a target repository.
@@ -375,12 +385,7 @@ fn write_untracked_files(
     let mut count = 0;
 
     for file in files {
-        let target_path = repo.root().join(&file.path);
-
-        // Ensure parent directories exist.
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let target_path = prepare_delta_file_target(repo, &file.path)?;
 
         std::fs::write(&target_path, &file.content)?;
 
@@ -420,12 +425,7 @@ fn write_binary_files(repo: &VcsRepo, files: &[BinaryFileEntry]) -> Result<usize
     let mut count = 0;
 
     for file in files {
-        let target_path = repo.root().join(&file.path);
-
-        // Ensure parent directories exist.
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let target_path = prepare_delta_file_target(repo, &file.path)?;
 
         std::fs::write(&target_path, &file.content)?;
 
@@ -450,6 +450,77 @@ fn write_binary_files(repo: &VcsRepo, files: &[BinaryFileEntry]) -> Result<usize
     }
 
     Ok(count)
+}
+
+fn prepare_delta_file_target(repo: &VcsRepo, path: &str) -> Result<PathBuf, DeltaApplyError> {
+    validate_relative_delta_path(path)?;
+
+    let repo_root = repo.root().canonicalize()?;
+    let target_path = repo.root().join(path);
+    let parent = target_path.parent().ok_or_else(|| DeltaApplyError::InvalidPath {
+        path: path.to_string(),
+        reason: "path has no parent directory".to_string(),
+    })?;
+
+    std::fs::create_dir_all(parent)?;
+    let parent_root = parent.canonicalize()?;
+    if !parent_root.starts_with(&repo_root) {
+        return Err(DeltaApplyError::InvalidPath {
+            path: path.to_string(),
+            reason: "resolved parent escapes repository root".to_string(),
+        });
+    }
+
+    if target_path
+        .symlink_metadata()
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(DeltaApplyError::InvalidPath {
+            path: path.to_string(),
+            reason: "target path is a symlink".to_string(),
+        });
+    }
+
+    Ok(target_path)
+}
+
+fn validate_relative_delta_path(path: &str) -> Result<(), DeltaApplyError> {
+    if path.is_empty() {
+        return Err(DeltaApplyError::InvalidPath {
+            path: path.to_string(),
+            reason: "path is empty".to_string(),
+        });
+    }
+
+    let parsed = Path::new(path);
+    if parsed.is_absolute() {
+        return Err(DeltaApplyError::InvalidPath {
+            path: path.to_string(),
+            reason: "absolute paths are not allowed".to_string(),
+        });
+    }
+
+    for component in parsed.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(DeltaApplyError::InvalidPath {
+                    path: path.to_string(),
+                    reason: "parent directory components are not allowed".to_string(),
+                });
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(DeltaApplyError::InvalidPath {
+                    path: path.to_string(),
+                    reason: "rooted paths are not allowed".to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // =========================================================================
@@ -920,6 +991,112 @@ mod tests {
         assert!(
             status.contains("?? notes.txt"),
             "notes.txt should be untracked in clone"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_application_rejects_paths_that_escape_repo() {
+        if !git_available() {
+            tracing::warn!("skipping test: git command not available");
+            return;
+        }
+
+        let test_repo = create_git_repo(None).await.unwrap();
+        let repo_path = &test_repo.path;
+        let ancestor_commit = git_cmd(repo_path, &["rev-parse", "HEAD"]);
+        let outside_path = repo_path
+            .parent()
+            .expect("test repo should have a parent")
+            .join("delta-escape.txt");
+
+        let delta = WorkspaceDelta {
+            ancestor_commit: ancestor_commit.clone(),
+            head_commit: ancestor_commit,
+            committed_patch: None,
+            staged_patch: None,
+            unstaged_patch: None,
+            untracked_files: vec![UntrackedFile {
+                path: "../delta-escape.txt".to_string(),
+                content: b"outside repo".to_vec(),
+                is_executable: false,
+            }],
+            binary_files: Vec::new(),
+        };
+
+        let target_vcs = VcsRepo::new(repo_path).expect("failed to open target VcsRepo");
+        let err = apply_delta(&target_vcs, &delta)
+            .expect_err("delta application should reject path traversal");
+
+        match err {
+            DeltaApplyError::InvalidPath { path, reason } => {
+                assert_eq!(path, "../delta-escape.txt");
+                assert!(
+                    reason.contains("parent directory"),
+                    "unexpected invalid path reason: {reason}"
+                );
+            }
+            other => panic!("expected invalid path error, got {other:?}"),
+        }
+
+        assert!(
+            !outside_path.exists(),
+            "malicious delta must not create files outside the repository"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_application_rejects_symlink_escape_targets() {
+        if !git_available() {
+            tracing::warn!("skipping test: git command not available");
+            return;
+        }
+
+        let test_repo = create_git_repo(None).await.unwrap();
+        let repo_path = &test_repo.path;
+        let ancestor_commit = git_cmd(repo_path, &["rev-parse", "HEAD"]);
+        let outside_dir = tempfile::TempDir::new().expect("outside temp dir");
+        let outside_file = outside_dir.path().join("owned.txt");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside_dir.path(), repo_path.join("escape-link"))
+            .expect("create symlink escape");
+
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside_dir.path(), repo_path.join("escape-link"))
+            .expect("create symlink escape");
+
+        let delta = WorkspaceDelta {
+            ancestor_commit: ancestor_commit.clone(),
+            head_commit: ancestor_commit,
+            committed_patch: None,
+            staged_patch: None,
+            unstaged_patch: None,
+            untracked_files: Vec::new(),
+            binary_files: vec![BinaryFileEntry {
+                path: "escape-link/owned.txt".to_string(),
+                content: b"outside repo".to_vec(),
+                layer: DeltaLayer::Unstaged,
+            }],
+        };
+
+        let target_vcs = VcsRepo::new(repo_path).expect("failed to open target VcsRepo");
+        let err = apply_delta(&target_vcs, &delta)
+            .expect_err("delta application should reject symlink escape");
+
+        match err {
+            DeltaApplyError::InvalidPath { path, reason } => {
+                assert_eq!(path, "escape-link/owned.txt");
+                assert!(
+                    reason.contains("escapes repository root"),
+                    "unexpected invalid path reason: {reason}"
+                );
+            }
+            other => panic!("expected invalid path error, got {other:?}"),
+        }
+
+        assert!(
+            !outside_file.exists(),
+            "malicious delta must not write through symlinked directories"
         );
     }
 

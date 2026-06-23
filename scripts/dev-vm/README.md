@@ -17,7 +17,7 @@ scripts/dev-vm/
 ├── prepare.sh              ← orchestrator (entry point)
 ├── stage1-toolchain.sh     ← Nix install, cert import, codesign-shim, libfuse stub
 ├── stage2-project.sh       ← Repo clone, nix-develop warmup, FSKit deploy, helper bins
-├── stage3-starting-point.sh ← `cargo build --workspace --tests` at HEAD (clean | dirty)
+├── stage3-starting-point.sh ← `$AH_STARTING_POINT_BUILD_COMMAND` at HEAD (clean | dirty)
 └── lib/
     ├── tart.sh             ← Tart clone/run/stop/wait helpers
     ├── vm-exec.sh          ← SSH/SCP wrappers + `vm_run_resilient` for long commands
@@ -45,11 +45,15 @@ scripts/dev-vm/
 ## Usage
 
 ```bash
-# Full prep, dirty mode (uncommitted changes shipped to VM)
+# Full prep, clean starting point
 just prepare-dev-vm
 
 # Equivalent
-./scripts/dev-vm/prepare.sh --vm-name ah-test-runner-macos --stage starting-point --dirty
+./scripts/dev-vm/prepare.sh --vm-name ah-test-runner-macos --stage starting-point --clean
+
+# Dirty mode is only valid after an ah-workspace-delta payload has
+# already been applied inside the VM/container.
+AH_WORKSPACE_DELTA_APPLIED=1 ./scripts/dev-vm/prepare.sh --vm-name ah-test-runner-macos --stage starting-point --dirty
 
 # Only Stage 1 (toolchain) — useful when developing the pipeline itself
 just prepare-dev-vm stage=toolchain
@@ -150,12 +154,16 @@ Per-(flake.lock + deploy recipes) setup that's stable for weeks:
 
 Per-commit workspace build:
 
-- **dirty mode (default)**: `rsync -a --delete` the host worktree into
-  the VM (excluding `target/`, `.git/`, `platform/`, `node_modules/`,
-  `.direnv/`). Picks up in-progress edits.
+- **dirty mode**: only valid after the host computes an
+  `ah-workspace-delta` payload and applies it inside the target VM or
+  container through `POST /api/v1/delta/apply`. This transfers
+  committed, staged, and unstaged VCS-tracked source changes (plus
+  optional untracked files when configured) and lets the guest rebuild
+  OS-specific artifacts locally. The stage intentionally refuses to
+  copy the host share over the guest workspace.
 - **clean mode**: `git fetch` from the share + `git reset --hard FETCH_HEAD`.
   Reproducible against a specific commit, ignores uncommitted edits.
-- `cargo build --workspace --tests --jobs 4` with
+- `$AH_STARTING_POINT_BUILD_COMMAND` with
   `CARGO_INCREMENTAL=0` (smaller `target/`, fits in budget).
 
 ## Iterating
@@ -163,7 +171,7 @@ Per-commit workspace build:
 For day-to-day work on the agent-harbor codebase from your host:
 
 ```bash
-# Bring VM up-to-date with your latest commits (cheap; only Stage 3 re-runs)
+# Bring VM up-to-date with your latest clean commit (cheap; only Stage 3 re-runs)
 just prepare-dev-vm
 
 # Re-run a specific test crate

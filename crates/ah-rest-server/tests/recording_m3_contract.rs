@@ -31,7 +31,7 @@ use ah_local_db::{
 };
 use ah_recorder::{
     ahr_events::AhrEvent,
-    format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record},
+    format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, RecData, Record},
     reader::AhrReader,
 };
 use ah_rest_server::{
@@ -179,6 +179,14 @@ fn agent_seqs(seqs: std::ops::RangeInclusive<u32>) -> Vec<Record> {
     seqs.map(|s| agent_record(s, format!("payload-{s}").as_bytes())).collect()
 }
 
+fn data_record(seq: u64, payload: &[u8]) -> Record {
+    Record::Data(RecData::new(
+        1_000_000 + seq,
+        seq.saturating_sub(1),
+        payload.to_vec(),
+    ))
+}
+
 fn read_agent_event_indices(events_path: &Path) -> Vec<u32> {
     let mut reader = AhrReader::new(events_path).expect("open events.ahr");
     let events = reader.read_all_events().expect("read_all_events");
@@ -186,6 +194,18 @@ fn read_agent_event_indices(events_path: &Path) -> Vec<u32> {
         .into_iter()
         .filter_map(|e| match e {
             AhrEvent::AgentEvent { event_idx, .. } => Some(event_idx),
+            _ => None,
+        })
+        .collect()
+}
+
+fn read_data_payloads(events_path: &Path) -> Vec<Vec<u8>> {
+    let mut reader = AhrReader::new(events_path).expect("open events.ahr");
+    let events = reader.read_all_events().expect("read_all_events");
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            AhrEvent::Data { data, .. } => Some(data),
             _ => None,
         })
         .collect()
@@ -211,7 +231,7 @@ async fn post_append(
         })
         .max()
         .unwrap_or(0);
-    let mut req = client
+    client
         .post(format!(
             "{}/api/v1/sessions/{}/recording/append",
             harness.base_url, session_id
@@ -219,12 +239,11 @@ async fn post_append(
         .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
         .header("X-AH-Frame-Count", frame_count.to_string())
         .header("X-AH-Last-Event-Seq", last_seq.to_string())
-        .body(body);
-    // The harness configures a jwt_secret, so single-user REST auth is enforced
-    // (security-auth e021d556e). Authenticate in both modes; in single-user the
-    // request still resolves to tenant zero after the credential is validated.
-    req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
-    req.send().await.expect("send append")
+        .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+        .body(body)
+        .send()
+        .await
+        .expect("send append")
 }
 
 async fn post_append_no_session_check(
@@ -235,7 +254,7 @@ async fn post_append_no_session_check(
     frame_count: usize,
     last_seq: u32,
 ) -> reqwest::Response {
-    let mut req = client
+    client
         .post(format!(
             "{}/api/v1/sessions/{}/recording/append",
             harness.base_url, session_id
@@ -243,12 +262,11 @@ async fn post_append_no_session_check(
         .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
         .header("X-AH-Frame-Count", frame_count.to_string())
         .header("X-AH-Last-Event-Seq", last_seq.to_string())
-        .body(body);
-    // The harness configures a jwt_secret, so single-user REST auth is enforced
-    // (security-auth e021d556e). Authenticate in both modes; in single-user the
-    // request still resolves to tenant zero after the credential is validated.
-    req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
-    req.send().await.expect("send append")
+        .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+        .body(body)
+        .send()
+        .await
+        .expect("send append")
 }
 
 async fn post_finalize(
@@ -257,16 +275,16 @@ async fn post_finalize(
     session_id: &str,
     final_event_seq: u64,
 ) -> reqwest::Response {
-    let mut req = client
+    client
         .post(format!(
             "{}/api/v1/sessions/{}/recording/finalize",
             harness.base_url, session_id
         ))
-        .json(&serde_json::json!({ "final_event_seq": final_event_seq }));
-    // Harness configures jwt_secret -> single-user auth is enforced; authenticate
-    // in both modes (single-user still resolves to tenant zero post-validation).
-    req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
-    req.send().await.expect("send finalize")
+        .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+        .json(&serde_json::json!({ "final_event_seq": final_event_seq }))
+        .send()
+        .await
+        .expect("send finalize")
 }
 
 async fn register_session(harness: &Harness, session_id: &str) {
@@ -317,8 +335,10 @@ async fn recording_repost_at_same_offset_is_idempotent_with_hwm() {
 
     let batch = agent_seqs(1..=3);
     let resp = post_append(&client, &harness, "s-idem", &batch).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let first: Value = resp.json().await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "append failed: {text}");
+    let first: Value = serde_json::from_str(&text).unwrap();
     let first_ack = first["acknowledged_seq"].as_u64().unwrap();
     assert_eq!(first_ack, 3);
 
@@ -362,8 +382,10 @@ async fn recording_partial_resume_appends_only_new_suffix() {
     let client = harness.client();
 
     let resp = post_append(&client, &harness, "s-resume", &agent_seqs(1..=3)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let first: Value = resp.json().await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "append failed: {text}");
+    let first: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(first["acknowledged_seq"], 3);
 
     let resp2 = post_append(&client, &harness, "s-resume", &agent_seqs(2..=5)).await;
@@ -378,6 +400,66 @@ async fn recording_partial_resume_appends_only_new_suffix() {
         vec![1, 2, 3, 4, 5],
         "reader must see exactly seqs 1..=5 with no duplicates"
     );
+
+    harness.shutdown().await;
+}
+
+/// PTY-only AHR recordings contain `RecData` frames rather than
+/// `AgentEvent.event_idx` values. The upload protocol still carries a
+/// monotonic frame sequence in `X-AH-Last-Event-Seq`; the server must use
+/// that frame sequence for HWM filtering and finalization.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_data_only_batch_advances_hwm_and_finalizes() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-data-only").await;
+    let client = harness.client();
+    let records = vec![data_record(1, b"pty-one"), data_record(2, b"pty-two")];
+    let frames = encode_frames(&records);
+
+    let resp = post_append_no_session_check(
+        &client,
+        &harness,
+        "s-data-only",
+        frames.clone(),
+        records.len(),
+        2,
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "append failed: {text}");
+    let first: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(first["acknowledged_seq"], 2);
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-data-only");
+    let first_size = std::fs::metadata(&events_path).unwrap().len();
+    assert_eq!(
+        read_data_payloads(&events_path),
+        vec![b"pty-one".to_vec(), b"pty-two".to_vec()]
+    );
+
+    let resp =
+        post_append_no_session_check(&client, &harness, "s-data-only", frames, records.len(), 2)
+            .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "replay append failed: {text}");
+    let replay: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(replay["acknowledged_seq"], 2);
+    assert_eq!(
+        std::fs::metadata(&events_path).unwrap().len(),
+        first_size,
+        "reposting the same data-only batch must not duplicate AHR records"
+    );
+
+    let resp = post_finalize(&client, &harness, "s-data-only", 2).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let store = RecordingsIndexStore::new(harness.db.pool());
+    let row = store.get("s-data-only").await.unwrap().unwrap();
+    assert!(row.finalized);
+    assert_eq!(row.acknowledged_seq, 2);
+    assert_eq!(row.final_event_seq, Some(2));
 
     harness.shutdown().await;
 }

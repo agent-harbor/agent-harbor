@@ -122,6 +122,7 @@ impl ah_cli::server::pull_rpc_dispatcher::LocalServices for CountingServices {
             exit_code: 0,
             stdout: "ran".to_string(),
             stderr: String::new(),
+            output_files: Vec::new(),
         })
     }
 }

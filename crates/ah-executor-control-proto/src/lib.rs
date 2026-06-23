@@ -33,7 +33,7 @@
 //! return a structured `not_implemented` error instead of an opaque
 //! framing failure; the actual long-lived bidi-stream wiring lands later.
 
-use std::io;
+use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -43,6 +43,50 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// enough for a generous unified-diff payload (8 MiB) but small enough to
 /// guard against a malicious peer trying to allocate an unbounded buffer.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A credential file that should be installed into the executor-side agent
+/// HOME before an `ExecuteAgent` invocation starts.
+///
+/// `relative_path` is always interpreted relative to the target HOME and must
+/// not be absolute or contain `..` components. The executor enforces that
+/// invariant again before writing the file.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentCredentialFile {
+    pub relative_path: String,
+    pub contents_utf8: String,
+}
+
+impl fmt::Debug for AgentCredentialFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentCredentialFile")
+            .field("relative_path", &self.relative_path)
+            .field(
+                "contents_utf8",
+                &format_args!("<redacted:{} bytes>", self.contents_utf8.len()),
+            )
+            .finish()
+    }
+}
+
+/// A credential-bearing environment variable to expose only to the
+/// executor-side agent process.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentCredentialEnv {
+    pub name: String,
+    pub value: String,
+}
+
+impl fmt::Debug for AgentCredentialEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentCredentialEnv")
+            .field("name", &self.name)
+            .field(
+                "value",
+                &format_args!("<redacted:{} bytes>", self.value.len()),
+            )
+            .finish()
+    }
+}
 
 // =============================================================================
 // Request envelope
@@ -129,6 +173,12 @@ pub enum PullRpcRequest {
     /// the captured output back to the CLI in the synchronous launch
     /// response).
     ExecuteAgent {
+        /// Host-assigned session identifier. Newer callers provide this so
+        /// executor-side AHR upload, pull-RPC diff routing, and host session
+        /// metadata all refer to the same launch. Older callers may omit it;
+        /// executors keep their legacy `vm-session-<executor>` fallback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         /// Stable identifier for the agent kind — matches
         /// `ah_domain_types::AgentSoftware::to_string()` (e.g. `claude`,
         /// `codex`).
@@ -151,6 +201,19 @@ pub enum PullRpcRequest {
         /// the CLI's `--fs-snapshots` flag string form.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fs_snapshots: Option<String>,
+        /// Scoped credential files to install into the executor-side
+        /// agent HOME. Used instead of broad host-HOME mounts for remote
+        /// VM/devcontainer sessions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        credential_files: Vec<AgentCredentialFile>,
+        /// Scoped credential env vars to expose to the agent process.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        credential_env: Vec<AgentCredentialEnv>,
+        /// Relative files to collect from the executor-side cwd after the
+        /// agent exits. Used for coordinator-readable artifacts such as
+        /// review reports produced in an isolated VM/devcontainer workspace.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        output_files: Vec<String>,
     },
 }
 
@@ -256,6 +319,19 @@ pub struct AgentExitPayload {
     pub stdout: String,
     #[serde(default)]
     pub stderr: String,
+    /// Files requested by `ExecuteAgent.output_files`, base64-encoded so
+    /// binary artifacts and UTF-8 reports use the same wire shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<AgentOutputFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentOutputFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result of `GetSessionDiff`.

@@ -8,14 +8,17 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use tracing::info;
 use uuid;
 
 use anyhow::Context;
+use base64::Engine as _;
 use reqwest::Client;
 
+use ah_executor_control_proto::{AgentCredentialEnv, AgentCredentialFile, AgentOutputFile};
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
 
 // Legacy-Retirement-Integration LR4: the live `ah agent start --sandbox
@@ -48,6 +51,123 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
+const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
+const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+
+fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() || trimmed == "<no value>" {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+async fn resolve_devcontainer_starting_point_image_with<F, Fut>(
+    from_snapshot: Option<&str>,
+    starting_point: Option<&StartingPointMode>,
+    image_ref: String,
+    materialize_clean: F,
+) -> anyhow::Result<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    if let Some(snapshot) = from_snapshot {
+        anyhow::bail!(
+            "remote devcontainer --from-snapshot '{snapshot}' is not wired to \
+             in-container starting-point restoration yet; use --starting-point clean \
+             to materialize a Layer-4 devcontainer image"
+        );
+    }
+
+    match starting_point {
+        None | Some(StartingPointMode::Auto) => Ok(image_ref),
+        Some(StartingPointMode::Clean) => materialize_clean().await,
+        Some(StartingPointMode::Dirty) => anyhow::bail!(
+            "remote devcontainer --starting-point dirty requires cross-environment \
+             ah-workspace-delta application inside the target container before image \
+             materialization"
+        ),
+        Some(StartingPointMode::Specific(id)) => anyhow::bail!(
+            "remote devcontainer --starting-point {id} is not wired to in-container \
+             starting-point restoration yet"
+        ),
+    }
+}
+
+fn materialize_clean_devcontainer_starting_point_image(start_dir: &Path) -> anyhow::Result<String> {
+    let recipe_path = discover_devcontainer_recipe(start_dir)?;
+    let orch = ah_vm::backends::docker::DockerOrchestrator::detect().ok_or_else(|| {
+        anyhow::anyhow!(
+            "remote devcontainer --starting-point clean requires docker, podman, or nerdctl on PATH"
+        )
+    })?;
+    if !orch.is_available() {
+        anyhow::bail!(
+            "remote devcontainer --starting-point clean requires a reachable {} daemon",
+            orch.runtime_bin()
+        );
+    }
+
+    let args = crate::vm::recipe::VmStartingPointArgs {
+        from_recipe: Some(recipe_path),
+        clean: true,
+        dirty: false,
+        r#ref: None,
+        backend: Some(orch.runtime_bin().to_string()),
+        dry_run: false,
+    };
+    let output =
+        crate::vm::recipe::run_vm_starting_point(Arc::new(orch), &args, Some(start_dir), true)?;
+    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+        .context("parse `ah vm starting-point --json` output")?;
+    parsed
+        .pointer("/build/image")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah vm starting-point --json` did not include a build.image field: {output}"
+            )
+        })
+}
+
+fn discover_devcontainer_recipe(start_dir: &Path) -> anyhow::Result<PathBuf> {
+    let mut cur = if start_dir.as_os_str().is_empty() {
+        std::env::current_dir().context("get cwd")?
+    } else if start_dir.is_file() {
+        start_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        start_dir.to_path_buf()
+    };
+
+    loop {
+        let candidate = cur.join(".ah").join("devcontainer-recipe.toml");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if cur.join(".git").exists() || cur.join(".hg").exists() || cur.join(".jj").exists() {
+            anyhow::bail!(
+                "no .ah/devcontainer-recipe.toml found between cwd and the nearest VCS root ({})",
+                cur.display()
+            );
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent.to_path_buf(),
+            None => anyhow::bail!(
+                "no .ah/devcontainer-recipe.toml found above {}",
+                start_dir.display()
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VmSessionDaemonEndpoints {
+    base_url: String,
+    fleet_url: Option<String>,
+    fleet_required: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyProviderKind {
@@ -223,7 +343,7 @@ impl HomeIsolationMode {
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
     /// Agent type to start (includes `acp` to wrap an external ACP-compliant binary)
-    #[arg(long, default_value = "mock")]
+    #[arg(long, default_value_t = AgentSoftware::Codex)]
     pub agent: AgentSoftware,
 
     /// Credential account to use for authentication
@@ -314,6 +434,11 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub cwd: Option<PathBuf>,
 
+    /// Relative output files to collect from a VM/devcontainer session after
+    /// the agent exits. Internal coordinator surface used by `ah review`.
+    #[arg(long = "collect-output-file", value_name = "REL_PATH", hide = true)]
+    pub collect_output_files: Vec<PathBuf>,
+
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
@@ -360,7 +485,7 @@ pub struct AgentStartArgs {
     ///   `--vm-guest-os`.
     /// - `lima`: Use Lima (macOS only, requires `limactl` in PATH). Linux
     ///   guests only.
-    /// - `qemu`: Use QEMU/KVM (Linux; not yet implemented).
+    /// - `qemu`: Use QEMU/KVM for Linux guests on Linux hosts.
     /// - `hyperv`: Use Hyper-V (Windows; not yet implemented).
     /// - `virtualbox`: Use VirtualBox (cross-platform; not yet implemented).
     ///
@@ -930,6 +1055,438 @@ impl AgentStartArgs {
         Ok(Some(workspace))
     }
 
+    fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
+        self.sandbox && matches!(self.sandbox_type.as_str(), "vm" | "devcontainer")
+    }
+
+    fn cwd_for_vm_session_rest(&self, image_workdir: Option<&str>) -> Option<String> {
+        self.cwd_for_vm_session_rest_with_sources(
+            std::env::var(VM_SESSION_GUEST_CWD_ENV).ok().as_deref(),
+            image_workdir,
+        )
+    }
+
+    fn cwd_for_vm_session_rest_with_sources(
+        &self,
+        guest_cwd_override: Option<&str>,
+        image_workdir: Option<&str>,
+    ) -> Option<String> {
+        if self.skips_host_workspace_prep_for_remote_sandbox() {
+            // The host path may be from a different OS/filesystem than the
+            // guest. VM/devcontainer provisioning owns the workspace path
+            // inside the guest, so the REST launch request uses an explicit
+            // guest path when one is known and otherwise lets the guest pick
+            // its own default.
+            return clean_guest_cwd(guest_cwd_override).or_else(|| clean_guest_cwd(image_workdir));
+        }
+        self.cwd.as_ref().map(|p| p.display().to_string())
+    }
+
+    fn devcontainer_image_workdir(&self, image_ref: &str) -> Option<String> {
+        if !(self.sandbox && self.sandbox_type == "devcontainer") {
+            return None;
+        }
+        let runtime = if which::which("docker").is_ok() {
+            "docker"
+        } else if which::which("podman").is_ok() {
+            "podman"
+        } else {
+            return None;
+        };
+        let output = Command::new(runtime)
+            .args([
+                "image",
+                "inspect",
+                "--format",
+                "{{.Config.WorkingDir}}",
+                image_ref,
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let workdir = String::from_utf8_lossy(&output.stdout);
+        clean_guest_cwd(Some(workdir.as_ref()))
+    }
+
+    fn credential_env_allowlist(agent: AgentSoftware) -> &'static [&'static str] {
+        match agent {
+            AgentSoftware::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+            ],
+            AgentSoftware::Codex => &[
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_API_KEY_FILE",
+                "OPENAI_BASE_URL",
+                "OPENAI_API_BASE",
+            ],
+            AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            AgentSoftware::Qwen => &[
+                "QWEN_API_KEY",
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_API_BASE",
+            ],
+            AgentSoftware::Goose => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOSE_OPENAI_API_KEY",
+                "GOOSE_ANTHROPIC_API_KEY",
+                "GOOSE_GOOGLE_API_KEY",
+                "GOOSE_GEMINI_API_KEY",
+                "OPENAI_HOST",
+                "OPENAI_BASE_URL",
+            ],
+            AgentSoftware::Opencode => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENCODE_API_KEY",
+                "OPENAI_BASE_URL",
+            ],
+            AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
+            AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+            _ => &[],
+        }
+    }
+
+    fn primary_api_key_env_for_agent(agent: AgentSoftware) -> Option<&'static str> {
+        match agent {
+            AgentSoftware::Claude => Some("ANTHROPIC_API_KEY"),
+            AgentSoftware::Codex | AgentSoftware::Opencode | AgentSoftware::Qwen => {
+                Some("OPENAI_API_KEY")
+            }
+            AgentSoftware::Gemini => Some("GEMINI_API_KEY"),
+            AgentSoftware::Goose => Some("OPENAI_API_KEY"),
+            AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
+            AgentSoftware::CursorCli => Some("CURSOR_API_KEY"),
+            _ => None,
+        }
+    }
+
+    fn push_remote_credential_env(
+        env: &mut Vec<AgentCredentialEnv>,
+        seen: &mut HashSet<String>,
+        name: &str,
+        value: impl Into<String>,
+    ) {
+        let value = value.into();
+        if value.trim().is_empty() || !seen.insert(name.to_string()) {
+            return;
+        }
+        env.push(AgentCredentialEnv {
+            name: name.to_string(),
+            value,
+        });
+    }
+
+    fn remote_credential_env_for_config(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> Vec<AgentCredentialEnv> {
+        let allowlist: HashSet<&'static str> =
+            Self::credential_env_allowlist(agent).iter().copied().collect();
+        let mut env = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let (Some(name), Some(key)) =
+            (Self::primary_api_key_env_for_agent(agent), &config.api_key)
+        {
+            Self::push_remote_credential_env(&mut env, &mut seen, name, key.clone());
+        }
+
+        if let Some(api_server) = &config.api_server {
+            for name in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_BASE_URL"] {
+                if allowlist.contains(name) {
+                    Self::push_remote_credential_env(&mut env, &mut seen, name, api_server.clone());
+                }
+            }
+        }
+
+        for (name, value) in &config.env_vars {
+            if allowlist.contains(name.as_str()) {
+                Self::push_remote_credential_env(&mut env, &mut seen, name, value.clone());
+            }
+        }
+
+        for name in allowlist {
+            if seen.contains(name) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(name) {
+                Self::push_remote_credential_env(&mut env, &mut seen, name, value);
+            }
+        }
+
+        env
+    }
+
+    fn wire_relative_path(path: &Path) -> String {
+        path.components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    async fn remote_credential_files_for_config(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<Vec<AgentCredentialFile>> {
+        let relative = Self::agent_home_credential_relative_path(agent);
+        let path = config.home_dir.join(&relative);
+        if let Some(file) = Self::remote_credential_file_from_path(&relative, &path).await? {
+            return Ok(vec![file]);
+        }
+
+        if config.copy_credentials {
+            for candidate in Self::external_host_credential_candidate_paths(agent) {
+                if let Some(file) =
+                    Self::remote_credential_file_from_path(&relative, &candidate).await?
+                {
+                    return Ok(vec![file]);
+                }
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
+    async fn remote_credential_file_from_path(
+        relative: &Path,
+        path: &Path,
+    ) -> anyhow::Result<Option<AgentCredentialFile>> {
+        let metadata = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to inspect credential file '{}'", path.display())
+                });
+            }
+        };
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        if metadata.len() > MAX_REMOTE_CREDENTIAL_FILE_BYTES {
+            anyhow::bail!(
+                "Credential file '{}' is too large to send to a remote executor ({} bytes > {} bytes)",
+                path.display(),
+                metadata.len(),
+                MAX_REMOTE_CREDENTIAL_FILE_BYTES
+            );
+        }
+        let contents = tokio::fs::read_to_string(&path).await.with_context(|| {
+            format!(
+                "Credential file '{}' must be valid UTF-8 to send to a remote executor",
+                path.display()
+            )
+        })?;
+        Ok(Some(AgentCredentialFile {
+            relative_path: Self::wire_relative_path(relative),
+            contents_utf8: contents,
+        }))
+    }
+
+    async fn remote_credentials_for_config(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)> {
+        let credential_files = Self::remote_credential_files_for_config(agent, config).await?;
+        let credential_env = Self::remote_credential_env_for_config(agent, config);
+        Ok((credential_files, credential_env))
+    }
+
+    fn codex_native_config_path_for_remote_model(config: &AgentLaunchConfig) -> PathBuf {
+        let using_custom_home = std::env::var("HOME")
+            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
+            .unwrap_or(true);
+
+        if !using_custom_home {
+            if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+                let codex_home = codex_home.trim();
+                if !codex_home.is_empty() {
+                    return PathBuf::from(codex_home).join("config.toml");
+                }
+            }
+        }
+
+        config.home_dir.join(".codex/config.toml")
+    }
+
+    async fn codex_native_model_for_remote_launch(
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<Option<String>> {
+        let path = Self::codex_native_config_path_for_remote_model(config);
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to read Codex config '{}'", path.display()));
+            }
+        };
+
+        let value: toml::Value = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse Codex config '{}'", path.display()))?;
+        let Some(model) = value.get("model") else {
+            return Ok(None);
+        };
+        let Some(model) = model.as_str() else {
+            anyhow::bail!(
+                "Codex config '{}' has a non-string top-level model value",
+                path.display()
+            );
+        };
+        let model = model.trim();
+        if model.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(
+            ah_agents::codex::normalize_model_id_for_launch(model).to_string(),
+        ))
+    }
+
+    async fn remote_model_for_config(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(model) = config.model.as_deref() {
+            let model = match agent {
+                AgentSoftware::Codex => ah_agents::codex::normalize_model_id_for_launch(model),
+                _ => model.trim(),
+            };
+            return Ok((!model.is_empty()).then(|| model.to_string()));
+        }
+
+        match agent {
+            AgentSoftware::Codex => Self::codex_native_model_for_remote_launch(config).await,
+            _ => Ok(None),
+        }
+    }
+
+    fn collect_output_file_wire_path(path: &Path) -> anyhow::Result<String> {
+        if path.as_os_str().is_empty() || path.is_absolute() {
+            anyhow::bail!(
+                "collected output file path '{}' must be a non-empty relative path",
+                path.display()
+            );
+        }
+
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => {
+                    let part = part.to_str().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "collected output file path '{}' must be valid UTF-8",
+                            path.display()
+                        )
+                    })?;
+                    if part.contains('\0') || part.contains('\\') {
+                        anyhow::bail!(
+                            "collected output file path '{}' must be a relative POSIX path",
+                            path.display()
+                        );
+                    }
+                    parts.push(part.to_string());
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    anyhow::bail!(
+                        "collected output file path '{}' must stay inside the agent workspace",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        if parts.is_empty() {
+            anyhow::bail!("collected output file path must name a file");
+        }
+
+        Ok(parts.join("/"))
+    }
+
+    pub(crate) fn collect_output_files_as_wire_paths(&self) -> anyhow::Result<Vec<String>> {
+        self.collect_output_files
+            .iter()
+            .map(|path| Self::collect_output_file_wire_path(path))
+            .collect()
+    }
+
+    async fn persist_collected_output_files(
+        &self,
+        output_files: &[AgentOutputFile],
+    ) -> anyhow::Result<()> {
+        if output_files.is_empty() {
+            return Ok(());
+        }
+
+        let base = match self.cwd.as_ref() {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("failed to resolve current directory")?,
+        };
+
+        for output_file in output_files {
+            let relative = match Self::collect_output_file_wire_path(Path::new(&output_file.path)) {
+                Ok(relative) => PathBuf::from(relative),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %output_file.path,
+                        error = %err,
+                        "SC33: remote executor returned invalid collected output file path"
+                    );
+                    continue;
+                }
+            };
+            if let Some(error) = output_file.error.as_deref() {
+                tracing::warn!(
+                    path = %relative.display(),
+                    error = %error,
+                    "SC33: remote executor could not collect output file"
+                );
+                continue;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(output_file.content_base64.as_bytes())
+                .with_context(|| {
+                    format!(
+                        "remote executor returned invalid base64 for output file '{}'",
+                        output_file.path
+                    )
+                })?;
+            let target = base.join(&relative);
+            if let Some(parent) = target.parent() {
+                tokio::fs::create_dir_all(parent).await.with_context(|| {
+                    format!(
+                        "failed to create collected output directory '{}'",
+                        parent.display()
+                    )
+                })?;
+            }
+            tokio::fs::write(&target, bytes).await.with_context(|| {
+                format!("failed to write collected output '{}'", target.display())
+            })?;
+            tracing::info!(
+                path = %target.display(),
+                "SC33: persisted collected remote output file"
+            );
+        }
+
+        Ok(())
+    }
+
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
         // Resolve credentials account if --account specified or defaults available
@@ -1035,13 +1592,12 @@ impl AgentStartArgs {
         );
 
         // Prepare isolated workspace if not in-place mode. Skipped for
-        // `--sandbox-type vm` because the in-VM `ah` instance does its
-        // own workspace prep against the guest filesystem; any host-side
-        // path (e.g. `--cwd /Users/admin/workspace`) is unlikely to
-        // resolve on the host and would just fail here.
-        let skip_workspace_prep_for_vm = self.sandbox && self.sandbox_type == "vm";
+        // remote execution substrates because the VM/container `ah`
+        // instance does its own workspace prep against the guest filesystem;
+        // any host-side interpretation of `--cwd` is likely to be wrong.
+        let skip_host_workspace_prep = self.skips_host_workspace_prep_for_remote_sandbox();
         let prepared_workspace =
-            if self.working_copy != WorkingCopyMode::InPlace && !skip_workspace_prep_for_vm {
+            if self.working_copy != WorkingCopyMode::InPlace && !skip_host_workspace_prep {
                 self.prepare_isolated_workspace().await?
             } else {
                 None
@@ -4369,6 +4925,9 @@ impl AgentStartArgs {
                 // explicitly.
                 "mcr.microsoft.com/devcontainers/base:ubuntu-24.04".to_string()
             });
+        let image_ref = self
+            .resolve_devcontainer_starting_point_image(image_ref, &config.working_dir)
+            .await?;
 
         let mut overridden = self.clone();
         overridden.vm_orchestrator = "devcontainer".to_string();
@@ -4384,6 +4943,33 @@ impl AgentStartArgs {
         // `vm_name` field carries the OCI reference.
         let vm_id: ah_vm::VmId = image_ref.clone();
         Self::run_vm_task(&vm_id, &config, agent_software, &overridden).await
+    }
+
+    async fn resolve_devcontainer_starting_point_image(
+        &self,
+        image_ref: String,
+        working_dir: &Path,
+    ) -> anyhow::Result<String> {
+        resolve_devcontainer_starting_point_image_with(
+            self.from_snapshot.as_deref(),
+            self.starting_point.as_ref(),
+            image_ref,
+            || {
+                let start_dir = working_dir.to_path_buf();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        materialize_clean_devcontainer_starting_point_image(&start_dir)
+                    })
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "clean devcontainer starting-point materialization task panicked: {err}"
+                        )
+                    })?
+                }
+            },
+        )
+        .await
     }
 
     /// Run the agent inside a virtual machine using the VM orchestrator.
@@ -4412,6 +4998,8 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<()> {
+        self.validate_vm_starting_point_support()?;
+
         // Steps 1+2: Construct the VM orchestrator and get/create the VM.
         //
         // SC13 cloud orchestrators use a `reqwest::blocking` client, which
@@ -4505,6 +5093,32 @@ impl AgentStartArgs {
         result
     }
 
+    fn validate_vm_starting_point_support(&self) -> anyhow::Result<()> {
+        if let Some(snapshot) = self.from_snapshot.as_deref() {
+            anyhow::bail!(
+                "remote VM --from-snapshot '{snapshot}' is not wired to in-VM starting-point \
+                 restoration yet; VM recipe starting-point materialization must be implemented \
+                 before VM sessions can safely honor this selector"
+            );
+        }
+
+        match self.starting_point.as_ref() {
+            None | Some(StartingPointMode::Auto) => Ok(()),
+            Some(StartingPointMode::Clean) => anyhow::bail!(
+                "remote VM --starting-point clean is not wired yet; `ah vm starting-point` \
+                 currently fails closed for VM recipes until scripts/dev-vm/stage3-starting-point.sh \
+                 is integrated into the VM launch path"
+            ),
+            Some(StartingPointMode::Dirty) => anyhow::bail!(
+                "remote VM --starting-point dirty requires cross-environment ah-workspace-delta \
+                 application inside the target VM before materialization"
+            ),
+            Some(StartingPointMode::Specific(id)) => anyhow::bail!(
+                "remote VM --starting-point {id} is not wired to in-VM starting-point restoration yet"
+            ),
+        }
+    }
+
     /// Execute the agent inside the VM.
     ///
     /// Default path (LR3): discover the local daemon's REST port and
@@ -4524,21 +5138,36 @@ impl AgentStartArgs {
     ///
     async fn run_vm_task(
         vm_id: &ah_vm::VmId,
-        _config: &AgentLaunchConfig,
+        config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
     ) -> anyhow::Result<()> {
         // LR3: try the daemon's REST endpoint first.  If we can discover
         // the daemon and POST to it, the response carries the verdict
         // (`ready` | `timeout` | `error`) and we return accordingly.
-        if let Some(base_url) = Self::discover_daemon_base_url_for_vm_session().await {
+        if let Some(endpoints) = Self::discover_daemon_endpoints_for_vm_session().await {
+            let base_url = endpoints.base_url;
             tracing::info!(
                 vm_id = %vm_id,
                 daemon = %base_url,
                 "LR3: launching VM session via daemon REST endpoint"
             );
             let agent_label = agent_software.to_string().to_ascii_lowercase();
-            let cwd_owned = args.cwd.as_ref().map(|p| p.display().to_string());
+            let image_workdir_owned = args.devcontainer_image_workdir(vm_id);
+            let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
+            let (credential_files, credential_env) =
+                Self::remote_credentials_for_config(agent_software, config).await?;
+            let remote_model = Self::remote_model_for_config(agent_software, config).await?;
+            let output_files = args.collect_output_files_as_wire_paths()?;
+            tracing::info!(
+                vm_id = %vm_id,
+                agent = %agent_label,
+                credential_file_count = credential_files.len(),
+                credential_env_count = credential_env.len(),
+                model_selected = remote_model.is_some(),
+                output_file_count = output_files.len(),
+                "LR3: prepared scoped credential payload for remote session"
+            );
             // SC6 / SC3: when the operator points the launcher at a
             // non-loopback REST URL via `AH_VM_SESSION_LAUNCH_URL`
             // (typically the Tart bridge IP for the in-VM daemon to dial
@@ -4547,16 +5176,19 @@ impl AgentStartArgs {
             // consolidated `ah server start` topology) instead of the
             // REST port. Empty/unset leaves the server-side fallback to
             // the legacy co-located behaviour.
-            let fleet_url = std::env::var("AH_FLEET_URL").ok();
-            // SC6: when the operator is running the consolidated `ah
-            // server start` in dev-identity mode, the in-process fleet
-            // QUIC service's `expected_tenant_id` comes from the fleet
-            // inventory's default (the all-zero UUID). The launch
-            // handler stamps `ah-local` onto the JWT unless told
-            // otherwise; the in-VM daemon then sends that as its
-            // `AuthzContext.tenant_id` and the access-point rejects it.
-            // `AH_VM_SESSION_TENANT_ID` lets the operator force a
-            // tenant_id that matches the fleet inventory.
+            let fleet_url = std::env::var("AH_FLEET_URL").ok().or(endpoints.fleet_url);
+            if fleet_url.is_none() && endpoints.fleet_required {
+                return Err(anyhow::anyhow!(
+                    "VM/devcontainer session launch requires the daemon's fleet QUIC endpoint, \
+                     but the running daemon did not advertise one. Start Agent Harbor with \
+                     `ah server start` without `--no-access-point-loop`, or set AH_FLEET_URL \
+                     to the fleet QUIC URL."
+                ));
+            }
+            // Optional escape hatches for tests and non-local
+            // deployments. When omitted, the REST launch handler uses
+            // the default fleet tenant so local VM/devcontainer
+            // sessions enroll without requiring caller-side env vars.
             let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
             let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
             let req = vm_provisioning::VmSessionLaunchRestRequest {
@@ -4565,13 +5197,17 @@ impl AgentStartArgs {
                 agent: &agent_label,
                 prompt: args.prompt.as_deref(),
                 cwd: cwd_owned.as_deref(),
-                model: args.model.as_deref(),
+                model: remote_model.as_deref(),
+                fs_snapshots: Some(args.fs_snapshots.as_config_str()),
                 server_url: &base_url,
                 fleet_url: fleet_url.as_deref(),
                 server_ca_pin_sha256: "",
                 tenant_id: tenant_id_env.as_deref(),
                 project_id: project_id_env.as_deref(),
                 enrollment_timeout_ms: None,
+                credential_files,
+                credential_env,
+                output_files,
             };
             let response = vm_provisioning::launch_vm_session_via_rest(&base_url, &req).await?;
             match response.status.as_str() {
@@ -4622,6 +5258,7 @@ impl AgentStartArgs {
                             )?;
                         }
                     }
+                    args.persist_collected_output_files(&response.output_files).await?;
 
                     // SC8: the in-VM recorder has streamed AHR records to
                     // the host's `recording/append` endpoint. Subscribe
@@ -4686,6 +5323,8 @@ impl AgentStartArgs {
             }
         }
 
+        args.validate_lr2_fallback_supported()?;
+
         // LR2 fallback path — no daemon URL available.  Stage in-process
         // and surface a clear error if the synthetic registry doesn't
         // see an enrollment (the in-VM daemon's enrollment lands in
@@ -4705,7 +5344,23 @@ impl AgentStartArgs {
         Ok(())
     }
 
-    /// LR3 helper: discover the local AH daemon's REST endpoint so
+    fn validate_lr2_fallback_supported(&self) -> anyhow::Result<()> {
+        if self.sandbox_type == "devcontainer"
+            || matches!(
+                self.vm_orchestrator.as_str(),
+                "devcontainer" | "docker" | "podman"
+            )
+        {
+            anyhow::bail!(
+                "devcontainer session launch requires the daemon REST \
+                 /api/v1/vm-sessions/launch endpoint; the in-process LR2 VM fallback \
+                 cannot boot devcontainers. Restart the Agent Harbor daemon/server and retry."
+            );
+        }
+        Ok(())
+    }
+
+    /// LR3 helper: discover the local AH daemon's REST and fleet endpoints so
     /// `run_vm_task` can POST `vm-sessions/launch` against it. Returns
     /// `None` when the daemon isn't running and can't be auto-spawned,
     /// when it was started with `--no-rest`, or when the
@@ -4714,15 +5369,27 @@ impl AgentStartArgs {
     /// `AH_VM_SESSION_LAUNCH_URL` lets tests point the CLI at an
     /// in-process REST server without depending on the per-user
     /// `current_port()` discovery path.
-    async fn discover_daemon_base_url_for_vm_session() -> Option<String> {
+    async fn discover_daemon_endpoints_for_vm_session() -> Option<VmSessionDaemonEndpoints> {
         if let Ok(override_url) = std::env::var("AH_VM_SESSION_LAUNCH_URL") {
             let trimmed = override_url.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some(VmSessionDaemonEndpoints {
+                    base_url: trimmed.to_string(),
+                    fleet_url: std::env::var("AH_FLEET_URL").ok(),
+                    // Tests and non-local deployments that override
+                    // the launch URL may intentionally use a
+                    // pre-SC3/co-located endpoint. Do not enforce
+                    // local PID-file fleet discovery in that mode.
+                    fleet_required: false,
+                });
             }
         }
         match ah_daemon::current_port().await {
-            Ok(port) => Some(format!("http://127.0.0.1:{port}")),
+            Ok(port) => {
+                let pid_path = crate::daemon::resolve_active_pid_file_path();
+                let pid = crate::daemon::read_pid_file(&pid_path).ok();
+                Some(daemon_endpoints_from_pid_file(pid.as_ref(), port))
+            }
             Err(err) => {
                 tracing::debug!(
                     error = %err,
@@ -4815,14 +5482,27 @@ impl AgentStartArgs {
                     }
                 }
 
-                // On Linux, QEMU/KVM would be tried here once implemented.
+                #[cfg(target_os = "linux")]
+                {
+                    if effective_guest == "linux" {
+                        if let Ok(qemu) = ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                            if qemu.is_available() {
+                                tracing::info!(
+                                    "auto-detected QEMU/KVM VM orchestrator (Linux guest)"
+                                );
+                                return Ok(Box::new(qemu));
+                            }
+                        }
+                    }
+                }
+
                 // On Windows, Hyper-V would be tried here once implemented.
 
                 anyhow::bail!(
                     "no VM orchestrator available on this platform. \
                      Install Tart or Lima (macOS) or specify a backend with --vm-orchestrator. \
-                     Supported: tart (macOS), lima (macOS). \
-                     Coming soon: qemu (Linux), hyperv (Windows)."
+                     Supported: tart (macOS), lima (macOS), qemu (Linux). \
+                     Coming soon: hyperv (Windows)."
                 )
             }
             "tart" => {
@@ -4854,11 +5534,15 @@ impl AgentStartArgs {
                 Ok(Box::new(lima))
             }
             "qemu" => {
-                anyhow::bail!(
-                    "QEMU orchestrator is not yet implemented. \
-                     Use --vm-orchestrator auto, --vm-orchestrator tart, \
-                     or --vm-orchestrator lima (macOS)."
-                )
+                let qemu = ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new().map_err(|e| {
+                    anyhow::anyhow!(
+                        "QEMU orchestrator not available: {}. \
+                         Install qemu-system-* and qemu-img, and ensure /dev/kvm is available \
+                         for accelerated Linux VM sessions.",
+                        e
+                    )
+                })?;
+                Ok(Box::new(qemu))
             }
             "hyperv" => {
                 anyhow::bail!(
@@ -5293,6 +5977,40 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
         "SC8: host SSE session-events render complete"
     );
     Ok(())
+}
+
+fn daemon_endpoints_from_pid_file(
+    pid: Option<&crate::daemon::DaemonPidFile>,
+    fallback_rest_port: u16,
+) -> VmSessionDaemonEndpoints {
+    let base_url = pid
+        .and_then(|pid| pid.rest.as_ref())
+        .map(|endpoint| endpoint_url("http", endpoint))
+        .unwrap_or_else(|| format!("http://127.0.0.1:{fallback_rest_port}"));
+    let fleet_url = pid
+        .and_then(|pid| pid.fleet.as_ref())
+        .map(|endpoint| endpoint_url("https", endpoint));
+    VmSessionDaemonEndpoints {
+        base_url,
+        fleet_url,
+        fleet_required: true,
+    }
+}
+
+fn endpoint_url(scheme: &str, endpoint: &crate::daemon::RestEndpoint) -> String {
+    format!(
+        "{scheme}://{}:{}",
+        host_for_url(&endpoint.host),
+        endpoint.port
+    )
+}
+
+fn host_for_url(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
 }
 
 /// Clean up a prepared workspace after execution completes.
@@ -6159,6 +6877,57 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    #[test]
+    fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
+        let pid = crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".to_string(),
+            started_at: "2026-06-22T00:00:00Z".to_string(),
+            control_sock: PathBuf::from("/tmp/ah.sock"),
+            rest: Some(crate::daemon::RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 3001,
+            }),
+            fleet: Some(crate::daemon::RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 33749,
+            }),
+            acp_sock: None,
+            task_manager_sock: None,
+        };
+
+        let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
+
+        assert_eq!(endpoints.base_url, "http://127.0.0.1:3001");
+        assert_eq!(
+            endpoints.fleet_url.as_deref(),
+            Some("https://127.0.0.1:33749")
+        );
+        assert!(endpoints.fleet_required);
+    }
+
+    #[test]
+    fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
+        let pid = crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".to_string(),
+            started_at: "2026-06-22T00:00:00Z".to_string(),
+            control_sock: PathBuf::from("/tmp/ah.sock"),
+            rest: None,
+            fleet: Some(crate::daemon::RestEndpoint {
+                host: "::1".to_string(),
+                port: 4433,
+            }),
+            acp_sock: None,
+            task_manager_sock: None,
+        };
+
+        let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
+
+        assert_eq!(endpoints.base_url, "http://127.0.0.1:3999");
+        assert_eq!(endpoints.fleet_url.as_deref(), Some("https://[::1]:4433"));
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         original: Option<std::ffi::OsString>,
@@ -6577,6 +7346,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agent_start_default_agent_is_parseable() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from(["cmd", "--prompt", "say hi", "--non-interactive"]);
+
+        assert_eq!(wrapper.args.agent, AgentSoftware::Codex);
+    }
+
     /// Verifies --acp-agent-cmd flag parses binary path and arguments.
     #[tokio::test]
     async fn parse_acp_agent_cmd_flag() {
@@ -6818,6 +7600,156 @@ mod tests {
         )
         .expect("copied credentials should be valid JSON");
         assert_eq!(copied_credentials, stored_credentials);
+    }
+
+    /// Verifies remote VM/devcontainer launches serialize only scoped
+    /// credential material for the selected agent.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn remote_credentials_for_config_uses_agent_home_file_and_allowlisted_env() {
+        let _log = create_test_log("remote-credentials-scoped-payload");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let auth_path = home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(auth_path.parent().unwrap())
+            .await
+            .expect("codex auth parent should be created");
+        tokio::fs::write(
+            &auth_path,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"secret-access-token"}}"#,
+        )
+        .await
+        .expect("codex auth should be written");
+
+        let config = AgentLaunchConfig::new(home.path())
+            .api_key("sk-config-key")
+            .env("UNRELATED_SECRET", "must-not-cross")
+            .env("OPENAI_BASE_URL", "https://example.invalid/v1");
+
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".codex/auth.json");
+        assert!(files[0].contents_utf8.contains("secret-access-token"));
+        assert!(
+            !format!("{:?}", files[0]).contains("secret-access-token"),
+            "Debug output must redact credential contents"
+        );
+
+        assert!(
+            env.iter()
+                .any(|entry| entry.name == "OPENAI_API_KEY" && entry.value == "sk-config-key")
+        );
+        assert!(env.iter().any(|entry| {
+            entry.name == "OPENAI_BASE_URL" && entry.value == "https://example.invalid/v1"
+        }));
+        assert!(
+            env.iter().all(|entry| entry.name != "UNRELATED_SECRET"),
+            "remote credential env must not include arbitrary launch env"
+        );
+        assert!(
+            !format!("{:?}", env).contains("sk-config-key"),
+            "Debug output must redact credential env values"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_falls_back_to_host_claude_credentials_when_copying() {
+        let _log = create_test_log("remote-credentials-host-claude-fallback");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_credentials = host_home.path().join(".claude/.credentials.json");
+        tokio::fs::create_dir_all(host_credentials.parent().unwrap())
+            .await
+            .expect("host credentials parent should be created");
+        tokio::fs::write(
+            &host_credentials,
+            r#"{"claudeAiOauth":{"accessToken":"host-access","refreshToken":"host-refresh","expiresAt":4102444800000}}"#,
+        )
+        .await
+        .expect("host Claude credentials should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path()).copy_credentials(true);
+        let (files, _env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Claude, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".claude/.credentials.json");
+        assert!(files[0].contents_utf8.contains("host-access"));
+
+        let isolated = AgentLaunchConfig::new(agent_home.path()).copy_credentials(false);
+        let (files, _env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Claude, &isolated)
+                .await
+                .expect("remote credentials should build without host fallback");
+        assert!(
+            files.is_empty(),
+            "copy_credentials(false) must not send host credentials to a remote executor"
+        );
+    }
+
+    /// Verifies remote VM/devcontainer launches use the already-resolved
+    /// agent-specific model from `AgentLaunchConfig` instead of the generic
+    /// CLI flag, and normalize Codex model IDs the same way as local launches.
+    #[tokio::test]
+    async fn remote_model_for_config_uses_resolved_agent_model() {
+        let _log = create_test_log("remote-model-resolved-agent-model");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let config = AgentLaunchConfig::new(home.path()).model("openai/gpt-5.2-codex/xhigh");
+
+        let model = AgentStartArgs::remote_model_for_config(AgentSoftware::Codex, &config)
+            .await
+            .expect("remote model should resolve");
+
+        assert_eq!(model.as_deref(), Some("gpt-5.2-codex"));
+    }
+
+    /// Verifies remote Codex launches inherit only the native top-level model
+    /// setting when AH was not asked to choose a model, avoiding wholesale
+    /// projection of host `config.toml` into the remote executor.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn remote_model_for_config_reads_codex_native_model_only() {
+        let _log = create_test_log("remote-model-codex-native-config");
+        let home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _home = EnvVarGuard::set_path("HOME", home.path());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let codex_config = home.path().join(".codex/config.toml");
+        tokio::fs::create_dir_all(codex_config.parent().unwrap())
+            .await
+            .expect("codex config parent should be created");
+        tokio::fs::write(
+            &codex_config,
+            r#"
+model = "openai/gpt-5.2-codex/xhigh"
+
+[projects."/host/private/source/path"]
+trust_level = "trusted"
+"#,
+        )
+        .await
+        .expect("codex config should be written");
+
+        let config = AgentLaunchConfig::new(home.path());
+        let model = AgentStartArgs::remote_model_for_config(AgentSoftware::Codex, &config)
+            .await
+            .expect("remote model should resolve from native config");
+
+        assert_eq!(model.as_deref(), Some("gpt-5.2-codex"));
     }
 
     /// Verifies an agent-refreshed subscription credential in AH's persistent
@@ -7576,6 +8508,7 @@ mod tests {
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
             cwd: None,
+            collect_output_files: Vec::new(),
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,
@@ -7681,6 +8614,7 @@ mod tests {
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
             cwd: None,
+            collect_output_files: Vec::new(),
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,
@@ -8641,6 +9575,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn devcontainer_clean_starting_point_materializes_launch_image() {
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string()) },
+        )
+        .await
+        .expect("clean starting point should materialize");
+
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123",
+            "devcontainer clean starting points must launch the Layer-4 image, not the base image"
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_auto_starting_point_keeps_requested_image() {
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            || async { anyhow::bail!("auto must not materialize") },
+        )
+        .await
+        .expect("auto should preserve the caller's image");
+
+        assert_eq!(image, "ah-linux-nixos-24.11-agent-harbor:latest");
+    }
+
+    #[tokio::test]
+    async fn devcontainer_dirty_starting_point_fails_closed_until_delta_is_wired() {
+        let error = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            || async { anyhow::bail!("dirty must not materialize through clean path") },
+        )
+        .await
+        .expect_err("dirty remote starting points require delta plumbing");
+
+        assert!(
+            error.to_string().contains("ah-workspace-delta"),
+            "diagnostic should point at the missing delta path, got: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_from_snapshot_fails_closed_without_remote_provider_bridge() {
+        let error = super::resolve_devcontainer_starting_point_image_with(
+            Some("sp-specific"),
+            None,
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            || async { anyhow::bail!("from-snapshot must not materialize") },
+        )
+        .await
+        .expect_err("specific snapshots are not wired for remote devcontainers");
+
+        assert!(
+            error.to_string().contains("not wired"),
+            "diagnostic should explain the unsupported remote selector, got: {error:#}"
+        );
+    }
+
     // ---------------------------------------------------------------------------
     // VM orchestrator selection (Dev-VM-Sessions.md M1)
     // ---------------------------------------------------------------------------
@@ -8671,6 +9670,7 @@ mod tests {
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
             cwd: None,
+            collect_output_files: Vec::new(),
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,
@@ -8709,6 +9709,173 @@ mod tests {
             no_monitoring: false,
             no_viewer: false,
         }
+    }
+
+    #[test]
+    fn remote_sandboxes_skip_host_workspace_preparation() {
+        let vm = vm_orch_test_args("vm", "qemu", "linux");
+        assert!(
+            vm.skips_host_workspace_prep_for_remote_sandbox(),
+            "VM sandbox cwd and starting point resolution happen in the guest"
+        );
+
+        let devcontainer = vm_orch_test_args("devcontainer", "auto", "linux");
+        assert!(
+            devcontainer.skips_host_workspace_prep_for_remote_sandbox(),
+            "devcontainer sandbox cwd and starting point resolution happen in the container"
+        );
+
+        let local = vm_orch_test_args("local", "auto", "auto");
+        assert!(
+            !local.skips_host_workspace_prep_for_remote_sandbox(),
+            "local sandbox should keep using host-side workspace preparation"
+        );
+    }
+
+    #[test]
+    fn devcontainer_lr2_fallback_fails_before_vm_provisioning() {
+        let args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+
+        let error = args
+            .validate_lr2_fallback_supported()
+            .expect_err("devcontainer launches require the daemon REST route");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("/api/v1/vm-sessions/launch")
+                && message.contains("cannot boot devcontainers")
+                && !message.contains("vm_provisioning supports"),
+            "diagnostic should explain the missing daemon route without falling into VM-only provisioning, got: {message}"
+        );
+    }
+
+    #[test]
+    fn vm_clean_starting_point_fails_closed_until_vm_stage_is_wired() {
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.starting_point = Some(StartingPointMode::Clean);
+
+        let error = args
+            .validate_vm_starting_point_support()
+            .expect_err("VM clean starting points are not wired");
+
+        assert!(
+            error.to_string().contains("stage3-starting-point.sh"),
+            "diagnostic should name the missing VM Layer-4 stage, got: {error:#}"
+        );
+    }
+
+    #[test]
+    fn qemu_vm_orchestrator_is_not_hardcoded_as_unimplemented() {
+        let args = vm_orch_test_args("vm", "qemu", "linux");
+
+        match args.create_vm_orchestrator() {
+            Ok(orch) => assert_eq!(orch.id(), "qemu"),
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    message.contains("QEMU orchestrator not available"),
+                    "explicit qemu should report availability issues, not a hardcoded not-implemented gate; got: {message}"
+                );
+                assert!(
+                    !message.contains("not yet implemented"),
+                    "explicit qemu must not be rejected as unimplemented; got: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collect_output_file_wire_path_rejects_workspace_escape() {
+        let _log = create_test_log("collect-output-file-path-validation");
+
+        assert_eq!(
+            AgentStartArgs::collect_output_file_wire_path(Path::new("target/report.json"))
+                .expect("valid relative path"),
+            "target/report.json"
+        );
+
+        for path in [
+            "",
+            "/tmp/report.json",
+            "../report.json",
+            "target/../../report.json",
+        ] {
+            assert!(
+                AgentStartArgs::collect_output_file_wire_path(Path::new(path)).is_err(),
+                "path should be rejected: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_collected_output_files_writes_under_cwd() {
+        use base64::Engine as _;
+
+        let _log = create_test_log("persist-collected-output-files");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        args.cwd = Some(tmp.path().to_path_buf());
+
+        let output = AgentOutputFile {
+            path: "target/ah-review/report.json".to_string(),
+            content_base64: base64::engine::general_purpose::STANDARD
+                .encode(br#"{"reviewer":"security","findings":[]}"#),
+            error: None,
+        };
+
+        args.persist_collected_output_files(&[output])
+            .await
+            .expect("persist collected output");
+
+        let written = std::fs::read_to_string(tmp.path().join("target/ah-review/report.json"))
+            .expect("read persisted output");
+        assert_eq!(written, r#"{"reviewer":"security","findings":[]}"#);
+    }
+
+    #[test]
+    fn remote_vm_session_launch_omits_host_cwd() {
+        let host_cwd = PathBuf::from("/home/user/agent-harbor");
+
+        let mut vm = vm_orch_test_args("vm", "qemu", "linux");
+        vm.cwd = Some(host_cwd.clone());
+        assert_eq!(
+            vm.cwd_for_vm_session_rest_with_sources(None, None),
+            None,
+            "VM launches must not send host filesystem paths to the guest"
+        );
+
+        let mut devcontainer = vm_orch_test_args("devcontainer", "auto", "linux");
+        devcontainer.cwd = Some(host_cwd.clone());
+        assert_eq!(
+            devcontainer.cwd_for_vm_session_rest_with_sources(None, None),
+            None,
+            "devcontainer launches must not fall back to host filesystem paths"
+        );
+        assert_eq!(
+            devcontainer
+                .cwd_for_vm_session_rest_with_sources(None, Some("/home/agent/agent-harbor"))
+                .as_deref(),
+            Some("/home/agent/agent-harbor"),
+            "devcontainer launches can use the image's guest WORKDIR"
+        );
+        assert_eq!(
+            devcontainer
+                .cwd_for_vm_session_rest_with_sources(
+                    Some("/workspace/from-recipe"),
+                    Some("/home/agent/agent-harbor")
+                )
+                .as_deref(),
+            Some("/workspace/from-recipe"),
+            "an explicit guest cwd override takes precedence over image metadata"
+        );
+
+        let mut local = vm_orch_test_args("local", "auto", "auto");
+        local.cwd = Some(host_cwd.clone());
+        assert_eq!(
+            local.cwd_for_vm_session_rest_with_sources(None, None).as_deref(),
+            Some(host_cwd.to_str().expect("utf8 cwd")),
+            "local launches keep the host cwd"
+        );
     }
 
     /// Probe the host for a `tart` binary on PATH. Used to decide whether to

@@ -87,7 +87,12 @@ Snapshot creation in Tart: `tart stop <work>` → `tart clone <work> <snapshot-n
 **Stage 3 (Starting Point):**
 
 - `git rev-parse HEAD` for clean mode
-- For dirty mode: `git rev-parse HEAD` + sha256 of `git diff HEAD` + sha256 of untracked-but-not-ignored files
+- For dirty mode across VM/container boundaries: hash the
+  `ah-workspace-delta` payload that will be applied inside the target
+  environment. The payload is computed through `ah-repo` and contains
+  committed, staged, and unstaged VCS-tracked source changes; untracked
+  files are included only when the project enables the starting-point
+  `include-untracked` option.
 
 Always **hash the bytes that drive the stage's commands, not the timestamps**. A `flake.lock` whose contents didn't change shouldn't invalidate the project layer just because its mtime moved.
 

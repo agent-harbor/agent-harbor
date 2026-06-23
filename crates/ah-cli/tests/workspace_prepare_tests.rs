@@ -27,6 +27,21 @@ fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>) -> Output {
     cmd.output().expect("Failed to execute command")
 }
 
+fn run_ah_with_home(args: &[&str], cwd: Option<&PathBuf>, ah_home: &PathBuf) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    cmd.args(args);
+    cmd.env("AH_HOME", ah_home);
+    cmd.env("HOME", ah_home);
+    cmd.env_remove("AH_REMOTE_SERVER");
+    cmd.env_remove("AH_REST_BASE_URL");
+
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    cmd.output().expect("Failed to execute ah command")
+}
+
 fn cleanup_workspace(json: &serde_json::Value) {
     let Some(cleanup_token) = json.get("cleanup_token").and_then(|v| v.as_str()) else {
         return;
@@ -195,6 +210,100 @@ fn test_workspace_prepare_in_place_json_output() {
         Some("none"),
         "Provider should be none for in-place mode"
     );
+}
+
+#[test]
+fn test_workspace_prepare_from_snapshot_rejects_in_place() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--from-snapshot",
+            "sp-test",
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(
+        !output.status.success(),
+        "--from-snapshot must not run in-place against the source repository"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--from-snapshot cannot be combined with --working-copy in-place"),
+        "error should explain the invalid combination, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_workspace_prepare_from_clean_starting_point_restores_persisted_record() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+    let ah_home = TempDir::new().expect("AH_HOME tempdir");
+    let ah_home_path = ah_home.path().to_path_buf();
+
+    let create = run_ah_with_home(
+        &[
+            "starting-points",
+            "create",
+            repo_path.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&repo_path),
+        &ah_home_path,
+    );
+    assert!(
+        create.status.success(),
+        "starting-points create failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&create.stdout),
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let prepare = run_ah_with_home(
+        &[
+            "agent",
+            "workspace",
+            "prepare",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+            "--from-snapshot",
+            "clean",
+            "--cwd",
+            repo_path.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&repo_path),
+        &ah_home_path,
+    );
+    assert!(
+        prepare.status.success(),
+        "workspace prepare from clean starting point failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&prepare.stdout),
+        String::from_utf8_lossy(&prepare.stderr)
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&prepare.stdout).expect("workspace prepare JSON");
+    assert_eq!(
+        json.get("working_copy").and_then(|v| v.as_str()),
+        Some("worktree")
+    );
+    assert_eq!(json.get("provider").and_then(|v| v.as_str()), Some("git"));
+    let exec_path = json.get("exec_path").and_then(|v| v.as_str()).expect("exec_path");
+    assert_ne!(exec_path, repo_path.to_str().unwrap());
+    assert!(
+        PathBuf::from(exec_path).join("README.md").exists(),
+        "restored workspace should contain tracked repository files"
+    );
+
+    cleanup_workspace(&json);
 }
 
 // =============================================================================

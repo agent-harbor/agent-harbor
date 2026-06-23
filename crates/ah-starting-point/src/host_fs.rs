@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ah_domain_types::fs_snapshots::WorkingCopyMode;
+use std::path::Path;
+
+use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
 };
@@ -118,6 +120,40 @@ fn clean_workspace(cwd: &std::path::Path) -> Result<()> {
     ensure_git_success(output, "clean").map(|_| ())
 }
 
+fn commit_distance_if_ancestor(
+    repo: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<Option<u64>> {
+    let output = run_git_command(
+        repo,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        "merge-base --is-ancestor",
+    )?;
+
+    if output.status.success() {
+        let range = format!("{ancestor}..{descendant}");
+        let count_output =
+            run_git_command(repo, &["rev-list", "--count", &range], "rev-list --count")?;
+        let count = ensure_git_success(count_output, "rev-list --count")?;
+        let distance = count.trim().parse::<u64>().with_context(|| {
+            format!(
+                "git rev-list --count returned a non-integer distance for range {range:?}: {count:?}"
+            )
+        })?;
+        return Ok(Some(distance));
+    }
+
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+
+    bail!(
+        "git merge-base --is-ancestor failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
@@ -175,14 +211,24 @@ impl HostFsStartingPointProvider {
         }
     }
 
-    /// Generate the next unique starting point ID (e.g. `sp-host-1`, `sp-host-2`).
+    fn internal_branch_mode(&self) -> WorkingCopyMode {
+        match self.fs_provider.kind() {
+            SnapshotProviderKind::Git => WorkingCopyMode::Worktree,
+            _ => WorkingCopyMode::CowOverlay,
+        }
+    }
+
+    /// Generate the next unique starting point ID.
     ///
-    /// The `host` infix distinguishes IDs from the in-memory test provider's
-    /// `sp-1`, `sp-2` pattern, making it easy to tell which provider created
-    /// a given starting point during debugging.
+    /// Include wall-clock nanoseconds so IDs remain collision-resistant across
+    /// separate CLI processes once starting-point metadata is persisted.
     fn next_id(&self) -> StartingPointId {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
-        StartingPointId::new(format!("sp-host-{n}"))
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        StartingPointId::new(format!("sp-host-{nanos:x}-{n}"))
     }
 
     /// Insert a starting point into the in-memory store and return a clone.
@@ -190,6 +236,63 @@ impl HostFsStartingPointProvider {
         let mut state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
         state.starting_points.push(sp.clone());
         Ok(sp)
+    }
+
+    fn clean_clone_for_commit(
+        &self,
+        repo_url: &str,
+        commit: &str,
+    ) -> Result<Option<StartingPoint>> {
+        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        let mut matched: Vec<&StartingPoint> = state
+            .starting_points
+            .iter()
+            .filter(|sp| {
+                sp.repo_url == repo_url
+                    && sp.base_commit == commit
+                    && sp.kind == StartingPointKind::CleanClone
+            })
+            .collect();
+        matched.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(matched.first().cloned().cloned())
+    }
+
+    fn best_incremental_clean_build(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        repo_path: &Path,
+    ) -> Result<Option<StartingPoint>> {
+        let candidates: Vec<StartingPoint> = {
+            let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+            state
+                .starting_points
+                .iter()
+                .filter(|sp| sp.repo_url == repo_url && sp.kind == StartingPointKind::CleanBuild)
+                .cloned()
+                .collect()
+        };
+
+        let mut best: Option<(u64, chrono::DateTime<chrono::Utc>, StartingPoint)> = None;
+        for candidate in candidates {
+            let Some(distance) =
+                commit_distance_if_ancestor(repo_path, &candidate.base_commit, commit)?
+            else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_distance, best_created_at, _)) => {
+                    distance < *best_distance
+                        || (distance == *best_distance && candidate.created_at > *best_created_at)
+                }
+            };
+            if replace {
+                best = Some((distance, candidate.created_at, candidate));
+            }
+        }
+
+        Ok(best.map(|(_, _, sp)| sp))
     }
 }
 
@@ -452,22 +555,31 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         let id = self.next_id();
         let repo_path = std::path::Path::new(repo_url);
 
-        // Create a writable workspace.
+        let base = if let Some(clean_clone) = self.clean_clone_for_commit(repo_url, commit)? {
+            clean_clone
+        } else if let Some(clean_build) =
+            self.best_incremental_clean_build(repo_url, commit, repo_path)?
+        {
+            clean_build
+        } else {
+            self.create_clean_clone(repo_url, commit).await?
+        };
+
+        let base_snapshot = reconstruct_snapshot_ref(&base);
         let workspace = self
             .fs_provider
-            .prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated)
-            .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
+            .branch_from_snapshot(&base_snapshot, self.internal_branch_mode())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to branch clean build workspace from starting point {}: {e}",
+                    base.id
+                )
+            })?;
 
         // Checkout the specified commit.
         if let Err(error) = checkout_workspace_commit(&workspace.exec_path, commit) {
             let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
             return Err(error.context(format!("git checkout failed for commit {commit}")));
-        }
-
-        // Clean untracked files.
-        if let Err(error) = clean_workspace(&workspace.exec_path) {
-            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            return Err(error.context("git clean failed"));
         }
 
         // Run the build command (if non-empty).

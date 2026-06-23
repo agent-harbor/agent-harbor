@@ -581,23 +581,15 @@ jobs:
           GHCR_ACTOR: ${{ github.actor }}
         run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
 
-      # M5: Push to public repository GHCR (agent-harbor/agent-harbor-public)
-      # Guarded by ENABLE_PUBLIC_RELEASE; uses the CI Token Provider GitHub App
-      # (packages:write on the public org) instead of a PAT.
-      - name: Generate cross-repo token
-        id: app-token
-        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-      - name: Push to public GHCR
-        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
-        env:
-          GHCR_TOKEN: ${{ steps.app-token.outputs.token }}
-          GHCR_ACTOR: ${{ github.actor }}
-        run: just docker-push-public-ghcr "${GITHUB_REF_NAME#v}" "${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}" "${{ github.repository_owner }}"
+      # The public container image is the SAME package this job already pushed
+      # above (ghcr.io/<owner>/agent-harbor) with the ephemeral GITHUB_TOKEN — we
+      # do NOT maintain a separate agent-harbor-public image. GHCR package
+      # visibility is independent of repo visibility, so going public is a one-time
+      # visibility flip on that package at launch (Phase C), needing no stored or
+      # expiring credential. GitHub Apps cannot authenticate to ghcr.io at all, and
+      # a cross-repo GITHUB_TOKEN/PAT push would just reintroduce a long-lived
+      # secret — both avoided by publishing the existing package directly.
+      # See docs/contributors/how-to-set-up-cross-repo-github-app.md (Step 5).
 
       - name: Verify Docker image
         run: |
@@ -670,8 +662,8 @@ jobs:
   # --------------------------------------------------------------------------
   create-docker-manifest:
     name: Create Docker multi-arch manifest
-    needs: [build-docker-amd64, build-docker-arm64]
-    if: false # Disabled: requires arm64 image for multi-arch manifest
+    needs: [build-docker-amd64]
+    if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
       contents: read
@@ -684,24 +676,25 @@ jobs:
         run: |
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Create and push multi-arch manifest
+      - name: Create and push friendly tags (:<version> and :latest)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           IMAGE_BASE="ghcr.io/${{ github.repository_owner }}/agent-harbor"
 
-          # Create manifest for versioned tag
+          # Only amd64 is built today (build-docker-arm64 is disabled — no arm64
+          # runner). Point the friendly tags at the amd64 image so users can
+          # `docker pull ...:${VERSION}` / `:latest` without the -amd64 suffix.
+          # When arm64 returns: re-add build-docker-arm64 to `needs`, and add
+          # "${IMAGE_BASE}:${VERSION}-arm64" to each `docker manifest create`.
           docker manifest create "${IMAGE_BASE}:${VERSION}" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
+            "${IMAGE_BASE}:${VERSION}-amd64"
           docker manifest push "${IMAGE_BASE}:${VERSION}"
 
-          # Create manifest for latest tag
           docker manifest create "${IMAGE_BASE}:latest" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
+            "${IMAGE_BASE}:${VERSION}-amd64"
           docker manifest push "${IMAGE_BASE}:latest"
 
-          echo "Multi-arch manifest created for ${IMAGE_BASE}:${VERSION} and ${IMAGE_BASE}:latest"
+          echo "Tagged ${IMAGE_BASE}:${VERSION} and :latest from ${VERSION}-amd64"
 
   # --------------------------------------------------------------------------
   # macOS Electron App Bundle (Agent Harbor.app)

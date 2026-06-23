@@ -87,6 +87,10 @@ in
     # the SC27 Family A image build) fails to evaluate. Pin the
     # store-resolved nologin so the image build is deterministic.
     shell = lib.mkForce "${pkgs.shadow}/bin/nologin";
+    extraGroups = [
+      "ah-enroll-admin"
+      "ah-enroll-client"
+    ];
   };
   users.groups.ah-enroll.gid = lib.mkForce 602;
 

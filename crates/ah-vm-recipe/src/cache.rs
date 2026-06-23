@@ -236,9 +236,9 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
     // host_files
     hasher.update(b"host_files:\n");
     for hf in &stage.host_files {
-        // We hash (dest, mode, blob-sha-of-host-source). Per the spec,
+        // We hash (dest, mode, strip, blob-sha-of-host-source). Per the spec,
         // secret VALUES are not hashed; the host-file BLOB itself is.
-        let blob = match resolve_host_file_source(&hf.source) {
+        let blob = match resolve_host_file_source(&hf.source, recipe_root) {
             Some(resolved) => match fs::read(&resolved) {
                 Ok(bytes) => sha256_hex(&bytes),
                 Err(_) => "<unreadable>".to_string(),
@@ -249,6 +249,12 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
         hasher.update(b"|");
         hasher.update(hf.mode.as_bytes());
         hasher.update(b"|");
+        hasher.update(if hf.strip {
+            b"strip".as_slice()
+        } else {
+            b"no-strip".as_slice()
+        });
+        hasher.update(b"|");
         hasher.update(blob.as_bytes());
         hasher.update(b"\n");
     }
@@ -256,8 +262,11 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
     Ok(())
 }
 
-/// Expand `${VAR}` and `~` in a host-file source path.
-fn resolve_host_file_source(src: &str) -> Option<PathBuf> {
+/// Expand `${VAR}` and `~` in a host-file source path, resolving
+/// relative paths against the recipe root. This mirrors the build
+/// materialization path so cache keys are stable for logically
+/// identical recipes invoked through relative or absolute recipe paths.
+fn resolve_host_file_source(src: &str, recipe_root: &Path) -> Option<PathBuf> {
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -288,7 +297,12 @@ fn resolve_host_file_source(src: &str) -> Option<PathBuf> {
             return Some(buf);
         }
     }
-    Some(PathBuf::from(out))
+    let path = PathBuf::from(out);
+    if path.is_relative() {
+        Some(recipe_root.join(path))
+    } else {
+        Some(path)
+    }
 }
 
 /// Expand a glob list against the recipe root, returning a sorted,
@@ -648,6 +662,62 @@ tags = ["latest"]
         write(&root.join("src/a.txt"), "alpha-mutated\n");
         let k2 = compute_cache_key(&inputs).unwrap();
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn cache_key_changes_when_relative_host_file_source_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("s1.sh"), "#!/bin/sh\necho s1\n");
+        write(
+            &root.join("cache-test-host-files").join("unique-helper.sh"),
+            "#!/bin/sh\necho before\n",
+        );
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "d"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s1"
+script = "s1.sh"
+
+[[stage.host_file]]
+source = "cache-test-host-files/unique-helper.sh"
+dest = "/tmp/unique-helper.sh"
+mode = "0755"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).unwrap();
+        let ctx = ctx();
+
+        let inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: recipe_toml.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+        let k1 = compute_cache_key(&inputs).unwrap();
+        write(
+            &root.join("cache-test-host-files").join("unique-helper.sh"),
+            "#!/bin/sh\necho after\n",
+        );
+        let k2 = compute_cache_key(&inputs).unwrap();
+        assert_ne!(
+            k1, k2,
+            "relative host_file sources must be resolved against recipe_root"
+        );
     }
 
     const RECIPE_TOML_WITH_ONLY_IF: &str = r#"

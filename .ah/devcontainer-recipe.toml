@@ -66,23 +66,44 @@ cache_key_inputs = [
   "yarn.lock",
   "package.json",
   "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+  "scripts/dev-vm/stages/agent-harbor-project-common.sh",
 ]
 
 [stage.env]
-AH_PROJECT_ROOT = "/mnt/workspaces"
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
+AH_NIX_DEVSHELL = "lean"
+# Starting-point materialization must be fast enough to use
+# interactively. A full `cargo build --workspace --tests` produced
+# enormous Docker layers; `cargo check --all-targets` still primes the
+# Nix/Cargo dependency graph without baking test binaries into the OCI
+# image.
+AH_STARTING_POINT_BUILD_COMMAND = "cargo check --workspace --all-targets --locked"
 
-# Mount the host's repo root read-only inside the container so the
-# bootstrap script can copy it into an image-local workspace before
-# running Linux build tools. Do not make this rw unless the calling
-# session explicitly selected an in-place workspace mode.
+# Copy the VCS-filtered project context as an embedded source input.
+# The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing
+# any writes so isolated devcontainers do not write Linux artifacts
+# back to the host checkout.
 [[stage.share]]
 host = "."
 tag = "workspaces"
 mode = "ro"
 
+[[stage.host_file]]
+source = "target/debug/ah"
+dest = "/tmp/ah-vm-build/host-ah"
+mode = "0755"
+strip = true
+optional = true
+
 [output]
 tags = ["latest"]
 retention = { keep_count = 3 }
+
+[output.env]
+AH_NIX_DEVSHELL = "lean"
+AH_AGENT_NIX_DEVELOP = "auto"
 
 [shutdown]
 graceful_timeout_secs = 30

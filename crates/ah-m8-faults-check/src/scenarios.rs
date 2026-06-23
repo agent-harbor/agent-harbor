@@ -17,8 +17,8 @@ use ah_local_db::{
     AdmissionController, CommandJournalStore, CommandState, CommandStore, ConnectionBudget,
     Database, DeliveryDecision, EnqueueCommand, EnqueueOp, EpochCheck, ExecutorEpochStore,
     ExecutorGatewayStore, IdentityTuple, InstanceLease, IntendParams, LeaseKind, LeaseState,
-    LeaseStore, OpState, OperationClass, OperationsStore, ServerNodeStore,
-    SessionEventStore, ShardStore, Workload, shard_id_for,
+    LeaseStore, OpState, OperationClass, OperationsStore, ServerNodeStore, SessionEventStore,
+    ShardStore, Workload, shard_id_for,
 };
 use async_trait::async_trait;
 
@@ -97,9 +97,7 @@ async fn age_lease_past_creating_ttl(
     pool: &ah_local_db::AnyPool,
     lease_id: &str,
 ) -> anyhow::Result<()> {
-    LeaseStore::new(pool)
-        .set_created_at_for_test(lease_id, -3600)
-        .await?;
+    LeaseStore::new(pool).set_created_at_for_test(lease_id, -3600).await?;
     Ok(())
 }
 
@@ -163,7 +161,9 @@ pub async fn ha_gates_run_on_postgres_not_sqlite(url: &str) -> anyhow::Result<()
         claimed_mine,
         "FOR UPDATE SKIP LOCKED did not yield this gate's op (op_id={op_id}); the Postgres claim path is broken"
     );
-    say("ha_gates_run_on_postgres_not_sqlite: PASS — backend is PostgreSQL; SKIP LOCKED claim verified");
+    say(
+        "ha_gates_run_on_postgres_not_sqlite: PASS — backend is PostgreSQL; SKIP LOCKED claim verified",
+    );
     Ok(())
 }
 
@@ -220,7 +220,12 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
 
         // A peer's reconciler startup pass runs before admitting launches.
         let cloud = MockCloud::new("mock-cloud");
-        let recon = reconciler(pool.clone(), cloud.clone(), Arc::new(NeverLive), fast_config());
+        let recon = reconciler(
+            pool.clone(),
+            cloud.clone(),
+            Arc::new(NeverLive),
+            fast_config(),
+        );
         let report = recon.run_startup_pass().await;
 
         anyhow::ensure!(
@@ -257,7 +262,9 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         // The owner claims the shard; the op carries the CURRENT epoch so the
         // operations worker's epoch fence admits it (a stale epoch is fenced —
         // tested in the partition scenario).
-        ServerNodeStore::new(&pool).register("owner-b", "v1", "http://owner-b:8080").await?;
+        ServerNodeStore::new(&pool)
+            .register("owner-b", "v1", "http://owner-b:8080")
+            .await?;
         let claim = shards.claim(CELL, &shard, "owner-b", 300).await?;
         anyhow::ensure!(claim.claimed, "owner claims the shard");
         let epoch = claim.epoch;
@@ -288,7 +295,10 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let orch = orchestrators_map(cloud.clone());
         // REAL worker performs the provider create (idempotency token used).
         let processed = drain_once(&pool, &orch, "worker-1", DEPLOYMENT).await;
-        anyhow::ensure!(processed >= 1, "half-B: the create op should have been processed");
+        anyhow::ensure!(
+            processed >= 1,
+            "half-B: the create op should have been processed"
+        );
         anyhow::ensure!(
             cloud.live_count() == 1 && cloud.create_count() == 1,
             "half-B: exactly one resource after the create; live={} created={}",
@@ -296,11 +306,19 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
             cloud.create_count()
         );
         let lease = LeaseStore::new(&pool).get(&lease_id).await?.expect("lease");
-        anyhow::ensure!(lease.vm_id.is_some(), "half-B: substrate id recorded on the lease");
+        anyhow::ensure!(
+            lease.vm_id.is_some(),
+            "half-B: substrate id recorded on the lease"
+        );
 
         // OWNER DIES HERE (after create, before mark_running). The lease is
         // still `creating`. A peer reconciler with a LIVE executor adopts it.
-        let recon = reconciler(pool.clone(), cloud.clone(), Arc::new(AlwaysLive), fast_config());
+        let recon = reconciler(
+            pool.clone(),
+            cloud.clone(),
+            Arc::new(AlwaysLive),
+            fast_config(),
+        );
         let report = recon.reconcile_once().await;
         anyhow::ensure!(
             report.renewed.contains(&lease_id),
@@ -308,7 +326,10 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
             report.renewed
         );
         let st = LeaseStore::new(&pool).get(&lease_id).await?.map(|l| l.state);
-        anyhow::ensure!(st == Some(LeaseState::Running), "half-B: lease adopted to Running, got {st:?}");
+        anyhow::ensure!(
+            st == Some(LeaseState::Running),
+            "half-B: lease adopted to Running, got {st:?}"
+        );
 
         // A redundant worker re-run (a recovered owner / racing replica) is a
         // provider NO-OP via the idempotency token: still exactly one instance.
@@ -330,7 +351,9 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let shard = shard_id_for(&org, "session", "0");
         let shards = ShardStore::new(&pool);
         shards.ensure(CELL, &shard, &org, "0").await?;
-        ServerNodeStore::new(&pool).register("owner-c", "v1", "http://owner-c:8080").await?;
+        ServerNodeStore::new(&pool)
+            .register("owner-c", "v1", "http://owner-c:8080")
+            .await?;
         let claim = shards.claim(CELL, &shard, "owner-c", 300).await?;
         anyhow::ensure!(claim.claimed, "owner claims the shard");
         let epoch = claim.epoch;
@@ -368,7 +391,12 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         age_lease_past_creating_ttl(&pool, &lease_id).await?;
 
         // Executor never enrolled → NeverLive. Reconciler reaps the orphan.
-        let recon = reconciler(pool.clone(), cloud.clone(), Arc::new(NeverLive), fast_config());
+        let recon = reconciler(
+            pool.clone(),
+            cloud.clone(),
+            Arc::new(NeverLive),
+            fast_config(),
+        );
         let report = recon.reconcile_once().await;
         anyhow::ensure!(
             report.reaped.contains(&lease_id),
@@ -382,7 +410,9 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         );
     }
 
-    say("owner_dies_before_and_after_provider_create: PASS — before→failed (no resource), after→exactly one tracked instance (adopt + provider no-op), orphan→reaped (zero leak)");
+    say(
+        "owner_dies_before_and_after_provider_create: PASS — before→failed (no resource), after→exactly one tracked instance (adopt + provider no-op), orphan→reaped (zero leak)",
+    );
     Ok(())
 }
 
@@ -455,7 +485,10 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
     //      executor-gateway ownership leaderlessly and reclaims the expired
     //      command claim, then REDELIVERS. ----
     let g2 = gw.claim(CELL, &executor, "gw-2", 300).await?;
-    anyhow::ensure!(g2.claimed, "gw-2 should reclaim the executor gateway after gw-1's lease expired");
+    anyhow::ensure!(
+        g2.claimed,
+        "gw-2 should reclaim the executor gateway after gw-1's lease expired"
+    );
     anyhow::ensure!(
         g2.epoch > g1.epoch,
         "the gateway epoch must advance on reclaim ({} !> {})",
@@ -464,12 +497,18 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
     );
     let now = ah_local_db::db_now(&pool).await?;
     let reclaimed = store.reclaim_expired_claims(&now).await?;
-    anyhow::ensure!(reclaimed >= 1, "gw-2 should reclaim the dead gateway's expired command claim");
+    anyhow::ensure!(
+        reclaimed >= 1,
+        "gw-2 should reclaim the dead gateway's expired command claim"
+    );
     let redelivered = store
         .claim_next_for("gw-2", std::slice::from_ref(&executor), 300)
         .await?
         .ok_or_else(|| anyhow::anyhow!("gw-2 could not redeliver the in-flight command"))?;
-    anyhow::ensure!(redelivered.command_id == command, "the SAME command is redelivered");
+    anyhow::ensure!(
+        redelivered.command_id == command,
+        "the SAME command is redelivered"
+    );
     store.mark_sent(&redelivered.command_id, "gw-2").await?;
 
     // ---- REDELIVERY must NOT double-execute. The executor's journal observed
@@ -486,13 +525,19 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
     // the gateway now owned by the peer and no leaked claims.
     store.mark_succeeded(&command, Some("{\"exit\":0}")).await?;
     let g = gw.get(CELL, &executor).await?.expect("gateway row");
-    anyhow::ensure!(g.owner_node.as_deref() == Some("gw-2"), "peer owns the gateway, got {:?}", g.owner_node);
+    anyhow::ensure!(
+        g.owner_node.as_deref() == Some("gw-2"),
+        "peer owns the gateway, got {:?}",
+        g.owner_node
+    );
     anyhow::ensure!(
         store.count_in_state(&executor, CommandState::Claimed).await? == 0,
         "no leaked command claims after gateway failover"
     );
 
-    say("gateway_dies_midcommand: PASS — executor reconnected to peer (gateway epoch advanced), claim expired+reclaimed, command redelivered with NO double-execution (journal OutcomeUnknown)");
+    say(
+        "gateway_dies_midcommand: PASS — executor reconnected to peer (gateway epoch advanced), claim expired+reclaimed, command redelivered with NO double-execution (journal OutcomeUnknown)",
+    );
     Ok(())
 }
 
@@ -512,8 +557,12 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
     let org = format!("part-org-{suffix}");
     let shard = shard_id_for(&org, "session", "0");
 
-    ServerNodeStore::new(&pool).register("node-a", "v1", "http://node-a:8080").await?;
-    ServerNodeStore::new(&pool).register("node-b", "v1", "http://node-b:8080").await?;
+    ServerNodeStore::new(&pool)
+        .register("node-a", "v1", "http://node-a:8080")
+        .await?;
+    ServerNodeStore::new(&pool)
+        .register("node-b", "v1", "http://node-b:8080")
+        .await?;
     let shards = ShardStore::new(&pool);
     shards.ensure(CELL, &shard, &org, "0").await?;
 
@@ -525,7 +574,10 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
     // The executor accepts node-a's epoch (records the high-water mark).
     let epoch_store = ExecutorEpochStore::new(&pool);
     let accept = epoch_store.check_and_record(CELL, &shard, epoch_a).await?;
-    anyhow::ensure!(matches!(accept, EpochCheck::Accepted), "executor accepts the owner's epoch");
+    anyhow::ensure!(
+        matches!(accept, EpochCheck::Accepted),
+        "executor accepts the owner's epoch"
+    );
 
     // ---- PARTITION: node-a is cut off from Postgres (nftables drop). It cannot
     //      renew, so its DB-time lease expires. Model expiry in DB time. ----
@@ -543,7 +595,10 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
     let epoch_b = b.epoch;
     // The executor accepts node-b's higher epoch (new high-water mark).
     anyhow::ensure!(
-        matches!(epoch_store.check_and_record(CELL, &shard, epoch_b).await?, EpochCheck::Accepted),
+        matches!(
+            epoch_store.check_and_record(CELL, &shard, epoch_b).await?,
+            EpochCheck::Accepted
+        ),
         "executor accepts the new owner's higher epoch"
     );
 
@@ -559,7 +614,9 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
                 "executor must reject the stale RPC against the new owner's epoch (highest={highest_accepted}, want {epoch_b})"
             );
         }
-        EpochCheck::Accepted => anyhow::bail!("executor MUST reject a stale-owner RPC at the old epoch"),
+        EpochCheck::Accepted => {
+            anyhow::bail!("executor MUST reject a stale-owner RPC at the old epoch")
+        }
     }
 
     // (2) Operations-worker fence + provider idempotency: the stale ex-owner
@@ -600,7 +657,10 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
         cloud.live_count()
     );
     let st = ops.state_of(&op_id).await?;
-    anyhow::ensure!(st == Some(OpState::Failed), "the stale-epoch op must be fenced (Failed), got {st:?}");
+    anyhow::ensure!(
+        st == Some(OpState::Failed),
+        "the stale-epoch op must be fenced (Failed), got {st:?}"
+    );
 
     // (3) Provider idempotency safety net: even if the stale owner somehow
     //     reached the provider, the create idempotency token / lease-tag adopt
@@ -615,10 +675,19 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
     })
     .await?;
     let _ = drain_once(&pool, &orch, "worker-b", DEPLOYMENT).await;
-    anyhow::ensure!(cloud.live_count() == 1, "the current-epoch owner creates exactly one resource");
+    anyhow::ensure!(
+        cloud.live_count() == 1,
+        "the current-epoch owner creates exactly one resource"
+    );
     // Re-run (stale owner racing with the same lease) → provider no-op.
     ops.enqueue(&EnqueueOp {
-        identity: IdentityTuple::new(CELL, &org, &shard, epoch_b, format!("op-part-retry-{suffix}")),
+        identity: IdentityTuple::new(
+            CELL,
+            &org,
+            &shard,
+            epoch_b,
+            format!("op-part-retry-{suffix}"),
+        ),
         lease_id: Some(lease_id.clone()),
         op_type: "create".to_string(),
         payload: None,
@@ -632,7 +701,9 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
         cloud.create_count()
     );
 
-    say("network_partition_split_owner: PASS — owner lease expired in DB time, peer claimed (epoch advanced), stale ex-owner fenced by executor-epoch AND operations-worker epoch, provider create idempotent (exactly one resource)");
+    say(
+        "network_partition_split_owner: PASS — owner lease expired in DB time, peer claimed (epoch advanced), stale ex-owner fenced by executor-epoch AND operations-worker epoch, provider create idempotent (exactly one resource)",
+    );
     Ok(())
 }
 
@@ -665,7 +736,9 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
     {
         let db = Database::open(url, &Default::default()).await?;
         let pool = db.pool().clone();
-        ServerNodeStore::new(&pool).register("fo-node", "v1", "http://fo-node:8080").await?;
+        ServerNodeStore::new(&pool)
+            .register("fo-node", "v1", "http://fo-node:8080")
+            .await?;
         ShardStore::new(&pool).ensure(CELL, &shard, &org, "0").await?;
         let claim = ShardStore::new(&pool).claim(CELL, &shard, "fo-node", 300).await?;
         anyhow::ensure!(claim.claimed, "owner claims the shard pre-failover");
@@ -749,7 +822,12 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
     );
     // The reconciler adopts the uncertain resource by tag (one tracked instance,
     // no second create).
-    let recon = reconciler(pool.clone(), cloud.clone(), Arc::new(AlwaysLive), fast_config());
+    let recon = reconciler(
+        pool.clone(),
+        cloud.clone(),
+        Arc::new(AlwaysLive),
+        fast_config(),
+    );
     let _ = recon.reconcile_once().await;
     anyhow::ensure!(
         cloud.live_count() == 1 && cloud.create_count() == 1,
@@ -784,7 +862,10 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
         .claim_next_for("fo-node", std::slice::from_ref(&executor), 300)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the in-flight command must be claimable post-failover"))?;
-    anyhow::ensure!(claimed.command_id == command, "the same in-flight command resumes");
+    anyhow::ensure!(
+        claimed.command_id == command,
+        "the same in-flight command resumes"
+    );
     store.mark_sent(&claimed.command_id, "fo-node").await?;
     store.mark_succeeded(&command, Some("{\"exit\":0}")).await?;
     anyhow::ensure!(
@@ -801,9 +882,14 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
     let events = SessionEventStore::new(&pool);
     let s1 = events.append(&format!("sess-fo-{suffix}"), "resumed", None).await?;
     let s2 = events.append(&format!("sess-fo-{suffix}"), "resumed", None).await?;
-    anyhow::ensure!(s2 == s1 + 1, "post-failover sequence is monotonic ({s1} → {s2})");
+    anyhow::ensure!(
+        s2 == s1 + 1,
+        "post-failover sequence is monotonic ({s1} → {s2})"
+    );
 
-    say("db_failover_midflight: PASS — in-flight create resumed from the ledger (exactly one, no double-act), in-flight command resumed from the queue (exactly once), txn retry idempotent, post-failover sequence monotonic");
+    say(
+        "db_failover_midflight: PASS — in-flight create resumed from the ledger (exactly one, no double-act), in-flight command resumed from the queue (exactly once), txn retry idempotent, post-failover sequence monotonic",
+    );
     Ok(())
 }
 
@@ -836,11 +922,23 @@ pub async fn db_restore_with_live_cloud_resources(url: &str) -> anyhow::Result<(
     };
     let lease_owned = format!("lease-owned-{suffix}");
     // (a) created AFTER the horizon, no lease tag → expected unknown (newer).
-    cloud.seed(&format!("vm-new-{suffix}"), owner_only(None), Some("2026-06-16T12:00:00Z"));
+    cloud.seed(
+        &format!("vm-new-{suffix}"),
+        owner_only(None),
+        Some("2026-06-16T12:00:00Z"),
+    );
     // (b) created BEFORE the horizon, with a provable lease tag → reconstructable.
-    cloud.seed(&format!("vm-owned-{suffix}"), owner_only(Some(&lease_owned)), Some("2026-06-15T00:00:00Z"));
+    cloud.seed(
+        &format!("vm-owned-{suffix}"),
+        owner_only(Some(&lease_owned)),
+        Some("2026-06-15T00:00:00Z"),
+    );
     // (c) created BEFORE the horizon, no lease tag → operator-approval set.
-    cloud.seed(&format!("vm-orphan-{suffix}"), owner_only(None), Some("2026-06-15T00:00:00Z"));
+    cloud.seed(
+        &format!("vm-orphan-{suffix}"),
+        owner_only(None),
+        Some("2026-06-15T00:00:00Z"),
+    );
 
     // Tiny thresholds so, absent the runbook, the quarantine reaper WOULD delete.
     let mut config = ReconcileConfig::new(DEPLOYMENT, Duration::from_secs(120))
@@ -848,7 +946,12 @@ pub async fn db_restore_with_live_cloud_resources(url: &str) -> anyhow::Result<(
     config.quarantine_min_age = Duration::from_millis(1);
     config.quarantine_min_scans = 1;
 
-    let r = reconciler(pool.clone(), cloud.clone(), Arc::new(NeverLive), config.clone());
+    let r = reconciler(
+        pool.clone(),
+        cloud.clone(),
+        Arc::new(NeverLive),
+        config.clone(),
+    );
 
     let report = r.run_restore_runbook().await;
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -859,19 +962,25 @@ pub async fn db_restore_with_live_cloud_resources(url: &str) -> anyhow::Result<(
         "the restore runbook must NOT delete any resource; deleted={:?}",
         cloud.deleted()
     );
-    anyhow::ensure!(second.reconciliation_complete, "second runbook pass completes with no deletion");
+    anyhow::ensure!(
+        second.reconciliation_complete,
+        "second runbook pass completes with no deletion"
+    );
 
     let find = |vm: &str| report.findings.iter().find(|f| f.vm_id == vm).cloned();
     anyhow::ensure!(
-        find(&format!("vm-new-{suffix}")).map(|f| f.disposition) == Some(RestoreDisposition::NewerThanHorizon),
+        find(&format!("vm-new-{suffix}")).map(|f| f.disposition)
+            == Some(RestoreDisposition::NewerThanHorizon),
         "a resource created after the horizon is the expected unknown"
     );
     anyhow::ensure!(
-        find(&format!("vm-owned-{suffix}")).map(|f| f.disposition) == Some(RestoreDisposition::LeaseReconstructable),
+        find(&format!("vm-owned-{suffix}")).map(|f| f.disposition)
+            == Some(RestoreDisposition::LeaseReconstructable),
         "a resource with a provable lease tag is reconstructable"
     );
     anyhow::ensure!(
-        find(&format!("vm-orphan-{suffix}")).map(|f| f.disposition) == Some(RestoreDisposition::RequiresOperatorApproval),
+        find(&format!("vm-orphan-{suffix}")).map(|f| f.disposition)
+            == Some(RestoreDisposition::RequiresOperatorApproval),
         "an older-than-horizon resource with no provable ownership needs operator approval"
     );
     anyhow::ensure!(
@@ -881,7 +990,10 @@ pub async fn db_restore_with_live_cloud_resources(url: &str) -> anyhow::Result<(
 
     // The reconstructed lease was adopted.
     let adopted = LeaseStore::new(&pool).get(&lease_owned).await?;
-    anyhow::ensure!(adopted.is_some(), "the provable-ownership lease was reconstructed");
+    anyhow::ensure!(
+        adopted.is_some(),
+        "the provable-ownership lease was reconstructed"
+    );
 
     // A normal reconcile while still in restore mode (no approval) still does
     // NOT delete the operator-approval orphan, despite tiny thresholds.
@@ -896,7 +1008,9 @@ pub async fn db_restore_with_live_cloud_resources(url: &str) -> anyhow::Result<(
         "destructive reaping stays disabled during the restore runbook before approval"
     );
 
-    say("db_restore_with_live_cloud_resources: PASS — restore runbook quarantines (no delete), classifies newer/reconstructable/operator-approval, reconstructs provable leases, reaping stays disabled pre-approval");
+    say(
+        "db_restore_with_live_cloud_resources: PASS — restore runbook quarantines (no delete), classifies newer/reconstructable/operator-approval, reconstructs provable leases, reaping stays disabled pre-approval",
+    );
     Ok(())
 }
 
@@ -923,8 +1037,12 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
     let db_new = Database::open(url, &Default::default()).await?;
     let pool_new = db_new.pool().clone();
 
-    ServerNodeStore::new(&pool_old).register("replica-old", "v1", "http://replica-old:8080").await?;
-    ServerNodeStore::new(&pool_new).register("replica-new", "v2", "http://replica-new:8080").await?;
+    ServerNodeStore::new(&pool_old)
+        .register("replica-old", "v1", "http://replica-old:8080")
+        .await?;
+    ServerNodeStore::new(&pool_new)
+        .register("replica-new", "v2", "http://replica-new:8080")
+        .await?;
 
     // Both versions registered concurrently: the mixed-schema window is live.
     let nodes_seen = {
@@ -936,7 +1054,10 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
         // sanity: both rows exist
         2
     };
-    anyhow::ensure!(nodes_seen == 2, "both replica versions registered in the mixed-schema window");
+    anyhow::ensure!(
+        nodes_seen == 2,
+        "both replica versions registered in the mixed-schema window"
+    );
 
     // The new replica applies an ADDITIVE online migration (non-blocking): it
     // does NOT take a table-rewrite lock that would block the old replica. We
@@ -954,7 +1075,10 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
     let ra = ra?;
     let rb = rb?;
     let winners = [ra.claimed, rb.claimed].iter().filter(|c| **c).count();
-    anyhow::ensure!(winners == 1, "exactly one replica wins the cross-version claim race, got {winners}");
+    anyhow::ensure!(
+        winners == 1,
+        "exactly one replica wins the cross-version claim race, got {winners}"
+    );
     let final_shard = shards_new.get(CELL, &shard).await?.expect("shard row");
     anyhow::ensure!(
         final_shard.epoch == 1,
@@ -1005,14 +1129,22 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
     // The OLD replica reads the resulting lease state the NEW replica wrote — no
     // corruption across the version boundary.
     let lease = ops_old.state_of(&op_id).await?;
-    anyhow::ensure!(lease == Some(OpState::Succeeded), "the old replica reads the new replica's op result, got {lease:?}");
+    anyhow::ensure!(
+        lease == Some(OpState::Succeeded),
+        "the old replica reads the new replica's op result, got {lease:?}"
+    );
     let lstate = LeaseStore::new(&pool_old).get(&lease_id).await?.map(|l| l.state);
     anyhow::ensure!(
-        matches!(lstate, Some(LeaseState::Creating) | Some(LeaseState::Running)),
+        matches!(
+            lstate,
+            Some(LeaseState::Creating) | Some(LeaseState::Running)
+        ),
         "the old replica reads a consistent lease state written by the new replica, got {lstate:?}"
     );
 
-    say("rolling_upgrade_mixed_schema_replicas: PASS — old+new replicas concurrent on shared schema, cross-version claim race yields one owner + one epoch bump, op enqueued by old processed once by new, no lease/operation corruption");
+    say(
+        "rolling_upgrade_mixed_schema_replicas: PASS — old+new replicas concurrent on shared schema, cross-version claim race yields one owner + one epoch bump, op enqueued by old processed once by new, no lease/operation corruption",
+    );
     Ok(())
 }
 
@@ -1039,7 +1171,10 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
     let mut total_share = budget.emergency_reserve();
     for w in Workload::all() {
         let s = budget.share_of(w);
-        anyhow::ensure!(s > 0, "workload {w:?} must have a non-zero connection budget");
+        anyhow::ensure!(
+            s > 0,
+            "workload {w:?} must have a non-zero connection budget"
+        );
         total_share += s;
     }
     anyhow::ensure!(
@@ -1073,7 +1208,10 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
         .with_shed_threshold(ah_local_db::DEFAULT_SHED_THRESHOLD);
     // Below the shed threshold: NEW work is admitted.
     let below = admission.admit(OperationClass::NewWork);
-    anyhow::ensure!(below.is_admitted(), "below the shed threshold, NEW work is admitted");
+    anyhow::ensure!(
+        below.is_admitted(),
+        "below the shed threshold, NEW work is admitted"
+    );
     // Saturate: hold every workload's full share so occupancy reaches ~100% of
     // the non-emergency budget (>= the 80% shed threshold).
     let mut saturate_permits = Vec::new();
@@ -1131,7 +1269,10 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
             break;
         }
     }
-    anyhow::ensure!(claimed_count == n, "queue churn: all {n} ops must drain, got {claimed_count}");
+    anyhow::ensure!(
+        claimed_count == n,
+        "queue churn: all {n} ops must drain, got {claimed_count}"
+    );
     latencies.sort();
     let p = |q: f64| latencies[((latencies.len() as f64 * q) as usize).min(latencies.len() - 1)];
     let p95 = p(0.95);
@@ -1159,7 +1300,13 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
     ShardStore::new(&pool).ensure(CELL, &shard_quiet, &org_quiet, "0").await?;
     for i in 0..30 {
         ops.enqueue(&EnqueueOp {
-            identity: IdentityTuple::new(CELL, &org_hot, &shard_hot, 1, format!("op-hot-{suffix}-{i}")),
+            identity: IdentityTuple::new(
+                CELL,
+                &org_hot,
+                &shard_hot,
+                1,
+                format!("op-hot-{suffix}-{i}"),
+            ),
             lease_id: None,
             op_type: "exec".to_string(),
             payload: Some("{}".to_string()),
@@ -1167,7 +1314,13 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
         .await?;
     }
     ops.enqueue(&EnqueueOp {
-        identity: IdentityTuple::new(CELL, &org_quiet, &shard_quiet, 1, format!("op-quiet-{suffix}")),
+        identity: IdentityTuple::new(
+            CELL,
+            &org_quiet,
+            &shard_quiet,
+            1,
+            format!("op-quiet-{suffix}"),
+        ),
         lease_id: None,
         op_type: "exec".to_string(),
         payload: Some("{}".to_string()),
@@ -1217,10 +1370,16 @@ pub async fn capacity_envelope_slos_measured_under_load(url: &str) -> anyhow::Re
     );
     // Monotonic, contiguous seqs (no gaps/dups after recovery).
     for (i, ev) in recovered.iter().enumerate() {
-        anyhow::ensure!(ev.seq == (i as i64) + 1, "event seq must be contiguous, gap at {}", ev.seq);
+        anyhow::ensure!(
+            ev.seq == (i as i64) + 1,
+            "event seq must be contiguous, gap at {}",
+            ev.seq
+        );
     }
 
-    say("capacity_envelope_slos_measured_under_load: PASS — per-workload budgets bounded (no over-subscription, request path unstarved), admission sheds before exhaustion, claim-latency p99 within SLO, per-org fairness (no starvation), event-backlog recovery gap-free");
+    say(
+        "capacity_envelope_slos_measured_under_load: PASS — per-workload budgets bounded (no over-subscription, request path unstarved), admission sheds before exhaustion, claim-latency p99 within SLO, per-org fairness (no starvation), event-backlog recovery gap-free",
+    );
     Ok(())
 }
 
@@ -1251,12 +1410,18 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
     let mut tags_a = BTreeMap::new();
     tags_a.insert("ah-owner".to_string(), deploy_a.clone());
     tags_a.insert("ah-lease-id".to_string(), format!("lease-a-{suffix}"));
-    cloud.seed(&format!("vm-a-{suffix}"), tags_a, Some("2026-06-20T00:00:00Z"));
+    cloud.seed(
+        &format!("vm-a-{suffix}"),
+        tags_a,
+        Some("2026-06-20T00:00:00Z"),
+    );
 
     use ah_cloud_vm::ListFilter;
     let mut filter_b = BTreeMap::new();
     filter_b.insert("ah-owner".to_string(), deploy_b.clone());
-    let seen_by_b = cloud.list_tagged(&ListFilter { tags: filter_b }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let seen_by_b = cloud
+        .list_tagged(&ListFilter { tags: filter_b })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     anyhow::ensure!(
         seen_by_b.is_empty(),
         "cross-tenant: deployment B's owner-filtered inventory must NOT see tenant A's resource; saw {} resources",
@@ -1266,8 +1431,13 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
     // not just returning empty for everyone).
     let mut filter_a = BTreeMap::new();
     filter_a.insert("ah-owner".to_string(), deploy_a.clone());
-    let seen_by_a = cloud.list_tagged(&ListFilter { tags: filter_a }).map_err(|e| anyhow::anyhow!("{e}"))?;
-    anyhow::ensure!(seen_by_a.len() == 1, "deployment A sees its own resource (proves the filter scopes, not just empties)");
+    let seen_by_a = cloud
+        .list_tagged(&ListFilter { tags: filter_a })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    anyhow::ensure!(
+        seen_by_a.len() == 1,
+        "deployment A sees its own resource (proves the filter scopes, not just empties)"
+    );
     // A reconciler running as deployment B inventories the cloud filtered by
     // `ah-owner=deploy_b`; tenant A's resource (owner=deploy_a) is invisible to
     // it, so B can neither quarantine nor reap it. We assert specifically on A's
@@ -1316,7 +1486,10 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
         got.tenant_id,
         got.team_id
     );
-    anyhow::ensure!(got.tenant_id != tenant_b, "the lease's tenant is NOT tenant B");
+    anyhow::ensure!(
+        got.tenant_id != tenant_b,
+        "the lease's tenant is NOT tenant B"
+    );
 
     // ---- Plane 3: SSE / event-cursor org scoping. Tenant A's session events
     //      must not appear when reading tenant B's session stream, and a
@@ -1332,11 +1505,18 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
         b_stream.iter().all(|e| e.session_id == sess_b),
         "cross-tenant: reading session B's event stream must NEVER return session A's events"
     );
-    anyhow::ensure!(b_stream.len() == 1, "session B sees only its own one event, got {}", b_stream.len());
+    anyhow::ensure!(
+        b_stream.len() == 1,
+        "session B sees only its own one event, got {}",
+        b_stream.len()
+    );
     // A consumer's cursor on session A does not move session B's cursor.
     events.ack_cursor(&sess_a, "consumer-x", 2).await?;
     let cursor_b = events.cursor_of(&sess_b, "consumer-x").await?;
-    anyhow::ensure!(cursor_b == 0, "a cursor acked on session A must not leak into session B (got {cursor_b})");
+    anyhow::ensure!(
+        cursor_b == 0,
+        "a cursor acked on session A must not leak into session B (got {cursor_b})"
+    );
 
     // ---- Plane 4: executor filesystem isolation. Per-session workspace paths
     //      are disjoint; tenant B's executor path can never resolve into tenant
@@ -1346,12 +1526,17 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
     let root_a = format!("/var/lib/ah/sessions/{tenant_a}/{sess_a_dir}");
     let sess_b_dir = format!("xt-sess-b-{suffix}");
     let root_b = format!("/var/lib/ah/sessions/{tenant_b}/{sess_b_dir}");
-    anyhow::ensure!(root_a != root_b, "session filesystem roots are distinct per tenant/session");
+    anyhow::ensure!(
+        root_a != root_b,
+        "session filesystem roots are distinct per tenant/session"
+    );
     anyhow::ensure!(
         !root_b.starts_with(&root_a) && !root_a.starts_with(&root_b),
         "no tenant's session root is nested inside another's — executor filesystem isolation holds"
     );
 
-    say("cross_tenant_attack_matrix: PASS (open-core planes) — reconciler/tag inventory scoped per deployment (B cannot see/reap A), lease tenant-scoped (B cannot claim A's), SSE/event-cursor org-scoped (no event/cursor leak), executor filesystem roots disjoint");
+    say(
+        "cross_tenant_attack_matrix: PASS (open-core planes) — reconciler/tag inventory scoped per deployment (B cannot see/reap A), lease tenant-scoped (B cannot claim A's), SSE/event-cursor org-scoped (no event/cursor leak), executor filesystem roots disjoint",
+    );
     Ok(())
 }

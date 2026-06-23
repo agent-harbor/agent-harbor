@@ -360,7 +360,10 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # certificate, an SSH key only needed for a one-shot clone, etc.
 # The driver fails the build if `source` does not exist on the host
 # at resolution time. `dest` is the in-VM absolute path; `mode` is
-# the chmod octal applied after scp (default `0600`).
+# the chmod octal applied after scp (default `0600`). `strip = true`
+# asks the driver to run `strip --strip-all` on the copied blob before
+# transfer/materialization; use it only for executable override blobs
+# where debug symbols are not needed inside the VM/container.
 [[stage.host_file]]
 source = "${AH_CODESIGN_P12}"   # env-substituted from the host env
 dest = "/tmp/apple-dev.p12"
@@ -386,6 +389,59 @@ sees the cumulative side effects of every prior stage that ran on this
 VM clone, because each stage runs against the same boot of the same
 VM that the prior stages mutated.
 
+### Project components vs substrate wrappers
+
+The recipe schema intentionally keeps stage composition simple: a
+stage points at one executable script, and the script may source
+smaller project-owned components. Recipe authors SHOULD use that
+script structure to separate:
+
+- **Project components** — reusable logic that is independent of the
+  VM/container substrate once a readable source checkout and writable
+  guest-local workspace exist. Examples: cloning/copying the project
+  into the guest workspace, initializing private submodules from the
+  source share, warming the Nix devshell, running package-manager
+  installs, and verifying project files.
+- **Substrate wrappers** — the thin stage scripts that resolve
+  mount/share locations, pick the guest user/home, install or repair
+  substrate-specific binaries, handle macOS codesigning/FSKit
+  activation, wire Linux FUSE/ZFS/Btrfs prerequisites, or integrate
+  with a container PID-1/service-manager model.
+
+Any script sourced by a stage wrapper is a transitive build input and
+MUST be listed in that stage's `cache_key_inputs`. For example,
+agent-harbor's macOS wrapper sources
+`scripts/dev-vm/stages/agent-harbor-project-common.sh`, so both the
+wrapper and the shared component appear in the live recipe cache key.
+
+Project recipes SHOULD treat host shares as bounded source inputs, not
+as the writable workspace and not as the Layer-4 dirty-state transport.
+For normal Layer-3 project-image builds, the stage should clone or
+fetch VCS objects from the read-only source share into a guest-local
+workspace. Runtime starting-point provisioning is owned by
+[Session-Starting-Points.md](Session-Starting-Points.md); dirty
+cross-environment state is transferred by `ah-workspace-delta` through
+the target environment's REST API, not by copying a mounted host
+checkout. The portable convention is:
+
+```toml
+[stage.env]
+AH_PROJECT_SOURCE_ROOT = "/mnt/src"        # read-only source share
+AH_PROJECT_BUILD_ROOT = "/home/agent/app"  # guest-local writable checkout
+
+[[stage.share]]
+host = "."
+tag = "src"
+mode = "ro"
+```
+
+Stage scripts may support an explicit in-place mode for environments
+that intentionally mount the host checkout read-write, but that mode
+MUST be opt-in and MUST NOT be the default for devcontainers. In
+particular, AH devcontainer recipes must avoid writing Linux build
+artifacts into macOS or Windows host filesystems; use a guest-local
+`AH_PROJECT_BUILD_ROOT` instead.
+
 ### Secret + host-file hygiene
 
 The `[[stage.secret]]` and `[[stage.host_file]]` mechanisms exist
@@ -398,8 +454,11 @@ being baked into the resulting Layer-3 image. The driver guarantees:
    env-var NAME and the `host_file` PATH are part of the recipe.
 2. `host_file` blobs land in a per-stage tempdir
    (`/tmp/ah-vm-build-<stage>/`) created mode `0700` and owned by
-   the stage's `user`. The tempdir is removed on stage completion
-   regardless of exit status.
+   the stage's `user`. When `strip = true`, the driver strips the
+   copied blob before transfer/materialization so large local debug
+   executables do not dominate VM upload or devcontainer build
+   contexts. The tempdir is removed on stage completion regardless of
+   exit status.
 3. The final image-snapshot step runs AFTER `[shutdown].finalize_script`
    and AFTER per-stage tempdir cleanup, so any forgotten secret
    material reachable only via a tempdir path is gone before the
@@ -425,6 +484,14 @@ tags = ["latest"]
 #   keep_count = N      — keep the N most-recently-built revisions
 #   keep_for   = "DUR"  — keep anything built within DUR
 retention = { keep_count = 5, keep_for = "30d" }
+
+# Optional. Non-secret runtime environment persisted into the finalized
+# image. Use this for stable project selectors such as devshell names.
+# Do not put credentials here; use runtime env/secrets or forwarded
+# sockets for secrets.
+[output.env]
+AH_NIX_DEVSHELL = "lean"
+AH_AGENT_NIX_DEVELOP = "auto"
 
 # Optional. Cloud destinations to push the finalized image to. Each
 # entry is the published-image name + the channel; the actual push is
@@ -477,14 +544,13 @@ image = "ah-macos-tahoe-latest"
 family = "macos-tahoe"
 min_ah_version = "1.6.0"
 
-# Stage 1: clone repo + warm nix devshell + build & deploy FSKit ext.
-# This is exactly what scripts/dev-vm/stage2-project.sh does today.
-# The driver passes WORK_VM + IP as argv to match the script's
-# existing CLI shape (a thin shim wraps `script` + argv for now —
-# see §6 for the longer-term move to env-only invocation).
+# Stage 1: macOS/Tart wrapper around the shared Agent Harbor project
+# component. The wrapper resolves the Tart share path, handles macOS
+# binary/signing/trust-store details, and then delegates checkout +
+# submodule setup to agent-harbor-project-common.sh.
 [[stage]]
 name = "bootstrap-from-host-share"
-script = "scripts/dev-vm/stage2-project.sh"
+script = "scripts/dev-vm/stages/agent-harbor-bootstrap.sh"
 user = "admin"                 # macOS Tahoe interactive user (see §3)
 only_if = "platform == \"macos\""
 timeout_secs = 7200
@@ -497,8 +563,8 @@ cache_key_inputs = [
   "flake.nix",
   "Cargo.lock",
   "yarn.lock",
-  "scripts/dev-vm/stage2-project.sh",
-  "scripts/dev-vm/lib/**",
+  "scripts/dev-vm/stages/agent-harbor-bootstrap.sh",
+  "scripts/dev-vm/stages/agent-harbor-project-common.sh",
   "crates/agentfs-fskit-extension/**",
 ]
 
@@ -727,8 +793,8 @@ in this order:
    - The sorted list of `(path, blob-sha256)` tuples for the union of
      `cache_key_inputs` globs (each glob expanded with `glob` /
      `globwalk` semantics, sorted, deduplicated).
-   - For each `[[stage.host_file]]`: the `(dest, mode, blob-sha256
-of the host source)` tuple. The host-file CONTENT IS hashed
+   - For each `[[stage.host_file]]`: the `(dest, mode, strip,
+blob-sha256 of the host source)` tuple. The host-file CONTENT IS hashed
      (it materially changes the stage's behaviour); secret VALUES
      are NOT (only the env-var name and the recipe-author's choice
      of `host_env` / `host_file` source are part of the key, via
@@ -1070,7 +1136,12 @@ retention = { keep_count = 5 }
 #!/usr/bin/env bash
 set -euo pipefail
 sudo mkdir -p /workspace && sudo chown agent:agent /workspace
-rsync -a --delete /mnt/src/ /workspace/
+if [[ ! -d /workspace/.git && ! -f /workspace/.git ]]; then
+  git clone /mnt/src /workspace
+else
+  git -C /workspace fetch /mnt/src
+  git -C /workspace reset --hard FETCH_HEAD
+fi
 cd /workspace && nix develop --command true
 ```
 
@@ -1152,7 +1223,12 @@ set -euo pipefail
 # Family B carries `ah` as a static-musl binary; no `nix develop`
 # step needed. Project-specific tooling installs via apt / npm.
 sudo mkdir -p /workspaces/my-app && sudo chown agent:agent /workspaces/my-app
-rsync -a /mnt/src/ /workspaces/my-app/
+if [[ ! -d /workspaces/my-app/.git && ! -f /workspaces/my-app/.git ]]; then
+  git clone /mnt/src /workspaces/my-app
+else
+  git -C /workspaces/my-app fetch /mnt/src
+  git -C /workspaces/my-app reset --hard FETCH_HEAD
+fi
 cd /workspaces/my-app && yarn install --frozen-lockfile
 ```
 

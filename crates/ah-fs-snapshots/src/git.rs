@@ -584,6 +584,60 @@ impl GitProvider {
         Ok(String::from_utf8_lossy(&commit_output.stdout).trim().to_string())
     }
 
+    fn reset_snapshot_worktree_to_parent(
+        &self,
+        worktree_path: &Path,
+        shadow_repo: &Path,
+        snapshot_id: &str,
+    ) -> Result<()> {
+        let parents_output = Self::git_command()
+            .args(["rev-list", "--parents", "-n", "1", snapshot_id])
+            .current_dir(shadow_repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to inspect snapshot commit parents: {e}"
+                ))
+            })?;
+
+        if !parents_output.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to inspect snapshot commit parents: {}",
+                String::from_utf8_lossy(&parents_output.stderr).trim()
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&parents_output.stdout);
+        let mut commits = stdout.split_whitespace();
+        let _snapshot = commits.next();
+        let Some(parent) = commits.next() else {
+            return Ok(());
+        };
+
+        let reset_output = Self::git_command()
+            .args(["reset", "--mixed", parent])
+            .current_dir(worktree_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to reset snapshot worktree to parent commit: {e}"
+                ))
+            })?;
+
+        if !reset_output.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to reset snapshot worktree to parent commit: {}",
+                String::from_utf8_lossy(&reset_output.stderr).trim()
+            )));
+        }
+
+        Ok(())
+    }
+
     fn cleanup_readonly_mounts(&self) -> Result<()> {
         let mut mounts = self.readonly_mounts.lock().unwrap();
         if mounts.is_empty() {
@@ -1027,6 +1081,8 @@ impl FsSnapshotProvider for GitProvider {
                         stderr.trim()
                     )));
                 }
+
+                self.reset_snapshot_worktree_to_parent(&worktree_path, &shadow_repo, &snap.id)?;
 
                 Ok(PreparedWorkspace {
                     exec_path: worktree_path,

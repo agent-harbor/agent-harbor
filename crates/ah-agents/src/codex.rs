@@ -22,7 +22,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tracing::{debug, error, info, warn};
 
-fn normalize_model_id_for_launch(model_id: &str) -> &str {
+pub fn normalize_model_id_for_launch(model_id: &str) -> &str {
     let trimmed = model_id.trim();
     let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
 

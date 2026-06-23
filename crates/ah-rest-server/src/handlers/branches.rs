@@ -5,13 +5,13 @@
 
 use crate::{
     agentfs_snapshots::CreateAgentFsBranch,
-    config::DeploymentMode,
     error::{ServerError, ServerResult},
     handlers::agentfs::{
         allow_unscoped_agentfs, require_agentfs_branch_access, require_agentfs_snapshot_access,
         tenant_id_string,
     },
     handlers::file_content::raw_file_response,
+    handlers::sessions::require_tenant_session,
     handlers::tasks::validate_workspace_path,
     state::AppState,
 };
@@ -115,19 +115,16 @@ pub async fn read_branch_file(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
+    require_branch_file_route_access(&state, &tenant_ctx, &id).await?;
+
     // M15: if the branch is on a remote executor, dispatch the
     // ReadBranchFile RPC over the enrollment QUIC channel. We do the
-    // routing check BEFORE `require_agentfs_branch_access` because the
-    // local access check would fail for an executor-resident branch
-    // whose snapshots never get persisted to the server-side AgentFS
-    // table. The dispatch helper enforces tenant binding internally
-    // (see `route_tenant_id`) so cross-tenant requests cannot ride the
-    // QUIC channel.
-    if let Some(response) = try_dispatch_read_branch_file(&state, &tenant_ctx, &id, &path).await? {
+    // access check before the routing check so a global executor route
+    // cannot be used as an IDOR capability for another tenant's branch.
+    if let Some(response) = try_dispatch_read_branch_file(&state, &id, &path).await? {
         return Ok(response);
     }
 
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     let file = state.agentfs_snapshots.read_branch_file(&id, &path)?;
     raw_file_response(
         &headers,
@@ -149,17 +146,15 @@ pub async fn write_branch_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Response> {
-    // M15: dispatch to the executor if the branch lives there. The
-    // dispatch helper enforces tenant binding internally so a
-    // multi-tenant caller cannot ride another tenant's executor
-    // channel by submitting a known branch id.
+    require_branch_file_route_access(&state, &tenant_ctx, &id).await?;
+
+    // M15: dispatch to the executor if the branch lives there.
     if let Some(response) =
-        try_dispatch_write_branch_file(&state, &tenant_ctx, &id, &path, body.as_ref()).await?
+        try_dispatch_write_branch_file(&state, &id, &path, body.as_ref()).await?
     {
         return Ok(response);
     }
 
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
     mutation_response(state.agentfs_snapshots.write_branch_file(
         &id,
         &path,
@@ -168,42 +163,25 @@ pub async fn write_branch_file(
     )?)
 }
 
-/// Enforce that the requester's tenant owns the branch's executor
-/// route before dispatching. Executor-resident branches do not have
-/// rows in the local AgentFS table, so [`require_agentfs_branch_access`]
-/// is not available — instead the router records the owning
-/// `tenant_id` when the route is created (see
-/// `ExecutorSessionRouter::bind_route_tenant`). This check is the
-/// authorization boundary for the dispatch path.
-///
-/// Rules:
-///
-/// * `ExecutorRoute::Local` always falls through to the local handler,
-///   which performs its own tenant scope check.
-/// * In `SingleUser` deployment mode every authenticated request
-///   already shares the default tenant, so we accept the dispatch
-///   without consulting the binding.
-/// * In `MultiTenant` mode the router MUST surface a tenant binding
-///   that matches the requester. Unbound routes are treated as
-///   unowned and the request is rejected with 404 to avoid disclosing
-///   the existence of a branch from another tenant.
-async fn route_tenant_binding_matches(
+async fn require_branch_file_route_access(
     state: &AppState,
-    router: &dyn crate::executor_routing::ExecutorSessionRouter,
     tenant_ctx: &TenantContext,
     branch_id: &str,
-    route: &crate::executor_routing::ExecutorRoute,
-) -> bool {
-    if matches!(route, crate::executor_routing::ExecutorRoute::Local) {
-        return true;
-    }
-    if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
-        return true;
-    }
-    let route_tenant = router.route_tenant_id(branch_id).await;
-    match route_tenant {
-        Some(owner) => owner == tenant_id_string(tenant_ctx),
-        None => false,
+) -> ServerResult<()> {
+    match require_agentfs_branch_access(state, tenant_ctx, branch_id) {
+        Ok(()) => Ok(()),
+        Err(local_error) => {
+            let Some(router) = state.executor_session_router.as_ref() else {
+                return Err(local_error);
+            };
+            if router.route_branch(branch_id).await.is_none() {
+                return Err(local_error);
+            }
+            require_tenant_session(state, tenant_ctx, branch_id)
+                .await
+                .map(|_| ())
+                .map_err(|_| local_error)
+        }
     }
 }
 
@@ -213,7 +191,6 @@ async fn route_tenant_binding_matches(
 /// response when the executor's presence is `Lost`/`Reaped`.
 async fn try_dispatch_read_branch_file(
     state: &AppState,
-    tenant_ctx: &TenantContext,
     branch_id: &str,
     path: &str,
 ) -> ServerResult<Option<Response>> {
@@ -224,11 +201,6 @@ async fn try_dispatch_read_branch_file(
     let Some(route) = router.route_branch(branch_id).await else {
         return Ok(None);
     };
-    if !route_tenant_binding_matches(state, router.as_ref(), tenant_ctx, branch_id, &route).await {
-        return Err(ServerError::NotFound(format!(
-            "branch '{branch_id}' not found"
-        )));
-    }
     let executor_id_for_presence = match &route {
         crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
             Some(executor_id.clone())
@@ -289,7 +261,6 @@ async fn try_dispatch_read_branch_file(
 /// channel. Same shape as [`try_dispatch_read_branch_file`].
 async fn try_dispatch_write_branch_file(
     state: &AppState,
-    tenant_ctx: &TenantContext,
     branch_id: &str,
     path: &str,
     body: &[u8],
@@ -301,11 +272,6 @@ async fn try_dispatch_write_branch_file(
     let Some(route) = router.route_branch(branch_id).await else {
         return Ok(None);
     };
-    if !route_tenant_binding_matches(state, router.as_ref(), tenant_ctx, branch_id, &route).await {
-        return Err(ServerError::NotFound(format!(
-            "branch '{branch_id}' not found"
-        )));
-    }
     let executor_id_for_presence = match &route {
         crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
             Some(executor_id.clone())

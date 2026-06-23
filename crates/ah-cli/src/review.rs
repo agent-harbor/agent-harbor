@@ -7,9 +7,11 @@
 //!
 //! Review execution uses the same foreground launcher path as `ah codex`,
 //! `ah claude`, and the other direct agent commands. In-place reviews run in
-//! the current checkout by default. Reviews that use an isolated workspace first
-//! prepare a workspace, then launch the reviewer with `--working-copy in-place`
-//! inside that prepared workspace so cleanup is explicit and auditable.
+//! the current checkout by default. Local reviews that use an isolated workspace
+//! first prepare a workspace, then launch the reviewer with `--working-copy
+//! in-place` inside that prepared workspace so cleanup is explicit and
+//! auditable. Remote VM/devcontainer reviews preserve the requested working-copy
+//! mode because workspace preparation happens inside the guest.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -58,9 +60,6 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
-const REVIEWER_REPORT_STABLE_SECONDS: u64 = 5;
-const REVIEWER_POST_COMMIT_REPORT_GRACE_SECONDS: u64 = 90;
-const REVIEWER_POST_COMMIT_REPORT_GRACE_ENV: &str = "AH_REVIEW_POST_COMMIT_REPORT_GRACE_SECS";
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "CODEX_API_KEY",
@@ -310,9 +309,9 @@ pub struct ReviewCommonArgs {
 
     /// Credential account to use for the selected direct agent launcher.
     /// When set, every reviewer in the campaign launches with this single
-    /// account (back-compat). `review codebase` defaults to Auto fan-out
-    /// when this is unset; other review modes can opt in with
-    /// `--accounts-strategy auto` or `accounts.toml`.
+    /// account (back-compat). To fan out N reviewers across multiple
+    /// accounts, leave `--account` unset and pass
+    /// `--accounts-strategy auto` (or configure `accounts.toml`).
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
@@ -329,9 +328,41 @@ pub struct ReviewCommonArgs {
     #[arg(long)]
     pub no_sandbox: bool,
 
+    /// Sandbox type for review agents when the launcher sandbox is enabled.
+    #[arg(long, default_value = "local")]
+    pub sandbox_type: String,
+
     /// Allow or deny network access in the launcher sandbox.
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_network: Option<bool>,
+
+    /// Allow or deny container access in the launcher sandbox.
+    #[arg(long, value_parser = crate::agent::start::parse_bool)]
+    pub allow_containers: Option<bool>,
+
+    /// Allow or deny VM workloads in the launcher sandbox.
+    #[arg(long = "allow-vms", value_parser = crate::agent::start::parse_bool)]
+    pub allow_vms: Option<bool>,
+
+    /// Allow or deny KVM access in the launcher sandbox.
+    #[arg(long, value_parser = crate::agent::start::parse_bool)]
+    pub allow_kvm: Option<bool>,
+
+    /// VM orchestrator backend for VM review agents.
+    #[arg(long, default_value = "auto")]
+    pub vm_orchestrator: String,
+
+    /// Guest OS to target when choosing a VM orchestrator.
+    #[arg(long, default_value = "auto")]
+    pub vm_guest_os: String,
+
+    /// Name of an existing VM or devcontainer executor to use.
+    #[arg(long)]
+    pub vm_name: Option<String>,
+
+    /// Starting point mode or ID for workspace provisioning in review agents.
+    #[arg(long = "starting-point", value_name = "MODE|ID")]
+    pub starting_point: Option<ah_domain_types::starting_point::StartingPointMode>,
 
     /// Enable web search capabilities for agents that support it.
     #[arg(long)]
@@ -366,7 +397,7 @@ pub struct ReviewCommonArgs {
 
     /// Multiplexer to use for concurrent review panes.
     #[arg(long, value_enum)]
-    pub multiplexer: Option<ReviewMultiplexer>,
+    pub multiplexer: Option<crate::tui::TerminalMultiplexer>,
 
     /// Working copy mode for reviewer execution.
     ///
@@ -406,35 +437,6 @@ pub struct ReviewCommonArgs {
     /// Generate prompts and command lines without launching agents.
     #[arg(long)]
     pub dry_run: bool,
-}
-
-/// Terminal multiplexers that can launch external reviewer panes.
-///
-/// The native AH multiplexer is intentionally not listed here. Its current
-/// integration uses a TUI-specific mutable API and does not implement the
-/// `open_window` / `split_pane` trait calls that `ah review` needs for
-/// headless reviewer process launch.
-#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ReviewMultiplexer {
-    /// Auto-detect the best available multiplexer
-    Auto,
-    /// tmux terminal multiplexer
-    Tmux,
-    /// zellij terminal multiplexer
-    Zellij,
-    /// GNU screen
-    Screen,
-}
-
-impl ReviewMultiplexer {
-    fn to_core_type(&self) -> Option<ah_domain_types::MultiplexerType> {
-        match self {
-            ReviewMultiplexer::Auto => None,
-            ReviewMultiplexer::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
-            ReviewMultiplexer::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
-            ReviewMultiplexer::Screen => Some(ah_domain_types::MultiplexerType::Screen),
-        }
-    }
 }
 
 impl ReviewArgs {
@@ -532,14 +534,7 @@ impl ReviewInvocation {
 
         if self.common.dry_run {
             println!("\n--- Dry Run ---");
-            let per_reviewer_accounts = resolve_per_reviewer_accounts(
-                &self.common,
-                self.mode,
-                &reviewers,
-                chrono::Utc::now(),
-            )
-            .await?;
-            for (reviewer_index, run) in reviewer_runs.iter().enumerate() {
+            for run in &reviewer_runs {
                 let dry_run_working_copy = if execution.uses_prepared_workspaces() {
                     WorkingCopyMode::InPlace
                 } else {
@@ -558,14 +553,11 @@ impl ReviewInvocation {
                         execution.working_copy.as_str()
                     );
                 }
-                let account_override =
-                    per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
-                let args = build_launcher_args_with_account(
+                let args = build_launcher_args(
                     &self.common,
                     &run.prompt_file,
                     dry_run_repo_root,
                     dry_run_working_copy,
-                    account_override,
                 )?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
@@ -648,9 +640,7 @@ impl ReviewInvocation {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let monitor =
-            ReviewerCompletionMonitor::new(run.output_file.clone(), repo_root.to_path_buf(), None);
-        let status = run_reviewer_process(&mut command, &run.reviewer, Some(monitor)).await?;
+        let status = run_reviewer_process(&mut command, &run.reviewer).await?;
 
         if !status.success() {
             anyhow::bail!(
@@ -676,6 +666,7 @@ impl ReviewInvocation {
             run.prompt_file.clone(),
             args.clone(),
             repo_root.to_path_buf(),
+            None,
             None,
         );
         let outcome = run_reviewer_schema_gate(&run.output_file, &mut driver).await?;
@@ -946,8 +937,7 @@ impl ReviewInvocation {
         // vector of `None` so each per-reviewer launcher resolves its
         // own account via the existing M9 single-account path.
         let per_reviewer_accounts =
-            resolve_per_reviewer_accounts(&self.common, self.mode, reviewers, chrono::Utc::now())
-                .await?;
+            resolve_per_reviewer_accounts(&self.common, reviewers, chrono::Utc::now()).await?;
 
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
@@ -969,7 +959,7 @@ impl ReviewInvocation {
                 .strip_prefix(&workspace.exec_path)
                 .unwrap_or(&output_file)
                 .to_path_buf();
-            let prompt = build_reviewer_prompt_with_report_path(
+            let mut prompt = build_reviewer_prompt_with_report_path(
                 ah_lib,
                 subject,
                 &self.common,
@@ -978,6 +968,23 @@ impl ReviewInvocation {
                 &output_file,
                 &prompt_output_file,
             )?;
+            let remote_patch_file = if uses_remote_review_sandbox(&self.common) {
+                let patch_file = workspace_run_dir.join(format!("ah-review-{reviewer}.patch"));
+                if let Some(base_commit) = workspace.base_commit.as_deref() {
+                    let prompt_patch_file = patch_file
+                        .strip_prefix(&workspace.exec_path)
+                        .unwrap_or(&patch_file)
+                        .to_path_buf();
+                    append_remote_patch_handoff_instructions(
+                        &mut prompt.body,
+                        base_commit,
+                        &prompt_patch_file,
+                    );
+                }
+                Some(patch_file)
+            } else {
+                None
+            };
             let prompt_file =
                 workspace_run_dir.join("prompts").join(format!("{reviewer}.prompt.md"));
             write_owner_only_file(&prompt_file, &prompt.body)
@@ -1005,11 +1012,24 @@ impl ReviewInvocation {
                     "Multi-slot fan-out: assigned account to reviewer"
                 );
             }
+            let mut collect_output_files = Vec::new();
+            if uses_remote_review_sandbox(&self.common) {
+                collect_output_files.push(prompt_output_file.clone());
+                if let Some(patch_file) = &remote_patch_file {
+                    collect_output_files.push(
+                        patch_file
+                            .strip_prefix(&workspace.exec_path)
+                            .unwrap_or(patch_file)
+                            .to_path_buf(),
+                    );
+                }
+            }
             let args = build_launcher_args_with_account(
                 &self.common,
                 &prompt_file,
                 &workspace.exec_path,
-                WorkingCopyMode::InPlace,
+                reviewer_launcher_working_copy(&self.common, working_copy),
+                &collect_output_files,
                 account_override,
             )?;
             let command = build_review_shell_command(
@@ -1026,6 +1046,7 @@ impl ReviewInvocation {
                 archived_prompt_file,
                 output_file,
                 archived_output_file,
+                remote_patch_file,
                 status_file,
                 args,
                 command,
@@ -1164,6 +1185,29 @@ fn build_reviewer_prompt_with_context(
     })
 }
 
+fn append_remote_patch_handoff_instructions(
+    prompt: &mut String,
+    base_commit: &str,
+    patch_file_for_prompt: &Path,
+) {
+    use std::fmt::Write as _;
+
+    let _ = write!(
+        prompt,
+        "\n\n## Remote Reviewer Patch Handoff\n\
+         This review is running in a VM/devcontainer workspace. The coordinator can only merge \
+         your fix if it receives a git patch bundle from that remote workspace.\n\
+         - After you create a fix commit and before writing the JSON report, run:\n\
+         `git format-patch --stdout {base_commit}..HEAD > {patch_file}`\n\
+         - Use that exact base commit and output path.\n\
+         - If you made no changes and `fixes_applied` is empty, no patch file is required.\n\
+         - If the patch command fails, report a blocking infrastructure issue instead of \
+         claiming the fix was applied.\n",
+        base_commit = base_commit,
+        patch_file = patch_file_for_prompt.display(),
+    );
+}
+
 fn review_project_instructions(ah_lib: &AhLib) -> anyhow::Result<Option<String>> {
     match ah_lib.review_fragment("Project-Instructions") {
         Ok(content) if content.trim().is_empty() => Ok(None),
@@ -1246,14 +1290,6 @@ fn dynamic_prompt_context(
              commits therefore must not contain secrets, machine-local paths, or unrelated work.\n",
         );
     }
-    context.push_str(
-        "Before reporting fixes, run the focused tests and lints needed to prove the issue and \
-         the fix. Stage only intentional files. In isolated review workspaces, commit reviewed \
-         fixes with `git commit --no-verify -m \"review(<reviewer>): <summary>\"` after \
-         verification passes so repository hooks cannot rewrite unrelated files or run \
-         workspace-wide checks outside the review scope. Do not use `--no-verify` to bypass \
-         failing focused verification.\n",
-    );
 
     context.push('\n');
     context.push_str("## Files\n");
@@ -1405,6 +1441,21 @@ impl ReviewExecution {
     }
 }
 
+fn uses_remote_review_sandbox(common: &ReviewCommonArgs) -> bool {
+    !common.no_sandbox && matches!(common.sandbox_type.as_str(), "vm" | "devcontainer")
+}
+
+fn reviewer_launcher_working_copy(
+    common: &ReviewCommonArgs,
+    requested: WorkingCopyMode,
+) -> WorkingCopyMode {
+    if uses_remote_review_sandbox(common) {
+        requested
+    } else {
+        WorkingCopyMode::InPlace
+    }
+}
+
 fn resolve_review_execution(
     common: &ReviewCommonArgs,
     reviewer_count: usize,
@@ -1438,6 +1489,9 @@ fn validate_review_configuration(
     execution: ReviewExecution,
 ) -> anyhow::Result<()> {
     validate_review_completion_policy(common, execution)?;
+    if execution.concurrent_sessions > 1 {
+        reject_unsupported_review_multiplexer_selection(common.multiplexer.as_ref())?;
+    }
     Ok(())
 }
 
@@ -1474,10 +1528,23 @@ async fn validate_live_review_launch(
 }
 
 fn validate_review_multiplexer_for_live_launch(
-    multiplexer: Option<&ReviewMultiplexer>,
+    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
 ) -> anyhow::Result<()> {
+    reject_unsupported_review_multiplexer_selection(multiplexer)?;
     if multiplexer.is_some() {
         let _ = build_review_multiplexer(multiplexer)?;
+    }
+    Ok(())
+}
+
+fn reject_unsupported_review_multiplexer_selection(
+    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
+) -> anyhow::Result<()> {
+    if matches!(multiplexer, Some(crate::tui::TerminalMultiplexer::Ah)) {
+        anyhow::bail!(
+            "`ah review --multiplexer ah` is not supported by the external review-pane launcher yet; \
+             use --multiplexer tmux, --multiplexer zellij, or --multiplexer screen"
+        );
     }
     Ok(())
 }
@@ -1629,7 +1696,7 @@ fn build_launcher_args(
     repo_root: &Path,
     working_copy: WorkingCopyMode,
 ) -> anyhow::Result<Vec<String>> {
-    build_launcher_args_with_account(common, prompt_file, repo_root, working_copy, None)
+    build_launcher_args_with_account(common, prompt_file, repo_root, working_copy, &[], None)
 }
 
 /// Compute the per-reviewer account assignment for the campaign.
@@ -1654,11 +1721,10 @@ fn build_launcher_args(
 ///
 /// Registry load failures are logged but do not fail the campaign;
 /// the function returns all `None`s and per-launcher resolution takes
-/// over. Codebase review defaults to Auto; other review modes keep
-/// fan-out opt-in via configuration or `--accounts-strategy auto`.
+/// over. This keeps the multi-slot fan-out opt-in via configuration
+/// without making the registry a hard dependency of every review run.
 async fn resolve_per_reviewer_accounts(
     common: &ReviewCommonArgs,
-    mode: ReviewSubjectKind,
     reviewers: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<Option<String>>> {
@@ -1680,10 +1746,6 @@ async fn resolve_per_reviewer_accounts(
     };
     if let Some(strategy_override) = common.accounts_strategy {
         credentials_config.selection_strategy = strategy_override;
-    } else if mode == ReviewSubjectKind::Codebase
-        && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
-    {
-        credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
     }
 
     // Rule 3a: only Auto triggers the multi-slot fan-out path. Other
@@ -1798,6 +1860,7 @@ fn build_launcher_args_with_account(
     prompt_file: &Path,
     repo_root: &Path,
     working_copy: WorkingCopyMode,
+    collect_output_files: &[PathBuf],
     account_override: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     let launcher = launcher_for_agent(common.agent)?;
@@ -1832,9 +1895,45 @@ fn build_launcher_args_with_account(
     if common.no_sandbox {
         args.push("--no-sandbox".to_string());
     }
+    if common.sandbox_type != "local" {
+        args.push("--sandbox-type".to_string());
+        args.push(common.sandbox_type.clone());
+    }
     if let Some(allow_network) = common.allow_network {
         args.push("--allow-network".to_string());
         args.push(allow_network.to_string());
+    }
+    if let Some(allow_containers) = common.allow_containers {
+        args.push("--allow-containers".to_string());
+        args.push(allow_containers.to_string());
+    }
+    if let Some(allow_vms) = common.allow_vms {
+        args.push("--allow-vms".to_string());
+        args.push(allow_vms.to_string());
+    }
+    if let Some(allow_kvm) = common.allow_kvm {
+        args.push("--allow-kvm".to_string());
+        args.push(allow_kvm.to_string());
+    }
+    if common.vm_orchestrator != "auto" {
+        args.push("--vm-orchestrator".to_string());
+        args.push(common.vm_orchestrator.clone());
+    }
+    if common.vm_guest_os != "auto" {
+        args.push("--vm-guest-os".to_string());
+        args.push(common.vm_guest_os.clone());
+    }
+    if let Some(vm_name) = &common.vm_name {
+        args.push("--vm-name".to_string());
+        args.push(vm_name.clone());
+    }
+    if let Some(starting_point) = &common.starting_point {
+        args.push("--starting-point".to_string());
+        args.push(starting_point_arg(starting_point));
+    }
+    for output_file in collect_output_files {
+        args.push("--collect-output-file".to_string());
+        args.push(output_file.display().to_string());
     }
     if common.web {
         args.push("--web".to_string());
@@ -1851,6 +1950,17 @@ fn home_isolation_arg(mode: HomeIsolationMode) -> &'static str {
     match mode {
         HomeIsolationMode::Isolated => "isolated",
         HomeIsolationMode::Host => "host",
+    }
+}
+
+fn starting_point_arg(mode: &ah_domain_types::starting_point::StartingPointMode) -> String {
+    use ah_domain_types::starting_point::StartingPointMode;
+
+    match mode {
+        StartingPointMode::Auto => "auto".to_string(),
+        StartingPointMode::Clean => "clean".to_string(),
+        StartingPointMode::Dirty => "dirty".to_string(),
+        StartingPointMode::Specific(id) => id.as_str().to_owned(),
     }
 }
 
@@ -1999,6 +2109,18 @@ async fn prepare_review_workspace(
         });
     }
 
+    if uses_remote_review_sandbox(common) {
+        let base_commit = read_workspace_head(repo_root);
+        return Ok(PreparedReviewWorkspace {
+            exec_path: repo_root.to_path_buf(),
+            cleanup_token: None,
+            working_copy: working_copy.as_str().to_string(),
+            provider: format!("remote-{}", common.sandbox_type),
+            task_branch: None,
+            base_commit,
+        });
+    }
+
     let task_id = format!(
         "ah-review-{}-{}",
         reviewer,
@@ -2070,9 +2192,11 @@ fn read_workspace_head(workspace: &Path) -> Option<String> {
 }
 
 fn build_review_multiplexer(
-    multiplexer: Option<&ReviewMultiplexer>,
+    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
 ) -> anyhow::Result<Box<dyn Multiplexer + Send + Sync>> {
-    let mux_type = if let Some(mux_type) = multiplexer.and_then(ReviewMultiplexer::to_core_type) {
+    let mux_type = if let Some(mux_type) =
+        multiplexer.and_then(crate::tui::TerminalMultiplexer::to_core_type)
+    {
         mux_type
     } else {
         let terminal_envs = ah_mux::detection::detect_terminal_environments();
@@ -2215,6 +2339,7 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
                 plan.args.clone(),
                 plan.workspace.exec_path.clone(),
                 plan.workspace.base_commit.clone(),
+                plan.remote_patch_file.clone(),
             );
             let outcome = match run_reviewer_schema_gate(&plan.output_file, &mut driver).await {
                 Ok(outcome) => outcome,
@@ -2317,12 +2442,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let monitor = ReviewerCompletionMonitor::new(
-            plan.output_file.clone(),
-            plan.workspace.exec_path.clone(),
-            plan.workspace.base_commit.clone(),
-        );
-        let status = run_reviewer_process(&mut command, &plan.reviewer, Some(monitor)).await?;
+        let status = run_reviewer_process(&mut command, &plan.reviewer).await?;
         let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
             format!("failed to write status file {}", plan.status_file.display())
@@ -2341,8 +2461,8 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
         // read, (b) the report fails the schema validator, or (c) the
         // reviewer reported fixes but never committed them. The driver
         // reuses `plan.args` (the same `ah <agent>` invocation) so the
-        // relaunch sees the same `--no-sandbox` / `--home-isolation` /
-        // `--fs-snapshots` settings as the initial launch.
+        // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
+        // and filesystem snapshot settings as the initial launch.
         let mut driver = LocalReviewerGateDriver::new(
             plan.reviewer.clone(),
             plan.output_file.clone(),
@@ -2350,6 +2470,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             plan.args.clone(),
             plan.workspace.exec_path.clone(),
             plan.workspace.base_commit.clone(),
+            plan.remote_patch_file.clone(),
         );
         let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
         if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
@@ -2402,27 +2523,16 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
 #[derive(Debug)]
 enum ReviewerProcessStatus {
     Exited(ExitStatus),
-    CompletedBySupervisor(ReviewerCompletionReason),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReviewerCompletionReason {
-    StableReport,
-    PostCommitMissingReport,
 }
 
 impl ReviewerProcessStatus {
     fn success(&self) -> bool {
-        match self {
-            Self::Exited(status) => status.success(),
-            Self::CompletedBySupervisor(_) => true,
-        }
+        matches!(self, Self::Exited(status) if status.success())
     }
 
     fn status_code(&self) -> i32 {
         match self {
             Self::Exited(status) => status.code().unwrap_or(1),
-            Self::CompletedBySupervisor(_) => 0,
         }
     }
 
@@ -2431,118 +2541,13 @@ impl ReviewerProcessStatus {
             Self::Exited(status) => {
                 status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
             }
-            Self::CompletedBySupervisor(ReviewerCompletionReason::StableReport) => {
-                "stable-report".to_string()
-            }
-            Self::CompletedBySupervisor(ReviewerCompletionReason::PostCommitMissingReport) => {
-                "post-commit-missing-report".to_string()
-            }
         }
     }
-}
-
-#[derive(Clone, Debug)]
-struct ReviewerCompletionMonitor {
-    output_file: PathBuf,
-    workspace: PathBuf,
-    base_commit: Option<String>,
-    report_stable_after: Duration,
-    post_commit_report_grace: Duration,
-}
-
-#[derive(Debug, Default)]
-struct ReviewerCompletionState {
-    report_size_seen: Option<(u64, Instant)>,
-    commit_seen_at: Option<Instant>,
-}
-
-impl ReviewerCompletionMonitor {
-    fn new(output_file: PathBuf, workspace: PathBuf, base_commit: Option<String>) -> Self {
-        Self {
-            output_file,
-            workspace,
-            base_commit,
-            report_stable_after: Duration::from_secs(REVIEWER_REPORT_STABLE_SECONDS),
-            post_commit_report_grace: review_post_commit_report_grace(),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_durations(
-        output_file: PathBuf,
-        workspace: PathBuf,
-        base_commit: Option<String>,
-        report_stable_after: Duration,
-        post_commit_report_grace: Duration,
-    ) -> Self {
-        Self {
-            output_file,
-            workspace,
-            base_commit,
-            report_stable_after,
-            post_commit_report_grace,
-        }
-    }
-
-    fn poll_completion(
-        &self,
-        state: &mut ReviewerCompletionState,
-    ) -> Option<ReviewerCompletionReason> {
-        if let Ok(metadata) = fs::metadata(&self.output_file) {
-            let len = metadata.len();
-            if len > 0 {
-                let now = Instant::now();
-                match state.report_size_seen {
-                    Some((previous_len, since))
-                        if previous_len == len
-                            && now.duration_since(since) >= self.report_stable_after =>
-                    {
-                        return Some(ReviewerCompletionReason::StableReport);
-                    }
-                    Some((previous_len, _)) if previous_len == len => {}
-                    _ => state.report_size_seen = Some((len, now)),
-                }
-                return None;
-            }
-        }
-
-        state.report_size_seen = None;
-        let base = self.base_commit.as_deref()?;
-        match workspace_has_commits_since_base(&self.workspace, base) {
-            Ok(true) => {
-                let first_seen = state.commit_seen_at.get_or_insert_with(Instant::now);
-                if first_seen.elapsed() >= self.post_commit_report_grace {
-                    return Some(ReviewerCompletionReason::PostCommitMissingReport);
-                }
-            }
-            Ok(false) => {
-                state.commit_seen_at = None;
-            }
-            Err(error) => {
-                tracing::debug!(
-                    workspace = %self.workspace.display(),
-                    base,
-                    error = %error,
-                    "failed to poll reviewer workspace for committed fixes"
-                );
-            }
-        }
-        None
-    }
-}
-
-fn review_post_commit_report_grace() -> Duration {
-    std::env::var(REVIEWER_POST_COMMIT_REPORT_GRACE_ENV)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| Duration::from_secs(REVIEWER_POST_COMMIT_REPORT_GRACE_SECONDS))
 }
 
 async fn run_reviewer_process(
     command: &mut Command,
     reviewer: &str,
-    monitor: Option<ReviewerCompletionMonitor>,
 ) -> anyhow::Result<ReviewerProcessStatus> {
     configure_reviewer_process_group(command);
     configure_reviewer_stdio(command);
@@ -2552,48 +2557,25 @@ async fn run_reviewer_process(
     #[cfg(unix)]
     let process_group_id = child.id().map(|pid| pid as libc::pid_t);
     let output_tasks = pipe_reviewer_output(&mut child, reviewer);
-    #[cfg(not(unix))]
-    let process_group_id = ();
-    let mut completion_state = ReviewerCompletionState::default();
-    let mut completion_poll = tokio::time::interval(Duration::from_secs(2));
-    completion_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let status = loop {
-        tokio::select! {
-            status = child.wait() => {
-                break ReviewerProcessStatus::Exited(status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?);
+    let status = tokio::select! {
+        status = child.wait() => {
+            status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?
+        }
+        interrupt = tokio::signal::ctrl_c() => {
+            if let Err(err) = interrupt {
+                tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
             }
-            interrupt = tokio::signal::ctrl_c() => {
-                if let Err(err) = interrupt {
-                    tracing::debug!(reviewer, error = %err, "failed to listen for reviewer interrupt");
-                }
-                #[cfg(unix)]
-                cleanup_reviewer_process_group_after_exit(process_group_id).await;
-                await_reviewer_output(output_tasks).await;
-                anyhow::bail!("{reviewer} reviewer interrupted");
-            }
-            _ = completion_poll.tick(), if monitor.is_some() => {
-                let monitor = monitor.as_ref().expect("monitor is present");
-                if let Some(reason) = monitor.poll_completion(&mut completion_state) {
-                    tracing::info!(
-                        reviewer,
-                        ?reason,
-                        "reviewer supervisor detected completion condition; terminating reviewer process"
-                    );
-                    terminate_reviewer_process_after_supervisor_completion(
-                        &mut child,
-                        process_group_id,
-                    )
-                    .await;
-                    break ReviewerProcessStatus::CompletedBySupervisor(reason);
-                }
-            }
+            #[cfg(unix)]
+            cleanup_reviewer_process_group_after_exit(process_group_id).await;
+            await_reviewer_output(output_tasks).await;
+            anyhow::bail!("{reviewer} reviewer interrupted");
         }
     };
     await_reviewer_output(output_tasks).await;
     #[cfg(unix)]
     cleanup_reviewer_process_group_after_exit(process_group_id).await;
-    Ok(status)
+    Ok(ReviewerProcessStatus::Exited(status))
 }
 
 fn configure_reviewer_stdio(command: &mut Command) {
@@ -2659,24 +2641,6 @@ async fn await_reviewer_output(tasks: Vec<JoinHandle<()>>) {
             tracing::debug!(error = %err, "reviewer output forwarding task failed");
         }
     }
-}
-
-#[cfg(unix)]
-async fn terminate_reviewer_process_after_supervisor_completion(
-    child: &mut tokio::process::Child,
-    process_group_id: Option<libc::pid_t>,
-) {
-    cleanup_reviewer_process_group_after_exit(process_group_id).await;
-    let _ = child.wait().await;
-}
-
-#[cfg(not(unix))]
-async fn terminate_reviewer_process_after_supervisor_completion(
-    child: &mut tokio::process::Child,
-    _process_group_id: (),
-) {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
 }
 
 #[cfg(unix)]
@@ -3951,7 +3915,10 @@ async fn apply_review_completion_policy(
     })?;
     let ReviewMergeOutcome::Success { branch, .. } = outcome else {
         if matches!(outcome, ReviewMergeOutcome::NothingToMerge) {
-            println!("Auto-merge policy: no reviewer branches were produced; nothing to land.");
+            println!(
+                "Auto-merge policy: no reviewer branches were produced; \
+                 remote patch handoffs, if any, were applied during reviewer validation."
+            );
         }
         return Ok(());
     };
@@ -4290,6 +4257,7 @@ fn write_parallel_manifest(run_dir: &Path, plans: &[ParallelReviewerRun]) -> any
                 "promptArchiveFile": plan.archived_prompt_file,
                 "reportFile": plan.output_file,
                 "reportArchiveFile": plan.archived_output_file,
+                "remotePatchFile": plan.remote_patch_file,
                 "statusFile": plan.status_file,
             })
         })
@@ -4584,6 +4552,7 @@ struct ParallelReviewerRun {
     archived_prompt_file: PathBuf,
     output_file: PathBuf,
     archived_output_file: PathBuf,
+    remote_patch_file: Option<PathBuf>,
     status_file: PathBuf,
     args: Vec<String>,
     command: String,
@@ -4621,6 +4590,104 @@ fn validate_review_report(reviewer: &str, report: &ReviewReport) -> anyhow::Resu
     Ok(())
 }
 
+fn workspace_has_commits_since(workspace: &Path, base: &str) -> anyhow::Result<bool> {
+    let range = format!("{base}..HEAD");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["log", "--pretty=%H", &range])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run git log {range} in reviewer workspace {}",
+                workspace.display()
+            )
+        })?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "reviewer workspace at {} could not be diffed against base {base}: {}",
+            workspace.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| !line.trim().is_empty()))
+}
+
+fn apply_collected_remote_patch_if_needed(
+    reviewer: &str,
+    workspace: &Path,
+    base_commit: Option<&str>,
+    remote_patch_file: Option<&Path>,
+    report: &ReviewReport,
+) -> anyhow::Result<()> {
+    if report.fixes_applied.is_empty() {
+        return Ok(());
+    }
+    let Some(base) = base_commit else {
+        return Ok(());
+    };
+    let Some(patch_file) = remote_patch_file else {
+        return Ok(());
+    };
+    if workspace_has_commits_since(workspace, base)? {
+        return Ok(());
+    }
+
+    let metadata = fs::metadata(patch_file).with_context(|| {
+        format!(
+            "{reviewer} reviewer reported fixes from a remote VM/devcontainer, but the collected patch handoff file {} was not found",
+            patch_file.display()
+        )
+    })?;
+    if metadata.len() == 0 {
+        anyhow::bail!(
+            "{reviewer} reviewer reported fixes from a remote VM/devcontainer, but the collected patch handoff file {} is empty. \
+             The reviewer must run `git format-patch --stdout {base}..HEAD > {}` in the remote workspace before writing the JSON report.",
+            patch_file.display(),
+            patch_file.display(),
+        );
+    }
+
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["am", "--3way"])
+        .arg(patch_file)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run git am for collected remote reviewer patch {} in {}",
+                patch_file.display(),
+                workspace.display()
+            )
+        })?;
+    if !output.status.success() {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(["am", "--abort"])
+            .status();
+        anyhow::bail!(
+            "{reviewer} reviewer produced collected patch {}, but applying it to {} failed:\nstdout:\n{}\nstderr:\n{}",
+            patch_file.display(),
+            workspace.display(),
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
+    }
+
+    if !workspace_has_commits_since(workspace, base)? {
+        anyhow::bail!(
+            "{reviewer} reviewer collected patch {} applied without producing a commit beyond base {base}",
+            patch_file.display(),
+        );
+    }
+
+    Ok(())
+}
+
 /// Fix-without-commit guard: if `fixes_applied` claims any path edits, the
 /// reviewer's workspace MUST have at least one commit beyond the recorded
 /// `base_commit`. Per `specs/Public/Long-Horizon-Task-Execution.md:1072`, the
@@ -4653,46 +4720,20 @@ fn validate_workspace_has_commit_for_fixes(
     let Some(base) = base_commit else {
         return Ok(());
     };
-    let has_commits = workspace_has_commits_since_base(workspace, base).with_context(|| {
+    if workspace_has_commits_since(workspace, base).with_context(|| {
         format!(
-            "{reviewer} reviewer workspace at {} could not be diffed against base {base}",
+            "{reviewer} reviewer could not prove committed fixes in {}",
             workspace.display()
         )
-    })?;
-    if has_commits {
+    })? {
         return Ok(());
     }
     anyhow::bail!(
         "{reviewer} reviewer reported {} fix(es) in fixes_applied but the workspace at {} has no commits beyond base {base}. \
-         The reviewer must run focused verification, `git add` only intentional files, and `git commit --no-verify -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
+         The reviewer must `git add` + `git commit -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
         report.fixes_applied.len(),
         workspace.display(),
     );
-}
-
-fn workspace_has_commits_since_base(workspace: &Path, base: &str) -> anyhow::Result<bool> {
-    let range = format!("{base}..HEAD");
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["log", "--pretty=%H", &range])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to run git log {range} in workspace {}",
-                workspace.display()
-            )
-        })?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "workspace at {} could not be diffed against base {base}: {}",
-            workspace.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| !line.trim().is_empty()))
 }
 
 /// Build a follow-up prompt the orchestrator sends back to the reviewer when
@@ -4703,7 +4744,7 @@ fn workspace_has_commits_since_base(workspace: &Path, base: &str) -> anyhow::Res
 fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
     format!(
         "System Error: The fixes you describe in `fixes_applied` are not present as a git commit in your workspace ({}). \
-         Run focused verification, stage only intentional files, and run `git commit --no-verify -m 'review({reviewer}): <summary>'` before re-writing the report.",
+         Stage them and run `git commit -m 'review({reviewer}): <summary>'` before re-writing the report.",
         workspace.display(),
     )
 }
@@ -4978,7 +5019,7 @@ fn format_hallucination_nudge(
     format!(
         "System Error: The `fixes_applied` entries you reported include paths that are not present in your workspace's git diff. \
          The {reviewer} reviewer workspace ({workspace}) shows no edits to the following claimed path(s):\n{listed}\n\
-         Either (a) actually make the edit in this turn, run focused verification, `git add` only intentional files, and `git commit --no-verify -m \"review({reviewer}): <summary>\"`, \
+         Either (a) actually make the edit in this turn and `git add` + `git commit -m \"review({reviewer}): <summary>\"`, \
          or (b) remove the bogus entries from `fixes_applied` and re-write the report.",
         workspace = workspace.display(),
     )
@@ -5046,7 +5087,6 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
         "npm test",
         "yarn test",
         "pnpm test",
-        "vitest",
         "go test",
         "rspec",
     ];
@@ -5212,6 +5252,7 @@ pub(crate) struct LocalReviewerGateDriver {
     launcher_args: Vec<String>,
     cwd: PathBuf,
     base_commit: Option<String>,
+    remote_patch_file: Option<PathBuf>,
     /// Nudges sent so far; the count is used to disambiguate the temporary
     /// nudge prompt files written for each retry so we don't trample the
     /// previous turn's prompt while it is still being read.
@@ -5226,6 +5267,7 @@ impl LocalReviewerGateDriver {
         launcher_args: Vec<String>,
         cwd: PathBuf,
         base_commit: Option<String>,
+        remote_patch_file: Option<PathBuf>,
     ) -> Self {
         Self {
             reviewer,
@@ -5234,6 +5276,7 @@ impl LocalReviewerGateDriver {
             launcher_args,
             cwd,
             base_commit,
+            remote_patch_file,
             nudge_count: 0,
         }
     }
@@ -5265,6 +5308,15 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             Err(err) => return Err(format!("{err:#}")),
         };
         if let Err(err) = validate_review_report(&self.reviewer, &report) {
+            return Err(format!("{err:#}"));
+        }
+        if let Err(err) = apply_collected_remote_patch_if_needed(
+            &self.reviewer,
+            &self.cwd,
+            self.base_commit.as_deref(),
+            self.remote_patch_file.as_deref(),
+            &report,
+        ) {
             return Err(format!("{err:#}"));
         }
         if let Err(err) = validate_workspace_has_commit_for_fixes(
@@ -5338,12 +5390,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let monitor = ReviewerCompletionMonitor::new(
-            self.output_file.clone(),
-            self.cwd.clone(),
-            self.base_commit.clone(),
-        );
-        let status = run_reviewer_process(&mut command, &self.reviewer, Some(monitor)).await?;
+        let status = run_reviewer_process(&mut command, &self.reviewer).await?;
         if !status.success() {
             anyhow::bail!(
                 "{} reviewer follow-up exited with status {}",
@@ -5395,7 +5442,15 @@ mod tests {
             account: None,
             accounts_strategy: None,
             no_sandbox: false,
+            sandbox_type: "local".to_string(),
             allow_network: None,
+            allow_containers: None,
+            allow_vms: None,
+            allow_kvm: None,
+            vm_orchestrator: "auto".to_string(),
+            vm_guest_os: "auto".to_string(),
+            vm_name: None,
+            starting_point: None,
             web: false,
             jobs: None,
             merge_policy: ReviewMergePolicy::Manual,
@@ -5463,18 +5518,18 @@ mod tests {
     #[test]
     fn review_recording_daemon_pid_validation_requires_rest_and_task_manager_sock() {
         let pid_path = PathBuf::from("/tmp/test-server.pid");
-        let mut pid = crate::daemon::DaemonPidFile {
-            pid: std::process::id(),
-            version: "test".to_string(),
-            started_at: "2026-06-17T00:00:00Z".to_string(),
-            control_sock: PathBuf::from("/tmp/test-daemon.sock"),
-            rest: Some(crate::daemon::RestEndpoint {
-                host: "127.0.0.1".to_string(),
-                port: 43210,
-            }),
-            acp_sock: None,
-            task_manager_sock: Some(PathBuf::from("/tmp/test-task-manager.sock")),
-        };
+        let mut pid: crate::daemon::DaemonPidFile = serde_json::from_value(serde_json::json!({
+            "pid": std::process::id(),
+            "version": "test",
+            "started_at": "2026-06-17T00:00:00Z",
+            "control_sock": "/tmp/test-daemon.sock",
+            "rest": {
+                "host": "127.0.0.1",
+                "port": 43210,
+            },
+            "task_manager_sock": "/tmp/test-task-manager.sock",
+        }))
+        .expect("test PID fixture should match the daemon PID schema");
 
         validate_review_recording_daemon_pid_file(&pid, &pid_path)
             .expect("REST plus task_manager_sock is sufficient for review monitoring");
@@ -5501,33 +5556,37 @@ mod tests {
     }
 
     #[test]
-    fn review_multiplexer_values_map_to_external_pane_backends() {
-        assert_eq!(ReviewMultiplexer::Auto.to_core_type(), None);
-        assert_eq!(
-            ReviewMultiplexer::Tmux.to_core_type(),
-            Some(ah_domain_types::MultiplexerType::Tmux)
+    fn ah_native_multiplexer_is_rejected_for_review_launch() {
+        let err =
+            validate_review_multiplexer_for_live_launch(Some(&crate::tui::TerminalMultiplexer::Ah))
+                .expect_err("ah-native review panes are not wired to the external pane launcher");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("`ah review --multiplexer ah` is not supported"),
+            "error should name the unsupported review flag: {message}"
         );
-        assert_eq!(
-            ReviewMultiplexer::Zellij.to_core_type(),
-            Some(ah_domain_types::MultiplexerType::Zellij)
-        );
-        assert_eq!(
-            ReviewMultiplexer::Screen.to_core_type(),
-            Some(ah_domain_types::MultiplexerType::Screen)
+        assert!(
+            message.contains("--multiplexer tmux"),
+            "error should point at supported alternatives: {message}"
         );
     }
 
     #[test]
-    fn review_configuration_accepts_explicit_external_multiplexer() {
+    fn ah_native_multiplexer_is_rejected_during_review_configuration_validation() {
         let mut args = common_args();
-        args.multiplexer = Some(ReviewMultiplexer::Tmux);
+        args.multiplexer = Some(crate::tui::TerminalMultiplexer::Ah);
         let execution = ReviewExecution {
             working_copy: WorkingCopyMode::Worktree,
             concurrent_sessions: 2,
         };
 
-        validate_review_configuration(&args, execution)
-            .expect("external review multiplexers are valid for concurrent reviews");
+        let err = validate_review_configuration(&args, execution)
+            .expect_err("dry-run and live review configuration must reject ah-native panes");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("`ah review --multiplexer ah` is not supported"),
+            "error should name the unsupported review flag: {message}"
+        );
     }
 
     #[test]
@@ -5675,36 +5734,6 @@ mod tests {
         assert!(prompt.contains("automatically merge the"));
         assert!(prompt.contains("coordinator will push the invoking branch"));
         assert!(prompt.contains("Do not push changes yourself"));
-    }
-
-    #[test]
-    fn prompt_tells_reviewers_to_verify_and_commit_without_hooks() {
-        let mut args = common_args();
-        args.security = true;
-
-        let subject = ReviewSubject {
-            kind: ReviewSubjectKind::Codebase,
-            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
-            file_list: vec!["src/lib.rs".to_string()],
-            diff: None,
-        };
-        let run_dir = tempfile::tempdir().expect("temp dir");
-
-        let prompts = build_prompt_package(
-            &AhLib::embedded(),
-            &subject,
-            &args,
-            &[],
-            run_dir.path(),
-            &resolve_reviewers(&args),
-        )
-        .expect("build prompt package");
-
-        let prompt = &prompts[0].body;
-        assert!(prompt.contains("run the focused tests and lints"));
-        assert!(prompt.contains("Stage only intentional files"));
-        assert!(prompt.contains("git commit --no-verify"));
-        assert!(prompt.contains("Do not use `--no-verify` to bypass"));
     }
 
     #[test]
@@ -6086,6 +6115,7 @@ mod tests {
             archived_prompt_file: PathBuf::from(format!("/tmp/arch-p-{idx}.md")),
             output_file: PathBuf::from(format!("/tmp/o-{idx}.json")),
             archived_output_file: PathBuf::from(format!("/tmp/arch-o-{idx}.json")),
+            remote_patch_file: None,
             status_file: PathBuf::from(format!("/tmp/s-{idx}.status")),
             args: Vec::new(),
             command: format!("echo {reviewer}"),
@@ -6212,6 +6242,108 @@ mod tests {
     }
 
     #[test]
+    fn launcher_args_forward_remote_sandbox_controls() {
+        let mut args = common_args();
+        args.sandbox_type = "devcontainer".to_string();
+        args.allow_network = Some(true);
+        args.allow_containers = Some(false);
+        args.allow_vms = Some(true);
+        args.allow_kvm = Some(false);
+        args.vm_orchestrator = "devcontainer".to_string();
+        args.vm_guest_os = "linux".to_string();
+        args.vm_name = Some("ah-linux-nixos-24.11-agent-harbor".to_string());
+        args.starting_point = Some(ah_domain_types::starting_point::StartingPointMode::Clean);
+
+        let command_args = build_launcher_args(
+            &args,
+            Path::new("/tmp/review.prompt.md"),
+            Path::new("/workspace/repo"),
+            WorkingCopyMode::InPlace,
+        )
+        .expect("args");
+
+        assert!(command_args.windows(2).any(|w| w == ["--sandbox-type", "devcontainer"]));
+        assert!(command_args.windows(2).any(|w| w == ["--allow-network", "true"]));
+        assert!(command_args.windows(2).any(|w| w == ["--allow-containers", "false"]));
+        assert!(command_args.windows(2).any(|w| w == ["--allow-vms", "true"]));
+        assert!(command_args.windows(2).any(|w| w == ["--allow-kvm", "false"]));
+        assert!(command_args.windows(2).any(|w| w == ["--vm-orchestrator", "devcontainer"]));
+        assert!(command_args.windows(2).any(|w| w == ["--vm-guest-os", "linux"]));
+        assert!(
+            command_args
+                .windows(2)
+                .any(|w| w == ["--vm-name", "ah-linux-nixos-24.11-agent-harbor"])
+        );
+        assert!(command_args.windows(2).any(|w| w == ["--starting-point", "clean"]));
+    }
+
+    #[test]
+    fn remote_review_launcher_preserves_requested_working_copy() {
+        let mut args = common_args();
+        args.sandbox_type = "devcontainer".to_string();
+        args.vm_orchestrator = "devcontainer".to_string();
+
+        assert_eq!(
+            reviewer_launcher_working_copy(&args, WorkingCopyMode::Isolated),
+            WorkingCopyMode::Isolated,
+            "remote devcontainer reviews must let the guest prepare the isolated workspace"
+        );
+
+        let command_args = build_launcher_args(
+            &args,
+            Path::new("/tmp/review.prompt.md"),
+            Path::new("/workspace/repo"),
+            reviewer_launcher_working_copy(&args, WorkingCopyMode::Isolated),
+        )
+        .expect("args");
+
+        assert!(
+            command_args.windows(2).any(|w| w == ["--working-copy", "isolated"]),
+            "remote review launcher args must not collapse isolated mode to in-place: {command_args:?}"
+        );
+    }
+
+    #[test]
+    fn local_prepared_review_launcher_runs_inside_prepared_workspace() {
+        let args = common_args();
+
+        assert_eq!(
+            reviewer_launcher_working_copy(&args, WorkingCopyMode::Isolated),
+            WorkingCopyMode::InPlace,
+            "local prepared reviews launch inside the prepared workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_review_sandbox_skips_host_workspace_snapshot_prepare() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-review-remote-workspace-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&log_path, "starting remote review workspace regression\n")
+            .expect("test log should be created");
+
+        let mut args = common_args();
+        args.sandbox_type = "devcontainer".to_string();
+        args.fs_snapshots = crate::tui::FsSnapshotsType::Zfs;
+        let repo = tempfile::tempdir().expect("temp repo should be created");
+
+        let workspace = prepare_review_workspace(
+            &args,
+            repo.path(),
+            "security-execution-boundaries",
+            WorkingCopyMode::Isolated,
+        )
+        .await
+        .expect("remote review must not require host ZFS workspace preparation");
+
+        assert_eq!(workspace.exec_path, repo.path());
+        assert_eq!(workspace.cleanup_token, None);
+        assert_eq!(workspace.provider, "remote-devcontainer");
+        assert_eq!(workspace.working_copy, "isolated");
+    }
+
+    #[test]
     fn executable_command_shell_escapes_every_argument() {
         let args = vec![
             "claude".to_string(),
@@ -6311,7 +6443,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let status = run_reviewer_process(&mut command, "nonzero", None)
+        let status = run_reviewer_process(&mut command, "nonzero")
             .await
             .expect("reviewer process status");
 
@@ -6328,7 +6460,7 @@ mod tests {
             "printf 'reviewer stdout\\n'; printf 'reviewer stderr\\n' >&2; exit 7",
         ]);
 
-        let status = run_reviewer_process(&mut command, "output-drain", None)
+        let status = run_reviewer_process(&mut command, "output-drain")
             .await
             .expect("reviewer process status");
 
@@ -6362,7 +6494,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let status = run_reviewer_process(&mut command, "process-tree-success", None)
+        let status = run_reviewer_process(&mut command, "process-tree-success")
             .await
             .expect("reviewer process status");
         assert!(status.success());
@@ -6390,104 +6522,6 @@ mod tests {
             "successful reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
             log_file.display(),
             size
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reviewer_process_stops_after_stable_report_file() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let output_file = dir.path().join("ah-review-security.json");
-        fs::write(&output_file, "{}\n").expect("seed stable report");
-
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let monitor = ReviewerCompletionMonitor::with_durations(
-            output_file,
-            dir.path().to_path_buf(),
-            None,
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-        );
-        let status = run_reviewer_process(&mut command, "stable-report", Some(monitor))
-            .await
-            .expect("reviewer process status");
-
-        assert!(status.success());
-        assert_eq!(status.status_code(), 0);
-        assert_eq!(status.display_code(), "stable-report");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reviewer_process_stops_after_commit_without_report() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        init_test_git_repo(dir.path());
-        fs::write(dir.path().join("README.md"), "base\n").expect("write base");
-        run_git(dir.path(), &["add", "README.md"]);
-        run_git(dir.path(), &["commit", "-m", "base"]);
-        let base = read_workspace_head(dir.path()).expect("base head");
-        let output_file = dir.path().join("missing-report.json");
-
-        let script = "printf 'fix\\n' > fixed.txt; git add fixed.txt; git commit -m fix; sleep 30";
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", script])
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let monitor = ReviewerCompletionMonitor::with_durations(
-            output_file,
-            dir.path().to_path_buf(),
-            Some(base),
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-        );
-        let status =
-            run_reviewer_process(&mut command, "missing-report-after-commit", Some(monitor))
-                .await
-                .expect("reviewer process status");
-
-        assert!(status.success());
-        assert_eq!(status.status_code(), 0);
-        assert_eq!(status.display_code(), "post-commit-missing-report");
-        assert!(
-            workspace_has_commits_since_base(dir.path(), "HEAD~1").expect("diff committed fix"),
-            "committed fix should remain after the reviewer process is stopped"
-        );
-    }
-
-    #[cfg(unix)]
-    fn init_test_git_repo(path: &Path) {
-        run_git(path, &["init", "-q"]);
-        run_git(
-            path,
-            &["config", "user.email", "review-test@example.invalid"],
-        );
-        run_git(path, &["config", "user.name", "Review Test"]);
-    }
-
-    #[cfg(unix)]
-    fn run_git(path: &Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("git should run");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: status={} stdout={} stderr={}",
-            args,
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
         );
     }
 
@@ -6579,6 +6613,7 @@ mod tests {
                 archived_prompt_file: run_dir.path().join("prompts/x.prompt.md"),
                 output_file,
                 archived_output_file,
+                remote_patch_file: None,
                 status_file: run_dir.path().join(format!("ah-review-{reviewer}.status")),
                 args: vec!["claude".to_string()],
                 command: "true".to_string(),
@@ -6640,6 +6675,7 @@ mod tests {
             archived_prompt_file: run_dir.path().join("prompts/security-secrets.prompt.md"),
             output_file,
             archived_output_file: archived_output_file.clone(),
+            remote_patch_file: None,
             status_file: run_dir.path().join("ah-review-security-secrets.status"),
             args: Vec::new(),
             command: String::new(),
@@ -6676,6 +6712,7 @@ mod tests {
             archived_prompt_file: run_dir.path().join("prompts/security.prompt.md"),
             output_file: workspace_path.join("target/ah-review/run/ah-review-security.json"),
             archived_output_file: run_dir.path().join("reports/ah-review-security.json"),
+            remote_patch_file: Some(workspace_path.join("target/ah-review/run/security.patch")),
             status_file: run_dir.path().join("ah-review-security.status"),
             args: vec!["claude".to_string()],
             command: "true".to_string(),
@@ -6688,6 +6725,13 @@ mod tests {
         assert!(manifest.contains("cleanupToken"));
         assert!(manifest.contains("promptArchiveFile"));
         assert!(manifest.contains("reportArchiveFile"));
+        assert!(manifest.contains("remotePatchFile"));
+        let manifest_json: serde_json::Value =
+            serde_json::from_str(&manifest).expect("manifest json");
+        assert_eq!(
+            manifest_json[0]["remotePatchFile"],
+            serde_json::json!(workspace_path.join("target/ah-review/run/security.patch"))
+        );
 
         let targets: Vec<ReviewWorkspaceCleanupTarget> =
             serde_json::from_str(&manifest).expect("cleanup targets");
@@ -6867,6 +6911,7 @@ mod tests {
                 archived_prompt_file: dir.join(format!("{reviewer}.archived.prompt.md")),
                 output_file,
                 archived_output_file: dir.join(format!("{reviewer}.archived.json")),
+                remote_patch_file: None,
                 status_file,
                 args: Vec::new(),
                 command: String::new(),
@@ -6922,6 +6967,7 @@ mod tests {
             archived_prompt_file: dir.path().join("security-delayed.archived.prompt.md"),
             output_file: dir.path().join("security-delayed.json"),
             archived_output_file: dir.path().join("security-delayed.archived.json"),
+            remote_patch_file: None,
             status_file: status_file.clone(),
             args: Vec::new(),
             command: String::new(),
@@ -7013,24 +7059,6 @@ mod tests {
 
         validate_review_report("security-access-control", &report)
             .expect("automated verification should pass");
-    }
-
-    #[test]
-    fn security_report_accepts_vitest_fix_verification() {
-        let report = ReviewReport {
-            summary: Some("fixed".to_string()),
-            fixes_applied: vec![serde_json::json!({
-                "path": "webui/shared/src/viewmodel/search-vm.ts",
-                "description": "Escaped attacker-controlled search snippets",
-                "verification": "Ran yarn workspace ah-webui-ssr-sidecar vitest run src/viewmodel/__tests__/search-vm.test.ts src/components/layout/__tests__/global-search-panel-security.test.tsx; it passes"
-            })],
-            blocking_issues: vec![],
-            warnings: vec![],
-            verdict: Some("pass".to_string()),
-        };
-
-        validate_review_report("security-execution-boundaries", &report)
-            .expect("vitest verification should pass security report validation");
     }
 
     /// Helper for cleanup-orphan tests: run a git command in `dir`, panic on
@@ -7623,6 +7651,137 @@ mod tests {
     }
 
     #[test]
+    fn remote_patch_handoff_applies_collected_patch_before_commit_guard() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        let base = init_one_commit_repo(&workspace);
+        let remote_workspace = temp.path().join("remote-workspace");
+        run_git_sync(
+            temp.path(),
+            &[
+                "clone",
+                "--no-hardlinks",
+                workspace.to_str().expect("workspace path utf-8"),
+                remote_workspace.to_str().expect("remote workspace path utf-8"),
+            ],
+        );
+        run_git_sync(
+            &remote_workspace,
+            &["config", "user.email", "remote-reviewer@example.invalid"],
+        );
+        run_git_sync(
+            &remote_workspace,
+            &["config", "user.name", "Remote Reviewer"],
+        );
+        fs::write(
+            remote_workspace.join("tracked.txt"),
+            "remote reviewer fix\n",
+        )
+        .expect("write remote fix");
+        run_git_sync(&remote_workspace, &["add", "tracked.txt"]);
+        run_git_sync(
+            &remote_workspace,
+            &["commit", "-qm", "review(security-auth): apply remote fix"],
+        );
+
+        let patch_file = temp.path().join("security-auth.patch");
+        let range = format!("{base}..HEAD");
+        let patch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&remote_workspace)
+            .args(["format-patch", "--stdout", &range])
+            .output()
+            .expect("format remote patch");
+        assert!(
+            patch.status.success(),
+            "format-patch failed: {}",
+            String::from_utf8_lossy(&patch.stderr)
+        );
+        fs::write(&patch_file, &patch.stdout).expect("write collected patch");
+
+        let report = ReviewReport {
+            summary: Some("fixed remotely".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "tracked.txt",
+                "description": "Applied a remote reviewer fix",
+                "verification": "Automated regression test"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        assert!(
+            !workspace_has_commits_since(&workspace, &base).expect("query host workspace"),
+            "host workspace should start without the remote reviewer commit"
+        );
+        apply_collected_remote_patch_if_needed(
+            "security-auth",
+            &workspace,
+            Some(&base),
+            Some(&patch_file),
+            &report,
+        )
+        .expect("collected remote patch should apply");
+
+        assert!(
+            workspace_has_commits_since(&workspace, &base).expect("query patched workspace"),
+            "host workspace should have the applied remote reviewer commit"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("tracked.txt")).expect("read patched file"),
+            "remote reviewer fix\n"
+        );
+        validate_workspace_has_commit_for_fixes("security-auth", &workspace, Some(&base), &report)
+            .expect("commit guard should accept the applied remote patch");
+        validate_workspace_changed_paths_for_fixes(
+            "security-auth",
+            &workspace,
+            Some(&base),
+            &report,
+        )
+        .expect("changed-path guard should see the applied remote patch");
+    }
+
+    #[test]
+    fn remote_patch_handoff_rejects_missing_patch_when_host_has_no_remote_commit() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        let base = init_one_commit_repo(&workspace);
+        let missing_patch = temp.path().join("missing.patch");
+
+        let report = ReviewReport {
+            summary: Some("fixed remotely".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "tracked.txt",
+                "description": "Applied a remote reviewer fix",
+                "verification": "Automated regression test"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        let error = apply_collected_remote_patch_if_needed(
+            "security-auth",
+            &workspace,
+            Some(&base),
+            Some(&missing_patch),
+            &report,
+        )
+        .expect_err("missing remote patch must reject a claimed remote fix");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("collected patch handoff file"),
+            "error must explain the missing patch handoff: {message}"
+        );
+        assert!(
+            message.contains(&missing_patch.display().to_string()),
+            "error must name the expected patch file: {message}"
+        );
+    }
+
+    #[test]
     fn fix_without_commit_guard_allows_clean_pass_with_no_fixes() {
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
@@ -7671,8 +7830,6 @@ mod tests {
         assert!(nudge.contains("security-injection"));
         assert!(nudge.contains("/tmp/ws"));
         assert!(nudge.contains("git commit"));
-        assert!(nudge.contains("--no-verify"));
-        assert!(nudge.contains("focused verification"));
         assert!(nudge.contains("System Error"));
     }
 
@@ -7877,14 +8034,6 @@ mod tests {
         assert!(
             nudge.contains("git commit"),
             "nudge must mention the commit step: {nudge}"
-        );
-        assert!(
-            nudge.contains("--no-verify"),
-            "nudge must keep review commits from running hook-side workspace checks: {nudge}"
-        );
-        assert!(
-            nudge.contains("focused verification"),
-            "nudge must not let reviewers bypass verification: {nudge}"
         );
     }
 
@@ -8686,6 +8835,7 @@ mod tests {
             prompt_file,
             repo_root,
             WorkingCopyMode::InPlace,
+            &[],
             Some("from-policy"),
         )
         .expect("args");
@@ -8709,6 +8859,7 @@ mod tests {
             Path::new("/tmp/p.md"),
             Path::new("/tmp/repo"),
             WorkingCopyMode::InPlace,
+            &[],
             None,
         )
         .expect("args");
@@ -8727,12 +8878,38 @@ mod tests {
             Path::new("/tmp/p.md"),
             Path::new("/tmp/repo"),
             WorkingCopyMode::InPlace,
+            &[],
             None,
         )
         .expect("args");
         assert!(
             !command_args.iter().any(|a| a == "--account"),
             "no account anywhere → no --account flag: {command_args:?}"
+        );
+    }
+
+    #[test]
+    fn build_launcher_args_forwards_collected_output_files() {
+        let args = common_args();
+        let output_file = PathBuf::from("target/ah-review/run/ah-review-security.json");
+        let command_args = build_launcher_args_with_account(
+            &args,
+            Path::new("/tmp/p.md"),
+            Path::new("/tmp/repo"),
+            WorkingCopyMode::InPlace,
+            std::slice::from_ref(&output_file),
+            None,
+        )
+        .expect("args");
+
+        assert!(
+            command_args.windows(2).any(|w| {
+                w == [
+                    "--collect-output-file",
+                    "target/ah-review/run/ah-review-security.json",
+                ]
+            }),
+            "remote review report collection flag missing: {command_args:?}"
         );
     }
 }

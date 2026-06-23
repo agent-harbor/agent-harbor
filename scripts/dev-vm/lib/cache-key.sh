@@ -85,11 +85,13 @@ cache_key_stage2() {
     shasum -a 256 | awk '{print $1}' | cut -c1-12
 }
 
-# Stage 3 inputs: commit + dirty patch (if any).
-#   In --clean mode, only HEAD matters.
-#   In --dirty mode, also include working-copy diff + untracked files.
+# Stage 3 inputs: commit + optional dirty source delta.
+#   Clean mode keys by HEAD.
+#   Dirty mode is only valid after ah-workspace-delta materialization;
+#   the legacy helper hashes tracked diffs for cache naming only and
+#   must not be used as a source-provisioning mechanism.
 cache_key_stage3() {
-  local mode="${1:-dirty}" # "clean" or "dirty"
+  local mode="${1:-clean}" # "clean" or "dirty"
   local head_sha
   head_sha=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "NOHEAD")
   if [[ "$mode" == "clean" ]]; then
@@ -110,6 +112,6 @@ cache_key_stage3() {
 snapshot_name_stage1() { echo "ah-toolchain-$(cache_key_stage1)"; }
 snapshot_name_stage2() { echo "ah-project-$(cache_key_stage2)"; }
 snapshot_name_stage3() {
-  local mode="${1:-dirty}"
+  local mode="${1:-clean}"
   echo "ah-startingpoint-${mode}-$(cache_key_stage3 "$mode")"
 }

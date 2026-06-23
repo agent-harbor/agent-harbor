@@ -23,8 +23,11 @@ use std::time::{Duration, Instant};
 use ah_executor_control_proto::{
     BranchFilePayload, BranchFileWrittenPayload, PullRpcError, PullRpcRequest, PullRpcResponse,
 };
+use ah_local_db::{DEFAULT_TENANT_ID, test_insert_minimal_session_row};
+use ah_rest_server::auth::Claims;
 use ah_rest_server::{
     Server, ServerConfig,
+    config::DeploymentMode,
     dependencies::DefaultServerDependencies,
     executor_presence::PresenceConfig,
     executor_routing::{
@@ -33,9 +36,12 @@ use ah_rest_server::{
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+const TEST_JWT_SECRET: &str = "branch-file-executor-routing-secret";
 
 // =============================================================================
 // Stub pull-RPC client backed by an in-memory branch-file table.
@@ -133,12 +139,35 @@ struct Harness {
 }
 
 async fn spawn_server(branch_id: &str, path: &str, executor_id: &str, initial: &[u8]) -> Harness {
+    spawn_server_with_mode(
+        branch_id,
+        path,
+        executor_id,
+        initial,
+        DeploymentMode::SingleUser,
+        None,
+        DEFAULT_TENANT_ID,
+    )
+    .await
+}
+
+async fn spawn_server_with_mode(
+    branch_id: &str,
+    path: &str,
+    executor_id: &str,
+    initial: &[u8],
+    deployment_mode: DeploymentMode,
+    jwt_secret: Option<&str>,
+    owner_tenant_id: &str,
+) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     let addr = listener.local_addr().expect("addr");
     drop(listener);
 
     let config = ServerConfig {
         bind_addr: addr,
+        deployment_mode,
+        jwt_secret: jwt_secret.map(str::to_string),
         ..Default::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -164,6 +193,10 @@ async fn spawn_server(branch_id: &str, path: &str, executor_id: &str, initial: &
     state.executor_session_router = Some(router as Arc<dyn ExecutorSessionRouter>);
     presence.register(executor_id, executor_id, Instant::now()).await;
 
+    test_insert_minimal_session_row(state.db.pool(), branch_id, owner_tenant_id)
+        .await
+        .expect("seed routed branch ownership session");
+
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
     tokio::spawn(async move {
@@ -175,6 +208,24 @@ async fn spawn_server(branch_id: &str, path: &str, executor_id: &str, initial: &
 
     wait_for_health(&base_url).await;
     Harness { base_url, mock }
+}
+
+fn jwt_for_tenant(tenant_id: &str) -> String {
+    let claims = Claims {
+        sub: "branch-file-test-user".to_string(),
+        exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
+        iss: None,
+        aud: None,
+        tenant_id: Some(tenant_id.to_string()),
+        project_id: None,
+        roles: vec!["user".to_string()],
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+    )
+    .expect("encode JWT")
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -263,5 +314,70 @@ async fn branch_file_read_write_routes_to_executor() {
             "read_branch_file".to_string(),
         ],
         "expected ReadBranchFile, WriteBranchFile, ReadBranchFile"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_file_executor_route_rejects_cross_tenant_access_before_dispatch() {
+    let branch_id = "br-tenant-a";
+    let path = "src/secret.rs";
+    let executor_id = "exec-tenant-a";
+    let initial = b"tenant A secret\n";
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+
+    let harness = spawn_server_with_mode(
+        branch_id,
+        path,
+        executor_id,
+        initial,
+        DeploymentMode::MultiTenant,
+        Some(TEST_JWT_SECRET),
+        tenant_a,
+    )
+    .await;
+    let client = Client::new();
+    let file_url = format!(
+        "{}/api/v1/branches/{}/files/{}",
+        harness.base_url, branch_id, path
+    );
+    let attacker_auth = format!("Bearer {}", jwt_for_tenant(tenant_b));
+
+    let attacker_read = client
+        .get(&file_url)
+        .header("Authorization", attacker_auth.clone())
+        .send()
+        .await
+        .expect("send cross-tenant GET");
+    assert_eq!(attacker_read.status(), StatusCode::NOT_FOUND);
+
+    let attacker_write = client
+        .put(&file_url)
+        .header("Authorization", attacker_auth)
+        .body(b"tenant B overwrite\n".to_vec())
+        .send()
+        .await
+        .expect("send cross-tenant PUT");
+    assert_eq!(attacker_write.status(), StatusCode::NOT_FOUND);
+    assert!(
+        harness.mock.calls().await.is_empty(),
+        "cross-tenant branch file access must be denied before executor dispatch"
+    );
+
+    let owner_response = client
+        .get(&file_url)
+        .header(
+            "Authorization",
+            format!("Bearer {}", jwt_for_tenant(tenant_a)),
+        )
+        .send()
+        .await
+        .expect("send owner GET");
+    assert_eq!(owner_response.status(), StatusCode::OK);
+    let body = owner_response.bytes().await.expect("read owner body").to_vec();
+    assert_eq!(body, initial);
+    assert_eq!(
+        harness.mock.calls().await,
+        vec!["read_branch_file".to_string()]
     );
 }

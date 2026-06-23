@@ -79,12 +79,23 @@ RUN set -eux; \
     fi; \
     if ! getent group ah-enroll-admin  >/dev/null; then groupadd ah-enroll-admin; fi; \
     if ! getent group ah-enroll-client >/dev/null; then groupadd ah-enroll-client; fi; \
+    usermod -a -G ah-enroll-admin,ah-enroll-client ah-enroll; \
     if ! getent group agent >/dev/null; then groupadd -g 605 agent; fi; \
     if ! id agent >/dev/null 2>&1; then \
         useradd -u 605 -g 605 -d /home/agent -m -s /bin/bash agent; \
     fi; \
     install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah; \
     install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah/enrollment-daemon
+
+# Let the ah-enrollment-daemon service account run only the internal
+# drop-privs helper as root; that helper immediately switches to the
+# unprivileged agent user before executing codex/claude/etc.
+RUN { \
+        echo 'Defaults:ah-enroll env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
+        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *'; \
+        echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'; \
+    } >/etc/sudoers.d/ah-enroll-agent \
+    && chmod 0440 /etc/sudoers.d/ah-enroll-agent
 
 # Drop in the AH systemd units. We ship our own copies here rather
 # than relying on the .deb's units, so the same image works whether

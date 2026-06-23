@@ -4,8 +4,7 @@
 #
 # SC11 Layer-4 starting-point materialization stage. Runs INSIDE a
 # devcontainer (or VM) that was already built from the Layer-3
-# project image and produces a per-commit / per-dirty-state image
-# snapshot.
+# project image and produces a per-commit image snapshot.
 #
 # Mirrors the substance of `scripts/dev-vm/stage3-starting-point.sh`
 # minus the `vm_ssh`/`vm_scp` wrappers and the macOS-specific
@@ -13,28 +12,152 @@
 #
 # Modes (driven by AH_STARTING_POINT_MODE):
 #   clean (default) — check out HEAD, drop uncommitted changes
-#   dirty           — rsync the host's uncommitted changes from the
-#                     mount point and skip the checkout
+#   dirty           — use an already-applied ah-workspace-delta state.
+#                     This stage never copies a host share over the
+#                     guest workspace; cross-environment dirty state
+#                     must be materialized through the starting-point
+#                     delta path described in Session-Starting-Points.md.
 #
 # Expected env:
-#   AH_PROJECT_ROOT       — defaults to `/workspaces/agent-harbor`.
-#   AH_HOST_SHARE_ROOT    — defaults to `/workspaces`. The bind-mount
-#                            root where the host's worktree surfaces.
+#   AH_PROJECT_BUILD_ROOT — writable guest-local checkout. Defaults to
+#                            `$HOME/agent-harbor`.
+#   AH_PROJECT_ROOT       — deprecated alias for AH_PROJECT_BUILD_ROOT.
 #   AH_STARTING_POINT_MODE — `clean` (default) or `dirty`.
 #   AH_STARTING_POINT_REF  — the commit ref to materialise in clean
 #                            mode. Defaults to `HEAD`.
+#   AH_WORKSPACE_DELTA_APPLIED — must be `1` for dirty mode, set only
+#                                after applying an ah-workspace-delta
+#                                payload inside this environment.
 
 set -euo pipefail
 
-export PATH="/home/vscode/.nix-profile/bin:/home/vscode/.local/bin:$PATH"
-PROJECT_ROOT="${AH_PROJECT_ROOT:-/workspaces/agent-harbor}"
-SHARE_ROOT="${AH_HOST_SHARE_ROOT:-/workspaces}"
+USER_HOME="${HOME:-}"
+if [[ -z "$USER_HOME" ]]; then
+  USER_HOME="$(cd ~ && pwd)"
+fi
+
+export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
+PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
 MODE="${AH_STARTING_POINT_MODE:-clean}"
 TARGET_REF="${AH_STARTING_POINT_REF:-HEAD}"
+BUILD_COMMAND="${AH_STARTING_POINT_BUILD_COMMAND:-cargo check --workspace --all-targets --locked}"
+VERIFY_COMMAND="${AH_STARTING_POINT_VERIFY_COMMAND:-cargo check --workspace --quiet}"
+BUNDLE_MANIFEST="${AH_STARTING_POINT_BUNDLE_MANIFEST:-/tmp/ah-vm-build/git-bundles/manifest.tsv}"
+SUPERPROJECT_BUNDLE="${AH_STARTING_POINT_SUPERPROJECT_BUNDLE:-/tmp/ah-vm-build/git-bundles/superproject.bundle}"
+
+ah_starting_point_reset_submodules_to_gitlinks() {
+  if [[ ! -f .gitmodules ]]; then
+    return 0
+  fi
+
+  echo ">>> clean mode: resetting submodules to superproject gitlinks" >&2
+  git submodule init 2>&1 | tail -10 || true
+
+  local entries
+  entries="$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' || true)"
+  if [[ -z "$entries" ]]; then
+    return 0
+  fi
+
+  local failed=0
+  local entry key path target
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    key="${entry%%[[:space:]]*}"
+    path="${entry#*[[:space:]]}"
+    target="$(git rev-parse "HEAD:$path" 2>/dev/null || true)"
+    if [[ -z "$target" ]]; then
+      echo "WARN: unable to resolve gitlink for submodule '$path'" >&2
+      failed=1
+      continue
+    fi
+
+    if [[ -d "$path/.git" || -f "$path/.git" ]] && git -C "$path" cat-file -e "$target^{commit}" 2>/dev/null; then
+      echo "    $path -> ${target:0:12} (local object)" >&2
+      if ! git -C "$path" checkout --detach --force "$target" 2>&1 | tail -3; then
+        failed=1
+        continue
+      fi
+      if ! git -C "$path" reset --hard 2>&1 | tail -3; then
+        failed=1
+        continue
+      fi
+      git -C "$path" clean -fdx 2>&1 | tail -3 || true
+    else
+      echo "    $path -> ${target:0:12} (submodule update)" >&2
+      if ! git -c protocol.file.allow=always submodule update --init --recursive --force -- "$path" 2>&1 | tail -10; then
+        failed=1
+      fi
+    fi
+  done <<<"$entries"
+
+  return "$failed"
+}
+
+ah_starting_point_run_logged() {
+  local label="$1"
+  shift
+
+  local safe_label
+  safe_label="$(printf '%s' "$label" | tr -c 'A-Za-z0-9_.-' '_')"
+  local log_file="${TMPDIR:-/tmp}/ah-starting-point-${safe_label}.log"
+  rm -f "$log_file"
+
+  if "$@" >"$log_file" 2>&1; then
+    tail -10 "$log_file" >&2 || true
+    return 0
+  fi
+
+  local status=$?
+  echo "FAIL: $label failed with exit code $status" >&2
+  echo "      log: $log_file" >&2
+  tail -40 "$log_file" >&2 || true
+  return "$status"
+}
+
+ah_starting_point_fetch_superproject() {
+  if [[ -r "$SUPERPROJECT_BUNDLE" ]]; then
+    echo ">>> clean mode: fetching target commit from host git bundle" >&2
+    git fetch --no-tags "$SUPERPROJECT_BUNDLE" "$TARGET_REF" 2>&1 | tail -10
+    git reset --hard FETCH_HEAD 2>&1 | tail -3
+    return
+  fi
+
+  echo ">>> clean mode: checking out $TARGET_REF" >&2
+  git fetch --all 2>&1 | tail -3 || true
+  git reset --hard "$TARGET_REF" 2>&1 | tail -3
+}
+
+ah_starting_point_apply_submodule_bundles() {
+  if [[ ! -r "$BUNDLE_MANIFEST" ]]; then
+    return 0
+  fi
+
+  echo ">>> clean mode: fetching submodule gitlinks from host git bundles" >&2
+  local path bundle commit
+  while IFS=$'\t' read -r path bundle commit; do
+    [[ -n "${path:-}" && -n "${bundle:-}" && -n "${commit:-}" ]] || continue
+    if [[ "$path" = /* || "$path" == *".."* || ! -r "$bundle" ]]; then
+      echo "WARN: ignoring invalid submodule bundle entry path='$path' bundle='$bundle'" >&2
+      continue
+    fi
+
+    if [[ -d "$path/.git" || -f "$path/.git" ]]; then
+      git -C "$path" fetch --no-tags "$bundle" "$commit" 2>&1 | tail -5
+    else
+      rm -rf "$path"
+      mkdir -p "$(dirname "$path")"
+      git init "$path" 2>&1 | tail -3
+      git -C "$path" fetch --no-tags "$bundle" "$commit" 2>&1 | tail -5
+    fi
+    git -C "$path" checkout --detach --force "$commit" 2>&1 | tail -3
+    git -C "$path" reset --hard "$commit" 2>&1 | tail -3
+    git -C "$path" clean -fdx 2>&1 | tail -3 || true
+  done <"$BUNDLE_MANIFEST"
+}
 
 echo "==> [SC11 starting-point] mode=$MODE ref=$TARGET_REF" >&2
 echo "    project root: $PROJECT_ROOT" >&2
-echo "    share root:   $SHARE_ROOT" >&2
 
 if [[ ! -d "$PROJECT_ROOT" ]]; then
   echo "FAIL: project root '$PROJECT_ROOT' missing" >&2
@@ -42,31 +165,43 @@ if [[ ! -d "$PROJECT_ROOT" ]]; then
 fi
 cd "$PROJECT_ROOT"
 
+COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
+if [[ ! -r "$COMMON" && -r "$PROJECT_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh" ]]; then
+  COMMON="$PROJECT_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+fi
+if [[ ! -r "$COMMON" ]]; then
+  echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
+  exit 2
+fi
+# shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
+source "$COMMON"
+
 # 1. Update the in-container worktree per the mode.
 case "$MODE" in
 clean)
-  if [[ -d .git ]]; then
-    echo ">>> clean mode: checking out $TARGET_REF" >&2
-    git fetch --all 2>&1 | tail -3 || true
-    git reset --hard "$TARGET_REF" 2>&1 | tail -3
+  if [[ -d .git || -f .git ]]; then
+    ah_starting_point_fetch_superproject
+    ah_starting_point_apply_submodule_bundles
+    ah_starting_point_reset_submodules_to_gitlinks
+    git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
     git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
   else
     echo "WARN: no .git at $PROJECT_ROOT; clean mode is a no-op" >&2
   fi
   ;;
 dirty)
-  echo ">>> dirty mode: rsyncing host worktree" >&2
-  if [[ -d "$SHARE_ROOT" ]]; then
-    rsync -a --delete \
-      --exclude '/target/' \
-      --exclude '/.git/' \
-      --exclude '/node_modules/' \
-      --exclude '/.direnv/' \
-      --exclude '/result' \
-      --exclude '/result-*' \
-      "${SHARE_ROOT}/" "${PROJECT_ROOT}/" 2>&1 | tail -3
-  else
-    echo "WARN: $SHARE_ROOT not mounted; dirty rsync skipped" >&2
+  if [[ "${AH_WORKSPACE_DELTA_APPLIED:-0}" != "1" ]]; then
+    cat >&2 <<'ERR'
+FAIL: dirty VM/container starting points must be materialized with ah-workspace-delta.
+      This stage intentionally refuses to copy a host share into the guest workspace.
+      Apply the delta through the target environment's POST /api/v1/delta/apply
+      endpoint, then run this stage with AH_WORKSPACE_DELTA_APPLIED=1.
+ERR
+    exit 4
+  fi
+  echo ">>> dirty mode: using pre-applied ah-workspace-delta state" >&2
+  if [[ -d .git || -f .git ]]; then
+    git status --short >&2 || true
   fi
   ;;
 *)
@@ -75,28 +210,43 @@ dirty)
   ;;
 esac
 
-# 2. Source the Nix profile.
-# shellcheck disable=SC1091
-source /home/vscode/.nix-profile/etc/profile.d/nix.sh
+# 2. Source whichever Nix profile exists in this VM/container.
+for nix_profile in \
+  "$USER_HOME/.nix-profile/etc/profile.d/nix.sh" \
+  /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh \
+  /etc/profile.d/nix.sh; do
+  if [[ -r "$nix_profile" ]]; then
+    # shellcheck disable=SC1090
+    source "$nix_profile"
+    break
+  fi
+done
 
-# 3. Build workspace. Cheap thanks to the warm Layer-3 cargo cache.
-echo ">>> building workspace (cargo build --workspace --tests)" >&2
-if [[ -f flake.nix ]]; then
-  nix develop --command bash -c \
-    'export CARGO_INCREMENTAL=0; cargo build --workspace --tests --jobs 4' \
-    2>&1 | tail -10 || {
-    echo "WARN: cargo build failed; the starting point will still be tagged" >&2
-  }
+# 3. Warm the workspace with the project-configured starting-point build
+# command. The public starting-point spec deliberately makes this
+# configurable because AH cannot safely infer the right build system or
+# cache/size tradeoff for every project.
+echo ">>> warming workspace ($BUILD_COMMAND)" >&2
+if [[ -f flake.nix && -n "${BUILD_COMMAND//[[:space:]]/}" ]]; then
+  ah_starting_point_run_logged "starting-point build command" \
+    ah_project_run_devshell_command bash -lc \
+    "export CARGO_INCREMENTAL=\"\${AH_STARTING_POINT_CARGO_INCREMENTAL:-0}\"; $BUILD_COMMAND"
+  ah_project_chown_if_needed "$PROJECT_ROOT/target"
+elif [[ -f flake.nix ]]; then
+  echo "    AH_STARTING_POINT_BUILD_COMMAND is empty; skipping build warmup" >&2
 else
-  echo "    no flake.nix at $PROJECT_ROOT; skipping cargo build" >&2
+  echo "    no flake.nix at $PROJECT_ROOT; skipping starting-point build command" >&2
 fi
 
 # 4. Verification.
 echo ">>> [SC11 starting-point] verification" >&2
+if [[ -f flake.nix && -n "${VERIFY_COMMAND//[[:space:]]/}" ]]; then
+  ah_starting_point_run_logged "starting-point verify command" \
+    ah_project_run_devshell_command bash -lc "$VERIFY_COMMAND"
+  echo "    verification: PASS" >&2
+fi
 if [[ -f flake.nix ]]; then
-  nix develop --command cargo check --workspace --quiet >/dev/null 2>&1 &&
-    echo "    cargo check: PASS" ||
-    echo "    cargo check: FAIL (proceeding with snapshot anyway)"
+  ah_project_install_cached_devshell "$PROJECT_ROOT"
 fi
 
 CURRENT_SHA="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"

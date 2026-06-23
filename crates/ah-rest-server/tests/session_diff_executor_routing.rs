@@ -42,7 +42,7 @@ use ah_rest_server::{
 };
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 // =============================================================================
@@ -189,7 +189,13 @@ fn fixture_diff(session_id: &str) -> SessionDiffPayload {
         files_changed: 1,
         lines_added: 1,
         lines_removed: 1,
-        files: Vec::new(),
+        files: vec![json!({
+            "path": "x",
+            "status": "modified",
+            "linesAdded": 1,
+            "linesRemoved": 1,
+            "binary": false,
+        })],
     }
 }
 
@@ -226,6 +232,36 @@ async fn session_diff_routes_to_executor_when_executor_resident() {
         calls,
         vec!["get_session_diff".to_string()],
         "exactly one GetSessionDiff RPC must have been issued"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_files_routes_to_executor_when_executor_resident() {
+    let session_id = "sess-files-routed";
+    let executor_id = "exec-files-routed";
+    let diff = fixture_diff(session_id);
+    let harness = spawn_server(session_id, executor_id, diff).await;
+
+    let client = Client::new();
+    let url = format!("{}/api/v1/sessions/{}/files", harness.base_url, session_id);
+    let response = client.get(&url).send().await.expect("send GET /files");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body: Value = response.json().await.expect("decode json body");
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["baseSnapshot"]["id"], "snap-base");
+    assert_eq!(body["snapshot"]["id"], "snap-head");
+    assert_eq!(body["items"][0]["path"], "x");
+    assert_eq!(body["items"][0]["status"], "modified");
+    assert_eq!(body["items"][0]["linesAdded"], 1);
+    assert_eq!(body["items"][0]["linesRemoved"], 1);
+    assert_eq!(body["items"][0]["sessionId"], session_id);
+
+    let calls = harness.pull_client.calls().await;
+    assert_eq!(
+        calls,
+        vec!["get_session_diff".to_string()],
+        "GET /files should dispatch exactly one GetSessionDiff RPC"
     );
 }
 

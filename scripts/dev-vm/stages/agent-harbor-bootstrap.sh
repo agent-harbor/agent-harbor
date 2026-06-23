@@ -27,34 +27,29 @@ set -euo pipefail
 # to set PATH themselves.
 export PATH="/usr/local/bin:$PATH"
 
-SHARE="/Volumes/My Shared Files/host-ah"
-REPO_DIR="$HOME/agent-harbor"
+SHARE="${AH_PROJECT_SOURCE_ROOT:-/Volumes/My Shared Files/${AH_HOST_SHARE_TAG:-host-ah}}"
+REPO_DIR="${AH_PROJECT_BUILD_ROOT:-$HOME/agent-harbor}"
 
 echo "==> [SC5 bootstrap] starting on $(hostname) as $(id -un)" >&2
 
 # 1. Verify the host share is mounted.
-if [[ ! -d "$SHARE/.git" ]]; then
+if [[ ! -d "$SHARE/.git" && ! -f "$SHARE/.git" ]]; then
   echo "FAIL: host share not mounted at '$SHARE' (no .git directory found)" >&2
   exit 2
 fi
 
-# 2. Clone (or fast-forward) the repo from the host share.
-if [[ ! -d "$REPO_DIR/.git" ]]; then
-  echo ">>> cloning agent-harbor from host share -> $REPO_DIR" >&2
-  rm -rf "$REPO_DIR"
-  git clone "$SHARE" "$REPO_DIR"
-else
-  echo ">>> repo already present; fetching + hard-resetting to host HEAD" >&2
-  git -C "$REPO_DIR" fetch "$SHARE"
-  git -C "$REPO_DIR" reset --hard FETCH_HEAD
+COMMON="$SHARE/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+if [[ ! -r "$COMMON" ]]; then
+  echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
+  exit 2
 fi
+# shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
+source "$COMMON"
 
-# 3. Initialize submodules with file:// protocol allowed. The `platform`
-# submodule is private on github.com so rewrite its URL to the share.
-echo ">>> initializing submodules (platform via share)" >&2
-git -C "$REPO_DIR" config submodule.platform.url "$SHARE/platform"
-git -C "$REPO_DIR" -c protocol.file.allow=always \
-  submodule update --init --recursive 2>&1 | tail -5 || true
+# 2-3. Clone/refresh the repo and initialize the private `platform`
+# submodule from the read-only source share. Hypervisor-specific mount
+# discovery stays above; project setup lives in the shared component.
+ah_project_checkout_from_source "$SHARE" "$REPO_DIR" 1
 
 # 4. Sanity-check that `ah --version` runs (base image MUST ship it).
 if ! command -v ah >/dev/null 2>&1; then

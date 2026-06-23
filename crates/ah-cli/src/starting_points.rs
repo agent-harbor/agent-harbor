@@ -30,7 +30,9 @@ use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointKind, StorageStats,
 };
 use ah_fs_snapshots_traits::PreparedWorkspace;
-use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_local_db::{
+    CreateStartingPointParams, Database, StartingPointRecord, StartingPointStore, TenantContext,
+};
 use ah_starting_point::StartingPointProvider;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -399,7 +401,9 @@ impl CreateArgs {
     pub async fn run(&self) -> Result<()> {
         let git_provider = ah_fs_snapshots::GitProvider::default();
         let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
-        self.run_with_provider(&provider).await
+        let created = self.run_with_provider(&provider).await?;
+        persist_created_starting_points(&created).await?;
+        Ok(())
     }
 
     /// Execute the create command against the given provider.
@@ -407,7 +411,10 @@ impl CreateArgs {
     /// This method is the main entry point for testing: callers can pass a
     /// provider backed by a temp-dir-configured `GitProvider` instead of
     /// requiring the default on-disk layout.
-    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+    pub async fn run_with_provider(
+        &self,
+        provider: &dyn StartingPointProvider,
+    ) -> Result<Vec<StartingPoint>> {
         let repo_path = std::fs::canonicalize(&self.repo)
             .with_context(|| format!("Failed to resolve repository path: {}", self.repo))?;
         let repo_str = repo_path.to_str().context("Repository path is not valid UTF-8")?;
@@ -425,6 +432,8 @@ impl CreateArgs {
             eprintln!("Label: {label}");
         }
 
+        let mut created = Vec::new();
+
         // Step 1: Always create a clean clone.
         if self.rebuild {
             eprintln!("Rebuilding: starting from a fresh clean clone...");
@@ -435,6 +444,7 @@ impl CreateArgs {
             .await
             .context("Failed to create clean clone")?;
         eprintln!("Clean clone created: {}", clone_sp.id);
+        created.push(clone_sp.clone());
 
         // Step 2: Unless --clone-only, also create a clean build.
         let result_sp = if self.clone_only {
@@ -452,6 +462,7 @@ impl CreateArgs {
                 .await
                 .context("Failed to create clean build")?;
             eprintln!("Clean build created: {}", build_sp.id);
+            created.push(build_sp.clone());
             build_sp
         };
 
@@ -467,7 +478,7 @@ impl CreateArgs {
             print!("{}", format_create_text(&result_sp));
         }
 
-        Ok(())
+        Ok(created)
     }
 }
 
@@ -483,7 +494,9 @@ impl CaptureArgs {
     pub async fn run(&self) -> Result<()> {
         let git_provider = ah_fs_snapshots::GitProvider::default();
         let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
-        self.run_with_provider(&provider).await
+        let created = self.run_with_provider(&provider).await?;
+        persist_created_starting_points(std::slice::from_ref(&created)).await?;
+        Ok(())
     }
 
     /// Execute the capture command against the given provider.
@@ -498,7 +511,10 @@ impl CaptureArgs {
     /// 3. Construct an in-place [`PreparedWorkspace`] wrapping the path.
     /// 4. Call `provider.capture_dirty(&workspace)` to snapshot the current state.
     /// 5. Output the resulting starting point metadata.
-    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+    pub async fn run_with_provider(
+        &self,
+        provider: &dyn StartingPointProvider,
+    ) -> Result<StartingPoint> {
         // Step 1: Resolve the workspace path.
         let repo_path = match &self.repo {
             Some(p) => std::fs::canonicalize(p)
@@ -556,7 +572,7 @@ impl CaptureArgs {
             print!("{}", format_create_text(&sp));
         }
 
-        Ok(())
+        Ok(sp)
     }
 }
 
@@ -598,6 +614,45 @@ impl StatusArgs {
         }
 
         Ok(())
+    }
+}
+
+async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()> {
+    if created.is_empty() {
+        return Ok(());
+    }
+
+    let db = Database::open_default().await.context("Failed to open database")?;
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+
+    for sp in created {
+        let params = CreateStartingPointParams {
+            id: Some(sp.id.as_str().to_string()),
+            kind: starting_point_kind_string(sp.kind).to_string(),
+            repo_url: sp.repo_url.clone(),
+            base_commit: sp.base_commit.clone(),
+            working_copy_patch: sp.working_copy_patch.clone(),
+            storage_json: serde_json::to_string(&sp.storage)
+                .context("Failed to serialize starting-point storage metadata")?,
+            disk_usage_bytes: i64::try_from(sp.disk_usage_bytes).unwrap_or(i64::MAX),
+            creation_duration_ms: i64::try_from(sp.creation_duration.as_millis())
+                .unwrap_or(i64::MAX),
+        };
+        store
+            .insert(&params)
+            .await
+            .with_context(|| format!("Failed to persist starting point '{}'", sp.id))?;
+    }
+
+    Ok(())
+}
+
+fn starting_point_kind_string(kind: StartingPointKind) -> &'static str {
+    match kind {
+        StartingPointKind::CleanClone => "clean-clone",
+        StartingPointKind::CleanBuild => "clean-build",
+        StartingPointKind::Dirty => "dirty",
     }
 }
 

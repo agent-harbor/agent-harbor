@@ -12,7 +12,8 @@
 //!
 //! # Pipeline
 //!
-//! For each `launch()` call the launcher:
+//! For each `launch()` call the launcher ensures one long-lived
+//! container exists for the requested project image:
 //!
 //! 1. Builds the BI1 [`BootstrapPayload`] using the JWT the handler
 //!    minted against the live token issuer (identical to
@@ -23,14 +24,15 @@
 //!    [`crate::server::bootstrap_from_carrier`] reads this env var
 //!    BEFORE the canonical §4 paths and proceeds identically to the
 //!    in-VM path.
-//! 3. Starts a fresh container from `spec.vm_name` (interpreted as
-//!    an OCI image reference; the field is reused verbatim to keep
-//!    the `VmLaunchSpec` shape stable across substrates) with
-//!    `--network host` so the in-container enrollment-daemon can
-//!    dial the host's fleet QUIC port without per-port forwarding.
-//!    The container is started in the background; the handler's
-//!    presence-poll loop waits for the enrollment-daemon to dial
-//!    back over QUIC.
+//! 3. Reuses the already-running container for `spec.vm_name` when
+//!    present. Otherwise removes any stale stopped container with the
+//!    stable name and starts the project image (interpreted as an OCI
+//!    image reference; the field is reused verbatim to keep the
+//!    `VmLaunchSpec` shape stable across substrates) with `--network
+//!    host` so the in-container enrollment-daemon can dial the host's
+//!    fleet QUIC port without per-port forwarding. The container is
+//!    started in the background; the handler's presence-poll loop
+//!    waits for the enrollment-daemon to dial back over QUIC.
 //!
 //! # Image selection
 //!
@@ -47,7 +49,6 @@
 //! - When `docker run` fails, the captured stderr is returned to the
 //!   handler in the error string.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use ah_cloud_bootstrap::{
@@ -56,7 +57,6 @@ use ah_cloud_bootstrap::{
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use async_trait::async_trait;
 use base64::Engine as _;
-use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 /// Production launcher backed by the host's Docker / Podman runtime.
@@ -66,8 +66,9 @@ use tracing::{debug, info, warn};
 /// `launch()` calls reuse the resolved binary.
 pub struct DevcontainerSessionLauncher {
     runtime_bin: String,
-    launched_containers: Mutex<HashMap<String, String>>,
 }
+
+const ENROLLMENT_STATE_DIR: &str = "/var/lib/ah/enrollment-daemon";
 
 impl DevcontainerSessionLauncher {
     /// Probe the host for `docker`, then `podman`. Returns `None` when
@@ -77,13 +78,11 @@ impl DevcontainerSessionLauncher {
         if which::which("docker").is_ok() {
             return Some(Arc::new(Self {
                 runtime_bin: "docker".to_string(),
-                launched_containers: Mutex::new(HashMap::new()),
             }));
         }
         if which::which("podman").is_ok() {
             return Some(Arc::new(Self {
                 runtime_bin: "podman".to_string(),
-                launched_containers: Mutex::new(HashMap::new()),
             }));
         }
         None
@@ -95,7 +94,6 @@ impl DevcontainerSessionLauncher {
     pub fn with_runtime(runtime_bin: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             runtime_bin: runtime_bin.into(),
-            launched_containers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -152,7 +150,7 @@ impl DevcontainerSessionLauncher {
     pub fn build_run_argv(&self, spec: &VmLaunchSpec, env_b64: &str) -> Vec<String> {
         let image = std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE")
             .unwrap_or_else(|_| spec.vm_name.clone());
-        let container_name = container_name_for_spec(spec);
+        let container_name = container_name_for_vm_name(&spec.vm_name);
 
         // `--network host` lets the in-container enrollment-daemon
         // dial the host's fleet QUIC port without per-port forwarding
@@ -163,6 +161,11 @@ impl DevcontainerSessionLauncher {
         // the env var verbatim.
         let network =
             std::env::var("AH_DEVCONTAINER_NETWORK").unwrap_or_else(|_| "host".to_string());
+        let seccomp = std::env::var("AH_DEVCONTAINER_SECCOMP")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unconfined".to_string());
 
         let mut argv: Vec<String> = vec![
             "run".to_string(),
@@ -171,9 +174,34 @@ impl DevcontainerSessionLauncher {
             container_name,
             "--network".to_string(),
             network,
+        ];
+
+        // Codex's command sandbox uses bubblewrap, which creates a user
+        // namespace inside the container. Docker's default seccomp allowlist
+        // blocks the namespace syscalls bubblewrap needs; see
+        // https://docs.docker.com/engine/security/seccomp/ . Keep the
+        // container otherwise unprivileged: no SYS_ADMIN or privileged mode is
+        // required. Set AH_DEVCONTAINER_SECCOMP=default to opt back into the
+        // runtime default profile when nested sandboxing is not needed.
+        if seccomp != "default" {
+            argv.push("--security-opt".to_string());
+            argv.push(format!("seccomp={seccomp}"));
+        }
+
+        argv.extend([
+            "--user".to_string(),
+            "root".to_string(),
             "--env".to_string(),
             format!("AH_BOOTSTRAP_PAYLOAD_BASE64={env_b64}"),
-        ];
+            "--env".to_string(),
+            "HOME=/var/lib/ah/bootstrap".to_string(),
+            "--env".to_string(),
+            "XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share".to_string(),
+            "--env".to_string(),
+            "XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state".to_string(),
+            "--env".to_string(),
+            "XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache".to_string(),
+        ]);
 
         // Recipe-authoring projects may want to inject extra env vars
         // via `AH_DEVCONTAINER_EXTRA_ENV` (semicolon-separated
@@ -186,52 +214,78 @@ impl DevcontainerSessionLauncher {
         }
 
         argv.push(image);
+        argv.extend(enrollment_agent_command());
         argv
     }
 
-    async fn remember_launched_container(&self, spec: &VmLaunchSpec) {
-        self.launched_containers
-            .lock()
+    async fn container_is_running(&self, container_name: &str) -> Result<bool, String> {
+        let output = tokio::process::Command::new(&self.runtime_bin)
+            .args(["inspect", "--format", "{{.State.Running}}", container_name])
+            .output()
             .await
-            .insert(spec.bootstrap_jti.clone(), container_name_for_spec(spec));
+            .map_err(|e| format!("spawn {} inspect: {e}", self.runtime_bin))?;
+        if !output.status.success() {
+            return Ok(false);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
     }
 
-    async fn take_launched_container(&self, spec: &VmLaunchSpec) -> String {
-        self.launched_containers
-            .lock()
-            .await
-            .remove(&spec.bootstrap_jti)
-            .unwrap_or_else(|| container_name_for_spec(spec))
-    }
-
-    async fn remove_container(
-        &self,
-        spec: &VmLaunchSpec,
-        container_name: &str,
-    ) -> Result<(), String> {
+    async fn remove_stale_container(&self, container_name: &str) {
         let output = tokio::process::Command::new(&self.runtime_bin)
             .args(["rm", "-f", container_name])
             .output()
-            .await
-            .map_err(|e| format!("spawn {} rm -f {container_name}: {e}", self.runtime_bin))?;
-
-        if output.status.success() {
-            return Ok(());
+            .await;
+        match output {
+            Ok(output) if output.status.success() => {
+                debug!(
+                    container = %container_name,
+                    runtime = %self.runtime_bin,
+                    "SC10: removed stale devcontainer before launch"
+                );
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                debug!(
+                    container = %container_name,
+                    runtime = %self.runtime_bin,
+                    status = ?output.status,
+                    stderr = %stderr.trim(),
+                    "SC10: stale devcontainer removal was unnecessary or failed benignly"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    container = %container_name,
+                    runtime = %self.runtime_bin,
+                    error = %err,
+                    "SC10: failed to spawn stale devcontainer removal"
+                );
+            }
         }
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = format!(
-            "{} rm -f '{}' for devcontainer session '{}' failed: {} (stdout: {}; stderr: {})",
-            self.runtime_bin,
-            container_name,
-            spec.vm_name,
-            output.status,
-            stdout.trim(),
-            stderr.trim()
-        );
-        Err(detail)
     }
+}
+
+fn enrollment_agent_command() -> Vec<String> {
+    vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        format!(
+            "export PATH=\"/usr/local/bin:$PATH\"; \
+             exec sudo -n -u ah-enroll -- env \
+             HOME=\"{ENROLLMENT_STATE_DIR}\" \
+             XDG_DATA_HOME=\"{ENROLLMENT_STATE_DIR}/.local/share\" \
+             XDG_STATE_HOME=\"{ENROLLMENT_STATE_DIR}/.local/state\" \
+             XDG_CACHE_HOME=\"{ENROLLMENT_STATE_DIR}/.cache\" \
+             PATH=\"$PATH\" \
+             SSL_CERT_FILE=\"${{SSL_CERT_FILE:-}}\" \
+             NIX_SSL_CERT_FILE=\"${{NIX_SSL_CERT_FILE:-}}\" \
+             NIX_CONFIG=\"${{NIX_CONFIG:-}}\" \
+             AH_NIX_DEVSHELL=\"${{AH_NIX_DEVSHELL:-}}\" \
+             AH_AGENT_NIX_DEVELOP=\"${{AH_AGENT_NIX_DEVELOP:-}}\" \
+             AGENTFS_INTERPOSE_SOCKET=\"${{AGENTFS_INTERPOSE_SOCKET:-}}\" \
+             ah server enrollment-agent --state-dir {ENROLLMENT_STATE_DIR}"
+        ),
+    ]
 }
 
 #[async_trait]
@@ -252,9 +306,22 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
         let payload = Self::build_bootstrap_payload(spec);
         let env_b64 = Self::encode_payload_env_value(&payload);
         let argv = self.build_run_argv(spec, &env_b64);
+        let container_name = container_name_for_vm_name(&spec.vm_name);
+
+        if self.container_is_running(&container_name).await? {
+            info!(
+                vm_id = %spec.vm_name,
+                container = %container_name,
+                runtime = %self.runtime_bin,
+                "SC10: reusing running devcontainer executor"
+            );
+            return Ok(());
+        }
+        self.remove_stale_container(&container_name).await;
 
         info!(
             vm_id = %spec.vm_name,
+            container = %container_name,
             runtime = %self.runtime_bin,
             "SC10: launching devcontainer session"
         );
@@ -272,15 +339,6 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let container_name = container_name_for_spec(spec);
-            if let Err(err) = self.remove_container(spec, &container_name).await {
-                debug!(
-                    vm_id = %spec.vm_name,
-                    container = %container_name,
-                    error = %err,
-                    "SC10: best-effort cleanup after failed devcontainer run did not complete"
-                );
-            }
             warn!(
                 vm_id = %spec.vm_name,
                 status = ?output.status,
@@ -295,19 +353,7 @@ impl VmSessionLauncher for DevcontainerSessionLauncher {
                 stderr.trim()
             ));
         }
-        self.remember_launched_container(spec).await;
         Ok(())
-    }
-
-    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        let container_name = self.take_launched_container(spec).await;
-        info!(
-            vm_id = %spec.vm_name,
-            container = %container_name,
-            runtime = %self.runtime_bin,
-            "SC10: tearing down devcontainer session"
-        );
-        self.remove_container(spec, &container_name).await
     }
 }
 
@@ -417,8 +463,8 @@ impl VmSessionLauncher for RoutingVmSessionLauncher {
 /// SC10: container names must match `[a-zA-Z0-9][a-zA-Z0-9_.-]*` for
 /// both Docker and Podman. We sanitize the (potentially OCI-shaped)
 /// `vm_name` value by replacing every disallowed character with `-`
-/// and clamping the length so the final
-/// `ah-dc-<sanitized>-<jti-prefix>` fits within the 253-char limit.
+/// and clamping the length so the final `ah-dc-<sanitized>` fits
+/// within the 253-char limit.
 fn sanitize_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -443,9 +489,8 @@ fn sanitize_name(s: &str) -> String {
     out
 }
 
-fn container_name_for_spec(spec: &VmLaunchSpec) -> String {
-    let jti_prefix: String = spec.bootstrap_jti.chars().take(8).collect();
-    format!("ah-dc-{}-{}", sanitize_name(&spec.vm_name), jti_prefix)
+fn container_name_for_vm_name(vm_name: &str) -> String {
+    format!("ah-dc-{}", sanitize_name(vm_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -456,12 +501,6 @@ fn container_name_for_spec(spec: &VmLaunchSpec) -> String {
 mod tests {
     use super::*;
     use ah_cloud_bootstrap::SCHEMA_VERSION;
-    #[cfg(unix)]
-    use std::fs;
-    #[cfg(unix)]
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     fn sample_spec() -> VmLaunchSpec {
         VmLaunchSpec {
@@ -540,12 +579,82 @@ mod tests {
         assert!(argv.contains(&"run".to_string()));
         assert!(argv.contains(&"--detach".to_string()));
         assert!(argv.contains(&"--name".to_string()));
+        let name_pos = argv
+            .iter()
+            .position(|arg| arg == "--name")
+            .expect("name flag should be present");
+        assert_eq!(
+            argv.get(name_pos + 1).map(String::as_str),
+            Some("ah-dc-ah-linux-debian-12-test-latest"),
+            "devcontainer executor name must be stable across launches for the same image"
+        );
         assert!(
             argv.iter().any(|a| a == "AH_BOOTSTRAP_PAYLOAD_BASE64=BASE64_BLOB"),
             "missing env arg in {argv:?}"
         );
-        // The image is the last argument.
-        assert_eq!(argv.last().unwrap(), &spec.vm_name);
+        assert!(
+            argv.iter().any(|a| a == "HOME=/var/lib/ah/bootstrap"),
+            "carrier bootstrap must not inherit /home/agent while running as root: {argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share"),
+            "root bootstrap logs/data must stay out of the agent home: {argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|pair| pair == ["--user", "root"]),
+            "session launcher must run the entrypoint as root so carrier bootstrap can chown /var/lib/ah: {argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|pair| pair == ["--security-opt", "seccomp=unconfined"]),
+            "devcontainer launcher must allow nested bubblewrap/user-namespace sandboxing without privileged mode: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "--privileged"),
+            "devcontainer launcher should not use broad privileged mode for nested sandboxing: {argv:?}"
+        );
+        let image_pos = argv
+            .iter()
+            .position(|arg| arg == &spec.vm_name)
+            .expect("image arg should be present");
+        assert_eq!(
+            &argv[image_pos + 1..image_pos + 3],
+            ["/bin/sh", "-lc"],
+            "launcher should override the interactive image CMD with the enrollment daemon command"
+        );
+        assert!(
+            argv[image_pos + 3].contains("sudo -n -u ah-enroll"),
+            "daemon command should drop privileges after bootstrap: {argv:?}"
+        );
+        assert!(
+            argv[image_pos + 3].contains("HOME=\"/var/lib/ah/enrollment-daemon\""),
+            "enrollment daemon must not inherit /home/agent while privileged: {argv:?}"
+        );
+        assert!(
+            argv[image_pos + 3]
+                .contains("XDG_DATA_HOME=\"/var/lib/ah/enrollment-daemon/.local/share\""),
+            "enrollment daemon logging/data dirs must stay out of the agent home: {argv:?}"
+        );
+        assert!(
+            argv[image_pos + 3]
+                .contains("XDG_STATE_HOME=\"/var/lib/ah/enrollment-daemon/.local/state\""),
+            "enrollment daemon state dirs must stay out of the agent home: {argv:?}"
+        );
+        assert!(
+            !argv[image_pos + 3].contains("HOME=\"/home/agent\""),
+            "privileged enrollment startup must reserve /home/agent for the final agent process: {argv:?}"
+        );
+        assert!(
+            argv[image_pos + 3].contains("AH_NIX_DEVSHELL=\"${AH_NIX_DEVSHELL:-}\""),
+            "daemon command should preserve the project devshell selector for in-VM agent launches: {argv:?}"
+        );
+        assert!(
+            argv[image_pos + 3].contains("AH_AGENT_NIX_DEVELOP=\"${AH_AGENT_NIX_DEVELOP:-}\""),
+            "daemon command should preserve the nix-develop mode for in-VM agent launches: {argv:?}"
+        );
+        assert!(
+            argv[image_pos + 3].contains("--state-dir /var/lib/ah/enrollment-daemon"),
+            "daemon command should use the spec state dir: {argv:?}"
+        );
     }
 
     /// SC10: container-name sanitization replaces disallowed chars
@@ -560,72 +669,5 @@ mod tests {
         );
         assert_eq!(sanitize_name("---weird"), "weird");
         assert_eq!(sanitize_name(""), "sandbox");
-    }
-
-    /// Regression: the unified REST handler calls `teardown()` after an
-    /// enrollment timeout. A devcontainer launch creates an actual
-    /// Docker/Podman container whose name is derived from the image and
-    /// bootstrap JTI, so teardown must remove that container rather than
-    /// trying to remove the image ref carried in `spec.vm_name`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn teardown_removes_container_created_for_bootstrap_jti() {
-        let log_path = std::env::temp_dir().join(format!(
-            "ah-test-devcontainer-teardown-{}.log",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&log_path);
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let runtime_path = temp.path().join("fake-docker");
-        let mut script = fs::File::create(&runtime_path).expect("create fake runtime");
-        writeln!(
-            script,
-            r#"#!/bin/sh
-LOG='{}'
-printf '%s\n' "$*" >> "$LOG"
-case "$1" in
-  run)
-    printf 'fake-container-id\n'
-    exit 0
-    ;;
-  rm)
-    exit 0
-    ;;
-  *)
-    printf 'unexpected command: %s\n' "$*" >&2
-    exit 64
-    ;;
-esac
-"#,
-            log_path.display()
-        )
-        .expect("write fake runtime");
-        drop(script);
-        let mut perms = fs::metadata(&runtime_path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&runtime_path, perms).expect("chmod fake runtime");
-
-        let launcher =
-            DevcontainerSessionLauncher::with_runtime(runtime_path.display().to_string());
-        let spec = sample_spec();
-        let expected_container = container_name_for_spec(&spec);
-
-        launcher.launch(&spec).await.expect("launch");
-        launcher.teardown(&spec).await.expect("teardown");
-
-        let log = fs::read_to_string(&log_path).expect("read test log");
-        assert!(
-            log.contains(&format!("--name {expected_container}")),
-            "run command should use deterministic session container name; log:\n{log}"
-        );
-        assert!(
-            log.lines().any(|line| line == format!("rm -f {expected_container}")),
-            "teardown must remove the session container by name; log:\n{log}"
-        );
-        assert!(
-            !log.lines().any(|line| line == format!("rm -f {}", spec.vm_name)),
-            "teardown must not try to remove the image ref as a container; log:\n{log}"
-        );
     }
 }

@@ -73,8 +73,8 @@
         cat >$out/etc/group <<'GROUP'
         root:x:0:
         ah-enroll:x:602:
-        ah-enroll-admin:x:603:
-        ah-enroll-client:x:604:agent
+        ah-enroll-admin:x:603:ah-enroll
+        ah-enroll-client:x:604:ah-enroll,agent
         agent:x:605:
         nixbld:x:30000:nixbld1,nixbld2,nixbld3,nixbld4,nixbld5,nixbld6,nixbld7,nixbld8,nixbld9,nixbld10
         GROUP
@@ -96,6 +96,12 @@
         agent ALL=(root) NOPASSWD: ALL
         SUDOERS_AGENT
         chmod 0440 $out/etc/sudoers.d/agent
+        cat >$out/etc/sudoers.d/ah-enroll-agent <<'SUDOERS_AH_ENROLL_AGENT'
+        Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+        ah-enroll ALL=(root) NOPASSWD: SETENV: /bin/ah server drop-privs-exec *
+        ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *
+        SUDOERS_AH_ENROLL_AGENT
+        chmod 0440 $out/etc/sudoers.d/ah-enroll-agent
         cat >$out/etc/pam.d/sudo <<'PAM'
         auth required ${pkgs.pam}/lib/security/pam_permit.so
         account required ${pkgs.pam}/lib/security/pam_permit.so
@@ -221,7 +227,7 @@
               "-l"
             ];
             Env = [
-              "PATH=/bin:/usr/bin:/usr/local/bin"
+              "PATH=/usr/local/bin:/bin:/usr/bin"
               "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               "NIX_SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               "NIX_CONFIG=experimental-features = nix-command flakes"
@@ -234,7 +240,7 @@
               "org.opencontainers.image.title" = "agent-harbor-nixos-devcontainer-base";
               "org.opencontainers.image.description" =
                 "SC28 Family A — NixOS-based devcontainer Layer-2 base; ships pkgs.ah, ah-enroll/agent users, tini-wrapped ah-container-entrypoint.";
-              "org.opencontainers.image.source" = "https://github.com/blocksense-network/agent-harbor";
+              "org.opencontainers.image.source" = "https://github.com/agent-harbor/agent-harbor";
             };
           };
 

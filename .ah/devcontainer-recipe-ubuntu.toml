@@ -38,18 +38,29 @@ cache_key_inputs = [
   "yarn.lock",
   "package.json",
   "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",
+  "scripts/dev-vm/stages/agent-harbor-project-common.sh",
 ]
 
 [stage.env]
-AH_PROJECT_ROOT = "/mnt/workspaces"
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
 # Ubuntu flavor has no Nix; the bootstrap script honours this and
 # skips the `nix develop` warmup step.
 AH_BASE_FLAVOR = "ubuntu"
+AH_STARTING_POINT_BUILD_COMMAND = "cargo check --workspace --all-targets --locked"
 
 [[stage.share]]
 host = "."
 tag = "workspaces"
 mode = "ro"
+
+[[stage.host_file]]
+source = "target/debug/ah"
+dest = "/tmp/ah-vm-build/host-ah"
+mode = "0755"
+strip = true
+optional = true
 
 [output]
 tags = ["latest"]

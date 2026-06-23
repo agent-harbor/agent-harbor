@@ -7,6 +7,7 @@ import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/rou
 import { Show } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
+import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import { apiClient } from '~/lib/api.js';
 
 // Simple logger that respects quiet mode for testing
@@ -64,7 +65,7 @@ export default function Dashboard() {
         name="description"
         content="Create and manage AI agent coding sessions with real-time monitoring"
       />
-      <Show when={sessionsData() && draftsData()}>
+      <Show when={sessionsData() && draftsData()} fallback={<DashboardLoading />}>
         <TaskFeed
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}

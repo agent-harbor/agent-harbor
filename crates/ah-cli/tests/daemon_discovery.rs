@@ -237,6 +237,7 @@ async fn stale_pid_replaces_file_and_spawns() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        fleet: None,
         acp_sock: None,
         task_manager_sock: None,
     };
@@ -294,6 +295,7 @@ async fn stale_socket_respawns_with_fresh_state() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        fleet: None,
         acp_sock: None,
         task_manager_sock: None,
     };
@@ -350,6 +352,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        fleet: None,
         acp_sock: None,
         task_manager_sock: None,
     };

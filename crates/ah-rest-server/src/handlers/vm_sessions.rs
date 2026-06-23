@@ -27,19 +27,29 @@
 //! either enrolls (`"ready"`), the wait times out (`"timeout"`), or
 //! the launcher reports a boot error (`"error"`).
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use ah_local_db::TenantContext;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{TaskLaunchParamsRecord, TenantContext};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::enrollment::tokens::BootstrapTokenScope;
 use crate::executor_presence::ExecutorPresence;
+use crate::models::InternalSession;
 use crate::state::AppState;
 use crate::vm_session_launcher::VmLaunchSpec;
 
-use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
+use ah_executor_control_proto::{
+    AgentCredentialEnv, AgentCredentialFile, AgentOutputFile, PullRpcRequest, PullRpcResponse,
+};
+use ah_rest_api_contract::{
+    RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
+    SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
+};
 
 /// How long the handler waits for the in-VM daemon to register in
 /// [`crate::executor_presence::ExecutorPresenceRegistry`] before
@@ -51,8 +61,20 @@ const DEFAULT_ENROLLMENT_TIMEOUT_MS: u64 = 60_000;
 /// How often the await-enrollment loop polls the presence registry.
 const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Default tenant id stamped onto a minted bootstrap token when the
+/// request body doesn't pin one.
+///
+/// Keep this aligned with [`ah_local_db::DEFAULT_TENANT_ID`] and the
+/// dev fleet inventory's default tenant. Older code used the string
+/// `"ah-local"`, which let JWT redemption succeed but caused the
+/// fleet Hello/Authz context to miss the server's tenant scope, so VM
+/// and devcontainer sessions timed out waiting for presence.
+const DEFAULT_TENANT_ID: &str = ah_local_db::DEFAULT_TENANT_ID;
+
 /// Default project id stamped onto a minted bootstrap token.
 const DEFAULT_PROJECT_ID: &str = "ah-local-default";
+
+const OWNER_REST_BASE_URL_LABEL: &str = "ah.owner_rest_base_url";
 
 // =============================================================================
 // Wire shapes
@@ -86,6 +108,11 @@ pub struct VmSessionLaunchRequest {
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Snapshot provider requested for the executor-side workspace. `auto`
+    /// lets the executor choose its best in-guest provider, which currently
+    /// means trying AgentFS and falling back when the daemon is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_snapshots: Option<String>,
     /// Base URL the in-VM daemon will dial back to for REST JWT
     /// redemption (`POST /api/v1/executors/enroll`). Typically the
     /// same daemon's public REST address.
@@ -103,9 +130,8 @@ pub struct VmSessionLaunchRequest {
     /// (dev only).
     #[serde(default)]
     pub server_ca_pin_sha256: String,
-    /// Legacy tenant hint from older local launchers. The server ignores
-    /// this field and derives tenant scope from the authenticated
-    /// request context.
+    /// Tenant id stamped into the JWT scope. Falls back to the default
+    /// tenant (`00000000-0000-0000-0000-000000000000`) when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
     /// Project id stamped into the JWT scope. Falls back to
@@ -116,6 +142,18 @@ pub struct VmSessionLaunchRequest {
     /// Tests use this to shorten the 60 s default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_timeout_ms: Option<u64>,
+    /// Scoped credential files to install under the executor-side agent
+    /// HOME before dispatch. These are not recorded into session metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_files: Vec<AgentCredentialFile>,
+    /// Scoped credential env vars to expose only to the executor-side
+    /// agent process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_env: Vec<AgentCredentialEnv>,
+    /// Relative files to collect from the executor-side cwd after the
+    /// agent exits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<String>,
 }
 
 /// Successful response shape.
@@ -152,6 +190,9 @@ pub struct VmSessionLaunchResponse {
     /// SC7: agent stderr captured by the in-VM dispatcher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
+    /// SC33: requested executor-side files returned by the in-VM dispatcher.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<AgentOutputFile>,
 }
 
 /// Error body for 4xx / 5xx responses. Matches the existing
@@ -204,42 +245,6 @@ pub async fn launch(
         );
     }
 
-    // Durable-Execution-State-and-HA M8 (§4 admission control + degraded-mode
-    // matrix). A NEW session launch is cost-bearing work: when the
-    // DB-saturation signal has crossed the shed threshold — i.e. BEFORE the
-    // primary's connection budget is exhausted — we SHED the launch instead of
-    // half-creating it under saturation. Safety/control ops (stop/terminate,
-    // auth, membership, reconcile) run through their own reserved capacity and
-    // are never gated here. When no gate is installed (single-node local mode /
-    // tests) every launch is admitted.
-    if let Some(gate) = state.admission.as_ref() {
-        if !gate.admit(ah_local_db::OperationClass::NewWork).is_admitted() {
-            let sat = gate.saturation();
-            warn!(
-                vm_id = %req.vm_name,
-                occupancy = sat.occupancy,
-                in_use = sat.in_use,
-                max = sat.max,
-                "M8: shedding NEW session launch — DB saturation crossed the shed \
-                 threshold before connection-budget exhaustion (stop/terminate + \
-                 auth/membership + reconcile keep their reserved capacity)"
-            );
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(VmSessionErrorBody {
-                    error: "admission_shed".to_string(),
-                    detail: format!(
-                        "control plane is shedding new launches under database saturation \
-                         (occupancy {:.0}% of the request budget); retry shortly — \
-                         existing sessions and stop/terminate stay available",
-                        sat.occupancy * 100.0
-                    ),
-                }),
-            )
-                .into_response();
-        }
-    }
-
     let Some(service) = state.enrollment_service.clone() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -249,7 +254,28 @@ pub async fn launch(
     };
 
     // (1) Mint the per-VM bootstrap JWT against the live token issuer.
-    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    //
+    // In multi-tenant mode this token is a delegated capability: the remote
+    // daemon redeems it and inherits the stamped tenant scope. Bind that scope
+    // to the authenticated REST tenant instead of trusting request JSON.
+    let tenant_id = if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        let authenticated_tenant = tenant_ctx.tenant_id().as_str().to_string();
+        if let Some(requested_tenant) = req.tenant_id.as_deref().map(str::trim) {
+            if !requested_tenant.is_empty() && requested_tenant != authenticated_tenant {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "tenant_mismatch",
+                    "vm-sessions/launch tenant_id must match the authenticated tenant",
+                );
+            }
+        }
+        authenticated_tenant
+    } else {
+        req.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+    };
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
         vm_id: req.vm_name.clone(),
@@ -269,6 +295,17 @@ pub async fn launch(
             );
         }
     };
+    let session_id = launch_session_id(&req.vm_name, &minted.jti);
+    record_vm_session_state(
+        &state,
+        &req,
+        &session_id,
+        &tenant_id,
+        project_id.as_deref(),
+        SessionStatus::Provisioning,
+        &[],
+    )
+    .await;
 
     // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
     //     stages the share + boots the VM).
@@ -285,6 +322,16 @@ pub async fn launch(
     };
     if let Err(detail) = state.vm_session_launcher.launch(&spec).await {
         warn!(error = %detail, vm_id = %req.vm_name, "VmSessionLauncher::launch failed");
+        record_vm_session_state(
+            &state,
+            &req,
+            &session_id,
+            &tenant_id,
+            project_id.as_deref(),
+            SessionStatus::Failed,
+            std::slice::from_ref(&detail),
+        )
+        .await;
         // Boot errors come back as 200 + `status="error"` so the CLI
         // can surface the launcher's diagnostic verbatim without
         // re-encoding it as an HTTP error envelope.  Misconfigured
@@ -292,7 +339,7 @@ pub async fn launch(
         // land here; the message in `detail` makes the configuration
         // gap obvious.
         let body = VmSessionLaunchResponse {
-            session_id: format!("vm-session-{}", req.vm_name),
+            session_id,
             executor_id: req.vm_name.clone(),
             status: "error".to_string(),
             bootstrap_jti: minted.jti,
@@ -300,6 +347,7 @@ pub async fn launch(
             exit_code: None,
             stdout: None,
             stderr: None,
+            output_files: Vec::new(),
         };
         return (StatusCode::OK, Json(body)).into_response();
     }
@@ -317,106 +365,52 @@ pub async fn launch(
 
     let response = match await_result {
         Ok(()) => {
-            // Durable-Execution-State-and-HA M2 (§5 step 3): enrollment
-            // observed → drive the launcher's durable lease to `running`
-            // and link the executor id. For non-cloud launchers this is a
-            // default no-op; for the cloud launcher it advances the lease
-            // that `launch()` committed as `creating`. A failure here is
-            // non-fatal (the reconciler resolves the lease) so the agent
-            // run still proceeds.
-            if let Err(e) = state.vm_session_launcher.on_enrolled(&spec, Some(&vm_id)).await {
-                warn!(error = %e, vm_id = %vm_id, "M2: on_enrolled lease transition failed");
-            }
-
-            // SC8: register the session id in the host's local DB so the
-            // in-VM recorder's AHR uploads to
+            // SC8: keep a real session row in the host store before
+            // dispatch so the in-VM recorder's AHR uploads to
             // `POST /api/v1/sessions/{id}/recording/append` find an
-            // existing session row (the append handler 404s on unknown
-            // session ids). The session id is the canonical
-            // `vm-session-<vm_id>` shape `dispatch_execute_agent`
-            // returns so the CLI's later SSE subscription against the
-            // same id sees the records the in-VM daemon streams up.
-            let session_id = format!("vm-session-{}", vm_id);
-            if let Err(err) = ah_local_db::test_insert_minimal_session_row(
-                state.db.pool(),
+            // existing session and so CLI/WebUI monitoring surfaces
+            // show the VM session as running while ExecuteAgent runs.
+            record_vm_session_state(
+                &state,
+                &req,
                 &session_id,
                 &tenant_id,
+                project_id.as_deref(),
+                SessionStatus::Running,
+                &[],
             )
-            .await
-            {
-                warn!(
-                    vm_id = %vm_id,
-                    session_id = %session_id,
-                    error = %err,
-                    "vm-sessions/launch: failed to pre-register session row for in-VM recording uploads"
-                );
-            }
-
-            // Durable-Execution-State-and-HA M8b (§4): register this session's
-            // emergency stop/terminate state while Postgres is UP. The controller
-            // runs the live-membership + named-permission check, pre-mints a
-            // ≤5-min CostControlCapability, and seals the resource descriptor, so
-            // a later stop/terminate can fall back to the OLTP-independent safety
-            // path during a Postgres outage. Best-effort: a failure here leaves
-            // the session without an emergency fallback but does not fail the
-            // launch (the normal stop path keeps working while Postgres is up).
-            if let Some(safety) = state.safety_controller.as_ref() {
-                let reg = crate::safety_fallback::SafetyLaunchRegistration {
-                    session_id: session_id.clone(),
-                    tenant_id: tenant_id.clone(),
-                    acting_org_id: tenant_id.clone(),
-                    user_id: tenant_id.clone(),
-                    executor_id: vm_id.clone(),
-                    provider_uri: vm_id.clone(),
-                    orchestrator: req.vm_orchestrator.clone(),
-                    lease_id: Some(session_id.clone()),
-                    resource_generation: 0,
-                };
-                if let Err(e) = safety.register_launch(reg).await {
-                    warn!(
-                        vm_id = %vm_id,
-                        session_id = %session_id,
-                        error = %e,
-                        "M8b: safety registration skipped; emergency stop fallback unavailable for this session"
-                    );
-                }
-            }
+            .await;
 
             // SC7: VM is enrolled and the in-VM daemon has a live
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
-            //
-            // The authenticated tenant_id flows into `dispatch_execute_agent`
-            // so the executor route is bound to the owning tenant — this
-            // is the authorization anchor for subsequent
-            // `read_branch_file`/`write_branch_file` dispatches that ride
-            // the same QUIC channel.
-            let dispatch_response =
-                dispatch_execute_agent(&state, &tenant_id, &vm_id, &req, &minted.jti).await;
-
-            // Durable-Execution-State-and-HA M2 (§5 steps 4–5): the agent
-            // run is finished, so drive the launcher's teardown tail:
-            // mark_desired_terminated → delete_vm → confirm gone via
-            // tagged `list` → mark_terminated (I3). For non-cloud
-            // launchers this is a default no-op; for the cloud launcher it
-            // reaps the substrate resource so it does not leak and moves
-            // the lease to a terminal state.
-            if let Err(e) = state.vm_session_launcher.teardown(&spec).await {
-                warn!(error = %e, vm_id = %vm_id, "M2: teardown lease/resource reap failed");
-            }
-            dispatch_response
+            let response =
+                dispatch_execute_agent(&state, &vm_id, &session_id, &req, &minted.jti).await;
+            record_vm_session_response(
+                &state,
+                &req,
+                &session_id,
+                &tenant_id,
+                project_id.as_deref(),
+                &response,
+            )
+            .await;
+            response
         }
         Err(detail) => {
-            // The VM never enrolled, but `launch()` may already have
-            // created the substrate resource (the cloud launcher commits
-            // `creating` + creates before returning). Drive teardown so a
-            // timed-out launch reaps its resource instead of leaking it.
-            if let Err(e) = state.vm_session_launcher.teardown(&spec).await {
-                warn!(error = %e, vm_id = %vm_id, "M2: teardown after enrollment timeout failed");
-            }
+            record_vm_session_state(
+                &state,
+                &req,
+                &session_id,
+                &tenant_id,
+                project_id.as_deref(),
+                SessionStatus::Failed,
+                std::slice::from_ref(&detail),
+            )
+            .await;
             VmSessionLaunchResponse {
-                session_id: format!("vm-session-{}", vm_id),
+                session_id,
                 executor_id: vm_id.clone(),
                 status: "timeout".to_string(),
                 bootstrap_jti: minted.jti,
@@ -424,6 +418,7 @@ pub async fn launch(
                 exit_code: None,
                 stdout: None,
                 stderr: None,
+                output_files: Vec::new(),
             }
         }
     };
@@ -433,6 +428,291 @@ pub async fn launch(
         "vm-sessions/launch outcome"
     );
     (StatusCode::OK, Json(response)).into_response()
+}
+
+fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> SessionStatus {
+    match response.status.as_str() {
+        "agent_exited" if response.exit_code == Some(0) => SessionStatus::Completed,
+        "ready" => SessionStatus::Running,
+        _ => SessionStatus::Failed,
+    }
+}
+
+fn launch_session_id(vm_name: &str, bootstrap_jti: &str) -> String {
+    let mut vm_component = String::with_capacity(vm_name.len());
+    for ch in vm_name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            vm_component.push(ch);
+        } else {
+            vm_component.push('-');
+        }
+    }
+    let vm_component = vm_component.trim_matches('-');
+    if vm_component.is_empty() {
+        format!("vm-session-{bootstrap_jti}")
+    } else {
+        format!("vm-session-{vm_component}-{bootstrap_jti}")
+    }
+}
+
+async fn record_vm_session_response(
+    state: &AppState,
+    req: &VmSessionLaunchRequest,
+    session_id: &str,
+    tenant_id: &str,
+    project_id: Option<&str>,
+    response: &VmSessionLaunchResponse,
+) {
+    let mut logs = Vec::new();
+    if !response.detail.trim().is_empty() {
+        logs.push(response.detail.clone());
+    }
+    if let Some(stdout) = response.stdout.as_ref().filter(|s| !s.trim().is_empty()) {
+        logs.push(stdout.clone());
+    }
+    if let Some(stderr) = response.stderr.as_ref().filter(|s| !s.trim().is_empty()) {
+        logs.push(stderr.clone());
+    }
+    record_vm_session_state(
+        state,
+        req,
+        session_id,
+        tenant_id,
+        project_id,
+        vm_session_status_from_response(response),
+        &logs,
+    )
+    .await;
+}
+
+async fn record_vm_session_state(
+    state: &AppState,
+    req: &VmSessionLaunchRequest,
+    session_id: &str,
+    tenant_id: &str,
+    project_id: Option<&str>,
+    status: SessionStatus,
+    log_messages: &[String],
+) {
+    let now = Utc::now();
+    let timestamp = now.timestamp_millis().max(0) as u64;
+    match state.session_store.get_session(session_id).await {
+        Ok(Some(mut existing)) => {
+            existing.session.tenant_id = tenant_id_for_session_metadata(tenant_id);
+            existing.session.project_id = project_id.map(ToString::to_string);
+            existing.session.task.labels = task_labels_for_request(req);
+            existing.session.agent = agent_choice_for_request(req);
+            existing.session.runtime = runtime_config_for_request(req);
+            existing.session.workspace = workspace_info_for_request(req);
+            existing.session.status = status.clone();
+            if existing.session.started_at.is_none() {
+                existing.session.started_at = Some(now);
+            }
+            if is_terminal_session_status(&status) {
+                existing.session.ended_at = Some(now);
+            }
+            existing.updated_at = now;
+            if let Err(err) = state.session_store.update_session(session_id, &existing).await {
+                warn!(
+                    session_id,
+                    error = %err,
+                    "vm-sessions/launch: failed to update VM session metadata"
+                );
+            }
+        }
+        Ok(None) => {
+            let mut events = vec![SessionEvent::status(status.clone(), timestamp)];
+            events.extend(
+                log_messages
+                    .iter()
+                    .filter_map(|message| vm_session_log_event(message, timestamp)),
+            );
+            let session = InternalSession {
+                session: Session {
+                    id: session_id.to_string(),
+                    tenant_id: tenant_id_for_session_metadata(tenant_id),
+                    project_id: project_id.map(ToString::to_string),
+                    task: TaskInfo {
+                        prompt: req
+                            .prompt
+                            .clone()
+                            .unwrap_or_else(|| format!("VM session: {}", req.agent)),
+                        attachments: HashMap::new(),
+                        labels: task_labels_for_request(req),
+                    },
+                    agent: agent_choice_for_request(req),
+                    runtime: runtime_config_for_request(req),
+                    workspace: workspace_info_for_request(req),
+                    vcs: VcsInfo {
+                        repo_url: None,
+                        branch: None,
+                        commit: None,
+                    },
+                    sandbox: None,
+                    llm_provider: None,
+                    status: status.clone(),
+                    started_at: Some(now),
+                    ended_at: is_terminal_session_status(&status).then_some(now),
+                    parent_session_ids: Vec::new(),
+                    continues_from: None,
+                    forked_from: None,
+                    agentfs_branch_id: None,
+                    base_snapshot: None,
+                    head_snapshot: None,
+                    links: SessionLinks {
+                        self_link: format!("/api/v1/sessions/{session_id}"),
+                        events: format!("/api/v1/sessions/{session_id}/events"),
+                        logs: format!("/api/v1/sessions/{session_id}/logs"),
+                    },
+                },
+                created_at: now,
+                updated_at: now,
+                logs: Vec::new(),
+                events,
+                observed_timeline: None,
+                fleet_assignment: None,
+            };
+            let launch_params = task_launch_params_for_request(session_id, req);
+            if let Err(err) =
+                state.session_store.insert_session(session, None, Some(launch_params)).await
+            {
+                warn!(
+                    session_id,
+                    error = %err,
+                    "vm-sessions/launch: failed to insert VM session metadata"
+                );
+            }
+            return;
+        }
+        Err(err) => {
+            warn!(
+                session_id,
+                error = %err,
+                "vm-sessions/launch: failed to read VM session metadata"
+            );
+        }
+    }
+
+    for message in log_messages {
+        if let Some(event) = vm_session_log_event(message, timestamp) {
+            if let Err(err) = state.session_store.add_session_event(session_id, event).await {
+                warn!(
+                    session_id,
+                    error = %err,
+                    "vm-sessions/launch: failed to append VM session log event"
+                );
+            }
+        }
+    }
+}
+
+fn vm_session_log_event(message: &str, timestamp: u64) -> Option<SessionEvent> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(SessionEvent::log(
+        SessionLogLevel::Info,
+        trimmed.to_string(),
+        None,
+        timestamp,
+    ))
+}
+
+fn task_launch_params_for_request(
+    session_id: &str,
+    req: &VmSessionLaunchRequest,
+) -> TaskLaunchParamsRecord {
+    let labels = task_labels_for_request(req);
+    TaskLaunchParamsRecord {
+        id: 0,
+        session_id: session_id.to_string(),
+        prompt: req.prompt.clone().unwrap_or_else(|| format!("VM session: {}", req.agent)),
+        repo_url: None,
+        branch: None,
+        commit: None,
+        delivery: None,
+        instances: None,
+        labels: Some(serde_json::to_string(&labels).unwrap_or_else(|_| "{}".to_string())),
+        browser_automation: 1,
+        browser_profile: None,
+        chatgpt_username: None,
+        codex_workspace: None,
+    }
+}
+
+fn task_labels_for_request(req: &VmSessionLaunchRequest) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    if !req.server_url.trim().is_empty() {
+        labels.insert(
+            OWNER_REST_BASE_URL_LABEL.to_string(),
+            req.server_url.trim().to_string(),
+        );
+    }
+    labels
+}
+
+fn tenant_id_for_session_metadata(tenant_id: &str) -> Option<String> {
+    ah_local_db::TenantId::new(tenant_id).ok().map(|_| tenant_id.to_string())
+}
+
+fn is_terminal_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
+fn agent_choice_for_request(req: &VmSessionLaunchRequest) -> AgentChoice {
+    let software = AgentSoftware::from_str_flexible(&req.agent).unwrap_or(AgentSoftware::Acp);
+    AgentChoice {
+        agent: AgentSoftwareBuild {
+            software,
+            version: "latest".to_string(),
+        },
+        model: req.model.clone().unwrap_or_else(|| "default".to_string()),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: AgentSoftware::from_str_flexible(&req.agent)
+            .is_none()
+            .then(|| req.agent.clone()),
+        acp_stdio_launch_command: None,
+    }
+}
+
+fn runtime_config_for_request(req: &VmSessionLaunchRequest) -> RuntimeConfig {
+    let is_devcontainer = matches!(
+        req.vm_orchestrator.as_str(),
+        "devcontainer" | "docker" | "podman"
+    );
+    RuntimeConfig {
+        runtime_type: if is_devcontainer {
+            RuntimeType::Devcontainer
+        } else {
+            RuntimeType::Local
+        },
+        devcontainer_path: is_devcontainer.then(|| req.vm_name.clone()),
+        resources: None,
+    }
+}
+
+fn workspace_info_for_request(req: &VmSessionLaunchRequest) -> WorkspaceInfo {
+    WorkspaceInfo {
+        snapshot_provider: if matches!(
+            req.vm_orchestrator.as_str(),
+            "devcontainer" | "docker" | "podman"
+        ) {
+            "devcontainer".to_string()
+        } else {
+            "vm".to_string()
+        },
+        mount_path: req.cwd.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
+        host: Some(req.vm_name.clone()),
+        devcontainer_details: None,
+    }
 }
 
 /// SC7: dispatch the `ExecuteAgent` pull-RPC into the just-enrolled
@@ -446,12 +726,11 @@ pub async fn launch(
 /// agent's exit code.
 async fn dispatch_execute_agent(
     state: &AppState,
-    tenant_id: &str,
     vm_id: &str,
+    session_id: &str,
     req: &VmSessionLaunchRequest,
     bootstrap_jti: &str,
 ) -> VmSessionLaunchResponse {
-    let session_id = format!("vm-session-{}", vm_id);
     let conn = match state.executor_presence.get_connection(vm_id).await {
         Some(c) => c,
         None => {
@@ -461,7 +740,7 @@ async fn dispatch_execute_agent(
                  cannot dispatch ExecuteAgent"
             );
             return VmSessionLaunchResponse {
-                session_id,
+                session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
@@ -470,6 +749,7 @@ async fn dispatch_execute_agent(
                 exit_code: None,
                 stdout: None,
                 stderr: None,
+                output_files: Vec::new(),
             };
         }
     };
@@ -485,30 +765,15 @@ async fn dispatch_execute_agent(
     if let Some(router) = state.executor_session_router.as_ref() {
         let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
             std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
-        router.register_executor_route(&session_id, vm_id, client).await;
-        // Bind the route to the authenticated tenant so subsequent
-        // pull-RPC-backed REST endpoints can prove ownership before
-        // dispatching. Without this binding, branch-file dispatch in
-        // multi-tenant mode would forward to whichever executor owns
-        // the route regardless of the caller's tenant, which is a
-        // cross-tenant IDOR via the executor channel.
-        router.bind_route_tenant(&session_id, tenant_id).await;
+        router.register_executor_route(session_id, vm_id, client).await;
         debug!(
             vm_id = %vm_id,
             session_id = %session_id,
-            tenant_id = %tenant_id,
             "SC9: registered session in executor router for pull-RPC dispatch"
         );
     }
 
-    let rpc_request = PullRpcRequest::ExecuteAgent {
-        agent: req.agent.clone(),
-        prompt: req.prompt.clone(),
-        cwd: req.cwd.clone(),
-        model: req.model.clone(),
-        non_interactive: true,
-        fs_snapshots: None,
-    };
+    let rpc_request = execute_agent_request_for_launch(req, session_id);
 
     debug!(
         vm_id = %vm_id,
@@ -518,7 +783,7 @@ async fn dispatch_execute_agent(
 
     match ah_executor_control_proto::unary_call(&conn, &rpc_request).await {
         Ok(PullRpcResponse::AgentExited(payload)) => VmSessionLaunchResponse {
-            session_id,
+            session_id: session_id.to_string(),
             executor_id: vm_id.to_string(),
             status: "agent_exited".to_string(),
             bootstrap_jti: bootstrap_jti.to_string(),
@@ -526,6 +791,7 @@ async fn dispatch_execute_agent(
             exit_code: Some(payload.exit_code),
             stdout: Some(payload.stdout),
             stderr: Some(payload.stderr),
+            output_files: payload.output_files,
         },
         Ok(PullRpcResponse::Error(err)) => {
             warn!(
@@ -535,7 +801,7 @@ async fn dispatch_execute_agent(
                 "vm-sessions/launch: ExecuteAgent dispatch returned RPC error"
             );
             VmSessionLaunchResponse {
-                session_id,
+                session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
@@ -546,6 +812,7 @@ async fn dispatch_execute_agent(
                 exit_code: None,
                 stdout: None,
                 stderr: None,
+                output_files: Vec::new(),
             }
         }
         Ok(other) => {
@@ -555,7 +822,7 @@ async fn dispatch_execute_agent(
                 "vm-sessions/launch: ExecuteAgent dispatch returned unexpected response variant"
             );
             VmSessionLaunchResponse {
-                session_id,
+                session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
@@ -564,6 +831,7 @@ async fn dispatch_execute_agent(
                 exit_code: None,
                 stdout: None,
                 stderr: None,
+                output_files: Vec::new(),
             }
         }
         Err(err) => {
@@ -573,7 +841,7 @@ async fn dispatch_execute_agent(
                 "vm-sessions/launch: ExecuteAgent transport / decode error"
             );
             VmSessionLaunchResponse {
-                session_id,
+                session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
@@ -581,8 +849,27 @@ async fn dispatch_execute_agent(
                 exit_code: None,
                 stdout: None,
                 stderr: None,
+                output_files: Vec::new(),
             }
         }
+    }
+}
+
+fn execute_agent_request_for_launch(
+    req: &VmSessionLaunchRequest,
+    session_id: &str,
+) -> PullRpcRequest {
+    PullRpcRequest::ExecuteAgent {
+        session_id: Some(session_id.to_string()),
+        agent: req.agent.clone(),
+        prompt: req.prompt.clone(),
+        cwd: req.cwd.clone(),
+        model: req.model.clone(),
+        non_interactive: true,
+        fs_snapshots: req.fs_snapshots.clone(),
+        credential_files: req.credential_files.clone(),
+        credential_env: req.credential_env.clone(),
+        output_files: req.output_files.clone(),
     }
 }
 
@@ -610,5 +897,70 @@ async fn await_enrollment(
             ));
         }
         tokio::time::sleep(ENROLLMENT_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_request(prompt: Option<&str>) -> VmSessionLaunchRequest {
+        VmSessionLaunchRequest {
+            vm_orchestrator: "devcontainer".to_string(),
+            vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string(),
+            agent: "claude".to_string(),
+            prompt: prompt.map(ToString::to_string),
+            cwd: Some("/home/agent/agent-harbor".to_string()),
+            model: Some("default".to_string()),
+            fs_snapshots: Some("auto".to_string()),
+            server_url: "http://127.0.0.1:3001".to_string(),
+            fleet_url: Some("https://127.0.0.1:4433".to_string()),
+            server_ca_pin_sha256: String::new(),
+            tenant_id: Some(DEFAULT_TENANT_ID.to_string()),
+            project_id: Some(DEFAULT_PROJECT_ID.to_string()),
+            enrollment_timeout_ms: Some(1_000),
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn task_launch_params_preserve_vm_session_prompt() {
+        let params =
+            task_launch_params_for_request("vm-session-1", &sample_request(Some("review focus")));
+        assert_eq!(params.session_id, "vm-session-1");
+        assert_eq!(params.prompt, "review focus");
+        let labels: HashMap<String, String> =
+            serde_json::from_str(params.labels.as_deref().expect("labels json"))
+                .expect("labels should be structured JSON");
+        assert_eq!(
+            labels.get(OWNER_REST_BASE_URL_LABEL).map(String::as_str),
+            Some("http://127.0.0.1:3001")
+        );
+
+        let fallback = task_launch_params_for_request("vm-session-2", &sample_request(None));
+        assert_eq!(fallback.prompt, "VM session: claude");
+    }
+
+    #[test]
+    fn execute_agent_request_preserves_requested_snapshot_provider() {
+        let req = sample_request(Some("review focus"));
+
+        let PullRpcRequest::ExecuteAgent {
+            session_id,
+            fs_snapshots,
+            cwd,
+            output_files,
+            ..
+        } = execute_agent_request_for_launch(&req, "vm-session-agentfs")
+        else {
+            panic!("expected ExecuteAgent request");
+        };
+
+        assert_eq!(session_id.as_deref(), Some("vm-session-agentfs"));
+        assert_eq!(fs_snapshots.as_deref(), Some("auto"));
+        assert_eq!(cwd.as_deref(), Some("/home/agent/agent-harbor"));
+        assert!(output_files.is_empty());
     }
 }
