@@ -142,7 +142,7 @@ fi
 # Build the Docker run command based on mode
 if [[ "${REPO_MODE}" == "local" ]]; then
   # For local testing, we mount the repository and serve it via a simple HTTP server
-  docker run --rm \
+  docker run --rm --network host \
     -v "${REPO_DIR_ABS}:/srv/repo:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     fedora:40 \
@@ -295,7 +295,7 @@ else
   # For remote testing, we use the actual URL.
   # REPO_URL is passed via env var so we can use single-quoted bash -c
   # (avoiding the fragile \" and \$ escaping that double-quoted bash -c requires).
-  docker run --rm \
+  docker run --rm --network host \
     -e "SKIP_GUI=${SKIP_GUI}" \
     -e "REPO_URL=${REPO_URL}" \
     fedora:40 \
