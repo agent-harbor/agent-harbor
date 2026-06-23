@@ -43,6 +43,55 @@ TARGET_REF="${AH_STARTING_POINT_REF:-HEAD}"
 BUILD_COMMAND="${AH_STARTING_POINT_BUILD_COMMAND:-cargo check --workspace --all-targets --locked}"
 VERIFY_COMMAND="${AH_STARTING_POINT_VERIFY_COMMAND:-cargo check --workspace --quiet}"
 
+ah_starting_point_reset_submodules_to_gitlinks() {
+  if [[ ! -f .gitmodules ]]; then
+    return 0
+  fi
+
+  echo ">>> clean mode: resetting submodules to superproject gitlinks" >&2
+  git submodule init 2>&1 | tail -10 || true
+
+  local entries
+  entries="$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' || true)"
+  if [[ -z "$entries" ]]; then
+    return 0
+  fi
+
+  local failed=0
+  local entry key path target
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    key="${entry%%[[:space:]]*}"
+    path="${entry#*[[:space:]]}"
+    target="$(git rev-parse "HEAD:$path" 2>/dev/null || true)"
+    if [[ -z "$target" ]]; then
+      echo "WARN: unable to resolve gitlink for submodule '$path'" >&2
+      failed=1
+      continue
+    fi
+
+    if [[ -d "$path/.git" || -f "$path/.git" ]] && git -C "$path" cat-file -e "$target^{commit}" 2>/dev/null; then
+      echo "    $path -> ${target:0:12} (local object)" >&2
+      if ! git -C "$path" checkout --detach --force "$target" 2>&1 | tail -3; then
+        failed=1
+        continue
+      fi
+      if ! git -C "$path" reset --hard 2>&1 | tail -3; then
+        failed=1
+        continue
+      fi
+      git -C "$path" clean -fdx 2>&1 | tail -3 || true
+    else
+      echo "    $path -> ${target:0:12} (submodule update)" >&2
+      if ! git -c protocol.file.allow=always submodule update --init --recursive --force -- "$path" 2>&1 | tail -10; then
+        failed=1
+      fi
+    fi
+  done <<<"$entries"
+
+  return "$failed"
+}
+
 ah_starting_point_run_logged() {
   local label="$1"
   shift
@@ -80,11 +129,8 @@ clean)
     echo ">>> clean mode: checking out $TARGET_REF" >&2
     git fetch --all 2>&1 | tail -3 || true
     git reset --hard "$TARGET_REF" 2>&1 | tail -3
-    if [[ -f .gitmodules ]]; then
-      echo ">>> clean mode: resetting submodules to superproject gitlinks" >&2
-      git -c protocol.file.allow=always submodule update --init --recursive --force 2>&1 | tail -10
-      git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
-    fi
+    ah_starting_point_reset_submodules_to_gitlinks
+    git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
     git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
   else
     echo "WARN: no .git at $PROJECT_ROOT; clean mode is a no-op" >&2

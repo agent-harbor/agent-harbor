@@ -341,6 +341,21 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         Command::new("git").arg("-C").arg(&submodule_source).args(["rev-parse", "HEAD"]),
     );
 
+    run_command_for_test(
+        "git checkout unrelated platform branch",
+        Command::new("git").arg("-C").arg(&submodule_source).args([
+            "checkout",
+            "--orphan",
+            "security-platform-review-fixes",
+        ]),
+    );
+    run_command_for_test(
+        "git remove pinned submodule file from orphan branch",
+        Command::new("git")
+            .arg("-C")
+            .arg(&submodule_source)
+            .args(["rm", "-f", "platform.txt"]),
+    );
     fs::write(submodule_source.join("platform.txt"), "newer\n").expect("write newer file");
     run_command_for_test(
         "git add newer submodule file",
@@ -402,6 +417,22 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
             .arg(superproject.join("platform"))
             .args(["checkout", newer_platform_commit.trim()]),
     );
+    run_command_for_test(
+        "point submodule config at credentialed remote",
+        Command::new("git").arg("-C").arg(&superproject).args([
+            "config",
+            "submodule.platform.url",
+            "https://github.com/agent-harbor/platform.git",
+        ]),
+    );
+    run_command_for_test(
+        "point submodule origin at credentialed remote",
+        Command::new("git").arg("-C").arg(superproject.join("platform")).args([
+            "config",
+            "remote.origin.url",
+            "https://github.com/agent-harbor/platform.git",
+        ]),
+    );
     let dirty_status = command_stdout_for_test(
         "git status before clean starting-point stage",
         Command::new("git").arg("-C").arg(&superproject).args(["status", "--short"]),
@@ -430,6 +461,15 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
             log.display()
         );
     }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("platform ->") && stderr.contains("(local object)"),
+        "clean starting point should reset dirty submodules from local objects before trying credentialed remotes; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("could not read Username"),
+        "clean starting point must not require network credentials when the pinned submodule object is local; stderr={stderr}"
+    );
 
     let clean_status = command_stdout_for_test(
         "git status after clean starting-point stage",
