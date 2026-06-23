@@ -100,6 +100,49 @@ gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY \
   --repo agent-harbor/agent-harbor < path/to/app-private-key.pem
 ```
 
+### Step 5 — Bootstrap the public GHCR package (one-time, first release only)
+
+> Skip this once `ghcr.io/agent-harbor/agent-harbor-public` exists. It is required
+> exactly once — on the very first public release, or when **forking the codebase to a
+> new org** (the new org has no package yet).
+
+**Why this is a manual admin step:** a GitHub App installation token **cannot _create_ a
+new org-level container package**, even with _Packages: Read and write_. Org packages
+come into existence _only_ from an OCI registry **push**, and creating a brand-new one
+requires org-owner-level credentials. So `release.yml`'s "Push to public GHCR" step fails
+on the first run with `installation not allowed to Create organization package` — not a
+permissions bug, but a missing package. An org admin must seed it once; afterwards the
+App's _Packages: write_ handles every push.
+
+Run these as an **org owner** whose token has `write:packages` (a classic PAT with
+`write:packages`, or `gh auth token` if your `gh` login carries that scope — check with
+`gh auth status`):
+
+```bash
+# 1. Authenticate to GHCR as the org owner (NOT the App token).
+gh auth token | docker login ghcr.io -u <your-username> --password-stdin
+
+# 2. Create the package by pushing the first image. This registry→registry copy
+#    needs no local pull; replace the source tag/version as appropriate.
+docker buildx imagetools create \
+  -t ghcr.io/agent-harbor/agent-harbor-public:latest \
+  ghcr.io/agent-harbor/agent-harbor:<version>-amd64
+```
+
+The package is created **private** and **unlinked**. Two settings remain — and there is
+**no REST/`gh` API for them**; they are UI-only at
+`https://github.com/orgs/agent-harbor/packages/container/agent-harbor-public/settings`:
+
+1. **Connect repository** → `agent-harbor-public`. (The `org.opencontainers.image.source`
+   _manifest annotation_ does **not** auto-link — GHCR keys auto-link off the image
+   _config label_ baked in at build time, which a registry copy does not carry.)
+2. **Manage Actions access** → add `agent-harbor-public` with **Write**, so the App's
+   installation token may push to it.
+
+Leave visibility **private** until the public launch; flip it to **Public** as the final
+"go public" step (alongside making the `agent-harbor-public` repo public). After this
+one-time bootstrap, no manual action is needed for subsequent releases.
+
 ## Which workflows use it
 
 All run in the source repo and target `agent-harbor-public`:
@@ -126,7 +169,13 @@ All are gated by the `ENABLE_PUBLIC_RELEASE` variable.
   `owner` org, or not granted the target repo.
 - **`Resource not accessible by integration`** — the App is missing a permission
   (e.g. Packages for GHCR, or Pull requests for the submodule PR).
-- **GHCR `denied`** — add **Packages: Read and write** and reinstall.
+- **GHCR `denied`** — first confirm the App has **Packages: Read and write** and is
+  installed on the target repo. If it does and the push still fails, the package is
+  either missing or not wired to the repo — do the one-time
+  [Step 5 bootstrap](#step-5--bootstrap-the-public-ghcr-package-one-time-first-release-only)
+  (create the package + Connect repository + grant Actions access).
+- **`installation not allowed to Create organization package`** — the package does not
+  exist yet. App tokens cannot create org packages; run the Step 5 bootstrap once.
 - **Token can't see `agent-harbor-public`** — re-run _Install App_ and add that repo.
 
 ## References
