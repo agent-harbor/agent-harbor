@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1782183419010,
+  "lastUpdate": 1782219105974,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -2626,6 +2626,72 @@ window.BENCHMARK_DATA = {
           {
             "name": "ah CLI tarball (arm64-darwin)",
             "value": 36439027,
+            "unit": "bytes",
+            "extra": "34.8 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "f2c43ed8dee70ffd1b446800b92866df2fbf7914",
+          "message": "fix(release): --network host for apt/yum repo-verify containers\n\nbuild-and-upload-repos' 'Verify APT/YUM repository installation' runs base-distro\ncontainers that apt-get/dnf update from the distro mirrors; the gpu-server-002\ndocker bridge has no working container DNS ('Temporary failure resolving\narchive.ubuntu.com'). Use --network host (the in-container local repo server at\n127.0.0.1:8080 is unaffected). This path only runs on real tags, so dry-runs\nnever exercised it. Applied onto the validated v0.4.0 build commit.\n\nCo-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>",
+          "timestamp": "2026-06-23T13:04:38+03:00",
+          "tree_id": "418278b2d3d4085d3f9b99ffd15a8bf958c000b6",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/f2c43ed8dee70ffd1b446800b92866df2fbf7914"
+        },
+        "date": 1782219103935,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 127885820,
+            "unit": "bytes",
+            "extra": "122.0 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 199990672,
+            "unit": "bytes",
+            "extra": "190.7 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 822536070,
+            "unit": "bytes",
+            "extra": "784.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 110428381,
+            "unit": "bytes",
+            "extra": "105.3 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 43870566,
+            "unit": "bytes",
+            "extra": "41.8 MB"
+          },
+          {
+            "name": "AgentHarbor.dmg (arm64)",
+            "value": 324092574,
+            "unit": "bytes",
+            "extra": "309.1 MB"
+          },
+          {
+            "name": "ah CLI tarball (arm64-darwin)",
+            "value": 36439164,
             "unit": "bytes",
             "extra": "34.8 MB"
           }
