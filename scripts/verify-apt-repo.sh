@@ -144,7 +144,7 @@ fi
 if [[ "${REPO_MODE}" == "local" ]]; then
   # For local testing, we mount the repository and serve it via a simple HTTP server
   # Using Python's http.server is simple and available in most containers
-  docker run --rm \
+  docker run --rm --network host \
     -v "${REPO_DIR_ABS}:/srv/repo:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     ubuntu:24.04 \
@@ -284,7 +284,7 @@ if [[ "${REPO_MODE}" == "local" ]]; then
         '
 else
   # For remote testing, we use the actual URL
-  docker run --rm \
+  docker run --rm --network host \
     -e "SKIP_GUI=${SKIP_GUI}" \
     ubuntu:24.04 \
     bash -c "
