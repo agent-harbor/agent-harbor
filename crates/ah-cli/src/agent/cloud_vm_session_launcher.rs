@@ -89,6 +89,9 @@ use ah_vm::VmCreateOptions;
 use async_trait::async_trait;
 use tracing::{debug, info};
 
+use crate::agent::placement::{
+    PlacementDecision, PlacementPolicy, SessionProfile, SubstrateCandidate, TenantBudget,
+};
 use crate::agent::session_isolation::{
     self, IsolationDecision, SessionIsolationConfig, TenantTrust,
 };
@@ -163,6 +166,26 @@ pub enum CloudLaunchError {
     },
 }
 
+/// Durable-Execution-State-and-HA **M7**: the placement inputs the launcher
+/// runs the [`PlacementPolicy`] against before committing a session's lease.
+///
+/// The deployment builds one of these from its configured fleet — the
+/// substrate candidates (each cloud/instance-type/region it could place a
+/// session on, with that substrate's starting-point-cache state + cost) and
+/// the session's resource profile + the tenant's remaining budget. The
+/// launcher then chooses the substrate that best satisfies the policy
+/// (preferring starting-point locality within budget) and records the
+/// [`PlacementDecision`] on the lease so production placement is durable.
+#[derive(Debug, Clone)]
+pub struct PlacementInputs {
+    /// The session's resource needs + locality/eligibility constraints.
+    pub profile: SessionProfile,
+    /// The substrates the deployment could place this session on.
+    pub candidates: Vec<SubstrateCandidate>,
+    /// The tenant's remaining hourly budget.
+    pub budget: TenantBudget,
+}
+
 /// Durable cloud VM session launcher (M2). Holds the cloud orchestrator
 /// it drives, the connection pool it writes leases through, and the
 /// deployment-wide [`LeaseIdentity`].
@@ -179,6 +202,13 @@ pub struct CloudVmSessionLauncher {
     /// the conservative per-session boundary for untrusted tenants; the
     /// relaxation knob is opt-in only.
     isolation: SessionIsolationConfig,
+    /// Durable-Execution-State-and-HA **M7**: the placement inputs for the
+    /// session this launcher serves. `None` for callers that have not wired a
+    /// multi-cloud fleet (the single-substrate path: the launcher's own
+    /// orchestrator is used directly, exactly as before M7); `Some(_)` for the
+    /// production multi-cloud path, where [`PlacementPolicy`] picks the
+    /// substrate + instance type and the decision is recorded on the lease.
+    placement: Option<PlacementInputs>,
 }
 
 impl CloudVmSessionLauncher {
@@ -214,12 +244,58 @@ impl CloudVmSessionLauncher {
             pool,
             identity,
             isolation,
+            placement: None,
+        })
+    }
+
+    /// **M7**: construct a launcher with explicit placement inputs. The
+    /// production multi-cloud daemon uses this so [`PlacementPolicy`] picks the
+    /// substrate + instance type for the session (preferring starting-point
+    /// locality within the tenant's budget) and the [`PlacementDecision`] is
+    /// recorded on the lease attributes. The session-isolation posture is
+    /// resolved from the environment.
+    pub fn with_placement(
+        orchestrator: Arc<dyn CloudOrchestrator>,
+        pool: AnyPool,
+        identity: LeaseIdentity,
+        placement: PlacementInputs,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            orchestrator,
+            pool,
+            identity,
+            isolation: SessionIsolationConfig::from_env(),
+            placement: Some(placement),
         })
     }
 
     /// The resolved session-isolation posture this launcher enforces (M10).
     pub fn isolation(&self) -> &SessionIsolationConfig {
         &self.isolation
+    }
+
+    /// **M7**: run the [`PlacementPolicy`] for this launcher's session, if
+    /// placement inputs were wired. Returns `Ok(None)` for the single-substrate
+    /// path (no inputs), `Ok(Some(decision))` when a substrate was chosen, and
+    /// `Err` when no eligible/affordable substrate exists (so the launch fails
+    /// loudly rather than silently mis-placing the session).
+    pub fn compute_placement(&self) -> Result<Option<PlacementDecision>, CloudLaunchError> {
+        let Some(inputs) = self.placement.as_ref() else {
+            return Ok(None);
+        };
+        let decision = PlacementPolicy::new()
+            .choose(&inputs.profile, &inputs.candidates, inputs.budget)
+            .map_err(|e| {
+                CloudLaunchError::Substrate(ah_vm::VmError::Other(format!("placement: {e}")))
+            })?;
+        info!(
+            cloud_id = %decision.cloud_id,
+            instance_type = %decision.instance_type,
+            region = %decision.region,
+            starting_point_cached = decision.starting_point_cached,
+            "M7: placement policy chose substrate (starting-point locality preferred within budget)"
+        );
+        Ok(Some(decision))
     }
 
     /// Durable-Execution-State-and-HA **M10**: decide the isolation boundary
@@ -354,7 +430,19 @@ impl CloudVmSessionLauncher {
         //          warning (if opted into untrusted sharing) BEFORE the lease
         //          intent, and record the posture + labeling on the lease. ----
         let decision = self.decide_and_warn(spec).await;
-        let attributes = serde_json::to_string(&decision.to_attributes_json()).map_err(|e| {
+        // M7: merge the placement decision (when a multi-cloud fleet was wired)
+        // into the lease attributes alongside the isolation posture.
+        let mut attributes_json = decision.to_attributes_json();
+        if let Some(placement) = self.compute_placement()? {
+            if let (Some(obj), Some(p)) =
+                (attributes_json.as_object_mut(), placement.to_attributes_json().as_object())
+            {
+                for (k, v) in p {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
             CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
                 "serialize isolation attributes: {e}"
             )))
@@ -463,7 +551,22 @@ impl CloudVmSessionLauncher {
         //          labeling) is recorded on the lease attributes so every
         //          session durably carries its posture. ----
         let decision = self.decide_and_warn(spec).await;
-        let attributes = serde_json::to_string(&decision.to_attributes_json()).map_err(|e| {
+        // ---- M7: run the placement policy (if a multi-cloud fleet was wired)
+        //          and merge the chosen substrate + instance type into the
+        //          durable lease attributes alongside the isolation posture, so
+        //          every session carries the substrate it was placed on AND why
+        //          (starting-point locality / budget). ----
+        let mut attributes_json = decision.to_attributes_json();
+        if let Some(placement) = self.compute_placement()? {
+            if let (Some(obj), Some(p)) =
+                (attributes_json.as_object_mut(), placement.to_attributes_json().as_object())
+            {
+                for (k, v) in p {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let attributes = serde_json::to_string(&attributes_json).map_err(|e| {
             CloudLaunchError::Substrate(ah_vm::VmError::Other(format!(
                 "serialize isolation attributes: {e}"
             )))

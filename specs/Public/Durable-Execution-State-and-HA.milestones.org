@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M10 (completed — all non-deferred durable-HA milestones M1–M10 done; M11 is deferred)
+  :current_milestone: M7 (completed — placement policy + predictive warm pool landed and wired into the cloud session launcher; the previously-deferred autoscaler-replacement milestone is now done. M1–M8, M10, M7 complete; M9 and M11 remain deferred)
   :END:
 
 * Introduction
@@ -24,8 +24,8 @@
   Sequencing principle: each milestone is independently shippable and
   leaves the tree green. Durability (M1–M3) precedes HA (M4–M5); the
   cloud launcher (M2) and upgrade integration (M6) build on the lease
-  layer; placement/warm-pool (M7) and the cell-based topology (M9) are
-  explicitly deferred.
+  layer; placement/warm-pool (M7) builds on the launcher; the cell-based
+  topology (M9) remains deferred.
 
   Status-reporting principle (release gate, from review): a milestone's
   =status= is *evidence-derived*, not a hand-set label. "completed" requires
@@ -624,9 +624,9 @@
       status: passing
       impl: dead_executor_reaped_after_salvage_window in crates/ah-cli/tests/hot_upgrade_salvage_m6.rs
 
-** M7: AH session placement + predictive warm pool (deferred)
+** M7: AH session placement + predictive warm pool (completed)
    :PROPERTIES:
-   :status: deferred
+   :status: completed
    :END:
 
    Replaces the retired custom CPU-threshold autoscaler. Node-count
@@ -635,16 +635,46 @@
    predictive warm pool.
 
 *** Deliverables
-    - [ ] Placement policy: choose substrate + instance type from session
+    - [X] Placement policy: choose substrate + instance type from session
       profile, starting-point locality, per-tenant budget, multi-cloud.
-    - [ ] Predictive pre-warm driven by the Scheduled-Tasks queue.
-    - [ ] Remove the stub `ah-autoscaler` NixOS module / references.
+      `PlacementPolicy::choose` (`crates/ah-cli/src/agent/placement.rs`)
+      filters candidates by multi-cloud eligibility + hard resource/region
+      constraints, drops candidates over the per-tenant `TenantBudget`
+      (failing with `OverBudget` rather than silently overspending), then
+      ranks survivors preferring `caches_starting_point` (locality) over cost.
+      It is WIRED into the real launch path: `CloudVmSessionLauncher`
+      (`crates/ah-cli/src/agent/cloud_vm_session_launcher.rs`) gains
+      `with_placement` + `compute_placement`, run inside `intend_via_outbox`
+      (the production `launch_via_outbox` path) and the legacy
+      `intend_and_create`, merging the `PlacementDecision` into the durable
+      lease attributes so every session records the substrate it landed on.
+    - [X] Predictive pre-warm driven by the Scheduled-Tasks queue.
+      `PreWarmer::tick` (`crates/ah-cli/src/agent/prewarm.rs`) reads
+      `ScheduledTasksStore::list_all_enabled_tasks` and, for every task whose
+      `next_fire_at` is within a configurable lead window of *now* (per the
+      injectable `ah_scheduled_tasks_runtime::Clock`), issues a REAL
+      `WarmPool::warm`. `CloudWarmPool` warms by creating a tagged
+      (`ah-warm-pool`) idle VM via the same `CloudOrchestrator` substrate the
+      launcher uses, idempotent per `(task, fire)` warm key; `tick` reports a
+      warm only when capacity was newly stood up, so repeated ticks coalesce.
+    - [X] Remove the stub `ah-autoscaler` NixOS module / references.
+      `nix/nixos-modules/ah-autoscaler.nix` deleted; the `ah-autoscaler`
+      export dropped from `nix/nixos-modules.nix`; the Auto-Scaler Grafana
+      dashboard (definition, `dashboards.autoscaler` option, and tmpfiles
+      provisioning line) removed from `nix/nixos-modules/ah-observability.nix`;
+      the observability test asserts `autoscaler.json` is absent
+      (`nix/nixos-modules/tests/ah-observability-test.nix`). `nix eval
+      .#nixosModules` evaluates cleanly with no autoscaler attribute.
 
 *** Verification
     - test_name: placement_prefers_cached_starting_point
       description: given two eligible substrates, the one with the repo's starting-point snapshot cached is chosen.
+      status: passing
+      impl: placement_prefers_cached_starting_point in crates/ah-cli/tests/placement_prewarm_m7.rs (drives the real PlacementPolicy in crates/ah-cli/src/agent/placement.rs)
     - test_name: prewarm_before_scheduled_task_fires
       description: capacity is warmed ahead of a scheduled task's fire time (mock clock).
+      status: passing
+      impl: prewarm_before_scheduled_task_fires in crates/ah-cli/tests/placement_prewarm_m7.rs (drives the real PreWarmer in crates/ah-cli/src/agent/prewarm.rs against a StubClock + real ScheduledTasksStore)
 
 ** M8: Production database HA + fault-injection release gates
    :PROPERTIES:

@@ -165,7 +165,6 @@ makeTest {
               accessPoint = true;
               postgresql = true;
               tenantActivity = true;
-              autoscaler = true;
             };
           };
 
@@ -324,7 +323,10 @@ makeTest {
     assert "access-point.json" in dashboards, "Access Point dashboard should exist"
     assert "postgresql.json" in dashboards, "PostgreSQL dashboard should exist"
     assert "tenant-activity.json" in dashboards, "Tenant Activity dashboard should exist"
-    assert "autoscaler.json" in dashboards, "Autoscaler dashboard should exist"
+    # The Auto-Scaler dashboard was removed in Durable-Execution-State-and-HA
+    # M7 (the custom CPU-threshold node autoscaler is retired), so it must NOT
+    # be provisioned.
+    assert "autoscaler.json" not in dashboards, "Autoscaler dashboard must be removed (M7)"
 
     # Verify dashboard content
     access_point_dashboard = basic.succeed("cat /var/lib/grafana/dashboards/access-point.json")

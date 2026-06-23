@@ -16,6 +16,8 @@ pub mod fs;
 pub mod fuzzy_select;
 pub mod models;
 pub mod operations_worker;
+pub mod placement;
+pub mod prewarm;
 pub mod reconciler;
 pub mod session_isolation;
 pub mod start;

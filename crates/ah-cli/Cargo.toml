@@ -246,6 +246,9 @@ ah-rest-client = { workspace = true }
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
+# M7 predictive warm pool: reads the Scheduled-Tasks queue + the injectable
+# Clock to pre-warm capacity ahead of a scheduled task's fire time.
+ah-scheduled-tasks-runtime = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }

@@ -25,7 +25,11 @@
       ah-access-point = import ./nixos-modules/ah-access-point.nix;
       ah-postgresql = import ./nixos-modules/ah-postgresql.nix;
       ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
-      ah-autoscaler = import ./nixos-modules/ah-autoscaler.nix;
+      # ah-autoscaler removed (Durable-Execution-State-and-HA M7): the
+      # custom CPU-threshold node autoscaler is retired. Node/VM-count
+      # scaling is delegated to the cloud provider / Karpenter / Cluster
+      # Autoscaler / Nomad Autoscaler; AH owns session PLACEMENT + a
+      # predictive warm pool (see crates/ah-cli/src/agent/{placement,prewarm}.rs).
       ah-observability = import ./nixos-modules/ah-observability.nix;
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
@@ -122,9 +126,6 @@
           inherit pkgs system;
           ah-m16-redteam-check = self'.packages.ah-m16-redteam-check or null;
         };
-
-        # ah-autoscaler-test is not yet implemented
-        # TODO: Create test file when the module is ready for testing
       };
     };
 }
