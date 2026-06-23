@@ -147,7 +147,11 @@ pub struct HostedUserResponse {
     is_platform_admin: bool,
 }
 
-pub async fn browser_entrypoint_redirect(headers: HeaderMap) -> Response {
+pub async fn browser_entrypoint_redirect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     let host = request_host(&headers).unwrap_or_default();
 
     match hosted_app_host_kind(&host) {
@@ -161,8 +165,26 @@ pub async fn browser_entrypoint_redirect(headers: HeaderMap) -> Response {
             )
                 .into_response();
         }
-        Some(HostedAppHostKind::Production) => {
-            return redirect_response(marketing_redirect_location(&host, "/"));
+        // App aliases permanently (308) redirect to the canonical origin and never
+        // set a session cookie.
+        Some(HostedAppHostKind::Alias) => {
+            return alias_permanent_redirect(&uri);
+        }
+        // The canonical origin sends a logged-out browser to the marketing site
+        // with a signed, allowlisted return-target.
+        Some(HostedAppHostKind::Canonical) => {
+            let return_to = hosted_return_target(&host, &uri);
+            let return_token =
+                state.hosted_platform.mint_return_target(&return_to).await.unwrap_or_default();
+            let location = if return_token.is_empty() {
+                HOSTED_MARKETING_ROOT.to_string()
+            } else {
+                format!(
+                    "{HOSTED_MARKETING_ROOT}?returnTo={}",
+                    urlencoding::encode(&return_token)
+                )
+            };
+            return redirect_response(location);
         }
         None => {}
     }
@@ -187,6 +209,17 @@ pub async fn hosted_webui_access_middleware(
     }
 
     let path = req.uri().path().to_string();
+
+    // App aliases (agent-harbor.dev, www.agent-harbor.dev, www.agent-harbor.com)
+    // are NOT an authenticated origin: they 308-redirect to the canonical origin
+    // BEFORE any session/auth logic runs, and never set a session cookie. This is
+    // the front-door boundary (single authenticated origin, no cross-domain SSO).
+    if let Some(host) = request_host(req.headers()) {
+        if hosted_app_host_kind(&host) == Some(HostedAppHostKind::Alias) {
+            return alias_permanent_redirect(req.uri());
+        }
+    }
+
     let is_admin_path = is_admin_hosted_webui_path(&path);
     if !is_admin_path && is_public_hosted_webui_path(&path) {
         return next.run(req).await;
@@ -224,12 +257,23 @@ pub async fn hosted_webui_access_middleware(
     }
 
     let location = match host_kind {
-        HostedAppHostKind::Production => {
+        // Aliases are handled above (308 to canonical); only the canonical origin
+        // and local hosts reach here.
+        HostedAppHostKind::Canonical | HostedAppHostKind::Alias => {
+            // Logged-out navigation to the canonical app origin → marketing site,
+            // carrying a signed, allowlisted return-target transaction id (never a
+            // raw URL) so the post-login redirect cannot be an open redirect.
             let return_to = hosted_return_target(&host, req.uri());
-            format!(
-                "{HOSTED_MARKETING_ROOT}?returnTo={}",
-                urlencoding::encode(&return_to)
-            )
+            let return_token =
+                state.hosted_platform.mint_return_target(&return_to).await.unwrap_or_default();
+            if return_token.is_empty() {
+                HOSTED_MARKETING_ROOT.to_string()
+            } else {
+                format!(
+                    "{HOSTED_MARKETING_ROOT}?returnTo={}",
+                    urlencoding::encode(&return_token)
+                )
+            }
         }
         HostedAppHostKind::Local => local_login_location(req.uri()),
     };
@@ -369,6 +413,127 @@ pub async fn github_oauth_callback(
         "redirectUri": redirect_uri,
         "stateAccepted": true,
         "codeAccepted": !code.is_empty(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SocialStartRequest {
+    #[serde(rename = "redirectUri")]
+    redirect_uri: Option<String>,
+    email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SocialCallbackRequest {
+    /// The provider-asserted subject (stable id). The mock IdP returns this.
+    subject: String,
+    email: String,
+    name: Option<String>,
+    #[serde(rename = "emailVerified", alias = "email_verified", default)]
+    email_verified: bool,
+    /// State minted at start (single-use, replay-protected).
+    state: String,
+    /// When true, link to an existing email-matched account explicitly.
+    #[serde(rename = "confirmLink", alias = "confirm_link", default)]
+    confirm_link: bool,
+}
+
+/// Generic social-provider OAuth/OIDC start for GitHub, Google, Apple, Microsoft,
+/// and GitLab. Drives the REAL [`ah_auth::OAuthProvider`] adapter to build the
+/// authorize URL against the local mock IdP, and mints a single-use state.
+pub async fn social_oauth_start(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    Json(request): Json<SocialStartRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let oauth_provider = ah_auth::OAuthProvider::from_slug(&provider)
+        .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+    let redirect_uri = safe_hosted_redirect(
+        request.redirect_uri,
+        &format!("http://app.agent-harbor.local/auth/oauth/{provider}/callback"),
+    )?;
+    let idp_state = state
+        .hosted_platform
+        .create_oauth_state(oauth_provider.slug(), redirect_uri.clone())
+        .await;
+
+    // Build a real authorize URL via the provider adapter, but point its token /
+    // userinfo endpoints at the local mock IdP (no live provider).
+    let config = ah_auth::OAuthConfig {
+        client_id: format!("agent-harbor-{}-fixture", oauth_provider.slug()),
+        client_secret: "fixture-secret".to_string(),
+        redirect_uri: redirect_uri.clone(),
+        scopes: vec![
+            "openid".to_string(),
+            "email".to_string(),
+            "profile".to_string(),
+        ],
+        token_endpoint_override: None,
+        userinfo_endpoint_override: None,
+    };
+    let upstream_authorize_url = oauth_provider.adapter().authorize_url(&config, &idp_state);
+    let mut authorization_url = format!(
+        "http://identity.agent-harbor.local/social/{}?redirect_uri={}&state={}",
+        oauth_provider.slug(),
+        urlencoding::encode(&redirect_uri),
+        idp_state
+    );
+    if let Some(email) = request.email.as_deref() {
+        authorization_url.push_str("&login_hint=");
+        authorization_url.push_str(&urlencoding::encode(email));
+    }
+    Ok(Json(json!({
+        "authorizationUrl": authorization_url,
+        "upstreamAuthorizeUrl": upstream_authorize_url,
+        "provider": oauth_provider.slug(),
+        "state": idp_state,
+    })))
+}
+
+/// Generic social-provider callback: validates the single-use state and resolves
+/// the provider profile to a local account using the central account-linking
+/// rule (never auto-links two providers on email alone).
+pub async fn social_oauth_callback(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    Json(request): Json<SocialCallbackRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let oauth_provider = ah_auth::OAuthProvider::from_slug(&provider)
+        .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+    let state_id = require_callback_state(Some(request.state))?;
+    state
+        .hosted_platform
+        .consume_oauth_state(oauth_provider.slug(), &state_id)
+        .await
+        .map_err(ServerError::BadRequest)?;
+
+    if request.subject.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "provider subject is required".to_string(),
+        ));
+    }
+
+    let (user, action) = state
+        .hosted_platform
+        .upsert_social_identity(
+            oauth_provider.slug(),
+            &request.subject,
+            &request.email,
+            request.name,
+            request.email_verified,
+            request.confirm_link,
+        )
+        .await
+        .map_err(ServerError::BadRequest)?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "provider": oauth_provider.slug(),
+        "accountAction": action,
+        "userId": user.id,
+        "email": user.email,
     })))
 }
 
@@ -727,6 +892,408 @@ pub async fn totp_verify(
     Ok(Json(json!({ "ok": true, "method": "totp" })))
 }
 
+// ===========================================================================
+// M15 real identity endpoints (WebAuthn ES256, RFC 6238 TOTP, return-targets,
+// refresh families, session rotation, 2FA policy).
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct WebauthnRegistrationOptionsRequest {
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebauthnRegistrationVerifyRequest {
+    #[serde(rename = "challengeId")]
+    challenge_id: String,
+    #[serde(rename = "credentialId")]
+    credential_id: String,
+    #[serde(rename = "publicKey")]
+    public_key: String,
+    #[serde(rename = "signCount", default)]
+    sign_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebauthnAssertionRequest {
+    #[serde(rename = "challengeId")]
+    challenge_id: String,
+    #[serde(rename = "credentialId")]
+    credential_id: String,
+    #[serde(rename = "authenticatorData")]
+    authenticator_data: String,
+    #[serde(rename = "clientDataJSON", alias = "clientDataJson")]
+    client_data_json: String,
+    signature: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveReturnTargetRequest {
+    #[serde(rename = "returnTo", alias = "transactionId")]
+    return_to: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RefreshRotateRequest {
+    #[serde(rename = "familyId")]
+    family_id: String,
+    token: String,
+}
+
+fn assertion_from_request(req: &WebauthnAssertionRequest) -> ah_auth::AssertionResponse {
+    ah_auth::AssertionResponse {
+        credential_id: req.credential_id.clone(),
+        authenticator_data: req.authenticator_data.clone(),
+        client_data_json: req.client_data_json.clone(),
+        signature: req.signature.clone(),
+    }
+}
+
+/// Begin a REAL WebAuthn registration ceremony (ES256). Returns a fresh
+/// challenge bound to the authenticated user.
+pub async fn webauthn_registration_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<WebauthnRegistrationOptionsRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    let (challenge_id, challenge, rp_id) =
+        state.hosted_platform.begin_webauthn_registration(&claims.sub, tenant_id).await;
+    Ok(Json(json!({
+        "challengeId": challenge_id,
+        "publicKey": {
+            "challenge": challenge,
+            "rp": { "id": rp_id, "name": "Agent Harbor" },
+            "user": {
+                "id": claims.sub,
+                "displayName": request.display_name.unwrap_or_else(|| "Agent Harbor User".to_string()),
+            },
+            "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+        },
+    })))
+}
+
+/// Finish WebAuthn registration: store the credential public key for the user.
+pub async fn webauthn_registration_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<WebauthnRegistrationVerifyRequest>,
+) -> ServerResult<impl IntoResponse> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    let credential = ah_auth::RegisteredCredential {
+        credential_id: request.credential_id,
+        public_key: request.public_key,
+        sign_count: request.sign_count,
+    };
+    state
+        .hosted_platform
+        .finish_webauthn_registration(&claims.sub, tenant_id, &request.challenge_id, credential)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
+}
+
+/// Begin a REAL WebAuthn authentication ceremony (primary login). Requires a
+/// session that identifies the user (the discoverable-credential flow points to
+/// the canonical user; the local harness authenticates the current session).
+pub async fn webauthn_authentication_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    let (challenge_id, challenge) = state
+        .hosted_platform
+        .begin_webauthn_authentication(&claims.sub, tenant_id, false)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({
+        "challengeId": challenge_id,
+        "publicKey": { "challenge": challenge },
+    })))
+}
+
+/// Verify a REAL WebAuthn authentication assertion and (re)issue a session.
+pub async fn webauthn_authentication_verify(
+    State(state): State<AppState>,
+    Json(request): Json<WebauthnAssertionRequest>,
+) -> ServerResult<impl IntoResponse> {
+    ensure_hosted_enabled(&state)?;
+    let assertion = assertion_from_request(&request);
+    let user = state
+        .hosted_platform
+        .verify_webauthn_assertion(&request.challenge_id, &assertion, false)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    let session = state.hosted_platform.create_browser_session(&user).await;
+    Ok(auth_cookie_response(&user, &session))
+}
+
+/// Begin a WebAuthn second-factor ceremony for the authenticated user.
+pub async fn webauthn_second_factor_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    let (challenge_id, challenge) = state
+        .hosted_platform
+        .begin_webauthn_authentication(&claims.sub, tenant_id, true)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({
+        "challengeId": challenge_id,
+        "publicKey": { "challenge": challenge },
+    })))
+}
+
+/// Verify a WebAuthn second-factor assertion (passkey-as-2FA).
+pub async fn webauthn_second_factor_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<WebauthnAssertionRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let _claims = hosted_claims(&state, &headers).await?;
+    let assertion = assertion_from_request(&request);
+    state
+        .hosted_platform
+        .verify_webauthn_assertion(&request.challenge_id, &assertion, true)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({ "ok": true, "method": "passkey" })))
+}
+
+/// Enroll a REAL authenticator-app TOTP secret + single-use recovery codes.
+pub async fn totp_app_enroll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    let (secret, otpauth_url, recovery_codes) =
+        state.hosted_platform.enroll_totp_app(&claims.sub, tenant_id, &claims.sub).await;
+    Ok(Json(json!({
+        "secret": secret,
+        "otpauthUrl": otpauth_url,
+        "recoveryCodes": recovery_codes,
+    })))
+}
+
+/// Verify a REAL RFC 6238 TOTP code.
+pub async fn totp_app_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TotpVerifyRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    state
+        .hosted_platform
+        .verify_totp_app(&claims.sub, tenant_id, &request.code)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({ "ok": true, "method": "totp" })))
+}
+
+/// Disable authenticator-app TOTP for the user.
+pub async fn totp_app_disable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    state
+        .hosted_platform
+        .disable_totp_app(&claims.sub, tenant_id)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecoveryCodeRequest {
+    code: String,
+}
+
+/// Consume a single-use TOTP recovery code (authenticator lost).
+pub async fn totp_recovery_consume(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RecoveryCodeRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    state
+        .hosted_platform
+        .consume_recovery_code(&claims.sub, tenant_id, &request.code)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Rotate recovery codes after a strong reauthentication.
+pub async fn totp_recovery_rotate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let tenant_id = require_claim_tenant(&claims)?;
+    let recovery_codes = state
+        .hosted_platform
+        .rotate_recovery_codes(&claims.sub, tenant_id)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({ "ok": true, "recoveryCodes": recovery_codes })))
+}
+
+/// Resolve a signed return-target transaction id back to its allowlisted URL.
+pub async fn resolve_return_target(
+    State(state): State<AppState>,
+    Json(request): Json<ResolveReturnTargetRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let target = state
+        .hosted_platform
+        .resolve_return_target(&request.return_to)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    Ok(Json(json!({ "ok": true, "target": target })))
+}
+
+/// Issue a fresh refresh-token family for the authenticated user (on login). The
+/// browser never sees provider tokens; this is the server-managed refresh family
+/// used to mint access tokens with rotation + reuse detection.
+pub async fn refresh_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let (family_id, token) = state
+        .hosted_platform
+        .issue_refresh_family(&claims.sub)
+        .await
+        .map_err(ServerError::Internal)?;
+    Ok(Json(
+        json!({ "ok": true, "familyId": family_id, "token": token }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionRotateRequest {
+    /// The privilege transition that triggered the rotation (login / step_up /
+    /// org_switch).
+    event: String,
+    /// Optional new role set to apply (privilege change).
+    #[serde(default)]
+    roles: Option<Vec<String>>,
+}
+
+/// Rotate the browser session id after a privilege transition (login, step-up
+/// 2FA, acting-org switch). The old session id is invalidated so it can never be
+/// replayed as the new, higher-privilege session.
+pub async fn session_rotate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SessionRotateRequest>,
+) -> ServerResult<Response> {
+    ensure_hosted_enabled(&state)?;
+    let (session, user) = hosted_session_user_from_headers(&state, &headers).await?;
+    // CSRF check (state-changing browser request).
+    let csrf = headers.get(HOSTED_CSRF_HEADER).and_then(|value| value.to_str().ok());
+    if csrf != Some(session.csrf_token.as_str()) {
+        return Err(ServerError::Forbidden("CSRF token is invalid".to_string()));
+    }
+    if let Some(roles) = request.roles {
+        state
+            .hosted_platform
+            .set_user_roles(&user.id, roles)
+            .await
+            .map_err(ServerError::BadRequest)?;
+    }
+    let new_session = state
+        .hosted_platform
+        .rotate_browser_session(&session.id, &request.event)
+        .await
+        .map_err(ServerError::BadRequest)?;
+    let user = state
+        .hosted_platform
+        .user(&user.id)
+        .await
+        .ok_or_else(|| ServerError::Internal("user vanished after rotation".to_string()))?;
+    Ok(auth_cookie_response(&user, &new_session))
+}
+
+/// Rotate a refresh token (family reuse detection). Re-presenting a superseded
+/// token revokes the whole family and is audit-logged.
+pub async fn refresh_rotate(
+    State(state): State<AppState>,
+    Json(request): Json<RefreshRotateRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let (family_id, token) = state
+        .hosted_platform
+        .rotate_refresh_token(&request.family_id, &request.token)
+        .await
+        .map_err(ServerError::Auth)?;
+    Ok(Json(
+        json!({ "ok": true, "familyId": family_id, "token": token }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TwoFactorRequirementRequest {
+    #[serde(rename = "orgId", default)]
+    org_id: Option<String>,
+}
+
+/// Evaluate the 2FA requirement for the authenticated user under platform +
+/// org policy, given the factors they have enrolled. Used to enforce that
+/// privileged roles cannot complete login without a configured second factor.
+pub async fn two_factor_requirement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TwoFactorRequirementRequest>,
+) -> ServerResult<Json<Value>> {
+    ensure_hosted_enabled(&state)?;
+    let claims = hosted_claims(&state, &headers).await?;
+    let requirement = state
+        .hosted_platform
+        .evaluate_two_factor(&claims.sub, request.org_id.as_deref())
+        .await
+        .map_err(ServerError::BadRequest)?;
+    let body = match requirement {
+        ah_auth::TwoFactorRequirement::NotRequired => json!({ "requirement": "not_required" }),
+        ah_auth::TwoFactorRequirement::RequiredButNotEnrolled => {
+            json!({ "requirement": "required_but_not_enrolled" })
+        }
+        ah_auth::TwoFactorRequirement::Required { acceptable_modes } => {
+            let modes: Vec<&str> = acceptable_modes
+                .iter()
+                .map(|mode| match mode {
+                    ah_auth::SecondFactorMode::Passkey => "passkey",
+                    ah_auth::SecondFactorMode::Totp => "totp",
+                })
+                .collect();
+            json!({ "requirement": "required", "acceptableModes": modes })
+        }
+    };
+    Ok(Json(body))
+}
+
 fn ensure_hosted_enabled(state: &AppState) -> ServerResult<()> {
     if state.config.platform.enabled && state.config.platform.local_identity_fixtures_enabled {
         Ok(())
@@ -820,18 +1387,27 @@ fn request_host(headers: &HeaderMap) -> Option<String> {
         .map(|host| host.to_ascii_lowercase())
 }
 
+/// The single canonical, authenticated application origin. It is the only host
+/// that ever holds a session cookie or makes an auth decision.
+const HOSTED_CANONICAL_ORIGIN: &str = "https://agent-harbor.com";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HostedAppHostKind {
-    Production,
+    /// The canonical authenticated origin (`agent-harbor.com`).
+    Canonical,
+    /// An app alias (`agent-harbor.dev`, `www.agent-harbor.dev`,
+    /// `www.agent-harbor.com`) that permanently (308) redirects to the canonical
+    /// origin and never holds a session.
+    Alias,
     Local,
 }
 
 fn hosted_app_host_kind(host: &str) -> Option<HostedAppHostKind> {
     match host {
-        "agent-harbor.com"
-        | "www.agent-harbor.com"
-        | "agent-harbor.dev"
-        | "www.agent-harbor.dev" => Some(HostedAppHostKind::Production),
+        "agent-harbor.com" => Some(HostedAppHostKind::Canonical),
+        "www.agent-harbor.com" | "agent-harbor.dev" | "www.agent-harbor.dev" => {
+            Some(HostedAppHostKind::Alias)
+        }
         "agent-harbor.local"
         | "www.agent-harbor.local"
         | "dev.agent-harbor.local"
@@ -839,6 +1415,42 @@ fn hosted_app_host_kind(host: &str) -> Option<HostedAppHostKind> {
         | "app.agent-harbor.local" => Some(HostedAppHostKind::Local),
         _ => None,
     }
+}
+
+/// An allowlist of path prefixes that may be preserved across the alias→canonical
+/// 308 redirect. Anything else collapses to `/` so an alias can never carry an
+/// arbitrary attacker-chosen path onto the authenticated origin.
+fn canonical_redirect_path(uri: &Uri) -> String {
+    let path = uri.path();
+    let allowed = path == "/"
+        || [
+            "/portal",
+            "/admin",
+            "/auth",
+            "/assets",
+            "/.well-known",
+            "/api/v1",
+        ]
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")));
+    if !allowed {
+        return "/".to_string();
+    }
+    match uri.path_and_query() {
+        Some(pq) => pq.as_str().to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// Build the 308 permanent redirect from an app alias to the canonical origin,
+/// preserving only an allowlisted path. NEVER sets a session cookie.
+fn alias_permanent_redirect(uri: &Uri) -> Response {
+    let location = format!("{HOSTED_CANONICAL_ORIGIN}{}", canonical_redirect_path(uri));
+    Response::builder()
+        .status(StatusCode::PERMANENT_REDIRECT)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .expect("valid 308 alias redirect")
 }
 
 fn is_public_hosted_webui_path(path: &str) -> bool {
@@ -939,14 +1551,6 @@ fn redirect_response(location: String) -> Response {
         .header(header::LOCATION, location)
         .body(Body::empty())
         .expect("valid redirect response")
-}
-
-fn marketing_redirect_location(host: &str, path_and_query: &str) -> String {
-    let return_to = format!("https://{host}{path_and_query}");
-    format!(
-        "{HOSTED_MARKETING_ROOT}?returnTo={}",
-        urlencoding::encode(&return_to)
-    )
 }
 
 fn hosted_return_target(host: &str, uri: &Uri) -> String {

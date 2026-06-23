@@ -788,9 +788,17 @@ pub struct ManagerThinkingIntervention {
 /// and focused regression tests until durable platform identity tables land.
 /// It still models meaningful per-user, per-tenant, and per-challenge state so
 /// hosted auth tokens exercise the same tenant middleware as the rest of the API.
-#[derive(Default)]
 pub struct HostedPlatformStore {
     inner: Mutex<HostedPlatformState>,
+    /// Signed, allowlisted return-target store (marketing → login → app). Has its
+    /// own internal locking, so it lives outside the state Mutex.
+    return_targets: ah_auth::ReturnTargetStore,
+    /// The allowlist of app origins + path shapes for return targets.
+    return_allowlist: ah_auth::ReturnTargetAllowlist,
+    /// Platform-wide 2FA policy.
+    platform_two_factor_policy: ah_auth::PlatformTwoFactorPolicy,
+    /// The relying-party id used for WebAuthn ceremonies on the canonical origin.
+    webauthn_rp_id: String,
 }
 
 #[derive(Default)]
@@ -808,6 +816,54 @@ struct HostedPlatformState {
     oidc_states: HashMap<String, HostedIdentityState>,
     saml_relay_states: HashMap<String, HostedIdentityState>,
     auth_rate_limits: HashMap<String, HostedRateLimitBucket>,
+    // M15 hosted identity production-readiness state.
+    /// Real WebAuthn (ES256) credentials per user, keyed by user id.
+    webauthn_credentials: HashMap<String, Vec<ah_auth::RegisteredCredential>>,
+    /// Live WebAuthn challenges (registration + authentication), keyed by id.
+    webauthn_challenges: HashMap<String, HostedWebauthnChallenge>,
+    /// Per-user TOTP enrollment with the real RFC 6238 secret + recovery hashes.
+    totp_apps: HashMap<String, HostedTotpApp>,
+    /// Refresh-token families for the hosted refresh-reuse-revocation contract.
+    refresh_families: ah_auth::RefreshTokenFamilyStore,
+    /// Audit log for 2FA + security events.
+    audit_log: Vec<HostedAuditEvent>,
+    /// Org-level 2FA policy by org id.
+    org_two_factor_policies: HashMap<String, ah_auth::OrgTwoFactorPolicy>,
+}
+
+/// One WebAuthn challenge bound to a user + ceremony kind.
+#[derive(Clone, Debug)]
+struct HostedWebauthnChallenge {
+    challenge: String,
+    user_id: String,
+    tenant_id: String,
+    kind: HostedWebauthnCeremony,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostedWebauthnCeremony {
+    Registration,
+    Authentication,
+    SecondFactor,
+}
+
+/// Per-user authenticator-app TOTP enrollment with single-use recovery codes.
+#[derive(Clone, Debug)]
+pub struct HostedTotpApp {
+    pub user_id: String,
+    pub tenant_id: String,
+    pub secret_base32: String,
+    pub verified: bool,
+    /// SHA-256 hashes of the as-yet-unused recovery codes.
+    pub recovery_hashes: Vec<String>,
+}
+
+/// An audit-log record for security/2FA events.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HostedAuditEvent {
+    pub user_id: String,
+    pub event: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -903,6 +959,12 @@ const HOSTED_AUTH_RATE_LIMIT_ATTEMPTS: u32 = 5;
 const HOSTED_AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const HOSTED_BROWSER_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const HOSTED_BROWSER_SESSION_TTL_ENV: &str = "AH_HOSTED_BROWSER_SESSION_TTL_SECONDS";
+/// Signing key for return-target transaction ids (local readiness fixture).
+const HOSTED_RETURN_TARGET_KEY: &[u8; 32] = b"agent-harbor-return-target-key!!";
+/// Return-target transactions live for five minutes.
+const HOSTED_RETURN_TARGET_TTL_SECONDS: i64 = 300;
+/// Number of single-use recovery codes generated at TOTP enrollment.
+const HOSTED_RECOVERY_CODE_COUNT: usize = 10;
 
 #[derive(Clone, Debug)]
 pub struct HostedTotpEnrollment {
@@ -912,9 +974,30 @@ pub struct HostedTotpEnrollment {
     pub verified: bool,
 }
 
+impl Default for HostedPlatformStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HostedPlatformStore {
     pub fn new() -> Self {
-        Self::default()
+        // The canonical authenticated origin is the only allowlisted return-target
+        // app origin; allowed path shapes mirror the front-door allowlist.
+        let return_allowlist = ah_auth::ReturnTargetAllowlist::new().allow(
+            "https://agent-harbor.com",
+            &["/portal", "/admin", "/auth", "/assets", "/.well-known"],
+        );
+        Self {
+            inner: Mutex::new(HostedPlatformState::default()),
+            return_targets: ah_auth::ReturnTargetStore::new(
+                *HOSTED_RETURN_TARGET_KEY,
+                HOSTED_RETURN_TARGET_TTL_SECONDS,
+            ),
+            return_allowlist,
+            platform_two_factor_policy: ah_auth::PlatformTwoFactorPolicy::default(),
+            webauthn_rp_id: "agent-harbor.com".to_string(),
+        }
     }
 
     pub async fn create_user(
@@ -1376,6 +1459,538 @@ impl HostedPlatformStore {
     ) -> Result<HostedIdentityState, String> {
         self.consume_identity_state(HostedIdentityStateKind::Oidc, provider, state_id)
             .await
+    }
+
+    // ===================================================================
+    // M15: return-target, real WebAuthn, real TOTP, social linking,
+    // refresh families, session rotation, 2FA policy + audit.
+    // ===================================================================
+
+    /// Validate a requested return target against the allowlist and mint a signed,
+    /// short-lived transaction id (the only thing carried through the flow).
+    /// Returns `Err` for a foreign origin / unsafe URI (open-redirect guard).
+    pub async fn mint_return_target(&self, requested: &str) -> Result<String, String> {
+        self.return_targets
+            .mint(&self.return_allowlist, requested, chrono::Utc::now())
+            .map(|tx| tx.id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Resolve a signed return-target transaction id back to its absolute URL
+    /// (single-use; verifies signature + expiry).
+    pub async fn resolve_return_target(&self, transaction_id: &str) -> Result<String, String> {
+        self.return_targets
+            .resolve(transaction_id, chrono::Utc::now())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Begin a real WebAuthn registration ceremony: mint a challenge bound to the
+    /// user. Returns `(challenge_id, challenge, rp_id)`.
+    pub async fn begin_webauthn_registration(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+    ) -> (String, String, String) {
+        let challenge_id = uuid::Uuid::new_v4().to_string();
+        let challenge = ah_auth::generate_challenge();
+        let mut guard = self.inner.lock().await;
+        guard.webauthn_challenges.insert(
+            challenge_id.clone(),
+            HostedWebauthnChallenge {
+                challenge: challenge.clone(),
+                user_id: user_id.to_string(),
+                tenant_id: tenant_id.to_string(),
+                kind: HostedWebauthnCeremony::Registration,
+            },
+        );
+        (challenge_id, challenge, self.webauthn_rp_id.clone())
+    }
+
+    /// Finish WebAuthn registration: consume the challenge and persist the
+    /// credential (public key) for the user.
+    pub async fn finish_webauthn_registration(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        challenge_id: &str,
+        credential: ah_auth::RegisteredCredential,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().await;
+        let challenge = guard
+            .webauthn_challenges
+            .remove(challenge_id)
+            .ok_or_else(|| "webauthn registration challenge is required".to_string())?;
+        if challenge.user_id != user_id
+            || challenge.tenant_id != tenant_id
+            || challenge.kind != HostedWebauthnCeremony::Registration
+        {
+            return Err("webauthn registration challenge is not valid for this user".to_string());
+        }
+        guard
+            .webauthn_credentials
+            .entry(user_id.to_string())
+            .or_default()
+            .push(credential);
+        guard.audit_log.push(HostedAuditEvent {
+            user_id: user_id.to_string(),
+            event: "passkey_registered".to_string(),
+            detail: None,
+        });
+        Ok(())
+    }
+
+    /// Whether a user has at least one registered WebAuthn credential.
+    pub async fn user_has_passkey(&self, user_id: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .webauthn_credentials
+            .get(user_id)
+            .map(|c| !c.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Begin a WebAuthn authentication or second-factor ceremony for a user.
+    pub async fn begin_webauthn_authentication(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        second_factor: bool,
+    ) -> Result<(String, String), String> {
+        let challenge_id = uuid::Uuid::new_v4().to_string();
+        let challenge = ah_auth::generate_challenge();
+        let mut guard = self.inner.lock().await;
+        if !guard.webauthn_credentials.get(user_id).is_some_and(|c| !c.is_empty()) {
+            return Err("user has no registered passkey".to_string());
+        }
+        guard.webauthn_challenges.insert(
+            challenge_id.clone(),
+            HostedWebauthnChallenge {
+                challenge: challenge.clone(),
+                user_id: user_id.to_string(),
+                tenant_id: tenant_id.to_string(),
+                kind: if second_factor {
+                    HostedWebauthnCeremony::SecondFactor
+                } else {
+                    HostedWebauthnCeremony::Authentication
+                },
+            },
+        );
+        Ok((challenge_id, challenge))
+    }
+
+    /// Verify a real WebAuthn assertion against a user's registered credentials.
+    /// On success updates the credential's signature counter (clone detection).
+    pub async fn verify_webauthn_assertion(
+        &self,
+        challenge_id: &str,
+        assertion: &ah_auth::AssertionResponse,
+        second_factor: bool,
+    ) -> Result<HostedUser, String> {
+        let mut guard = self.inner.lock().await;
+        let challenge = guard
+            .webauthn_challenges
+            .remove(challenge_id)
+            .ok_or_else(|| "webauthn challenge is unknown or already used".to_string())?;
+        let expected_kind = if second_factor {
+            HostedWebauthnCeremony::SecondFactor
+        } else {
+            HostedWebauthnCeremony::Authentication
+        };
+        if challenge.kind != expected_kind {
+            return Err("webauthn challenge has the wrong ceremony type".to_string());
+        }
+        let user_id = challenge.user_id.clone();
+        let credentials = guard
+            .webauthn_credentials
+            .get_mut(&user_id)
+            .ok_or_else(|| "user has no registered passkey".to_string())?;
+        let credential = credentials
+            .iter_mut()
+            .find(|c| c.credential_id == assertion.credential_id)
+            .ok_or_else(|| "credential is not registered for this user".to_string())?;
+        let new_count = ah_auth::verify_assertion(credential, &challenge.challenge, assertion)
+            .map_err(|err| err.to_string())?;
+        // Reject a non-advancing counter (cloned authenticator) when both are > 0.
+        if new_count != 0 && new_count <= credential.sign_count {
+            return Err("webauthn signature counter did not advance (possible clone)".to_string());
+        }
+        credential.sign_count = new_count;
+        let user = guard
+            .users_by_id
+            .get(&user_id)
+            .cloned()
+            .ok_or_else(|| "challenge user no longer exists".to_string())?;
+        guard.audit_log.push(HostedAuditEvent {
+            user_id: user_id.clone(),
+            event: if second_factor {
+                "second_factor_passkey_verified".to_string()
+            } else {
+                "passkey_login".to_string()
+            },
+            detail: None,
+        });
+        Ok(user)
+    }
+
+    /// Enroll a real RFC 6238 TOTP secret + single-use recovery codes. Returns the
+    /// Base32 secret, the otpauth URI, and the plaintext recovery codes (shown
+    /// once). The enrollment is unverified until the first code is confirmed.
+    pub async fn enroll_totp_app(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        account_label: &str,
+    ) -> (String, String, Vec<String>) {
+        let secret = ah_auth::TotpSecret::generate();
+        let recovery = ah_auth::generate_recovery_codes(HOSTED_RECOVERY_CODE_COUNT);
+        let otpauth = secret.provisioning_uri("Agent Harbor", account_label);
+        let mut guard = self.inner.lock().await;
+        guard.totp_apps.insert(
+            user_id.to_string(),
+            HostedTotpApp {
+                user_id: user_id.to_string(),
+                tenant_id: tenant_id.to_string(),
+                secret_base32: secret.base32.clone(),
+                verified: false,
+                recovery_hashes: recovery.hashes.clone(),
+            },
+        );
+        guard.audit_log.push(HostedAuditEvent {
+            user_id: user_id.to_string(),
+            event: "totp_enrolled".to_string(),
+            detail: None,
+        });
+        (secret.base32, otpauth, recovery.plaintext)
+    }
+
+    /// Verify a TOTP code against the user's enrolled secret (real RFC 6238).
+    /// Marks the enrollment verified on first success.
+    pub async fn verify_totp_app(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        code: &str,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().await;
+        let app = guard
+            .totp_apps
+            .get_mut(user_id)
+            .ok_or_else(|| "totp enrollment is required".to_string())?;
+        if app.tenant_id != tenant_id {
+            return Err("totp enrollment belongs to a different tenant".to_string());
+        }
+        let secret =
+            ah_auth::TotpSecret::from_base32(&app.secret_base32).map_err(|err| err.to_string())?;
+        let now = chrono::Utc::now().timestamp() as u64;
+        secret
+            .verify(code, now, ah_auth::totp::TOTP_DEFAULT_SKEW_STEPS)
+            .map_err(|err| err.to_string())?;
+        if !app.verified {
+            app.verified = true;
+            guard.audit_log.push(HostedAuditEvent {
+                user_id: user_id.to_string(),
+                event: "totp_verified".to_string(),
+                detail: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Compute the current TOTP code for a user (used by the test harness to act
+    /// as the authenticator app; never exposed over the network).
+    pub async fn current_totp_code(&self, user_id: &str) -> Option<String> {
+        let guard = self.inner.lock().await;
+        let app = guard.totp_apps.get(user_id)?;
+        let secret = ah_auth::TotpSecret::from_base32(&app.secret_base32).ok()?;
+        Some(secret.code_at(chrono::Utc::now().timestamp() as u64))
+    }
+
+    /// Consume a single-use recovery code (used when the authenticator is lost).
+    pub async fn consume_recovery_code(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        code: &str,
+    ) -> Result<(), String> {
+        let hash = ah_auth::hash_recovery_code(code);
+        let mut guard = self.inner.lock().await;
+        let app = guard
+            .totp_apps
+            .get_mut(user_id)
+            .ok_or_else(|| "totp enrollment is required".to_string())?;
+        if app.tenant_id != tenant_id {
+            return Err("totp enrollment belongs to a different tenant".to_string());
+        }
+        let pos = app
+            .recovery_hashes
+            .iter()
+            .position(|h| h == &hash)
+            .ok_or_else(|| "recovery code is invalid or already used".to_string())?;
+        app.recovery_hashes.remove(pos);
+        guard.audit_log.push(HostedAuditEvent {
+            user_id: user_id.to_string(),
+            event: "recovery_code_used".to_string(),
+            detail: None,
+        });
+        Ok(())
+    }
+
+    /// Disable authenticator-app TOTP for a user (requires the enrollment to
+    /// exist). Audit-logged.
+    pub async fn disable_totp_app(&self, user_id: &str, tenant_id: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().await;
+        let app = guard
+            .totp_apps
+            .get(user_id)
+            .ok_or_else(|| "totp enrollment is required".to_string())?;
+        if app.tenant_id != tenant_id {
+            return Err("totp enrollment belongs to a different tenant".to_string());
+        }
+        guard.totp_apps.remove(user_id);
+        guard.audit_log.push(HostedAuditEvent {
+            user_id: user_id.to_string(),
+            event: "totp_disabled".to_string(),
+            detail: None,
+        });
+        Ok(())
+    }
+
+    /// Rotate the recovery codes after a strong reauthentication. Returns the new
+    /// plaintext set (shown once).
+    pub async fn rotate_recovery_codes(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let recovery = ah_auth::generate_recovery_codes(HOSTED_RECOVERY_CODE_COUNT);
+        let mut guard = self.inner.lock().await;
+        let app = guard
+            .totp_apps
+            .get_mut(user_id)
+            .ok_or_else(|| "totp enrollment is required".to_string())?;
+        if app.tenant_id != tenant_id {
+            return Err("totp enrollment belongs to a different tenant".to_string());
+        }
+        app.recovery_hashes = recovery.hashes.clone();
+        guard.audit_log.push(HostedAuditEvent {
+            user_id: user_id.to_string(),
+            event: "recovery_codes_rotated".to_string(),
+            detail: None,
+        });
+        Ok(recovery.plaintext)
+    }
+
+    /// Resolve or create a local user for a verified social provider profile,
+    /// applying the central account-linking rule. `confirmed_link` is set when the
+    /// user explicitly opted to link to an existing email-matched account.
+    /// Returns `(user, action)` where action is created/existing/linked.
+    pub async fn upsert_social_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+        name: Option<String>,
+        provider_email_verified: bool,
+        confirmed_link: bool,
+    ) -> Result<(HostedUser, String), String> {
+        let normalized_email = normalize_email(email)?;
+        let mut guard = self.inner.lock().await;
+
+        // Existing identity: a user whose roles already include this exact
+        // (issuer, subject) identity marker.
+        let identity_marker = format!("identity:{issuer}:{subject}");
+        let existing_identity_user = guard
+            .users_by_id
+            .values()
+            .find(|u| u.roles.iter().any(|r| r == &identity_marker))
+            .map(|u| u.id.clone());
+        let existing_email_user = guard
+            .users_by_email
+            .get(&normalized_email)
+            .filter(|u| u.roles.iter().all(|r| r != &identity_marker))
+            .map(|u| u.id.clone());
+
+        let ctx = ah_auth::AccountLinkContext {
+            existing_identity_user,
+            existing_email_user,
+            provider_email_verified,
+            user_confirmed_link: confirmed_link,
+        };
+
+        match ah_auth::decide_account_link(&ctx) {
+            ah_auth::AccountLinkDecision::SignInExisting { user_id } => {
+                let user = guard.users_by_id.get(&user_id).cloned().ok_or("user vanished")?;
+                Ok((user, "existing".to_string()))
+            }
+            ah_auth::AccountLinkDecision::LinkToExisting { user_id } => {
+                let user = {
+                    let user = guard.users_by_id.get_mut(&user_id).ok_or("user vanished")?;
+                    user.roles.push(identity_marker.clone());
+                    user.clone()
+                };
+                guard.users_by_email.insert(user.email.clone(), user.clone());
+                guard.audit_log.push(HostedAuditEvent {
+                    user_id: user_id.clone(),
+                    event: "social_identity_linked".to_string(),
+                    detail: Some(issuer.to_string()),
+                });
+                Ok((user, "linked".to_string()))
+            }
+            ah_auth::AccountLinkDecision::RequireConfirmation { user_id } => Err(format!(
+                "account with email {normalized_email} already exists (user {user_id}); explicit confirmation required to link {issuer}"
+            )),
+            ah_auth::AccountLinkDecision::CreateNew => {
+                let user_id = uuid::Uuid::new_v4().to_string();
+                let tenant_id = uuid::Uuid::new_v4().to_string();
+                let user = HostedUser {
+                    id: user_id.clone(),
+                    tenant_id,
+                    email: normalized_email.clone(),
+                    name,
+                    role: "member".to_string(),
+                    roles: vec!["user".to_string(), identity_marker.clone()],
+                    password_hash: String::new(),
+                };
+                guard.users_by_email.insert(normalized_email, user.clone());
+                guard.users_by_id.insert(user_id.clone(), user.clone());
+                guard.audit_log.push(HostedAuditEvent {
+                    user_id,
+                    event: "social_account_created".to_string(),
+                    detail: Some(issuer.to_string()),
+                });
+                Ok((user, "created".to_string()))
+            }
+        }
+    }
+
+    /// Start a refresh-token family for a user (on login).
+    pub async fn issue_refresh_family(&self, user_id: &str) -> Result<(String, String), String> {
+        let guard = self.inner.lock().await;
+        let issued = guard.refresh_families.issue(user_id).map_err(|e| e.to_string())?;
+        Ok((issued.family_id, issued.raw_token))
+    }
+
+    /// Rotate a refresh token. Re-presenting a superseded token revokes the family
+    /// and writes an audit-log entry (theft signal).
+    pub async fn rotate_refresh_token(
+        &self,
+        family_id: &str,
+        presented: &str,
+    ) -> Result<(String, String), String> {
+        let mut guard = self.inner.lock().await;
+        match guard.refresh_families.rotate(family_id, presented, chrono::Utc::now()) {
+            Ok(issued) => Ok((issued.family_id, issued.raw_token)),
+            Err(ah_auth::RefreshError::ReuseDetected) => {
+                guard.audit_log.push(HostedAuditEvent {
+                    user_id: family_id.to_string(),
+                    event: "refresh_token_reuse_detected".to_string(),
+                    detail: Some("family revoked".to_string()),
+                });
+                Err("refresh token reuse detected — family revoked".to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Whether a refresh family is revoked.
+    pub async fn refresh_family_revoked(&self, family_id: &str) -> bool {
+        self.inner.lock().await.refresh_families.is_revoked(family_id).unwrap_or(true)
+    }
+
+    /// Rotate a browser session id (privilege change: login, step-up, org switch).
+    /// Deletes the old session record and mints a new one for the same user, so a
+    /// pre-rotation session id can never be replayed.
+    pub async fn rotate_browser_session(
+        &self,
+        old_session_id: &str,
+        event: &str,
+    ) -> Result<HostedBrowserSession, String> {
+        let mut guard = self.inner.lock().await;
+        let old = guard
+            .sessions
+            .remove(old_session_id)
+            .ok_or_else(|| "session not found".to_string())?;
+        let user_id = old.user_id.clone();
+        let session = HostedBrowserSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: old.user_id,
+            tenant_id: old.tenant_id,
+            csrf_token: uuid::Uuid::new_v4().to_string(),
+            expires_at: Instant::now() + hosted_browser_session_ttl(),
+        };
+        guard.sessions.insert(session.id.clone(), session.clone());
+        guard.audit_log.push(HostedAuditEvent {
+            user_id,
+            event: format!("session_rotated:{event}"),
+            detail: None,
+        });
+        Ok(session)
+    }
+
+    /// Set a user's roles (e.g. a privilege change). Audit-logged.
+    pub async fn set_user_roles(&self, user_id: &str, roles: Vec<String>) -> Result<(), String> {
+        let mut guard = self.inner.lock().await;
+        let user =
+            guard.users_by_id.get_mut(user_id).ok_or_else(|| "user not found".to_string())?;
+        user.roles = roles.clone();
+        let email = user.email.clone();
+        if let Some(by_email) = guard.users_by_email.get_mut(&email) {
+            by_email.roles = roles;
+        }
+        Ok(())
+    }
+
+    /// Set an org-level 2FA policy.
+    pub async fn set_org_two_factor_policy(
+        &self,
+        org_id: &str,
+        policy: ah_auth::OrgTwoFactorPolicy,
+    ) {
+        self.inner
+            .lock()
+            .await
+            .org_two_factor_policies
+            .insert(org_id.to_string(), policy);
+    }
+
+    /// Evaluate whether 2FA is required for a user (platform + optional org policy)
+    /// given the factors they have enrolled.
+    pub async fn evaluate_two_factor(
+        &self,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<ah_auth::TwoFactorRequirement, String> {
+        let guard = self.inner.lock().await;
+        let user = guard.users_by_id.get(user_id).ok_or("user not found")?;
+        let org_policy = org_id
+            .and_then(|id| guard.org_two_factor_policies.get(id).copied())
+            .unwrap_or_default();
+        let mut enrolled = Vec::new();
+        if guard.webauthn_credentials.get(user_id).is_some_and(|c| !c.is_empty()) {
+            enrolled.push(ah_auth::SecondFactorMode::Passkey);
+        }
+        if guard.totp_apps.get(user_id).is_some_and(|a| a.verified) {
+            enrolled.push(ah_auth::SecondFactorMode::Totp);
+        }
+        Ok(ah_auth::evaluate_two_factor_requirement(
+            &self.platform_two_factor_policy,
+            &org_policy,
+            &user.roles,
+            &enrolled,
+        ))
+    }
+
+    /// Snapshot of audit-log events for a user (test/observability helper).
+    pub async fn audit_events_for(&self, user_id: &str) -> Vec<HostedAuditEvent> {
+        self.inner
+            .lock()
+            .await
+            .audit_log
+            .iter()
+            .filter(|e| e.user_id == user_id)
+            .cloned()
+            .collect()
     }
 
     async fn create_identity_state(

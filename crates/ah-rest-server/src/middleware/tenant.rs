@@ -254,6 +254,15 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path == "/api/v1/auth/oauth/github/callback"
         || path == "/api/v1/auth/passkeys/authentication/options"
         || path == "/api/v1/auth/passkeys/authentication/verify"
+        // M15: real WebAuthn primary-login assertion is pre-session (the user is
+        // proving identity), and the return-target / refresh-rotation endpoints
+        // resolve their own signed tokens — none require a tenant session.
+        || path == "/api/v1/auth/webauthn/authentication/verify"
+        || path == "/api/v1/auth/return-target/resolve"
+        || path == "/api/v1/auth/refresh/rotate"
+        // M15: generic social provider start/callback (GitHub, Google, Apple,
+        // Microsoft, GitLab) are pre-session like the github + SSO routes.
+        || is_public_social_path(path)
         || is_public_sso_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
@@ -267,6 +276,15 @@ fn is_public_sso_path(path: &str) -> bool {
         || rest.ends_with("/oidc/callback")
         || rest.ends_with("/saml/start")
         || rest.ends_with("/saml/acs")
+}
+
+/// Generic social-provider start/callback routes are pre-session (the user is
+/// not yet authenticated), exactly like the github OAuth + enterprise SSO routes.
+fn is_public_social_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/auth/social/") else {
+        return false;
+    };
+    rest.ends_with("/start") || rest.ends_with("/callback")
 }
 
 fn is_agentfs_share_bearer_request(

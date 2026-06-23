@@ -70,6 +70,11 @@ ah-notification-routing = { workspace = true }
 # assertion (`security::ensure_hosted_db_safe`) that the real hosted server
 # runs on startup so the M0b foundation is no longer runtime-dead.
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+# ah-auth provides the real M15 identity primitives reused by the hosted
+# readiness handlers: WebAuthn (ES256) ceremonies, RFC 6238 TOTP + recovery
+# codes, the 2FA policy model, signed return-targets, refresh-token families,
+# and the account-linking rule.
+ah-auth = { path = "../../platform/crates/ah-auth" }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }

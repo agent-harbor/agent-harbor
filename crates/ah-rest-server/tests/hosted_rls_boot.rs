@@ -100,7 +100,10 @@ fn url_with_database(admin_url: &str, dbname: &str) -> String {
         Some((head, q)) => (head, Some(q)),
         None => (rest, None),
     };
-    let authority = authority_and_path.rsplit_once('/').map(|(a, _)| a).unwrap_or(authority_and_path);
+    let authority = authority_and_path
+        .rsplit_once('/')
+        .map(|(a, _)| a)
+        .unwrap_or(authority_and_path);
     match query {
         Some(q) => format!("{scheme}://{authority}/{dbname}?{q}"),
         None => format!("{scheme}://{authority}/{dbname}"),

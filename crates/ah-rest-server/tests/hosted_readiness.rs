@@ -388,12 +388,12 @@ async fn e2e_logged_out_app_hostname_redirects_to_marketing() {
     let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
     let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
 
-    for host in [
-        "agent-harbor.com",
-        "www.agent-harbor.com",
-        "agent-harbor.dev",
-        "www.agent-harbor.dev",
-    ] {
+    // Only the canonical origin (agent-harbor.com) makes an auth decision and
+    // sends a logged-out browser to the marketing site. The dev/www aliases
+    // 308-redirect to canonical first (covered by
+    // hosted_dev_and_www_redirect_to_canonical_no_session_cookie).
+    {
+        let host = "agent-harbor.com";
         let response = client
             .get(format!("{base_url}/portal/tasks?filter=mine"))
             .header(header::HOST, host)
@@ -1922,6 +1922,902 @@ async fn hosted_saml_acs_rejects_invalid_signed_claims() {
             StatusCode::BAD_REQUEST,
             "SAML fixture must reject invalid signed {case} claims"
         );
+    }
+
+    handle.abort();
+}
+
+// ===========================================================================
+// M15 hosted identity production-readiness tests.
+// ===========================================================================
+
+/// M15: local OIDC/OAuth mocks exercise GitHub, Google, Apple, Microsoft, AND
+/// GitLab profile resolution + account-linking — no live provider accounts.
+#[tokio::test]
+async fn test_mock_social_oidc_provider_profiles() {
+    let mut log = TestLog::new("hosted-social-oidc-profiles");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+
+    // Each provider returns a distinct (subject,email) → a fresh account.
+    for provider in ["github", "google", "apple", "microsoft", "gitlab"] {
+        let start = client
+            .post(format!("{base_url}/api/v1/auth/social/{provider}/start"))
+            .json(&json!({
+                "redirectUri": format!("http://app.agent-harbor.local/auth/oauth/{provider}/callback"),
+                "email": format!("{provider}-user@agent-harbor.local"),
+            }))
+            .send()
+            .await
+            .expect("social start");
+        let start_status = start.status();
+        let start_body: Value = start.json().await.expect("social start json");
+        log.record(format!(
+            "{provider} start status: {start_status}, body: {start_body}"
+        ));
+        assert_eq!(start_status, StatusCode::OK);
+        assert_eq!(start_body["provider"], provider);
+        let state = start_body["state"].as_str().expect("social state").to_string();
+        assert!(
+            start_body["authorizationUrl"]
+                .as_str()
+                .is_some_and(|u| u.contains(&format!("/social/{provider}?"))),
+            "{provider} authorize url must target the local mock IdP"
+        );
+        // The adapter-built upstream URL proves the real provider adapter ran.
+        assert!(start_body["upstreamAuthorizeUrl"].as_str().is_some_and(|u| !u.is_empty()));
+
+        let callback = client
+            .post(format!("{base_url}/api/v1/auth/social/{provider}/callback"))
+            .json(&json!({
+                "subject": format!("{provider}-subject-1"),
+                "email": format!("{provider}-user@agent-harbor.local"),
+                "name": format!("{provider} User"),
+                "emailVerified": true,
+                "state": state,
+            }))
+            .send()
+            .await
+            .expect("social callback");
+        let cb_status = callback.status();
+        let cb_body: Value = callback.json().await.expect("social callback json");
+        log.record(format!(
+            "{provider} callback status: {cb_status}, body: {cb_body}"
+        ));
+        assert_eq!(cb_status, StatusCode::OK);
+        assert_eq!(cb_body["provider"], provider);
+        assert_eq!(cb_body["accountAction"], "created");
+    }
+
+    // Account-linking: a SECOND provider returning the SAME email as an existing
+    // account is NOT auto-linked without explicit confirmation.
+    let shared_email = format!("shared-{}@agent-harbor.local", Uuid::new_v4());
+
+    // First identity (github) creates the account.
+    let github_state = social_start(&client, &base_url, "github", &shared_email).await;
+    let first = social_callback(
+        &client,
+        &base_url,
+        "github",
+        "github-shared-subject",
+        &shared_email,
+        true,
+        false,
+        &github_state,
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // Second identity (gitlab), same email, NO confirmation → rejected (no auto-link).
+    let gitlab_state = social_start(&client, &base_url, "gitlab", &shared_email).await;
+    let no_confirm = social_callback(
+        &client,
+        &base_url,
+        "gitlab",
+        "gitlab-shared-subject",
+        &shared_email,
+        true,
+        false,
+        &gitlab_state,
+    )
+    .await;
+    let no_confirm_status = no_confirm.status();
+    log.record(format!(
+        "gitlab same-email no-confirm status: {no_confirm_status}"
+    ));
+    assert_eq!(
+        no_confirm_status,
+        StatusCode::BAD_REQUEST,
+        "two providers sharing an email must NOT auto-link without explicit confirmation"
+    );
+
+    // Second identity, same email, WITH confirmation → linked.
+    let gitlab_state2 = social_start(&client, &base_url, "gitlab", &shared_email).await;
+    let confirmed = social_callback(
+        &client,
+        &base_url,
+        "gitlab",
+        "gitlab-shared-subject",
+        &shared_email,
+        true,
+        true,
+        &gitlab_state2,
+    )
+    .await;
+    let confirmed_status = confirmed.status();
+    let confirmed_body: Value = confirmed.json().await.expect("confirmed link json");
+    log.record(format!(
+        "gitlab same-email confirmed status: {confirmed_status}, body: {confirmed_body}"
+    ));
+    assert_eq!(confirmed_status, StatusCode::OK);
+    assert_eq!(confirmed_body["accountAction"], "linked");
+
+    handle.abort();
+}
+
+async fn social_start(client: &Client, base_url: &str, provider: &str, email: &str) -> String {
+    let start = client
+        .post(format!("{base_url}/api/v1/auth/social/{provider}/start"))
+        .json(&json!({
+            "redirectUri": format!("http://app.agent-harbor.local/auth/oauth/{provider}/callback"),
+            "email": email,
+        }))
+        .send()
+        .await
+        .expect("social start");
+    assert_eq!(start.status(), StatusCode::OK);
+    let body: Value = start.json().await.expect("social start json");
+    body["state"].as_str().expect("state").to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn social_callback(
+    client: &Client,
+    base_url: &str,
+    provider: &str,
+    subject: &str,
+    email: &str,
+    email_verified: bool,
+    confirm_link: bool,
+    state: &str,
+) -> reqwest::Response {
+    client
+        .post(format!("{base_url}/api/v1/auth/social/{provider}/callback"))
+        .json(&json!({
+            "subject": subject,
+            "email": email,
+            "name": "Shared User",
+            "emailVerified": email_verified,
+            "confirmLink": confirm_link,
+            "state": state,
+        }))
+        .send()
+        .await
+        .expect("social callback")
+}
+
+/// M15: real WebAuthn (ES256) registration challenge + authentication assertion.
+#[tokio::test]
+async fn test_passkey_registration_and_login() {
+    let mut log = TestLog::new("hosted-webauthn-register-login");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+
+    // Registration: get a challenge, sign with a virtual authenticator, store key.
+    let options = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/registration/options"
+        ))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "displayName": "Yubikey 5C" }))
+        .send()
+        .await
+        .expect("registration options");
+    assert_eq!(options.status(), StatusCode::OK);
+    let options_body: Value = options.json().await.expect("registration options json");
+    let reg_challenge_id = options_body["challengeId"].as_str().expect("challengeId").to_string();
+    let rp_id = options_body["publicKey"]["rp"]["id"].as_str().expect("rp id").to_string();
+
+    let mut authenticator = ah_auth::VirtualAuthenticator::new(&rp_id);
+    let credential = authenticator.registered_credential();
+    let verify = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/registration/verify"
+        ))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({
+            "challengeId": reg_challenge_id,
+            "credentialId": credential.credential_id,
+            "publicKey": credential.public_key,
+            "signCount": credential.sign_count,
+        }))
+        .send()
+        .await
+        .expect("registration verify");
+    let verify_status = verify.status();
+    log.record(format!("registration verify status: {verify_status}"));
+    assert_eq!(verify_status, StatusCode::CREATED);
+
+    // Replaying the registration challenge fails (single-use).
+    let replay = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/registration/verify"
+        ))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({
+            "challengeId": reg_challenge_id,
+            "credentialId": credential.credential_id,
+            "publicKey": credential.public_key,
+            "signCount": credential.sign_count,
+        }))
+        .send()
+        .await
+        .expect("registration replay");
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+
+    // Authentication: fresh challenge, REAL ES256 assertion.
+    let auth_options = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/authentication/options"
+        ))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .send()
+        .await
+        .expect("authentication options");
+    assert_eq!(auth_options.status(), StatusCode::OK);
+    let auth_options_body: Value = auth_options.json().await.expect("auth options json");
+    let auth_challenge_id =
+        auth_options_body["challengeId"].as_str().expect("auth challengeId").to_string();
+    let challenge = auth_options_body["publicKey"]["challenge"]
+        .as_str()
+        .expect("challenge")
+        .to_string();
+
+    let assertion = authenticator.sign_assertion(&challenge, &format!("https://{rp_id}"));
+    let auth_verify = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/authentication/verify"
+        ))
+        .json(&json!({
+            "challengeId": auth_challenge_id,
+            "credentialId": assertion.credential_id,
+            "authenticatorData": assertion.authenticator_data,
+            "clientDataJSON": assertion.client_data_json,
+            "signature": assertion.signature,
+        }))
+        .send()
+        .await
+        .expect("authentication verify");
+    let auth_status = auth_verify.status();
+    let auth_headers = auth_verify.headers().clone();
+    let auth_body: Value = auth_verify.json().await.expect("auth verify json");
+    log.record(format!(
+        "authentication verify status: {auth_status}, body: {auth_body}"
+    ));
+    assert_eq!(auth_status, StatusCode::OK);
+    assert!(auth_body.get("accessToken").is_none());
+    assert!(response_cookie(&auth_headers, "ah_hosted_session").contains("HttpOnly"));
+
+    // A tampered signature is rejected (real crypto, not a string compare).
+    let auth_options2 = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/authentication/options"
+        ))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .send()
+        .await
+        .expect("authentication options 2");
+    let auth_options2_body: Value = auth_options2.json().await.expect("auth options 2 json");
+    let challenge_id2 =
+        auth_options2_body["challengeId"].as_str().expect("challengeId 2").to_string();
+    let challenge2 = auth_options2_body["publicKey"]["challenge"]
+        .as_str()
+        .expect("challenge 2")
+        .to_string();
+    let mut good = authenticator.sign_assertion(&challenge2, &format!("https://{rp_id}"));
+    // Corrupt the base64url signature.
+    good.signature = "AAAA".to_string();
+    let bad = client
+        .post(format!(
+            "{base_url}/api/v1/auth/webauthn/authentication/verify"
+        ))
+        .json(&json!({
+            "challengeId": challenge_id2,
+            "credentialId": good.credential_id,
+            "authenticatorData": good.authenticator_data,
+            "clientDataJSON": good.client_data_json,
+            "signature": good.signature,
+        }))
+        .send()
+        .await
+        .expect("authentication verify bad sig");
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    handle.abort();
+}
+
+/// M15: real authenticator-app TOTP enroll/verify/disable + single-use recovery.
+#[tokio::test]
+#[serial(hosted_env)]
+async fn test_totp_second_factor_flow() {
+    let mut log = TestLog::new("hosted-totp-second-factor");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::new();
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+
+    // Enroll: a real Base32 secret + otpauth URI + recovery codes.
+    let enroll = client
+        .post(format!("{base_url}/api/v1/auth/2fa/totp-app/enroll"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .send()
+        .await
+        .expect("totp enroll");
+    assert_eq!(enroll.status(), StatusCode::OK);
+    let enroll_body: Value = enroll.json().await.expect("totp enroll json");
+    let secret = enroll_body["secret"].as_str().expect("secret").to_string();
+    assert!(
+        enroll_body["otpauthUrl"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("otpauth://totp/"))
+    );
+    let recovery_codes: Vec<String> = enroll_body["recoveryCodes"]
+        .as_array()
+        .expect("recovery codes")
+        .iter()
+        .map(|v| v.as_str().expect("recovery code").to_string())
+        .collect();
+    assert_eq!(recovery_codes.len(), 10);
+    log.record(format!(
+        "totp secret={secret}, codes={}",
+        recovery_codes.len()
+    ));
+
+    // A wrong code is rejected.
+    let wrong = client
+        .post(format!("{base_url}/api/v1/auth/2fa/totp-app/verify"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "code": "000000" }))
+        .send()
+        .await
+        .expect("totp wrong");
+    // "000000" is overwhelmingly unlikely to be the live code; assert rejection
+    // only if it isn't the actual current code.
+    let real_code = totp_code(&secret);
+    if real_code != "000000" {
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // The correct, real RFC 6238 code is accepted.
+    let verify = client
+        .post(format!("{base_url}/api/v1/auth/2fa/totp-app/verify"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "code": real_code }))
+        .send()
+        .await
+        .expect("totp verify");
+    let verify_status = verify.status();
+    log.record(format!("totp verify status: {verify_status}"));
+    assert_eq!(verify_status, StatusCode::OK);
+
+    // Recovery code is single-use.
+    let recovery = &recovery_codes[0];
+    let use_recovery = client
+        .post(format!("{base_url}/api/v1/auth/2fa/recovery/consume"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "code": recovery }))
+        .send()
+        .await
+        .expect("recovery consume");
+    assert_eq!(use_recovery.status(), StatusCode::OK);
+    let reuse_recovery = client
+        .post(format!("{base_url}/api/v1/auth/2fa/recovery/consume"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "code": recovery }))
+        .send()
+        .await
+        .expect("recovery reuse");
+    assert_eq!(reuse_recovery.status(), StatusCode::BAD_REQUEST);
+
+    // Rotate recovery codes (after strong reauth) → fresh set; old code dead.
+    let rotate = client
+        .post(format!("{base_url}/api/v1/auth/2fa/recovery/rotate"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .send()
+        .await
+        .expect("recovery rotate");
+    assert_eq!(rotate.status(), StatusCode::OK);
+    let rotate_body: Value = rotate.json().await.expect("rotate json");
+    let new_codes: Vec<String> = rotate_body["recoveryCodes"]
+        .as_array()
+        .expect("rotated recovery codes")
+        .iter()
+        .map(|v| v.as_str().expect("code").to_string())
+        .collect();
+    assert_eq!(new_codes.len(), 10);
+    let old_code_after_rotate = client
+        .post(format!("{base_url}/api/v1/auth/2fa/recovery/consume"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "code": recovery_codes[1] }))
+        .send()
+        .await
+        .expect("old code after rotate");
+    assert_eq!(old_code_after_rotate.status(), StatusCode::BAD_REQUEST);
+
+    // Disable.
+    let disable = client
+        .post(format!("{base_url}/api/v1/auth/2fa/totp-app/disable"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .send()
+        .await
+        .expect("totp disable");
+    assert_eq!(disable.status(), StatusCode::OK);
+    let verify_after_disable = client
+        .post(format!("{base_url}/api/v1/auth/2fa/totp-app/verify"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({ "code": totp_code(&secret) }))
+        .send()
+        .await
+        .expect("verify after disable");
+    assert_eq!(verify_after_disable.status(), StatusCode::BAD_REQUEST);
+
+    handle.abort();
+}
+
+fn totp_code(secret_base32: &str) -> String {
+    let secret = ah_auth::TotpSecret::from_base32(secret_base32).expect("valid base32 secret");
+    secret.code_at(chrono::Utc::now().timestamp() as u64)
+}
+
+/// M15: admin/owner/billing/staff roles cannot complete login without a
+/// configured second factor; a passkey or TOTP satisfies the requirement.
+#[tokio::test]
+#[serial(hosted_env)]
+async fn test_two_factor_required_for_admin_roles() {
+    let mut log = TestLog::new("hosted-2fa-required-admin-roles");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::new();
+
+    for role in ["owner", "billing_admin", "platform_admin", "staff"] {
+        let session = signup_and_signin(&client, &base_url, &mut log).await;
+
+        // Promote the user to a privileged role (privilege change → must rotate +
+        // now requires 2FA).
+        let rotate = client
+            .post(format!("{base_url}/api/v1/auth/session/rotate"))
+            .header(header::COOKIE, &session.cookie_header)
+            .header("x-csrf-token", &session.csrf_token)
+            .json(&json!({ "event": "privilege_change", "roles": ["user", role] }))
+            .send()
+            .await
+            .expect("promote role");
+        assert_eq!(rotate.status(), StatusCode::OK);
+        let rotate_headers = rotate.headers().clone();
+        let rotate_body: Value = rotate.json().await.expect("rotate json");
+        let new_session = browser_session_from_response(&rotate_headers, &rotate_body);
+
+        // Before enrolling any factor, the privileged role is blocked.
+        let blocked = client
+            .post(format!("{base_url}/api/v1/auth/2fa/requirement"))
+            .header(header::COOKIE, &new_session.cookie_header)
+            .header("x-csrf-token", &new_session.csrf_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("2fa requirement");
+        let blocked_status = blocked.status();
+        let blocked_body: Value = blocked.json().await.expect("2fa requirement json");
+        log.record(format!(
+            "{role} pre-enroll requirement: {blocked_status} {blocked_body}"
+        ));
+        assert_eq!(blocked_status, StatusCode::OK);
+        assert_eq!(
+            blocked_body["requirement"], "required_but_not_enrolled",
+            "{role} must be blocked from login without a configured second factor"
+        );
+
+        // Enroll TOTP, then the requirement becomes a satisfiable challenge.
+        let enroll = client
+            .post(format!("{base_url}/api/v1/auth/2fa/totp-app/enroll"))
+            .header(header::COOKIE, &new_session.cookie_header)
+            .header("x-csrf-token", &new_session.csrf_token)
+            .send()
+            .await
+            .expect("totp enroll");
+        assert_eq!(enroll.status(), StatusCode::OK);
+        let secret = enroll.json::<Value>().await.expect("enroll json")["secret"]
+            .as_str()
+            .expect("secret")
+            .to_string();
+        let verify = client
+            .post(format!("{base_url}/api/v1/auth/2fa/totp-app/verify"))
+            .header(header::COOKIE, &new_session.cookie_header)
+            .header("x-csrf-token", &new_session.csrf_token)
+            .json(&json!({ "code": totp_code(&secret) }))
+            .send()
+            .await
+            .expect("totp verify");
+        assert_eq!(verify.status(), StatusCode::OK);
+
+        let satisfied = client
+            .post(format!("{base_url}/api/v1/auth/2fa/requirement"))
+            .header(header::COOKIE, &new_session.cookie_header)
+            .header("x-csrf-token", &new_session.csrf_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("2fa requirement after enroll");
+        let satisfied_body: Value = satisfied.json().await.expect("2fa requirement json");
+        log.record(format!("{role} post-enroll requirement: {satisfied_body}"));
+        assert_eq!(satisfied_body["requirement"], "required");
+        assert!(
+            satisfied_body["acceptableModes"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|v| v == "totp")),
+            "TOTP must satisfy the {role} 2FA requirement"
+        );
+    }
+
+    handle.abort();
+}
+
+fn browser_session_from_response(headers: &header::HeaderMap, body: &Value) -> BrowserSession {
+    let session_cookie = response_cookie(headers, "ah_hosted_session");
+    let csrf_cookie = response_cookie(headers, "ah_csrf");
+    BrowserSession {
+        cookie_header: format!(
+            "{}; {}",
+            cookie_pair(&session_cookie),
+            cookie_pair(&csrf_cookie)
+        ),
+        csrf_token: body["csrfToken"].as_str().expect("csrfToken").to_string(),
+        body: body.clone(),
+    }
+}
+
+/// M15: agent-harbor.dev / www.agent-harbor.dev / www.agent-harbor.com issue a
+/// 308 to agent-harbor.com (allowlisted path preserved) and NEVER set a session
+/// cookie; agent-harbor.com is the only authenticated origin.
+#[tokio::test]
+#[serial(hosted_env)]
+async fn hosted_dev_and_www_redirect_to_canonical_no_session_cookie() {
+    let mut log = TestLog::new("hosted-dev-www-308-canonical");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+
+    for host in [
+        "agent-harbor.dev",
+        "www.agent-harbor.dev",
+        "www.agent-harbor.com",
+    ] {
+        let response = client
+            .get(format!("{base_url}/portal/tasks?filter=mine"))
+            .header(header::HOST, host)
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .expect("alias request");
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let set_cookie: Vec<String> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        let body = response.text().await.expect("alias body");
+        log.record(format!(
+            "{host} status: {status}, location: {location:?}, set-cookie: {set_cookie:?}"
+        ));
+
+        assert_eq!(
+            status,
+            StatusCode::PERMANENT_REDIRECT,
+            "{host} must 308-redirect to canonical, got {status}"
+        );
+        let location = location.expect("alias redirect location");
+        assert_eq!(
+            location, "https://agent-harbor.com/portal/tasks?filter=mine",
+            "{host} must redirect to the canonical origin, preserving the allowlisted path"
+        );
+        assert!(
+            set_cookie.is_empty(),
+            "{host} alias must never set a session cookie, got {set_cookie:?}"
+        );
+        assert!(!body.contains("hosted app shell"));
+    }
+
+    // A non-allowlisted path collapses to "/" on the canonical origin.
+    let collapsed = client
+        .get(format!("{base_url}/secret-internal"))
+        .header(header::HOST, "agent-harbor.dev")
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .expect("alias non-allowlisted path");
+    assert_eq!(collapsed.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        collapsed.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some("https://agent-harbor.com/")
+    );
+
+    // The canonical origin remains the only authenticated origin: an alias never
+    // honours a session cookie (it 308s before any auth logic).
+    let session = signup_and_signin(
+        &Client::builder().redirect(Policy::none()).build().unwrap(),
+        &base_url,
+        &mut log,
+    )
+    .await;
+    let alias_with_cookie = client
+        .get(format!("{base_url}/portal"))
+        .header(header::HOST, "agent-harbor.dev")
+        .header(header::ACCEPT, "text/html")
+        .header(header::COOKIE, &session.cookie_header)
+        .send()
+        .await
+        .expect("alias with cookie");
+    assert_eq!(
+        alias_with_cookie.status(),
+        StatusCode::PERMANENT_REDIRECT,
+        "an alias must 308 even with a valid session cookie (no cross-domain SSO)"
+    );
+
+    handle.abort();
+}
+
+/// M15: a cross-site SAML ACS POST continues the session through the
+/// transaction-cookie boundary (SameSite handling exercised, not assumed).
+#[tokio::test]
+async fn hosted_saml_acs_cross_site_post_continues_session() {
+    let mut log = TestLog::new("hosted-saml-acs-cross-site");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+
+    // Begin SAML (mints RelayState + a fixture signed assertion).
+    let start = client
+        .post(format!("{base_url}/api/v1/auth/sso/acme/saml/start"))
+        .json(&json!({ "redirectUri": "http://app.agent-harbor.local/auth/sso/saml/callback" }))
+        .send()
+        .await
+        .expect("saml start");
+    assert_eq!(start.status(), StatusCode::OK);
+    let start_body: Value = start.json().await.expect("saml start json");
+    let relay_state = start_body["relayState"].as_str().expect("relayState");
+    let saml_response = start_body["fixtureSamlResponse"].as_str().expect("fixtureSamlResponse");
+
+    // The cross-site ACS POST arrives WITHOUT a SameSite=Strict session cookie
+    // (browsers do not send it on a cross-site POST). The ACS must still continue
+    // the flow off the RelayState transaction alone.
+    let acs = client
+        .post(format!("{base_url}/api/v1/auth/sso/acme/saml/acs"))
+        .form(&[("SAMLResponse", saml_response), ("RelayState", relay_state)])
+        .send()
+        .await
+        .expect("saml acs cross-site");
+    let acs_status = acs.status();
+    let acs_body: Value = acs.json().await.expect("acs json");
+    log.record(format!(
+        "cross-site acs status: {acs_status}, body: {acs_body}"
+    ));
+    assert_eq!(acs_status, StatusCode::OK);
+    assert_eq!(acs_body["relayStateAccepted"], true);
+
+    // Replay of the same RelayState (the transaction boundary) is rejected.
+    let replay = client
+        .post(format!("{base_url}/api/v1/auth/sso/acme/saml/acs"))
+        .form(&[("SAMLResponse", saml_response), ("RelayState", relay_state)])
+        .send()
+        .await
+        .expect("saml acs replay");
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+
+    handle.abort();
+}
+
+/// M15: the return target is a short-lived signed transaction id resolved
+/// against an allowlist; foreign origins, protocol-relative hosts, and
+/// javascript:/data: URIs are rejected, and a raw URL is never carried through.
+#[tokio::test]
+#[serial(hosted_env)]
+async fn hosted_return_target_is_signed_transaction_id_against_allowlist() {
+    let mut log = TestLog::new("hosted-return-target-signed");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let redirectless =
+        Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+    let client = Client::new();
+
+    // A logged-out navigation to the canonical origin returns a marketing
+    // redirect whose returnTo is an OPAQUE signed transaction id (not a raw URL).
+    let response = redirectless
+        .get(format!("{base_url}/portal/tasks?filter=mine"))
+        .header(header::HOST, "agent-harbor.com")
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .expect("canonical logged-out nav");
+    assert!(response.status().is_redirection());
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    log.record(format!("marketing location: {location}"));
+    let return_to = Url::parse(&location)
+        .unwrap()
+        .query_pairs()
+        .find_map(|(k, v)| (k == "returnTo").then(|| v.into_owned()))
+        .expect("returnTo present");
+    // The token must NOT be a raw URL.
+    assert!(
+        !return_to.contains("://") && !return_to.contains("agent-harbor.com"),
+        "returnTo must be an opaque signed transaction id, got {return_to}"
+    );
+    assert!(
+        return_to.contains('.'),
+        "signed transaction id has a MAC segment"
+    );
+
+    // Resolving the token yields the original allowlisted absolute URL.
+    let resolved = client
+        .post(format!("{base_url}/api/v1/auth/return-target/resolve"))
+        .json(&json!({ "returnTo": return_to }))
+        .send()
+        .await
+        .expect("resolve return target");
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved_body: Value = resolved.json().await.expect("resolve json");
+    assert_eq!(
+        resolved_body["target"],
+        "https://agent-harbor.com/portal/tasks?filter=mine"
+    );
+
+    // The transaction is single-use (already resolved above).
+    let reuse = client
+        .post(format!("{base_url}/api/v1/auth/return-target/resolve"))
+        .json(&json!({ "returnTo": return_to }))
+        .send()
+        .await
+        .expect("resolve reuse");
+    assert_eq!(reuse.status(), StatusCode::BAD_REQUEST);
+
+    // A tampered transaction id (forged MAC) is rejected.
+    let tampered = format!("{}.deadbeef", return_to.split('.').next().unwrap());
+    let tampered_resp = client
+        .post(format!("{base_url}/api/v1/auth/return-target/resolve"))
+        .json(&json!({ "returnTo": tampered }))
+        .send()
+        .await
+        .expect("resolve tampered");
+    assert_eq!(tampered_resp.status(), StatusCode::BAD_REQUEST);
+
+    handle.abort();
+}
+
+/// M15 (hosted-level): re-presenting a rotated refresh token revokes the whole
+/// token family and writes an audit-log entry.
+#[tokio::test]
+async fn hosted_refresh_token_reuse_revokes_family() {
+    let mut log = TestLog::new("hosted-refresh-reuse-revokes-family");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+
+    // Issue a refresh family at login.
+    let issue = client
+        .post(format!("{base_url}/api/v1/auth/refresh/issue"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .send()
+        .await
+        .expect("refresh issue");
+    assert_eq!(issue.status(), StatusCode::OK);
+    let issue_body: Value = issue.json().await.expect("issue json");
+    let family_id = issue_body["familyId"].as_str().expect("familyId").to_string();
+    let t0 = issue_body["token"].as_str().expect("token").to_string();
+
+    // Legitimate rotation t0 -> t1.
+    let rotate = client
+        .post(format!("{base_url}/api/v1/auth/refresh/rotate"))
+        .json(&json!({ "familyId": family_id, "token": t0 }))
+        .send()
+        .await
+        .expect("refresh rotate");
+    assert_eq!(rotate.status(), StatusCode::OK);
+    let t1 = rotate.json::<Value>().await.expect("rotate json")["token"]
+        .as_str()
+        .expect("t1")
+        .to_string();
+
+    // Re-presenting the SUPERSEDED t0 is reuse → 401 and family revoked.
+    let reuse = client
+        .post(format!("{base_url}/api/v1/auth/refresh/rotate"))
+        .json(&json!({ "familyId": family_id, "token": t0 }))
+        .send()
+        .await
+        .expect("refresh reuse");
+    let reuse_status = reuse.status();
+    log.record(format!("refresh reuse status: {reuse_status}"));
+    assert_eq!(reuse_status, StatusCode::UNAUTHORIZED);
+
+    // The legitimate latest token t1 is now also dead (whole family revoked).
+    let after = client
+        .post(format!("{base_url}/api/v1/auth/refresh/rotate"))
+        .json(&json!({ "familyId": family_id, "token": t1 }))
+        .send()
+        .await
+        .expect("refresh after revoke");
+    assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+
+    handle.abort();
+}
+
+/// M15 (hosted-level): the session id rotates after login, after step-up 2FA,
+/// and after switching the acting org.
+#[tokio::test]
+async fn hosted_session_rotates_on_privilege_change() {
+    let mut log = TestLog::new("hosted-session-rotates-privilege");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+    let initial_id =
+        cookie_value(&session.cookie_header, "ah_hosted_session").expect("initial session id");
+
+    let mut current = session;
+    let mut last_id = initial_id.clone();
+    for event in ["step_up_2fa", "org_switch"] {
+        let rotate = client
+            .post(format!("{base_url}/api/v1/auth/session/rotate"))
+            .header(header::COOKIE, &current.cookie_header)
+            .header("x-csrf-token", &current.csrf_token)
+            .json(&json!({ "event": event }))
+            .send()
+            .await
+            .expect("session rotate");
+        assert_eq!(rotate.status(), StatusCode::OK);
+        let rotate_headers = rotate.headers().clone();
+        let rotate_body: Value = rotate.json().await.expect("rotate json");
+        let new_session = browser_session_from_response(&rotate_headers, &rotate_body);
+        let new_id =
+            cookie_value(&new_session.cookie_header, "ah_hosted_session").expect("new session id");
+        log.record(format!("event {event}: {last_id} -> {new_id}"));
+        assert_ne!(new_id, last_id, "session id must rotate on {event}");
+
+        // The OLD session id must no longer authenticate.
+        let old_use = client
+            .get(format!("{base_url}/api/v1/user/me"))
+            .header(header::COOKIE, &current.cookie_header)
+            .send()
+            .await
+            .expect("old session use");
+        assert_eq!(
+            old_use.status(),
+            StatusCode::UNAUTHORIZED,
+            "pre-rotation session id must be dead after {event}"
+        );
+
+        last_id = new_id;
+        current = new_session;
     }
 
     handle.abort();

@@ -1748,6 +1748,85 @@ impl Server {
                     "/api/v1/auth/2fa/totp/verify",
                     post(handlers::hosted_platform::totp_verify),
                 )
+                // M15: generic social providers (GitHub, Google, Apple, Microsoft,
+                // GitLab) with account-linking.
+                .route(
+                    "/api/v1/auth/social/:provider/start",
+                    post(handlers::hosted_platform::social_oauth_start),
+                )
+                .route(
+                    "/api/v1/auth/social/:provider/callback",
+                    post(handlers::hosted_platform::social_oauth_callback),
+                )
+                // M15: real WebAuthn (ES256) registration + authentication +
+                // passkey-as-second-factor.
+                .route(
+                    "/api/v1/auth/webauthn/registration/options",
+                    post(handlers::hosted_platform::webauthn_registration_options),
+                )
+                .route(
+                    "/api/v1/auth/webauthn/registration/verify",
+                    post(handlers::hosted_platform::webauthn_registration_verify),
+                )
+                .route(
+                    "/api/v1/auth/webauthn/authentication/options",
+                    post(handlers::hosted_platform::webauthn_authentication_options),
+                )
+                .route(
+                    "/api/v1/auth/webauthn/authentication/verify",
+                    post(handlers::hosted_platform::webauthn_authentication_verify),
+                )
+                .route(
+                    "/api/v1/auth/webauthn/2fa/options",
+                    post(handlers::hosted_platform::webauthn_second_factor_options),
+                )
+                .route(
+                    "/api/v1/auth/webauthn/2fa/verify",
+                    post(handlers::hosted_platform::webauthn_second_factor_verify),
+                )
+                // M15: real RFC 6238 authenticator-app TOTP + single-use recovery.
+                .route(
+                    "/api/v1/auth/2fa/totp-app/enroll",
+                    post(handlers::hosted_platform::totp_app_enroll),
+                )
+                .route(
+                    "/api/v1/auth/2fa/totp-app/verify",
+                    post(handlers::hosted_platform::totp_app_verify),
+                )
+                .route(
+                    "/api/v1/auth/2fa/totp-app/disable",
+                    post(handlers::hosted_platform::totp_app_disable),
+                )
+                .route(
+                    "/api/v1/auth/2fa/recovery/consume",
+                    post(handlers::hosted_platform::totp_recovery_consume),
+                )
+                .route(
+                    "/api/v1/auth/2fa/recovery/rotate",
+                    post(handlers::hosted_platform::totp_recovery_rotate),
+                )
+                // M15: signed return-target resolution + refresh families +
+                // privilege-change session rotation.
+                .route(
+                    "/api/v1/auth/return-target/resolve",
+                    post(handlers::hosted_platform::resolve_return_target),
+                )
+                .route(
+                    "/api/v1/auth/refresh/issue",
+                    post(handlers::hosted_platform::refresh_issue),
+                )
+                .route(
+                    "/api/v1/auth/refresh/rotate",
+                    post(handlers::hosted_platform::refresh_rotate),
+                )
+                .route(
+                    "/api/v1/auth/session/rotate",
+                    post(handlers::hosted_platform::session_rotate),
+                )
+                .route(
+                    "/api/v1/auth/2fa/requirement",
+                    post(handlers::hosted_platform::two_factor_requirement),
+                )
                 .route("/api/v1/orgs", post(handlers::hosted_platform::create_org))
                 .route(
                     "/api/v1/orgs/:org_id",
@@ -1917,10 +1996,7 @@ fn shutdown_scheduled_tasks_runner_from_state(state: &AppState) {
 /// Step 2's failure is propagated as a [`ServerError`], so the server REFUSES to
 /// finish constructing (and therefore never binds/serves) when tenant isolation
 /// is not genuinely enforced — the hosted server fails closed.
-async fn ensure_hosted_db_foundation(
-    config: &ServerConfig,
-    state: &AppState,
-) -> ServerResult<()> {
+async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) -> ServerResult<()> {
     // Only the hosted multi-tenant plane requires the RLS foundation.  The
     // local single-user node serves tenant zero and runs on SQLite, where RLS
     // does not exist.
