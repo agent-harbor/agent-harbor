@@ -1920,12 +1920,24 @@ export class ApiClient {
   // ===========================================================================
   // Usage Dashboard Operations (M9)
   // ===========================================================================
+  //
+  // The M9 Enhanced Usage Dashboard runs in the authenticated browser session, so
+  // these reads go over the cookie-session + CSRF transport (`requestWithCookies`)
+  // — exactly like the M5 team and M8 billing reads — rather than a bearer token.
+  // The ambient `__Host-ah_session` cookie authenticates the request; browser JS
+  // never holds a long-lived bearer token for usage data.
+  //
+  // Paths mirror the platform usage router
+  // (`platform/crates/ah-platform-api/src/lib.rs::usage_router`):
+  //   GET /orgs/:orgId/usage/seats
+  //   GET /orgs/:orgId/usage/executors
+  //   GET /orgs/:orgId/usage/export   (text/csv)
 
   /**
    * Gets seat usage data for an organization over time.
    *
    * @param orgId - Organization ID
-   * @param params - Optional query parameters
+   * @param params - Optional query parameters (`days` trailing window)
    * @returns Seat usage time series and current/limit counts
    */
   async getSeatUsage(orgId: string, params?: { days?: number }): Promise<SeatUsageData> {
@@ -1933,14 +1945,16 @@ export class ApiClient {
     if (params?.days) searchParams.set('days', params.days.toString());
 
     const query = searchParams.toString();
-    return this.request(`/orgs/${orgId}/usage/seats${query ? `?${query}` : ''}`);
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/usage/seats${query ? `?${query}` : ''}`,
+    );
   }
 
   /**
    * Gets executor usage data for an organization over time.
    *
    * @param orgId - Organization ID
-   * @param params - Optional query parameters
+   * @param params - Optional query parameters (`days` trailing window)
    * @returns Executor usage time series and per-machine-class breakdown
    */
   async getExecutorUsage(orgId: string, params?: { days?: number }): Promise<ExecutorUsageData> {
@@ -1948,25 +1962,48 @@ export class ApiClient {
     if (params?.days) searchParams.set('days', params.days.toString());
 
     const query = searchParams.toString();
-    return this.request(`/orgs/${orgId}/usage/executors${query ? `?${query}` : ''}`);
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/usage/executors${query ? `?${query}` : ''}`,
+    );
+  }
+
+  /**
+   * Builds the absolute, same-origin URL the browser uses to download the usage
+   * CSV. The CSV is streamed by the platform API over the cookie-session origin,
+   * so an anchor pointing the browser at this URL carries the ambient
+   * `__Host-` session cookie along on the navigation (a GET — no CSRF needed).
+   * The viewmodel uses this for the "Export CSV" download link.
+   *
+   * @param orgId - Organization ID
+   * @param params - Export parameters (date range, format)
+   * @returns Absolute URL to the usage CSV export endpoint
+   */
+  getUsageExportUrl(orgId: string, params: UsageExportParams): string {
+    const searchParams = new URLSearchParams();
+    searchParams.set('startDate', params.startDate);
+    searchParams.set('endDate', params.endDate);
+    searchParams.set('format', params.format);
+    return `${this.baseUrl}/orgs/${encodeURIComponent(orgId)}/usage/export?${searchParams.toString()}`;
   }
 
   /**
    * Exports usage data as CSV for an organization.
+   *
+   * Goes over the cookie-session transport (`credentials: 'include'`) so the
+   * ambient `__Host-` session cookie authenticates the request — no bearer
+   * token. The raw `text/csv` body is returned as a Blob for a browser download.
    *
    * @param orgId - Organization ID
    * @param params - Export parameters (date range, format)
    * @returns CSV file as Blob
    */
   async exportUsage(orgId: string, params: UsageExportParams): Promise<Blob> {
-    const searchParams = new URLSearchParams();
-    searchParams.set('startDate', params.startDate);
-    searchParams.set('endDate', params.endDate);
-    searchParams.set('format', params.format);
+    const url = this.getUsageExportUrl(orgId, params);
 
-    const url = `${this.baseUrl}/orgs/${orgId}/usage/export?${searchParams.toString()}`;
-
+    // Cookie-session raw fetch: include credentials so the session cookie rides
+    // along; the CSV endpoint is a safe GET so no CSRF header is required.
     const response = await this.fetchFn(url, {
+      credentials: 'include',
       headers: {
         ...this.headers,
       },

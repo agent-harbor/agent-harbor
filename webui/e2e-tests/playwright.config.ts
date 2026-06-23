@@ -213,6 +213,12 @@ export default defineConfig({
         // with stateful CSRF-checked in-test ah-billing doubles installed via
         // `page.route` (including an application/pdf invoice-PDF endpoint).
         '**/billing-invoices.spec.ts',
+        // M9: Enhanced Usage Dashboard UI (seat + executor charts render with
+        // data, per-machine-class / per-project / per-member breakdowns, CSV
+        // export), driven against the real SSR /portal/usage route with stateful
+        // CSRF-checked in-test platform usage doubles installed via `page.route`
+        // (including a text/csv usage-export endpoint).
+        '**/usage-dashboard.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component

@@ -13,6 +13,7 @@
     "./team": "./src/team/index.tsx",
     "./subscription": "./src/subscription/index.tsx",
     "./billing": "./src/billing/index.tsx",
+    "./usage": "./src/usage/index.tsx",
     "./viewmodel/auth-vm": "./src/viewmodel/auth-vm.ts",
     "./viewmodel/team-vm": "./src/viewmodel/team-vm.ts",
     "./viewmodel/billing-vm": "./src/viewmodel/billing-vm.ts",

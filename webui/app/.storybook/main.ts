@@ -80,6 +80,11 @@ const config: StorybookConfig = {
             platformSubmoduleSrc,
             'billing/index.ts',
           ),
+          // Commercial Enhanced Usage Dashboard (M9) — mirrors app.config.ts.
+          '@agent-harbor/platform-contract/usage': resolve(
+            platformSubmoduleSrc,
+            'usage/index.ts',
+          ),
           ...Object.fromEntries(
             PLATFORM_CONTRACT_VIEWMODELS.map(name => [
               `@agent-harbor/platform-contract/viewmodel/${name}`,

@@ -2015,6 +2015,31 @@ export interface ExecutorUsageData {
   dataPoints: UsageDataPoint[];
   /** Breakdown by machine class */
   byMachineClass: Record<string, { hours: number; cost: number }>;
+  /**
+   * Optional breakdown of executor cost (cents) + hours by project/workspace.
+   * Absent when the server does not (yet) attribute usage to a workspace.
+   */
+  byProject?: UsageBreakdownEntry[];
+  /**
+   * Optional breakdown of executor cost (cents) + hours by team member.
+   * Absent when the server does not attribute usage to an actor.
+   */
+  byMember?: UsageBreakdownEntry[];
+}
+
+/**
+ * A single attributed-usage breakdown row (by project/workspace or by team
+ * member). Used by the M9 enhanced usage dashboard breakdown tables.
+ */
+export interface UsageBreakdownEntry {
+  /** Stable identifier of the project/workspace or member. */
+  id: string;
+  /** Human-readable label (workspace name, member email/name). */
+  label: string;
+  /** Executor hours attributed to this entity over the window. */
+  hours: number;
+  /** Cost in integer cents attributed to this entity over the window. */
+  cost: number;
 }
 
 /**

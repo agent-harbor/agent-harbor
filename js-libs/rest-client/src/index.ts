@@ -178,6 +178,7 @@ export type {
   UsageDataPoint,
   SeatUsageData,
   ExecutorUsageData,
+  UsageBreakdownEntry,
   UsageExportParams,
   // Managed executor types (M11)
   MachineClass,

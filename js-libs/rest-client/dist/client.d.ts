@@ -753,7 +753,7 @@ export declare class ApiClient {
      * Gets seat usage data for an organization over time.
      *
      * @param orgId - Organization ID
-     * @param params - Optional query parameters
+     * @param params - Optional query parameters (`days` trailing window)
      * @returns Seat usage time series and current/limit counts
      */
     getSeatUsage(orgId: string, params?: {
@@ -763,14 +763,30 @@ export declare class ApiClient {
      * Gets executor usage data for an organization over time.
      *
      * @param orgId - Organization ID
-     * @param params - Optional query parameters
+     * @param params - Optional query parameters (`days` trailing window)
      * @returns Executor usage time series and per-machine-class breakdown
      */
     getExecutorUsage(orgId: string, params?: {
         days?: number;
     }): Promise<ExecutorUsageData>;
     /**
+     * Builds the absolute, same-origin URL the browser uses to download the usage
+     * CSV. The CSV is streamed by the platform API over the cookie-session origin,
+     * so an anchor pointing the browser at this URL carries the ambient
+     * `__Host-` session cookie along on the navigation (a GET — no CSRF needed).
+     * The viewmodel uses this for the "Export CSV" download link.
+     *
+     * @param orgId - Organization ID
+     * @param params - Export parameters (date range, format)
+     * @returns Absolute URL to the usage CSV export endpoint
+     */
+    getUsageExportUrl(orgId: string, params: UsageExportParams): string;
+    /**
      * Exports usage data as CSV for an organization.
+     *
+     * Goes over the cookie-session transport (`credentials: 'include'`) so the
+     * ambient `__Host-` session cookie authenticates the request — no bearer
+     * token. The raw `text/csv` body is returned as a Blob for a browser download.
      *
      * @param orgId - Organization ID
      * @param params - Export parameters (date range, format)

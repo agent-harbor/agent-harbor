@@ -102,6 +102,13 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/billing',
         replacement: resolve(platformSubmoduleSrc, 'billing/index.ts'),
       },
+      // Commercial Enhanced Usage Dashboard (M9). The usage route shell imports
+      // `@agent-harbor/platform-contract/usage` and injects apiClient + the
+      // resolved org context.
+      {
+        find: '@agent-harbor/platform-contract/usage',
+        replacement: resolve(platformSubmoduleSrc, 'usage/index.ts'),
+      },
       ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
         find: `@agent-harbor/platform-contract/viewmodel/${name}`,
         replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),

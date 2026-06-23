@@ -62,6 +62,11 @@ const platformContractAliases = platformSubmodulePresent
         find: '@agent-harbor/platform-contract/billing',
         replacement: resolve(platformSubmoduleSrc, 'billing/index.ts'),
       },
+      // Commercial Enhanced Usage Dashboard (M9) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/usage',
+        replacement: resolve(platformSubmoduleSrc, 'usage/index.ts'),
+      },
       ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
         find: `@agent-harbor/platform-contract/viewmodel/${name}`,
         replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
