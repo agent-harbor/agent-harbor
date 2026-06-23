@@ -234,7 +234,7 @@
               "org.opencontainers.image.title" = "agent-harbor-nixos-devcontainer-base";
               "org.opencontainers.image.description" =
                 "SC28 Family A — NixOS-based devcontainer Layer-2 base; ships pkgs.ah, ah-enroll/agent users, tini-wrapped ah-container-entrypoint.";
-              "org.opencontainers.image.source" = "https://github.com/blocksense-network/agent-harbor";
+              "org.opencontainers.image.source" = "https://github.com/agent-harbor/agent-harbor";
             };
           };
 

@@ -581,22 +581,23 @@ jobs:
           GHCR_ACTOR: ${{ github.actor }}
         run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
 
-      # M5: Push to public repository GHCR (agent-harbor/agent-harbor-public)
-      # Guarded by ENABLE_PUBLIC_RELEASE; uses the CI Token Provider GitHub App
-      # (packages:write on the public org) instead of a PAT.
-      - name: Generate cross-repo token
-        id: app-token
-        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
+      # M5: Push to public repository GHCR (agent-harbor/agent-harbor-public).
+      # Guarded by ENABLE_PUBLIC_RELEASE.
+      #
+      # NOTE: this step uses a classic PAT (PUBLIC_GHCR_PAT), NOT the CI Token
+      # Provider App. GitHub Apps cannot authenticate to ghcr.io at all — an App
+      # installation token can neither read nor write Packages, even with
+      # packages:write (platform limitation, confirmed 2026). Only GITHUB_TOKEN
+      # (same-repo only) or a PAT work against GHCR. Since this push is cross-repo
+      # (agent-harbor -> agent-harbor-public), GITHUB_TOKEN is out, so a PAT with
+      # write:packages on the agent-harbor org is required. The App is still used
+      # for all API-side cross-repo work (public release upload, content sync,
+      # submodule PR). See docs/contributors/how-to-set-up-cross-repo-github-app.md.
       - name: Push to public GHCR
         if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
         env:
-          GHCR_TOKEN: ${{ steps.app-token.outputs.token }}
-          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.PUBLIC_GHCR_PAT }}
+          GHCR_ACTOR: ${{ vars.PUBLIC_GHCR_ACTOR || github.actor }}
         run: just docker-push-public-ghcr "${GITHUB_REF_NAME#v}" "${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}" "${{ github.repository_owner }}"
 
       - name: Verify Docker image
