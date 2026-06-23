@@ -509,6 +509,9 @@ async fn main() -> Result<()> {
             ah_cli::use_cmd::desktop::DesktopCommands::InternalSessionHost(ref args) => {
                 args.clone().run().await
             }
+            ah_cli::use_cmd::desktop::DesktopCommands::WebdriverRun(ref args) => {
+                args.clone().run().await
+            }
         },
 
         // Direct agent launchers

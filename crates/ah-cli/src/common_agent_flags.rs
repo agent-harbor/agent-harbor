@@ -216,6 +216,11 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub cwd: Option<PathBuf>,
 
+    /// Relative output files to collect from a VM/devcontainer session after
+    /// the agent exits. Internal coordinator surface used by `ah review`.
+    #[arg(long = "collect-output-file", value_name = "REL_PATH", hide = true)]
+    pub collect_output_files: Vec<PathBuf>,
+
     /// Enable web search capabilities
     #[arg(long)]
     pub web: bool,
@@ -389,6 +394,7 @@ impl CommonAgentFlags {
             fs_snapshots: self.fs_snapshots,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
+            collect_output_files: self.collect_output_files,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,
@@ -461,6 +467,7 @@ mod tests {
             llm_api_key: None,
             non_interactive: false,
             cwd: None,
+            collect_output_files: Vec::new(),
             web: false,
             desktop: None,
             browser: None,

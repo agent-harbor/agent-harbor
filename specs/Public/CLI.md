@@ -3953,9 +3953,14 @@ host server otherwise resolves from its in-process fleet inventory:
   host (consolidated `ah server start` splits REST and fleet UDP onto
   separate ports).
 - `AH_VM_SESSION_TENANT_ID` — Tenant ID stamped onto the JWT minted by
-  the launch handler. Defaults to `ah-local`. Override when the
-  fleet inventory expects a different tenant.
+  the launch handler. Defaults to the local fleet tenant
+  (`00000000-0000-0000-0000-000000000000`). Override when the fleet
+  inventory expects a different tenant.
 - `AH_VM_SESSION_PROJECT_ID` — Project ID stamped onto the JWT.
+- `AH_VM_SESSION_GUEST_CWD` — Guest/container working directory for
+  `ExecuteAgent` dispatch and session metadata. When unset,
+  devcontainer launches use the image `WORKDIR` if available; VM
+  launches leave `cwd` unset so the guest uses its provisioned default.
 - `AH_INSECURE_TLS=1` — Bypass TLS verification when dialing the
   host's REST and fleet listeners. Only honoured by SC8 demos against
   the dev REST server; never set this in production.
@@ -5331,8 +5336,8 @@ BEHAVIOR (SC22 C1c)
 ah vm starting-point [OPTIONS]
 
 DESCRIPTION
-  Materialize a Layer-4 per-commit / per-dirty-state image on top of a
-  Layer-3 project image. The output image is tagged
+  Materialize a Layer-4 per-commit image on top of a Layer-3 project
+  image. The output image is tagged
   `<recipe.name>:startingpoint-<short-sha>` (clean mode) or
   `<recipe.name>:startingpoint-<short-sha>-dirty` (dirty mode) so
   multiple per-commit starting points can co-exist locally without
@@ -5349,9 +5354,10 @@ OPTIONS
                           run the project's build command. Any local
                           uncommitted changes are dropped inside the
                           image.
-  --dirty                 Rsync the host's uncommitted worktree into
-                          the image and skip the checkout. Useful for
-                          iterating on an in-progress patch.
+  --dirty                 Use a dirty source state already materialized
+                          by the cross-environment ah-workspace-delta
+                          path. Direct host-share copying is not
+                          supported.
                           Mutually exclusive with `--clean`.
   --ref <REF>             Commit ref to materialize in `--clean` mode.
                           Default: `HEAD`.
@@ -5360,11 +5366,15 @@ OPTIONS
                           the build.
 
 BEHAVIOR
-  - `--dirty` forces `--no-cache` on the underlying build so the
-    rsync'd worktree actually ends up in the image (cache hits would
-    skip the bootstrap stage entirely).
+  - Dirty VM/container starting points are provisioned by computing an
+    `ah-workspace-delta` on the host and applying it inside the target
+    environment through `POST /api/v1/delta/apply`. The command fails
+    closed until that delta application path is wired into
+    `ah vm starting-point --dirty`.
   - The in-container starting-point stage receives mode + ref via
     `AH_STARTING_POINT_MODE` and `AH_STARTING_POINT_REF` env vars.
+    Dirty mode also requires `AH_WORKSPACE_DELTA_APPLIED=1` after the
+    delta has been applied in the target environment.
   - When `--dry-run` is set, prints the recipe path, base image,
     base kind (`devcontainer` or `vm`), mode, ref, short SHA, and
     derived tag.

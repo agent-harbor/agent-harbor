@@ -517,6 +517,7 @@ impl DaemonState {
                 },
                 spawned_secs: handle.spawned_secs(),
                 is_default: default.as_deref() == Some(name.as_str()),
+                last_error: status.last_error,
             });
         }
         out
@@ -577,7 +578,13 @@ pub fn ensure_per_enrollment_dir(
     perm_setup::apply_perm_spec(backend, dir, PermTarget::PerEnrollmentDir, groups)
         .with_context(|| format!("apply M11 perms to dir {}", dir.display()))?;
 
-    for leaf in ["identity.crt", "identity.key"] {
+    for leaf in [
+        "identity.crt",
+        "identity.key",
+        "cert.pem",
+        "key.pem",
+        "ca.pem",
+    ] {
         let p = dir.join(leaf);
         if p.exists() {
             perm_setup::apply_perm_spec(backend, &p, PermTarget::IdentityMaterial, groups)

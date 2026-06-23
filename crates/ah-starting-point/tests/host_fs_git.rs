@@ -166,6 +166,62 @@ async fn test_host_fs_provider_create_clean_build_git() {
     assert_eq!(sp.base_commit, commit);
 }
 
+/// Advancing a clean build to a descendant commit should start from the
+/// previous clean build snapshot so build caches/artifacts remain warm.
+#[tokio::test]
+async fn test_host_fs_provider_incremental_clean_build_reuses_previous_build_git() {
+    let (repo_dir, commit_a) = create_test_repo();
+    let work_dir = TempDir::new().unwrap();
+    let git = create_git_provider(work_dir.path());
+    let provider = HostFsStartingPointProvider::new(Box::new(git));
+
+    let build_config = BuildConfig {
+        build_command: r#"if [ -f cache-marker.txt ]; then echo warm > cache-reused.txt; else echo cold > cache-marker.txt; fi"#.to_string(),
+        env: Default::default(),
+        timeout: None,
+    };
+
+    let sp_a = provider
+        .create_clean_build(repo_dir.path().to_str().unwrap(), &commit_a, &build_config)
+        .await
+        .expect("commit A clean build should succeed");
+    assert_eq!(sp_a.kind, StartingPointKind::CleanBuild);
+
+    std::fs::write(repo_dir.path().join("src.txt"), "source code v2\n").unwrap();
+    run_git(repo_dir.path(), &["add", "."]);
+    run_git(repo_dir.path(), &["commit", "-m", "second commit"]);
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir.path())
+        .output()
+        .expect("git rev-parse");
+    assert!(output.status.success(), "git rev-parse HEAD failed");
+    let commit_b = String::from_utf8(output.stdout).unwrap().trim().to_string();
+    assert_ne!(commit_a, commit_b);
+
+    let sp_b = provider
+        .create_clean_build(repo_dir.path().to_str().unwrap(), &commit_b, &build_config)
+        .await
+        .expect("commit B clean build should succeed");
+    assert_eq!(sp_b.kind, StartingPointKind::CleanBuild);
+    assert_eq!(sp_b.base_commit, commit_b);
+
+    let workspace = provider
+        .prepare_workspace(&sp_b, WorkingCopyMode::Worktree)
+        .await
+        .expect("prepare workspace from commit B clean build");
+
+    let reused = std::fs::read_to_string(workspace.exec_path.join("cache-reused.txt"))
+        .expect("commit B build should observe commit A cache marker");
+    assert_eq!(reused.trim(), "warm");
+    assert!(
+        workspace.exec_path.join("cache-marker.txt").exists(),
+        "cache marker from commit A should remain present in commit B build snapshot"
+    );
+    let src = std::fs::read_to_string(workspace.exec_path.join("src.txt")).unwrap();
+    assert_eq!(src, "source code v2\n");
+}
+
 /// Verify that a clean clone workspace is truly pristine: it should
 /// contain only tracked files and none of the untracked "build
 /// artifacts" that were present in the source repo.

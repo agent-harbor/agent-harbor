@@ -357,11 +357,55 @@ impl AhrUploader {
         guard.get(session_id).map(|s| s.pending.len()).unwrap_or(0)
     }
 
+    /// Highest sequence number the upstream server has acknowledged for a session.
+    pub async fn acknowledged_seq(&self, session_id: &str) -> u64 {
+        let guard = self.inner.state.lock().await;
+        guard.get(session_id).map(|s| s.acknowledged_seq).unwrap_or(0)
+    }
+
+    /// Highest sequence number that has either reached the pending queue or
+    /// already been acknowledged by the upstream server.
+    pub async fn observed_seq(&self, session_id: &str) -> u64 {
+        let guard = self.inner.state.lock().await;
+        guard
+            .get(session_id)
+            .map(|s| {
+                s.pending
+                    .back()
+                    .map(|frame| frame.seq)
+                    .unwrap_or(s.acknowledged_seq)
+                    .max(s.acknowledged_seq)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Wait briefly for the per-session ingest task to observe frames
+    /// submitted through [`Self::enqueue`]. This closes the shutdown race
+    /// where a producer enqueues frames and immediately calls
+    /// [`Self::flush_all_for_shutdown`] before the mpsc receiver has moved
+    /// them into the pending queue.
+    pub async fn wait_until_observed_seq(
+        &self,
+        session_id: &str,
+        target_seq: u64,
+        deadline: Duration,
+    ) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if self.observed_seq(session_id).await >= target_seq {
+                return true;
+            }
+            if start.elapsed() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Test helper: acknowledged_seq for a session (in-memory).
     #[doc(hidden)]
     pub async fn acknowledged_seq_for_tests(&self, session_id: &str) -> u64 {
-        let guard = self.inner.state.lock().await;
-        guard.get(session_id).map(|s| s.acknowledged_seq).unwrap_or(0)
+        self.acknowledged_seq(session_id).await
     }
 }
 

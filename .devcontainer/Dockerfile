@@ -88,5 +88,11 @@ USER root
 RUN mkdir -p /tmp/ah-fs-snapshots && chmod 1777 /tmp/ah-fs-snapshots
 USER ${WORKDIR_USER}
 
+# Remote AH sessions run agent CLIs from the project checkout. The Layer-3
+# warmup uses the lean shell; keep runtime launches in the same Nix devshell so
+# review agents inherit tools like `just`, `cargo`, and `yarn`.
+ENV AH_NIX_DEVSHELL=lean \
+    AH_AGENT_NIX_DEVELOP=auto
+
 # All other heavy lifting (Nix install, agentic CLIs, cache volume
 # decls, the tini ENTRYPOINT) is inherited from Layer-2.5 / Layer-2.

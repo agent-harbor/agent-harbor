@@ -123,6 +123,7 @@ impl LocalServices for CountingServices {
             exit_code: 0,
             stdout: "ran-over-l4-exec-ingress".to_string(),
             stderr: String::new(),
+            output_files: Vec::new(),
         })
     }
 }

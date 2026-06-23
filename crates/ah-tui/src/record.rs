@@ -8250,6 +8250,7 @@ mod daemon_session_client_migration_tests {
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
             rest: None,
+            fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
         };

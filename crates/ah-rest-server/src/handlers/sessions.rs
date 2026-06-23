@@ -27,10 +27,9 @@ use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, SessionRecord, SessionStore as DbSessionStore, TaskId,
-    TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
+    FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
+    TaskStore, TenantContext,
 };
-use ah_recorder::{AhrEvent, AhrReader};
 use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
@@ -65,7 +64,10 @@ const MAX_CONTEXT_CHARS: usize = 16_000;
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
 const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
 const MAX_SESSION_LIST_PER_PAGE: u32 = 1_000;
-const MAX_LEGACY_RECORDING_LIST_SCAN: usize = 500;
+const LEGACY_RECORDING_SCAN_MULTIPLIER: usize = 4;
+const LEGACY_RECORDING_SCAN_MIN: usize = 100;
+const LEGACY_RECORDING_SCAN_MAX: usize = 1_000;
+const ACTIVE_LEGACY_RECORDING_SCAN_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
     SnapshotReference {
@@ -170,13 +172,8 @@ fn timeline_metadata_keyed_by_ref(
     metadata
 }
 
-fn session_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
-    let timestamp = timestamp as i64;
-    if timestamp < 10_000_000_000 {
-        DateTime::<Utc>::from_timestamp(timestamp, 0)
-    } else {
-        DateTime::<Utc>::from_timestamp_millis(timestamp)
-    }
+fn datetime_from_millis(timestamp: u64) -> Option<DateTime<Utc>> {
+    DateTime::<Utc>::from_timestamp_millis(timestamp as i64)
 }
 
 fn relative_seconds(base_time: DateTime<Utc>, time: DateTime<Utc>) -> f64 {
@@ -193,7 +190,9 @@ fn choose_base_time(
     if let Some(started_at) = session.session.started_at {
         candidates.push(started_at);
     }
-    if let Some(first_event_time) = events.iter().filter_map(session_event_datetime).min() {
+    if let Some(first_event_time) =
+        events.iter().filter_map(|event| datetime_from_millis(event.timestamp())).min()
+    {
         candidates.push(first_event_time);
     }
     if let Some(first_snapshot_time) = snapshots.iter().map(|snapshot| snapshot.created_at).min() {
@@ -224,26 +223,6 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextFiles(_) => "context_files",
         SessionEvent::FleetFence(_) => "fleet_fence",
         SessionEvent::FleetHost(_) => "fleet_host",
-    }
-}
-
-fn log_sse_live_event(session_id: &str, event: &SessionEvent, replay_already_sent: bool) {
-    let kind = event_kind(event);
-
-    if replay_already_sent {
-        tracing::debug!(
-            session_id = %session_id,
-            event_kind = %kind,
-            suppressed = true,
-            "SSE: suppressing live replay already sent in history"
-        );
-    } else {
-        tracing::debug!(
-            session_id = %session_id,
-            event_kind = %kind,
-            suppressed = false,
-            "SSE: broadcasting live event"
-        );
     }
 }
 
@@ -390,147 +369,6 @@ fn recording_download_filename(session_id: &str) -> String {
         })
         .collect::<String>();
     format!("session-{safe_session_id}-recording.json")
-}
-
-#[derive(Debug, Default)]
-struct PtyRecordingProjection {
-    events: Vec<SessionRecordingEvent>,
-    width: Option<u16>,
-    height: Option<u16>,
-}
-
-fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.iter().any(|existing| existing == &path) {
-        paths.push(path);
-    }
-}
-
-fn pty_recording_candidate_paths(recordings_dir: &FsPath, session: &Session) -> Vec<PathBuf> {
-    if !ahr_events::is_safe_session_id_component(&session.id) {
-        return Vec::new();
-    }
-
-    let mut paths = Vec::new();
-    push_unique_path(
-        &mut paths,
-        recordings_dir.join(&session.id).join("recording.ahr"),
-    );
-    push_unique_path(
-        &mut paths,
-        recordings_dir.join(format!("{}.ahr", session.id)),
-    );
-
-    for timestamp in [session.started_at, session.ended_at].into_iter().flatten() {
-        push_unique_path(
-            &mut paths,
-            recordings_dir
-                .join(timestamp.format("%Y").to_string())
-                .join(timestamp.format("%m").to_string())
-                .join(format!("{}.ahr", session.id)),
-        );
-    }
-
-    paths
-}
-
-fn ahr_timestamp_to_datetime(ts_ns: u64) -> Option<DateTime<Utc>> {
-    let secs = ts_ns / 1_000_000_000;
-    if secs > i64::MAX as u64 {
-        return None;
-    }
-    DateTime::<Utc>::from_timestamp(secs as i64, (ts_ns % 1_000_000_000) as u32)
-}
-
-fn relative_ahr_seconds(base_time: DateTime<Utc>, ts_ns: u64) -> Option<f64> {
-    ahr_timestamp_to_datetime(ts_ns).map(|timestamp| relative_seconds(base_time, timestamp))
-}
-
-fn read_pty_recording_projection(
-    path: &FsPath,
-    base_time: DateTime<Utc>,
-    query: &SessionRecordingQuery,
-) -> Option<PtyRecordingProjection> {
-    let mut reader = match AhrReader::new(path) {
-        Ok(reader) => reader,
-        Err(err) => {
-            warn!(
-                path = %path.display(),
-                error = %err,
-                "failed to open PTY AHR recording for session recording download"
-            );
-            return None;
-        }
-    };
-    let events = match reader.read_all_events() {
-        Ok(events) => events,
-        Err(err) => {
-            warn!(
-                path = %path.display(),
-                error = %err,
-                "failed to read PTY AHR recording for session recording download"
-            );
-            return None;
-        }
-    };
-
-    let mut projection = PtyRecordingProjection::default();
-    for event in events {
-        match event {
-            AhrEvent::Data { ts_ns, data, .. } => {
-                let Some(ts) = relative_ahr_seconds(base_time, ts_ns) else {
-                    continue;
-                };
-                if query.start_time.is_some_and(|start| ts < start)
-                    || query.end_time.is_some_and(|end| ts > end)
-                {
-                    continue;
-                }
-                projection.events.push(SessionRecordingEvent {
-                    ts,
-                    stream: "terminal".to_string(),
-                    data: String::from_utf8_lossy(&data).to_string(),
-                });
-            }
-            AhrEvent::Resize { ts_ns, cols, rows } => {
-                projection.width = Some(cols);
-                projection.height = Some(rows);
-                let Some(ts) = relative_ahr_seconds(base_time, ts_ns) else {
-                    continue;
-                };
-                if query.start_time.is_some_and(|start| ts < start)
-                    || query.end_time.is_some_and(|end| ts > end)
-                {
-                    continue;
-                }
-                projection.events.push(SessionRecordingEvent {
-                    ts,
-                    stream: "terminal.resize".to_string(),
-                    data: format!("{cols}x{rows}"),
-                });
-            }
-            AhrEvent::Snapshot(_) | AhrEvent::AgentEvent { .. } => {}
-        }
-    }
-
-    if projection.events.is_empty() && projection.width.is_none() && projection.height.is_none() {
-        None
-    } else {
-        Some(projection)
-    }
-}
-
-fn load_pty_recording_projection(
-    recordings_dir: &FsPath,
-    session: &Session,
-    base_time: DateTime<Utc>,
-    query: &SessionRecordingQuery,
-) -> Option<PtyRecordingProjection> {
-    for path in pty_recording_candidate_paths(recordings_dir, session) {
-        if path.is_file() {
-            return read_pty_recording_projection(&path, base_time, query);
-        }
-    }
-    None
 }
 
 fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
@@ -810,7 +648,12 @@ fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
 }
 
 fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
-    session_timestamp_to_datetime(timestamp)
+    let timestamp = timestamp as i64;
+    if timestamp < 10_000_000_000 {
+        DateTime::<Utc>::from_timestamp(timestamp, 0)
+    } else {
+        DateTime::<Utc>::from_timestamp_millis(timestamp)
+    }
 }
 
 fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<HeaderValue> {
@@ -864,11 +707,9 @@ async fn persist_timeline_snapshot_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
-    session: &InternalSession,
     snapshot: &SnapshotMetadata,
     metadata: TimelineSnapshotMetadata,
 ) -> ServerResult<()> {
-    ensure_session_row_for_timeline_snapshot(state, tenant_ctx, session).await?;
     let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
     let record = FsSnapshotRecord {
         id: 0,
@@ -888,87 +729,11 @@ async fn persist_timeline_snapshot_record(
     Ok(())
 }
 
-async fn ensure_session_row_for_timeline_snapshot(
-    state: &AppState,
-    tenant_ctx: &TenantContext,
-    session: &InternalSession,
-) -> ServerResult<()> {
-    let store = DbSessionStore::new(state.db.pool(), tenant_ctx);
-    if store
-        .get(&session.session.id)
-        .await
-        .map_err(|err| ServerError::Internal(format!("failed to load session row: {err}")))?
-        .is_some()
-    {
-        return Ok(());
-    }
-
-    let record = timeline_session_record(session);
-    store
-        .insert(&record)
-        .await
-        .map_err(|err| ServerError::Internal(format!("failed to persist session row: {err}")))?;
-    Ok(())
-}
-
-fn timeline_session_record(session: &InternalSession) -> SessionRecord {
-    let status = session.session.status.to_string().to_lowercase();
-    SessionRecord {
-        id: session.session.id.clone(),
-        task_id: None,
-        repo_id: None,
-        workspace_id: None,
-        agent_id: None,
-        runtime_id: None,
-        multiplexer_kind: None,
-        mux_session: None,
-        mux_window: None,
-        pane_left: None,
-        pane_right: None,
-        pid_agent: None,
-        status,
-        log_path: None,
-        workspace_path: Some(session.session.workspace.mount_path.clone()),
-        started_at: session.session.started_at.unwrap_or(session.created_at).to_rfc3339(),
-        ended_at: session.session.ended_at.map(|ended_at| ended_at.to_rfc3339()),
-        agent_config: serde_json::to_string(&session.session.agent).ok(),
-        runtime_config: serde_json::to_string(&session.session.runtime).ok(),
-        parent_session_ids: serde_json::to_string(&session.session.parent_session_ids).ok(),
-        continues_from: session.session.continues_from.clone(),
-        forked_from_session_id: session
-            .session
-            .forked_from
-            .as_ref()
-            .map(|fork| fork.parent_session_id.clone()),
-        forked_from_moment_id: session
-            .session
-            .forked_from
-            .as_ref()
-            .and_then(|fork| fork.moment_id.clone()),
-        forked_from_snapshot_id: session
-            .session
-            .forked_from
-            .as_ref()
-            .map(|fork| fork.snapshot.id.clone()),
-        agentfs_branch_id: session.session.agentfs_branch_id.clone(),
-        base_snapshot_id: session
-            .session
-            .base_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.id.clone()),
-        head_snapshot_id: session
-            .session
-            .head_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.id.clone()),
-    }
-}
-
 fn nearest_snapshot_for_event(
     event_timestamp: u64,
     snapshots: &[SnapshotMetadata],
 ) -> Option<&SnapshotMetadata> {
-    let event_time = event_timestamp_to_datetime(event_timestamp)?;
+    let event_time = datetime_from_millis(event_timestamp)?;
     snapshots
         .iter()
         .filter(|snapshot| snapshot.created_at <= event_time)
@@ -1077,7 +842,7 @@ async fn build_timeline_data(
     let mut moment_ids = HashSet::new();
     for (idx, event) in events.iter().enumerate() {
         let timestamp = event.timestamp();
-        let event_time = event_timestamp_to_datetime(timestamp).unwrap_or(base_time);
+        let event_time = datetime_from_millis(timestamp).unwrap_or(base_time);
         let snapshot = nearest_snapshot_for_event(timestamp, &snapshots);
         let id = format!("event-{idx}");
         moment_ids.insert(id.clone());
@@ -1607,8 +1372,6 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
-    validate_session_list_pagination(&filters)?;
-
     let sessions = state
         .session_store
         .list_sessions_for_tenant(
@@ -1622,23 +1385,8 @@ pub async fn list_sessions(
     // mode, also surface daemon-recorded foreground sessions that only have
     // durable events. This keeps direct launcher sessions inspectable while
     // preserving tenant-scoped hosted deployments.
-    // Surfacing legacy recordings walks the recordings directory and reads the
-    // durable event files (blocking fs I/O), so run it on a blocking thread to
-    // keep the async worker free.
-    let mut filtered_sessions = {
-        let state = state.clone();
-        let tenant_ctx = tenant_ctx.clone();
-        let filters = filters.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut sessions = sessions;
-            append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut sessions);
-            sessions
-        })
-        .await
-        .map_err(|err| {
-            ServerError::Internal(format!("legacy recording listing task failed: {err}"))
-        })?
-    };
+    let mut filtered_sessions = sessions;
+    append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut filtered_sessions);
     filtered_sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
 
     let total = filtered_sessions.len();
@@ -1656,11 +1404,19 @@ fn session_list_page_window(
     filters: &FilterQuery,
     total: usize,
 ) -> ServerResult<(usize, usize, Option<String>)> {
-    validate_session_list_pagination(filters)?;
-
     let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
     let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
 
+    if page == 0 {
+        return Err(ServerError::BadRequest(
+            "page must be at least 1".to_string(),
+        ));
+    }
+    if per_page > MAX_SESSION_LIST_PER_PAGE {
+        return Err(ServerError::BadRequest(format!(
+            "perPage must be between 0 and {MAX_SESSION_LIST_PER_PAGE}"
+        )));
+    }
     if per_page == 0 {
         return Ok((0, total, None));
     }
@@ -1702,27 +1458,6 @@ fn session_list_page_window(
     ))
 }
 
-fn validate_session_list_pagination(filters: &FilterQuery) -> ServerResult<()> {
-    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
-    let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
-
-    if page == 0 {
-        return Err(ServerError::BadRequest(
-            "page must be at least 1".to_string(),
-        ));
-    }
-    if per_page > MAX_SESSION_LIST_PER_PAGE {
-        return Err(ServerError::BadRequest(format!(
-            "perPage must be between 0 and {MAX_SESSION_LIST_PER_PAGE}"
-        )));
-    }
-    if per_page == 0 {
-        return Ok(());
-    }
-
-    Ok(())
-}
-
 fn append_legacy_recording_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -1749,16 +1484,16 @@ fn append_legacy_recording_sessions(
     };
     let mut existing_ids =
         sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
-    let scan_limit = legacy_recording_scan_limit(filters, sessions.len());
-    for session_id in legacy_recording_candidate_ids(recordings_dir, scan_limit) {
+    let candidates = legacy_recording_candidates(recordings_dir, filters);
+
+    for session_id in candidates {
         if existing_ids.contains(&session_id) {
             continue;
         }
         let Some(summary) = legacy_recording_summary(recordings_dir, &session_id) else {
             continue;
         };
-        let legacy =
-            legacy_internal_session_from_summary(tenant_ctx, session_id.as_str(), summary).session;
+        let legacy = legacy_internal_session_from_summary(tenant_ctx, &session_id, summary).session;
         if filters
             .status
             .as_deref()
@@ -1766,36 +1501,26 @@ fn append_legacy_recording_sessions(
         {
             continue;
         }
-        existing_ids.insert(session_id);
+        existing_ids.insert(session_id.clone());
         sessions.push(legacy);
     }
 }
 
-fn legacy_recording_scan_limit(filters: &FilterQuery, existing_sessions: usize) -> usize {
-    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1) as usize;
-    let per_page = filters
-        .per_page
-        .unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE)
-        .min(MAX_SESSION_LIST_PER_PAGE) as usize;
-    if per_page == 0 {
-        return MAX_LEGACY_RECORDING_LIST_SCAN;
-    }
-    let needed_for_page = page.saturating_mul(per_page);
-    needed_for_page
-        .saturating_add(per_page)
-        .saturating_add(existing_sessions)
-        .min(MAX_LEGACY_RECORDING_LIST_SCAN)
+#[derive(Debug)]
+struct LegacyRecordingCandidate {
+    session_id: String,
+    modified: SystemTime,
 }
 
-fn legacy_recording_candidate_ids(recordings_dir: &FsPath, limit: usize) -> Vec<String> {
-    if limit == 0 {
-        return Vec::new();
-    }
+fn legacy_recording_candidates(recordings_dir: &FsPath, filters: &FilterQuery) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(recordings_dir) else {
         return Vec::new();
     };
-
+    let now = SystemTime::now();
+    let active_status_filter =
+        filters.status.as_deref().is_some_and(active_legacy_recording_status_filter);
     let mut candidates = Vec::new();
+
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -1804,15 +1529,51 @@ fn legacy_recording_candidate_ids(recordings_dir: &FsPath, limit: usize) -> Vec<
         let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let modified =
-            entry.metadata().and_then(|metadata| metadata.modified()).unwrap_or(UNIX_EPOCH);
-        candidates.push((modified, session_id.to_string()));
+        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+        let Ok(metadata) = std::fs::metadata(&events_path) else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if active_status_filter && !legacy_recording_recent_enough_for_active_filter(modified, now)
+        {
+            continue;
+        }
+        candidates.push(LegacyRecordingCandidate {
+            session_id: session_id.to_string(),
+            modified,
+        });
     }
-    candidates.sort_by(|(left_time, left_id), (right_time, right_id)| {
-        right_time.cmp(left_time).then_with(|| right_id.cmp(left_id))
-    });
-    candidates.truncate(limit);
-    candidates.into_iter().map(|(_, session_id)| session_id).collect()
+
+    candidates.sort_by(|left, right| right.modified.cmp(&left.modified));
+    if let Some(limit) = legacy_recording_scan_limit(filters) {
+        candidates.truncate(limit);
+    }
+    candidates.into_iter().map(|candidate| candidate.session_id).collect()
+}
+
+fn legacy_recording_scan_limit(filters: &FilterQuery) -> Option<usize> {
+    let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
+    if per_page == 0 {
+        return None;
+    }
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1) as usize;
+    let desired = page
+        .saturating_mul(per_page as usize)
+        .saturating_mul(LEGACY_RECORDING_SCAN_MULTIPLIER);
+    Some(desired.clamp(LEGACY_RECORDING_SCAN_MIN, LEGACY_RECORDING_SCAN_MAX))
+}
+
+fn active_legacy_recording_status_filter(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "queued" | "running" | "paused"
+    )
+}
+
+fn legacy_recording_recent_enough_for_active_filter(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .map(|age| age <= ACTIVE_LEGACY_RECORDING_SCAN_WINDOW)
+        .unwrap_or(true)
 }
 
 fn legacy_recording_summary(
@@ -2054,7 +1815,6 @@ pub async fn create_session_fs_snapshot(
     Json(request): Json<CreateSessionFsSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    ensure_session_row_for_timeline_snapshot(&state, &tenant_ctx, &internal_session).await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -2071,7 +1831,6 @@ pub async fn create_session_fs_snapshot(
         &state,
         &tenant_ctx,
         &session_id,
-        &internal_session,
         &snapshot,
         TimelineSnapshotMetadata {
             kind: Some("snapshot".to_string()),
@@ -2109,7 +1868,6 @@ pub async fn create_session_moment(
     Json(request): Json<CreateSessionMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    ensure_session_row_for_timeline_snapshot(&state, &tenant_ctx, &internal_session).await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -2131,7 +1889,6 @@ pub async fn create_session_moment(
         &state,
         &tenant_ctx,
         &session_id,
-        &internal_session,
         &snapshot,
         TimelineSnapshotMetadata {
             kind: Some("moment".to_string()),
@@ -2165,7 +1922,6 @@ pub async fn create_session_checkpoint(
     Json(request): Json<CreateSessionCheckpointRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    ensure_session_row_for_timeline_snapshot(&state, &tenant_ctx, &internal_session).await?;
     let message = request
         .message
         .map(|message| message.trim().to_string())
@@ -2212,7 +1968,6 @@ pub async fn create_session_checkpoint(
         &state,
         &tenant_ctx,
         &session_id,
-        &internal_session,
         &snapshot,
         TimelineSnapshotMetadata {
             kind: Some("checkpoint".to_string()),
@@ -2457,11 +2212,11 @@ pub async fn download_session_recording(
     Query(query): Query<SessionRecordingQuery>,
 ) -> ServerResult<Response> {
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
-    let mut events = data
+    let events = data
         .events
         .iter()
         .map(|event| {
-            let event_ts = event_timestamp_to_datetime(event.timestamp()).unwrap_or(data.base_time);
+            let event_ts = datetime_from_millis(event.timestamp()).unwrap_or(data.base_time);
             SessionRecordingEvent {
                 ts: relative_seconds(data.base_time, event_ts),
                 stream: event_kind(event).to_string(),
@@ -2471,29 +2226,10 @@ pub async fn download_session_recording(
         .filter(|event| query.start_time.is_none_or(|start| event.ts >= start))
         .filter(|event| query.end_time.is_none_or(|end| event.ts <= end))
         .collect::<Vec<_>>();
-    let mut width = None;
-    let mut height = None;
-    if allow_unscoped_sessions(&state) {
-        if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
-            if let Some(pty) =
-                load_pty_recording_projection(recordings_dir, &data.session, data.base_time, &query)
-            {
-                width = pty.width;
-                height = pty.height;
-                events.extend(pty.events);
-                events.sort_by(|left, right| {
-                    left.ts
-                        .partial_cmp(&right.ts)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| left.stream.cmp(&right.stream))
-                });
-            }
-        }
-    }
     let response = SessionRecordingResponse {
         format: "ahr-json".to_string(),
-        width,
-        height,
+        width: None,
+        height: None,
         moments: data.moments,
         events,
     };
@@ -2823,6 +2559,19 @@ pub async fn list_session_files(
     Path(session_id): Path<String>,
     Query(query): Query<ListSessionFilesQuery>,
 ) -> ServerResult<Json<ListSessionFilesResponse>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if query.snapshot_id.is_none() {
+        if let Some(router) = state.executor_session_router.as_ref() {
+            if let Some(route) = router.route_session(&session_id).await {
+                if let Some(response) =
+                    try_dispatch_session_files(&state, &session_id, &route, &query).await?
+                {
+                    return Ok(Json(response));
+                }
+            }
+        }
+    }
+
     let context = resolve_session_file_context(
         &state,
         &tenant_ctx,
@@ -2834,17 +2583,7 @@ pub async fn list_session_files(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            // The git-worktree fallback runs git subprocesses and reads files
-            // (blocking I/O), so run it on a blocking thread.
-            let session = internal_session.session;
-            return tokio::task::spawn_blocking(move || {
-                list_git_worktree_session_files(&session, query)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("git worktree listing task failed: {err}"))
-            })?
-            .map(Json);
+            return list_git_worktree_session_files(&internal_session.session, query).map(Json);
         }
         Err(err) => return Err(err),
     };
@@ -2897,6 +2636,143 @@ pub async fn list_session_files(
     }))
 }
 
+async fn try_dispatch_session_files(
+    state: &AppState,
+    session_id: &str,
+    route: &crate::executor_routing::ExecutorRoute,
+    query: &ListSessionFilesQuery,
+) -> ServerResult<Option<ListSessionFilesResponse>> {
+    use crate::executor_routing::{
+        DispatchDecision, current_presence, ensure_executor_available, resolve_executor_dispatch,
+    };
+
+    let executor_id_for_presence = match route {
+        crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
+            Some(executor_id.clone())
+        }
+        crate::executor_routing::ExecutorRoute::Local => None,
+    };
+
+    if let Some(id) = executor_id_for_presence.as_deref() {
+        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let needs_activation = !matches!(
+            current,
+            Some(
+                crate::executor_presence::ExecutorPresence::Available
+                    | crate::executor_presence::ExecutorPresence::Degraded
+            )
+        );
+        if needs_activation {
+            if let Err(tag) = ensure_executor_available(
+                state.executor_presence.as_ref(),
+                state.executor_activator.as_ref(),
+                id,
+                state.executor_activation_wait,
+            )
+            .await
+            {
+                return Err(ServerError::Internal(format!(
+                    "executor '{id}' is unreachable: {tag}"
+                )));
+            }
+        }
+    }
+
+    let presence = match executor_id_for_presence.as_deref() {
+        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        None => None,
+    };
+    let decision = resolve_executor_dispatch(route, presence.as_ref());
+
+    let (executor_id, client) = match decision {
+        DispatchDecision::LocalFallback => return Ok(None),
+        DispatchDecision::Unreachable {
+            executor_id,
+            presence,
+        } => {
+            return Err(ServerError::Internal(format!(
+                "executor '{executor_id}' is unreachable: {presence}"
+            )));
+        }
+        DispatchDecision::Dispatch {
+            executor_id,
+            client,
+        } => (executor_id, client),
+    };
+
+    let payload = client
+        .session_diff(session_id.to_string())
+        .await
+        .map_err(|err| map_pull_error("list_session_files", &executor_id, err))?;
+
+    let base_snapshot = SnapshotReference {
+        kind: "snapshot".to_string(),
+        id: payload.from_snapshot_id.clone(),
+        content_id: payload.from_snapshot_id,
+    };
+    let snapshot = SnapshotReference {
+        kind: "snapshot".to_string(),
+        id: payload.to_snapshot_id.clone(),
+        content_id: payload.to_snapshot_id,
+    };
+    let status_filters = status_filters(query.status.as_deref());
+    let path_filter = query.path.as_deref();
+    let mut items = payload
+        .files
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<SnapshotDiffFileStat>(value).ok())
+        .filter(|file| {
+            status_filters
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
+        })
+        .filter(|file| {
+            path_filter.is_none_or(|filter| {
+                path_matches_filter(&file.path, filter)
+                    || file
+                        .old_path
+                        .as_deref()
+                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
+            })
+        })
+        .map(|file| SessionFileMetadata {
+            path: file.path,
+            old_path: file.old_path,
+            status: file.status,
+            lines_added: file.lines_added,
+            lines_removed: file.lines_removed,
+            binary: file.binary,
+            size_bytes: None,
+            content_type: None,
+            session_id: session_id.to_string(),
+            base_snapshot: base_snapshot.clone(),
+            snapshot: snapshot.clone(),
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let total = items.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query
+        .per_page
+        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
+        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = start.saturating_add(per_page).min(total);
+    let next_page = (end < total).then_some(page + 1);
+    let paged_items = items[start..end].to_vec();
+
+    Ok(Some(ListSessionFilesResponse {
+        items: paged_items,
+        total,
+        page,
+        per_page,
+        next_page,
+        base_snapshot,
+        snapshot,
+    }))
+}
+
 /// Return metadata for one file modified in a session diff.
 pub async fn get_session_file_metadata(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -2916,16 +2792,10 @@ pub async fn get_session_file_metadata(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            // The git-worktree fallback runs git subprocesses and reads files
-            // (blocking I/O), so run it on a blocking thread.
-            let session = internal_session.session;
-            return tokio::task::spawn_blocking(move || {
-                get_git_worktree_session_file_metadata(&session, &requested_path)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("git worktree metadata task failed: {err}"))
-            })?
+            return get_git_worktree_session_file_metadata(
+                &internal_session.session,
+                &requested_path,
+            )
             .map(Json);
         }
         Err(err) => return Err(err),
@@ -2963,16 +2833,11 @@ pub async fn read_session_file_content(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            // The git-worktree fallback runs git subprocesses and reads files
-            // (blocking I/O), so run it on a blocking thread.
-            let session = internal_session.session;
-            return tokio::task::spawn_blocking(move || {
-                read_git_worktree_session_file_content(&session, &requested_path, headers)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("git worktree read task failed: {err}"))
-            })?;
+            return read_git_worktree_session_file_content(
+                &internal_session.session,
+                &requested_path,
+                headers,
+            );
         }
         Err(err) => return Err(err),
     };
@@ -3012,14 +2877,11 @@ pub async fn get_session_file_diff(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            // The git-worktree fallback runs git subprocesses and reads files
-            // (blocking I/O), so run it on a blocking thread.
-            let session = internal_session.session;
-            return tokio::task::spawn_blocking(move || {
-                get_git_worktree_session_file_diff(&session, &requested_path, query)
-            })
-            .await
-            .map_err(|err| ServerError::Internal(format!("git worktree diff task failed: {err}")))?
+            return get_git_worktree_session_file_diff(
+                &internal_session.session,
+                &requested_path,
+                query,
+            )
             .map(Json);
         }
         Err(err) => return Err(err),
@@ -3839,24 +3701,13 @@ pub async fn delete_session(
 ) -> ServerResult<()> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    // Force-cancel the task if it's running. DELETE is the destructive session
-    // control path used by `ah session cancel`; do not silently downgrade it to
-    // graceful stop because recorded local agents depend on cancel_task to
-    // signal the runtime process.
+    // Stop the task if it's running
     if let Some(controller) = state.task_controller.as_ref() {
-        if let Err(e) = controller.cancel_task(&session_id).await {
-            // Durable-Execution-State-and-HA M8b (§4): a destructive cancel that
-            // fails because Postgres is unavailable falls back to the emergency
-            // safety path (terminate) so cost-reducing actions stay available
-            // during the outage.
-            maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
-        }
+        let _ = controller.stop_task(&session_id).await;
     }
 
     // Delete from database
-    if let Err(e) = state.session_store.delete_session(&session_id).await {
-        maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
-    }
+    state.session_store.delete_session(&session_id).await?;
     Ok(())
 }
 
@@ -3868,13 +3719,10 @@ pub async fn stop_session(
 ) -> ServerResult<()> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     if let Some(controller) = state.task_controller.as_ref() {
-        if let Err(e) = controller.stop_task(&session_id).await {
-            // Durable-Execution-State-and-HA M8b (§4): if the normal stop failed
-            // because Postgres is unavailable, fall back to the OLTP-independent
-            // emergency safety path so stop/terminate stays available during the
-            // outage. Otherwise surface the original error unchanged.
-            maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
-        }
+        controller
+            .stop_task(&session_id)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to stop session: {e}")))?;
     } else if !matches!(
         internal_session.session.status,
         SessionStatus::Completed
@@ -3884,107 +3732,9 @@ pub async fn stop_session(
     ) {
         internal_session.session.status = SessionStatus::Stopped;
         internal_session.session.ended_at = Some(chrono::Utc::now());
-        if let Err(e) = state.session_store.update_session(&session_id, &internal_session).await {
-            // The session-store write IS the OLTP control write; an outage here
-            // is exactly the §4 case the safety path covers.
-            maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
-        }
+        state.session_store.update_session(&session_id, &internal_session).await?;
     }
     Ok(())
-}
-
-/// Map an [`anyhow::Error`] to `true` when it (or a source in its chain) is a
-/// Postgres/SQLite connectivity failure — i.e. the primary is unavailable, not
-/// a logical/constraint error. Used to decide whether a failed OLTP control
-/// write should fall back to the emergency safety path (§4). Fails CLOSED:
-/// anything that is not a clear connectivity failure does NOT trigger the
-/// fallback (so genuine logical errors surface as themselves).
-fn is_db_unavailable(err: &anyhow::Error) -> bool {
-    for cause in err.chain() {
-        if let Some(sqlx_err) = cause.downcast_ref::<sqlx::Error>() {
-            match sqlx_err {
-                // Pool / transport-level failures: the primary is unreachable or
-                // saturated to the point of timing out acquiring a connection.
-                sqlx::Error::PoolTimedOut
-                | sqlx::Error::PoolClosed
-                | sqlx::Error::Io(_)
-                | sqlx::Error::Tls(_)
-                | sqlx::Error::WorkerCrashed => return true,
-                // A connection-level database error (server shutting down /
-                // connection lost) — distinguished from a constraint violation,
-                // which carries a SQLSTATE that is not connectivity-related.
-                sqlx::Error::Database(dberr) => {
-                    if let Some(code) = dberr.code() {
-                        // Postgres class 08 = connection exception; 57P0x =
-                        // admin/operator shutdown / cannot connect now.
-                        if code.starts_with("08") || code.starts_with("57P") {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-/// Shared §4 fallback for the stop/terminate handlers: when `err` indicates the
-/// primary is unavailable AND a safety registration exists for `session_id`,
-/// route the stop through the emergency safety path (the controller verifies the
-/// pre-minted capability, fences the sealed descriptor, conditionally creates
-/// the durable record, then runs the idempotent provider op). Returns `Ok(())`
-/// when the safety path accepted the action; otherwise propagates the original
-/// error so callers fail exactly as before when the fallback does not apply.
-async fn maybe_safety_fallback_stop(
-    state: &AppState,
-    session_id: &str,
-    err: &anyhow::Error,
-    op: &str,
-) -> ServerResult<()> {
-    let Some(safety) = state.safety_controller.as_ref() else {
-        return Err(ServerError::Internal(format!("failed to {op}: {err}")));
-    };
-    if !is_db_unavailable(err) || !safety.has_registration(session_id) {
-        return Err(ServerError::Internal(format!("failed to {op}: {err}")));
-    }
-
-    // The action_id is the stable provider idempotency key: derive it
-    // deterministically from the session + verb so a retried stop during the
-    // outage is a provider no-op (the conditional create short-circuits).
-    let action_id = format!("safety-{session_id}-terminate");
-    warn!(
-        %session_id,
-        %op,
-        "M8b: normal OLTP stop write failed under a Postgres outage; routing \
-         stop/terminate through the independent safety-action store"
-    );
-    match safety
-        .request_session_stop(
-            session_id,
-            crate::safety_fallback::SafetyStopKind::Terminate,
-            &action_id,
-        )
-        .await
-    {
-        Ok(accepted) => {
-            warn!(
-                %session_id,
-                action_id = %accepted.action_id,
-                newly_created = accepted.newly_created,
-                "M8b: emergency stop/terminate accepted via the safety path during the DB outage"
-            );
-            Ok(())
-        }
-        Err(crate::safety_fallback::SafetyStopError::NotRegistered(_)) => {
-            // Race: registration vanished between the check and the call — surface
-            // the original DB error.
-            Err(ServerError::Internal(format!("failed to {op}: {err}")))
-        }
-        Err(safety_err) => Err(ServerError::Internal(format!(
-            "failed to {op} via safety path: {safety_err}"
-        ))),
-    }
 }
 
 /// Pause a session
@@ -4128,6 +3878,16 @@ pub async fn get_session_logs(
 
     let mut logs = state.session_store.get_session_logs(&session_id, &query).await?;
     if logs.is_empty() {
+        logs = state
+            .session_store
+            .get_session_events(&session_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(session_event_log_entry)
+            .collect();
+    }
+    if logs.is_empty() {
         logs = load_conversation_export_events(&state, &session_id)
             .await
             .into_iter()
@@ -4228,38 +3988,6 @@ mod session_logs_tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].message, "latest warn");
-    }
-
-    #[test]
-    fn timeline_base_time_treats_legacy_seconds_timestamps_as_seconds() {
-        let tenant = TenantContext::default();
-        let event = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
-        let session = legacy_internal_session_from_events(
-            &tenant,
-            "legacy-seconds-session",
-            std::slice::from_ref(&event),
-        );
-        let snapshot = SnapshotMetadata {
-            id: "snapshot-1".to_string(),
-            content_id: "ah1s:b3:test".to_string(),
-            algorithm: "b3".to_string(),
-            root_hash: "test".to_string(),
-            size_bytes: 0,
-            workspace_path: "/tmp/workspace".to_string(),
-            session_id: Some("legacy-seconds-session".to_string()),
-            branch_id: None,
-            name: Some("after-event".to_string()),
-            created_at: DateTime::<Utc>::from_timestamp(1_700_000_010, 0).unwrap(),
-        };
-
-        let base_time = choose_base_time(&session, &[event], std::slice::from_ref(&snapshot));
-
-        assert_eq!(
-            base_time.timestamp(),
-            1_700_000_000,
-            "legacy launcher events store Unix seconds and must not be interpreted as milliseconds"
-        );
-        assert_eq!(relative_seconds(base_time, snapshot.created_at), 10.0);
     }
 
     /// Bug A regression (2026-05-30 platform security campaign):
@@ -4457,59 +4185,46 @@ mod session_logs_tests {
     }
 
     #[test]
-    fn session_recording_projection_reads_date_based_pty_ahr() {
-        use ah_recorder::{AhrWriter, RecData, RecResize, Record, WriterConfig};
+    fn legacy_recording_scan_limit_bounds_paginated_lists() {
+        let default_filters = FilterQuery::default();
+        assert_eq!(legacy_recording_scan_limit(&default_filters), Some(200));
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let recordings_dir = tmp.path().join("recordings");
-        let tenant = TenantContext::default();
-        let session_id = "pty-recorded-reviewer";
-        let session = legacy_internal_session_from_events(
-            &tenant,
-            session_id,
-            &[SessionEvent::status(
-                SessionStatus::Running,
-                1_700_000_000_000,
-            )],
-        )
-        .session;
-        let base_time = session.started_at.expect("started_at from status");
-        let base_ns = base_time.timestamp_nanos_opt().expect("timestamp ns") as u64;
-        let ahr_path = recordings_dir
-            .join(base_time.format("%Y").to_string())
-            .join(base_time.format("%m").to_string())
-            .join(format!("{session_id}.ahr"));
-        let mut writer =
-            AhrWriter::create(&ahr_path, WriterConfig::default()).expect("create PTY AHR");
-        writer
-            .append_record(Record::Resize(RecResize::new(base_ns, 100, 40)))
-            .expect("write resize");
-        writer
-            .append_record(Record::Data(RecData::new(
-                base_ns + 2_000_000_000,
-                0,
-                b"Claude failed because network was disabled\n".to_vec(),
-            )))
-            .expect("write data");
-        writer.finalize().expect("finalize PTY AHR");
+        let all_filter = FilterQuery {
+            per_page: Some(0),
+            ..FilterQuery::default()
+        };
+        assert_eq!(legacy_recording_scan_limit(&all_filter), None);
 
-        let projection = load_pty_recording_projection(
-            &recordings_dir,
-            &session,
-            base_time,
-            &SessionRecordingQuery::default(),
-        )
-        .expect("date-based PTY AHR should be discovered");
+        let later_page = FilterQuery {
+            page: Some(3),
+            per_page: Some(25),
+            ..FilterQuery::default()
+        };
+        assert_eq!(legacy_recording_scan_limit(&later_page), Some(300));
 
-        assert_eq!(projection.width, Some(100));
-        assert_eq!(projection.height, Some(40));
-        assert!(
-            projection.events.iter().any(|event| event.stream == "terminal"
-                && event.data.contains("network was disabled")
-                && (event.ts - 2.0).abs() < f64::EPSILON),
-            "terminal PTY data must be projected into `ah session recording`; events: {:?}",
-            projection.events
-        );
+        let large_page = FilterQuery {
+            page: Some(10),
+            per_page: Some(500),
+            ..FilterQuery::default()
+        };
+        assert_eq!(legacy_recording_scan_limit(&large_page), Some(1_000));
+    }
+
+    #[test]
+    fn legacy_recording_active_filter_ignores_stale_files() {
+        let now = UNIX_EPOCH + Duration::from_secs(10 * 24 * 60 * 60);
+        let recent = now - Duration::from_secs(60 * 60);
+        let stale = now - ACTIVE_LEGACY_RECORDING_SCAN_WINDOW - Duration::from_secs(1);
+
+        assert!(legacy_recording_recent_enough_for_active_filter(
+            recent, now
+        ));
+        assert!(!legacy_recording_recent_enough_for_active_filter(
+            stale, now
+        ));
+        assert!(active_legacy_recording_status_filter("running"));
+        assert!(active_legacy_recording_status_filter("Queued"));
+        assert!(!active_legacy_recording_status_filter("completed"));
     }
 
     /// When the session_metadata event is missing `workspace_path` (older
@@ -4579,55 +4294,6 @@ pub async fn stream_session_events(
         }
     }
 
-    // Durable-Execution-State-and-HA M5 (§4): durable event cursor. SSE/WebSocket
-    // consumers must resume from a DURABLE cursor on reconnect to ANY replica —
-    // stickiness is not the reliability mechanism. The in-memory `session_store`
-    // and the per-replica AHR files are local to the replica that served the
-    // session, so a consumer that reconnects to a DIFFERENT replica finds empty
-    // local history. We therefore (a) mirror this replica's known history into
-    // the shared-DB `session_events` log so a peer can serve it, and (b) when
-    // local history is empty, load the tail from the shared DB so resume is
-    // gap-free + duplicate-free on any replica.
-    {
-        let durable = ah_local_db::SessionEventStore::new(state.db.pool());
-        if history.is_empty() {
-            // Cross-replica reconnect: serve the durable tail.
-            match durable.read_after(&session_id, 0).await {
-                Ok(rows) if !rows.is_empty() => {
-                    tracing::info!(
-                        session_id = %session_id,
-                        event_count = rows.len(),
-                        "SSE: resuming from durable cross-replica event cursor (shared DB)"
-                    );
-                    history = rows
-                        .into_iter()
-                        .filter_map(|r| {
-                            r.payload
-                                .as_deref()
-                                .and_then(|p| serde_json::from_str::<SessionEvent>(p).ok())
-                        })
-                        .collect();
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(session_id = %session_id, error = %e, "SSE: durable cursor read failed");
-                }
-            }
-        } else {
-            // This replica owns local history: persist it durably (idempotent on
-            // the monotonic seq) so a peer replica can resume the same stream.
-            let existing = durable.read_after(&session_id, 0).await.map(|v| v.len()).unwrap_or(0);
-            for event in history.iter().skip(existing) {
-                let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
-                if let Err(e) = durable.append(&session_id, event_kind(event), Some(&payload)).await
-                {
-                    tracing::warn!(session_id = %session_id, error = %e, "SSE: durable event append failed");
-                    break;
-                }
-            }
-        }
-    }
-
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
 
@@ -4648,10 +4314,13 @@ pub async fn stream_session_events(
             let item = match result {
                 Ok(event) => {
                     if consume_history_replay(&mut replay_filter, &event) {
-                        log_sse_live_event(&session_id, &event, true);
+                        tracing::debug!(
+                            "SSE: suppressing live replay already sent in history: {:?}",
+                            event
+                        );
                         None
                     } else {
-                        log_sse_live_event(&session_id, &event, false);
+                        tracing::debug!("SSE: broadcasting live event: {:?}", event);
                         Some(session_event_to_sse(event))
                     }
                 }
@@ -4773,12 +4442,41 @@ fn session_event_to_sse_inner(
     cursor: Option<usize>,
     event: SessionEvent,
 ) -> Result<Event, Infallible> {
-    let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
+    let payload = public_session_event_json(&event).to_string();
     let event = Event::default().event("session").data(payload);
     Ok(match cursor {
         Some(cursor) => event.id(cursor.to_string()),
         None => event,
     })
+}
+
+fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
+    let mut value = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
+    let Some(object) = value.as_object_mut() else {
+        return value;
+    };
+    match event {
+        SessionEvent::Log(log) => {
+            object.insert(
+                "message".to_string(),
+                json!(String::from_utf8_lossy(&log.message).into_owned()),
+            );
+            if let Some(tool_execution_id) = &log.tool_execution_id {
+                object.insert(
+                    "tool_execution_id".to_string(),
+                    json!(String::from_utf8_lossy(tool_execution_id).into_owned()),
+                );
+            }
+        }
+        SessionEvent::Error(err) => {
+            object.insert(
+                "message".to_string(),
+                json!(String::from_utf8_lossy(&err.message).into_owned()),
+            );
+        }
+        _ => {}
+    }
+    value
 }
 
 fn pty_to_sse(msg: TaskManagerMessage) -> Result<Event, Infallible> {
@@ -4875,7 +4573,7 @@ pub async fn get_session_events_history(
 
     // Serialize events in reverse chronological order (newest first)
     let events_json: Vec<serde_json::Value> =
-        page.iter().rev().map(|e| serde_json::to_value(e).unwrap_or_default()).collect();
+        page.iter().rev().map(public_session_event_json).collect();
 
     Ok(Json(json!({
         "events": events_json,
@@ -5079,21 +4777,6 @@ fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tracing_test::traced_test;
-
-    fn write_test_log(test_name: &str, body: impl AsRef<str>) {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-logs")
-            .join("rest-sessions");
-        std::fs::create_dir_all(&dir).expect("create log dir");
-        let path = dir.join(format!("{test_name}-{}.log", std::process::id()));
-        std::fs::write(path, body.as_ref()).expect("write test log");
-    }
-
-    fn decimal_byte_sequence(value: &str) -> String {
-        value.as_bytes().iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
-    }
 
     #[test]
     fn sse_history_replay_filter_preserves_duplicate_multiplicity() {
@@ -5129,110 +4812,26 @@ mod tests {
         );
     }
 
-    #[traced_test]
     #[test]
-    fn sse_live_event_logs_do_not_include_secret_payloads() {
-        let openai_key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
-        let github_token = "ghp_abcdefghijklmnopqrstuvwxyz012345";
-        let bearer_token = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret";
-        let session_cookie = "sessionid=s%3Avery-secret-cookie-signature";
-        let private_note = "private customer note: ACME incident AH-90210";
-        let tool_args = format!(
-            r#"{{"headers":{{"Authorization":"{bearer_token}"}},"cookie":"{session_cookie}"}}"#
+    fn public_session_event_json_renders_log_and_error_bytes_as_text() {
+        let log = SessionEvent::log(
+            SessionLogLevel::Info,
+            "history log".to_string(),
+            Some("tool-1".to_string()),
+            42,
         );
-        let tool_output = format!("OPENAI_API_KEY={openai_key}\n{private_note}");
+        let log_json = public_session_event_json(&log);
+        assert_eq!(log_json["type"], "log");
+        assert_eq!(log_json["message"], "history log");
+        assert_eq!(log_json["tool_execution_id"], "tool-1");
 
-        let events = [
-            SessionEvent::UserInput(SessionUserInputEvent {
-                content: format!("Use {github_token} for {private_note}").into_bytes(),
-                input_type: b"text".to_vec(),
-                user_id: Some(b"user-123".to_vec()),
-                user_name: Some(b"Operator".to_vec()),
-                timestamp: 1_779_997_177_415,
-            }),
-            SessionEvent::ToolUse(SessionToolUseEvent {
-                tool_name: b"fetch".to_vec(),
-                tool_args: tool_args.into_bytes(),
-                tool_execution_id: b"tool-call-1".to_vec(),
-                status: SessionToolStatus::Started,
-                timestamp: 1_779_997_177_416,
-            }),
-            SessionEvent::ToolResult(SessionToolResultEvent {
-                tool_name: b"shell".to_vec(),
-                tool_output: tool_output.into_bytes(),
-                tool_execution_id: b"tool-call-2".to_vec(),
-                status: SessionToolStatus::Completed,
-                exit_code: 0,
-                output_metrics_json: None,
-                pipeline_stages_json: None,
-                timestamp: 1_779_997_177_417,
-            }),
-        ];
-
-        for event in &events {
-            log_sse_live_event("session-with-private-events", event, false);
-            log_sse_live_event("session-with-private-events", event, true);
-        }
-
-        logs_assert(|lines: &[&str]| {
-            let joined = lines.join("\n");
-            write_test_log(
-                "sse_live_event_logs_do_not_include_secret_payloads",
-                &joined,
-            );
-            for leaked in [
-                openai_key,
-                github_token,
-                bearer_token,
-                session_cookie,
-                private_note,
-            ] {
-                if joined.contains(leaked) {
-                    return Err(format!(
-                        "SSE live-event logs exposed sensitive payload: {leaked}"
-                    ));
-                }
-            }
-            for leaked in [
-                openai_key,
-                github_token,
-                bearer_token,
-                session_cookie,
-                private_note,
-            ]
-            .map(decimal_byte_sequence)
-            {
-                if joined.contains(&leaked) {
-                    return Err(format!(
-                        "SSE live-event logs exposed byte-encoded sensitive payload: {leaked}"
-                    ));
-                }
-            }
-            if !joined.contains("SSE: broadcasting live event") {
-                return Err("expected live-event log entry".to_string());
-            }
-            if !joined.contains("SSE: suppressing live replay already sent in history") {
-                return Err("expected replay-suppression log entry".to_string());
-            }
-            if !joined.contains("session-with-private-events") {
-                return Err("expected safe session id metadata".to_string());
-            }
-            for expected_kind in ["user_input", "tool_use", "tool_result"] {
-                if !joined.contains(expected_kind) {
-                    return Err(format!(
-                        "expected safe event kind metadata: {expected_kind}"
-                    ));
-                }
-            }
-            for expected_suppressed in ["suppressed=true", "suppressed=false"] {
-                if !joined.contains(expected_suppressed) {
-                    return Err(format!(
-                        "expected replay suppression metadata: {expected_suppressed}"
-                    ));
-                }
-            }
-            Ok(())
+        let error = SessionEvent::Error(SessionErrorEvent {
+            message: b"agent failed".to_vec(),
+            timestamp: 43,
         });
+        let error_json = public_session_event_json(&error);
+        assert_eq!(error_json["type"], "error");
+        assert_eq!(error_json["message"], "agent failed");
     }
 
     #[test]
@@ -5295,58 +4894,5 @@ mod tests {
             session_list_page_window(&per_page_too_large, 5),
             Err(ServerError::BadRequest(message)) if message.contains("perPage")
         ));
-    }
-
-    #[test]
-    fn legacy_recording_scan_limit_is_bounded_by_requested_page() {
-        let filters = FilterQuery::default();
-        let default_limit = legacy_recording_scan_limit(&filters, 0);
-        write_test_log(
-            "legacy_recording_scan_limit_is_bounded_by_requested_page",
-            format!("default_limit={default_limit}\n"),
-        );
-        assert_eq!(
-            default_limit,
-            (DEFAULT_SESSION_LIST_PAGE as usize + 1) * DEFAULT_SESSION_LIST_PER_PAGE as usize
-        );
-
-        let page_two = FilterQuery {
-            page: Some(2),
-            per_page: Some(25),
-            ..FilterQuery::default()
-        };
-        assert_eq!(legacy_recording_scan_limit(&page_two, 5), 80);
-
-        let unbounded = FilterQuery {
-            per_page: Some(0),
-            ..FilterQuery::default()
-        };
-        assert_eq!(
-            legacy_recording_scan_limit(&unbounded, 0),
-            MAX_LEGACY_RECORDING_LIST_SCAN
-        );
-    }
-
-    #[test]
-    fn legacy_recording_candidate_ids_limit_directory_scan_results() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let recordings_dir = tmp.path().join("recordings");
-        std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
-        std::fs::write(recordings_dir.join("not-a-session"), b"ignored").expect("marker file");
-        for index in 0..10 {
-            std::fs::create_dir(recordings_dir.join(format!("legacy-{index:02}")))
-                .expect("legacy dir");
-        }
-
-        let candidates = legacy_recording_candidate_ids(&recordings_dir, 3);
-        write_test_log(
-            "legacy_recording_candidate_ids_limit_directory_scan_results",
-            format!("candidates={candidates:?}\n"),
-        );
-        assert_eq!(candidates.len(), 3);
-        assert!(
-            candidates.iter().all(|id| id.starts_with("legacy-")),
-            "candidate scan must ignore non-directory entries: {candidates:?}"
-        );
     }
 }

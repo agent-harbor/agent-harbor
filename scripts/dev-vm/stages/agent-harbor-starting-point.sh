@@ -42,6 +42,8 @@ MODE="${AH_STARTING_POINT_MODE:-clean}"
 TARGET_REF="${AH_STARTING_POINT_REF:-HEAD}"
 BUILD_COMMAND="${AH_STARTING_POINT_BUILD_COMMAND:-cargo check --workspace --all-targets --locked}"
 VERIFY_COMMAND="${AH_STARTING_POINT_VERIFY_COMMAND:-cargo check --workspace --quiet}"
+BUNDLE_MANIFEST="${AH_STARTING_POINT_BUNDLE_MANIFEST:-/tmp/ah-vm-build/git-bundles/manifest.tsv}"
+SUPERPROJECT_BUNDLE="${AH_STARTING_POINT_SUPERPROJECT_BUNDLE:-/tmp/ah-vm-build/git-bundles/superproject.bundle}"
 
 ah_starting_point_reset_submodules_to_gitlinks() {
   if [[ ! -f .gitmodules ]]; then
@@ -113,6 +115,47 @@ ah_starting_point_run_logged() {
   return "$status"
 }
 
+ah_starting_point_fetch_superproject() {
+  if [[ -r "$SUPERPROJECT_BUNDLE" ]]; then
+    echo ">>> clean mode: fetching target commit from host git bundle" >&2
+    git fetch --no-tags "$SUPERPROJECT_BUNDLE" "$TARGET_REF" 2>&1 | tail -10
+    git reset --hard FETCH_HEAD 2>&1 | tail -3
+    return
+  fi
+
+  echo ">>> clean mode: checking out $TARGET_REF" >&2
+  git fetch --all 2>&1 | tail -3 || true
+  git reset --hard "$TARGET_REF" 2>&1 | tail -3
+}
+
+ah_starting_point_apply_submodule_bundles() {
+  if [[ ! -r "$BUNDLE_MANIFEST" ]]; then
+    return 0
+  fi
+
+  echo ">>> clean mode: fetching submodule gitlinks from host git bundles" >&2
+  local path bundle commit
+  while IFS=$'\t' read -r path bundle commit; do
+    [[ -n "${path:-}" && -n "${bundle:-}" && -n "${commit:-}" ]] || continue
+    if [[ "$path" = /* || "$path" == *".."* || ! -r "$bundle" ]]; then
+      echo "WARN: ignoring invalid submodule bundle entry path='$path' bundle='$bundle'" >&2
+      continue
+    fi
+
+    if [[ -d "$path/.git" || -f "$path/.git" ]]; then
+      git -C "$path" fetch --no-tags "$bundle" "$commit" 2>&1 | tail -5
+    else
+      rm -rf "$path"
+      mkdir -p "$(dirname "$path")"
+      git init "$path" 2>&1 | tail -3
+      git -C "$path" fetch --no-tags "$bundle" "$commit" 2>&1 | tail -5
+    fi
+    git -C "$path" checkout --detach --force "$commit" 2>&1 | tail -3
+    git -C "$path" reset --hard "$commit" 2>&1 | tail -3
+    git -C "$path" clean -fdx 2>&1 | tail -3 || true
+  done <"$BUNDLE_MANIFEST"
+}
+
 echo "==> [SC11 starting-point] mode=$MODE ref=$TARGET_REF" >&2
 echo "    project root: $PROJECT_ROOT" >&2
 
@@ -122,13 +165,23 @@ if [[ ! -d "$PROJECT_ROOT" ]]; then
 fi
 cd "$PROJECT_ROOT"
 
+COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
+if [[ ! -r "$COMMON" && -r "$PROJECT_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh" ]]; then
+  COMMON="$PROJECT_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+fi
+if [[ ! -r "$COMMON" ]]; then
+  echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
+  exit 2
+fi
+# shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
+source "$COMMON"
+
 # 1. Update the in-container worktree per the mode.
 case "$MODE" in
 clean)
   if [[ -d .git || -f .git ]]; then
-    echo ">>> clean mode: checking out $TARGET_REF" >&2
-    git fetch --all 2>&1 | tail -3 || true
-    git reset --hard "$TARGET_REF" 2>&1 | tail -3
+    ah_starting_point_fetch_superproject
+    ah_starting_point_apply_submodule_bundles
     ah_starting_point_reset_submodules_to_gitlinks
     git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
     git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
@@ -168,17 +221,6 @@ for nix_profile in \
     break
   fi
 done
-
-COMMON="$PROJECT_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
-if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh ]]; then
-  COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
-fi
-if [[ ! -r "$COMMON" ]]; then
-  echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
-  exit 2
-fi
-# shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
-source "$COMMON"
 
 # 3. Warm the workspace with the project-configured starting-point build
 # command. The public starting-point spec deliberately makes this

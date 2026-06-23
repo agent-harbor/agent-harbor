@@ -972,6 +972,94 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
 }
 
 #[test]
+fn agent_harbor_project_common_rejects_build_root_that_contains_source_root() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let broad_workspace = temp.path().join("workspace-root");
+    let source_root = broad_workspace.join("mnt").join("workspaces");
+    let marker = broad_workspace.join("do-not-delete.txt");
+    fs::create_dir_all(source_root.join(".git")).expect("create source git dir");
+    fs::create_dir_all(source_root.join("platform").join(".git")).expect("create platform git dir");
+    fs::write(&marker, "must survive\n").expect("write marker");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3" 1
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&broad_workspace)
+        .output()
+        .expect("run embedded context checkout helper");
+
+    assert!(
+        !output.status.success(),
+        "checkout helper must reject a build root that contains the source root"
+    );
+    assert!(
+        marker.is_file(),
+        "rejected build root must not be deleted before validation"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .expect("stderr utf-8")
+            .contains("contains source root"),
+        "helper should explain the unsafe build root rejection"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_rejects_user_home_as_build_root() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    fs::create_dir_all(source_root.join(".git")).expect("create source git dir");
+    fs::create_dir_all(source_root.join("platform").join(".git")).expect("create platform git dir");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" /home/agent 1
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .output()
+        .expect("run embedded context checkout helper");
+
+    assert!(
+        !output.status.success(),
+        "checkout helper must reject a user home directory as the disposable build root"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .expect("stderr utf-8")
+            .contains("unsafe project build root"),
+        "helper should explain the unsafe build root rejection"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_accepts_embedded_source_symlink_to_build_root() {
     let repo = repo_root();
     let common_script = repo

@@ -80,13 +80,21 @@ async fn run() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("AH_DB_URL must be set to the shared Postgres URL"))?;
 
     match cmd {
-        "owner-dies-before-after" => scenarios::owner_dies_before_and_after_provider_create(&url).await,
+        "owner-dies-before-after" => {
+            scenarios::owner_dies_before_and_after_provider_create(&url).await
+        }
         "gateway-dies-midcommand" => scenarios::gateway_dies_midcommand(&url).await,
         "network-partition-split-owner" => scenarios::network_partition_split_owner(&url).await,
         "db-failover-midflight" => scenarios::db_failover_midflight(&url).await,
-        "db-restore-with-live-resources" => scenarios::db_restore_with_live_cloud_resources(&url).await,
-        "rolling-upgrade-mixed-schema" => scenarios::rolling_upgrade_mixed_schema_replicas(&url).await,
-        "capacity-envelope-slos" => scenarios::capacity_envelope_slos_measured_under_load(&url).await,
+        "db-restore-with-live-resources" => {
+            scenarios::db_restore_with_live_cloud_resources(&url).await
+        }
+        "rolling-upgrade-mixed-schema" => {
+            scenarios::rolling_upgrade_mixed_schema_replicas(&url).await
+        }
+        "capacity-envelope-slos" => {
+            scenarios::capacity_envelope_slos_measured_under_load(&url).await
+        }
         "cross-tenant-attack-matrix" => scenarios::cross_tenant_attack_matrix(&url).await,
         "ha-gates-run-on-postgres" => scenarios::ha_gates_run_on_postgres_not_sqlite(&url).await,
         "all" => {

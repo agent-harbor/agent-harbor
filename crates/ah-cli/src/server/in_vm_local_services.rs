@@ -47,11 +47,12 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context as _;
 
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
@@ -69,12 +70,14 @@ use ah_fs_snapshots_traits::{
 
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_executor_control_proto::{
-    AgentExitPayload, BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload,
-    BranchStatusPayload, BranchSummary, BranchesPayload, PullRpcError, SessionDiffPathPayload,
-    SessionDiffPayload, SessionLogEntry, SessionLogsPayload,
+    AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
+    BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchSummary,
+    BranchesPayload, PullRpcError, SessionDiffPathPayload, SessionDiffPayload, SessionLogEntry,
+    SessionLogsPayload,
 };
 use ah_recorder::passthrough_recorder::{
-    PassthroughRecorder, PassthroughRecorderConfig, default_mitm_proxy_env,
+    PassthroughRecorder, PassthroughRecorderConfig, PassthroughRecorderShutdown,
+    default_mitm_proxy_env,
 };
 use ah_recorder::reader::AhrReader;
 use base64::Engine as _;
@@ -85,6 +88,8 @@ use ah_command_trace_server::CommandTraceServer;
 use ah_core::task_manager::SessionEvent;
 
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
+
+const AGENT_FAILURE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 
 /// Production `LocalServices` for the in-VM daemon.
 ///
@@ -101,10 +106,9 @@ pub struct InVmLocalServices {
     /// construct an [`AhrUploader`] that pushes recorded AHR frames
     /// back to the host. `None` keeps the local-only recording path.
     pub server_url: Option<String>,
-    /// SC8: the VM identifier the in-VM daemon registers under. The
-    /// session id we use for the upload is
-    /// `vm-session-<vm_id>` so it matches the id the host's
-    /// `vm-sessions/launch` handler generates.
+    /// SC8: the VM identifier the in-VM daemon registers under. Older
+    /// hosts derive the session id from this (`vm-session-<vm_id>`);
+    /// newer hosts send the exact launch session id in `ExecuteAgent`.
     pub vm_id: Option<String>,
     /// SC9: per-session working-directory map populated by
     /// `execute_agent`. `get_session_diff` consults this so its
@@ -128,6 +132,79 @@ impl std::fmt::Debug for InVmLocalServices {
             .field("server_url", &self.server_url)
             .field("vm_id", &self.vm_id)
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct RecorderShutdownState {
+    handle: Option<PassthroughRecorderShutdown>,
+    cancel_requested: bool,
+    completed: bool,
+}
+
+/// Requests recorder shutdown if the controlling `execute_agent` future is
+/// dropped while the agent process is still running.
+struct RecorderShutdownGuard {
+    state: Arc<StdMutex<RecorderShutdownState>>,
+    session_id: String,
+}
+
+impl RecorderShutdownGuard {
+    fn new(session_id: String) -> Self {
+        Self {
+            state: Arc::new(StdMutex::new(RecorderShutdownState::default())),
+            session_id,
+        }
+    }
+
+    fn state(&self) -> Arc<StdMutex<RecorderShutdownState>> {
+        self.state.clone()
+    }
+
+    fn disarm(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.completed = true;
+        state.handle = None;
+    }
+}
+
+impl Drop for RecorderShutdownGuard {
+    fn drop(&mut self) {
+        let handle = {
+            let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            if state.completed {
+                None
+            } else {
+                state.cancel_requested = true;
+                state.handle.take()
+            }
+        };
+        if let Some(handle) = handle {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %self.session_id,
+                "SC8: execute_agent future dropped; requesting recorder shutdown"
+            );
+            handle.shutdown();
+        }
+    }
+}
+
+fn install_recorder_shutdown_handle(
+    state: &Arc<StdMutex<RecorderShutdownState>>,
+    handle: PassthroughRecorderShutdown,
+) {
+    let shutdown_now = {
+        let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.completed || state.cancel_requested {
+            Some(handle)
+        } else {
+            state.handle = Some(handle);
+            None
+        }
+    };
+    if let Some(handle) = shutdown_now {
+        handle.shutdown();
     }
 }
 
@@ -173,9 +250,9 @@ impl InVmLocalServices {
         self
     }
 
-    /// SC8: pin the VM identifier so the recorder can derive a
-    /// stable session id (`vm-session-<vm_id>`) that matches what
-    /// the host's `vm-sessions/launch` handler returns.
+    /// SC8: pin the VM identifier so the recorder can derive the
+    /// legacy fallback session id (`vm-session-<vm_id>`) when the
+    /// host does not send an explicit launch session id.
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
         self
@@ -272,64 +349,492 @@ fn resolve_agent_binary(agent_kind: &str) -> String {
     basename
 }
 
+fn captured_output_tail(buffer: &Arc<StdMutex<Vec<u8>>>, max_bytes: usize) -> String {
+    let guard = buffer.lock().unwrap_or_else(|poison| poison.into_inner());
+    let start = guard.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&guard[start..]).into_owned()
+}
+
+fn agent_failure_stderr(
+    binary: &str,
+    exit_code: i32,
+    output_buffer: &Arc<StdMutex<Vec<u8>>>,
+) -> String {
+    let tail = captured_output_tail(output_buffer, AGENT_FAILURE_OUTPUT_TAIL_BYTES);
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return format!("agent '{binary}' exited with status {exit_code}; no PTY output captured");
+    }
+    format!("agent '{binary}' exited with status {exit_code}; PTY output tail:\n{tail}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentArgPlan {
+    args: Vec<String>,
+    stdin_prompt: Option<String>,
+    prompt_dir: Option<&'static str>,
+}
+
 /// Build the argv (excluding the binary itself) for a given agent.
 ///
-/// The shape mirrors the SC7 raw-spawn rules so the in-VM recorder
-/// invokes the agent the same way as before: codex uses `exec
-/// --full-auto` for headless invocation, other agents take a positional
-/// prompt with a defensive `--` sentinel.
-fn build_agent_args(binary: &str, model: Option<&str>, prompt: Option<&str>) -> Vec<String> {
+/// Prompt-mode agents must not receive long prompts as argv: process
+/// observers can read argv and some CLIs (notably Claude `--print` and
+/// Codex `exec -`) require stdin EOF before they begin work. The in-VM
+/// executor therefore stores the prompt in an agent-owned temp file and
+/// wraps the real command with shell stdin redirection.
+fn build_agent_arg_plan(
+    binary: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    non_interactive: bool,
+) -> AgentArgPlan {
     let mut args: Vec<String> = Vec::new();
-    if binary == "codex" || binary.ends_with("/codex") {
+    let is_codex = binary == "codex" || binary.ends_with("/codex");
+    let is_claude = binary == "claude" || binary.ends_with("/claude");
+    if is_codex {
         args.push("exec".to_string());
-        args.push("--full-auto".to_string());
+        args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+    }
+    if is_claude && non_interactive {
+        args.push("--print".to_string());
     }
     if let Some(model) = model {
         args.push("--model".to_string());
         args.push(model.to_string());
     }
+    let mut stdin_prompt = None;
+    let mut prompt_dir = None;
     if let Some(prompt) = prompt {
-        if prompt.starts_with('-') {
-            args.push("--".to_string());
+        if is_codex {
+            args.push("-".to_string());
+            stdin_prompt = Some(prompt.to_string());
+            prompt_dir = Some(".codex/agent-harbor-prompts");
+        } else if is_claude && non_interactive {
+            stdin_prompt = Some(prompt.to_string());
+            prompt_dir = Some(".claude/agent-harbor-prompts");
+        } else {
+            if prompt.starts_with('-') {
+                args.push("--".to_string());
+            }
+            args.push(prompt.to_string());
         }
-        args.push(prompt.to_string());
     }
-    args
+    AgentArgPlan {
+        args,
+        stdin_prompt,
+        prompt_dir,
+    }
+}
+
+fn wrap_agent_command_with_prompt_stdin(
+    binary: String,
+    args: Vec<String>,
+    prompt_file: &Path,
+) -> (String, Vec<String>) {
+    let mut wrapped = vec![
+        "-c".to_string(),
+        r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#
+            .to_string(),
+        "ah-agent-stdin-prompt".to_string(),
+        prompt_file.display().to_string(),
+        binary,
+    ];
+    wrapped.extend(args);
+    ("/bin/sh".to_string(), wrapped)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentNixDevelopMode {
+    Auto,
+    Always,
+    Never,
+}
+
+fn parse_agent_nix_develop_mode(value: Option<String>) -> AgentNixDevelopMode {
+    let Some(value) = value else {
+        return AgentNixDevelopMode::Auto;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => AgentNixDevelopMode::Auto,
+        "1" | "true" | "yes" | "on" | "always" | "require" | "required" => {
+            AgentNixDevelopMode::Always
+        }
+        "0" | "false" | "no" | "off" | "never" | "disable" | "disabled" => {
+            AgentNixDevelopMode::Never
+        }
+        _ => AgentNixDevelopMode::Auto,
+    }
+}
+
+fn resolve_agent_nix_binary() -> Option<String> {
+    if let Ok(path) = which::which("nix") {
+        return Some(path.display().to_string());
+    }
+    [
+        "/bin/nix",
+        "/run/current-system/sw/bin/nix",
+        "/nix/var/nix/profiles/default/bin/nix",
+        "/usr/bin/nix",
+    ]
+    .into_iter()
+    .find(|path| Path::new(path).exists())
+    .map(str::to_string)
+}
+
+fn resolve_agent_devshell_exec() -> Option<String> {
+    if let Ok(path) = which::which("ah-agent-devshell-exec") {
+        return Some(path.display().to_string());
+    }
+    let mut candidates = vec!["/usr/local/bin/ah-agent-devshell-exec".to_string()];
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(format!("{home}/.local/bin/ah-agent-devshell-exec"));
+    }
+    candidates.into_iter().find(|path| Path::new(path).is_file())
+}
+
+fn agent_nix_develop_ref<F>(cwd: &Path, env_lookup: &F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let shell = env_lookup("AH_AGENT_NIX_DEVSHELL")
+        .or_else(|| env_lookup("AH_NIX_DEVSHELL"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != "default");
+    let mut reference = format!("path:{}", cwd.display());
+    if let Some(shell) = shell {
+        reference.push('#');
+        reference.push_str(&shell);
+    }
+    reference
+}
+
+fn maybe_wrap_agent_command_in_nix_develop<F>(
+    cwd: Option<&Path>,
+    program: String,
+    args: Vec<String>,
+    env_lookup: F,
+    nix_binary: Option<String>,
+    devshell_exec: Option<String>,
+) -> (String, Vec<String>)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mode = parse_agent_nix_develop_mode(env_lookup("AH_AGENT_NIX_DEVELOP"));
+    if mode == AgentNixDevelopMode::Never {
+        return (program, args);
+    }
+    let Some(cwd) = cwd else {
+        return (program, args);
+    };
+    if mode == AgentNixDevelopMode::Auto && !cwd.join("flake.nix").is_file() {
+        return (program, args);
+    }
+    if let Some(devshell_exec) = devshell_exec {
+        let mut wrapped = vec![program];
+        wrapped.extend(args);
+        return (devshell_exec, wrapped);
+    }
+    let Some(nix_binary) = nix_binary else {
+        return (program, args);
+    };
+
+    let mut wrapped = vec![
+        "develop".to_string(),
+        agent_nix_develop_ref(cwd, &env_lookup),
+        "--accept-flake-config".to_string(),
+        "--command".to_string(),
+        program,
+    ];
+    wrapped.extend(args);
+    (nix_binary, wrapped)
+}
+
+async fn write_agent_prompt_file(
+    home: &Path,
+    relative_dir: &str,
+    prompt: &str,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<PathBuf, PullRpcError> {
+    let relative_path =
+        PathBuf::from(relative_dir).join(format!("{}.prompt", uuid::Uuid::new_v4()));
+    if let Some(target) = drop_target {
+        write_credential_file_via_drop_privs(target, home, &relative_path, prompt).await?;
+    } else {
+        write_credential_file_direct(home, &relative_path, prompt).await?;
+    }
+    Ok(home.join(relative_path))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentPrivilegeWrapper {
+    DirectDrop { user: String, home: PathBuf },
+    SudoDrop { user: String, home: PathBuf },
 }
 
 /// SC21 E1+E2: should the recorder drop privileges to `agent` before
-/// spawning the agent process? Returns `Some((user, home))` when:
+/// spawning the agent process? Returns `Some(...)` when:
 ///   1. The `agent` user exists on the system (image bake completed).
 ///   2. The current process is NOT already running as `agent` — when
 ///      it is, the spawn proceeds directly with no wrapper.
 ///   3. The current effective UID is privileged enough to switch
-///      identity. On a dev box where the test binary runs as the
-///      developer's UID, we skip cleanly so unit tests stay green.
+///      identity itself, or is the `ah-enroll` service user and can
+///      use the image/package sudoers bridge for the internal
+///      `drop-privs-exec` helper. On a dev box where the test binary
+///      runs as the developer's UID, we skip cleanly so unit tests stay
+///      green.
 ///
 /// The returned `user` is fed to `ah server drop-privs-exec --user`;
 /// `home` is set as `HOME` in the spawned env so the agent process
 /// (codex / claude / …) creates its per-user state under the right
 /// directory.
 #[cfg(unix)]
-fn should_drop_to_agent() -> Option<(String, PathBuf)> {
-    let user = nix::unistd::User::from_name("agent").ok().flatten()?;
-    let me = nix::unistd::geteuid();
-    if me == user.uid {
+fn agent_privilege_wrapper_for(
+    current_uid: nix::unistd::Uid,
+    current_user_name: Option<&str>,
+    agent_uid: nix::unistd::Uid,
+    agent_home: PathBuf,
+) -> Option<AgentPrivilegeWrapper> {
+    if current_uid == agent_uid {
         return None;
     }
-    // Only privileged callers (root or ah-enroll) can setuid(agent).
-    let me_user = nix::unistd::User::from_uid(me).ok().flatten();
-    let me_name = me_user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
-    if me.is_root() || me_name == "ah-enroll" {
-        Some(("agent".to_string(), user.dir))
-    } else {
-        None
+    let user = "agent".to_string();
+    if current_uid.is_root() {
+        return Some(AgentPrivilegeWrapper::DirectDrop {
+            user,
+            home: agent_home,
+        });
     }
+    if current_user_name == Some("ah-enroll") {
+        return Some(AgentPrivilegeWrapper::SudoDrop {
+            user,
+            home: agent_home,
+        });
+    }
+    None
+}
+
+#[cfg(unix)]
+fn should_drop_to_agent() -> Option<AgentPrivilegeWrapper> {
+    let user = nix::unistd::User::from_name("agent").ok().flatten()?;
+    let current_uid = nix::unistd::geteuid();
+    let current_user = nix::unistd::User::from_uid(current_uid).ok().flatten();
+    agent_privilege_wrapper_for(
+        current_uid,
+        current_user.as_ref().map(|u| u.name.as_str()),
+        user.uid,
+        user.dir,
+    )
 }
 
 #[cfg(not(unix))]
-fn should_drop_to_agent() -> Option<(String, PathBuf)> {
+fn should_drop_to_agent() -> Option<AgentPrivilegeWrapper> {
     None
+}
+
+fn agent_home_for_credentials(drop_target: Option<&AgentPrivilegeWrapper>) -> PathBuf {
+    if let Some(target) = drop_target {
+        return match target {
+            AgentPrivilegeWrapper::DirectDrop { home, .. }
+            | AgentPrivilegeWrapper::SudoDrop { home, .. } => home.clone(),
+        };
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/agent"))
+}
+
+fn validate_credential_relative_path(path: &str) -> Result<PathBuf, PullRpcError> {
+    let raw = Path::new(path);
+    if raw.as_os_str().is_empty() || raw.is_absolute() {
+        return Err(PullRpcError::bad_request(
+            "credential file path must be a non-empty relative path",
+        ));
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PullRpcError::bad_request(format!(
+                    "credential file path '{}' must stay inside the agent HOME",
+                    path
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(PullRpcError::bad_request(
+            "credential file path must contain at least one normal component",
+        ));
+    }
+    Ok(normalized)
+}
+
+async fn write_credential_file_direct(
+    home: &Path,
+    relative_path: &Path,
+    contents: &str,
+) -> Result<(), PullRpcError> {
+    let target = home.join(relative_path);
+    let parent = target.parent().ok_or_else(|| {
+        PullRpcError::bad_request(format!(
+            "credential file path '{}' has no parent directory",
+            relative_path.display()
+        ))
+    })?;
+    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+        PullRpcError::internal(format!(
+            "create credential parent '{}': {err}",
+            parent.display()
+        ))
+    })?;
+    tokio::fs::write(&target, contents).await.map_err(|err| {
+        PullRpcError::internal(format!(
+            "write credential file '{}': {err}",
+            target.display()
+        ))
+    })?;
+    set_owner_read_write_mode(&target).await?;
+    Ok(())
+}
+
+async fn set_owner_read_write_mode(path: &Path) -> Result<(), PullRpcError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = tokio::fs::metadata(path)
+            .await
+            .map_err(|err| {
+                PullRpcError::internal(format!("stat credential file '{}': {err}", path.display()))
+            })?
+            .permissions();
+        permissions.set_mode(0o600);
+        tokio::fs::set_permissions(path, permissions).await.map_err(|err| {
+            PullRpcError::internal(format!("chmod credential file '{}': {err}", path.display()))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn drop_privs_command_for(
+    target: &AgentPrivilegeWrapper,
+    child_command: Vec<String>,
+) -> (String, Vec<String>) {
+    let (user, home, sudo_bridge) = match target {
+        AgentPrivilegeWrapper::DirectDrop { user, home } => (user, home, false),
+        AgentPrivilegeWrapper::SudoDrop { user, home } => (user, home, true),
+    };
+    let ah_bin = if sudo_bridge {
+        locate_sudo_ah_binary()
+    } else {
+        locate_ah_binary()
+    }
+    .display()
+    .to_string();
+    let mut wrapped: Vec<String> = vec![
+        ah_bin.clone(),
+        "server".to_string(),
+        "drop-privs-exec".to_string(),
+        "--user".to_string(),
+        user.clone(),
+        "--home".to_string(),
+        home.display().to_string(),
+        "--".to_string(),
+    ];
+    wrapped.extend(child_command);
+    if sudo_bridge {
+        let mut sudo_args = vec!["-n".to_string(), "-E".to_string(), "--".to_string()];
+        sudo_args.extend(wrapped);
+        ("sudo".to_string(), sudo_args)
+    } else {
+        let command = wrapped.remove(0);
+        (command, wrapped)
+    }
+}
+
+async fn write_credential_file_via_drop_privs(
+    drop_target: &AgentPrivilegeWrapper,
+    home: &Path,
+    relative_path: &Path,
+    contents: &str,
+) -> Result<(), PullRpcError> {
+    let target = home.join(relative_path);
+    let parent = target.parent().ok_or_else(|| {
+        PullRpcError::bad_request(format!(
+            "credential file path '{}' has no parent directory",
+            relative_path.display()
+        ))
+    })?;
+    let child_command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "umask 077; mkdir -p -- \"$1\" && cat > \"$2\" && chmod 600 -- \"$2\"".to_string(),
+        "ah-install-credential-file".to_string(),
+        parent.display().to_string(),
+        target.display().to_string(),
+    ];
+    let (program, args) = drop_privs_command_for(drop_target, child_command);
+    let mut child = tokio::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "spawn credential installer through drop-privs-exec: {err}"
+            ))
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(contents.as_bytes()).await.map_err(|err| {
+            PullRpcError::internal(format!(
+                "write credential payload to drop-privs-exec stdin: {err}"
+            ))
+        })?;
+    }
+    let output = child.wait_with_output().await.map_err(|err| {
+        PullRpcError::internal(format!(
+            "wait for drop-privs-exec credential installer: {err}"
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(PullRpcError::internal(format!(
+            "credential installer exited with status {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+async fn install_remote_credential_files(
+    files: &[AgentCredentialFile],
+    home: &Path,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<(), PullRpcError> {
+    for file in files {
+        let relative_path = validate_credential_relative_path(&file.relative_path)?;
+        if let Some(target) = drop_target {
+            write_credential_file_via_drop_privs(target, home, &relative_path, &file.contents_utf8)
+                .await?;
+        } else {
+            write_credential_file_direct(home, &relative_path, &file.contents_utf8).await?;
+        }
+    }
+    Ok(())
+}
+
+fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|entry| !entry.name.trim().is_empty())
+        .map(|entry| (entry.name.clone(), entry.value.clone()))
+        .collect()
 }
 
 /// SC21 E1+E2: locate the current `ah` binary so we can spawn
@@ -341,6 +846,41 @@ fn locate_ah_binary() -> PathBuf {
         Ok(p) => p,
         Err(_) => PathBuf::from("/usr/local/bin/ah"),
     }
+}
+
+/// Locate a stable `ah` path for sudoers-mediated execution.
+///
+/// `std::env::current_exe()` resolves symlinks to immutable Nix-store
+/// paths in Family-A devcontainers. Sudoers rules cannot pre-authorize
+/// those content-addressed paths, so the image/package contract grants
+/// `ah-enroll` permission for stable launchers. Prefer `/usr/local/bin/ah`
+/// because project devcontainer recipes install the host-built dogfood
+/// binary there before falling back to packaged paths.
+#[cfg(unix)]
+fn locate_sudo_ah_binary() -> PathBuf {
+    select_sudo_ah_binary(&[
+        "/usr/local/bin/ah",
+        "/bin/ah",
+        "/run/current-system/sw/bin/ah",
+        "/usr/bin/ah",
+    ])
+    .unwrap_or_else(locate_ah_binary)
+}
+
+#[cfg(unix)]
+fn select_sudo_ah_binary(candidates: &[&str]) -> Option<PathBuf> {
+    for candidate in candidates {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn locate_sudo_ah_binary() -> PathBuf {
+    locate_ah_binary()
 }
 
 /// SC17: probe the canonical install path for the command-trace shim
@@ -684,6 +1224,95 @@ fn prepare_agentfs_session(
     }
 }
 
+async fn collect_agent_output_files(
+    cwd: Option<&Path>,
+    requested: &[String],
+) -> Vec<AgentOutputFile> {
+    if requested.is_empty() {
+        return Vec::new();
+    }
+
+    let Some(cwd) = cwd else {
+        return requested
+            .iter()
+            .map(|path| AgentOutputFile {
+                path: path.clone(),
+                content_base64: String::new(),
+                error: Some("agent cwd was unavailable".to_string()),
+            })
+            .collect();
+    };
+
+    let cwd_canonical = match tokio::fs::canonicalize(cwd).await {
+        Ok(path) => path,
+        Err(err) => {
+            return requested
+                .iter()
+                .map(|path| AgentOutputFile {
+                    path: path.clone(),
+                    content_base64: String::new(),
+                    error: Some(format!("canonicalize cwd '{}': {err}", cwd.display())),
+                })
+                .collect();
+        }
+    };
+
+    let mut output_files = Vec::with_capacity(requested.len());
+    for requested_path in requested {
+        let rel = match safe_in_vm_workspace_relative_path(requested_path) {
+            Ok(path) => path,
+            Err(err) => {
+                output_files.push(AgentOutputFile {
+                    path: requested_path.clone(),
+                    content_base64: String::new(),
+                    error: Some(err.message),
+                });
+                continue;
+            }
+        };
+        let candidate = cwd.join(&rel);
+        let canonical = match tokio::fs::canonicalize(&candidate).await {
+            Ok(path) => path,
+            Err(err) => {
+                output_files.push(AgentOutputFile {
+                    path: relative_path_for_git(&rel),
+                    content_base64: String::new(),
+                    error: Some(format!(
+                        "canonicalize output file '{}': {err}",
+                        rel.display()
+                    )),
+                });
+                continue;
+            }
+        };
+        if !canonical.starts_with(&cwd_canonical) {
+            output_files.push(AgentOutputFile {
+                path: relative_path_for_git(&rel),
+                content_base64: String::new(),
+                error: Some(format!(
+                    "output file '{}' resolves outside the agent workspace",
+                    rel.display()
+                )),
+            });
+            continue;
+        }
+        match tokio::fs::read(&canonical).await {
+            Ok(bytes) => output_files.push(AgentOutputFile {
+                path: relative_path_for_git(&rel),
+                content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                error: None,
+            }),
+            Err(err) => output_files.push(AgentOutputFile {
+                path: relative_path_for_git(&rel),
+                content_base64: String::new(),
+                error: Some(format!("read output file '{}': {err}", rel.display())),
+            }),
+        }
+    }
+
+    output_files
+}
+
 /// SC8: best-effort recordings directory inside the VM.
 ///
 /// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
@@ -738,6 +1367,18 @@ async fn upload_ahr_to_host(
                 );
             }
         }
+    }
+    if seq > 0
+        && !uploader
+            .wait_until_observed_seq(session_id, seq, std::time::Duration::from_secs(5))
+            .await
+    {
+        warn!(
+            component = "in-vm-local-services",
+            session_id,
+            seq,
+            "SC8: timed out waiting for AHR uploader ingest task to observe enqueued records"
+        );
     }
     Ok(seq)
 }
@@ -1151,7 +1792,10 @@ impl LocalServices for InVmLocalServices {
     ) -> Result<AgentExitPayload, PullRpcError> {
         let binary = resolve_agent_binary(request.agent);
         let vm_id = self.vm_id.clone().unwrap_or_else(|| "unknown-vm".to_string());
-        let session_id = format!("vm-session-{}", vm_id);
+        let session_id = request
+            .session_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("vm-session-{vm_id}"));
         info!(
             component = "in-vm-local-services",
             agent = %binary,
@@ -1270,10 +1914,41 @@ impl LocalServices for InVmLocalServices {
         // codex's `$HOME/.codex/state_5.sqlite` open from inheriting
         // the daemon's bogus value.
         let drop_target = should_drop_to_agent();
-        if let Some((_, ref home)) = drop_target {
+        if let Some(ref target) = drop_target {
+            let home = match target {
+                AgentPrivilegeWrapper::DirectDrop { home, .. }
+                | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+            };
             env_vars.push(("HOME".to_string(), home.display().to_string()));
             env_vars.push(("USER".to_string(), "agent".to_string()));
             env_vars.push(("LOGNAME".to_string(), "agent".to_string()));
+        }
+
+        let agent_home = agent_home_for_credentials(drop_target.as_ref());
+        if !request.credential_files.is_empty() {
+            install_remote_credential_files(
+                request.credential_files,
+                &agent_home,
+                drop_target.as_ref(),
+            )
+            .await?;
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                home = %agent_home.display(),
+                credential_file_count = request.credential_files.len(),
+                "SC32: installed scoped remote credential files"
+            );
+        }
+        let credential_env = scoped_credential_env(request.credential_env);
+        if !credential_env.is_empty() {
+            env_vars.extend(credential_env);
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                credential_env_count = request.credential_env.len(),
+                "SC32: attached scoped remote credential env"
+            );
         }
 
         // SC17: probe for the image-baked MITM CA + command-trace shim
@@ -1447,21 +2122,67 @@ impl LocalServices for InVmLocalServices {
             _ => (None, None, None),
         };
 
-        // SC21 E1+E2: if the image baked an `agent` user and the
-        // recorder is currently running as a privileged user, wrap
-        // the binary in `ah server drop-privs-exec --user agent --`
-        // so the real agent process actually runs as `agent` rather
-        // than inheriting `ah-enroll`'s identity (which can't enter
-        // the workspace and whose HOME is `/var/empty`). The wrapper
-        // does setgroups/setgid/setuid then execve's the target;
-        // because the env is preserved across execve, the recorder's
-        // LD_PRELOAD / DYLD_INSERT_LIBRARIES / OPENAI_API_BASE etc.
-        // flow through untouched (unlike `sudo`, which strips them
-        // per secure_path / SIP).
-        let agent_argv = build_agent_args(&binary, request.model, request.prompt);
-        let (spawn_command, spawn_args) = if let Some((ref user, ref home)) = drop_target {
-            let ah_bin = locate_ah_binary().display().to_string();
+        // SC21 E1+E2: if the image baked an `agent` user, wrap the
+        // binary in `ah server drop-privs-exec --user agent --` so the
+        // real agent process actually runs as `agent` rather than
+        // inheriting the enrollment daemon's identity. Root can invoke
+        // the helper directly. The production `ah-enroll` service user
+        // cannot call setuid(2), so image/package sudoers grant it a
+        // narrow non-interactive path to run this exact internal helper
+        // as root before the helper immediately drops to `agent`.
+        let agent_plan = build_agent_arg_plan(
+            &binary,
+            request.model,
+            request.prompt,
+            request.non_interactive,
+        );
+        let (agent_program, agent_argv) = if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
+            let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
+                PullRpcError::internal(format!(
+                    "stdin prompt requested for '{binary}' without a prompt directory"
+                ))
+            })?;
+            let prompt_file =
+                write_agent_prompt_file(&agent_home, prompt_dir, prompt, drop_target.as_ref())
+                    .await?;
+            wrap_agent_command_with_prompt_stdin(binary.clone(), agent_plan.args, &prompt_file)
+        } else {
+            (binary.clone(), agent_plan.args)
+        };
+        let had_flake_workspace =
+            cwd_override.as_deref().is_some_and(|cwd| cwd.join("flake.nix").is_file());
+        let nix_binary = resolve_agent_nix_binary();
+        let devshell_exec = resolve_agent_devshell_exec();
+        if had_flake_workspace && nix_binary.is_none() && devshell_exec.is_none() {
+            warn!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                cwd = ?cwd_override,
+                "project workspace has flake.nix but nix is not available; launching agent without nix develop"
+            );
+        }
+        let (agent_program, agent_argv) = maybe_wrap_agent_command_in_nix_develop(
+            cwd_override.as_deref(),
+            agent_program,
+            agent_argv,
+            |key| std::env::var(key).ok(),
+            nix_binary,
+            devshell_exec,
+        );
+        let (spawn_command, spawn_args) = if let Some(ref target) = drop_target {
+            let (user, home, sudo_bridge) = match target {
+                AgentPrivilegeWrapper::DirectDrop { user, home } => (user, home, false),
+                AgentPrivilegeWrapper::SudoDrop { user, home } => (user, home, true),
+            };
+            let ah_bin = if sudo_bridge {
+                locate_sudo_ah_binary()
+            } else {
+                locate_ah_binary()
+            }
+            .display()
+            .to_string();
             let mut wrapped: Vec<String> = vec![
+                ah_bin.clone(),
                 "server".to_string(),
                 "drop-privs-exec".to_string(),
                 "--user".to_string(),
@@ -1474,21 +2195,30 @@ impl LocalServices for InVmLocalServices {
                 wrapped.push(cwd.display().to_string());
             }
             wrapped.push("--".to_string());
-            wrapped.push(binary.clone());
+            wrapped.push(agent_program.clone());
             wrapped.extend(agent_argv);
             info!(
                 component = "in-vm-local-services",
                 session_id = %session_id,
                 user = %user,
                 home = %home.display(),
-                binary = %binary,
+                binary = %agent_program,
+                sudo_bridge = sudo_bridge,
                 "SC21 E1+E2: wrapping agent spawn in drop-privs-exec"
             );
-            (ah_bin, wrapped)
+            if sudo_bridge {
+                let mut sudo_args = vec!["-n".to_string(), "-E".to_string(), "--".to_string()];
+                sudo_args.extend(wrapped);
+                ("sudo".to_string(), sudo_args)
+            } else {
+                let command = wrapped.remove(0);
+                (command, wrapped)
+            }
         } else {
-            (binary.clone(), agent_argv)
+            (agent_program, agent_argv)
         };
 
+        let output_buffer: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
         let config = PassthroughRecorderConfig {
             command: spawn_command,
             args: spawn_args,
@@ -1498,7 +2228,7 @@ impl LocalServices for InVmLocalServices {
             pty_rows: rows,
             out_file: Some(ahr_path.clone()),
             brotli_q: 4,
-            output_buffer: None,
+            output_buffer: Some(output_buffer.clone()),
             mitm_proxy_listen,
             mitm_proxy_env,
             trace_shim_path,
@@ -1512,6 +2242,8 @@ impl LocalServices for InVmLocalServices {
         // 3666–3706. The thread runs to completion when the agent
         // exits; we await its JoinHandle here without polling the
         // recorder future on this Send-required task.
+        let shutdown_guard = RecorderShutdownGuard::new(session_id.clone());
+        let shutdown_state = shutdown_guard.state();
         let binary_for_thread = binary.clone();
         let session_id_for_thread = session_id.clone();
         let ahr_path_for_thread = ahr_path.clone();
@@ -1529,6 +2261,7 @@ impl LocalServices for InVmLocalServices {
                         binary_for_thread
                     )
                 })?;
+                install_recorder_shutdown_handle(&shutdown_state, recorder.shutdown_handle());
                 debug!(
                     component = "in-vm-local-services",
                     session_id = %session_id_for_thread,
@@ -1564,6 +2297,7 @@ impl LocalServices for InVmLocalServices {
                 )));
             }
         };
+        shutdown_guard.disarm();
         info!(
             component = "in-vm-local-services",
             agent = %binary,
@@ -1644,10 +2378,13 @@ impl LocalServices for InVmLocalServices {
                     // return.
                     uploader.flush_all_for_shutdown(std::time::Duration::from_secs(30)).await;
                     if last_seq > 0 {
-                        if let Err(err) = uploader.finalize(&session_id, last_seq).await {
+                        let acknowledged_seq = uploader.acknowledged_seq(&session_id).await;
+                        if let Err(err) = uploader.finalize(&session_id, acknowledged_seq).await {
                             warn!(
                                 component = "in-vm-local-services",
                                 session_id = %session_id,
+                                enqueued_seq = last_seq,
+                                acknowledged_seq,
                                 error = %err,
                                 "SC8: finalize POST failed"
                             );
@@ -1691,6 +2428,33 @@ impl LocalServices for InVmLocalServices {
             )
         });
         let stdout = format!("[SC8 in-VM recording] {summary}\n");
+        let stderr = if exit_code == 0 {
+            String::new()
+        } else {
+            agent_failure_stderr(&binary, exit_code, &output_buffer)
+        };
+
+        let output_files =
+            collect_agent_output_files(cwd_override.as_deref(), request.output_files).await;
+        for file in &output_files {
+            if let Some(error) = file.error.as_deref() {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    path = %file.path,
+                    error = %error,
+                    "SC33: requested agent output file was not collected"
+                );
+            } else {
+                debug!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    path = %file.path,
+                    bytes_base64 = file.content_base64.len(),
+                    "SC33: collected requested agent output file"
+                );
+            }
+        }
 
         // SC31: tear down the AgentFS branch handle. Dropping the
         // `InVmAgentFsSession` runs the provider's cleanup path
@@ -1710,7 +2474,8 @@ impl LocalServices for InVmLocalServices {
         Ok(AgentExitPayload {
             exit_code,
             stdout,
-            stderr: String::new(),
+            stderr,
+            output_files,
         })
     }
 }
@@ -1719,6 +2484,16 @@ impl LocalServices for InVmLocalServices {
 // SC9 git-diff helpers
 // =============================================================================
 
+fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-c")
+        .arg(format!("safe.directory={}", cwd.display()))
+        .arg("-C")
+        .arg(cwd);
+    command
+}
+
 /// Run `git -C <cwd> diff HEAD` and return the captured stdout.
 ///
 /// When `HEAD` is unborn (a brand-new `git init` with no commits) we
@@ -1726,17 +2501,14 @@ impl LocalServices for InVmLocalServices {
 /// just made its first change still produces a meaningful diff.
 async fn run_git_diff(cwd: &Path) -> Result<String, String> {
     // Probe HEAD: rev-parse exits non-zero on unborn HEAD.
-    let head_present = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let head_present = git_command_for_workspace(cwd)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .output()
         .await
         .map(|out| out.status.success())
         .unwrap_or(false);
 
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(cwd);
+    let mut cmd = git_command_for_workspace(cwd);
     if head_present {
         cmd.args(["diff", "HEAD"]);
     } else {
@@ -1745,9 +2517,7 @@ async fn run_git_diff(cwd: &Path) -> Result<String, String> {
         // files; we add them with `--no-index` per file. For SC9's
         // single-file demo this keeps the implementation focused —
         // an `init && touch a` workflow still surfaces `a` in the diff.
-        let ls = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        let ls = git_command_for_workspace(cwd)
             .args(["ls-files", "--others", "--exclude-standard"])
             .output()
             .await
@@ -1762,9 +2532,7 @@ async fn run_git_diff(cwd: &Path) -> Result<String, String> {
         let untracked = String::from_utf8_lossy(&ls.stdout);
         let mut combined = String::new();
         for path in untracked.lines().filter(|l| !l.is_empty()) {
-            let out = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(cwd)
+            let out = git_command_for_workspace(cwd)
                 .args(["diff", "--no-index", "--", "/dev/null", path])
                 .output()
                 .await
@@ -1795,9 +2563,7 @@ async fn run_git_diff(cwd: &Path) -> Result<String, String> {
 
 /// Run `git -C <cwd> diff --stat HEAD` to produce the summary line.
 async fn run_git_diff_stat(cwd: &Path) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let out = git_command_for_workspace(cwd)
         .args(["diff", "--stat", "HEAD"])
         .output()
         .await
@@ -2454,9 +3220,7 @@ fn write_in_vm_branch_file_bytes(cwd: &Path, rel: &Path, bytes: &[u8]) -> Result
 /// invocation. Returns the trimmed-as-utf8 stdout on success, or a
 /// detailed error string on non-zero exit / spawn failure.
 async fn run_git_command(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let out = git_command_for_workspace(cwd)
         .args(args)
         .output()
         .await
@@ -2484,9 +3248,7 @@ async fn run_git_rev_parse(cwd: &Path, refname: &str) -> Result<String, String> 
 /// payload's base64 encoding.
 async fn run_git_show(cwd: &Path, sha: &str, path: &str) -> Result<Vec<u8>, String> {
     let spec = format!("{sha}:{path}");
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let out = git_command_for_workspace(cwd)
         .args(["show", &spec])
         .output()
         .await
@@ -2507,9 +3269,7 @@ async fn run_git_show(cwd: &Path, sha: &str, path: &str) -> Result<Vec<u8>, Stri
 /// create it from current HEAD.
 async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
     // Try plain checkout first; on failure create the branch.
-    let exists = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let exists = git_command_for_workspace(cwd)
         .args([
             "rev-parse",
             "--verify",
@@ -2521,9 +3281,7 @@ async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
         .map(|out| out.status.success())
         .unwrap_or(false);
     if exists {
-        let out = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        let out = git_command_for_workspace(cwd)
             .args(["checkout", "-q", branch_id])
             .output()
             .await
@@ -2535,9 +3293,7 @@ async fn run_git_checkout(cwd: &Path, branch_id: &str) -> Result<(), String> {
             ));
         }
     } else {
-        let out = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        let out = git_command_for_workspace(cwd)
             .args(["checkout", "-q", "-b", branch_id])
             .output()
             .await
@@ -2692,6 +3448,16 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
 
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-in-vm-local-services-{test_name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("starting {test_name}\n"))
+            .expect("test log should be created");
+        path
+    }
+
     /// SC8: the recorder pipeline is too heavy to spin up in a fast
     /// unit test (it allocates a PTY, opens a brotli AHR writer, and
     /// expects a real agent binary on PATH). The previous SC7 unit
@@ -2709,27 +3475,315 @@ mod tests {
     }
 
     #[test]
-    fn build_agent_args_codex_prepends_exec_full_auto() {
-        let args = build_agent_args("codex", None, Some("hello"));
-        assert_eq!(args, vec!["exec", "--full-auto", "hello"]);
+    fn build_agent_args_codex_disables_inner_sandbox() {
+        let plan = build_agent_arg_plan("codex", None, Some("hello"), true);
+        assert_eq!(
+            plan.args,
+            vec!["exec", "--dangerously-bypass-approvals-and-sandbox", "-"]
+        );
+        assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"));
+        assert_eq!(plan.prompt_dir, Some(".codex/agent-harbor-prompts"));
     }
 
     #[test]
     fn build_agent_args_codex_with_model() {
-        let args = build_agent_args("/usr/local/bin/codex", Some("gpt-5"), Some("hi"));
-        assert_eq!(args, vec!["exec", "--full-auto", "--model", "gpt-5", "hi"]);
+        let plan = build_agent_arg_plan("/usr/local/bin/codex", Some("gpt-5"), Some("hi"), true);
+        assert_eq!(
+            plan.args,
+            vec![
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--model",
+                "gpt-5",
+                "-"
+            ]
+        );
+        assert_eq!(plan.stdin_prompt.as_deref(), Some("hi"));
     }
 
     #[test]
-    fn build_agent_args_non_codex_just_appends_prompt() {
-        let args = build_agent_args("claude", None, Some("hello"));
-        assert_eq!(args, vec!["hello"]);
+    fn build_agent_args_claude_non_interactive_uses_print_and_stdin_prompt() {
+        let plan = build_agent_arg_plan("claude", None, Some("hello"), true);
+        assert_eq!(plan.args, vec!["--print"]);
+        assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"));
+        assert_eq!(plan.prompt_dir, Some(".claude/agent-harbor-prompts"));
     }
 
     #[test]
-    fn build_agent_args_dash_prefixed_prompt_inserts_sentinel() {
-        let args = build_agent_args("claude", None, Some("-not-a-flag"));
-        assert_eq!(args, vec!["--", "-not-a-flag"]);
+    fn build_agent_args_other_dash_prefixed_prompt_inserts_sentinel() {
+        let plan = build_agent_arg_plan("goose", None, Some("-not-a-flag"), true);
+        assert_eq!(plan.args, vec!["--", "-not-a-flag"]);
+        assert_eq!(plan.stdin_prompt, None);
+    }
+
+    #[test]
+    fn wrap_agent_command_with_prompt_stdin_keeps_prompt_out_of_argv() {
+        let (program, args) = wrap_agent_command_with_prompt_stdin(
+            "claude".to_string(),
+            vec!["--print".to_string()],
+            Path::new("/home/agent/.claude/agent-harbor-prompts/prompt-1"),
+        );
+        assert_eq!(program, "/bin/sh");
+        assert!(args.iter().any(|arg| arg == "claude"));
+        assert!(args.iter().any(|arg| arg == "--print"));
+        assert!(
+            !args.iter().any(|arg| arg.contains("secret prompt")),
+            "prompt bodies must not be embedded in argv"
+        );
+    }
+
+    #[test]
+    fn nix_develop_wrapper_uses_project_shell_for_flake_workspace() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
+
+        let (program, args) = maybe_wrap_agent_command_in_nix_develop(
+            Some(workspace.path()),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "echo ready".to_string()],
+            |key| match key {
+                "AH_NIX_DEVSHELL" => Some("lean".to_string()),
+                _ => None,
+            },
+            Some("/bin/nix".to_string()),
+            None,
+        );
+
+        assert_eq!(program, "/bin/nix");
+        assert_eq!(
+            args,
+            vec![
+                "develop".to_string(),
+                format!("path:{}#lean", workspace.path().display()),
+                "--accept-flake-config".to_string(),
+                "--command".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo ready".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn nix_develop_wrapper_prefers_cached_devshell_exec() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
+
+        let (program, args) = maybe_wrap_agent_command_in_nix_develop(
+            Some(workspace.path()),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "echo ready".to_string()],
+            |key| match key {
+                "AH_NIX_DEVSHELL" => Some("lean".to_string()),
+                _ => None,
+            },
+            Some("/bin/nix".to_string()),
+            Some("/usr/local/bin/ah-agent-devshell-exec".to_string()),
+        );
+
+        assert_eq!(program, "/usr/local/bin/ah-agent-devshell-exec");
+        assert_eq!(
+            args,
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo ready".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn nix_develop_wrapper_respects_disable_flag() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
+
+        let (program, args) = maybe_wrap_agent_command_in_nix_develop(
+            Some(workspace.path()),
+            "codex".to_string(),
+            vec!["exec".to_string()],
+            |key| match key {
+                "AH_AGENT_NIX_DEVELOP" => Some("never".to_string()),
+                "AH_NIX_DEVSHELL" => Some("lean".to_string()),
+                _ => None,
+            },
+            Some("/bin/nix".to_string()),
+            Some("/usr/local/bin/ah-agent-devshell-exec".to_string()),
+        );
+
+        assert_eq!(program, "codex");
+        assert_eq!(args, vec!["exec".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
+        let log_path = create_test_log("execute-agent-nonzero-pty-tail");
+        let script_dir = tempfile::tempdir().expect("temp dir should be created");
+        let script = script_dir.path().join("failing-agent.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'remote failure diagnostic\\n' >&2\nexit 7\n",
+        )
+        .expect("failing agent script should be written");
+
+        let svc = InVmLocalServices::new();
+        let script_arg = script.display().to_string();
+        let req = ExecuteAgentRequest {
+            session_id: Some("execute-agent-nonzero-pty-tail"),
+            agent: "sh",
+            prompt: Some(&script_arg),
+            cwd: None,
+            model: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+
+        let result = svc.execute_agent(req).await.expect("execute_agent should complete");
+        std::fs::write(&log_path, format!("{result:?}\n")).expect("test log should be updated");
+
+        assert_eq!(
+            result.exit_code,
+            7,
+            "diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            result.stderr.contains("remote failure diagnostic"),
+            "stderr should include the captured PTY tail; result={result:?}; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_privilege_wrapper_uses_direct_drop_for_root() {
+        let home = PathBuf::from("/home/agent");
+        assert_eq!(
+            agent_privilege_wrapper_for(
+                nix::unistd::Uid::from_raw(0),
+                Some("root"),
+                nix::unistd::Uid::from_raw(605),
+                home.clone(),
+            ),
+            Some(AgentPrivilegeWrapper::DirectDrop {
+                user: "agent".to_string(),
+                home,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_privilege_wrapper_uses_sudo_bridge_for_ah_enroll() {
+        let home = PathBuf::from("/home/agent");
+        assert_eq!(
+            agent_privilege_wrapper_for(
+                nix::unistd::Uid::from_raw(602),
+                Some("ah-enroll"),
+                nix::unistd::Uid::from_raw(605),
+                home.clone(),
+            ),
+            Some(AgentPrivilegeWrapper::SudoDrop {
+                user: "agent".to_string(),
+                home,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_privilege_wrapper_skips_when_already_agent_or_unprivileged() {
+        let home = PathBuf::from("/home/agent");
+        assert_eq!(
+            agent_privilege_wrapper_for(
+                nix::unistd::Uid::from_raw(605),
+                Some("agent"),
+                nix::unistd::Uid::from_raw(605),
+                home.clone(),
+            ),
+            None
+        );
+        assert_eq!(
+            agent_privilege_wrapper_for(
+                nix::unistd::Uid::from_raw(1000),
+                Some("developer"),
+                nix::unistd::Uid::from_raw(605),
+                home,
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_ah_binary_selection_prefers_project_override() {
+        let _log = create_test_log("sudo-ah-binary-selection");
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        let local = dir.path().join("usr-local-bin-ah");
+        let packaged = dir.path().join("bin-ah");
+        std::fs::write(&local, b"local").expect("local candidate should be written");
+        std::fs::write(&packaged, b"packaged").expect("packaged candidate should be written");
+
+        let local = local.to_string_lossy().into_owned();
+        let packaged = packaged.to_string_lossy().into_owned();
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        let candidates = [local.as_str(), packaged.as_str(), missing.as_str()];
+
+        assert_eq!(
+            select_sudo_ah_binary(&candidates),
+            Some(PathBuf::from(local.as_str()))
+        );
+    }
+
+    #[test]
+    fn credential_relative_path_validation_rejects_home_escape() {
+        let _log = create_test_log("credential-relative-path-validation");
+        assert_eq!(
+            validate_credential_relative_path(".codex/auth.json").unwrap(),
+            PathBuf::from(".codex/auth.json")
+        );
+        for path in ["", "/etc/passwd", "../auth.json", ".codex/../../auth.json"] {
+            assert!(
+                validate_credential_relative_path(path).is_err(),
+                "path should be rejected: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn install_remote_credential_files_writes_under_agent_home() {
+        let _log = create_test_log("install-remote-credential-files");
+        let home = tempfile::TempDir::new().expect("temp HOME should be created");
+        let files = vec![AgentCredentialFile {
+            relative_path: ".codex/auth.json".to_string(),
+            contents_utf8: "{\"token\":\"secret\"}".to_string(),
+        }];
+
+        install_remote_credential_files(&files, home.path(), None)
+            .await
+            .expect("credential file should install");
+
+        let installed = home.path().join(".codex/auth.json");
+        assert_eq!(
+            tokio::fs::read_to_string(&installed)
+                .await
+                .expect("credential file should be readable"),
+            "{\"token\":\"secret\"}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(&installed)
+                .await
+                .expect("credential metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]
@@ -3054,6 +4108,76 @@ diff --git a/y b/y
         assert_eq!(payload.lines_added, 1, "one line added");
         assert_eq!(payload.lines_removed, 1, "one line removed");
         assert_eq!(payload.session_id, session_id);
+    }
+
+    #[tokio::test]
+    async fn git_command_for_workspace_allows_dubious_owner_sessions() {
+        let _log = create_test_log("git-command-safe-directory");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_path_buf();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "safe-directory@test"]);
+        run(&["config", "user.name", "Safe Directory Test"]);
+        std::fs::write(cwd.join("README.md"), "seed\n").expect("seed");
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "-m", "seed"]);
+
+        let mut command = git_command_for_workspace(&cwd);
+        let output = command
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .args(["status", "--short"])
+            .output()
+            .await
+            .expect("run safe-directory git status");
+        assert!(
+            output.status.success(),
+            "safe-directory git command should survive dubious-owner checks: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sc33_collect_agent_output_files_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let _log = create_test_log("sc33-collect-output-symlink-escape");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("report.json"), "{}\n").expect("outside report");
+        symlink(
+            outside.path().join("report.json"),
+            workspace.path().join("report.json"),
+        )
+        .expect("symlink report");
+
+        let files =
+            collect_agent_output_files(Some(workspace.path()), &["report.json".to_string()]).await;
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "report.json");
+        assert!(
+            files[0]
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("outside the agent workspace")),
+            "symlink escape should be rejected: {files:?}"
+        );
+        assert!(files[0].content_base64.is_empty());
     }
 
     // =========================================================================

@@ -73,7 +73,7 @@ References:
 - `.devcontainer/ah-healthcheck` implementing the health contract with `--json` output (Commit 5). Probes nix + flakes, devshell, task-runner (just/make), git, disk free space, and an optional `ah` check. Exit codes: 0 (passed), 1 (failed), 2 (misconfiguration).
 - Layer-3 recipe at `.ah/devcontainer-recipe.toml` (sibling to `.ah/vm-recipe.toml`); `ah vm build` auto-detects the right one by host platform (Tart on macOS, devcontainer on Linux), with `--recipe PATH` override.
 - **SC28**: `.devcontainer/Dockerfile` now accepts `--build-arg BASE_FLAVOR={nixos,ubuntu,hybrid}` (default `nixos`) to flip between the SC28 Family A / Family B / SC11 hybrid Layer-2.5 chains in one step. A sibling recipe `.ah/devcontainer-recipe-ubuntu.toml` carries `flavor = "ubuntu"` pre-set for operators that prefer a dedicated file.
-- Layer-4 starting-point materialization via `ah vm starting-point [--clean | --dirty] [--ref REF]` (Commit 4); driven by `scripts/dev-vm/stages/agent-harbor-starting-point.sh` and tagged `<recipe>-startingpoint-<sha>` (or `<recipe>-startingpoint-<sha>-dirty` in dirty mode).
+- Layer-4 clean starting-point materialization via `ah vm starting-point --clean [--ref REF]` (Commit 4); driven by `scripts/dev-vm/stages/agent-harbor-starting-point.sh` and tagged `<recipe>-startingpoint-<sha>`. Dirty VM/container starting points are gated on `ah-workspace-delta` application inside the target environment before image materialization.
 
 4. AH CLI integration — **shipped (SC11 Commit 5; `ah health --caches` shipped in SC25)**
 

@@ -235,16 +235,56 @@ ah_project_verify_source_root() {
   fi
 }
 
+ah_project_validate_build_root() {
+  local source_root="$1"
+  local build_root="$2"
+
+  if [[ -z "$build_root" || "$build_root" == "/" ]]; then
+    ah_project_fail "refusing to use unsafe project build root '$build_root'"
+    return 1
+  fi
+
+  case "$build_root" in
+  /bin | /boot | /dev | /etc | /home | /mnt | /nix | /opt | /private | /root | /run | /sbin | /sys | /tmp | /usr | /Users | /var | /Volumes | /workspaces)
+    ah_project_fail "refusing to use unsafe project build root '$build_root'"
+    return 1
+    ;;
+  /home/* | /Users/*)
+    # A project checkout under a user's home is expected; the home
+    # directory itself is not a valid disposable checkout root.
+    if [[ "$(dirname "$build_root")" == "/home" || "$(dirname "$build_root")" == "/Users" ]]; then
+      ah_project_fail "refusing to use unsafe project build root '$build_root'"
+      return 1
+    fi
+    ;;
+  /workspaces/* | /mnt/*)
+    # Likewise, /workspaces/<project> is valid for devcontainers, but
+    # /workspaces or /mnt/workspaces would delete mounted source roots.
+    if [[ "$(dirname "$build_root")" == "/" || "$(dirname "$build_root")" == "/mnt" ]]; then
+      ah_project_fail "refusing to use unsafe project build root '$build_root'"
+      return 1
+    fi
+    ;;
+  esac
+
+  local source_real build_real
+  source_real="$(cd "$source_root" && pwd -P)"
+  if [[ -e "$build_root" ]]; then
+    build_real="$(cd "$build_root" && pwd -P)"
+    if [[ "$source_real" == "$build_real"/* ]]; then
+      ah_project_fail "refusing to use build root '$build_root' because it contains source root '$source_root'"
+      return 1
+    fi
+  fi
+}
+
 ah_project_checkout_from_source() {
   local source_root="$1"
   local build_root="$2"
   local require_platform="${3:-1}"
 
   ah_project_verify_source_root "$source_root" || return 1
-  if [[ -z "$build_root" || "$build_root" == "/" ]]; then
-    ah_project_fail "refusing to use unsafe project build root '$build_root'"
-    return 1
-  fi
+  ah_project_validate_build_root "$source_root" "$build_root" || return 1
 
   if [[ "${AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT:-0}" == "1" && "$source_root" != "$build_root" ]]; then
     local source_real build_real

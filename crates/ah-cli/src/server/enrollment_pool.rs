@@ -357,6 +357,20 @@ impl EnrollmentActivity {
     fn touch(&mut self, now: Instant) {
         self.last_activity = Some(now);
     }
+
+    /// Mark one pull-RPC request as in flight. The idle-shutdown ticker
+    /// treats any non-zero pending count as active executor work.
+    pub fn begin_pull_rpc(&mut self, now: Instant) {
+        self.pending_pull_rpcs = self.pending_pull_rpcs.saturating_add(1);
+        self.touch(now);
+    }
+
+    /// Mark one pull-RPC request as complete and refresh activity so
+    /// the idle window starts after the request fully drains.
+    pub fn finish_pull_rpc(&mut self, now: Instant) {
+        self.pending_pull_rpcs = self.pending_pull_rpcs.saturating_sub(1);
+        self.touch(now);
+    }
 }
 
 /// Idle-shutdown configuration. Production defaults follow the
@@ -833,6 +847,7 @@ async fn run_enrollment_task(
                 attempt = 1;
             }
             Err(err) => {
+                let err_chain = format!("{err:#}");
                 // M14: terminal SVID-revoked error → graceful shutdown.
                 let revoked = config.connector.last_error_is_revoked();
                 if revoked {
@@ -840,12 +855,12 @@ async fn run_enrollment_task(
                         component = "ah-enrollment-pool",
                         enrollment = %name,
                         reason = "svid revoked",
-                        error = %err,
+                        error = %err_chain,
                         "shutting down: SVID has been revoked by the server"
                     );
                     let mut s = status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(format!("svid revoked: {err}"));
+                    s.last_error = Some(format!("svid revoked: {err_chain}"));
                     s.svid_revoked = true;
                     return;
                 }
@@ -853,13 +868,13 @@ async fn run_enrollment_task(
                 warn!(
                     component = "ah-enrollment-pool",
                     enrollment = %name,
-                    error = %err,
+                    error = %err_chain,
                     attempt = attempt + 1,
                     "connect attempt failed; will back off"
                 );
                 let mut s = status.write().await;
                 s.state = RuntimeState::Lost;
-                s.last_error = Some(err.to_string());
+                s.last_error = Some(err_chain);
                 s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
                 attempt = attempt.saturating_add(1);
             }
@@ -957,7 +972,7 @@ async fn drive_connection(
     status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
     notify_reload: &Arc<Notify>,
     heartbeat: HeartbeatPolicy,
-    _activity: &Arc<Mutex<EnrollmentActivity>>,
+    activity: &Arc<Mutex<EnrollmentActivity>>,
 ) {
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, tenant_id, project_id are pinned there by the
@@ -1014,6 +1029,7 @@ async fn drive_connection(
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
         Arc::new(in_vm_services);
     let dispatcher_conn = conn.clone();
+    let dispatcher_activity = activity.clone();
 
     // M4 §4: build the executor-side epoch fence over a DURABLE executor-local
     // DB so a stale-epoch RPC is rejected in production AND the highest-accepted
@@ -1026,10 +1042,11 @@ async fn drive_connection(
     let dispatcher_task = tokio::spawn(async move {
         match executor_epoch_fence {
             Some(fence) => {
-                crate::server::pull_rpc_dispatcher::serve_connection_fenced(
+                crate::server::pull_rpc_dispatcher::serve_connection_fenced_with_activity(
                     dispatcher_conn,
                     dispatcher_services,
                     fence,
+                    Some(dispatcher_activity),
                 )
                 .await;
             }
@@ -1037,9 +1054,10 @@ async fn drive_connection(
                 // The durable epoch store could not be opened; fall back to the
                 // unfenced serving path so the executor still serves RPCs rather
                 // than going dark. This is logged at build time.
-                crate::server::pull_rpc_dispatcher::serve_connection(
+                crate::server::pull_rpc_dispatcher::serve_connection_with_activity(
                     dispatcher_conn,
                     dispatcher_services,
+                    Some(dispatcher_activity),
                 )
                 .await;
             }
@@ -1400,16 +1418,8 @@ pub mod production_connector {
                             entry.name
                         )
                     })?;
-                    let identity_dir = bootstrap_source
-                        .parent()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "bootstrap_source `{}` has no parent dir",
-                                bootstrap_source.display()
-                            )
-                        })?
-                        .join("identities")
-                        .join(&entry.name);
+                    let identity_dir =
+                        identity_dir_for_bootstrap_source(bootstrap_source, &entry.name)?;
                     let cert_path = identity_dir.join("cert.pem");
                     let key_path = identity_dir.join("key.pem");
                     let ca_path = identity_dir.join("ca.pem");
@@ -1636,6 +1646,22 @@ pub mod production_connector {
         Ok(RemoteTarget { addr, host })
     }
 
+    fn identity_dir_for_bootstrap_source(
+        bootstrap_source: &std::path::Path,
+        enrollment_name: &str,
+    ) -> Result<std::path::PathBuf> {
+        let parent = bootstrap_source.parent().ok_or_else(|| {
+            anyhow::anyhow!(
+                "bootstrap_source `{}` has no parent dir",
+                bootstrap_source.display()
+            )
+        })?;
+        if parent.file_name().and_then(|name| name.to_str()) == Some("enrollment-daemon") {
+            return Ok(parent.join(enrollment_name));
+        }
+        Ok(parent.join("enrollment-daemon").join(enrollment_name))
+    }
+
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
     /// POST its JWT to the access point's
     /// `/api/v1/executors/enroll` endpoint, and persist the returned
@@ -1756,6 +1782,28 @@ pub mod production_connector {
             "LR4: redeemed bootstrap JWT and persisted SVID"
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::path::Path;
+
+        use super::identity_dir_for_bootstrap_source;
+
+        #[test]
+        fn bootstrap_redeemed_identity_dir_uses_enrollment_state_tree() {
+            let dir =
+                identity_dir_for_bootstrap_source(Path::new("/var/lib/ah/bootstrap.json"), "vm-1")
+                    .expect("identity dir");
+            assert_eq!(dir, Path::new("/var/lib/ah/enrollment-daemon/vm-1"));
+
+            let custom = identity_dir_for_bootstrap_source(
+                Path::new("/tmp/ah/enrollment-daemon/bootstrap.json"),
+                "vm-2",
+            )
+            .expect("custom identity dir");
+            assert_eq!(custom, Path::new("/tmp/ah/enrollment-daemon/vm-2"));
+        }
     }
 }
 

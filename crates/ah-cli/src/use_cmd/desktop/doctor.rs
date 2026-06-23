@@ -101,12 +101,33 @@ fn ffmpeg_formats_contain_input(formats: &str, format: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn has_linux_desktop_webdriver_runtime() -> bool {
-    has_binary("selenium-webdriver-at-spi-run")
+fn appium_has_linux_driver() -> bool {
+    let output = match Command::new("appium")
+        .args(["driver", "list", "--installed", "--json"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    appium_driver_list_has_linux_driver(&stdout)
 }
 
 #[cfg(target_os = "linux")]
-fn webdriver_default_endpoint_reachable() -> bool {
+fn appium_driver_list_has_linux_driver(json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    value.as_object().is_some_and(|drivers| drivers.contains_key("linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_desktop_webdriver_runtime() -> bool {
+    has_binary("selenium-webdriver-at-spi-run") || appium_has_linux_driver()
+}
+
+#[cfg(target_os = "linux")]
+fn appium_default_endpoint_reachable() -> bool {
     let Ok(addr) = "127.0.0.1:4723".parse() else {
         return false;
     };
@@ -134,8 +155,9 @@ fn build_linux_report() -> CapabilityReport {
         .map(|s| s.success())
         .unwrap_or(false);
     let has_node = has_binary("node");
+    let has_appium = has_binary("appium");
     let has_linux_desktop_webdriver = has_linux_desktop_webdriver_runtime();
-    let webdriver_server_running = webdriver_default_endpoint_reachable();
+    let appium_server_running = appium_default_endpoint_reachable();
     let has_ffmpeg = has_binary("ffmpeg");
     let has_grim = has_binary("grim");
     let has_screenshot_capture =
@@ -150,18 +172,26 @@ fn build_linux_report() -> CapabilityReport {
 
     let caps = vec![
         // tree.read — requires AT-SPI + Appium
-        build_tree_entry(
+        build_entry(
             "tree.read",
-            has_atspi,
-            has_linux_desktop_webdriver,
-            webdriver_server_running,
+            &[
+                ("atspi-2", has_atspi),
+                ("appium", has_appium),
+                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
+                ("appium-server", appium_server_running),
+                ("node", has_node),
+            ],
         ),
         // tree.write — same requirements as tree.read
-        build_tree_entry(
+        build_entry(
             "tree.write",
-            has_atspi,
-            has_linux_desktop_webdriver,
-            webdriver_server_running,
+            &[
+                ("atspi-2", has_atspi),
+                ("appium", has_appium),
+                ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
+                ("appium-server", appium_server_running),
+                ("node", has_node),
+            ],
         ),
         // script — requires compositor + node
         build_entry(
@@ -212,26 +242,19 @@ fn build_linux_report() -> CapabilityReport {
 }
 
 #[cfg(target_os = "linux")]
-fn build_tree_entry(
-    feature: &str,
-    has_atspi: bool,
-    has_linux_desktop_webdriver: bool,
-    webdriver_server_running: bool,
-) -> CapabilityEntry {
-    build_entry(
-        feature,
-        &[
-            ("atspi-2", has_atspi),
-            ("selenium-webdriver-at-spi", has_linux_desktop_webdriver),
-            ("webdriver-server", webdriver_server_running),
-        ],
-    )
-}
-
-#[cfg(target_os = "linux")]
 fn build_entry(feature: &str, deps: &[(&str, bool)]) -> CapabilityEntry {
     let missing: Vec<String> =
         deps.iter().filter(|(_, ok)| !ok).map(|(name, _)| name.to_string()).collect();
+    let missing_packages: Vec<String> = missing
+        .iter()
+        .filter(|name| name.as_str() != "appium-server")
+        .cloned()
+        .collect();
+    let missing_services: Vec<String> = missing
+        .iter()
+        .filter(|name| name.as_str() == "appium-server")
+        .cloned()
+        .collect();
 
     let requires: Vec<String> = deps.iter().map(|(name, _)| name.to_string()).collect();
 
@@ -244,14 +267,32 @@ fn build_entry(feature: &str, deps: &[(&str, bool)]) -> CapabilityEntry {
             details: None,
         }
     } else {
+        let reason_code = if missing_packages.is_empty() && !missing_services.is_empty() {
+            "service_not_running"
+        } else {
+            "missing_dependency"
+        };
+        let details = missing_dependency_details(&missing_packages, &missing_services);
         CapabilityEntry {
             feature: feature.to_string(),
             state: CapabilityState::Unavailable,
             requires,
-            reason_code: Some("missing_dependency".to_string()),
-            details: Some(format!("Missing: {}", missing.join(", "))),
+            reason_code: Some(reason_code.to_string()),
+            details: Some(details),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn missing_dependency_details(missing_packages: &[String], missing_services: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !missing_packages.is_empty() {
+        parts.push(format!("Missing: {}", missing_packages.join(", ")));
+    }
+    if !missing_services.is_empty() {
+        parts.push(format!("Not running: {}", missing_services.join(", ")));
+    }
+    parts.join("; ")
 }
 
 // ---------------------------------------------------------------------------
@@ -331,29 +372,38 @@ mod tests {
     }
 
     #[test]
-    fn tree_dependencies_report_kde_atspi_runtime_name() {
-        let entry = build_tree_entry("tree.read", true, false, false);
-
-        assert_eq!(entry.state, CapabilityState::Unavailable);
-        assert_eq!(
-            entry.details.as_deref(),
-            Some("Missing: selenium-webdriver-at-spi, webdriver-server")
-        );
+    fn appium_driver_parser_requires_linux_driver_key() {
+        assert!(appium_driver_list_has_linux_driver(
+            r#"{"linux":{"pkgName":"selenium-webdriver-at-spi"}}"#
+        ));
         assert!(
-            !entry.requires.iter().any(|dep| dep == "appium-linux-driver"),
-            "Linux tree automation uses the pinned KDE AT-SPI WebDriver runtime, not a mutable Appium extension install"
+            !appium_driver_list_has_linux_driver("{}"),
+            "an installed Appium binary without the Linux driver is not usable for tree commands"
         );
+        assert!(!appium_driver_list_has_linux_driver("not json"));
     }
 
     #[test]
-    fn tree_dependencies_require_running_webdriver_server_even_when_runtime_exists() {
-        let entry = build_tree_entry("tree.read", true, true, false);
+    fn tree_dependencies_report_linux_atspi_runtime_name() {
+        let entry = build_entry(
+            "tree.read",
+            &[
+                ("atspi-2", true),
+                ("appium", true),
+                ("selenium-webdriver-at-spi", false),
+                ("appium-server", false),
+                ("node", true),
+            ],
+        );
 
         assert_eq!(entry.state, CapabilityState::Unavailable);
         assert_eq!(
             entry.details.as_deref(),
-            Some("Missing: webdriver-server"),
-            "the packaged runtime is not enough unless a WebDriver-compatible endpoint is running"
+            Some("Missing: selenium-webdriver-at-spi; Not running: appium-server")
+        );
+        assert!(
+            !entry.requires.iter().any(|dep| dep == "appium-linux-driver"),
+            "doctor output should not reference the obsolete npm driver name"
         );
     }
 
@@ -370,5 +420,23 @@ mod tests {
             entry.details.as_deref(),
             Some("Missing: grim-or-ffmpeg-x11grab")
         );
+    }
+
+    #[test]
+    fn build_entry_reports_stopped_appium_server_as_service_not_running() {
+        let entry = build_entry(
+            "tree.read",
+            &[
+                ("atspi-2", true),
+                ("appium", true),
+                ("selenium-webdriver-at-spi", true),
+                ("appium-server", false),
+                ("node", true),
+            ],
+        );
+
+        assert_eq!(entry.state, CapabilityState::Unavailable);
+        assert_eq!(entry.reason_code.as_deref(), Some("service_not_running"));
+        assert_eq!(entry.details.as_deref(), Some("Not running: appium-server"));
     }
 }

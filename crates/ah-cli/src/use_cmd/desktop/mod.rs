@@ -23,6 +23,7 @@ pub mod session;
 pub mod session_supervisor;
 pub mod speech;
 pub mod tree;
+pub mod webdriver;
 
 use clap::{Args, Subcommand};
 
@@ -107,4 +108,6 @@ pub enum DesktopCommands {
     /// Hidden lifecycle host process used by `session new`.
     #[command(name = "internal-session-host", hide = true)]
     InternalSessionHost(session::InternalSessionHostArgs),
+    /// Run an application under the Linux AT-SPI WebDriver service.
+    WebdriverRun(webdriver::WebdriverRunArgs),
 }

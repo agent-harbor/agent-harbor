@@ -17,15 +17,18 @@
 //! test isn't dragged through a real AgentFS instance.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ah_executor_control_proto::{
-    AgentExitPayload, BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload,
-    BranchStatusPayload, BranchesPayload, FencedPullRpcRequest, PullRpcError, PullRpcRequest,
-    PullRpcResponse, RpcFencing, SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload,
-    read_frame_bytes, read_message, write_message,
+    AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, BranchDiffPayload,
+    BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchesPayload,
+    FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse, RpcFencing,
+    SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload, read_frame_bytes, read_message,
+    write_message,
 };
 use ah_local_db::{AnyPool, EpochCheck, ExecutorEpochStore};
 use async_trait::async_trait;
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 /// Executor-side epoch fence (Durable-Execution-State-and-HA M4 §4). Persists
@@ -89,6 +92,8 @@ pub async fn dispatch_fenced(
     }
     dispatch(services, fenced.request).await
 }
+
+use crate::server::enrollment_pool::EnrollmentActivity;
 
 /// Side-effecting trait the dispatcher calls into. Production wires this
 /// to the in-VM AgentFS branch service + recorder; tests inject mocks.
@@ -200,17 +205,55 @@ pub trait LocalServices: Send + Sync {
 /// passed to [`LocalServices::execute_agent`]. Keeps the trait method
 /// signature concise and avoids cloning a long argv vector.
 pub struct ExecuteAgentRequest<'a> {
+    pub session_id: Option<&'a str>,
     pub agent: &'a str,
     pub prompt: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub model: Option<&'a str>,
     pub non_interactive: bool,
     pub fs_snapshots: Option<&'a str>,
+    pub credential_files: &'a [AgentCredentialFile],
+    pub credential_env: &'a [AgentCredentialEnv],
+    pub output_files: &'a [String],
 }
 
 /// Accept and serve one inbound bidi stream. Decodes the request,
 /// runs the matching `LocalServices` method, encodes the response.
 async fn serve_one_stream(
+    conn: quinn::Connection,
+    services: Arc<dyn LocalServices>,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    activity: Option<Arc<Mutex<EnrollmentActivity>>>,
+) {
+    with_pull_rpc_activity(activity, async move {
+        serve_one_stream_inner(conn, services, send, recv).await;
+    })
+    .await;
+}
+
+async fn with_pull_rpc_activity<Fut, T>(
+    activity: Option<Arc<Mutex<EnrollmentActivity>>>,
+    fut: Fut,
+) -> T
+where
+    Fut: std::future::Future<Output = T>,
+{
+    if let Some(activity) = activity.as_ref() {
+        activity.lock().await.begin_pull_rpc(Instant::now());
+    }
+
+    let output = fut.await;
+
+    if let Some(activity) = activity.as_ref() {
+        activity.lock().await.finish_pull_rpc(Instant::now());
+    }
+
+    output
+}
+
+async fn serve_one_stream_inner(
+    conn: quinn::Connection,
     services: Arc<dyn LocalServices>,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
@@ -231,7 +274,27 @@ async fn serve_one_stream(
         method = request.method_name(),
         "dispatching pull-RPC"
     );
-    let response = dispatch(services.as_ref(), request).await;
+    let peer_closed = async {
+        tokio::select! {
+            stopped = send.stopped() => {
+                debug!(
+                    component = "pull-rpc-dispatcher",
+                    stopped = ?stopped,
+                    "pull-RPC peer stopped receiving response; cancelling dispatch"
+                );
+            }
+            _ = conn.closed() => {
+                debug!(
+                    component = "pull-rpc-dispatcher",
+                    "pull-RPC connection closed before response; cancelling dispatch"
+                );
+            }
+        }
+    };
+    let Some(response) = dispatch_until_peer_open(services.as_ref(), request, peer_closed).await
+    else {
+        return;
+    };
     if let Err(err) = write_message(send, &response).await {
         warn!(
             component = "pull-rpc-dispatcher",
@@ -246,6 +309,21 @@ async fn serve_one_stream(
             error = %err,
             "send.finish() error (often benign — peer already closed)"
         );
+    }
+}
+
+async fn dispatch_until_peer_open<C>(
+    services: &dyn LocalServices,
+    request: PullRpcRequest,
+    peer_closed: C,
+) -> Option<PullRpcResponse>
+where
+    C: std::future::Future<Output = ()>,
+{
+    tokio::pin!(peer_closed);
+    tokio::select! {
+        response = dispatch(services, request) => Some(response),
+        _ = &mut peer_closed => None,
     }
 }
 
@@ -342,20 +420,28 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             PullRpcResponse::Ack
         }
         PullRpcRequest::ExecuteAgent {
+            session_id,
             agent,
             prompt,
             cwd,
             model,
             non_interactive,
             fs_snapshots,
+            credential_files,
+            credential_env,
+            output_files,
         } => {
             let req = ExecuteAgentRequest {
+                session_id: session_id.as_deref(),
                 agent: agent.as_str(),
                 prompt: prompt.as_deref(),
                 cwd: cwd.as_deref(),
                 model: model.as_deref(),
                 non_interactive,
                 fs_snapshots: fs_snapshots.as_deref(),
+                credential_files: credential_files.as_slice(),
+                credential_env: credential_env.as_slice(),
+                output_files: output_files.as_slice(),
             };
             match services.execute_agent(req).await {
                 Ok(p) => PullRpcResponse::AgentExited(p),
@@ -440,13 +526,28 @@ pub async fn serve_connection_fenced(
     services: Arc<dyn LocalServices>,
     fence: ExecutorEpochFence,
 ) {
+    serve_connection_fenced_with_activity(conn, services, fence, None).await;
+}
+
+/// Drive an epoch-fenced inbound QUIC connection while reflecting in-flight
+/// pull-RPC work into the enrollment activity counters used by idle shutdown.
+pub async fn serve_connection_fenced_with_activity(
+    conn: quinn::Connection,
+    services: Arc<dyn LocalServices>,
+    fence: ExecutorEpochFence,
+    activity: Option<Arc<Mutex<EnrollmentActivity>>>,
+) {
     loop {
         match conn.accept_bi().await {
             Ok((mut send, mut recv)) => {
                 let services = services.clone();
                 let fence = fence.clone();
+                let activity = activity.clone();
                 tokio::spawn(async move {
-                    serve_one_fenced_stream(services, fence, &mut send, &mut recv).await;
+                    with_pull_rpc_activity(activity, async move {
+                        serve_one_fenced_stream(services, fence, &mut send, &mut recv).await;
+                    })
+                    .await;
                 });
             }
             Err(err) => {
@@ -461,12 +562,24 @@ pub async fn serve_connection_fenced(
 /// hand each one off to [`serve_one_stream`]. Returns when the peer
 /// closes the connection.
 pub async fn serve_connection(conn: quinn::Connection, services: Arc<dyn LocalServices>) {
+    serve_connection_with_activity(conn, services, None).await;
+}
+
+/// Drive an inbound QUIC connection while reflecting in-flight pull-RPC
+/// work into the enrollment activity counters used by idle shutdown.
+pub async fn serve_connection_with_activity(
+    conn: quinn::Connection,
+    services: Arc<dyn LocalServices>,
+    activity: Option<Arc<Mutex<EnrollmentActivity>>>,
+) {
     loop {
         match conn.accept_bi().await {
             Ok((mut send, mut recv)) => {
                 let services = services.clone();
+                let stream_conn = conn.clone();
+                let activity = activity.clone();
                 tokio::spawn(async move {
-                    serve_one_stream(services, &mut send, &mut recv).await;
+                    serve_one_stream(stream_conn, services, &mut send, &mut recv, activity).await;
                 });
             }
             Err(err) => {
@@ -491,6 +604,8 @@ pub mod mock {
     use std::collections::HashMap;
     use tokio::sync::RwLock;
 
+    type AgentRunRecord = (Option<String>, String, Option<String>);
+
     /// A `LocalServices` impl that answers from a pre-populated fixture
     /// table. Tests build one of these, register fixtures, and pass it
     /// into the M15 integration tests' QUIC harness.
@@ -502,9 +617,10 @@ pub mod mock {
         pub writes: RwLock<Vec<(String, String, Vec<u8>)>>,
         pub heartbeats: RwLock<Vec<String>>,
         pub goodbyes: RwLock<Vec<(String, String)>>,
-        /// LR3: captured `ExecuteAgent` invocations (`(agent, prompt)`)
-        /// so tests can assert the dispatcher routed the call.
-        pub agent_runs: RwLock<Vec<(String, Option<String>)>>,
+        /// LR3: captured `ExecuteAgent` invocations
+        /// (`(session_id, agent, prompt)`) so tests can assert the
+        /// dispatcher routed the call.
+        pub agent_runs: RwLock<Vec<AgentRunRecord>>,
         /// LR3: synthetic exit payload returned by `execute_agent`.
         /// Defaults to `(0, "", "")`; tests override via
         /// `install_agent_exit`.
@@ -559,8 +675,8 @@ pub mod mock {
             *self.agent_exit.write().await = Some(payload);
         }
 
-        /// LR3: snapshot the captured `(agent, prompt)` pairs.
-        pub async fn agent_runs(&self) -> Vec<(String, Option<String>)> {
+        /// LR3: snapshot the captured `(session_id, agent, prompt)` tuples.
+        pub async fn agent_runs(&self) -> Vec<AgentRunRecord> {
             self.agent_runs.read().await.clone()
         }
     }
@@ -679,6 +795,7 @@ pub mod mock {
             request: ExecuteAgentRequest<'_>,
         ) -> Result<AgentExitPayload, PullRpcError> {
             self.agent_runs.write().await.push((
+                request.session_id.map(str::to_string),
                 request.agent.to_string(),
                 request.prompt.map(str::to_string),
             ));
@@ -687,6 +804,7 @@ pub mod mock {
                     exit_code: 0,
                     stdout: String::new(),
                     stderr: String::new(),
+                    output_files: Vec::new(),
                 }),
             )
         }
@@ -698,6 +816,69 @@ mod tests {
     use super::*;
     use ah_executor_control_proto::{PullRpcError, SessionDiffPayload};
     use mock::MockBranchService;
+    use tokio::sync::Notify;
+
+    fn create_test_log(test_name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("target/test-logs/ah-cli");
+        std::fs::create_dir_all(&dir).expect("create pull-rpc test log directory");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after Unix epoch")
+            .as_nanos();
+        let path = dir.join(format!(
+            "pull-rpc-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            format!("test_name={test_name}\npid={}\n", std::process::id()),
+        )
+        .expect("write pull-rpc test log");
+        path
+    }
+
+    #[derive(Default)]
+    struct BlockingExecuteAgentService {
+        started: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl LocalServices for BlockingExecuteAgentService {
+        async fn get_session_diff(
+            &self,
+            _session_id: &str,
+        ) -> Result<SessionDiffPayload, PullRpcError> {
+            Err(PullRpcError::not_implemented("not used by this test"))
+        }
+
+        async fn read_branch_file(
+            &self,
+            _branch_id: &str,
+            _path: &str,
+        ) -> Result<BranchFilePayload, PullRpcError> {
+            Err(PullRpcError::not_implemented("not used by this test"))
+        }
+
+        async fn write_branch_file(
+            &self,
+            _branch_id: &str,
+            _path: &str,
+            _bytes: Vec<u8>,
+        ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+            Err(PullRpcError::not_implemented("not used by this test"))
+        }
+
+        async fn execute_agent(
+            &self,
+            _request: ExecuteAgentRequest<'_>,
+        ) -> Result<AgentExitPayload, PullRpcError> {
+            self.started.notify_one();
+            let dropped = self.dropped.clone();
+            let _drop_notify = scopeguard::guard(dropped, |notify| notify.notify_one());
+            std::future::pending().await
+        }
+    }
 
     #[tokio::test]
     async fn dispatch_get_session_diff_returns_fixture() {
@@ -820,5 +1001,130 @@ mod tests {
         }
         let writes = svc.writes_for("br", "a.txt").await;
         assert_eq!(writes, vec![b"hello".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_execute_agent_preserves_host_session_id() {
+        let svc = MockBranchService::new();
+        let resp = dispatch(
+            &svc,
+            PullRpcRequest::ExecuteAgent {
+                session_id: Some("vm-session-launch-123".into()),
+                agent: "codex".into(),
+                prompt: Some("review".into()),
+                cwd: Some("/workspace".into()),
+                model: None,
+                non_interactive: true,
+                fs_snapshots: None,
+                credential_files: Vec::new(),
+                credential_env: Vec::new(),
+                output_files: Vec::new(),
+            },
+        )
+        .await;
+        match resp {
+            PullRpcResponse::AgentExited(payload) => assert_eq!(payload.exit_code, 0),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(
+            svc.agent_runs().await,
+            vec![(
+                Some("vm-session-launch-123".to_string()),
+                "codex".to_string(),
+                Some("review".to_string())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_until_peer_open_cancels_execute_agent_on_peer_close() {
+        let log_path = create_test_log("dispatch-cancels-execute-agent-on-peer-close");
+        let svc = BlockingExecuteAgentService::default();
+        let started = svc.started.clone();
+        let dropped = svc.dropped.clone();
+        let request = PullRpcRequest::ExecuteAgent {
+            session_id: Some("vm-session-cancel-test".into()),
+            agent: "codex".into(),
+            prompt: Some("review".into()),
+            cwd: Some("/workspace".into()),
+            model: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: Vec::new(),
+        };
+        let peer_closed = async move {
+            started.notified().await;
+        };
+
+        let response = dispatch_until_peer_open(&svc, request, peer_closed).await;
+        assert!(
+            response.is_none(),
+            "peer closure should cancel the in-flight dispatch; diagnostic log: {}",
+            log_path.display()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "execute_agent future was not dropped after peer closure; diagnostic log: {}",
+                    log_path.display()
+                )
+            });
+    }
+
+    #[tokio::test]
+    async fn pull_rpc_activity_stays_active_until_execute_agent_finishes() {
+        let log_path = create_test_log("pull-rpc-activity-execute-agent");
+        let activity = Arc::new(Mutex::new(EnrollmentActivity::default()));
+        let svc = BlockingExecuteAgentService::default();
+        let started = svc.started.clone();
+        let dropped = svc.dropped.clone();
+        let request = PullRpcRequest::ExecuteAgent {
+            session_id: Some("vm-session-activity-test".into()),
+            agent: "claude".into(),
+            prompt: Some("review".into()),
+            cwd: Some("/workspace".into()),
+            model: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: Vec::new(),
+        };
+        let activity_for_task = activity.clone();
+        let task = tokio::spawn(async move {
+            with_pull_rpc_activity(Some(activity_for_task), async move {
+                dispatch(&svc, request).await
+            })
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "execute_agent future did not start; diagnostic log: {}",
+                    log_path.display()
+                )
+            });
+        assert_eq!(
+            activity.lock().await.pending_pull_rpcs,
+            1,
+            "in-flight ExecuteAgent must keep idle-shutdown activity active; diagnostic log: {}",
+            log_path.display()
+        );
+
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "execute_agent future was not dropped after task abort; diagnostic log: {}",
+                    log_path.display()
+                )
+            });
     }
 }

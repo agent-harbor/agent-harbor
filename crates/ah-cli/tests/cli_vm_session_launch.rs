@@ -45,6 +45,8 @@ struct CapturedLaunchRequest {
     cwd: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    fs_snapshots: Option<String>,
     server_url: String,
     #[serde(default)]
     server_ca_pin_sha256: String,
@@ -54,6 +56,8 @@ struct CapturedLaunchRequest {
     project_id: Option<String>,
     #[serde(default)]
     enrollment_timeout_ms: Option<u64>,
+    #[serde(default)]
+    output_files: Vec<String>,
 }
 
 #[derive(Default)]
@@ -122,12 +126,16 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         prompt: Some("echo hi from inside the VM"),
         cwd: Some("/Users/admin/workspace"),
         model: Some("claude-sonnet-4"),
+        fs_snapshots: Some("agentfs"),
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "0123456789abcdef",
         tenant_id: Some("lr3-cli-tenant"),
         project_id: Some("lr3-cli-project"),
         enrollment_timeout_ms: Some(5_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: vec!["target/ah-review/report.json".to_string()],
     };
 
     let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
@@ -148,11 +156,13 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     assert_eq!(body.prompt.as_deref(), Some("echo hi from inside the VM"));
     assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
     assert_eq!(body.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(body.fs_snapshots.as_deref(), Some("agentfs"));
     assert_eq!(body.server_url, base_url);
     assert_eq!(body.server_ca_pin_sha256, "0123456789abcdef");
     assert_eq!(body.tenant_id.as_deref(), Some("lr3-cli-tenant"));
     assert_eq!(body.project_id.as_deref(), Some("lr3-cli-project"));
     assert_eq!(body.enrollment_timeout_ms, Some(5_000));
+    assert_eq!(body.output_files, vec!["target/ah-review/report.json"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -170,12 +180,16 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         prompt: None,
         cwd: None,
         model: None,
+        fs_snapshots: None,
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
         tenant_id: None,
         project_id: None,
         enrollment_timeout_ms: None,
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
     };
 
     let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
@@ -187,6 +201,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     assert_eq!(body.prompt, None);
     assert_eq!(body.cwd, None);
     assert_eq!(body.model, None);
+    assert_eq!(body.fs_snapshots, None);
     assert_eq!(body.tenant_id, None);
     assert_eq!(body.project_id, None);
     assert_eq!(body.enrollment_timeout_ms, None);
@@ -254,12 +269,16 @@ async fn cli_thin_client_propagates_timeout_status() {
         prompt: None,
         cwd: None,
         model: None,
+        fs_snapshots: None,
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
         tenant_id: None,
         project_id: None,
         enrollment_timeout_ms: None,
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
     };
 
     let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");
@@ -278,12 +297,16 @@ async fn cli_thin_client_propagates_error_status() {
         prompt: None,
         cwd: None,
         model: None,
+        fs_snapshots: None,
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
         tenant_id: None,
         project_id: None,
         enrollment_timeout_ms: None,
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
     };
 
     let response = launch_vm_session_via_rest(&base_url, &req).await.expect("rest call");

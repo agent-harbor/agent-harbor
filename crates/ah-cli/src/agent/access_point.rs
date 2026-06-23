@@ -51,7 +51,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1709,6 +1709,7 @@ impl AccessPointArgs {
                     Some(shared_executor_router.clone()),
                 )
                 .await?;
+            let pid_file_path = unified_config.pid_file_path.clone();
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
             // Open the persistence DB if a path was provided (M8.d /
@@ -1744,6 +1745,7 @@ impl AccessPointArgs {
                 server_tls,
                 database.clone(),
                 Some(shared_executor_router.clone()),
+                pid_file_path,
             );
 
             // Optionally start HTTP CONNECT service for SSH tunneling
@@ -2028,6 +2030,7 @@ impl AccessPointArgs {
         // routes. `None` is accepted (legacy callers) but production
         // wiring always passes `Some` for SC9-era environments.
         executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
+        pid_file_path: PathBuf,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let tenant_id = {
@@ -2064,6 +2067,7 @@ impl AccessPointArgs {
             listen_addr = %local_addr,
             "Fleet QUIC service listening"
         );
+        Self::publish_fleet_endpoint_to_pid_file_with_retry(&pid_file_path, local_addr).await;
 
         // Accept incoming QUIC connections in a loop
         while let Some(connecting) = endpoint.accept().await {
@@ -2110,6 +2114,119 @@ impl AccessPointArgs {
 
         // Endpoint closed (should not happen in normal operation)
         bail!("QUIC endpoint closed unexpectedly")
+    }
+
+    async fn publish_fleet_endpoint_to_pid_file_with_retry(
+        pid_file_path: &Path,
+        local_addr: SocketAddr,
+    ) {
+        let endpoint = Self::fleet_endpoint_from_socket_addr(local_addr);
+        let mut last_error: Option<anyhow::Error> = None;
+        for attempt in 0..50 {
+            match Self::publish_fleet_endpoint_to_pid_file(pid_file_path, &endpoint) {
+                Ok(()) => {
+                    info!(
+                        pid_file = %pid_file_path.display(),
+                        fleet_host = %endpoint.host,
+                        fleet_port = endpoint.port,
+                        "published fleet QUIC endpoint in daemon PID file"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                    if attempt < 49 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = last_error {
+            warn!(
+                pid_file = %pid_file_path.display(),
+                fleet_host = %endpoint.host,
+                fleet_port = endpoint.port,
+                error = %error,
+                "failed to publish fleet QUIC endpoint in daemon PID file"
+            );
+        }
+    }
+
+    fn publish_fleet_endpoint_to_pid_file(
+        pid_file_path: &Path,
+        endpoint: &crate::daemon::RestEndpoint,
+    ) -> Result<()> {
+        let mut contents = crate::daemon::read_pid_file_opt(pid_file_path)?
+            .with_context(|| format!("PID file is not ready: {}", pid_file_path.display()))?;
+        if contents.pid != std::process::id() {
+            bail!(
+                "refusing to publish fleet endpoint to PID file owned by pid {}",
+                contents.pid
+            );
+        }
+        contents.fleet = Some(endpoint.clone());
+        crate::daemon::write_pid_file_atomic(pid_file_path, &contents)
+            .with_context(|| format!("writing fleet endpoint to {}", pid_file_path.display()))?;
+        Self::publish_fleet_endpoint_to_legacy_pid_file_if_needed(pid_file_path, &contents);
+        Ok(())
+    }
+
+    fn publish_fleet_endpoint_to_legacy_pid_file_if_needed(
+        pid_file_path: &Path,
+        contents: &crate::daemon::DaemonPidFile,
+    ) {
+        let default_pid_path = ah_daemon::paths::default_pid_file_path();
+        if pid_file_path != default_pid_path {
+            return;
+        }
+
+        let legacy_pid_path = ah_daemon::paths::legacy_default_pid_file_path();
+        if legacy_pid_path == pid_file_path {
+            return;
+        }
+
+        let mut legacy_contents = match crate::daemon::read_pid_file_opt(&legacy_pid_path) {
+            Ok(Some(existing)) if existing.pid == contents.pid => existing,
+            Ok(Some(existing)) => {
+                debug!(
+                    path = %legacy_pid_path.display(),
+                    pid = existing.pid,
+                    current_pid = contents.pid,
+                    "not updating legacy daemon PID shim because it belongs to another process"
+                );
+                return;
+            }
+            Ok(None) => contents.clone(),
+            Err(err) => {
+                warn!(
+                    path = %legacy_pid_path.display(),
+                    error = %err,
+                    "failed to read legacy daemon PID shim while publishing fleet endpoint"
+                );
+                return;
+            }
+        };
+        legacy_contents.fleet = contents.fleet.clone();
+        if let Err(err) = crate::daemon::write_pid_file_atomic(&legacy_pid_path, &legacy_contents) {
+            warn!(
+                path = %legacy_pid_path.display(),
+                error = %err,
+                "failed to update legacy daemon PID shim with fleet endpoint"
+            );
+        }
+    }
+
+    fn fleet_endpoint_from_socket_addr(local_addr: SocketAddr) -> crate::daemon::RestEndpoint {
+        let host = match local_addr.ip() {
+            IpAddr::V4(addr) if addr.is_unspecified() => "127.0.0.1".to_string(),
+            IpAddr::V6(addr) if addr.is_unspecified() => "::1".to_string(),
+            ip => ip.to_string(),
+        };
+        crate::daemon::RestEndpoint {
+            host,
+            port: local_addr.port(),
+        }
     }
 
     /// Run the HTTP CONNECT service for SSH tunneling via enrolled executors.
@@ -4258,6 +4375,88 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         args: AccessPointArgs,
+    }
+
+    #[test]
+    fn fleet_endpoint_from_socket_addr_advertises_loopback_for_unspecified_binds() {
+        let log = create_test_log(
+            "fleet_endpoint_from_socket_addr_advertises_loopback_for_unspecified_binds",
+        );
+
+        let v4 = AccessPointArgs::fleet_endpoint_from_socket_addr("0.0.0.0:4433".parse().unwrap());
+        let v6 = AccessPointArgs::fleet_endpoint_from_socket_addr("[::]:4434".parse().unwrap());
+
+        assert_eq!(v4.host, "127.0.0.1");
+        assert_eq!(v4.port, 4433);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 4434);
+        write_test_log(&log, "unspecified fleet binds advertised as loopback");
+    }
+
+    #[test]
+    fn publish_fleet_endpoint_to_pid_file_updates_current_process_pid_file() {
+        let log =
+            create_test_log("publish_fleet_endpoint_to_pid_file_updates_current_process_pid_file");
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let contents = crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".to_string(),
+            started_at: "2026-06-22T00:00:00Z".to_string(),
+            control_sock: dir.path().join("daemon.sock"),
+            rest: None,
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: None,
+        };
+        crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+        let endpoint = crate::daemon::RestEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 33749,
+        };
+
+        AccessPointArgs::publish_fleet_endpoint_to_pid_file(&pid_file, &endpoint).unwrap();
+
+        let parsed = crate::daemon::read_pid_file(&pid_file).unwrap();
+        assert_eq!(parsed.fleet.as_ref(), Some(&endpoint));
+        write_test_log(&log, "fleet endpoint published to current-process PID file");
+    }
+
+    #[test]
+    fn publish_fleet_endpoint_to_pid_file_refuses_foreign_pid_file() {
+        let log = create_test_log("publish_fleet_endpoint_to_pid_file_refuses_foreign_pid_file");
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let mut foreign_pid = std::process::id().wrapping_add(1);
+        if foreign_pid == 0 {
+            foreign_pid = 1;
+        }
+        let contents = crate::daemon::DaemonPidFile {
+            pid: foreign_pid,
+            version: "test".to_string(),
+            started_at: "2026-06-22T00:00:00Z".to_string(),
+            control_sock: dir.path().join("daemon.sock"),
+            rest: None,
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: None,
+        };
+        crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+        let endpoint = crate::daemon::RestEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 33749,
+        };
+
+        let err =
+            AccessPointArgs::publish_fleet_endpoint_to_pid_file(&pid_file, &endpoint).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("refusing to publish fleet endpoint"),
+            "unexpected error: {err:#}"
+        );
+        let parsed = crate::daemon::read_pid_file(&pid_file).unwrap();
+        assert!(parsed.fleet.is_none());
+        write_test_log(&log, "foreign PID file left unchanged");
     }
 
     #[test]

@@ -683,9 +683,9 @@ test-in-vm-tart *args:
 #   APPLE_PROVISIONING_PROFILE   name of your .provisionprofile (default Agent_Harbor_Development)
 #
 # Examples:
-#   just prepare-dev-vm                          # full prep, dirty (uncommitted included)
+#   just prepare-dev-vm                          # full prep, clean starting point
 #   just prepare-dev-vm stage="toolchain"        # only Stage 1
-#   just prepare-dev-vm "--clean"                # Stage 3 from clean HEAD
+#   just prepare-dev-vm "--dirty"                # requires AH_WORKSPACE_DELTA_APPLIED=1
 #   just prepare-dev-vm "--rebuild-from project" # force re-do of Stages 2-3
 prepare-dev-vm *args:
     ./scripts/dev-vm/prepare.sh {{args}}

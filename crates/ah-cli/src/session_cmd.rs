@@ -9,9 +9,10 @@ use std::time::Duration;
 use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
-    ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest, SessionBranchRequest,
-    SessionFileDiffQuery, SessionPromptRequest, SessionRecordingQuery, SessionSeekRequest,
-    SessionSummarizeRequest, SessionTimelineResponse,
+    ListSessionFilesResponse, ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest,
+    SessionBranchRequest, SessionDiffResponse, SessionFileDiffQuery, SessionFileDiffResponse,
+    SessionPromptRequest, SessionRecordingQuery, SessionSeekRequest, SessionSummarizeRequest,
+    SessionTimelineResponse,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -19,12 +20,13 @@ use clap::{Args, Subcommand};
 
 use crate::config::Config;
 use crate::rest_cli::{
-    RestTargetArgs, encode_path_segment_path, print_json, print_json_value, write_stdout,
-    write_stdout_line,
+    RawDocument, RestTarget, RestTargetArgs, encode_path_segment_path, print_json,
+    print_json_value, write_stdout, write_stdout_line,
 };
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
 const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
+const OWNER_REST_BASE_URL_LABEL: &str = "ah.owner_rest_base_url";
 
 #[derive(Subcommand)]
 pub enum SessionCommands {
@@ -435,20 +437,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Files(args) => {
-            let target = args.rest.client_or_start_local_daemon(config).await?;
-            let response = target
-                .rest_client()
-                .list_session_files(
-                    &args.session_id,
-                    Some(&ListSessionFilesQuery {
-                        status: args.status,
-                        path: args.path,
-                        snapshot_id: args.snapshot_id,
-                        page: args.page,
-                        per_page: args.per_page,
-                    }),
-                )
-                .await?;
+            let response = fetch_session_files(config, &args).await?;
             if json {
                 print_json(&response)
             } else {
@@ -459,14 +448,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::File(args) => {
-            let target = args.rest.client_or_start_local_daemon(config).await?;
-            let raw = target
-                .get_raw(&session_file_content_path(
-                    &args.session_id,
-                    &args.path,
-                    args.snapshot_id.as_deref(),
-                ))
-                .await?;
+            let raw = fetch_session_file_content(config, &args).await?;
             if json {
                 print_json(&serde_json::json!({
                     "sessionId": args.session_id,
@@ -481,26 +463,15 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Diff(args) => {
-            let target = args.rest.client_or_start_local_daemon(config).await?;
-            if let Some(path) = args.path {
-                let response = target
-                    .rest_client()
-                    .diff_session_file(
-                        &args.session_id,
-                        &path,
-                        Some(&SessionFileDiffQuery {
-                            snapshot_id: args.snapshot_id,
-                            context: args.context,
-                        }),
-                    )
-                    .await?;
+            if args.path.is_some() {
+                let response = fetch_session_file_diff(config, &args).await?;
                 if json {
                     print_json(&response)
                 } else {
                     write_stdout(response.diff)
                 }
             } else {
-                let response = target.rest_client().diff_session(&args.session_id).await?;
+                let response = fetch_session_diff(config, &args).await?;
                 if json {
                     print_json(&response)
                 } else {
@@ -728,6 +699,209 @@ pub async fn handle_session_command(
                 "local AHR resume is not implemented yet. Use `ah session-file inspect-ahr {}` to inspect the recording before resuming through a native agent workflow.",
                 args.ahr_file.display()
             );
+        }
+    }
+}
+
+fn list_session_files_query(args: &SessionFilesArgs) -> ListSessionFilesQuery {
+    ListSessionFilesQuery {
+        status: args.status.clone(),
+        path: args.path.clone(),
+        snapshot_id: args.snapshot_id.clone(),
+        page: args.page,
+        per_page: args.per_page,
+    }
+}
+
+fn session_file_diff_query(args: &SessionDiffArgs) -> SessionFileDiffQuery {
+    SessionFileDiffQuery {
+        snapshot_id: args.snapshot_id.clone(),
+        context: args.context,
+    }
+}
+
+fn session_owner_rest_base_url(session: &Session) -> Option<&str> {
+    session
+        .task
+        .labels
+        .get(OWNER_REST_BASE_URL_LABEL)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+async fn owner_rest_target_for_session(
+    config: &Config,
+    rest: &RestTargetArgs,
+    current: &RestTarget,
+    session_id: &str,
+) -> Result<Option<RestTarget>> {
+    if rest.has_configured_base_url(config) {
+        return Ok(None);
+    }
+
+    let session = current.rest_client().get_session(session_id).await?;
+    let Some(owner_base_url) = session_owner_rest_base_url(&session) else {
+        return Ok(None);
+    };
+    let owner = rest.client_for_base_url(owner_base_url).with_context(|| {
+        format!(
+            "session {session_id} advertises invalid owning REST endpoint in label {OWNER_REST_BASE_URL_LABEL}"
+        )
+    })?;
+
+    if owner.base_url().as_str() == current.base_url().as_str() {
+        return Ok(None);
+    }
+
+    Ok(Some(owner))
+}
+
+async fn owner_rest_target_after_failure(
+    config: &Config,
+    rest: &RestTargetArgs,
+    current: &RestTarget,
+    session_id: &str,
+    original_error: &anyhow::Error,
+) -> Result<Option<RestTarget>> {
+    match owner_rest_target_for_session(config, rest, current, session_id).await {
+        Ok(target) => Ok(target),
+        Err(owner_error) => Err(anyhow::anyhow!(
+            "{original_error}; also failed to resolve session owner endpoint: {owner_error}"
+        )),
+    }
+}
+
+async fn fetch_session_files(
+    config: &Config,
+    args: &SessionFilesArgs,
+) -> Result<ListSessionFilesResponse> {
+    let target = args.rest.client_or_start_local_daemon(config).await?;
+    let query = list_session_files_query(args);
+    match target.rest_client().list_session_files(&args.session_id, Some(&query)).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            let original_error: anyhow::Error = err.into();
+            let Some(owner) = owner_rest_target_after_failure(
+                config,
+                &args.rest,
+                &target,
+                &args.session_id,
+                &original_error,
+            )
+            .await?
+            else {
+                return Err(original_error);
+            };
+            owner
+                .rest_client()
+                .list_session_files(&args.session_id, Some(&query))
+                .await
+                .with_context(|| {
+                    format!(
+                        "retrying session files through owning REST endpoint {}",
+                        owner.base_url()
+                    )
+                })
+        }
+    }
+}
+
+async fn fetch_session_file_content(
+    config: &Config,
+    args: &SessionFileArgs,
+) -> Result<RawDocument> {
+    let target = args.rest.client_or_start_local_daemon(config).await?;
+    let path = session_file_content_path(&args.session_id, &args.path, args.snapshot_id.as_deref());
+    match target.get_raw(&path).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            let Some(owner) = owner_rest_target_after_failure(
+                config,
+                &args.rest,
+                &target,
+                &args.session_id,
+                &err,
+            )
+            .await?
+            else {
+                return Err(err);
+            };
+            owner.get_raw(&path).await.with_context(|| {
+                format!(
+                    "retrying session file content through owning REST endpoint {}",
+                    owner.base_url()
+                )
+            })
+        }
+    }
+}
+
+async fn fetch_session_diff(
+    config: &Config,
+    args: &SessionDiffArgs,
+) -> Result<SessionDiffResponse> {
+    let target = args.rest.client_or_start_local_daemon(config).await?;
+    match target.rest_client().diff_session(&args.session_id).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            let original_error: anyhow::Error = err.into();
+            let Some(owner) = owner_rest_target_after_failure(
+                config,
+                &args.rest,
+                &target,
+                &args.session_id,
+                &original_error,
+            )
+            .await?
+            else {
+                return Err(original_error);
+            };
+            owner.rest_client().diff_session(&args.session_id).await.with_context(|| {
+                format!(
+                    "retrying session diff through owning REST endpoint {}",
+                    owner.base_url()
+                )
+            })
+        }
+    }
+}
+
+async fn fetch_session_file_diff(
+    config: &Config,
+    args: &SessionDiffArgs,
+) -> Result<SessionFileDiffResponse> {
+    let path = args.path.as_deref().context("session diff path is required")?;
+    let target = args.rest.client_or_start_local_daemon(config).await?;
+    let query = session_file_diff_query(args);
+    match target
+        .rest_client()
+        .diff_session_file(&args.session_id, path, Some(&query))
+        .await
+    {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            let original_error: anyhow::Error = err.into();
+            let Some(owner) = owner_rest_target_after_failure(
+                config,
+                &args.rest,
+                &target,
+                &args.session_id,
+                &original_error,
+            )
+            .await?
+            else {
+                return Err(original_error);
+            };
+            owner
+                .rest_client()
+                .diff_session_file(&args.session_id, path, Some(&query))
+                .await
+                .with_context(|| {
+                    format!(
+                        "retrying session file diff through owning REST endpoint {}",
+                        owner.base_url()
+                    )
+                })
         }
     }
 }
@@ -1176,6 +1350,27 @@ mod tests {
             rendered.contains("2023-11-14"),
             "started_at should render as rfc3339: {rendered}"
         );
+    }
+
+    #[test]
+    fn session_owner_rest_base_url_reads_structured_task_label() {
+        let mut session = sample_session();
+        assert_eq!(session_owner_rest_base_url(&session), None);
+
+        session.task.labels.insert(
+            OWNER_REST_BASE_URL_LABEL.to_string(),
+            "http://127.0.0.1:3001".to_string(),
+        );
+        assert_eq!(
+            session_owner_rest_base_url(&session),
+            Some("http://127.0.0.1:3001")
+        );
+
+        session
+            .task
+            .labels
+            .insert(OWNER_REST_BASE_URL_LABEL.to_string(), "   ".to_string());
+        assert_eq!(session_owner_rest_base_url(&session), None);
     }
 
     #[test]

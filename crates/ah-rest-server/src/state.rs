@@ -1560,7 +1560,7 @@ impl HostedPlatformStore {
         let challenge_id = uuid::Uuid::new_v4().to_string();
         let challenge = ah_auth::generate_challenge();
         let mut guard = self.inner.lock().await;
-        if !guard.webauthn_credentials.get(user_id).is_some_and(|c| !c.is_empty()) {
+        if guard.webauthn_credentials.get(user_id).is_none_or(|c| c.is_empty()) {
             return Err("user has no registered passkey".to_string());
         }
         guard.webauthn_challenges.insert(

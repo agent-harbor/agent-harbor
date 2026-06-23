@@ -258,8 +258,18 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
         .and_then(|p| serde_json::from_str(p).ok())
         .unwrap_or(serde_json::Value::Null);
     let s = |k: &str| payload.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let string_array = |k: &str| {
+        payload
+            .get(k)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
     match cmd.verb.as_str() {
         "execute_agent" => Some(PullRpcRequest::ExecuteAgent {
+            session_id: s("session_id"),
             agent: s("agent").unwrap_or_default(),
             prompt: s("prompt"),
             cwd: s("cwd"),
@@ -269,6 +279,9 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
             fs_snapshots: s("fs_snapshots"),
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: string_array("output_files"),
         }),
         "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {
             session_id: s("session_id").unwrap_or_default(),

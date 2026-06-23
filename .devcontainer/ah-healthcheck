@@ -64,11 +64,17 @@ done
 checks_json=""
 overall_passed=1
 saw_misconfig=0
+devshell_ok=0
 
 run_nix_develop() {
   local timeout_secs="${AH_HEALTHCHECK_NIX_TIMEOUT_SECS:-300}"
-  timeout "$timeout_secs" nix develop . --accept-flake-config --command "$@" \
-    || timeout "$timeout_secs" nix develop path:. --accept-flake-config --command "$@"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$timeout_secs" nix develop . --accept-flake-config --command "$@" ||
+      timeout "$timeout_secs" nix develop path:. --accept-flake-config --command "$@"
+  else
+    nix develop . --accept-flake-config --command "$@" ||
+      nix develop path:. --accept-flake-config --command "$@"
+  fi
 }
 
 emit_check() {
@@ -81,7 +87,7 @@ emit_check() {
   if [[ "$ok" != "true" && "$optional" != "true" ]]; then
     overall_passed=0
   fi
-  if (( JSON == 1 )); then
+  if ((JSON == 1)); then
     if [[ -n "$checks_json" ]]; then
       checks_json+=","
     fi
@@ -119,6 +125,7 @@ fi
 # a host-only gitdir that is not present in the container namespace.
 if command -v nix >/dev/null 2>&1 && [[ -f flake.nix ]]; then
   if run_nix_develop true >/dev/null 2>&1; then
+    devshell_ok=1
     emit_check "devshell" "true" "default shell available"
   else
     emit_check "devshell" "false" "nix develop failed for . and path:. (run nix develop . -v for diagnostics)"
@@ -136,12 +143,11 @@ if command -v just >/dev/null 2>&1; then
   emit_check "task-runner" "true" "$(just --version)"
 elif command -v make >/dev/null 2>&1; then
   emit_check "task-runner" "true" "$(make --version | head -1)"
-elif command -v nix >/dev/null 2>&1 && [[ -f flake.nix ]] \
-  && runner_details="$(run_nix_develop sh -lc 'command -v just >/dev/null 2>&1 && just --version || { command -v make >/dev/null 2>&1 && make --version | head -1; }' 2>/dev/null)" \
-  && [[ -n "$runner_details" ]]; then
-  emit_check "task-runner" "true" "$runner_details"
+elif ((devshell_ok == 1)) && run_nix_develop sh -lc 'command -v just >/dev/null 2>&1 || command -v make >/dev/null 2>&1' >/dev/null 2>&1; then
+  runner="$(run_nix_develop sh -lc 'if command -v just >/dev/null 2>&1; then just --version; else make --version | head -1; fi' 2>/dev/null | head -1)"
+  emit_check "task-runner" "true" "${runner:-task runner available in devshell}"
 else
-  emit_check "task-runner" "false" "neither just nor make on PATH"
+  emit_check "task-runner" "false" "neither just nor make on PATH or in devshell"
 fi
 
 # 4. git
@@ -157,7 +163,7 @@ threshold_gb="${AH_HEALTHCHECK_MIN_FREE_GB:-5}"
 free_kb="$(df -Pk . 2>/dev/null | tail -n 1 | tr -s ' ' | cut -d ' ' -f 4)"
 if [[ -n "$free_kb" ]]; then
   free_gb=$((free_kb / 1024 / 1024))
-  if (( free_gb >= threshold_gb )); then
+  if ((free_gb >= threshold_gb)); then
     emit_check "disk" "true" "${free_gb} GB free (threshold ${threshold_gb} GB)"
   else
     emit_check "disk" "false" "${free_gb} GB free (below ${threshold_gb} GB threshold)"
@@ -176,15 +182,15 @@ else
   emit_check "ah" "false" "ah not on PATH (optional; SC10 path expects it)" "true"
 fi
 
-if (( JSON == 1 )); then
+if ((JSON == 1)); then
   passed=$([ $overall_passed -eq 1 ] && echo true || echo false)
   printf '{"passed":%s,"checks":[%s]}\n' "$passed" "$checks_json"
 fi
 
-if (( saw_misconfig == 1 )); then
+if ((saw_misconfig == 1)); then
   exit 2
 fi
-if (( overall_passed != 1 )); then
+if ((overall_passed != 1)); then
   exit 1
 fi
 exit 0

@@ -32,6 +32,7 @@ The invocation context will state whether this is a changed-code review with a d
    - The supervisor merges per-reviewer commits from each reviewer's branch into a single coordinator branch; a `fixes_applied` entry that is not present as a real commit on your branch will be rejected and you will be nudged to commit before re-writing the report.
 5. **REPORT**:
    - You MUST write your final report to the file specified in the prompt variable `${output_file}`.
+   - Before writing the report, create the parent directory for `${output_file}` if it does not already exist.
    - The report MUST be valid JSON conforming to the schema below.
    - Write the report ONLY after the fix-commit from step 4 exists in your workspace's `git log`.
 

@@ -127,8 +127,12 @@ pub enum VmCommands {
     /// Print recipe provenance, cache key, and base lineage (SC4).
     Inspect(recipe::VmInspectArgs),
 
-    /// Materialize a Layer-4 per-commit / dirty-state starting-point
-    /// image on top of a Layer-3 project image (SC11).
+    /// Materialize a per-commit starting point from a project VM or
+    /// devcontainer recipe.
+    ///
+    /// Clean mode checks out the requested ref inside the target
+    /// environment. Dirty mode requires an ah-workspace-delta payload to
+    /// be applied inside that environment before materialization.
     StartingPoint(recipe::VmStartingPointArgs),
 }
 
@@ -1174,5 +1178,29 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         assert_eq!(parsed["count"], 1);
         assert_eq!(parsed["snapshots"][0], "v1");
+    }
+
+    #[test]
+    fn vm_starting_point_help_describes_delta_dirty_mode() {
+        use clap::CommandFactory;
+
+        let mut command = crate::Cli::command();
+        let vm = command.find_subcommand_mut("vm").expect("vm subcommand");
+        let starting_point =
+            vm.find_subcommand_mut("starting-point").expect("starting-point subcommand");
+        let help = starting_point.render_long_help().to_string();
+
+        assert!(
+            help.contains("Materialize a per-commit starting point"),
+            "vm help should describe recipe starting points without stale Layer-4 image terminology: {help}"
+        );
+        assert!(
+            help.contains("ah-workspace-delta"),
+            "vm help should mention cross-environment dirty-state delta materialization: {help}"
+        );
+        assert!(
+            !help.contains("dirty-state starting-point image"),
+            "vm help must not describe dirty mode as host-side image copying: {help}"
+        );
     }
 }

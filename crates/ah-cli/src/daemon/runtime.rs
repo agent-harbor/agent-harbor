@@ -1278,6 +1278,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
+        fleet: None,
         acp_sock: acp_sock_path.clone(),
         task_manager_sock: task_manager_sock_path.clone(),
     };

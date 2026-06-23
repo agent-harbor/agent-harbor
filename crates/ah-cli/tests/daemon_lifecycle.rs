@@ -290,6 +290,7 @@ async fn live_pid_file_is_rejected() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        fleet: None,
         acp_sock: None,
         task_manager_sock: None,
     };
@@ -328,6 +329,7 @@ async fn stale_pid_file_is_replaced() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        fleet: None,
         acp_sock: None,
         task_manager_sock: None,
     };

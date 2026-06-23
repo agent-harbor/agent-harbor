@@ -377,7 +377,10 @@ mod tests {
         // Same node re-claims its own still-live lease (the failover-reconnect
         // shape) → wins, epoch advances.
         let reaffirm = store.claim("c", "exec-1", "g1", 300).await.unwrap();
-        assert!(reaffirm.claimed, "owner must be able to re-claim its own live lease");
+        assert!(
+            reaffirm.claimed,
+            "owner must be able to re-claim its own live lease"
+        );
         assert_eq!(reaffirm.epoch, 2);
         assert_eq!(reaffirm.owner_node.as_deref(), Some("g1"));
 

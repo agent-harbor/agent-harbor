@@ -220,9 +220,7 @@ impl CloudOrchestrator for MockCloud {
         // collides on the lease tag.
         if let Some(lease_id) = tags.get(LEASE_ID_KEY) {
             let rs = self.resources.lock().unwrap();
-            if let Some(existing) =
-                rs.iter().find(|r| r.tags.get(LEASE_ID_KEY) == Some(lease_id))
-            {
+            if let Some(existing) = rs.iter().find(|r| r.tags.get(LEASE_ID_KEY) == Some(lease_id)) {
                 return Ok(existing.vm_id.clone());
             }
         }

@@ -91,7 +91,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
@@ -202,6 +202,28 @@ pub struct PassthroughRecorderConfig {
     /// See specs/Public/Command-Execution-Tracing.md for the shim's
     /// contract.
     pub trace_shim_path: Option<PathBuf>,
+}
+
+/// Sendable handle used to stop a running [`PassthroughRecorder`].
+///
+/// The recorder itself is intentionally `!Send`, but VM/executor callers run it
+/// on a dedicated OS thread and still need to cancel it when the controlling RPC
+/// stream disappears. This handle carries only thread-safe primitives so the
+/// owner of the outer task can request shutdown without touching recorder state
+/// directly.
+#[derive(Clone, Debug)]
+pub struct PassthroughRecorderShutdown {
+    running: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl PassthroughRecorderShutdown {
+    /// Request graceful shutdown and wake the recorder event loop if it is idle.
+    pub fn shutdown(&self) {
+        info!("Shutdown requested");
+        self.running.store(false, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
 }
 
 impl Default for PassthroughRecorderConfig {
@@ -891,6 +913,7 @@ pub struct PassthroughRecorder {
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
     running: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
 }
 
 impl PassthroughRecorder {
@@ -984,6 +1007,7 @@ impl PassthroughRecorder {
         });
 
         let running = Arc::new(AtomicBool::new(true));
+        let shutdown_notify = Arc::new(Notify::new());
 
         Ok(Self {
             config,
@@ -992,7 +1016,17 @@ impl PassthroughRecorder {
             inject_rx,
             resize_rx,
             running,
+            shutdown_notify,
         })
+    }
+
+    /// Return a sendable handle that can stop this recorder from another task
+    /// or thread.
+    pub fn shutdown_handle(&self) -> PassthroughRecorderShutdown {
+        PassthroughRecorderShutdown {
+            running: self.running.clone(),
+            notify: self.shutdown_notify.clone(),
+        }
     }
 
     /// Spawn the child under a PTY using portable-pty (Unix and Linux path).
@@ -1221,6 +1255,7 @@ impl PassthroughRecorder {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
 
         let running = Arc::new(AtomicBool::new(true));
+        let shutdown_notify = Arc::new(Notify::new());
 
         Ok(Self {
             config,
@@ -1229,6 +1264,7 @@ impl PassthroughRecorder {
             inject_rx,
             resize_rx,
             running,
+            shutdown_notify,
         })
     }
 
@@ -1294,6 +1330,14 @@ impl PassthroughRecorder {
             }
 
             tokio::select! {
+                _ = self.shutdown_notify.notified() => {
+                    info!("Received shutdown notification, terminating");
+                    if let Err(e) = session.kill_child() {
+                        error!("Failed to kill child process: {}", e);
+                    }
+                    break;
+                }
+
                 // Handle injected input from followers
                 injected = self.inject_rx.recv() => {
                     if let Some(bytes) = injected {
@@ -1405,6 +1449,11 @@ impl PassthroughRecorder {
             }
 
             tokio::select! {
+                _ = self.shutdown_notify.notified() => {
+                    info!("Received shutdown notification, terminating external PTY relay");
+                    break;
+                }
+
                 // Handle injected input from followers
                 injected = self.inject_rx.recv() => {
                     if let Some(bytes) = injected {
@@ -1483,14 +1532,28 @@ impl PassthroughRecorder {
 
     /// Request graceful shutdown of the recorder
     pub fn shutdown(&self) {
-        info!("Shutdown requested");
-        self.running.store(false, Ordering::SeqCst);
+        self.shutdown_handle().shutdown();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let dir = PathBuf::from("target/test-logs/ah-recorder");
+        std::fs::create_dir_all(&dir).expect("create ah-recorder test log directory");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after Unix epoch")
+            .as_nanos();
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        let mut file = std::fs::File::create(&path).expect("create ah-recorder test log");
+        writeln!(file, "test_name={test_name}").expect("write test log header");
+        writeln!(file, "pid={}", std::process::id()).expect("write test log pid");
+        path
+    }
 
     struct TestLog {
         path: PathBuf,
@@ -1575,6 +1638,55 @@ mod tests {
     // crates/ah-cli/tests/passthrough_recorder_multi_follower.rs
     // These tests validate multi-follower support, backlog delivery,
     // and late-joiner scenarios in a real environment.
+
+    /// A recorder running on another task must be stoppable even when the child
+    /// is idle and the PTY event stream has no data to wake the select loop.
+    #[tokio::test]
+    async fn shutdown_handle_terminates_idle_spawned_command() {
+        let log_path = create_test_log("shutdown-handle-terminates-idle-spawned-command");
+        let config = PassthroughRecorderConfig {
+            command: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+
+        let local = tokio::task::LocalSet::new();
+        let elapsed = local
+            .run_until(async move {
+                let mut recorder = PassthroughRecorder::start(config)
+                    .await
+                    .expect("long-running child should start under recorder");
+                let shutdown = recorder.shutdown_handle();
+                let started = std::time::Instant::now();
+                let recorder_task = tokio::task::spawn_local(async move { recorder.run().await });
+
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                shutdown.shutdown();
+
+                let result = tokio::time::timeout(Duration::from_secs(8), recorder_task)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "recorder did not stop after shutdown request; diagnostic log: {}",
+                            log_path.display()
+                        )
+                    })
+                    .expect("recorder task should not panic")
+                    .expect("recorder should finalize after shutdown");
+                assert_eq!(
+                    result.exit_status.code, None,
+                    "shutdown should end the recording without waiting for natural process exit"
+                );
+                started.elapsed()
+            })
+            .await;
+
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "recorder shutdown should beat the child command's natural 30s exit; elapsed={elapsed:?}"
+        );
+    }
 
     /// Verifies RecordingStats tracks output bytes and line counts correctly.
     #[test]
@@ -2092,6 +2204,7 @@ mod tests {
             inject_rx,
             resize_rx,
             running,
+            shutdown_notify: Arc::new(Notify::new()),
         };
 
         // Use LocalSet since PassthroughRecorder is not Send

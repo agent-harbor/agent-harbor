@@ -65,6 +65,8 @@ pub struct EnrollmentStatus {
     pub state: EnrollmentStatusState,
     pub spawned_secs: u64,
     pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

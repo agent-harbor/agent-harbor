@@ -269,13 +269,7 @@ async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
                 println_line("(no enrollments registered)");
             } else {
                 for st in enrollments {
-                    println_line(&format!(
-                        "{name:<24}  {state:?}  default={default}  {url}",
-                        name = st.name,
-                        state = st.state,
-                        default = st.is_default,
-                        url = st.remote_server,
-                    ));
+                    println_line(&format_enrollment_list_line(&st));
                 }
             }
             Ok(())
@@ -314,10 +308,7 @@ async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<
                 None => enrollments,
             };
             for st in &filtered {
-                println_line(&format!(
-                    "{}: state={:?} remote-server={} default={} spawned-secs={}",
-                    st.name, st.state, st.remote_server, st.is_default, st.spawned_secs
-                ));
+                println_line(&format_enrollment_status_line(st));
             }
             if filtered.is_empty() {
                 if let Some(name) = args.name {
@@ -496,6 +487,33 @@ fn derive_name(args: &InstallArgs) -> Result<String> {
     Ok(host.to_string())
 }
 
+fn format_enrollment_list_line(st: &control_protocol::EnrollmentStatus) -> String {
+    let mut line = format!(
+        "{name:<24}  {state:?}  default={default}  {url}",
+        name = st.name,
+        state = st.state,
+        default = st.is_default,
+        url = st.remote_server,
+    );
+    if let Some(err) = st.last_error.as_deref().filter(|err| !err.is_empty()) {
+        line.push_str("  last-error=");
+        line.push_str(err);
+    }
+    line
+}
+
+fn format_enrollment_status_line(st: &control_protocol::EnrollmentStatus) -> String {
+    let mut line = format!(
+        "{}: state={:?} remote-server={} default={} spawned-secs={}",
+        st.name, st.state, st.remote_server, st.is_default, st.spawned_secs
+    );
+    if let Some(err) = st.last_error.as_deref().filter(|err| !err.is_empty()) {
+        line.push_str(" last-error=");
+        line.push_str(err);
+    }
+    line
+}
+
 /// User-facing line of output. Avoids `println!` directly so we can
 /// keep the CLI's overall stdout discipline (see `messages` module
 /// pattern in other subcommands).
@@ -503,5 +521,37 @@ fn println_line(line: &str) {
     #[allow(clippy::disallowed_methods)]
     {
         println!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::control_protocol::{EnrollmentStatus, EnrollmentStatusState};
+    use super::{format_enrollment_list_line, format_enrollment_status_line};
+
+    #[test]
+    fn enrollment_status_output_includes_last_error() {
+        let status = EnrollmentStatus {
+            name: "127.0.0.1".to_string(),
+            remote_server: "http://127.0.0.1:3001".to_string(),
+            state: EnrollmentStatusState::Active,
+            spawned_secs: 42,
+            is_default: true,
+            last_error: Some(
+                "LR4: redeem bootstrap JWT: enrollment response missing cert_pem".to_string(),
+            ),
+        };
+
+        let list_line = format_enrollment_list_line(&status);
+        assert!(
+            list_line.contains("last-error=LR4: redeem bootstrap JWT"),
+            "list output should expose the daemon's last error, got: {list_line}"
+        );
+
+        let status_line = format_enrollment_status_line(&status);
+        assert!(
+            status_line.contains("enrollment response missing cert_pem"),
+            "status output should expose the full failure context, got: {status_line}"
+        );
     }
 }

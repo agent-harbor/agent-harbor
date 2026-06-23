@@ -25,7 +25,7 @@
 //! 3. Call `InVmLocalServices::execute_agent` directly, pointed at the
 //!    in-process REST URL.
 //! 4. Verify the AHR file landed in the host's recordings dir and that
-//!    `recordings_index.acknowledged_seq` advanced past zero.
+//!    `recordings_index` advanced and finalized at the acknowledged sequence.
 //!
 //! This is the most faithful end-to-end coverage we can give the SC8
 //! seam without spinning up a real VM. The shape of the test mirrors
@@ -142,16 +142,20 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
     // SC8 path goes through PassthroughRecorder, writes a local AHR
     // file, and replays its records to `base_url` via AhrUploader.
     let req = ExecuteAgentRequest {
+        session_id: Some(session_id),
         agent: "echo",
         prompt: Some("sc8-hello"),
         cwd: None,
         model: None,
         non_interactive: true,
         fs_snapshots: None,
+        credential_files: &[],
+        credential_env: &[],
+        output_files: &[],
     };
 
-    // The in-VM service derives its session id from vm_id
-    // (`vm-session-sc8-test`), which matches what we pre-registered.
+    // The host-assigned session id must be used for the upload so the
+    // pre-registered host session receives the AHR frames.
     let result = svc.execute_agent(req).await.expect("execute_agent ok");
     writeln!(log, "execute_agent_result={result:?}").expect("write SC8 test log");
     assert_eq!(
@@ -162,22 +166,32 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
 
     // ---- Verify the AHR upload landed. ----
     // The host's RecordingsIndexStore tracks the highest acknowledged
-    // sequence for the session id. If the upload worked, this is > 0
-    // for AgentEvent records, OR the events.ahr file simply exists on
-    // disk for PTY-only recordings (echo emits no AgentEvent payloads,
-    // just RecData bytes).
+    // uploader frame sequence for the session id. PTY-only recordings
+    // emit RecData bytes rather than AgentEvent indices, so this must
+    // advance from the upload frame sequence rather than from the record
+    // payload.
     let store = RecordingsIndexStore::new(db.pool());
-    let mut row_seen = false;
+    let mut row = None;
     for _ in 0..50 {
-        if let Ok(Some(_row)) = store.get(session_id).await {
-            row_seen = true;
+        if let Ok(Some(current)) = store.get(session_id).await {
+            row = Some(current);
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let row = row.expect("host's recordings_index row should exist after SC8 upload");
     assert!(
-        row_seen,
-        "host's recordings_index row should exist after SC8 upload"
+        row.acknowledged_seq > 0,
+        "SC8 upload must advance acknowledged_seq for PTY/data records; row={row:?}"
+    );
+    assert!(
+        row.finalized,
+        "SC8 upload should finalize the recording row; row={row:?}"
+    );
+    assert_eq!(
+        row.final_event_seq,
+        Some(row.acknowledged_seq),
+        "finalized event sequence should match the server-acknowledged sequence"
     );
 
     // Verify the events.ahr file landed on the host side as well. The
