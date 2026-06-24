@@ -3701,13 +3701,23 @@ pub async fn delete_session(
 ) -> ServerResult<()> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    // Stop the task if it's running
+    // Stop the task if it's running. A stop failure that is_db_unavailable
+    // classifies as a Postgres outage falls back to the emergency safety path
+    // (Durable-Execution-State-and-HA M8b §4); other stop failures are
+    // best-effort here and do not block the delete.
     if let Some(controller) = state.task_controller.as_ref() {
-        let _ = controller.stop_task(&session_id).await;
+        if let Err(e) = controller.stop_task(&session_id).await {
+            if is_db_unavailable(&e) {
+                maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+            }
+        }
     }
 
-    // Delete from database
-    state.session_store.delete_session(&session_id).await?;
+    // Delete from database. The session-store write IS the OLTP control write;
+    // an outage here is exactly the §4 case the safety path covers.
+    if let Err(e) = state.session_store.delete_session(&session_id).await {
+        maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+    }
     Ok(())
 }
 
@@ -3719,10 +3729,13 @@ pub async fn stop_session(
 ) -> ServerResult<()> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     if let Some(controller) = state.task_controller.as_ref() {
-        controller
-            .stop_task(&session_id)
-            .await
-            .map_err(|e| ServerError::Internal(format!("failed to stop session: {e}")))?;
+        if let Err(e) = controller.stop_task(&session_id).await {
+            // Durable-Execution-State-and-HA M8b (§4): if the normal stop failed
+            // because Postgres is unavailable, fall back to the OLTP-independent
+            // emergency safety path so stop/terminate stays available during the
+            // outage. Otherwise surface the original error unchanged.
+            maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
+        }
     } else if !matches!(
         internal_session.session.status,
         SessionStatus::Completed
@@ -3732,9 +3745,109 @@ pub async fn stop_session(
     ) {
         internal_session.session.status = SessionStatus::Stopped;
         internal_session.session.ended_at = Some(chrono::Utc::now());
-        state.session_store.update_session(&session_id, &internal_session).await?;
+        if let Err(e) = state.session_store.update_session(&session_id, &internal_session).await {
+            // The session-store write IS the OLTP control write; an outage here
+            // is exactly the §4 case the safety path covers.
+            maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
+        }
     }
     Ok(())
+}
+
+/// Map an [`anyhow::Error`] to `true` when it (or a source in its chain) is a
+/// Postgres/SQLite connectivity failure — i.e. the primary is unavailable, not
+/// a logical/constraint error. Used to decide whether a failed OLTP control
+/// write should fall back to the emergency safety path (§4). Fails CLOSED:
+/// anything that is not a clear connectivity failure does NOT trigger the
+/// fallback (so genuine logical errors surface as themselves).
+fn is_db_unavailable(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(sqlx_err) = cause.downcast_ref::<sqlx::Error>() {
+            match sqlx_err {
+                // Pool / transport-level failures: the primary is unreachable or
+                // saturated to the point of timing out acquiring a connection.
+                // A CLOSED pool (the production signal that the OLTP layer has
+                // been torn down during an outage) is exactly this case.
+                sqlx::Error::PoolTimedOut
+                | sqlx::Error::PoolClosed
+                | sqlx::Error::Io(_)
+                | sqlx::Error::Tls(_)
+                | sqlx::Error::WorkerCrashed => return true,
+                // A connection-level database error (server shutting down /
+                // connection lost) — distinguished from a constraint violation,
+                // which carries a SQLSTATE that is not connectivity-related.
+                sqlx::Error::Database(dberr) => {
+                    if let Some(code) = dberr.code() {
+                        // Postgres class 08 = connection exception; 57P0x =
+                        // admin/operator shutdown / cannot connect now.
+                        if code.starts_with("08") || code.starts_with("57P") {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Shared §4 fallback for the stop/terminate handlers: when `err` indicates the
+/// primary is unavailable AND a safety registration exists for `session_id`,
+/// route the stop through the emergency safety path (the controller verifies the
+/// pre-minted capability, fences the sealed descriptor, conditionally creates
+/// the durable record, then runs the idempotent provider op). Returns `Ok(())`
+/// when the safety path accepted the action; otherwise propagates the original
+/// error so callers fail exactly as before when the fallback does not apply.
+async fn maybe_safety_fallback_stop(
+    state: &AppState,
+    session_id: &str,
+    err: &anyhow::Error,
+    op: &str,
+) -> ServerResult<()> {
+    let Some(safety) = state.safety_controller.as_ref() else {
+        return Err(ServerError::Internal(format!("failed to {op}: {err}")));
+    };
+    if !is_db_unavailable(err) || !safety.has_registration(session_id) {
+        return Err(ServerError::Internal(format!("failed to {op}: {err}")));
+    }
+
+    // The action_id is the stable provider idempotency key: derive it
+    // deterministically from the session + verb so a retried stop during the
+    // outage is a provider no-op (the conditional create short-circuits).
+    let action_id = format!("safety-{session_id}-terminate");
+    warn!(
+        %session_id,
+        %op,
+        "M8b: normal OLTP stop write failed under a Postgres outage; routing \
+         stop/terminate through the independent safety-action store"
+    );
+    match safety
+        .request_session_stop(
+            session_id,
+            crate::safety_fallback::SafetyStopKind::Terminate,
+            &action_id,
+        )
+        .await
+    {
+        Ok(accepted) => {
+            warn!(
+                %session_id,
+                action_id = %accepted.action_id,
+                newly_created = accepted.newly_created,
+                "M8b: emergency stop/terminate accepted via the safety path during the DB outage"
+            );
+            Ok(())
+        }
+        Err(crate::safety_fallback::SafetyStopError::NotRegistered(_)) => {
+            // Race: registration vanished between the check and the call — surface
+            // the original DB error.
+            Err(ServerError::Internal(format!("failed to {op}: {err}")))
+        }
+        Err(safety_err) => Err(ServerError::Internal(format!(
+            "failed to {op} via safety path: {safety_err}"
+        ))),
+    }
 }
 
 /// Pause a session
