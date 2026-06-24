@@ -23,6 +23,16 @@ type TaskFeedProps = {
   initialDrafts?: DraftTask[];
 };
 
+function initialSessionsKey(data: SessionsResponse | undefined): string | undefined {
+  if (!data) return undefined;
+  return [
+    data.total,
+    ...(data.items ?? []).map(
+      session => `${session.id}:${session.status}:${session.createdAt ?? ''}`,
+    ),
+  ].join('|');
+}
+
 export const TaskFeed = (props: TaskFeedProps) => {
   const navigate = useNavigate();
   const {
@@ -43,18 +53,21 @@ export const TaskFeed = (props: TaskFeedProps) => {
     setSelectedSessionId,
   } = useSession();
 
+  let appliedInitialSessionsKey: string | undefined;
+  const applyInitialSessions = (sessions: SessionsResponse | undefined) => {
+    const nextKey = initialSessionsKey(sessions);
+    if (!sessions || nextKey === appliedInitialSessionsKey) return;
+    appliedInitialSessionsKey = nextKey;
+    setInitialSessions(sessions);
+  };
+
   // Initialize sessions immediately so they're available during SSR rendering.
   // This must be outside onMount because onMount only runs on the client.
-  if (props.initialSessions) {
-    setInitialSessions(props.initialSessions);
-  }
+  applyInitialSessions(props.initialSessions);
 
   // Track prop changes to handle async data arrival during hydration
   createEffect(() => {
-    const sessions = props.initialSessions;
-    if (sessions && sessions.items.length > 0) {
-      setInitialSessions(sessions);
-    }
+    applyInitialSessions(props.initialSessions);
   });
 
   // ARIA live region announcement text for screen readers

@@ -299,6 +299,37 @@ describe('M6: SSR Content Validation', () => {
       expect(sessionData.items[1].prompt).toBe('Add dark mode toggle');
     });
 
+    it('test_ssr_session_initialization_is_stable - Does not reapply equivalent initial sessions', () => {
+      const sessions = [
+        createSession({
+          id: 'session-1',
+          prompt: 'Implement user authentication',
+          status: 'running',
+        }),
+      ];
+
+      setupMocks({ sessions });
+      const [initialSessions, setInitialSessionsProp] = createSignal(
+        createSessionsResponse(sessions),
+      );
+
+      render(() => <TaskFeed initialSessions={initialSessions()} initialDrafts={[]} />);
+
+      expect(mockUseSession.setInitialSessions).toHaveBeenCalledTimes(1);
+
+      setInitialSessionsProp(createSessionsResponse(sessions));
+
+      expect(mockUseSession.setInitialSessions).toHaveBeenCalledTimes(1);
+
+      const updatedSession: Session = {
+        ...sessions[0]!,
+        status: 'completed',
+      };
+      setInitialSessionsProp(createSessionsResponse([updatedSession]));
+
+      expect(mockUseSession.setInitialSessions).toHaveBeenCalledTimes(2);
+    });
+
     it('test_ssr_repo_filter_options_render - Uses initial_sessions for SSR repo filter options', () => {
       const sessions = [
         createSession({
