@@ -10732,6 +10732,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "llm-api-proxy"
 version = "0.4.0"
 dependencies = [
+ "ah-config-types",
  "ah-core",
  "ah-credentials",
  "ah-domain-types",
@@ -10749,6 +10750,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "futures",
+ "glob",
  "h2 0.4.14",
  "http 1.4.2",
  "hyper 1.10.1",
@@ -10760,6 +10762,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "shellexpand",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

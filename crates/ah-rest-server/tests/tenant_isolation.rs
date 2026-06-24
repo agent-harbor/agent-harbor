@@ -399,6 +399,7 @@ fn sample_task_request(tenant_id: &str, prompt: &str) -> CreateTaskRequest {
         workspace_path: None,
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

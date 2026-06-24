@@ -195,6 +195,7 @@ async fn create_task(
         // mock-agent binary through an unrelated AgentFS cow-overlay workspace.
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![agent_choice],
         llm_provider: None,
         statistics: None,
@@ -395,6 +396,7 @@ async fn create_task_with_parent(
         workspace_path: Some(workspace_path.to_string_lossy().to_string()),
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![agent_choice],
         llm_provider: None,
         statistics: None,
@@ -1022,6 +1024,7 @@ async fn create_agent_harbor_task(
         workspace_path: Some(workspace_path.to_string_lossy().to_string()),
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Acp,

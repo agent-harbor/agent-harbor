@@ -16,6 +16,7 @@ pub mod openai_responses_types;
 pub mod proxy;
 pub mod routing;
 pub mod scenario;
+pub mod secret_shielding;
 pub mod subscription_mode;
 pub(crate) mod tool_calling;
 pub mod translation_common;

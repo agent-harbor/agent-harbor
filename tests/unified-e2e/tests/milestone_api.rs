@@ -145,6 +145,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         workspace_path: Some(workspace_path.to_string_lossy().to_string()),
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Acp,

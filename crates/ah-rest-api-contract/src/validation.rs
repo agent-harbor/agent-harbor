@@ -153,6 +153,7 @@ mod tests {
             workspace_path: None,
             working_copy_mode: None,
             sandbox: None,
+            secret_shielding: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -205,6 +206,7 @@ mod tests {
             workspace_path: None,
             working_copy_mode: None,
             sandbox: None,
+            secret_shielding: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -306,6 +308,7 @@ mod tests {
             workspace_path: None,
             working_copy_mode: None,
             sandbox: None,
+            secret_shielding: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -596,6 +599,7 @@ mod tests {
             workspace_path: None,
             working_copy_mode: None,
             sandbox: None,
+            secret_shielding: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -678,6 +682,7 @@ mod tests {
             role: None,
             workspace_path: Some("/tmp/test".to_string()),
             sandbox: None,
+            secret_shielding: None,
             agent: None,
             output: None,
             task_executor: Some(TaskExecutorRequest::native()),
@@ -754,5 +759,76 @@ mod tests {
             NodejsInterpreterConfig::from_str("/usr/bin/node").unwrap(),
             path
         );
+    }
+
+    /// Verifies that a session-creation request accepts and validates the
+    /// `secretShielding { mode, secrets[], patterns }` block, that the block
+    /// round-trips with kebab-case field names, and that the secret values it
+    /// carries are never echoed back in the session-creation response.
+    #[test]
+    fn test_rest_secret_shielding_request_field() {
+        use crate::types::{CreateSessionResponse, SecretShieldMode};
+
+        // A session-creation request carrying the secretShielding block exactly
+        // as documented in REST-Service/API.md.
+        let json = serde_json::json!({
+            "prompt": "do the thing",
+            "secretShielding": {
+                "mode": "strict",
+                "patterns": true,
+                "secrets": [
+                    {
+                        "from-files": [".env", "**/*.pem"],
+                        "from-env": ["DATABASE_URL"],
+                        "values": ["super-secret-literal-value"],
+                        "min-length": 8
+                    }
+                ]
+            }
+        });
+
+        let request: CreateSessionRequest = serde_json::from_value(json).unwrap();
+        let shielding = request.secret_shielding.as_ref().expect("secretShielding block parsed");
+        assert_eq!(shielding.effective_mode(), SecretShieldMode::Strict);
+        assert!(shielding.effective_patterns());
+        assert_eq!(shielding.secrets.len(), 1);
+        assert_eq!(
+            shielding.secrets[0].from_files,
+            vec![".env".to_string(), "**/*.pem".to_string()]
+        );
+        assert_eq!(
+            shielding.secrets[0].from_env,
+            vec!["DATABASE_URL".to_string()]
+        );
+        assert_eq!(shielding.secrets[0].min_length, Some(8));
+
+        // The request validates successfully with the shielding block present.
+        assert!(request.validate().is_ok());
+
+        // The block round-trips through JSON using kebab-case keys (the request
+        // field itself uses the camelCase wire name `secretShielding`).
+        let reserialized = serde_json::to_value(&request).unwrap();
+        assert!(reserialized.get("secretShielding").is_some());
+        let block = &reserialized["secretShielding"];
+        assert!(block["secrets"][0].get("from-files").is_some());
+        assert!(block["secrets"][0].get("min-length").is_some());
+
+        // The session-creation response carries no field that could echo a
+        // resolved secret value back to the caller: values are resolved on the
+        // executor only.
+        let response = CreateSessionResponse {
+            session_id: "sess-1".to_string(),
+            task_id: None,
+            status: SessionStatus::Provisioning,
+            links: SessionLinks {
+                self_link: "/api/v1/sessions/sess-1".to_string(),
+                events: "/api/v1/sessions/sess-1/events".to_string(),
+                logs: "/api/v1/sessions/sess-1/logs".to_string(),
+            },
+        };
+        let response_json = serde_json::to_string(&response).unwrap();
+        assert!(!response_json.contains("secretShielding"));
+        assert!(!response_json.contains("super-secret-literal-value"));
+        assert!(!response_json.contains("DATABASE_URL"));
     }
 }

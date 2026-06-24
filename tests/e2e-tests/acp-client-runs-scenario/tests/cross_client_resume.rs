@@ -502,6 +502,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         workspace_path: Some(workspace_dir.to_string_lossy().to_string()),
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![agent],
         llm_provider: None,
         statistics: None,

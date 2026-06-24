@@ -319,6 +319,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         workspace_path: None,
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![sample_agent_choice()],
         llm_provider: None,
         statistics: None,

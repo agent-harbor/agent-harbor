@@ -114,6 +114,7 @@ fn task_request_with_context(
         workspace_path,
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![agent_choice()],
         llm_provider: None,
         statistics: None,

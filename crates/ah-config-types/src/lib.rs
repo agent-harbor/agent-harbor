@@ -18,6 +18,7 @@ pub mod repo;
 pub mod repositories;
 pub mod research;
 pub mod sandbox;
+pub mod secret_shielding;
 pub mod server;
 pub mod starting_point;
 pub mod ui;

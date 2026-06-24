@@ -297,6 +297,7 @@ fn sample_task_request(prompt: &str, sandbox: SandboxConfig) -> CreateTaskReques
         workspace_path: None,
         working_copy_mode: None,
         sandbox: Some(sandbox),
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

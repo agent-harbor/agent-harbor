@@ -112,6 +112,20 @@ impl McpConvenienceFlags {
     }
 }
 
+/// Parse the `--shield-patterns <on|off>` toggle.
+///
+/// Accepts the documented `on`/`off` spelling as well as the common boolean
+/// aliases for convenience.
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "y" => Ok(true),
+        "off" | "false" | "no" | "0" | "n" => Ok(false),
+        other => Err(format!(
+            "invalid value '{other}' for --shield-patterns, expected on or off"
+        )),
+    }
+}
+
 /// Helper: build a stdio-transport MCP server launched via `npx -y <package>`.
 fn npx_server(name: &str, package: &str) -> McpServerConfig {
     McpServerConfig {
@@ -323,6 +337,30 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub no_viewer: bool,
 
+    /// Outbound Secret Shielding mode for this invocation, overriding config.
+    ///
+    /// One of `off | on | strict`. `strict` fails closed on outbound bodies it
+    /// cannot fully scan and is rejected together with `--no-monitoring` because
+    /// the proxy must be in path. See
+    /// `specs/Public/Outbound-Secret-Shielding.md`.
+    #[arg(long = "secret-shield", value_name = "off|on|strict")]
+    pub secret_shield: Option<ah_config_types::secret_shielding::SecretShieldMode>,
+
+    /// Add a known secret value (or read it from `@FILE`) to shield for this
+    /// invocation. Repeatable.
+    #[arg(long = "shield-secret", value_name = "VALUE|@FILE")]
+    pub shield_secret: Vec<String>,
+
+    /// Add secret-bearing files (e.g. `.env`, `*.pem`) whose values should be
+    /// shielded for this invocation. Repeatable.
+    #[arg(long = "shield-from", value_name = "PATH|GLOB")]
+    pub shield_from: Vec<String>,
+
+    /// Toggle the detect-secrets-style backstop for undeclared secrets for this
+    /// invocation (`on` | `off`).
+    #[arg(long = "shield-patterns", value_name = "on|off", value_parser = parse_on_off)]
+    pub shield_patterns: Option<bool>,
+
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
@@ -332,6 +370,65 @@ impl CommonAgentFlags {
     /// Whether direct-launcher recording should avoid the interactive viewer.
     pub(crate) fn recording_headless(&self) -> bool {
         self.no_viewer || self.non_interactive
+    }
+
+    /// Build the per-invocation Outbound Secret Shielding override from the
+    /// `--secret-shield` / `--shield-secret` / `--shield-from` /
+    /// `--shield-patterns` flags.
+    ///
+    /// Returns `None` when none of the flags were supplied (so the resolved
+    /// config is left entirely to the user/project/org layers). When at least
+    /// one flag is set, the returned config carries only the explicitly-provided
+    /// values; merging it onto the base config via
+    /// [`SecretShieldingConfig::merge`](ah_config_types::secret_shielding::SecretShieldingConfig::merge)
+    /// overrides the scalar fields and appends the CLI-declared secret sources
+    /// for one invocation.
+    ///
+    /// A `--shield-secret @FILE` argument reads the whole (trimmed) file
+    /// contents at parse time; a plain `--shield-secret VALUE` adds the literal.
+    pub fn secret_shielding_override(
+        &self,
+    ) -> anyhow::Result<Option<ah_config_types::secret_shielding::SecretShieldingConfig>> {
+        use ah_config_types::secret_shielding::{SecretShieldingConfig, SecretSource};
+
+        if self.secret_shield.is_none()
+            && self.shield_secret.is_empty()
+            && self.shield_from.is_empty()
+            && self.shield_patterns.is_none()
+        {
+            return Ok(None);
+        }
+
+        let mut values = Vec::new();
+        for entry in &self.shield_secret {
+            if let Some(path) = entry.strip_prefix('@') {
+                let contents = std::fs::read_to_string(path).map_err(|e| {
+                    anyhow::anyhow!("failed to read --shield-secret file '{path}': {e}")
+                })?;
+                let trimmed = contents.trim();
+                if !trimmed.is_empty() {
+                    values.push(trimmed.to_string());
+                }
+            } else if !entry.is_empty() {
+                values.push(entry.clone());
+            }
+        }
+
+        let mut secrets = Vec::new();
+        if !values.is_empty() || !self.shield_from.is_empty() {
+            secrets.push(SecretSource {
+                from_files: self.shield_from.clone(),
+                from_env: Vec::new(),
+                values,
+                min_length: None,
+            });
+        }
+
+        Ok(Some(SecretShieldingConfig {
+            mode: self.secret_shield,
+            patterns: self.shield_patterns,
+            secrets,
+        }))
     }
 
     /// Convert these common flags into a full `AgentStartArgs` for the given agent type.
@@ -488,6 +585,10 @@ mod tests {
             no_record: false,
             no_monitoring: false,
             no_viewer: false,
+            secret_shield: None,
+            shield_secret: Vec::new(),
+            shield_from: Vec::new(),
+            shield_patterns: None,
             mcp: McpConvenienceFlags::default(),
         }
     }
@@ -994,6 +1095,107 @@ mod tests {
         assert!(
             args.prompt.is_none(),
             "CommonAgentFlags should not set prompt — callers set it after"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Outbound Secret Shielding flag tests (M0)
+    // -----------------------------------------------------------------------
+
+    /// Verifies that `--secret-shield`, the repeatable `--shield-secret` and
+    /// `--shield-from`, and `--shield-patterns` parse on agent-launching commands
+    /// and produce a per-invocation override that, when merged onto a base
+    /// config, overrides scalars and appends the CLI-declared secret sources.
+    #[test]
+    fn test_cli_secret_shield_flags_parse() {
+        use ah_config_types::secret_shielding::{
+            SecretShieldMode, SecretShieldingConfig, SecretSource,
+        };
+        use clap::Parser;
+
+        // Minimal clap wrapper so we can drive parsing from an argv vector.
+        #[derive(Parser, Debug)]
+        struct Wrapper {
+            #[command(flatten)]
+            common: CommonAgentFlags,
+        }
+
+        // No shielding flags => no override (config layers decide).
+        let none = Wrapper::parse_from(["ah-codex"]);
+        assert!(none.common.secret_shielding_override().unwrap().is_none());
+
+        // A `@FILE` secret is read from disk at parse time.
+        let dir = tempfile::tempdir().unwrap();
+        let secret_file = dir.path().join("key.txt");
+        std::fs::write(&secret_file, "  file-provided-secret-value\n").unwrap();
+
+        let parsed = Wrapper::parse_from([
+            "ah-codex",
+            "--secret-shield",
+            "strict",
+            "--shield-secret",
+            "inline-secret-1",
+            "--shield-secret",
+            &format!("@{}", secret_file.display()),
+            "--shield-from",
+            ".env",
+            "--shield-from",
+            "**/*.pem",
+            "--shield-patterns",
+            "off",
+        ]);
+        let common = &parsed.common;
+
+        // Flags parsed into the struct.
+        assert_eq!(common.secret_shield, Some(SecretShieldMode::Strict));
+        assert_eq!(common.shield_patterns, Some(false));
+        assert_eq!(
+            common.shield_secret,
+            vec![
+                "inline-secret-1".to_string(),
+                format!("@{}", secret_file.display())
+            ]
+        );
+        assert_eq!(
+            common.shield_from,
+            vec![".env".to_string(), "**/*.pem".to_string()]
+        );
+
+        // The override reflects the parsed flags, resolving @FILE contents.
+        let over = common.secret_shielding_override().unwrap().expect("override present");
+        assert_eq!(over.mode, Some(SecretShieldMode::Strict));
+        assert_eq!(over.patterns, Some(false));
+        assert_eq!(over.secrets.len(), 1);
+        assert_eq!(
+            over.secrets[0].from_files,
+            vec![".env".to_string(), "**/*.pem".to_string()]
+        );
+        assert_eq!(
+            over.secrets[0].values,
+            vec![
+                "inline-secret-1".to_string(),
+                "file-provided-secret-value".to_string()
+            ]
+        );
+
+        // Overriding config for one invocation: merge onto a base config and
+        // confirm the CLI override wins for scalars and appends its sources.
+        let mut base = SecretShieldingConfig {
+            mode: Some(SecretShieldMode::On),
+            patterns: Some(true),
+            secrets: vec![SecretSource {
+                from_env: vec!["BASE_TOKEN".to_string()],
+                ..Default::default()
+            }],
+        };
+        base.merge(&over);
+        assert_eq!(base.effective_mode(), SecretShieldMode::Strict); // overridden
+        assert!(!base.effective_patterns()); // overridden
+        assert_eq!(base.secrets.len(), 2); // base env source + CLI source appended
+        assert_eq!(base.secrets[0].from_env, vec!["BASE_TOKEN".to_string()]);
+        assert_eq!(
+            base.secrets[1].from_files,
+            vec![".env".to_string(), "**/*.pem".to_string()]
         );
     }
 }

@@ -1733,6 +1733,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         workspace_path: None,
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: ah_domain_types::AgentSoftwareBuild {
                 software: ah_domain_types::AgentSoftware::Claude,

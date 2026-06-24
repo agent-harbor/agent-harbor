@@ -270,6 +270,7 @@ fn sample_task_request() -> CreateTaskRequest {
         workspace_path: None,
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

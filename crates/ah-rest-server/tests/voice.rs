@@ -2333,6 +2333,7 @@ fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
         workspace_path: Some(workspace_path.to_string()),
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

@@ -573,6 +573,7 @@ where
             workspace_path: None,
             working_copy_mode: None,
             sandbox,
+            secret_shielding: None,
             agents,
             llm_provider: None,
             statistics: None,

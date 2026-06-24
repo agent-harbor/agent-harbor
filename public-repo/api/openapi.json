@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.2.0"
+    "version": "0.4.0"
   },
   "servers": [
     {
@@ -1767,6 +1767,17 @@
               }
             ]
           },
+          "secretShielding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SecretShieldingConfig",
+                "description": "Outbound Secret Shielding manifest for the session.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nand never returned to the caller. See `CreateTaskRequest.secret_shielding`\nand `specs/Public/Outbound-Secret-Shielding.md`."
+              }
+            ]
+          },
           "taskExecutor": {
             "oneOf": [
               {
@@ -1978,6 +1989,17 @@
               {
                 "$ref": "#/components/schemas/SandboxConfig",
                 "description": "Sandbox configuration for the task execution.\n\nControls the security sandbox environment in which the agent executes.\nThis includes network access, filesystem isolation, container/VM support,\nresource limits (PIDs, memory, CPU), and path restrictions.\n\nWhen provided with omitted fields, the daemon resolves production defaults\nat task creation time against executor host capacity:\n- Network: disabled (loopback only)\n- Mode: dynamic (interactive path approval)\n- Debugging: enabled for sandbox processes\n- Containers/VMs: enabled\n- Resource limits: pids=1024, memory-max=80% of host physical memory,\n  memory-high=50% of memory-max, cpu=80% of one core\n\n# Filesystem path classes\n\n`rw-paths`, `overlay-paths`, and `blacklist-paths` correspond\n1:1 to the CLI flags `--mount-rw`, `--overlay`, and\n`--blacklist` documented in\n[`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They\ncompile into a per-session AgentFS `PathPolicyConfig` (per\n`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)\nclassifying every filesystem access as one of:\n\n| Field            | Class                  | Read | Write | Persists past teardown |\n| ---------------- | ---------------------- | ---- | ----- | ---------------------- |\n| `rw-paths`       | Persistent carve-out   | yes  | yes   | **yes**                |\n| `overlay-paths`  | Overlay-backed cache   | yes  | yes (session-local) | no                     |\n| `blacklist-paths`| Blacklisted            | no   | no    | n/a                    |\n\nThe workspace itself is always full-overlay CoW.  Paths not in\nany class fall under the platform's default-outside policy\n(typically `read-only`).\n\nExample:\n```json\n{\n  \"sandbox\": {\n    \"allow-network\": true,\n    \"mode\": \"static\",\n    \"containers\": true,\n    \"rw-paths\": [\"/var/agent-harbor/persistent-build-out\"],\n    \"overlay-paths\": [\"~/.cargo\", \"~/.npm\"],\n    \"blacklist-paths\": [\"~/.ssh\", \"~/.gnupg\", \"~/Documents/secrets\"],\n    \"limits\": {\n      \"pids-max\": 2048,\n      \"memory-max\": \"4G\"\n    }\n  }\n}\n```"
+              }
+            ]
+          },
+          "secretShielding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SecretShieldingConfig",
+                "description": "Outbound Secret Shielding manifest for the task.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nat session start and are never returned to the caller; this block carries\nonly the manifest (`mode`, `patterns`, and known-value source declarations).\n\nSee `specs/Public/Outbound-Secret-Shielding.md`."
               }
             ]
           },
@@ -5131,6 +5153,81 @@
           "blocked",
           "retargeted"
         ]
+      },
+      "SecretShieldMode": {
+        "type": "string",
+        "description": "Shielding mode controlling how the proxy treats outbound bodies.",
+        "enum": [
+          "off",
+          "on",
+          "strict"
+        ]
+      },
+      "SecretShieldingConfig": {
+        "type": "object",
+        "description": "The `[secret-shielding]` manifest table.",
+        "properties": {
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SecretShieldMode",
+                "description": "Shielding mode (`off` | `on` | `strict`)."
+              }
+            ]
+          },
+          "patterns": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Enable the detect-secrets-style entropy/regex backstop for undeclared\nsecrets."
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SecretSource"
+            },
+            "description": "Known-value secret sources. Accumulated across config layers."
+          }
+        }
+      },
+      "SecretSource": {
+        "type": "object",
+        "description": "A declared known-value secret source group.\n\nEach `[[secret-shielding.secrets]]` block contributes one of these. The proxy\nloads the exact secret strings at session start from the declared files/globs,\nenvironment variables, and explicit values.",
+        "properties": {
+          "from-env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of environment variables whose values are shielded."
+          },
+          "from-files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Paths or globs to secret-bearing files. Dotenv-style files contribute the\nvalue side of `KEY=VALUE` lines; key-material files contribute the whole\n(trimmed) file contents."
+          },
+          "min-length": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Length/entropy floor: declared values shorter than this are ignored so\nshort low-entropy values do not over-tokenize benign text. Applies to the\nvalues produced by this source group.",
+            "minimum": 0
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit literal values or secret-store references. Inline literals are\ndiscouraged in checked-in config."
+          }
+        }
       },
       "Session": {
         "type": "object",

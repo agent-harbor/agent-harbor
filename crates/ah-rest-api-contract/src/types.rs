@@ -4,6 +4,9 @@
 //! API contract types for the agent-harbor REST service
 
 pub use ah_config_types::sandbox::{MmapExecPolicy, SandboxConfig, SandboxLimits, SandboxMode};
+pub use ah_config_types::secret_shielding::{
+    SecretShieldMode, SecretShieldingConfig, SecretSource,
+};
 use ah_domain_types::{AgentChoice, LogLevel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -770,6 +773,17 @@ pub struct CreateTaskRequest {
     /// ```
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfig>,
+    /// Outbound Secret Shielding manifest for the task.
+    ///
+    /// Declares which local project secrets the LLM proxy must keep out of
+    /// provider traffic. Server-provided values merge over the executor's
+    /// user/project/org config. Secret **values** are resolved on the executor
+    /// at session start and are never returned to the caller; this block carries
+    /// only the manifest (`mode`, `patterns`, and known-value source declarations).
+    ///
+    /// See `specs/Public/Outbound-Secret-Shielding.md`.
+    #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
+    pub secret_shielding: Option<SecretShieldingConfig>,
     #[validate(length(min = 1, message = "At least one agent must be specified"))]
     pub agents: Vec<AgentChoice>,
     /// LLM provider configuration for agent execution.
@@ -3619,6 +3633,16 @@ pub struct CreateSessionRequest {
     /// See `CreateTaskRequest.sandbox` for full documentation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfig>,
+
+    /// Outbound Secret Shielding manifest for the session.
+    ///
+    /// Declares which local project secrets the LLM proxy must keep out of
+    /// provider traffic. Server-provided values merge over the executor's
+    /// user/project/org config. Secret **values** are resolved on the executor
+    /// and never returned to the caller. See `CreateTaskRequest.secret_shielding`
+    /// and `specs/Public/Outbound-Secret-Shielding.md`.
+    #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
+    pub secret_shielding: Option<SecretShieldingConfig>,
 
     /// Agent configuration for this session
     #[serde(skip_serializing_if = "Option::is_none")]

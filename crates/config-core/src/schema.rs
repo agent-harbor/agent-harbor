@@ -35,6 +35,11 @@ pub struct SchemaRoot {
     /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
     pub sandbox: Option<ah_config_types::sandbox::SandboxConfig>,
 
+    /// Outbound Secret Shielding manifest.
+    /// See `specs/Public/Outbound-Secret-Shielding.md` for details.
+    #[serde(default, rename = "secret-shielding")]
+    pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
+
     /// AH backend used for cross-machine AgentFS rendezvous lookups.
     pub rendezvous: Option<ah_config_types::rendezvous::RendezvousConfig>,
 

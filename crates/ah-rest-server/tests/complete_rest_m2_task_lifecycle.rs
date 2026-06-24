@@ -419,6 +419,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         workspace_path: None,
         working_copy_mode: Some("in_place".into()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

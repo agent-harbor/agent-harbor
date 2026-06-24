@@ -13,11 +13,13 @@ repository.workspace = true
 [dependencies]
 
 # Additional utilities
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-scenario-format = { workspace = true }
+glob = { workspace = true }
 
 # LLM API clients
 anthropic-ai-sdk = "0.2"
@@ -56,6 +58,7 @@ rustls-pemfile = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+shellexpand = "3"
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 thiserror = "2.0"

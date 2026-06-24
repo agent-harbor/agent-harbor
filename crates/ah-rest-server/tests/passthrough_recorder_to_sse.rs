@@ -305,6 +305,7 @@ impl PassthroughRecorderTestHarness {
             workspace_path: None,
             working_copy_mode: None,
             sandbox: None,
+            secret_shielding: None,
             llm_provider: None,
             statistics: None,
             delivery: None,

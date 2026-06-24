@@ -879,6 +879,7 @@ fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         workspace_path: None,
         working_copy_mode: Some("in_place".into()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![ah_domain_types::AgentChoice {
             agent: ah_domain_types::AgentSoftwareBuild {
                 software: ah_domain_types::AgentSoftware::Claude,

@@ -135,6 +135,7 @@ async fn create_test_session(client: &Client, base_url: &str, prompt: &str) -> S
         role: None,
         workspace_path: None,
         sandbox: None,
+        secret_shielding: None,
         agent: None,
         output: None,
         task_executor: None,

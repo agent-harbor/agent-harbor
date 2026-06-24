@@ -210,6 +210,7 @@ async fn create_task_with_scenario(
         workspace_path: Some(working_dir.to_string_lossy().to_string()),
         working_copy_mode: None,
         sandbox: None,
+        secret_shielding: None,
         agents: vec![agent],
         llm_provider: None,
         statistics: None,

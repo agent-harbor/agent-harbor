@@ -333,6 +333,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         workspace_path: Some(workspace.to_string_lossy().to_string()),
         working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
+        secret_shielding: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

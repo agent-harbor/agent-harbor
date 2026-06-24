@@ -689,6 +689,7 @@ impl RestTaskHarness {
             workspace_path: Some(self.working_dir.to_string_lossy().to_string()),
             working_copy_mode: self.working_copy_mode.clone(),
             sandbox: self.sandbox_config.clone(),
+            secret_shielding: None,
             agents: vec![agent_choice],
             llm_provider: self.llm_provider.clone(),
             statistics: None,
