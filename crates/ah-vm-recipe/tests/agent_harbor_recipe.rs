@@ -263,7 +263,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("ConditionPathExists=")
             && script.contains("SystemCallFilter=@system-service @chown")
             && script.contains("SystemCallFilter=~@resources")
-            && script.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
+            && script.contains("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID")
             && script.contains("AmbientCapabilities=CAP_CHOWN")
             && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
@@ -1862,13 +1862,14 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         nix_module.contains("\"CAP_CHOWN\"")
+            && nix_module.contains("\"CAP_DAC_OVERRIDE\"")
             && nix_module.contains("\"CAP_SETUID\"")
             && nix_module.contains("\"CAP_SETGID\"")
             && nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" ]")
             && !nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" \"CAP_SETUID\""),
         "NixOS enrollment daemon must retain CAP_CHOWN for socket ownership and keep \
-         CAP_SETUID/CAP_SETGID in the bounding set, but not ambient, for the sudo \
-         drop-privs bridge"
+         CAP_DAC_OVERRIDE/CAP_SETUID/CAP_SETGID in the bounding set, but not ambient, \
+         for the sudo drop-privs bridge"
     );
 
     let nix_base =
@@ -1981,10 +1982,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          it needs unprivileged group ownership changes for its M11 control/router sockets"
     );
     assert!(
-        unit.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
+        unit.contains("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID")
             && unit.contains("AmbientCapabilities=CAP_CHOWN"),
         "Ubuntu enrollment-agent unit must retain CAP_CHOWN ambient for socket ownership \
-         and keep CAP_SETUID/CAP_SETGID bounded for the sudo drop-privs bridge"
+         and keep CAP_DAC_OVERRIDE/CAP_SETUID/CAP_SETGID bounded for the sudo drop-privs bridge"
     );
     assert!(
         unit.contains("SystemCallFilter=@system-service @chown\n")
@@ -2019,7 +2020,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         devcontainer_stage.contains("SystemCallFilter=@system-service @chown")
             && devcontainer_stage.contains("SystemCallFilter=~@resources")
-            && devcontainer_stage.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
+            && devcontainer_stage
+                .contains("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID")
             && devcontainer_stage.contains("AmbientCapabilities=CAP_CHOWN"),
         "devcontainer systemd fallback must keep the chown/capability contract needed \
          by enrollment sockets and the narrow sudo drop-privs bridge"

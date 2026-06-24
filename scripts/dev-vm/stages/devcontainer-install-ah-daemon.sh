@@ -157,7 +157,7 @@ ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent
 BindPaths=/home/agent
 SystemCallFilter=@system-service @chown
 SystemCallFilter=~@resources
-CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_CHOWN
 
 [Install]

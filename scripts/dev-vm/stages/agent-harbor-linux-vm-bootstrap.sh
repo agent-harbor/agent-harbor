@@ -91,7 +91,7 @@ BindPaths=/home/agent
 SystemCallFilter=
 SystemCallFilter=@system-service @chown
 SystemCallFilter=~@resources
-CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_CHOWN
 UNIT
 

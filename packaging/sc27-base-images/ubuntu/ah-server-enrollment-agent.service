@@ -56,10 +56,11 @@ SystemCallFilter=~@resources
 SystemCallErrorNumber=EPERM
 
 # CAP_CHOWN is ambient so the daemon can apply M11 group ownership to
-# its control and router sockets after bind. CAP_SETUID/CAP_SETGID stay
-# non-ambient, but remain in the bounding set so the setuid-root sudo
-# bridge can switch to root and invoke the narrow drop-privs-exec helper.
-CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+# its control and router sockets after bind. CAP_SETUID/CAP_SETGID and
+# CAP_DAC_OVERRIDE stay non-ambient, but remain in the bounding set so
+# the setuid-root sudo bridge can enter the agent-owned 0700 home, switch
+# to root, and invoke the narrow drop-privs-exec helper.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_CHOWN
 
 LimitNOFILE=65536

@@ -282,10 +282,14 @@ in
         # for those ownership changes. The bounded sudo bridge used by
         # ExecuteAgent also needs CAP_SETUID/CAP_SETGID available to the
         # setuid-root sudo child; without them sudo fails before it can run
-        # the tightly scoped drop-privs-exec helper. Do not make those
-        # privileges ambient on the long-lived daemon process.
+        # the tightly scoped drop-privs-exec helper. CAP_DAC_OVERRIDE is
+        # likewise bounded for that short-lived sudo/drop-privs child so it
+        # can enter the agent-owned 0700 home before immediately dropping to
+        # the `agent` uid. Do not make those privileges ambient on the
+        # long-lived daemon process.
         CapabilityBoundingSet = [
           "CAP_CHOWN"
+          "CAP_DAC_OVERRIDE"
           "CAP_SETUID"
           "CAP_SETGID"
         ];
