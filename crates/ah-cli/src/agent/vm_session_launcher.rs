@@ -159,6 +159,7 @@ impl VmSessionLauncher for TartVmSessionLauncher {
             memory_mb: None,
             disk_gb: None,
             mounts: Vec::new(),
+            ssh_user: None,
             cloud_init: None,
         };
         let vm_id = self.orchestrator.create_vm_with_bootstrap(&opts, &payload).map_err(|e| {

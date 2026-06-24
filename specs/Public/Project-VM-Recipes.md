@@ -219,6 +219,19 @@ family = "macos-tahoe"
 # bases ignore this field.
 flavor = "nixos"
 
+# Optional. SSH user used by VM backends for provisioning and lifecycle
+# commands. Omit to use the backend default. Linux AH base images
+# expose the sudo-capable `agent` user for project bootstrap stages.
+ssh_user = "agent"
+
+# Optional. Resource profile for the transient build VM/container.
+# Omitted values use the backend defaults. Recipes that warm
+# incremental build caches should declare these explicitly so the
+# cache-priming stage does not depend on a small local default.
+cpus = 4
+memory_mb = 8192
+disk_gb = 80
+
 # Optional. Minimum AH binary version required to execute this recipe.
 # Driver refuses to run a recipe whose `min_ah_version` is newer than
 # the calling `ah` binary, with a clear "upgrade ah" message.

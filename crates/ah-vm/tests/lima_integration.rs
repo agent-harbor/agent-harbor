@@ -203,6 +203,7 @@ fn test_lima_orchestrator_lifecycle() {
         memory_mb: Some(2048),
         disk_gb: Some(10),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }) {
         Ok(id) => id,
@@ -237,6 +238,7 @@ fn test_lima_orchestrator_lifecycle() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     });
     assert!(
@@ -346,6 +348,7 @@ fn test_lima_orchestrator_exec() {
         memory_mb: Some(2048),
         disk_gb: Some(10),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }) {
         Ok(id) => id,
@@ -466,6 +469,7 @@ fn test_lima_orchestrator_file_transfer() {
         memory_mb: Some(2048),
         disk_gb: Some(10),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }) {
         Ok(id) => id,

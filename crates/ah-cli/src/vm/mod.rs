@@ -1096,6 +1096,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: Vec::new(),
+            ssh_user: None,
             cloud_init: None,
         };
         // The mock allocates its own ID; we look the VM up via that ID.
@@ -1151,6 +1152,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: Vec::new(),
+            ssh_user: None,
             cloud_init: None,
         };
         let vm_id = mock.create_vm(&opts).unwrap();

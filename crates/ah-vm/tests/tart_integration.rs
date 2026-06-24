@@ -151,6 +151,7 @@ fn integration_ah_vm_existing_backends_match_nim_contract() {
         memory_mb: Some(512),
         disk_gb: Some(1),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let vm_id = orch
@@ -217,6 +218,7 @@ fn integration_ah_vm_tart_backend_smoke() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let vm = orch

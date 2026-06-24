@@ -23,9 +23,11 @@ use ah_vm::{
 use crate::cache::{
     CacheInputs, CacheKey, ImageCache, compute_cache_key, compute_per_stage_cache_keys,
 };
-use crate::docker::{DockerBuildOptions, build_devcontainer_image};
+use crate::docker::{
+    DockerBuildOptions, build_devcontainer_image, materialize_stage_share_context,
+};
 use crate::expr::{Context as ExprContext, Expr};
-use crate::schema::{BaseFlavor, BaseKind, Recipe};
+use crate::schema::{BaseFlavor, BaseKind, Recipe, StageShare};
 
 /// Build-time options.
 #[derive(Clone, Debug, Default)]
@@ -232,24 +234,51 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             &self.arch,
             recipe.base.flavor,
         );
-        let working_vm_name = format!("{}-build-{}", final_image_name, chrono_like_timestamp(),);
+        let working_vm_name = format!(
+            "{}-{}-build-{}",
+            final_image_name,
+            sanitize_name_component(&tag),
+            chrono_like_timestamp(),
+        );
 
         // Build the per-stage share specification by taking the union of
         // every `[[stage.share]]` (Lima requirement; harmless for Tart).
+        // The mounted source is a materialized, VCS-bounded context rather
+        // than the raw host checkout. This keeps VM/container recipes isolated
+        // from host build artifacts and makes symlinked Git metadata portable
+        // across host/guest OS boundaries.
+        let share_context_root = self.work_dir.join("vm-share-contexts").join(&working_vm_name);
         let mut mounts: Vec<OwnedMount> = Vec::new();
+        let mut seen_shares: std::collections::BTreeMap<String, (String, VmMountMode)> =
+            std::collections::BTreeMap::new();
         for stage in &recipe.stages {
             for share in &stage.shares {
-                let host = recipe_root.join(&share.host);
-                let mode = match share.mode.as_str() {
-                    "ro" => VmMountMode::ReadOnly,
-                    "rw" => VmMountMode::ReadWrite,
-                    other => {
+                let mode = vm_mount_mode_for_stage_share(&stage.name, share)?;
+                if let Some((existing_host, existing_mode)) = seen_shares.get(&share.tag) {
+                    if existing_host != &share.host || *existing_mode != mode {
                         return Err(anyhow::anyhow!(
-                            "stage '{}': share mode '{other}' must be 'ro' or 'rw'",
-                            stage.name
+                            "stage '{}': [[stage.share]] tag '{}' conflicts with an earlier \
+                             share using host='{}' mode={:?}",
+                            stage.name,
+                            share.tag,
+                            existing_host,
+                            existing_mode
                         ));
                     }
-                };
+                    continue;
+                }
+                let host = share_context_root.join(&share.tag);
+                materialize_stage_share_context(recipe, &recipe_root, share, &host).map_err(
+                    |error| {
+                        anyhow::anyhow!(
+                            "stage '{}': materialize share '{}' from '{}': {error}",
+                            stage.name,
+                            share.tag,
+                            share.host
+                        )
+                    },
+                )?;
+                seen_shares.insert(share.tag.clone(), (share.host.clone(), mode));
                 mounts.push(OwnedMount {
                     name: share.tag.clone(),
                     host_path: host,
@@ -272,10 +301,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let create_opts = VmCreateOptions {
             name: Some(working_vm_name.as_str()),
             image: recipe.base.image.as_str(),
-            cpus: None,
-            memory_mb: None,
-            disk_gb: None,
+            cpus: recipe.base.cpus,
+            memory_mb: recipe.base.memory_mb,
+            disk_gb: recipe.base.disk_gb,
             mounts: mount_refs,
+            ssh_user: recipe.base.ssh_user.as_deref(),
             cloud_init: None,
         };
 
@@ -547,7 +577,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         // 8. Shutdown + finalize.
-        self.orch.stop_vm(&vm_id, false).map_err(|e| anyhow::anyhow!("stop_vm: {e}"))?;
+        stop_vm_for_recipe_shutdown(self.orch.as_ref(), &vm_id)?;
 
         if build_failed {
             if !opts.keep_on_failure {
@@ -722,14 +752,64 @@ fn base_flavor_tag(flavor: BaseFlavor) -> &'static str {
 
 fn chrono_like_timestamp() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{now}")
+}
+
+fn sanitize_name_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "untagged".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn platform_default_user(platform: &str) -> &'static str {
     match platform {
         "macos" => "admin",
         _ => "agent",
+    }
+}
+
+fn stop_vm_for_recipe_shutdown<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+) -> anyhow::Result<()> {
+    match orch.stop_vm(vm_id, false) {
+        Ok(()) => Ok(()),
+        Err(VmError::Timeout) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                "graceful VM shutdown timed out; force-stopping per recipe shutdown semantics"
+            );
+            orch.stop_vm(vm_id, true)
+                .map_err(|error| anyhow::anyhow!("force stop_vm after graceful timeout: {error}"))
+        }
+        Err(error) => Err(anyhow::anyhow!("stop_vm: {error}")),
+    }
+}
+
+fn vm_mount_mode_for_stage_share(
+    stage_name: &str,
+    share: &StageShare,
+) -> anyhow::Result<VmMountMode> {
+    match share.mode.as_str() {
+        "ro" => Ok(VmMountMode::ReadOnly),
+        "rw" => Ok(VmMountMode::ReadWrite),
+        other => Err(anyhow::anyhow!(
+            "stage '{stage_name}': share mode '{other}' must be 'ro' or 'rw'"
+        )),
     }
 }
 
@@ -807,6 +887,7 @@ pub struct MockOrchestrator {
     inner: ah_vm::mock::MockVmOrchestrator,
     extra_calls: Mutex<Vec<String>>,
     next_image_digest: Mutex<Option<String>>,
+    graceful_stop_timeouts_remaining: Mutex<usize>,
 }
 
 impl Default for MockOrchestrator {
@@ -822,12 +903,18 @@ impl MockOrchestrator {
             inner: ah_vm::mock::MockVmOrchestrator::new(),
             extra_calls: Mutex::new(Vec::new()),
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
+            graceful_stop_timeouts_remaining: Mutex::new(0),
         }
     }
 
     /// Set the digest returned by `image_digest`.
     pub fn set_image_digest(&self, digest: &str) {
         *self.next_image_digest.lock().unwrap() = Some(digest.to_string());
+    }
+
+    /// Make the next N graceful stop calls return [`VmError::Timeout`].
+    pub fn timeout_next_graceful_stops(&self, count: usize) {
+        *self.graceful_stop_timeouts_remaining.lock().unwrap() = count;
     }
 
     /// Return the ordered list of method invocations (inner + SC4 extensions).
@@ -873,7 +960,16 @@ impl VmOrchestrator for MockOrchestrator {
         self.inner.start_vm(vm)
     }
     fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
-        self.inner.stop_vm(vm, force)
+        let result = self.inner.stop_vm(vm, force);
+        if !force {
+            let mut remaining = self.graceful_stop_timeouts_remaining.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                result?;
+                return Err(VmError::Timeout);
+            }
+        }
+        result
     }
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
         self.inner.delete_vm(vm, force)
@@ -1065,6 +1161,246 @@ tags = ["latest"]
     }
 
     #[test]
+    fn base_ssh_user_is_forwarded_to_vm_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+ssh_user = "agent"
+cpus = 6
+memory_mb = 12288
+disk_gb = 96
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+
+        let outcome = driver
+            .build(
+                &recipe,
+                b"recipe",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build with base ssh user");
+        assert!(!outcome.cache_hit);
+
+        let create = mock.inner.calls_for("create_vm").into_iter().next().expect("create_vm call");
+        assert!(
+            create.args.iter().any(|arg| arg == "ssh_user=agent"),
+            "recipe [base].ssh_user must reach VmCreateOptions: {:?}",
+            create.args
+        );
+        assert!(
+            create.args.iter().any(|arg| arg == "cpus=6"),
+            "recipe [base].cpus must reach VmCreateOptions: {:?}",
+            create.args
+        );
+        assert!(
+            create.args.iter().any(|arg| arg == "memory_mb=12288"),
+            "recipe [base].memory_mb must reach VmCreateOptions: {:?}",
+            create.args
+        );
+        assert!(
+            create.args.iter().any(|arg| arg == "disk_gb=96"),
+            "recipe [base].disk_gb must reach VmCreateOptions: {:?}",
+            create.args
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_timeout_force_stops_before_finalize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.timeout_next_graceful_stops(1);
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+
+        let outcome = driver
+            .build(
+                &recipe,
+                b"recipe",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build should force-stop after graceful timeout");
+        assert!(!outcome.cache_hit);
+
+        let stop_calls = mock.inner.calls_for("stop_vm");
+        assert_eq!(
+            stop_calls.len(),
+            2,
+            "driver must retry shutdown with force=true after timeout: {stop_calls:?}"
+        );
+        assert!(
+            stop_calls[0].args.iter().any(|arg| arg == "force=false"),
+            "first stop should be graceful: {stop_calls:?}"
+        );
+        assert!(
+            stop_calls[1].args.iter().any(|arg| arg == "force=true"),
+            "second stop should be forced: {stop_calls:?}"
+        );
+        assert!(
+            mock.extra_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.starts_with("finalize_as_image:")),
+            "build should still finalize after forced shutdown"
+        );
+    }
+
+    #[test]
+    fn vm_stage_shares_mount_materialized_source_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("stage.sh"), "#!/bin/sh\necho stage\n");
+        write(&root.join("tracked.txt"), "tracked\n");
+
+        std::process::Command::new("git")
+            .arg("init")
+            .arg(root)
+            .output()
+            .expect("git init");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["add", "stage.sh", "tracked.txt"])
+            .output()
+            .expect("git add");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).with_cache(
+                ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+            );
+
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "stage"
+script = "stage.sh"
+user = "agent"
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+
+        let outcome = driver
+            .build(
+                &recipe,
+                b"recipe",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build with materialized share");
+        assert!(!outcome.cache_hit);
+
+        let create = mock.inner.calls_for("create_vm").into_iter().next().expect("create_vm call");
+        let mount = create
+            .args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("mount=workspaces:"))
+            .expect("workspaces mount should be recorded");
+        let (host_path, rest) = mount
+            .split_once(":/mnt/workspaces:")
+            .expect("mount record should include guest path");
+        assert!(
+            rest.ends_with("ReadOnly"),
+            "share mode should remain read-only: {mount}"
+        );
+        assert_ne!(
+            std::path::Path::new(host_path),
+            root,
+            "VM share must mount a materialized context, not the raw recipe root"
+        );
+        assert!(
+            std::path::Path::new(host_path).join("tracked.txt").is_file(),
+            "materialized context should contain tracked files"
+        );
+        assert!(
+            std::path::Path::new(host_path).join(".git").exists(),
+            "materialized context should contain portable git metadata"
+        );
+    }
+
+    #[test]
     fn second_build_hits_cache() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1102,5 +1438,98 @@ tags = ["latest"]
             .unwrap();
         assert!(second.cache_hit, "second invocation must hit the cache");
         assert_eq!(first.cache_key, second.cache_key);
+    }
+
+    #[test]
+    fn vm_working_names_include_tag_to_avoid_layer4_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+
+        let driver_a: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+        let first = driver_a
+            .build(
+                &recipe,
+                b"recipe-a",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build latest");
+        assert!(!first.cache_hit);
+
+        let driver_b: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+        let second = driver_b
+            .build(
+                &recipe,
+                b"recipe-b",
+                root.to_path_buf(),
+                BuildOptions {
+                    tag_override: Some("startingpoint-abc123-deadbeef".to_string()),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build starting point");
+        assert!(!second.cache_hit);
+
+        let create_names: Vec<String> = mock
+            .inner
+            .calls_for("create_vm")
+            .into_iter()
+            .filter_map(|call| {
+                call.args
+                    .into_iter()
+                    .find_map(|arg| arg.strip_prefix("name=").map(str::to_string))
+            })
+            .collect();
+        assert_eq!(create_names.len(), 2, "expected two VM builds");
+        assert_ne!(
+            create_names[0], create_names[1],
+            "Layer-3 and Layer-4 builds must not collide on their temporary VM names"
+        );
+        assert!(
+            create_names[0].contains("-latest-build-"),
+            "latest build name should include tag: {create_names:?}"
+        );
+        assert!(
+            create_names[1].contains("-startingpoint-abc123-deadbeef-build-"),
+            "starting-point build name should include sanitized tag: {create_names:?}"
+        );
     }
 }

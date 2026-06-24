@@ -22,5 +22,5 @@ path = "src/main.rs"
 
 [dependencies]
 ah-local-db = { path = "../ah-local-db" }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 anyhow = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -23,12 +23,12 @@ name = "ah-m8-faults-check"
 path = "src/main.rs"
 
 [dependencies]
-ah-local-db = { path = "../ah-local-db" }
 ah-cli = { path = "../ah-cli" }
-ah-cloud-vm = { path = "../ah-cloud-vm" }
-ah-vm = { path = "../ah-vm" }
 ah-cloud-bootstrap = { path = "../ah-cloud-bootstrap" }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+ah-cloud-vm = { path = "../ah-cloud-vm" }
+ah-local-db = { path = "../ah-local-db" }
+ah-vm = { path = "../ah-vm" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

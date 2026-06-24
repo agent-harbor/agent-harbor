@@ -43,6 +43,7 @@ fn setup_mock_with_running_vm(image: &str, vm_name: &str) -> (MockVmOrchestrator
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         })
         .expect("create_vm should succeed");
@@ -593,6 +594,7 @@ fn test_vm_provision_requires_running_vm() {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         })
         .expect("create_vm should succeed");

@@ -478,30 +478,7 @@ impl VmOrchestrator for LimaOrchestrator {
         // in a shell invocation. Lima's `shell` command doesn't natively support
         // --user or --env flags, so we construct a shell snippet.
         if !opts.env.is_empty() || opts.user.is_some() {
-            // Build a shell command string that sets env vars and optionally
-            // switches user via sudo.
-            let mut cmd_buf = String::new();
-
-            // Set environment variables.
-            for (key, value) in &opts.env {
-                // Use export so child processes inherit the variables.
-                cmd_buf.push_str(&format!("export {}={}; ", key, shell_escape(value)));
-            }
-
-            // If a user is specified, prefix with sudo -u <user>.
-            if let Some(user) = opts.user {
-                cmd_buf.push_str(&format!("sudo -u {} -- ", user));
-            }
-
-            // Append the actual command.
-            for (i, part) in cmd.iter().enumerate() {
-                if i > 0 {
-                    cmd_buf.push(' ');
-                }
-                cmd_buf.push_str(&shell_escape(part));
-            }
-
-            shell_cmd = cmd_buf;
+            shell_cmd = build_shell_command(cmd, opts);
             args.push("sh");
             args.push("-c");
             args.push(&shell_cmd);
@@ -663,6 +640,7 @@ impl VmOrchestrator for LimaOrchestrator {
             memory_mb: record.memory_mb,
             disk_gb: record.disk_gb,
             mounts: Vec::new(),
+            ssh_user: None,
             cloud_init: None,
         };
         self.create_vm(&create_opts)?;
@@ -806,6 +784,33 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+fn build_shell_command(cmd: &[&str], opts: &ExecOptions) -> String {
+    let mut command = Vec::new();
+
+    // If a user is specified, switch first, then pass env directly
+    // to the target command. sudo's default env reset would otherwise
+    // discard stage variables exported by the parent shell.
+    if let Some(user) = opts.user {
+        command.push("sudo".to_string());
+        command.push("-u".to_string());
+        command.push(shell_escape(user));
+        command.push("--".to_string());
+    }
+
+    if !opts.env.is_empty() {
+        command.push("env".to_string());
+        for (key, value) in &opts.env {
+            command.push(shell_escape(&format!("{key}={value}")));
+        }
+    }
+
+    for part in cmd {
+        command.push(shell_escape(part));
+    }
+
+    command.join(" ")
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -934,6 +939,21 @@ mod tests {
         assert_eq!(shell_escape(""), "''");
         assert_eq!(shell_escape("a b c"), "'a b c'");
         assert_eq!(shell_escape("$HOME"), "'$HOME'");
+    }
+
+    /// Verify that wrapped Lima commands pass env after user switching.
+    #[test]
+    fn test_build_shell_command_with_env_and_user() {
+        let opts = ExecOptions {
+            env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "vm-review")]),
+            user: Some("agent"),
+            ..ExecOptions::default()
+        };
+        let cmd = build_shell_command(&["/tmp/script.sh"], &opts);
+        assert_eq!(
+            cmd,
+            "sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=vm-review' '/tmp/script.sh'"
+        );
     }
 
     /// Verify that [`whoami_or_default`] returns a non-empty string.

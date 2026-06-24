@@ -154,6 +154,12 @@ pub struct VmCreateOptions<'a> {
     /// Host-to-guest directory mounts (shared folders / virtio-fs / 9p).
     pub mounts: Vec<VmMount<'a>>,
 
+    /// SSH user the backend should use when connecting to the guest.
+    ///
+    /// `None` preserves the backend's default. Project VM recipes can set this
+    /// for base images that already provide a dedicated automation user.
+    pub ssh_user: Option<&'a str>,
+
     /// Path to a cloud-init user-data file for first-boot provisioning.
     /// Supports standard cloud-init YAML format.
     ///
@@ -381,6 +387,17 @@ pub trait VmOrchestrator: Send + Sync {
     /// file path, or a registry entry. The returned strings can be passed as
     /// the `image` field of [`VmCreateOptions`].
     fn list_images(&self) -> Result<Vec<String>, VmError>;
+
+    /// Import a backend-native disk/image artifact under a local image alias.
+    ///
+    /// Backends with a native image store should copy or register `source` so
+    /// later [`create_vm`](VmOrchestrator::create_vm) calls can use `alias` as
+    /// their `image`. The default returns [`VmError::NotAvailable`] because
+    /// not every backend exposes a sideload/import primitive.
+    fn import_image(&self, source: &Path, alias: &str) -> Result<String, VmError> {
+        let _ = (source, alias);
+        Err(VmError::NotAvailable(self.id()))
+    }
 
     /// Create a new VM from an image.
     ///
@@ -782,6 +799,7 @@ mod tests {
             memory_mb: Some(8192),
             disk_gb: Some(50),
             mounts: vec![mount],
+            ssh_user: None,
             cloud_init: Some(Path::new("/tmp/cloud-init.yaml")),
         };
 

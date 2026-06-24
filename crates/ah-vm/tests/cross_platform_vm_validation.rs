@@ -456,6 +456,7 @@ fn test_vm_macos_lima() {
         memory_mb: Some(2048),
         disk_gb: Some(10),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }) {
         Ok(id) => {
@@ -760,6 +761,7 @@ fn test_vm_linux_qemu() {
         memory_mb: Some(2048),
         disk_gb: Some(10),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }) {
         Ok(id) => {
@@ -1071,6 +1073,7 @@ fn test_vm_windows_hyperv() {
         memory_mb: Some(2048),
         disk_gb: Some(20),
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }) {
         Ok(id) => {

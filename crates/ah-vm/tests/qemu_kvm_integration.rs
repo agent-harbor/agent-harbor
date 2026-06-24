@@ -245,6 +245,7 @@ fn test_qemu_orchestrator_lifecycle() {
             memory_mb: Some(2048),
             disk_gb: Some(10),
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         })
         .expect("create_vm should succeed");
@@ -268,6 +269,7 @@ fn test_qemu_orchestrator_lifecycle() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     });
     assert!(
@@ -414,6 +416,7 @@ fn test_qemu_orchestrator_exec() {
             memory_mb: Some(2048),
             disk_gb: Some(10),
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         })
         .expect("create_vm should succeed");

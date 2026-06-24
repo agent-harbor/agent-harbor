@@ -134,19 +134,14 @@
       flake = false;
     };
 
-    # The `platform` git submodule, exposed so the Rust nix builds can reach its
+    # The `platform` git submodule, exposed so the Rust Nix builds can reach its
     # crates (M0d: ah-rest-server -> ah-platform-api, a cross-workspace path dep
-    # in platform/crates). The flake's own source excludes submodule content, and
-    # `self.submodules` would force nix to RE-FETCH every submodule from its git
-    # remote (fails in CI for the private agent-harbor-public with no nix token).
-    # Instead the portable/musl build recipes pass
-    # `--override-input platform path:$PWD/platform` to use the on-disk
-    # checked-out submodule (at the superproject gitlink rev) — no remote fetch,
-    # no auth, and only `platform` (not agent-harbor-public). The default below
-    # is an empty placeholder (the submodule dir in the flake source); the
-    # overlay in packages.nix tolerates it being empty when not overridden.
+    # in platform/crates). Use a separate locked input instead of relying on the
+    # root flake source to include submodule contents; otherwise production
+    # package builds can produce an empty `platform/` directory and fail while
+    # compiling ah-rest-server's platform path dependencies.
     platform = {
-      url = "path:./platform";
+      url = "github:agent-harbor/platform";
       flake = false;
     };
 

@@ -111,12 +111,33 @@ in
     shell = pkgs.bashInteractive + "/bin/bash";
     extraGroups = [
       "ah-enroll-client"
+      "wheel"
       # The SC21 E1 spec also adds the `agent` user to a workspace-
       # writable group; we keep that minimal here so per-role
       # configurations can extend as needed.
     ];
   };
   users.groups.agent.gid = 605;
+
+  # Project VM recipes and in-guest development services need to perform
+  # privileged setup inside an isolated development VM: installing a freshly
+  # built `ah` binary, preparing shared workspace ownership, and launching
+  # filesystem snapshot services. Keep this passwordless so non-interactive
+  # recipe stages and agent sessions do not hang at a sudo prompt.
+  security.sudo = {
+    enable = lib.mkDefault true;
+    extraRules = [
+      {
+        users = [ "agent" ];
+        commands = [
+          {
+            command = "ALL";
+            options = [ "NOPASSWD" ];
+          }
+        ];
+      }
+    ];
+  };
 
   # --------------------------------------------------------------------
   # SSH (BI1 cloud-init populates authorized_keys at first boot)
@@ -146,6 +167,7 @@ in
   environment.systemPackages = [
     ahPackage
     pkgs.curl
+    pkgs.git
     pkgs.jq
     pkgs.iputils
   ];

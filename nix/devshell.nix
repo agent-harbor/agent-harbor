@@ -199,6 +199,10 @@
           pkgs.tesseract
           # Linux-only filesystem utilities for snapshot functionality
           pkgs.btrfs-progs # Btrfs utilities for subvolume snapshots
+          # QEMU VM sessions create NoCloud seed ISOs for cloud-init.
+          pkgs.cloud-utils # cloud-localds
+          pkgs.qemu # qemu-system-*, qemu-img
+          pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring
           # TODO: it should be possible to enable mitmproxy on macOS, but there
@@ -318,6 +322,42 @@
       # Excludes terminal emulators, text editors, video tools, and GUI test
       # tools for faster shell startup. Some tests may fail in this environment.
       corePackages = commonPackages ++ linuxPackages ++ darwinPackages;
+
+      # VM starting-point review shell. This is intentionally much smaller
+      # than .#lean: it is meant to be cached inside Layer-3 project images so
+      # security-review sessions can start with a usable Rust workspace without
+      # pulling browser automation, Electron, package publishing, AI-agent, and
+      # desktop-test closures into every VM.
+      vmReviewPackages = [
+        rustToolchain
+        pkgs.git
+        pkgs.just
+        pkgs.pkg-config
+        pkgs.openssl
+        pkgs.sqlite
+        pkgs.zlib
+        pkgs.zstd
+        pkgs.bzip2
+        pkgs.cmake
+        pkgs.protobuf
+        pkgs.llvmPackages.libclang
+        pkgs.nodejs
+        pkgs.yarn-berry
+      ]
+      ++ pkgs.lib.optionals isLinux [
+        pkgs.alsa-lib
+        pkgs.cloud-utils
+        pkgs.dbus
+        pkgs.fontconfig
+        pkgs.fontconfig.dev
+        pkgs.freetype
+        pkgs.freetype.dev
+        pkgs.libseccomp
+        pkgs.openssh
+        pkgs.qemu
+        pkgs.systemd
+        pkgs.tpm2-tss
+      ];
 
       # All packages combined — used by the default devShell.
       # Includes terminal test tools (editors, emulators, multiplexers),
@@ -626,6 +666,20 @@
         echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
       '';
 
+      mkVmReviewShellHook = ''
+        export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
+        export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+        export AH_DEV_MODE=1
+        echo "Agent harbor VM review development environment loaded${
+          if isDarwin then
+            " (macOS)"
+          else if isLinux then
+            " (Linux)"
+          else
+            ""
+        }"
+      '';
+
     in
     {
       # Default devShell: complete development environment with all tools
@@ -643,6 +697,11 @@
       devShells.lean = pkgs.mkShell {
         buildInputs = corePackages;
         shellHook = mkDevShellHook "lean development environment";
+      };
+
+      devShells.vm-review = pkgs.mkShell {
+        buildInputs = vmReviewPackages;
+        shellHook = mkVmReviewShellHook;
       };
 
       # Azure devShell: default environment plus the Azure CLI.

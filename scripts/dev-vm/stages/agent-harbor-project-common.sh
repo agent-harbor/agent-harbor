@@ -223,13 +223,63 @@ ah_project_chown_if_needed() {
   done
 }
 
+ah_project_path_is_git_checkout() {
+  local path="$1"
+  if command -v git >/dev/null 2>&1 && git -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 0
+  fi
+  [[ -d "$path/.git" || -f "$path/.git" || -L "$path/.git" ]]
+}
+
+ah_project_mark_git_source_safe() {
+  local path="$1"
+  if ! command -v git >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local candidates=("$path" "$path/.git")
+  if [[ -f "$path/.git" ]]; then
+    local gitdir_line gitdir gitdir_target gitdir_abs
+    IFS= read -r gitdir_line <"$path/.git" || gitdir_line=""
+    if [[ "$gitdir_line" == gitdir:* ]]; then
+      gitdir="${gitdir_line#gitdir:}"
+      gitdir="${gitdir#"${gitdir%%[![:space:]]*}"}"
+      gitdir="${gitdir%"${gitdir##*[![:space:]]}"}"
+      case "$gitdir" in
+      /*)
+        gitdir_target="$gitdir"
+        ;;
+      *)
+        gitdir_target="$path/$gitdir"
+        ;;
+      esac
+      if [[ -d "$gitdir_target" ]]; then
+        gitdir_abs="$(cd "$gitdir_target" && pwd -P)"
+        candidates+=("$gitdir_abs")
+      fi
+    fi
+  fi
+
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ ! -e "$candidate" && ! -L "$candidate" ]]; then
+      continue
+    fi
+    if ! git config --global --add safe.directory "$candidate" >/dev/null 2>&1; then
+      ah_project_fail "could not mark git source '$candidate' as a safe.directory"
+      return 1
+    fi
+  done
+}
+
 ah_project_verify_source_root() {
   local source_root="$1"
   if [[ ! -d "$source_root" ]]; then
     ah_project_fail "project source root '$source_root' is missing"
     return 1
   fi
-  if [[ ! -d "$source_root/.git" && ! -f "$source_root/.git" ]]; then
+  ah_project_mark_git_source_safe "$source_root" || return 1
+  if ! ah_project_path_is_git_checkout "$source_root"; then
     ah_project_fail "project source root '$source_root' is not a git checkout"
     return 1
   fi
@@ -287,7 +337,7 @@ ah_project_checkout_from_source() {
   ah_project_validate_build_root "$source_root" "$build_root" || return 1
 
   if [[ "${AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT:-0}" == "1" && "$source_root" != "$build_root" ]]; then
-    local source_real build_real
+    local source_real build_real source_is_mount
     source_real="$(cd "$source_root" && pwd -P)"
     build_real="$(cd "$build_root" && pwd -P 2>/dev/null || true)"
     if [[ -n "$build_real" && "$source_real" == "$build_real" ]]; then
@@ -298,11 +348,22 @@ ah_project_checkout_from_source() {
       fi
       return 0
     fi
-    ah_project_log "moving embedded project source $source_root -> $build_root"
+
+    source_is_mount=0
+    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$source_root"; then
+      source_is_mount=1
+    fi
+
     mkdir -p "$(dirname "$build_root")"
     rm -rf "$build_root"
-    mv "$source_root" "$build_root"
-    ln -s "$build_root" "$source_root"
+    if [[ "$source_is_mount" != "1" ]] && mv "$source_root" "$build_root"; then
+      ah_project_log "moving embedded project source $source_root -> $build_root"
+      ln -s "$build_root" "$source_root"
+    else
+      ah_project_log "materializing embedded mounted project source $source_root -> $build_root"
+      ah_project_clone_dirty_tracked_source "$source_root" "$build_root" "$require_platform"
+      return
+    fi
     ah_project_verify_source_root "$build_root" || return 1
     if [[ "$require_platform" == "1" && ! -e "$build_root/platform/.git" ]]; then
       ah_project_fail "platform submodule is not available at '$build_root/platform'"
@@ -312,7 +373,8 @@ ah_project_checkout_from_source() {
   fi
 
   mkdir -p "$(dirname "$build_root")"
-  if [[ ! -d "$build_root/.git" && ! -f "$build_root/.git" ]]; then
+  ah_project_mark_git_source_safe "$source_root" || return 1
+  if ! ah_project_path_is_git_checkout "$build_root"; then
     ah_project_log "cloning project source $source_root -> $build_root"
     rm -rf "$build_root"
     git clone "$source_root" "$build_root"
@@ -323,6 +385,89 @@ ah_project_checkout_from_source() {
   fi
 
   ah_project_init_submodules_from_source "$source_root" "$build_root" "$require_platform"
+}
+
+ah_project_clone_dirty_tracked_source() {
+  local source_root="$1"
+  local build_root="$2"
+  local require_platform="${3:-1}"
+
+  ah_project_mark_git_source_safe "$source_root" || return 1
+  git clone "$source_root" "$build_root"
+  ah_project_apply_dirty_tracked_diff "$source_root" "$build_root" 1 || return 1
+  ah_project_init_submodules_from_source "$source_root" "$build_root" "$require_platform" ||
+    return 1
+  ah_project_apply_submodule_dirty_tracked_diffs "$source_root" "$build_root" 1 || return 1
+  ah_project_verify_source_root "$build_root" || return 1
+  if [[ "$require_platform" == "1" && ! -e "$build_root/platform/.git" ]]; then
+    ah_project_fail "platform submodule is not available at '$build_root/platform'"
+    return 1
+  fi
+}
+
+ah_project_apply_dirty_tracked_diff() {
+  local source_root="$1"
+  local build_root="$2"
+  local precomputed_only="${3:-0}"
+  local diff_file cleanup_diff
+
+  cleanup_diff=0
+  diff_file="$source_root/.ah-vm-dirty.patch"
+  if [[ ! -r "$diff_file" ]]; then
+    if [[ "$precomputed_only" == "1" ]]; then
+      return 0
+    fi
+    diff_file="$(mktemp)"
+    cleanup_diff=1
+    if ! git -C "$source_root" diff --binary --ignore-submodules=all HEAD -- >"$diff_file"; then
+      rm -f "$diff_file"
+      ah_project_fail "could not compute dirty tracked diff for '$source_root'"
+      return 1
+    fi
+  fi
+
+  if [[ -s "$diff_file" ]]; then
+    ah_project_log "applying dirty tracked diff $source_root -> $build_root"
+    if ! git -C "$build_root" apply --binary --whitespace=nowarn "$diff_file"; then
+      if [[ "$cleanup_diff" == "1" ]]; then
+        rm -f "$diff_file"
+      fi
+      ah_project_fail "could not apply dirty tracked diff to '$build_root'"
+      return 1
+    fi
+  fi
+  if [[ "$cleanup_diff" == "1" ]]; then
+    rm -f "$diff_file"
+  fi
+}
+
+ah_project_apply_submodule_dirty_tracked_diffs() {
+  local source_root="$1"
+  local build_root="$2"
+  local precomputed_only="${3:-0}"
+
+  if [[ ! -f "$source_root/.gitmodules" ]]; then
+    return 0
+  fi
+
+  local entries
+  entries="$(git -C "$source_root" config -f .gitmodules --get-regexp '^submodule\..*\.path$' || true)"
+  if [[ -z "$entries" ]]; then
+    return 0
+  fi
+
+  local key path source_submodule build_submodule
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    key="${entry%%[[:space:]]*}"
+    path="${entry#*[[:space:]]}"
+    source_submodule="$source_root/$path"
+    build_submodule="$build_root/$path"
+    if ah_project_path_is_git_checkout "$source_submodule" &&
+      ah_project_path_is_git_checkout "$build_submodule"; then
+      ah_project_apply_dirty_tracked_diff "$source_submodule" "$build_submodule" "$precomputed_only" || return 1
+    fi
+  done <<<"$entries"
 }
 
 ah_project_init_submodules_from_source() {
@@ -366,7 +511,8 @@ ah_project_rewrite_submodule_urls_from_source() {
     name="${name%.path}"
     source_submodule="$source_root/$path"
 
-    if [[ -d "$source_submodule/.git" || -f "$source_submodule/.git" ]]; then
+    if ah_project_path_is_git_checkout "$source_submodule"; then
+      ah_project_mark_git_source_safe "$source_submodule" || return 1
       git -C "$build_root" config "submodule.$name.url" "$source_submodule"
     elif [[ "$name" == "platform" && "$require_platform" == "1" ]]; then
       ah_project_fail "platform submodule source '$source_submodule' is missing"
@@ -374,7 +520,6 @@ ah_project_rewrite_submodule_urls_from_source() {
     fi
   done <<<"$entries"
 }
-
 ah_project_warm_nix_develop() {
   local build_root="$1"
   if [[ ! -f "$build_root/flake.nix" ]]; then

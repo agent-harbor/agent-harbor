@@ -39,6 +39,7 @@ fn create_opts<'a>(name: &'a str, image: &'a str) -> VmCreateOptions<'a> {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     }
 }

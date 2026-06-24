@@ -17,6 +17,7 @@ ah-cloud-bootstrap = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # SC25 C3: DockerOrchestrator probes $PATH for docker/podman/nerdctl.

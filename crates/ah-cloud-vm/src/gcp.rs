@@ -696,6 +696,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         };
         let id = orch.create_vm(&opts).expect("create");
@@ -751,6 +752,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         };
         let payload = crate::aws::stub_bootstrap(&opts);
@@ -920,6 +922,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         };
         let id = orch.create_vm(&opts).unwrap();
@@ -1062,6 +1065,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         };
         match orch.create_vm(&opts) {

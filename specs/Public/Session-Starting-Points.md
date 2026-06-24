@@ -1,7 +1,7 @@
 ---
 title: Session Starting Points
-status: Draft
-last_updated: 2026-02-20
+status: Draft, Partially Implemented
+last_updated: 2026-06-24
 ---
 
 # Session Starting Points
@@ -744,6 +744,50 @@ Checking starting points...
 ## Implementation Status
 
 See [Session-Starting-Points.plan.org](Session-Starting-Points.plan.org) for implementation milestones and progress tracking.
+
+Current implementation notes:
+
+- The reusable `StartingPointProvider` layer exists in
+  `crates/ah-starting-point/`, with host filesystem providers, cost-based
+  selection helpers, local CLI/REST surfaces, and focused integration tests.
+- `ah vm starting-point --clean` exists for Linux VM recipes and
+  devcontainer recipes. It materializes a Layer-4 image from the project's
+  Layer-3 recipe, checks out the requested commit via host-created Git
+  bundles, runs the configured starting-point build command, runs the
+  configured verification command, and caches the result by recipe content,
+  helper script content, AH binary digest, Layer-3 cache key, and target
+  commit.
+- The clean VM/devcontainer recipe path is a practical Layer-4 image
+  materialization path. It is not yet the full long-lived VM/container model
+  where the target environment exposes its own REST access point and performs
+  all `StartingPointProvider` operations internally.
+- Cross-environment dirty delta primitives exist in `ah-workspace-delta`, but
+  `ah vm starting-point --dirty` and remote VM/devcontainer
+  `--starting-point dirty` intentionally fail closed until the delta
+  application path is wired through the target environment REST API. Direct
+  host-share copying is not an acceptable fallback.
+- Recipe build contexts for VM/devcontainer Layer-3 images are VCS-filtered and
+  may carry host-computed patches for tracked dirty files so a dirty local
+  checkout can be reproduced inside an isolated guest-local workspace. Clean
+  Layer-4 starting points still reset to the requested committed ref and must
+  not depend on uncommitted host filesystem artifacts.
+
+Validation expectations for VM/devcontainer review sessions:
+
+- First materialization at a commit may run the configured build command; a
+  repeated materialization with the same inputs should report a Layer-4 cache
+  hit or a much shorter no-work path.
+- Logs should show the Layer-3 project image selection, the
+  `agent-harbor-starting-point` stage, the configured build/verify commands,
+  and the final starting-point image tag
+  `startingpoint-<short-sha>-<materialization-hash>`.
+- The warmed workspace should be verified by observing incremental build
+  behavior in later agent-session logs, not just by confirming that the image
+  exists.
+- Dirty cross-environment mode remains incomplete until a session can apply an
+  `ah-workspace-delta` payload through the target REST API, run the configured
+  post-delta build command inside the environment, and snapshot that state
+  without copying host build artifacts.
 
 ## Related Specifications
 

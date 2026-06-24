@@ -36,7 +36,7 @@
 //!     name: Some("test-vm"),
 //!     image: "ubuntu:22.04",
 //!     cpus: None, memory_mb: None, disk_gb: None,
-//!     mounts: vec![], cloud_init: None,
+//!     mounts: vec![], ssh_user: None, cloud_init: None,
 //! }).unwrap();
 //!
 //! mock.start_vm(&vm_id).unwrap();
@@ -293,14 +293,56 @@ impl VmOrchestrator for MockVmOrchestrator {
         Ok(self.images.lock().expect("lock poisoned").clone())
     }
 
-    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+    fn import_image(&self, source: &std::path::Path, alias: &str) -> Result<String, VmError> {
         self.record(
-            "create_vm",
+            "import_image",
             vec![
-                format!("image={}", opts.image),
-                format!("name={}", opts.name.unwrap_or("<auto>")),
+                format!("source={}", source.display()),
+                format!("alias={alias}"),
             ],
         );
+        self.images.lock().expect("lock poisoned").push(alias.to_owned());
+        self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .insert(alias.to_owned(), chrono::Utc::now());
+        Ok(alias.to_owned())
+    }
+
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        let mut args = vec![
+            format!("image={}", opts.image),
+            format!("name={}", opts.name.unwrap_or("<auto>")),
+            format!("ssh_user={}", opts.ssh_user.unwrap_or("<default>")),
+            format!(
+                "cpus={}",
+                opts.cpus
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "<default>".to_string())
+            ),
+            format!(
+                "memory_mb={}",
+                opts.memory_mb
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "<default>".to_string())
+            ),
+            format!(
+                "disk_gb={}",
+                opts.disk_gb
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "<default>".to_string())
+            ),
+        ];
+        for mount in &opts.mounts {
+            args.push(format!(
+                "mount={}:{}:{}:{:?}",
+                mount.name,
+                mount.host_path.display(),
+                mount.guest_path,
+                mount.mode
+            ));
+        }
+        self.record("create_vm", args);
 
         // If a name is provided, check for duplicates.
         if let Some(name) = opts.name {
@@ -327,7 +369,7 @@ impl VmOrchestrator for MockVmOrchestrator {
             ssh_endpoint: Some(SshEndpoint {
                 host: "127.0.0.1".to_owned(),
                 port: ssh_port,
-                user: "root".to_owned(),
+                user: opts.ssh_user.unwrap_or("root").to_owned(),
                 identity_file: None,
             }),
         };
@@ -555,6 +597,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         }
     }
@@ -568,6 +611,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: vec![],
+            ssh_user: None,
             cloud_init: None,
         }
     }

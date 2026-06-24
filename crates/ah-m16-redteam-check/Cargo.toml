@@ -43,18 +43,16 @@ name = "ah-m16-redteam-check"
 path = "src/main.rs"
 
 [dependencies]
-ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 ah-auth = { path = "../../platform/crates/ah-auth" }
 ah-billing = { path = "../../platform/crates/ah-billing" }
 ah-cli = { path = "../ah-cli" }
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 ah-vault-sync = { path = "../../platform/crates/ah-vault-sync" }
-axum = { version = "0.7", features = ["macros"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 anyhow = { workspace = true }
+axum = { version = "0.7", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4"] }
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
@@ -62,6 +60,8 @@ sqlx = { version = "0.8", default-features = false, features = [
   "any",
   "migrate",
 ] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

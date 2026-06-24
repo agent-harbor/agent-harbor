@@ -107,16 +107,6 @@ members = [
   "crates/ah-logging",
   # Agent loop detection for anti-halting system
   "crates/ah-loop-detector",
-  "crates/ah-macos-launcher",
-  # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
-  "crates/ah-manager-agent",
-  # Durable-Execution-State-and-HA M5 system-test harness (two-replica failover
-  # against a shared Postgres for the nixos_test_sharded_two_replicas_failover).
-  "crates/ah-m5-failover-check",
-  # Durable-Execution-State-and-HA M8 fault-injection gate harness (drives the
-  # REAL durable-HA stores/reconciler/workers under deterministic faults for the
-  # multi-node cell harness gate tests).
-  "crates/ah-m8-faults-check",
   # Platform M0 minimal-hosted-cell multi-node harness (drives the REAL
   # hosted-cell boot, the L4 executor-gateway exec ingress, a genuine
   # per-session microVM, and the Postgres failover smoke for the
@@ -127,6 +117,16 @@ members = [
   # code through a red-team runner + independent verifier for the
   # ah-m16-hosted-cell-test NixOS VM test and the redteam_* verification tests).
   "crates/ah-m16-redteam-check",
+  # Durable-Execution-State-and-HA M5 system-test harness (two-replica failover
+  # against a shared Postgres for the nixos_test_sharded_two_replicas_failover).
+  "crates/ah-m5-failover-check",
+  # Durable-Execution-State-and-HA M8 fault-injection gate harness (drives the
+  # REAL durable-HA stores/reconciler/workers under deterministic faults for the
+  # multi-node cell harness gate tests).
+  "crates/ah-m8-faults-check",
+  "crates/ah-macos-launcher",
+  # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
+  "crates/ah-manager-agent",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",

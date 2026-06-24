@@ -244,6 +244,7 @@ async fn process_create(
             memory_mb: None,
             disk_gb: None,
             mounts: Vec::new(),
+            ssh_user: None,
             cloud_init: None,
         };
         match adapter_for_blocking.create_vm_with_idempotency(

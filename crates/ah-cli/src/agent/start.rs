@@ -132,6 +132,120 @@ fn materialize_clean_devcontainer_starting_point_image(start_dir: &Path) -> anyh
         })
 }
 
+async fn resolve_vm_starting_point_image_with<F, Fut>(
+    from_snapshot: Option<&str>,
+    starting_point: Option<&StartingPointMode>,
+    vm_name: Option<&str>,
+    materialize_clean: F,
+) -> anyhow::Result<Option<String>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    if let Some(snapshot) = from_snapshot {
+        anyhow::bail!(
+            "remote VM --from-snapshot '{snapshot}' is not wired to in-VM \
+             starting-point restoration yet; use --starting-point clean to \
+             materialize a Layer-4 Linux VM image"
+        );
+    }
+
+    match starting_point {
+        None | Some(StartingPointMode::Auto) => Ok(None),
+        Some(StartingPointMode::Clean) => {
+            if let Some(name) = vm_name {
+                anyhow::bail!(
+                    "remote VM --starting-point clean cannot be combined with \
+                     --vm-name '{name}' yet, because --vm-name selects an existing \
+                     VM rather than a base image. Omit --vm-name so Agent Harbor \
+                     can create a temporary VM from the materialized Layer-4 image."
+                );
+            }
+            materialize_clean().await.map(Some)
+        }
+        Some(StartingPointMode::Dirty) => anyhow::bail!(
+            "remote VM --starting-point dirty requires cross-environment \
+             ah-workspace-delta application inside the target VM before image \
+             materialization"
+        ),
+        Some(StartingPointMode::Specific(id)) => anyhow::bail!(
+            "remote VM --starting-point {id} is not wired to in-VM starting-point \
+             restoration yet"
+        ),
+    }
+}
+
+fn materialize_clean_vm_starting_point_image(
+    start_dir: &Path,
+    orch: Arc<dyn VmOrchestrator>,
+    backend: Option<String>,
+) -> anyhow::Result<String> {
+    let recipe_path = discover_linux_vm_recipe(start_dir)?;
+    let args = crate::vm::recipe::VmStartingPointArgs {
+        from_recipe: Some(recipe_path),
+        clean: true,
+        dirty: false,
+        r#ref: None,
+        backend,
+        dry_run: false,
+    };
+    let output = crate::vm::recipe::run_vm_starting_point(orch, &args, Some(start_dir), true)?;
+    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+        .context("parse `ah vm starting-point --json` output")?;
+    parsed
+        .pointer("/build/image")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah vm starting-point --json` did not include a build.image field: {output}"
+            )
+        })
+}
+
+fn discover_linux_vm_recipe(start_dir: &Path) -> anyhow::Result<PathBuf> {
+    let mut cur = if start_dir.as_os_str().is_empty() {
+        std::env::current_dir().context("get cwd")?
+    } else if start_dir.is_file() {
+        start_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        start_dir.to_path_buf()
+    };
+
+    loop {
+        let linux_candidate = cur.join(".ah").join("vm-recipe-linux.toml");
+        if linux_candidate.is_file() {
+            return Ok(linux_candidate);
+        }
+
+        let vm_candidate = cur.join(".ah").join("vm-recipe.toml");
+        if vm_candidate.is_file() {
+            let text = fs::read_to_string(&vm_candidate)
+                .with_context(|| format!("read recipe {}", vm_candidate.display()))?;
+            let recipe = ah_vm_recipe::Recipe::from_str(&text)
+                .with_context(|| format!("parse recipe {}", vm_candidate.display()))?;
+            if recipe.base.family.starts_with("linux-") {
+                return Ok(vm_candidate);
+            }
+        }
+
+        if cur.join(".git").exists() || cur.join(".hg").exists() || cur.join(".jj").exists() {
+            anyhow::bail!(
+                "no .ah/vm-recipe-linux.toml or Linux .ah/vm-recipe.toml found between cwd \
+                 and the nearest VCS root ({})",
+                cur.display()
+            );
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent.to_path_buf(),
+            None => anyhow::bail!(
+                "no .ah/vm-recipe-linux.toml or Linux .ah/vm-recipe.toml found above {}",
+                start_dir.display()
+            ),
+        }
+    }
+}
+
 fn discover_devcontainer_recipe(start_dir: &Path) -> anyhow::Result<PathBuf> {
     let mut cur = if start_dir.as_os_str().is_empty() {
         std::env::current_dir().context("get cwd")?
@@ -4972,6 +5086,36 @@ impl AgentStartArgs {
         .await
     }
 
+    async fn resolve_vm_starting_point_image(
+        &self,
+        working_dir: &Path,
+    ) -> anyhow::Result<Option<String>> {
+        resolve_vm_starting_point_image_with(
+            self.from_snapshot.as_deref(),
+            self.starting_point.as_ref(),
+            self.vm_name.as_deref(),
+            || {
+                let start_dir = working_dir.to_path_buf();
+                let args = self.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let orch = args.create_vm_orchestrator()?;
+                        let backend = Some(orch.id().to_string());
+                        let orch: Arc<dyn VmOrchestrator> = orch.into();
+                        materialize_clean_vm_starting_point_image(&start_dir, orch, backend)
+                    })
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "clean VM starting-point materialization task panicked: {err}"
+                        )
+                    })?
+                }
+            },
+        )
+        .await
+    }
+
     /// Run the agent inside a virtual machine using the VM orchestrator.
     ///
     /// This method follows the same pattern as [`run_in_devcontainer`] but uses
@@ -4998,7 +5142,8 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<()> {
-        self.validate_vm_starting_point_support()?;
+        let starting_point_image =
+            self.resolve_vm_starting_point_image(&config.working_dir).await?;
 
         // Steps 1+2: Construct the VM orchestrator and get/create the VM.
         //
@@ -5012,6 +5157,7 @@ impl AgentStartArgs {
         // the async thread); temporary-VM teardown reconstructs it below.
         let (vm_id, is_temporary) = {
             let args = self.clone();
+            let starting_point_image = starting_point_image.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool)> {
                 let orchestrator = args.create_vm_orchestrator()?;
                 tracing::info!(
@@ -5043,13 +5189,15 @@ impl AgentStartArgs {
                 } else {
                     let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
                     tracing::info!(vm_name = %vm_name, "creating temporary VM");
+                    let image = starting_point_image.as_deref().unwrap_or("default");
                     let opts = VmCreateOptions {
                         name: Some(&vm_name),
-                        image: "default",
+                        image,
                         cpus: None,
                         memory_mb: None,
                         disk_gb: None,
                         mounts: vec![],
+                        ssh_user: None,
                         cloud_init: None,
                     };
                     let id = orchestrator
@@ -5091,32 +5239,6 @@ impl AgentStartArgs {
         }
 
         result
-    }
-
-    fn validate_vm_starting_point_support(&self) -> anyhow::Result<()> {
-        if let Some(snapshot) = self.from_snapshot.as_deref() {
-            anyhow::bail!(
-                "remote VM --from-snapshot '{snapshot}' is not wired to in-VM starting-point \
-                 restoration yet; VM recipe starting-point materialization must be implemented \
-                 before VM sessions can safely honor this selector"
-            );
-        }
-
-        match self.starting_point.as_ref() {
-            None | Some(StartingPointMode::Auto) => Ok(()),
-            Some(StartingPointMode::Clean) => anyhow::bail!(
-                "remote VM --starting-point clean is not wired yet; `ah vm starting-point` \
-                 currently fails closed for VM recipes until scripts/dev-vm/stage3-starting-point.sh \
-                 is integrated into the VM launch path"
-            ),
-            Some(StartingPointMode::Dirty) => anyhow::bail!(
-                "remote VM --starting-point dirty requires cross-environment ah-workspace-delta \
-                 application inside the target VM before materialization"
-            ),
-            Some(StartingPointMode::Specific(id)) => anyhow::bail!(
-                "remote VM --starting-point {id} is not wired to in-VM starting-point restoration yet"
-            ),
-        }
     }
 
     /// Execute the agent inside the VM.
@@ -9640,6 +9762,72 @@ trust_level = "trusted"
         );
     }
 
+    #[tokio::test]
+    async fn vm_clean_starting_point_materializes_temporary_vm_image() {
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            None,
+            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string()) },
+        )
+        .await
+        .expect("clean VM starting point should materialize");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123"),
+            "VM clean starting points must create temporary VMs from the Layer-4 image"
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_auto_starting_point_keeps_default_base_image() {
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            None,
+            || async { anyhow::bail!("auto must not materialize") },
+        )
+        .await
+        .expect("auto should leave VM image selection unchanged");
+
+        assert_eq!(image, None);
+    }
+
+    #[tokio::test]
+    async fn vm_clean_starting_point_rejects_existing_vm_name() {
+        let error = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            Some("existing-vm"),
+            || async { anyhow::bail!("existing VM path must not materialize") },
+        )
+        .await
+        .expect_err("clean VM starting point cannot target an existing VM yet");
+
+        assert!(
+            error.to_string().contains("--vm-name 'existing-vm'"),
+            "diagnostic should explain the --vm-name conflict, got: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_dirty_starting_point_fails_closed_until_delta_is_wired() {
+        let error = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            None,
+            || async { anyhow::bail!("dirty must not materialize through clean path") },
+        )
+        .await
+        .expect_err("dirty remote VM starting points require delta plumbing");
+
+        assert!(
+            error.to_string().contains("ah-workspace-delta"),
+            "diagnostic should point at the missing delta path, got: {error:#}"
+        );
+    }
+
     // ---------------------------------------------------------------------------
     // VM orchestrator selection (Dev-VM-Sessions.md M1)
     // ---------------------------------------------------------------------------
@@ -9746,21 +9934,6 @@ trust_level = "trusted"
                 && message.contains("cannot boot devcontainers")
                 && !message.contains("vm_provisioning supports"),
             "diagnostic should explain the missing daemon route without falling into VM-only provisioning, got: {message}"
-        );
-    }
-
-    #[test]
-    fn vm_clean_starting_point_fails_closed_until_vm_stage_is_wired() {
-        let mut args = vm_orch_test_args("vm", "qemu", "linux");
-        args.starting_point = Some(StartingPointMode::Clean);
-
-        let error = args
-            .validate_vm_starting_point_support()
-            .expect_err("VM clean starting points are not wired");
-
-        assert!(
-            error.to_string().contains("stage3-starting-point.sh"),
-            "diagnostic should name the missing VM Layer-4 stage, got: {error:#}"
         );
     }
 

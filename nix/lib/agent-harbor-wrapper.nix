@@ -22,6 +22,7 @@
   export AH_BIN="\''${AH_BIN:-$out/bin/ah}"
   export AH_NIX_STORE_BIN="\''${AH_NIX_STORE_BIN:-${pkgs.nix}/bin/nix-store}"
   export AH_SANDBOX_TOOLS_DIR="\''${AH_SANDBOX_TOOLS_DIR:-${sandboxToolsDir}}"
+  export PATH="$out/bin:\''${PATH:-}"
 
   if [ "\''${AH_ACTIVATION_STORE:-}" != "" ] && [ "\''${AH_RUNTIME_GC_ROOT:-}" = "" ]; then
     gc_roots_dir="\''${AH_NIX_GC_ROOTS_DIR:-\''${XDG_STATE_HOME:-\''${HOME:-/tmp}/.local/state}/agent-harbor/nix-gcroots}"

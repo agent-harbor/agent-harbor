@@ -119,6 +119,119 @@ fn agent_harbor_recipe_cache_key_is_stable() {
 }
 
 #[test]
+fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
+    let repo = repo_root();
+    let recipe_path = repo.join(".ah").join("vm-recipe-linux.toml");
+    let text = std::fs::read_to_string(&recipe_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", recipe_path.display()));
+    let recipe = Recipe::from_str(&text)
+        .unwrap_or_else(|error| panic!("failed to parse {}: {error}", recipe_path.display()));
+
+    assert_eq!(recipe.recipe.name, "agent-harbor");
+    assert_eq!(recipe.base.kind, BaseKind::Vm);
+    assert_eq!(recipe.base.family, "linux-nixos-24.11");
+    assert_eq!(
+        recipe.base.effective_flavor().map(|flavor| flavor.to_string()),
+        Some("nixos".to_string())
+    );
+    assert_eq!(
+        recipe.base.ssh_user.as_deref(),
+        Some("agent"),
+        "Linux QEMU project recipes must use the base image's sudo-capable agent user"
+    );
+    assert_eq!(
+        recipe.base.cpus,
+        Some(4),
+        "Linux VM recipe must declare enough vCPUs for incremental build priming"
+    );
+    assert_eq!(
+        recipe.base.memory_mb,
+        Some(8192),
+        "Linux VM recipe must declare enough memory for Nix devshell warmup"
+    );
+    assert_eq!(
+        recipe.base.disk_gb,
+        Some(80),
+        "Linux VM recipe must declare enough disk for Nix store and cargo target cache"
+    );
+    assert_eq!(recipe.recipe.output_image_pattern, "ah-{family}-{project}");
+
+    let stage = recipe.stages.first().expect("Linux VM recipe must declare a bootstrap stage");
+    assert_eq!(stage.name, "agent-harbor-linux-vm-bootstrap");
+    assert_eq!(
+        stage.script,
+        "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"
+    );
+    assert_eq!(stage.user.as_deref(), Some("agent"));
+    assert!(
+        stage
+            .shares
+            .iter()
+            .any(|share| { share.host == "." && share.tag == "workspaces" && share.mode == "ro" }),
+        "Linux VM recipe must mount the host checkout read-only"
+    );
+    assert!(
+        stage
+            .cache_key_inputs
+            .iter()
+            .any(|path| path == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+        "shared project bootstrap helper must participate in the Linux VM cache key"
+    );
+    assert!(
+        stage.host_files.iter().any(|host_file| {
+            host_file.source == "target/debug/ah"
+                && host_file.dest == "/tmp/ah-vm-build/host-ah"
+                && host_file.strip
+                && host_file.optional
+        }),
+        "Linux VM recipe must inject only the stripped host-built ah binary"
+    );
+    assert_eq!(
+        stage.env.0.get("AH_NIX_DEVSHELL").map(String::as_str),
+        Some("vm-review"),
+        "Linux VM recipe must use the small VM review devshell"
+    );
+    assert_eq!(
+        stage.env.0.get("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT").map(String::as_str),
+        Some("1"),
+        "Linux VM recipe must move the VCS-filtered embedded context so dirty tracked files are preserved"
+    );
+    let build_command = stage
+        .env
+        .0
+        .get("AH_STARTING_POINT_BUILD_COMMAND")
+        .expect("Linux VM recipe must declare a starting-point build command");
+    for package in ["ah-cli", "ah-rest-server", "ah-vm", "ah-vm-recipe"] {
+        assert!(
+            build_command.contains(&format!("-p {package}")),
+            "Linux VM recipe must prime the review package {package}; got {build_command}"
+        );
+    }
+    assert!(
+        !build_command.contains("--workspace"),
+        "Linux VM recipe must not warm the full workspace in starting points; got {build_command}"
+    );
+
+    let script_path = repo.join(&stage.script);
+    let script = std::fs::read_to_string(&script_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", script_path.display()));
+    assert!(
+        script.contains("agent-harbor-project-common.sh")
+            && script.contains("ah_project_checkout_from_source")
+            && script.contains("ah_project_warm_nix_develop"),
+        "Linux VM bootstrap must keep project setup in the shared helper"
+    );
+    assert!(
+        !script.contains("/Volumes/My Shared Files") && !script.contains("TART"),
+        "Linux VM bootstrap must not depend on Tart/macOS share conventions"
+    );
+    assert!(
+        script.contains("/run/wrappers/bin") && script.contains("/run/current-system/sw/bin"),
+        "Linux VM bootstrap must put NixOS setuid wrappers on PATH before using sudo"
+    );
+}
+
+#[test]
 fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
     let repo = repo_root();
     for recipe_name in [
@@ -170,6 +283,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             stage.env.0.get("AH_STARTING_POINT_BUILD_COMMAND").unwrap_or_else(|| {
                 panic!("{recipe_name} must declare AH_STARTING_POINT_BUILD_COMMAND")
             });
+        let verify_command =
+            stage.env.0.get("AH_STARTING_POINT_VERIFY_COMMAND").unwrap_or_else(|| {
+                panic!("{recipe_name} must declare AH_STARTING_POINT_VERIFY_COMMAND")
+            });
         assert_ne!(
             source_root, build_root,
             "{recipe_name} must not build in the mounted source checkout"
@@ -196,11 +313,28 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             }),
             "{recipe_name} must copy only a stripped target/debug/ah as an optional host_file instead of copying target/"
         );
+        for package in ["ah-cli", "ah-rest-server", "ah-vm", "ah-vm-recipe"] {
+            assert!(
+                build_command.contains(&format!("-p {package}")),
+                "{recipe_name} must prime the review package {package}; got {build_command}"
+            );
+        }
         assert!(
-            build_command.contains("cargo check --workspace --all-targets")
+            !build_command.contains("--workspace")
                 && !build_command.contains("cargo build --workspace --tests"),
-            "{recipe_name} must use a lean starting-point build command, got {build_command}"
+            "{recipe_name} must use a bounded review starting-point build command, got {build_command}"
         );
+        assert!(
+            verify_command.contains("--quiet") && !verify_command.contains("--workspace"),
+            "{recipe_name} must use a bounded quiet verification command, got {verify_command}"
+        );
+        if recipe_name == ".ah/devcontainer-recipe.toml" {
+            assert_eq!(
+                stage.env.0.get("AH_NIX_DEVSHELL").map(String::as_str),
+                Some("vm-review"),
+                "Nix devcontainer recipe must use the small VM review devshell"
+            );
+        }
 
         let bootstrap_script = fs::read_to_string(
             repo.join("scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"),
@@ -230,6 +364,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             bootstrap_script
                 .contains("ah_project_checkout_from_source \"$SOURCE_ROOT\" \"$PROJECT_ROOT\" 1"),
             "devcontainer bootstrap must use the shared checkout helper so embedded contexts are moved instead of cloned"
+        );
+        assert!(
+            bootstrap_script.contains("/run/wrappers/bin"),
+            "NixOS-derived devcontainer bootstrap must put setuid wrappers on PATH before sudo"
         );
         assert!(
             !bootstrap_script.contains("awk"),
@@ -302,6 +440,51 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     assert!(
         !stage.contains("rsync"),
         "dirty starting-point stage must not copy the host share into the guest workspace"
+    );
+    assert!(
+        stage.contains("/run/wrappers/bin"),
+        "starting-point stage must preserve the NixOS sudo wrapper path"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_logged_command_preserves_failure_status() {
+    let repo = repo_root();
+    let stage_path = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+eval "$(sed -n '/^ah_starting_point_run_logged()/,/^}/p' "$1")"
+ah_starting_point_run_logged "intentional failure" bash -lc 'exit 7'
+printf 'unexpected success\n'
+"#,
+        )
+        .arg("--")
+        .arg(&stage_path)
+        .output()
+        .expect("run extracted starting-point logging helper");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "helper must return the original failing status; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("failed with exit code 7"),
+        "helper must report the original failing status; stderr={stderr:?}"
+    );
+    assert!(
+        !stdout.contains("unexpected success"),
+        "set -e caller must still stop after the helper returns failure; stdout={stdout:?}"
     );
 }
 
@@ -594,6 +777,80 @@ AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --wor
     assert!(
         !log.contains("nix\n") && !log.contains("sudo\n"),
         "cached devshell execution must not call nix or sudo; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_warms_configured_nix_devshell() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let build_root = temp.path().join("agent-harbor");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&build_root).expect("create fake build root");
+    fs::write(build_root.join("flake.nix"), "{ outputs = _: {}; }\n").expect("write fake flake");
+    let log_path = temp.path().join("invocations.log");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+printf 'args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_NIX_DEVSHELL=vm-review ah_project_warm_nix_develop "$2"
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&build_root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .output()
+        .expect("run helper with fake nix");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_warms_configured_nix_devshell",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warming nix develop path:.#vm-review"),
+        "helper should report the configured devshell ref; stderr={stderr:?}"
+    );
+    let log = fs::read_to_string(&log_path).expect("read invocation log");
+    assert!(
+        log.contains("args=develop path:.#vm-review --accept-flake-config --command true"),
+        "helper should warm the configured devshell ref; log={log:?}"
     );
 }
 
@@ -972,6 +1229,386 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
 }
 
 #[test]
+fn agent_harbor_project_common_copies_embedded_mount_context_without_cloning() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    let build_root = temp.path().join("home").join("agent").join("agent-harbor");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&source_root).expect("create source root");
+
+    command_stdout_for_test(
+        "git init embedded source fixture",
+        Command::new("git").arg("-C").arg(&source_root).arg("init"),
+    );
+    command_stdout_for_test(
+        "git config embedded source fixture user.email",
+        Command::new("git").arg("-C").arg(&source_root).args([
+            "config",
+            "user.email",
+            "test@example.invalid",
+        ]),
+    );
+    command_stdout_for_test(
+        "git config embedded source fixture user.name",
+        Command::new("git")
+            .arg("-C")
+            .arg(&source_root)
+            .args(["config", "user.name", "Test User"]),
+    );
+    fs::write(source_root.join("tracked.txt"), "clean tracked content\n")
+        .expect("write clean source file");
+    command_stdout_for_test(
+        "git add embedded source fixture",
+        Command::new("git").arg("-C").arg(&source_root).args(["add", "tracked.txt"]),
+    );
+    command_stdout_for_test(
+        "git commit embedded source fixture",
+        Command::new("git")
+            .arg("-C")
+            .arg(&source_root)
+            .args(["commit", "-m", "fixture"]),
+    );
+    fs::write(source_root.join("tracked.txt"), "dirty tracked content\n")
+        .expect("write dirty source file");
+    fs::write(source_root.join("untracked.txt"), "must not copy\n")
+        .expect("write untracked source file");
+    let dirty_patch = Command::new("git")
+        .arg("-C")
+        .arg(&source_root)
+        .args(["diff", "--binary", "--ignore-submodules=all", "HEAD", "--"])
+        .output()
+        .expect("compute dirty source patch");
+    assert!(
+        dirty_patch.status.success(),
+        "git diff failed: {}",
+        String::from_utf8_lossy(&dirty_patch.stderr)
+    );
+    fs::write(source_root.join(".ah-vm-dirty.patch"), dirty_patch.stdout)
+        .expect("write precomputed dirty patch");
+
+    let mountpoint_script = bin_dir.join("mountpoint");
+    fs::write(
+        &mountpoint_script,
+        r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "-q" ]]; then
+  exit 0
+fi
+exit 64
+"#,
+    )
+    .expect("write fake mountpoint");
+    fs::set_permissions(&mountpoint_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake mountpoint");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3" 0
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&build_root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("run embedded mount context checkout helper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_copies_embedded_mount_context_without_cloning",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(build_root.join("tracked.txt")).expect("read copied tracked file"),
+        "dirty tracked content\n",
+        "embedded mount source must be copied into the writable build root"
+    );
+    assert!(
+        build_root.join(".git").exists(),
+        "embedded mount materialization must produce a writable git checkout"
+    );
+    assert!(
+        !build_root.join("untracked.txt").exists(),
+        "embedded mount materialization must not copy untracked host files"
+    );
+    assert!(
+        source_root.join("tracked.txt").is_file(),
+        "mounted source root should remain available when it cannot be renamed"
+    );
+    assert!(
+        !fs::symlink_metadata(&source_root)
+            .expect("source root metadata")
+            .file_type()
+            .is_symlink(),
+        "mounted source root must not be replaced by a symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_harbor_project_common_accepts_symlinked_git_metadata_without_git_on_path() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    fs::create_dir_all(&source_root).expect("create source root");
+    std::os::unix::fs::symlink(
+        "../.repo/projects/agent-harbor.git",
+        source_root.join(".git"),
+    )
+    .expect("create symlinked .git metadata");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+PATH=/no-git-on-path
+source "$1"
+ah_project_verify_source_root "$2"
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .output()
+        .expect("run source-root verification helper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_accepts_symlinked_git_metadata_without_git_on_path",
+            &output,
+        );
+        panic!(
+            "source-root verification rejected symlinked .git metadata; full output written to {}",
+            log.display()
+        );
+    }
+}
+
+#[test]
+fn agent_harbor_project_common_marks_mounted_git_source_safe_before_clone() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    let build_root = temp.path().join("home").join("agent").join("agent-harbor");
+    let bin_dir = temp.path().join("bin");
+    let git_log = temp.path().join("fake-git.log");
+    fs::create_dir_all(source_root.join(".git")).expect("create source git dir");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+
+    let fake_git = bin_dir.join("git");
+    fs::write(
+        &fake_git,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$AH_FAKE_GIT_LOG"
+
+if [[ "${1:-}" == "-C" && "${3:-}" == "rev-parse" ]]; then
+  if [[ -e "$2/.git" || -L "$2/.git" ]]; then
+    printf 'true\n'
+    exit 0
+  fi
+  exit 1
+fi
+
+if [[ "${1:-}" == "config" && "${2:-}" == "--global" && "${3:-}" == "--add" && "${4:-}" == "safe.directory" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "clone" ]]; then
+  mkdir -p "$3/.git"
+  exit 0
+fi
+
+exit 0
+"#,
+    )
+    .expect("write fake git");
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).expect("chmod fake git");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_checkout_from_source "$2" "$3" 0
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&source_root)
+        .arg(&build_root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_FAKE_GIT_LOG", &git_log)
+        .env("HOME", temp.path().join("home").join("agent"))
+        .output()
+        .expect("run checkout helper with fake git");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_marks_mounted_git_source_safe_before_clone",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&git_log).expect("read fake git log");
+    let lines: Vec<_> = log.lines().collect();
+    let source_safe = format!(
+        "config --global --add safe.directory {}",
+        source_root.display()
+    );
+    let git_dir_safe = format!(
+        "config --global --add safe.directory {}",
+        source_root.join(".git").display()
+    );
+    let clone_call = format!("clone {} {}", source_root.display(), build_root.display());
+    let source_safe_idx = lines
+        .iter()
+        .position(|line| *line == source_safe)
+        .unwrap_or_else(|| panic!("missing source safe.directory call in log: {log}"));
+    let git_dir_safe_idx = lines
+        .iter()
+        .position(|line| *line == git_dir_safe)
+        .unwrap_or_else(|| panic!("missing .git safe.directory call in log: {log}"));
+    let clone_idx = lines
+        .iter()
+        .position(|line| *line == clone_call)
+        .unwrap_or_else(|| panic!("missing clone call in log: {log}"));
+    assert!(
+        source_safe_idx < clone_idx && git_dir_safe_idx < clone_idx,
+        "mounted source paths must be trusted before clone; log={log}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_marks_submodule_gitdir_targets_safe() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let source_root = temp.path().join("mnt").join("workspaces");
+    let submodule = source_root.join("platform");
+    let module_gitdir = source_root.join(".git").join("modules").join("platform");
+    let bin_dir = temp.path().join("bin");
+    let git_log = temp.path().join("fake-git.log");
+    fs::create_dir_all(&submodule).expect("create submodule worktree");
+    fs::create_dir_all(&module_gitdir).expect("create submodule gitdir");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::write(submodule.join(".git"), "gitdir: ../.git/modules/platform\n")
+        .expect("write submodule gitdir file");
+
+    let fake_git = bin_dir.join("git");
+    fs::write(
+        &fake_git,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$AH_FAKE_GIT_LOG"
+if [[ "${1:-}" == "config" && "${2:-}" == "--global" && "${3:-}" == "--add" && "${4:-}" == "safe.directory" ]]; then
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .expect("write fake git");
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).expect("chmod fake git");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_mark_git_source_safe "$2"
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&submodule)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_FAKE_GIT_LOG", &git_log)
+        .env("HOME", temp.path().join("home").join("agent"))
+        .output()
+        .expect("run safe-directory helper with fake git");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_marks_submodule_gitdir_targets_safe",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&git_log).expect("read fake git log");
+    let expected = format!(
+        "config --global --add safe.directory {}",
+        module_gitdir.display()
+    );
+    assert!(
+        log.lines().any(|line| line == expected.as_str()),
+        "resolved submodule gitdir must be trusted for local submodule clone; log={log}"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_rejects_build_root_that_contains_source_root() {
     let repo = repo_root();
     let common_script = repo
@@ -1156,6 +1793,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         nix_base.contains("\"ah-enroll-admin\"") && nix_base.contains("\"ah-enroll-client\""),
         "NixOS VM base must give ah-enroll the admin/client supplementary groups"
+    );
+    assert!(
+        nix_base.contains("pkgs.git"),
+        "NixOS VM base must include git because project recipes clone from the mounted source share before devshell warmup"
     );
 
     let sc28 = fs::read_to_string(repo.join("nix/sc28-devcontainer-images.nix"))

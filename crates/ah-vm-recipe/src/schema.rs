@@ -157,6 +157,31 @@ pub struct BaseRef {
     /// [`BaseRef::effective_flavor`] for the default-resolution rule.
     #[serde(default)]
     pub flavor: Option<BaseFlavor>,
+
+    /// Optional SSH user the VM backend should use for provisioning and
+    /// lifecycle commands. This is useful for project base images that ship a
+    /// pre-created automation user with passwordless sudo, such as AH's Linux
+    /// `agent` base user.
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+
+    /// Optional vCPU count forwarded to the VM/container backend when
+    /// materializing the project image. Omitted values use the backend
+    /// default.
+    #[serde(default)]
+    pub cpus: Option<u32>,
+
+    /// Optional guest memory size in MiB forwarded to the backend. Project
+    /// recipes that prime large incremental-build caches should declare this
+    /// explicitly instead of relying on small backend defaults.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+
+    /// Optional guest disk size in GiB forwarded to the backend. Omitted
+    /// values use the backend default.
+    #[serde(default)]
+    pub disk_gb: Option<u32>,
+
     /// Optional minimum `ah` binary version required to execute the recipe.
     #[serde(default)]
     pub min_ah_version: Option<String>,
@@ -443,6 +468,7 @@ impl Recipe {
         }
 
         validate_base_flavor(&self.base)?;
+        validate_base_resources(&self.base)?;
         // Stage names unique.
         let mut seen = std::collections::HashSet::new();
         for stage in &self.stages {
@@ -606,6 +632,21 @@ fn validate_base_flavor(base: &BaseRef) -> Result<(), RecipeError> {
         "base.flavor '{flavor:?}' is incompatible with base.family '{}'; expected {expected}",
         base.family
     )))
+}
+
+fn validate_base_resources(base: &BaseRef) -> Result<(), RecipeError> {
+    for (field, value) in [
+        ("base.cpus", base.cpus),
+        ("base.memory_mb", base.memory_mb),
+        ("base.disk_gb", base.disk_gb),
+    ] {
+        if value == Some(0) {
+            return Err(RecipeError::Validation(format!(
+                "{field} must be greater than zero when set"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_valid_env_name(name: &str) -> bool {
@@ -1377,6 +1418,21 @@ tags = ["latest"]
         ))
         .expect_err("hybrid flavor needs an ubuntu family");
         assert!(format!("{err}").contains("incompatible"));
+    }
+
+    #[test]
+    fn rejects_zero_base_resource_values() {
+        for field in ["cpus", "memory_mb", "disk_gb"] {
+            let err = Recipe::from_str(&recipe_with_base(&format!(
+                "image = \"x\"\nfamily = \"linux-nixos-24.11\"\n{field} = 0"
+            )))
+            .expect_err(&format!("should reject zero {field}"));
+            let msg = format!("{err}");
+            assert!(
+                msg.contains(&format!("base.{field} must be greater than zero")),
+                "expected validation message for {field}; got: {msg}"
+            );
+        }
     }
 
     // ------------------------------------------------------------------

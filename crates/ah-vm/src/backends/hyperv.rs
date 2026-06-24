@@ -515,7 +515,7 @@ impl HyperVOrchestrator {
 users:
   - name: {user}
     sudo: ALL=(ALL) NOPASSWD:ALL
-    shell: /bin/bash
+    shell: /bin/sh
     groups: [sudo]
     ssh_authorized_keys:
       - {ssh_pub_key}
@@ -1749,33 +1749,41 @@ fn generate_vm_id(name: Option<&str>) -> String {
 ///
 /// The command is constructed as a shell snippet that:
 /// 1. Changes to the specified working directory (if any)
-/// 2. Sets environment variables (if any)
-/// 3. Switches user via `sudo -u` (if specified)
+/// 2. Switches user via `sudo -u` (if specified)
+/// 3. Sets environment variables on the command itself (if any)
 /// 4. Executes the command
 fn build_remote_command(cmd: &[&str], opts: &ExecOptions) -> String {
-    let mut parts = Vec::new();
+    let mut prefix = Vec::new();
 
     // Change working directory if specified.
     if let Some(cwd) = opts.cwd {
-        parts.push(format!("cd {} &&", shell_escape(cwd)));
+        prefix.push(format!("cd {} &&", shell_escape(cwd)));
     }
 
-    // Set environment variables.
-    for (key, value) in &opts.env {
-        parts.push(format!("export {}={} &&", key, shell_escape(value)));
-    }
+    let mut command = Vec::new();
 
     // User switching via sudo (if specified).
     if let Some(user) = opts.user {
-        parts.push(format!("sudo -u {} --", user));
+        command.push("sudo".to_string());
+        command.push("-u".to_string());
+        command.push(shell_escape(user));
+        command.push("--".to_string());
+    }
+
+    if !opts.env.is_empty() {
+        command.push("env".to_string());
+        for (key, value) in &opts.env {
+            command.push(shell_escape(&format!("{key}={value}")));
+        }
     }
 
     // Append the actual command, shell-escaped.
     for part in cmd.iter() {
-        parts.push(shell_escape(part));
+        command.push(shell_escape(part));
     }
 
-    parts.join(" ")
+    prefix.push(command.join(" "));
+    prefix.join(" ")
 }
 
 /// Escape a string for safe embedding in a remote shell command (via SSH).
@@ -1983,8 +1991,23 @@ mod tests {
         };
         let cmd = build_remote_command(&["echo", "$MY_VAR"], &opts);
         assert!(
-            cmd.contains("export MY_VAR='value'"),
+            cmd.contains("env 'MY_VAR=value'"),
             "command should set env var; got: {cmd}"
+        );
+    }
+
+    /// Verify that env vars survive user switching.
+    #[test]
+    fn test_build_remote_command_with_env_and_user() {
+        let opts = ExecOptions {
+            cwd: Some("/tmp/ah-vm-build/bootstrap"),
+            env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "vm-review")]),
+            user: Some("agent"),
+        };
+        let cmd = build_remote_command(&["/tmp/script.sh"], &opts);
+        assert_eq!(
+            cmd,
+            "cd '/tmp/ah-vm-build/bootstrap' && sudo -u 'agent' -- env 'AH_NIX_DEVSHELL=vm-review' '/tmp/script.sh'"
         );
     }
 
@@ -1997,7 +2020,7 @@ mod tests {
         };
         let cmd = build_remote_command(&["whoami"], &opts);
         assert!(
-            cmd.contains("sudo -u root"),
+            cmd.contains("sudo -u 'root'"),
             "command should include sudo; got: {cmd}"
         );
     }

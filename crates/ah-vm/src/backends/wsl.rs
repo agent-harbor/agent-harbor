@@ -664,6 +664,7 @@ mod tests {
             memory_mb: None,
             disk_gb: None,
             mounts: Vec::new(),
+            ssh_user: None,
             cloud_init: None,
         };
         assert!(matches!(

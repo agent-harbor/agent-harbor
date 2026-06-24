@@ -2171,14 +2171,18 @@
     "platform": {
       "flake": false,
       "locked": {
-        "path": "./platform",
-        "type": "path"
+        "lastModified": 1782235191,
+        "narHash": "sha256-s+kXHl37wZGfoiaWqF6NXxaAWfSICtbNzAI5DfbnhdE=",
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "rev": "a286678c61c811ddcf8327d571fe936229467d1d",
+        "type": "github"
       },
       "original": {
-        "path": "./platform",
-        "type": "path"
-      },
-      "parent": []
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "type": "github"
+      }
     },
     "pre-commit-hooks": {
       "inputs": {

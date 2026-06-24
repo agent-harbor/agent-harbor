@@ -89,6 +89,7 @@ fn create_vm_with_bootstrap_attaches_base64_user_data() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = sample_bootstrap("ah-int-01");
@@ -142,6 +143,7 @@ fn create_vm_with_bootstrap_stamps_lease_and_owner_tags() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = sample_bootstrap("ah-int-tags");
@@ -343,6 +345,7 @@ fn create_vm_picks_instance_type_from_cpus() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let _ = orch.create_vm(&opts).unwrap();
@@ -369,6 +372,7 @@ fn lifecycle_round_trip_dispatches_each_action() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let id = orch.create_vm(&opts).unwrap();
@@ -459,6 +463,7 @@ fn ec2_5xx_surfaces_as_operation_failed() {
         memory_mb: None,
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     match orch.create_vm(&opts) {

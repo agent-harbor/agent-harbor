@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Linux VM wrapper for the agent-harbor Layer-3 project image. Keep this
+# file focused on VM substrate details: source-share location, optional
+# host-built `ah` injection, and Linux service/user assumptions. Shared
+# project setup belongs in `agent-harbor-project-common.sh`.
+
+set -euo pipefail
+
+USER_NAME="$(id -un)"
+USER_HOME="${HOME:-}"
+if [[ -z "$USER_HOME" ]]; then
+  USER_HOME="$(cd ~ && pwd)"
+fi
+
+export PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
+export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+
+SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
+PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
+BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
+COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh ]]; then
+  COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
+fi
+
+if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" ]]; then
+  echo "FAIL: Linux VM project build root must not be the mounted source root" >&2
+  echo "      source/build root: $PROJECT_ROOT" >&2
+  exit 2
+fi
+
+if [[ ! -r "$COMMON" ]]; then
+  echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
+  exit 2
+fi
+# shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
+source "$COMMON"
+
+echo "==> [Linux VM bootstrap] starting on $(hostname) as $USER_NAME" >&2
+echo "    base flavor:  $BASE_FLAVOR" >&2
+echo "    source root:  $SOURCE_ROOT" >&2
+echo "    project root: $PROJECT_ROOT" >&2
+
+ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
+cd "$PROJECT_ROOT"
+
+if ! command -v ah >/dev/null 2>&1; then
+  echo "FAIL: 'ah' not on PATH; Layer-2 Linux VM base must ship it" >&2
+  exit 3
+fi
+echo "    ah:     $(command -v ah || echo '(missing)')" >&2
+ah --version >&2
+
+HOST_AH="${AH_HOST_AH_BINARY:-/tmp/ah-vm-build/host-ah}"
+if [[ ! -x "$HOST_AH" && -x "$SOURCE_ROOT/target/debug/ah" ]]; then
+  HOST_AH="$SOURCE_ROOT/target/debug/ah"
+fi
+if [[ -x "$HOST_AH" ]]; then
+  BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"
+  echo ">>> installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
+  sudo -n install -d -m 0755 /usr/local/bin
+  sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
+  echo "    ah:     $(command -v ah) (after host override)" >&2
+  ah --version >&2
+else
+  echo "WARN: host-built ah missing; keeping base-image binary" >&2
+fi
+
+if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
+  if ! command -v nix >/dev/null 2>&1; then
+    echo "FAIL: '$BASE_FLAVOR' Linux VM flavor requires nix on PATH" >&2
+    exit 4
+  fi
+  ah_project_source_nix_profiles "$USER_HOME" || true
+  echo "    nix:    $(command -v nix) ($(nix --version 2>&1 | head -1))" >&2
+
+  if [[ -x "$USER_HOME/.local/bin/setup-nix-substituters" ]]; then
+    "$USER_HOME/.local/bin/setup-nix-substituters"
+  fi
+
+  if [[ -f flake.nix ]]; then
+    echo ">>> warming nix develop..." >&2
+    ah_project_warm_nix_develop "$PROJECT_ROOT"
+    ah_project_install_cached_devshell "$PROJECT_ROOT"
+  else
+    echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
+    exit 5
+  fi
+else
+  echo "    nix:    intentionally absent for ubuntu flavor" >&2
+fi
+
+if [[ -f package.json && -f yarn.lock ]]; then
+  nix_required=1
+  if [[ "$BASE_FLAVOR" == "ubuntu" ]]; then
+    nix_required=0
+  fi
+  ah_project_yarn_install "$PROJECT_ROOT" "$nix_required"
+fi
+
+echo ">>> [Linux VM bootstrap] verification" >&2
+if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
+  ah_project_run_nix_develop true >/dev/null
+  echo "    nix develop: usable" >&2
+fi
+if [[ -f package.json && -f yarn.lock ]]; then
+  if [[ ! -f node_modules/.yarn-state.yml ]]; then
+    echo "FAIL: node_modules/.yarn-state.yml missing after yarn install" >&2
+    exit 7
+  fi
+  echo "    node_modules: populated" >&2
+fi
+
+echo "==> [Linux VM bootstrap] done." >&2

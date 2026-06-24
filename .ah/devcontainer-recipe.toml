@@ -73,13 +73,14 @@ cache_key_inputs = [
 AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
 AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
-AH_NIX_DEVSHELL = "lean"
+AH_NIX_DEVSHELL = "vm-review"
 # Starting-point materialization must be fast enough to use
-# interactively. A full `cargo build --workspace --tests` produced
-# enormous Docker layers; `cargo check --all-targets` still primes the
-# Nix/Cargo dependency graph without baking test binaries into the OCI
-# image.
-AH_STARTING_POINT_BUILD_COMMAND = "cargo check --workspace --all-targets --locked"
+# interactively. A full workspace check pulls browser, desktop, and
+# packaging dependencies into the image; this primes the CLI/REST/VM
+# surfaces used by security-review sessions without baking the entire
+# test toolchain into every starting point.
+AH_STARTING_POINT_BUILD_COMMAND = "cargo check -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "cargo check -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked --quiet"
 
 # Copy the VCS-filtered project context as an embedded source input.
 # The bootstrap script moves it into AH_PROJECT_BUILD_ROOT before doing
@@ -102,7 +103,7 @@ tags = ["latest"]
 retention = { keep_count = 3 }
 
 [output.env]
-AH_NIX_DEVSHELL = "lean"
+AH_NIX_DEVSHELL = "vm-review"
 AH_AGENT_NIX_DEVELOP = "auto"
 
 [shutdown]

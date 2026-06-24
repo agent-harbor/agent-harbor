@@ -148,6 +148,7 @@ impl VmAdapter for OrchestratorAdapter {
                 memory_mb: None,
                 disk_gb: None,
                 mounts: Vec::new(),
+                ssh_user: None,
                 cloud_init: None,
             };
             let id = orch.create_vm(&opts).map_err(|e| map_vm_error(e, "create_vm"))?;

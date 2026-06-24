@@ -102,6 +102,7 @@ fn kube_pod_wire_shape_matches_sc14_bi1_contract() {
         memory_mb: Some(2048),
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = sample_payload("sc14-vm1");
@@ -157,6 +158,7 @@ fn kubevirt_wire_shape_matches_sc14_bi1_contract() {
         memory_mb: Some(8192),
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = sample_payload("sc14-kv-1");
@@ -208,6 +210,7 @@ fn nomad_job_wire_shape_matches_sc14_bi1_contract() {
         memory_mb: Some(2048),
         disk_gb: None,
         mounts: vec![],
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = sample_payload("sc14-nomad-1");

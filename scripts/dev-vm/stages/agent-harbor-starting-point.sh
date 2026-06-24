@@ -36,7 +36,7 @@ if [[ -z "$USER_HOME" ]]; then
   USER_HOME="$(cd ~ && pwd)"
 fi
 
-export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
+export PATH="$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin:/usr/local/bin:$PATH"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
 MODE="${AH_STARTING_POINT_MODE:-clean}"
 TARGET_REF="${AH_STARTING_POINT_REF:-HEAD}"
@@ -103,12 +103,25 @@ ah_starting_point_run_logged() {
   local log_file="${TMPDIR:-/tmp}/ah-starting-point-${safe_label}.log"
   rm -f "$log_file"
 
-  if "$@" >"$log_file" 2>&1; then
+  local status errexit_was_set=0
+  case "$-" in
+  *e*)
+    errexit_was_set=1
+    set +e
+    ;;
+  esac
+
+  "$@" >"$log_file" 2>&1
+  status=$?
+  if [[ "$errexit_was_set" == "1" ]]; then
+    set -e
+  fi
+
+  if [[ "$status" == "0" ]]; then
     tail -10 "$log_file" >&2 || true
     return 0
   fi
 
-  local status=$?
   echo "FAIL: $label failed with exit code $status" >&2
   echo "      log: $log_file" >&2
   tail -40 "$log_file" >&2 || true

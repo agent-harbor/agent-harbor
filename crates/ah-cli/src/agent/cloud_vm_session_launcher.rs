@@ -530,6 +530,7 @@ impl CloudVmSessionLauncher {
                 memory_mb: None,
                 disk_gb: None,
                 mounts: Vec::new(),
+                ssh_user: None,
                 cloud_init: None,
             };
             orchestrator.create_vm_with_bootstrap(&opts, &payload, &tags)

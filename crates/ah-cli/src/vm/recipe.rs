@@ -343,6 +343,20 @@ pub fn self_digest() -> Result<String> {
     Ok(s)
 }
 
+fn vm_recipe_work_dir(name: &str) -> PathBuf {
+    let mut root = if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(dir)
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home).join(".cache")
+    } else {
+        std::env::temp_dir()
+    };
+    root.push("agent-harbor");
+    root.push("vm-work");
+    root.push(name);
+    root
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -378,7 +392,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
 
-    let work_dir = std::env::temp_dir().join("ah-vm-build");
+    let work_dir = vm_recipe_work_dir("build");
     let _ = std::fs::create_dir_all(&work_dir);
     let driver = RecipeDriver::new(orch, work_dir);
 
@@ -759,6 +773,7 @@ pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
         memory_mb: None,
         disk_gb: None,
         mounts: Vec::new(),
+        ssh_user: None,
         cloud_init: None,
     };
 
@@ -980,8 +995,7 @@ fn ephemeral_shell_name(image: &str) -> String {
 /// SC22 C1c: dispatch to the matching backend command:
 ///
 /// - Tart: `tart import <path> <name>` (Tart's own loader).
-/// - Other backends: keep the documented stub since no other backend
-///   in this workspace ships an import primitive yet.
+/// - Other backends: call the backend import hook when implemented.
 pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmImportArgs,
@@ -995,10 +1009,8 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
         );
     }
 
-    // Inspect the orchestrator id so we can pick the right CLI
-    // invocation. We deliberately keep the dispatch in this thin
-    // wrapper (rather than adding an `import_image` trait method) so
-    // the trait surface stays focused on lifecycle operations.
+    // Tart owns a native importer. Other backends use the trait hook
+    // so the CLI stays decoupled from backend-specific image stores.
     match orch.id() {
         "tart" | "tart-macos" | "tart-linux-arm" => {
             let status = Command::new("tart")
@@ -1021,11 +1033,23 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
                 args.as_name
             ))
         }
-        other => bail!(
-            "ah vm import: backend '{other}' has no documented import primitive; \
-             load the artifact via the backend's native tool and then run \
-             `ah vm inspect <name>` to confirm registration"
-        ),
+        other => match orch.import_image(&args.path, &args.as_name) {
+            Ok(alias) => Ok(format!(
+                "Imported {} as '{}' (backend: {other})\n",
+                args.path.display(),
+                alias
+            )),
+            Err(ah_vm::VmError::NotAvailable(_)) => bail!(
+                "ah vm import: backend '{other}' has no documented import primitive; \
+                 load the artifact via the backend's native tool and then run \
+                 `ah vm inspect <name>` to confirm registration"
+            ),
+            Err(err) => Err(err).context(format!(
+                "import {} as '{}' via backend '{other}'",
+                args.path.display(),
+                args.as_name
+            )),
+        },
     }
 }
 
@@ -1034,9 +1058,8 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
 /// Drives the Layer-3 project recipe + materialises a Layer-4
 /// per-commit image tagged
 /// `<recipe.name>-startingpoint-<sha>-<materialization-hash>`. The substance mirrors
-/// `scripts/dev-vm/stage3-starting-point.sh` for the VM case and
-/// `scripts/dev-vm/stages/agent-harbor-starting-point.sh` for the
-/// devcontainer case.
+/// `scripts/dev-vm/stages/agent-harbor-starting-point.sh` for Linux
+/// VM and devcontainer recipes.
 ///
 /// The handler accepts the orchestrator via Arc (matching every other
 /// `run_vm_*` function) so tests can inject a mock. The actual
@@ -1146,7 +1169,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             dry_run_tag_suffix,
         ));
         out.push_str(
-            "\nIn-container stage that would be invoked: \
+            "\nIn-guest stage that would be invoked: \
              scripts/dev-vm/stages/agent-harbor-starting-point.sh\n\
              with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n\
              Dirty mode requires prior ah-workspace-delta application through \
@@ -1164,11 +1187,12 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         );
     }
 
-    if recipe.base.kind != BaseKind::Devcontainer {
+    if recipe.base.kind == BaseKind::Vm && !recipe.base.family.starts_with("linux-") {
         bail!(
-            "VM recipe starting-point materialization is not wired to a VM-specific \
-             Layer-4 stage yet; use a devcontainer recipe or --dry-run until the \
-             VM path invokes scripts/dev-vm/stage3-starting-point.sh"
+            "VM recipe starting-point materialization is currently supported for \
+             Linux VM recipes only; recipe family '{}' needs a substrate-specific \
+             Layer-4 stage. Use a Linux VM/devcontainer recipe or --dry-run.",
+            recipe.base.family
         );
     }
     let resolved_commit = resolved_commit.with_context(|| {
@@ -1236,7 +1260,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let sp_recipe_bytes = toml::to_string(&sp_recipe)
         .context("serialize derived starting-point recipe")?
         .into_bytes();
-    let work_dir = std::env::temp_dir().join("ah-vm-starting-point");
+    let work_dir = vm_recipe_work_dir("starting-point");
     let _ = std::fs::create_dir_all(&work_dir);
     let driver = RecipeDriver::new(orch, work_dir);
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
@@ -1649,6 +1673,7 @@ fn derived_starting_point_stage_env(
 mod tests {
     use super::*;
     use ah_vm_recipe::MockOrchestrator;
+    use std::ffi::OsString;
     use std::io::Write;
 
     fn write_file(p: &Path, content: &str) {
@@ -1694,6 +1719,59 @@ user = "admin"
 [output]
 tags = ["latest"]
 "#;
+
+    const LINUX_VM_RECIPE: &str = r#"
+[recipe]
+name = "demo"
+description = "demo linux vm"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "vm"
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+user = "agent"
+
+[stage.env]
+AH_PROJECT_BUILD_ROOT = "/home/agent/demo"
+AH_STARTING_POINT_BUILD_COMMAND = "true"
+AH_STARTING_POINT_VERIFY_COMMAND = "true"
+
+[output]
+tags = ["latest"]
+"#;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        old: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn discover_recipe_finds_local_file() {
@@ -2111,7 +2189,80 @@ tags = ["latest"]
     }
 
     #[test]
-    fn run_vm_starting_point_clean_vm_recipe_fails_closed_until_vm_stage_is_wired() {
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        write_file(
+            &root.join(".ah").join("vm-recipe-linux.toml"),
+            LINUX_VM_RECIPE,
+        );
+        write_file(&root.join("bootstrap.sh"), "#!/bin/sh\necho bootstrap\n");
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/bin/sh\necho starting-point\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/bin/sh\n",
+        );
+        write_file(&root.join("README.md"), "demo\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "init"]);
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: None,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("clean Linux VM starting point");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["command"], "ah vm starting-point");
+        assert_eq!(parsed["mode"], "clean");
+        assert!(
+            parsed["tag"].as_str().unwrap().contains("startingpoint-"),
+            "starting-point tag must include the Layer-4 marker: {parsed}"
+        );
+        assert_eq!(parsed["layer3"]["stages"][0]["name"], "bootstrap");
+        assert_eq!(
+            parsed["build"]["stages"][0]["name"],
+            "agent-harbor-starting-point"
+        );
+        let calls = mock.calls();
+        let create_count = calls.iter().filter(|call| call.as_str() == "create_vm").count();
+        let finalize_count =
+            calls.iter().filter(|call| call.starts_with("finalize_as_image:")).count();
+        assert_eq!(
+            create_count, 2,
+            "Layer-3 and Layer-4 VM builds should each create a VM; calls={calls:?}"
+        );
+        assert_eq!(
+            finalize_count, 2,
+            "Layer-3 and Layer-4 VM builds should both finalize images; calls={calls:?}"
+        );
+    }
+
+    #[test]
+    fn run_vm_starting_point_clean_macos_vm_recipe_still_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
@@ -2127,15 +2278,11 @@ tags = ["latest"]
         let mock = Arc::new(MockOrchestrator::new());
 
         let err = run_vm_starting_point(mock, &args, Some(root), false)
-            .expect_err("VM starting points must not be reported as built by tag override alone");
+            .expect_err("macOS VM starting points still need a substrate-specific stage");
         let msg = err.to_string();
         assert!(
-            msg.contains("VM recipe starting-point materialization is not wired"),
+            msg.contains("supported for Linux VM recipes only"),
             "got: {msg}"
-        );
-        assert!(
-            msg.contains("stage3-starting-point.sh"),
-            "diagnostic should name the missing VM stage path, got: {msg}"
         );
     }
 
@@ -2154,6 +2301,35 @@ tags = ["latest"]
             digest == "unknown"
                 || (digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())),
             "got: {digest}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn vm_recipe_work_dir_uses_xdg_cache_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg-cache");
+        let _xdg = EnvVarGuard::set_path("XDG_CACHE_HOME", &xdg);
+
+        assert_eq!(
+            vm_recipe_work_dir("starting-point"),
+            xdg.join("agent-harbor").join("vm-work").join("starting-point"),
+            "VM recipe scratch should use the user cache root instead of /tmp"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn vm_recipe_work_dir_falls_back_to_home_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let _xdg = EnvVarGuard::remove("XDG_CACHE_HOME");
+        let _home = EnvVarGuard::set_path("HOME", &home);
+
+        assert_eq!(
+            vm_recipe_work_dir("build"),
+            home.join(".cache").join("agent-harbor").join("vm-work").join("build"),
+            "VM recipe scratch should fall back to the user's home cache"
         );
     }
 
@@ -2394,6 +2570,39 @@ tags = ["latest"]
         assert!(err.to_string().contains("does not exist"), "got: {err}");
     }
 
+    #[test]
+    fn run_vm_import_uses_backend_import_hook() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let temp = tempfile::tempdir().expect("temp import artifact");
+        let artifact = temp.path().join("base.qcow2");
+        std::fs::write(&artifact, b"fake qcow2").expect("write import artifact");
+        let mock = Arc::new(MockVmOrchestrator::new());
+        let args = VmImportArgs {
+            path: artifact.clone(),
+            as_name: "ah-linux-nixos-base".to_string(),
+            backend: None,
+        };
+
+        let out = run_vm_import(mock.clone(), &args).expect("import via mock backend");
+
+        assert!(
+            out.contains("Imported") && out.contains("ah-linux-nixos-base"),
+            "unexpected output: {out}"
+        );
+        assert!(
+            mock.list_images().unwrap().contains(&"ah-linux-nixos-base".to_string()),
+            "backend import hook should register the requested alias"
+        );
+        let calls = mock.calls_for("import_image");
+        assert_eq!(calls.len(), 1, "import hook should be called once");
+        assert!(
+            calls[0].args.iter().any(|arg| arg == "alias=ah-linux-nixos-base")
+                && calls[0].args.iter().any(|arg| arg == &format!("source={}", artifact.display())),
+            "unexpected import hook args: {:?}",
+            calls[0].args
+        );
+    }
+
     // -----------------------------------------------------------------
     // SC22 C1d: ah vm gc --older-than
     // -----------------------------------------------------------------
@@ -2436,6 +2645,7 @@ tags = ["latest"]
                     memory_mb: None,
                     disk_gb: None,
                     mounts: Vec::new(),
+                    ssh_user: None,
                     cloud_init: None,
                 })
                 .unwrap();

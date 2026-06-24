@@ -46,6 +46,20 @@ build will fail; configure a remote builder per
 or run the build inside the Tart Linux VM
 (`ah-ubuntu-arm` in the SC15 harness setup).
 
+## Import into QEMU/KVM
+
+Linux developer hosts use the QEMU disk-image package:
+
+```bash
+nix build .#ah-linux-nixos-base-qemu-image
+ah vm import --backend qemu result ah-linux-nixos-base
+ah vm --orchestrator qemu inspect ah-linux-nixos-base
+```
+
+The import command accepts the Nix output directory and discovers the
+QCOW2 image inside it. The alias `ah-linux-nixos-base` is the portable
+name used by project VM recipes such as `.ah/vm-recipe-linux.toml`.
+
 ## Import into Incus
 
 The SC15 harness driver (`tests/sc15-incus/scripts/build-base-images.sh`)

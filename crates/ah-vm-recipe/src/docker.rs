@@ -64,6 +64,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::schema::{BaseFlavor, BaseKind, Recipe};
 
+const PRECOMPUTED_DIRTY_PATCH: &str = ".ah-vm-dirty.patch";
+
 /// Per-build options for the devcontainer dispatch path.
 #[derive(Clone, Debug, Default)]
 pub struct DockerBuildOptions {
@@ -534,7 +536,7 @@ fn materialize_stage_share_contexts(
     Ok(())
 }
 
-fn materialize_stage_share_context(
+pub(crate) fn materialize_stage_share_context(
     recipe: &Recipe,
     recipe_root: &Path,
     share: &crate::schema::StageShare,
@@ -617,6 +619,7 @@ fn materialize_git_tracked_recipe_context(
         copy_context_path_if_present(recipe_root, &rel, context_dir)?;
     }
     copy_submodule_worktree_git_metadata(recipe_root, context_dir)?;
+    write_precomputed_dirty_patches(recipe_root, context_dir)?;
     Ok(())
 }
 
@@ -647,6 +650,88 @@ fn git_tracked_context_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerB
             let path = PathBuf::from(String::from_utf8_lossy(raw).to_string());
             normalize_context_relative_path(&path)
         })
+        .collect())
+}
+
+fn write_precomputed_dirty_patches(
+    recipe_root: &Path,
+    context_dir: &Path,
+) -> Result<(), DockerBuildError> {
+    write_precomputed_dirty_patch_for_repo(recipe_root, context_dir)?;
+    for submodule in git_submodule_paths(recipe_root)? {
+        let source = recipe_root.join(&submodule);
+        let dest = context_dir.join(&submodule);
+        if git_worktree_available(&source)? {
+            write_precomputed_dirty_patch_for_repo(&source, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_precomputed_dirty_patch_for_repo(
+    source_root: &Path,
+    context_root: &Path,
+) -> Result<(), DockerBuildError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(source_root)
+        .args(["diff", "--binary", "--ignore-submodules=all", "HEAD", "--"])
+        .output()
+        .map_err(|e| DockerBuildError::Io {
+            message: format!("run git diff in {}: {e}", source_root.display()),
+        })?;
+    if !output.status.success() {
+        return Err(DockerBuildError::Io {
+            message: format!(
+                "git diff --binary failed in {}; stderr: {}",
+                source_root.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    if output.stdout.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(context_root).map_err(|e| DockerBuildError::Io {
+        message: format!("create context patch dir {}: {e}", context_root.display()),
+    })?;
+    let patch_path = context_root.join(PRECOMPUTED_DIRTY_PATCH);
+    std::fs::write(&patch_path, output.stdout).map_err(|e| DockerBuildError::Io {
+        message: format!(
+            "write precomputed dirty patch {}: {e}",
+            patch_path.display()
+        ),
+    })
+}
+
+fn git_submodule_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerBuildError> {
+    if !recipe_root.join(".gitmodules").is_file() {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(recipe_root)
+        .args([
+            "config",
+            "-f",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ])
+        .output()
+        .map_err(|e| DockerBuildError::Io {
+            message: format!(
+                "run git config -f .gitmodules in {}: {e}",
+                recipe_root.display()
+            ),
+        })?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter_map(|raw| normalize_context_relative_path(Path::new(raw)))
         .collect())
 }
 
@@ -2831,6 +2916,10 @@ tags = ["latest"]
         run_git(root, &["config", "commit.gpgsign", "false"]);
         run_git(root, &["add", "stages/bootstrap.sh", "platform/src/lib.rs"]);
         run_git(root, &["commit", "-m", "tracked source fixture"]);
+        write_file(
+            &root.join("platform").join("src").join("lib.rs"),
+            "pub fn fixture() { /* dirty */ }\n",
+        );
 
         let recipe = Recipe::from_str(
             r#"
@@ -2876,6 +2965,17 @@ tags = ["latest"]
         assert!(outcome.build_skipped);
         let share = ctx.path().join("_ah_shares").join("workspaces");
         assert!(share.join("platform").join("src").join("lib.rs").is_file());
+        assert_eq!(
+            std::fs::read_to_string(share.join("platform").join("src").join("lib.rs")).unwrap(),
+            "pub fn fixture() { /* dirty */ }\n",
+            "tracked dirty source content must enter the project context"
+        );
+        assert!(
+            std::fs::read_to_string(share.join(PRECOMPUTED_DIRTY_PATCH))
+                .unwrap()
+                .contains("dirty"),
+            "project contexts must carry a host-computed dirty patch for mounted VM fallbacks"
+        );
         assert!(
             !share.join("platform").join("target").join("debug").join("artifact").exists(),
             "nested untracked build output must not enter project devcontainer contexts"

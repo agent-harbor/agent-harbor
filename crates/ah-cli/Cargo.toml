@@ -303,6 +303,8 @@ rcgen = { workspace = true }
 regex = "1"
 
 # HTTP client
+hex = { workspace = true }
+hmac = "0.12"
 once_cell = "1.19"
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
@@ -322,8 +324,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
-hmac = "0.12"
-hex = { workspace = true }
 shell-words = "1.1"
 sysinfo = { workspace = true }
 tempfile = { workspace = true }

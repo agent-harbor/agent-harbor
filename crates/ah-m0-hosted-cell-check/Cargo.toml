@@ -47,18 +47,20 @@ name = "ah-m0-hosted-cell-check"
 path = "src/main.rs"
 
 [dependencies]
-ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 ah-auth = { path = "../../platform/crates/ah-auth" }
 ah-cli = { path = "../ah-cli" }
+ah-executor-control-proto = { path = "../ah-executor-control-proto" }
 ah-local-db = { path = "../ah-local-db" }
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 ah-rest-server = { path = "../ah-rest-server" }
 ah-vm = { path = "../ah-vm" }
-ah-executor-control-proto = { path = "../ah-executor-control-proto" }
-axum = { version = "0.7", features = ["macros"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
-tower = { version = "0.5", features = ["util"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+axum = { version = "0.7", features = ["macros"] }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
@@ -66,7 +68,5 @@ sqlx = { version = "0.8", default-features = false, features = [
   "any",
   "migrate",
 ] }
-quinn = { workspace = true }
-rustls = { workspace = true }
-rcgen = { workspace = true }
-serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tower = { version = "0.5", features = ["util"] }

@@ -33,7 +33,7 @@ REPO_DIR="${AH_PROJECT_BUILD_ROOT:-$HOME/agent-harbor}"
 echo "==> [SC5 bootstrap] starting on $(hostname) as $(id -un)" >&2
 
 # 1. Verify the host share is mounted.
-if [[ ! -d "$SHARE/.git" && ! -f "$SHARE/.git" ]]; then
+if [[ ! -d "$SHARE/.git" && ! -f "$SHARE/.git" && ! -L "$SHARE/.git" ]]; then
   echo "FAIL: host share not mounted at '$SHARE' (no .git directory found)" >&2
   exit 2
 fi

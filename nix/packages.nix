@@ -122,25 +122,22 @@
       # Overlay the `platform` submodule's path-dependency crates into the
       # workspace source at platform/crates/ so cargo can resolve M0d's
       # `ah-rest-server -> ah-platform-api -> {ah-auth, ah-vault-sync}` deps.
-      # `inputs.platform` is the on-disk submodule when the build recipe passes
-      # `--override-input platform path:$PWD/platform`; otherwise it is the
-      # (empty) submodule dir in the flake source, in which case we skip the
-      # overlay — builds that don't need these crates are unaffected, and builds
-      # that do (ah-cli via ah-rest-server) fail later with a clear cargo error
-      # unless the override was supplied.
-      rustWorkspaceSource =
-        pkgs.runCommandLocal "ah-rust-workspace-src" { } ''
-          cp -a ${rustWorkspaceFilesetSource} "$out"
-          chmod -R u+w "$out"
-          mkdir -p "$out/platform/crates"
-          for crate in ah-platform-api ah-auth ah-vault-sync ah-billing; do
-            if [ -d "${inputs.platform}/crates/$crate" ]; then
-              cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
-            else
-              echo "note: platform crate '$crate' absent from inputs.platform; skipping overlay" >&2
-            fi
-          done
-        '';
+      # `inputs.platform` is a locked flake input rather than the root flake's
+      # submodule directory. The root flake source can omit submodule contents,
+      # but production packages still need these path dependencies when
+      # compiling ah-cli via ah-rest-server.
+      rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } ''
+        cp -a ${rustWorkspaceFilesetSource} "$out"
+        chmod -R u+w "$out"
+        mkdir -p "$out/platform/crates"
+        for crate in ah-platform-api ah-auth ah-vault-sync ah-billing; do
+          if [ -d "${inputs.platform}/crates/$crate" ]; then
+            cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
+          else
+            echo "note: platform crate '$crate' absent from inputs.platform; skipping overlay" >&2
+          fi
+        done
+      '';
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
       sandbox-tools = pkgs.symlinkJoin {
@@ -623,6 +620,15 @@
             pkgs.ffmpeg-full # Video recording / streaming
             pkgs.tesseract # OCR engine
           ];
+
+          # Linux VM session runtime tools. The QEMU backend shells out to these
+          # programs when importing images, creating NoCloud seeds, and moving
+          # files in/out of guests.
+          vmSessionHardDeps = pkgs.lib.optionals isLinux [
+            pkgs.qemu # qemu-system-*, qemu-img
+            pkgs.cloud-utils # cloud-localds
+            pkgs.openssh # ssh, scp, ssh-keygen
+          ];
         in
         pkgs.runCommand "agent-harbor"
           {
@@ -634,7 +640,8 @@
                 ai-tools = agent-harbor-ai-tools; # M20
               };
               # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
-              runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies ++ computerUseHardDeps; # M3: computer-use hard deps
+              runtimeDependencies =
+                agent-harbor-fs.passthru.runtimeDependencies ++ computerUseHardDeps ++ vmSessionHardDeps;
             };
             meta = with pkgs.lib; {
               description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
@@ -675,7 +682,7 @@
                   [ ! -e "$out/bin/$local_name" ] && ln -sf "$bin" "$out/bin/$local_name" || true
                 done
               fi
-            '') computerUseHardDeps}
+            '') (computerUseHardDeps ++ vmSessionHardDeps)}
 
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
@@ -900,26 +907,26 @@
       # system dynamic linker and drop the Nix RPATH, and install it directly as
       # `codex` (argv0 is then naturally `codex`). ripgrep + bubblewrap come from
       # the ai-tools package's declared Depends instead of the wrapper's PATH.
-      codex-portable =
-        pkgs.runCommand "codex-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
-          mkdir -p $out/bin
-          cp ${pkgs.codex}/bin/.codex-wrapped $out/bin/codex
-          chmod +w $out/bin/codex
-          patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
-          patchelf --remove-rpath $out/bin/codex || true
-          chmod -w $out/bin/codex
-        '';
+      codex-portable = pkgs.runCommand "codex-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
+        mkdir -p $out/bin
+        cp ${pkgs.codex}/bin/.codex-wrapped $out/bin/codex
+        chmod +w $out/bin/codex
+        patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex
+        patchelf --remove-rpath $out/bin/codex || true
+        chmod -w $out/bin/codex
+      '';
 
       # Portable codex-acp binary (single ELF, no wrapper — just patchelf it).
       codex-acp-portable =
-        pkgs.runCommand "codex-acp-portable" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
-          mkdir -p $out/bin
-          cp ${pkgs.codex-acp}/bin/codex-acp $out/bin/codex-acp
-          chmod +w $out/bin/codex-acp
-          patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
-          patchelf --remove-rpath $out/bin/codex-acp || true
-          chmod -w $out/bin/codex-acp
-        '';
+        pkgs.runCommand "codex-acp-portable" { nativeBuildInputs = [ pkgs.patchelf ]; }
+          ''
+            mkdir -p $out/bin
+            cp ${pkgs.codex-acp}/bin/codex-acp $out/bin/codex-acp
+            chmod +w $out/bin/codex-acp
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/codex-acp
+            patchelf --remove-rpath $out/bin/codex-acp || true
+            chmod -w $out/bin/codex-acp
+          '';
 
       # claude-code-acp portable package for lightweight Linux packaging.
       # Unlike codex and codex-acp (which are ELF binaries), claude-code-acp is a
@@ -1346,7 +1353,6 @@
           platforms = platforms.linux;
         };
       };
-
 
       # Musl-based static ah-fs-snapshots-daemon binary
       # Fully static binary with no external dependencies.

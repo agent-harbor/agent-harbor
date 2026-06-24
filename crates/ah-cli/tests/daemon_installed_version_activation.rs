@@ -1109,6 +1109,7 @@ fn nix_wrapper_creates_runner_runtime_pin() {
             "export AH_RUNTIME_ROOT_CHANNEL=",
             "export AH_BIN=",
             "export AH_NIX_STORE_BIN=",
+            "export PATH=\"$out/bin:",
             "AH_ACTIVATION_STORE",
             "AH_RUNTIME_GC_ROOT",
             "[ \"\\''${1:-}\" = \"daemon\" ]",
@@ -1128,6 +1129,68 @@ fn nix_wrapper_creates_runner_runtime_pin() {
         !packages.contains("daemon nix-activate") && !packages.contains("daemon activate-root"),
         "Nix wrapper should not depend on a Nix-specific daemon command or old activation alias; {}",
         log.failure_hint()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
+    let mut log = TestLog::new("nix_agent_harbor_package_includes_linux_vm_session_runtime_tools");
+    let package_path = repo_root().join("nix/packages.nix");
+    let devshell_path = repo_root().join("nix/devshell.nix");
+    let wrapper_path = repo_root().join("nix/lib/agent-harbor-wrapper.nix");
+    assert_nix_file_parses(&package_path, &mut log, "in_repo_packages_parse");
+    assert_nix_file_parses(&devshell_path, &mut log, "in_repo_devshell_parse");
+    assert_nix_file_parses(&wrapper_path, &mut log, "in_repo_wrapper_parse");
+
+    let packages = read_path(&package_path);
+    let devshell = read_path(&devshell_path);
+    let wrapper = read_path(&wrapper_path);
+    assert_contains_all(
+        "agent-harbor Linux VM runtime dependencies",
+        &packages,
+        &[
+            "vmSessionHardDeps = pkgs.lib.optionals isLinux",
+            "pkgs.qemu",
+            "pkgs.cloud-utils",
+            "pkgs.openssh",
+            "runtimeDependencies =",
+            "vmSessionHardDeps",
+            "computerUseHardDeps ++ vmSessionHardDeps",
+        ],
+        &log,
+    );
+    assert_contains_all(
+        "Linux devshell VM runtime dependencies",
+        &devshell,
+        &[
+            "pkgs.cloud-utils # cloud-localds",
+            "pkgs.qemu # qemu-system-*, qemu-img",
+            "pkgs.openssh # ssh, scp, ssh-keygen",
+        ],
+        &log,
+    );
+    assert_contains_all(
+        "agent-harbor wrapper exposes packaged helper tools",
+        &wrapper,
+        &["export PATH=\"$out/bin:"],
+        &log,
+    );
+
+    let packaging = read_repo("specs/Public/Packaging.md");
+    assert_contains_all(
+        "Packaging.md Linux VM session tool contract",
+        &packaging,
+        &[
+            "Linux VM session tools",
+            "`qemu-system-*`",
+            "`qemu-img`",
+            "`cloud-localds`",
+            "`ssh`",
+            "`scp`",
+            "`ssh-keygen`",
+        ],
+        &log,
     );
 }
 

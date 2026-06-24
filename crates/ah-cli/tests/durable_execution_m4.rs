@@ -545,6 +545,7 @@ async fn stale_owner_create_is_provider_noop() {
         memory_mb: None,
         disk_gb: None,
         mounts: Vec::new(),
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = BootstrapPayload::new(
@@ -771,6 +772,7 @@ fn weak_idempotency_adapter_uses_deterministic_name() {
         memory_mb: None,
         disk_gb: None,
         mounts: Vec::new(),
+        ssh_user: None,
         cloud_init: None,
     };
     let payload = BootstrapPayload::new(
