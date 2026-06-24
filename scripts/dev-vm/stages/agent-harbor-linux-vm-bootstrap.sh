@@ -41,12 +41,27 @@ ah_linux_vm_install_local_ah_systemd_overrides() {
     return 0
   fi
 
-  echo ">>> installing systemd drop-ins for host-built ah" >&2
-  sudo -n install -d -m 0755 \
-    /etc/systemd/system/ah-bootstrap-from-carrier.service.d \
-    /etc/systemd/system/ah-enrollment-daemon.service.d
+  local override_root=""
+  for candidate in /etc/systemd/system.control /etc/systemd/system /run/systemd/system; do
+    if sudo -n install -d -m 0755 "$candidate" 2>/dev/null; then
+      override_root="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$override_root" ]]; then
+    echo "WARN: no writable systemd unit override root; keeping base-image service units" >&2
+    return 0
+  fi
+  if [[ "$override_root" == /run/systemd/system ]]; then
+    echo "WARN: using runtime-only systemd drop-ins; rebuild/import the NixOS base image for persistent service fixes" >&2
+  fi
 
-  sudo -n tee /etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-ah.conf >/dev/null <<'UNIT'
+  echo ">>> installing systemd drop-ins for host-built ah under $override_root" >&2
+  sudo -n install -d -m 0755 \
+    "$override_root/ah-bootstrap-from-carrier.service.d" \
+    "$override_root/ah-enrollment-daemon.service.d"
+
+  sudo -n tee "$override_root/ah-bootstrap-from-carrier.service.d/10-local-ah.conf" >/dev/null <<'UNIT'
 [Unit]
 ConditionPathExists=
 
@@ -55,7 +70,7 @@ ExecStart=
 ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
 UNIT
 
-  sudo -n tee /etc/systemd/system/ah-enrollment-daemon.service.d/10-local-ah.conf >/dev/null <<'UNIT'
+  sudo -n tee "$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf" >/dev/null <<'UNIT'
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon

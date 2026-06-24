@@ -11,7 +11,7 @@
 //! hooks (`finalize_as_image`, `image_digest`, `suspend_to_image`)
 //! that backends supply default-`NotAvailable` implementations of.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -79,6 +79,31 @@ pub struct BuildOutcome {
     /// `--from-stage X` selective-invalidation reporting) can pin
     /// the chain in `ah vm inspect` output without recomputing.
     pub stage_cache_keys: Vec<(usize, CacheKey)>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct BuildReport {
+    schema_version: u32,
+    outcome: String,
+    image_name: String,
+    cache_key: String,
+    cache_hit: bool,
+    backend: String,
+    arch: String,
+    base_image: String,
+    base_image_digest: String,
+    failure: Option<String>,
+    stages: Vec<StageReport>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct StageReport {
+    name: String,
+    skipped: bool,
+    duration_ms: u64,
+    exit_code: i32,
+    stdout_path: Option<String>,
+    stderr_path: Option<String>,
 }
 
 /// Orchestrates a recipe build over a shared [`VmOrchestrator`].
@@ -193,6 +218,22 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !opts.no_cache && opts.from_stage.is_none() {
             if let Some(cache) = &self.cache {
                 if let Some(image_name) = cache.get(&cache_key)? {
+                    self.write_build_report(
+                        &cache_key,
+                        &BuildReport {
+                            schema_version: 1,
+                            outcome: "cache-hit".to_string(),
+                            image_name: image_name.clone(),
+                            cache_key: cache_key.clone(),
+                            cache_hit: true,
+                            backend: self.backend_id.clone(),
+                            arch: self.arch.clone(),
+                            base_image: recipe.base.image.clone(),
+                            base_image_digest: base_digest.clone(),
+                            failure: None,
+                            stages: Vec::new(),
+                        },
+                    );
                     return Ok(BuildOutcome {
                         image_name,
                         cache_key,
@@ -318,6 +359,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
 
         // 6. Run stages.
         let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
+        let mut stage_reports: Vec<StageReport> = Vec::new();
         let from_stage_idx = opts
             .from_stage
             .as_ref()
@@ -339,6 +381,14 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     skipped: true,
                     duration_ms: 0,
                     exit_code: 0,
+                });
+                stage_reports.push(StageReport {
+                    name: stage.name.clone(),
+                    skipped: true,
+                    duration_ms: 0,
+                    exit_code: 0,
+                    stdout_path: None,
+                    stderr_path: None,
                 });
                 continue;
             }
@@ -524,6 +574,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     tracing::info!(stage = %stage.name, stderr = %stderr, "stage stderr");
                 }
             }
+            let (stdout_path, stderr_path) =
+                self.write_stage_streams(&cache_key, &stage.name, &outcome.stdout, &outcome.stderr);
 
             // Clean up host_file blobs + tempdir UNLESS we're keeping
             // the build VM around for post-mortem (so the operator
@@ -541,6 +593,14 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 skipped: false,
                 duration_ms,
                 exit_code: outcome.exit_code,
+            });
+            stage_reports.push(StageReport {
+                name: stage.name.clone(),
+                skipped: false,
+                duration_ms,
+                exit_code: outcome.exit_code,
+                stdout_path,
+                stderr_path,
             });
 
             if outcome.exit_code != 0 {
@@ -583,6 +643,24 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             if !opts.keep_on_failure {
                 let _ = self.orch.delete_vm(&vm_id, true);
             }
+            self.write_build_report(
+                &cache_key,
+                &BuildReport {
+                    schema_version: 1,
+                    outcome: "failed".to_string(),
+                    image_name: final_image_name.clone(),
+                    cache_key: cache_key.clone(),
+                    cache_hit: false,
+                    backend: self.backend_id.clone(),
+                    arch: self.arch.clone(),
+                    base_image: recipe.base.image.clone(),
+                    base_image_digest: base_digest.clone(),
+                    failure: Some(
+                        "build failed: see stage outcomes (last stage exit code != 0)".to_string(),
+                    ),
+                    stages: stage_reports,
+                },
+            );
             return Err(anyhow::anyhow!(
                 "build failed: see stage outcomes (last stage exit code != 0)"
             ));
@@ -613,7 +691,22 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             let _ = cache.put(&cache_key, &image_name);
         }
 
-        let _ = self.work_dir.as_path(); // reserved for build-report.json
+        self.write_build_report(
+            &cache_key,
+            &BuildReport {
+                schema_version: 1,
+                outcome: "built".to_string(),
+                image_name: image_name.clone(),
+                cache_key: cache_key.clone(),
+                cache_hit: false,
+                backend: self.backend_id.clone(),
+                arch: self.arch.clone(),
+                base_image: recipe.base.image.clone(),
+                base_image_digest: base_digest,
+                failure: None,
+                stages: stage_reports,
+            },
+        );
         Ok(BuildOutcome {
             image_name,
             cache_key,
@@ -621,6 +714,78 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             stages: stage_outcomes,
             stage_cache_keys,
         })
+    }
+}
+
+impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
+    fn report_dir(&self, cache_key: &str) -> PathBuf {
+        self.work_dir.join("build-reports").join(cache_key)
+    }
+
+    fn write_stage_streams(
+        &self,
+        cache_key: &str,
+        stage_name: &str,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> (Option<String>, Option<String>) {
+        let dir = self.report_dir(cache_key).join("stage-output");
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %error,
+                "failed to create VM recipe stage-output report directory"
+            );
+            return (None, None);
+        }
+        let stage = sanitize_name_component(stage_name);
+        let stdout_path = dir.join(format!("{stage}.stdout"));
+        let stderr_path = dir.join(format!("{stage}.stderr"));
+        let stdout_written = write_report_file(&stdout_path, stdout);
+        let stderr_written = write_report_file(&stderr_path, stderr);
+        (
+            stdout_written.then(|| stdout_path.display().to_string()),
+            stderr_written.then(|| stderr_path.display().to_string()),
+        )
+    }
+
+    fn write_build_report(&self, cache_key: &str, report: &BuildReport) {
+        let dir = self.report_dir(cache_key);
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %error,
+                "failed to create VM recipe build report directory"
+            );
+            return;
+        }
+        let bytes = match serde_json::to_vec_pretty(report) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to serialize VM recipe build report");
+                return;
+            }
+        };
+        let report_path = dir.join("build-report.json");
+        if !write_report_file(&report_path, &bytes) {
+            return;
+        }
+        let latest_path = self.work_dir.join("build-report.json");
+        let _ = write_report_file(&latest_path, &bytes);
+    }
+}
+
+fn write_report_file(path: &Path, bytes: &[u8]) -> bool {
+    match std::fs::write(path, bytes) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to write VM recipe build report file"
+            );
+            false
+        }
     }
 }
 
@@ -1321,6 +1486,95 @@ tags = ["latest"]
                 .iter()
                 .any(|call| call.starts_with("finalize_as_image:")),
             "build should still finalize after forced shutdown"
+        );
+    }
+
+    #[test]
+    fn driver_writes_build_report_on_stage_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 23,
+            stdout: b"stage stdout\n".to_vec(),
+            stderr: b"stage stderr\n".to_vec(),
+        });
+
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).with_cache(
+                ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+            );
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+
+        let err = driver
+            .build(
+                &recipe,
+                b"recipe",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect_err("stage failure should fail the build");
+        assert!(
+            err.to_string().contains("build failed"),
+            "unexpected error: {err:#}"
+        );
+
+        let latest_report = work_dir.path().join("build-report.json");
+        let report_bytes = std::fs::read(&latest_report)
+            .unwrap_or_else(|error| panic!("read {}: {error}", latest_report.display()));
+        let report: serde_json::Value =
+            serde_json::from_slice(&report_bytes).expect("build report JSON");
+        assert_eq!(report["outcome"], "failed");
+        assert_eq!(report["cache_hit"], false);
+        assert_eq!(report["stages"][0]["name"], "first");
+        assert_eq!(report["stages"][0]["exit_code"], 23);
+
+        let stdout_path = report["stages"][0]["stdout_path"].as_str().expect("stdout path");
+        let stderr_path = report["stages"][0]["stderr_path"].as_str().expect("stderr path");
+        assert_eq!(std::fs::read(stdout_path).unwrap(), b"stage stdout\n");
+        assert_eq!(std::fs::read(stderr_path).unwrap(), b"stage stderr\n");
+
+        let cache_key = report["cache_key"].as_str().expect("cache key");
+        let keyed_report =
+            work_dir.path().join("build-reports").join(cache_key).join("build-report.json");
+        assert!(
+            keyed_report.is_file(),
+            "keyed build report should exist at {}",
+            keyed_report.display()
         );
     }
 

@@ -242,8 +242,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert!(
         script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
-            && script.contains("/etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-ah.conf")
-            && script.contains("/etc/systemd/system/ah-enrollment-daemon.service.d/10-local-ah.conf")
+            && script.contains("/etc/systemd/system.control")
+            && script.contains("/etc/systemd/system")
+            && script.contains("/run/systemd/system")
+            && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
+            && script.contains("$override_root/ah-enrollment-daemon.service.d")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
             && script.contains("ConditionPathExists=")
