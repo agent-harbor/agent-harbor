@@ -24,8 +24,8 @@
 //! The actual session-dispatch step (sending `ExecuteAgent` over the
 //! QUIC channel) is the caller's responsibility once this endpoint
 //! reports `ready`. The endpoint returns synchronously when the VM
-//! either enrolls (`"ready"`), the wait times out (`"timeout"`), or
-//! the launcher reports a boot error (`"error"`).
+//! either enrolls (`"ready"`), an explicit request timeout elapses
+//! (`"timeout"`), or the launcher reports a boot error (`"error"`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -50,13 +50,6 @@ use ah_rest_api_contract::{
     RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
     SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
 };
-
-/// How long the handler waits for the in-VM daemon to register in
-/// [`crate::executor_presence::ExecutorPresenceRegistry`] before
-/// returning `status = "timeout"`. The LR2 plan-spec calls out 60 s
-/// for the production path; the request may shorten via
-/// `enrollment_timeout_ms` for tests.
-const DEFAULT_ENROLLMENT_TIMEOUT_MS: u64 = 60_000;
 
 /// How often the await-enrollment loop polls the presence registry.
 const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -145,8 +138,10 @@ pub struct VmSessionLaunchRequest {
     /// `"ah-local-default"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// Override for the enrollment-await window in milliseconds.
-    /// Tests use this to shorten the 60 s default.
+    /// Optional enrollment-await window in milliseconds.
+    /// When omitted, the handler waits until the VM enrolls or the
+    /// launcher/request is cancelled. Tests and operators may set this to
+    /// request a bounded wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_timeout_ms: Option<u64>,
     /// Scoped credential files to install under the executor-side agent
@@ -385,8 +380,7 @@ pub async fn launch(
     //     same `AppState`, the registry the in-VM daemon's
     //     `/executors/enroll` redemption writes into is the SAME one
     //     we poll here — no cross-process synchronization needed.
-    let timeout =
-        Duration::from_millis(req.enrollment_timeout_ms.unwrap_or(DEFAULT_ENROLLMENT_TIMEOUT_MS));
+    let timeout = enrollment_timeout_for_request(&req);
     let registry = state.executor_presence.clone();
     let vm_id = req.vm_name.clone();
     let await_result = await_enrollment(&registry, &vm_id, timeout).await;
@@ -906,9 +900,9 @@ fn execute_agent_request_for_launch(
 async fn await_enrollment(
     registry: &crate::executor_presence::ExecutorPresenceRegistry,
     vm_id: &str,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|duration| Instant::now() + duration);
     loop {
         if let Some(record) = registry.snapshot(vm_id).await {
             match record.state.presence {
@@ -918,7 +912,12 @@ async fn await_enrollment(
                 }
             }
         }
-        if Instant::now() >= deadline {
+        if let Some(deadline) = deadline {
+            if Instant::now() < deadline {
+                tokio::time::sleep(ENROLLMENT_POLL_INTERVAL).await;
+                continue;
+            }
+            let timeout = timeout.expect("deadline exists only when timeout exists");
             return Err(format!(
                 "VM did not enroll within timeout ({:?}) — vm_id='{}'",
                 timeout, vm_id,
@@ -926,6 +925,10 @@ async fn await_enrollment(
         }
         tokio::time::sleep(ENROLLMENT_POLL_INTERVAL).await;
     }
+}
+
+fn enrollment_timeout_for_request(req: &VmSessionLaunchRequest) -> Option<Duration> {
+    req.enrollment_timeout_ms.map(Duration::from_millis)
 }
 
 #[cfg(test)]
@@ -991,5 +994,63 @@ mod tests {
         assert_eq!(fs_snapshots.as_deref(), Some("auto"));
         assert_eq!(cwd.as_deref(), Some("/home/agent/agent-harbor"));
         assert!(output_files.is_empty());
+    }
+
+    #[test]
+    fn enrollment_timeout_is_unbounded_by_default() {
+        let mut req = sample_request(Some("review focus"));
+        req.enrollment_timeout_ms = None;
+
+        assert_eq!(enrollment_timeout_for_request(&req), None);
+    }
+
+    #[test]
+    fn enrollment_timeout_preserves_explicit_override() {
+        let mut req = sample_request(Some("review focus"));
+        req.enrollment_timeout_ms = Some(42);
+
+        assert_eq!(
+            enrollment_timeout_for_request(&req),
+            Some(Duration::from_millis(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn await_enrollment_without_timeout_waits_for_late_registration() {
+        let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        );
+        let vm_id = "vm-late-enroll";
+
+        tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::join!(await_enrollment(&registry, vm_id, None), async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                registry.register(vm_id, vm_id, Instant::now()).await;
+            })
+            .0
+        })
+        .await
+        .expect("unbounded enrollment wait should return after registration")
+        .expect("late registration should satisfy await_enrollment");
+    }
+
+    #[tokio::test]
+    async fn await_enrollment_with_explicit_timeout_still_fails_when_absent() {
+        let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        );
+
+        let err = await_enrollment(
+            &registry,
+            "vm-never-enrolls",
+            Some(Duration::from_millis(1)),
+        )
+        .await
+        .expect_err("explicit timeout should fail when no executor registers");
+
+        assert!(
+            err.contains("VM did not enroll within timeout"),
+            "timeout error should stay actionable, got: {err}"
+        );
     }
 }
