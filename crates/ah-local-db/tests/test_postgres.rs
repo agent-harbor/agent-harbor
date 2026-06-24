@@ -110,15 +110,21 @@ async fn test_postgres_connection_pool() {
         ..Default::default()
     };
 
-    // Open the database connection
-    let db = match Database::open_postgres(&url, &config).await {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Failed to connect to PostgreSQL: {}", e);
-            eprintln!("Make sure PostgreSQL is running and DATABASE_URL is correct");
-            return;
-        }
-    };
+    // Open the database connection.
+    //
+    // **Fail-not-skip:** `DATABASE_URL` was already confirmed to be a Postgres
+    // URL by `skip_if_no_postgres!` above, so a connect/migrate failure here is a
+    // genuine test FAILURE, not a silent green skip. Returning `Ok(())` on a
+    // connection error would hide a broken CI Postgres service (the exact class
+    // of defect this `*_pg` corpus guards against — the panic-not-skip discipline
+    // also used by `open_durable_ha_pg`).
+    let db = Database::open_postgres(&url, &config).await.unwrap_or_else(|e| {
+        panic!(
+            "DATABASE_URL is set ({url}) but connecting to/migrating Postgres failed: {e}. \
+             A configured Postgres URL that cannot be opened is a test FAILURE, not a skip. \
+             Make sure PostgreSQL is running and DATABASE_URL is correct."
+        )
+    });
 
     // Verify we're connected to PostgreSQL
     assert_eq!(db.backend(), DatabaseBackend::Postgres);
@@ -280,13 +286,14 @@ async fn test_postgres_health_check() {
 
     let config = PostgresConfig::development();
 
-    let db = match Database::open_postgres(&url, &config).await {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Failed to connect to PostgreSQL: {}", e);
-            return;
-        }
-    };
+    // Fail-not-skip: a configured Postgres URL that cannot be opened is a test
+    // FAILURE, not a silent green skip (see `test_postgres_connection_pool`).
+    let db = Database::open_postgres(&url, &config).await.unwrap_or_else(|e| {
+        panic!(
+            "DATABASE_URL is set ({url}) but connecting to/migrating Postgres failed: {e}. \
+             A configured Postgres URL that cannot be opened is a test FAILURE, not a skip."
+        )
+    });
 
     // Perform health check
     let health = db.health_check().await.expect("Health check should succeed");
@@ -652,13 +659,14 @@ async fn test_postgres_pool_statistics() {
         ..Default::default()
     };
 
-    let db = match Database::open_postgres(&url, &config).await {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Failed to connect to PostgreSQL: {}", e);
-            return;
-        }
-    };
+    // Fail-not-skip: a configured Postgres URL that cannot be opened is a test
+    // FAILURE, not a silent green skip (see `test_postgres_connection_pool`).
+    let db = Database::open_postgres(&url, &config).await.unwrap_or_else(|e| {
+        panic!(
+            "DATABASE_URL is set ({url}) but connecting to/migrating Postgres failed: {e}. \
+             A configured Postgres URL that cannot be opened is a test FAILURE, not a skip."
+        )
+    });
 
     // Get initial pool statistics
     let initial_stats = db.pool_stats();

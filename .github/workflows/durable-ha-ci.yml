@@ -1,0 +1,131 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Durable-HA CI (OSS edition) — audit-gap G6.
+#
+# Before this workflow, NO CI job provisioned PostgreSQL or ran the nixosTest VM
+# checks, so the large `*_pg` durable-HA test corpus and the OSS hosted-cell VM
+# checks silently SKIPPED in CI — `:status: passing` in
+# specs/Public/Durable-Execution-State-and-HA.milestones.org overstated coverage
+# and violated the CI-status-gate principle.
+#
+# Edition split (see workspace policy): OSS-edition features are tested in this
+# OSS repo's CI; commercial-platform features are tested in the platform repo's
+# CI (platform/.github/workflows/ci.yml). This workflow therefore covers ONLY
+# the OSS durable-HA crates + the OSS nixosTest VM checks — none of which need
+# the private `platform/` submodule:
+#
+#   - durable-HA `*_pg` tests: `ah-local-db` (the M1/M4-style multi-bind INSERT
+#     regression guard `durable_ha_stores_roundtrip_on_real_postgres`,
+#     `durable_execution_m9`/`m11`, `test_postgres`, scheduled-tasks +
+#     executor-features) and the `ah-cli` `durable_execution_*` suites, run
+#     against a REAL Postgres so the Postgres paths actually execute (not the
+#     SQLite fallback / a silent skip). `just test-durable-ha-pg`.
+#   - OSS nixosTest VM checks: `ah-sharded-failover-test` (M5) and
+#     `ah-m8-faults-test` (M8), gated as real flake checks.
+#
+# All jobs run `just` targets per the repo CI policy (developers run the exact
+# same commands locally) and use the same self-hosted NixOS runners + setup-nix
+# action as ci.yml / nix-ci.yml.
+
+name: Durable-HA CI (OSS)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Durable-HA *_pg tests against a REAL Postgres.
+  #
+  # `just test-durable-ha-pg` stands up a throwaway forced-RLS-capable Postgres
+  # via scripts/with-ephemeral-postgres.sh (using the dev-shell `postgres`
+  # binary, so no Docker daemon is required on the runner), exports a SUPERUSER
+  # DATABASE_URL, and runs the OSS durable-HA `*_pg` suites through the
+  # resource-guard wrapper. Because DATABASE_URL points at a real Postgres, the
+  # panic-not-skip discipline engages: a `*_pg` test that would SKIP for lack of
+  # DATABASE_URL now FAILS the gate if the Postgres path is broken, and a
+  # configured-but-unreachable Postgres is a FAILURE, not a green skip.
+  # --------------------------------------------------------------------------
+  durable-ha-pg:
+    name: Durable-HA Postgres tests
+    runs-on: [self-hosted, nixos, x86-64-v3, microvm]
+    env:
+      AH_DEV_MODE: '1'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Run durable-HA *_pg tests against real Postgres
+        run: just test-durable-ha-pg
+
+  # --------------------------------------------------------------------------
+  # OSS nixosTest VM checks (M5 + M8).
+  #
+  # These are real flake checks (nix/nixos-modules.nix →
+  # checks.x86_64-linux.{ah-sharded-failover-test,ah-m8-faults-test}); each
+  # boots a multi-VM NixOS cell and runs the HA failover / fault-injection gates
+  # against a REAL Postgres pair behind a balancer. They run on the bare-metal
+  # self-hosted NixOS runners (the same label nix-ci.yml uses for VM-capable
+  # work), which provide the KVM nested-virtualisation nixosTests require.
+  # --------------------------------------------------------------------------
+  oss-vm-checks:
+    name: OSS nixosTest VM checks | ${{ matrix.check }}
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - ah-sharded-failover-test
+          - ah-m8-faults-test
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Build nixosTest VM check (${{ matrix.check }})
+        run: nix build -L ".#checks.x86_64-linux.${{ matrix.check }}"
+
+  # Gate job: single stable check name for branch protection. Mirrors the
+  # `rust-tests` gate pattern in ci.yml so adding/removing matrix entries never
+  # requires a branch-protection update.
+  durable-ha:
+    name: Durable-HA CI
+    needs: [durable-ha-pg, oss-vm-checks]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check job results
+        run: |
+          if [ "${{ needs.durable-ha-pg.result }}" != "success" ]; then
+            echo "::error::durable-ha-pg failed (result: ${{ needs.durable-ha-pg.result }})"
+            exit 1
+          fi
+          if [ "${{ needs.oss-vm-checks.result }}" != "success" ]; then
+            echo "::error::oss-vm-checks failed (result: ${{ needs.oss-vm-checks.result }})"
+            exit 1
+          fi

@@ -35,6 +35,23 @@
   the =status= field against the linked test results and fails the build on a
   "completed-but-tests-not-started" mismatch (see M8).
 
+  CI coverage, split by edition (audit-gap G6): the durable-HA =*_pg= test
+  corpus and the nixosTest VM checks must actually RUN in CI for =status:
+  passing= to be honest — otherwise they silently SKIP for lack of a Postgres
+  service / a VM-capable runner and the status overstates coverage. Per the
+  edition split, OSS-edition durable-HA verification runs in the OSS repo's
+  CI (=.github/workflows/durable-ha-ci.yml=): =just test-durable-ha-pg= stands
+  up a throwaway forced-RLS Postgres (=scripts/with-ephemeral-postgres.sh=),
+  exports a superuser =DATABASE_URL=, and runs the =ah-local-db= + =ah-cli=
+  durable-HA =*_pg= suites (so the panic-not-skip discipline engages instead of
+  the SQLite fallback), and the job gates the M5 =ah-sharded-failover-test= +
+  M8 =ah-m8-faults-test= nixosTest checks. The commercial hosted-cell VM checks
+  (=ah-m0-hosted-cell-test=, =ah-m16-hosted-cell-test=) and the commercial
+  =*_pg= suites run in the platform repo's CI
+  (=platform/.github/workflows/ci.yml=), which checks out the parent monorepo
+  and builds those parent-repo flake checks against the on-disk platform
+  submodule via =--override-input platform path:$PWD/platform=.
+
 * Milestones
   :PROPERTIES:
   :CUSTOM_ID: milestones

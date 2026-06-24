@@ -7,6 +7,14 @@
 //! the local Incus readiness gate. They deliberately keep state in memory while
 //! preserving tenant-bound JWTs and challenge/enrollment checks so requests pass
 //! through the real tenant middleware before touching protected API state.
+//!
+//! NOTE (scope): this module is the OSS readiness HARNESS, NOT the production
+//! hosted front door. The deployable DB-backed hosted plane — forced-RLS
+//! Postgres + the real `ah_platform_api::platform_router` — is served by the
+//! commercial access-point binary (`ah-platform-access-point` in the `platform/`
+//! submodule), which boots the cell via `ah_platform_api::hosted_cell::boot_hosted_cell`.
+//! These in-memory handlers exist only to exercise the hosted auth/identity
+//! contract in the local single-node readiness gate.
 
 use crate::{
     auth::Claims,

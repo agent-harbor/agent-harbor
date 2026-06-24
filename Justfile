@@ -4210,6 +4210,29 @@ start-rest-server-multi-tenant:
         cargo run -p ah-rest-server --bin ah-rest-server -- \
             --config configs/rest-server-test.toml
 
+# ----------------------------------------------------------------------------
+# Edition-split CI: durable-HA *_pg tests against a REAL Postgres
+# ----------------------------------------------------------------------------
+# Audit-gap G6: no CI job used to provision Postgres, so the large `*_pg` test
+# corpus silently SKIPPED in CI and `:status: passing` overstated coverage.
+# This recipe is what the OSS CI durable-HA job runs: it stands up a throwaway
+# forced-RLS-capable Postgres (scripts/with-ephemeral-postgres.sh), exports a
+# superuser DATABASE_URL, and runs the OSS-edition durable-HA `*_pg` suites so
+# the Postgres paths ACTUALLY execute (not the SQLite fallback / a silent skip).
+# Extra args are forwarded to nextest (e.g. `--no-capture`).
+#
+# Scope (OSS edition): the durable-HA crate `ah-local-db` (its `*_pg` tests incl.
+# the M1/M4-style multi-bind INSERT regression guard + durable_execution_m9/m11)
+# and the `ah-cli` durable_execution_* tests, which run the same stores against
+# the configured Postgres when DATABASE_URL is a Postgres URL.
+test-durable-ha-pg *args:
+    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+        {{CARGO_DEBUG_ENV}} \
+        cargo nextest run \
+            -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
+            {{args}}
+
 # Run manual test of M12 basic execution environment
 # See scripts/test-m12-basic-execution.sh for details
 test-m12-basic-execution:
