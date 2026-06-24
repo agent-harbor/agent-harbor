@@ -24,7 +24,8 @@ use std::time::Duration;
 use ah_cli::agent::reconciler::{ReconcileConfig, Reconciler, SessionLiveness};
 use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_local_db::{
-    AnyPool, Database, InstanceLease, IntendParams, LeaseKind, LeaseState, LeaseStore, lease_tags,
+    AnyPool, Database, EnqueueOp, IdentityTuple, InstanceLease, IntendParams, LeaseKind,
+    LeaseState, LeaseStore, OpState, OperationsStore, lease_tags,
 };
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -687,6 +688,138 @@ async fn exit_47_defers_destructive_action() {
     assert_eq!(
         store.get(lease_id).await.unwrap().unwrap().state,
         LeaseState::Running
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §4/§5 uncertain-op ledger resolution
+// ---------------------------------------------------------------------------
+
+/// Seed an `uncertain` operation row tied to `lease_id`, exactly as the
+/// operations worker leaves it after an ambiguous create timeout: enqueue →
+/// claim (moves it to `running`) → mark uncertain.
+async fn seed_uncertain_op(ops: &OperationsStore<'_>, op_id: &str, lease_id: &str) {
+    ops.enqueue(&EnqueueOp {
+        identity: IdentityTuple::new("cell-m3", "org-1", "org-1:session:0", 1, op_id),
+        lease_id: Some(lease_id.to_string()),
+        op_type: "create".to_string(),
+        payload: None,
+    })
+    .await
+    .expect("enqueue op");
+    ops.claim_next("worker-m3", 60).await.expect("claim").expect("claimed op");
+    ops.mark_uncertain(op_id, Some(r#"{"reason":"ambiguous create timeout"}"#))
+        .await
+        .expect("mark uncertain");
+}
+
+/// §4/§5: an `uncertain` create op whose lease then reconciles to `running`
+/// (adopt-by-tag) is resolved to `succeeded` by the reconciler sweep; an
+/// `uncertain` op whose lease reconciles to a terminal failure becomes
+/// `failed`; and an `uncertain` op whose lease is still `creating` is LEFT
+/// `uncertain` (never forced terminal prematurely).
+#[tokio::test]
+async fn uncertain_ops_resolved_against_owning_lease_state() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+
+    // (a) lease that will adopt-by-tag → running. The create succeeded on the
+    //     substrate (tagged) and an executor enrolled; the op was left
+    //     uncertain by the ambiguous-timeout path.
+    let live_lease = "lease-uncertain-live";
+    intend_lease(&store, live_lease, LeaseKind::SessionInstance, "aws-ec2").await;
+    store.mark_running(live_lease, Some("exec-uncertain")).await.unwrap();
+    cloud.seed_tagged("vm-uncertain-live", live_lease, VmState::Running);
+    seed_uncertain_op(&ops, "op-live", live_lease).await;
+
+    // (b) lease that reconciles to failed: creating past TTL with NO resource.
+    let failed_lease = "lease-uncertain-failed";
+    intend_lease(&store, failed_lease, LeaseKind::SessionInstance, "aws-ec2").await;
+    seed_uncertain_op(&ops, "op-failed", failed_lease).await;
+
+    // (c) lease still creating WITHIN TTL: must stay uncertain. Use a config
+    //     whose creating_ttl is long so this lease is not failed this pass.
+    let pending_lease = "lease-uncertain-pending";
+    intend_lease(&store, pending_lease, LeaseKind::SessionInstance, "aws-ec2").await;
+    seed_uncertain_op(&ops, "op-pending", pending_lease).await;
+
+    // The failed lease and the pending lease are BOTH `creating` with no
+    // resource, so age/TTL alone cannot distinguish them in a single pass.
+    // Seed the failed lease as already `failed` (the prior pass that reconciled
+    // it) and use a long creating_ttl so the pending lease stays `creating`
+    // (NOT failed) this pass — giving one deterministic pass with all three
+    // outcomes.
+    store.mark_failed(failed_lease).await.unwrap();
+
+    let mut cfg = config();
+    cfg.creating_ttl = Duration::from_secs(3600); // pending stays creating
+    let liveness = StubLiveness::new(&["exec-uncertain"]) as Arc<dyn SessionLiveness>;
+    let r = reconciler(pool.clone(), cloud.clone(), liveness, cfg);
+
+    let report = r.reconcile_once().await;
+
+    // (a) adopt-by-tag → running ⇒ op succeeded, with the lease's vm_id handle.
+    assert!(
+        report.uncertain_ops_succeeded.contains(&"op-live".to_string()),
+        "live lease's uncertain op must be resolved succeeded; report={report:?}"
+    );
+    assert_eq!(ops.state_of("op-live").await.unwrap(), Some(OpState::Succeeded));
+    assert_eq!(
+        ops.provider_handle_of("op-live").await.unwrap().as_deref(),
+        Some("vm-uncertain-live"),
+        "succeeded op records the adopted resource handle"
+    );
+
+    // (b) lease terminal failure ⇒ op failed.
+    assert!(
+        report.uncertain_ops_failed.contains(&"op-failed".to_string()),
+        "failed lease's uncertain op must be resolved failed; report={report:?}"
+    );
+    assert_eq!(ops.state_of("op-failed").await.unwrap(), Some(OpState::Failed));
+
+    // (c) lease still creating ⇒ op LEFT uncertain.
+    assert_eq!(
+        ops.state_of("op-pending").await.unwrap(),
+        Some(OpState::Uncertain),
+        "an op whose lease is still creating must stay uncertain"
+    );
+    assert!(!report.uncertain_ops_succeeded.contains(&"op-pending".to_string()));
+    assert!(!report.uncertain_ops_failed.contains(&"op-pending".to_string()));
+}
+
+/// §4/§5: the sweep is scoped to the orchestrator's OWNED active leases. An
+/// uncertain op whose lease belongs to a DIFFERENT orchestrator (not in this
+/// reconciler's inventory) is left untouched — never resolved outside the
+/// reconciler's fencing scope.
+#[tokio::test]
+async fn uncertain_op_outside_owned_scope_is_left_untouched() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+
+    // A live lease on a DIFFERENT orchestrator the reconciler does not own.
+    let foreign_lease = "lease-foreign";
+    intend_lease(&store, foreign_lease, LeaseKind::SessionInstance, "gcp-gce").await;
+    store.mark_running(foreign_lease, Some("exec-foreign")).await.unwrap();
+    seed_uncertain_op(&ops, "op-foreign", foreign_lease).await;
+
+    // Reconciler only knows about aws-ec2.
+    let liveness = StubLiveness::new(&["exec-foreign"]) as Arc<dyn SessionLiveness>;
+    let r = reconciler(pool.clone(), cloud.clone(), liveness, config());
+
+    let report = r.reconcile_once().await;
+
+    assert!(report.uncertain_ops_succeeded.is_empty());
+    assert!(report.uncertain_ops_failed.is_empty());
+    assert_eq!(
+        ops.state_of("op-foreign").await.unwrap(),
+        Some(OpState::Uncertain),
+        "an op whose lease is outside the reconciler's owned scope stays uncertain"
     );
 }
 

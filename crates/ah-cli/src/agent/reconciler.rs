@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_local_db::{
     AH_LEASE_TAG, AH_OWNER_TAG, AnyPool, DesiredState, InstanceLease, LeaseKind, LeaseState,
-    LeaseStore, ObservedUnknown, QuarantineStore, owner_tags,
+    LeaseStore, ObservedUnknown, OperationsStore, QuarantineStore, owner_tags,
 };
 use ah_vm::{VmError, VmState};
 use async_trait::async_trait;
@@ -342,6 +342,13 @@ pub struct ReconcileReport {
     pub quarantined: Vec<String>,
     /// Unknown resources deleted after the quarantine threshold.
     pub quarantine_deleted: Vec<String>,
+    /// §4/§5: lingering `uncertain` operation rows resolved this pass by
+    /// consulting their owning lease's reconciled state — `operation_id`s
+    /// transitioned to `succeeded` (the tagged resource was adopted-by-tag).
+    pub uncertain_ops_succeeded: Vec<String>,
+    /// §4/§5: lingering `uncertain` operation rows resolved to `failed` this
+    /// pass because their owning lease reconciled to a terminal failure.
+    pub uncertain_ops_failed: Vec<String>,
     /// M6 (§6): the EFFECTIVE salvage window this pass used, in seconds — the
     /// configured window, or the longer coordinated-upgrade extension while one
     /// is durably active. Surfaced so a hot-upgrade test can prove the window
@@ -765,6 +772,20 @@ impl Reconciler {
                 )
                 .await;
             }
+
+            // --- §4/§5 op-ledger hygiene: resolve lingering `uncertain`
+            //     operation rows for THIS orchestrator's owned leases. An
+            //     ambiguous create timeout leaves the op `uncertain`
+            //     (operations_worker.rs); the lease half recovers above
+            //     (adopt-by-tag → running, or failed/terminated), but the op
+            //     ROW would otherwise linger forever. Consult the owning
+            //     lease's NOW-reconciled state and close the op out. Scoped by
+            //     the owning lease's `orchestrator` so we only resolve ops this
+            //     orchestrator pass owns — never ops fenced to another
+            //     orchestrator/shard. (Scoping by orchestrator rather than the
+            //     active-lease set means a just-failed/terminated lease's op is
+            //     still resolved this pass.) ---
+            self.resolve_uncertain_ops(orchestrator_id, &mut report).await;
         }
 
         self.metrics.set_leaked(total_leaked + total_quarantined);
@@ -781,6 +802,107 @@ impl Reconciler {
             "M3: reconcile pass complete"
         );
         report
+    }
+
+    /// §4/§5 op-ledger resolution: close out lingering `uncertain` operation
+    /// rows by consulting the NOW-reconciled state of the lease they belong to.
+    ///
+    /// On an ambiguous create timeout the operations worker marks the op
+    /// `uncertain` (the provider call may or may not have taken effect) and the
+    /// reconciler recovers the LEASE half above (adopt-by-tag → `running`, or
+    /// `failed`/`terminated`). Without this sweep the op ROW would linger in
+    /// `uncertain` forever. For each uncertain op whose owning lease belongs to
+    /// `orchestrator_id` (the orchestrator this pass owns — the reconciler's
+    /// fencing scope), we:
+    ///
+    /// - mark the op `succeeded` once the lease reconciled to a live state
+    ///   (`running`/`stopping`/`stopped` — the tagged resource was adopted);
+    /// - mark the op `failed` once the lease reconciled to `failed`/`terminated`;
+    /// - LEAVE the op `uncertain` while the lease is still `creating`/`intended`
+    ///   (unresolved) — never force a terminal state prematurely.
+    ///
+    /// Per-op errors are logged and skipped; an uncertain op whose lease is
+    /// owned by a DIFFERENT orchestrator (or has no `lease_id`) is left for the
+    /// orchestrator that owns it. The op's `op_type` is not constrained here —
+    /// the lease state is the source of truth — but in practice these are the
+    /// `create` ops the worker marks uncertain.
+    async fn resolve_uncertain_ops(&self, orchestrator_id: &str, report: &mut ReconcileReport) {
+        let ops = OperationsStore::new(&self.pool);
+        let uncertain = match ops.list_uncertain().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "M4: listing uncertain ops for ledger resolution failed; skipping this pass");
+                return;
+            }
+        };
+        if uncertain.is_empty() {
+            return;
+        }
+        let store = LeaseStore::new(&self.pool);
+        for op in &uncertain {
+            let Some(lease_id) = op.lease_id.as_deref().filter(|id| !id.is_empty()) else {
+                // No owning lease to consult — leave it for whoever owns it.
+                continue;
+            };
+            // Re-read the lease's CURRENT (post-reconcile) state.
+            let lease = match store.get(lease_id).await {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    // The lease row is absent: nothing in scope to resolve
+                    // against. Leave the op for the owner; a missing lease is
+                    // not proof the op belongs to THIS orchestrator.
+                    continue;
+                }
+                Err(e) => {
+                    warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %e, "M4: lease lookup for uncertain-op resolution failed; skipping op");
+                    continue;
+                }
+            };
+            // Scope: only resolve ops whose lease this orchestrator pass owns,
+            // so we never touch ops fenced to another orchestrator.
+            if lease.orchestrator != orchestrator_id {
+                continue;
+            }
+            match lease.state {
+                // Adopted-by-tag / live: the ambiguous create did take effect.
+                LeaseState::Running | LeaseState::Stopping | LeaseState::Stopped => {
+                    if let Err(e) = ops.mark_succeeded(
+                        &op.operation_id,
+                        lease.vm_id.as_deref(),
+                        Some(r#"{"resolved":"lease reconciled running (adopt-by-tag)"}"#),
+                    )
+                    .await
+                    {
+                        warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %e, "M4: failed to mark uncertain op succeeded");
+                    } else {
+                        info!(operation_id = %op.operation_id, lease_id = %lease_id, "M4: resolved uncertain op → succeeded (owning lease reconciled to running)");
+                        report.uncertain_ops_succeeded.push(op.operation_id.clone());
+                    }
+                }
+                // Reconciled to a terminal failure: the create did not yield a
+                // live, adopted resource.
+                LeaseState::Failed | LeaseState::Terminated => {
+                    if let Err(e) = ops.mark_failed(
+                        &op.operation_id,
+                        Some(r#"{"resolved":"lease reconciled terminal failure"}"#),
+                    )
+                    .await
+                    {
+                        warn!(operation_id = %op.operation_id, lease_id = %lease_id, error = %e, "M4: failed to mark uncertain op failed");
+                    } else {
+                        info!(operation_id = %op.operation_id, lease_id = %lease_id, "M4: resolved uncertain op → failed (owning lease reconciled to terminal)");
+                        report.uncertain_ops_failed.push(op.operation_id.clone());
+                    }
+                }
+                // Still unresolved (create may still complete / be adopted on a
+                // later pass): LEAVE the op uncertain — never force a terminal
+                // state prematurely.
+                LeaseState::Creating
+                | LeaseState::Intended
+                | LeaseState::Draining
+                | LeaseState::Terminating => {}
+            }
+        }
     }
 
     /// Apply the §3 per-lease rules to a single lease given the resource (if
