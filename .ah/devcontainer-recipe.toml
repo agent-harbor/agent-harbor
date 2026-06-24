@@ -63,6 +63,7 @@ timeout_secs = 3600
 cache_key_inputs = [
   "flake.lock",
   "flake.nix",
+  "nix/devshell.nix",
   "yarn.lock",
   "package.json",
   "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh",

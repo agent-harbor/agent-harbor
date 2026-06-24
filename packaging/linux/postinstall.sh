@@ -119,7 +119,7 @@ ensure_sudoers_fragment() {
 # Created by agent-harbor enrollment-daemon postinstall.
 # Allows the ah-enrollment-daemon service account to run only the
 # internal helper that immediately drops privileges to the agent user.
-Defaults:$USER_AH_ENROLL env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+Defaults:$USER_AH_ENROLL env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
 $USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *
 $USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *
 EOF

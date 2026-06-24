@@ -1167,6 +1167,7 @@ fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
             "pkgs.cloud-utils # cloud-localds",
             "pkgs.qemu # qemu-system-*, qemu-img",
             "pkgs.openssh # ssh, scp, ssh-keygen",
+            "++ aiCodingAgents",
         ],
         &log,
     );

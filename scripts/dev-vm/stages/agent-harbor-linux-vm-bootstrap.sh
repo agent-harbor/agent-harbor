@@ -56,6 +56,21 @@ ah_linux_vm_install_local_ah_systemd_overrides() {
     echo "WARN: using runtime-only systemd drop-ins; rebuild/import the NixOS base image for persistent service fixes" >&2
   fi
 
+  local runtime_nix_devshell="${AH_AGENT_NIX_DEVSHELL:-${AH_NIX_DEVSHELL:-vm-review}}"
+  local runtime_nix_develop="${AH_AGENT_NIX_DEVELOP:-auto}"
+  case "$runtime_nix_devshell" in
+  "" | *[!A-Za-z0-9_.:-]*)
+    echo "FAIL: invalid AH_AGENT_NIX_DEVSHELL/AH_NIX_DEVSHELL value '$runtime_nix_devshell'" >&2
+    return 2
+    ;;
+  esac
+  case "$runtime_nix_develop" in
+  "" | *[!A-Za-z0-9_.:-]*)
+    echo "FAIL: invalid AH_AGENT_NIX_DEVELOP value '$runtime_nix_develop'" >&2
+    return 2
+    ;;
+  esac
+
   echo ">>> installing systemd drop-ins for host-built ah under $override_root" >&2
   sudo -n install -d -m 0755 \
     "$override_root/ah-bootstrap-from-carrier.service.d" \
@@ -76,10 +91,13 @@ Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state
 Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache
 UNIT
 
-  sudo -n tee "$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf" >/dev/null <<'UNIT'
+  sudo -n tee "$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf" >/dev/null <<UNIT
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell
+Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell
+Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop
 NoNewPrivileges=false
 # Cached Layer-2 images may still carry ProtectHome=true, which hides
 # /home/agent from ExecuteAgent credential staging. Keep the stale unit
@@ -97,7 +115,7 @@ UNIT
 
   sudo -n install -d -m 0755 /etc/sudoers.d
   {
-    echo 'Defaults:ah-enroll env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
     echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'
   } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
   sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah

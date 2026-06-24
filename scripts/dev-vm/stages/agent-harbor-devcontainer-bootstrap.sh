@@ -157,7 +157,7 @@ if [[ -x "$HOST_AH" ]]; then
   if [[ -d /etc/sudoers.d ]]; then
     sudo -n install -m 0755 -d /etc/sudoers.d
     {
-      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
       echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'
     } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
     sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah

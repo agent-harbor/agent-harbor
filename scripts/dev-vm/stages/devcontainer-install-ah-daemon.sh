@@ -143,6 +143,7 @@ Requires=ah-bootstrap.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+Environment=AH_AGENT_NIX_DEVELOP=auto
 User=ah-enroll
 Group=ah-enroll
 SupplementaryGroups=ah-enroll-admin ah-enroll-client

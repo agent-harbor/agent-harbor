@@ -326,8 +326,10 @@
       # VM starting-point review shell. This is intentionally much smaller
       # than .#lean: it is meant to be cached inside Layer-3 project images so
       # security-review sessions can start with a usable Rust workspace without
-      # pulling browser automation, Electron, package publishing, AI-agent, and
-      # desktop-test closures into every VM.
+      # pulling browser automation, Electron, package publishing, and
+      # desktop-test closures into every VM. Agent CLIs are included because
+      # `ah review --sandbox-type vm` executes the selected reviewer inside
+      # this cached shell when a project image sets AH_AGENT_NIX_DEVELOP=auto.
       vmReviewPackages = [
         rustToolchain
         pkgs.git
@@ -344,6 +346,7 @@
         pkgs.nodejs
         pkgs.yarn-berry
       ]
+      ++ aiCodingAgents
       ++ pkgs.lib.optionals isLinux [
         pkgs.alsa-lib
         pkgs.cloud-utils

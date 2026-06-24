@@ -178,6 +178,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         "shared project bootstrap helper must participate in the Linux VM cache key"
     );
     for path in [
+        "nix/devshell.nix",
         "nix/ah-linux-nixos-base.nix",
         "nix/sc27-base-images.nix",
         "nix/nixos-modules/ah-enrollment-daemon.nix",
@@ -201,6 +202,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         stage.env.0.get("AH_NIX_DEVSHELL").map(String::as_str),
         Some("vm-review"),
         "Linux VM recipe must use the small VM review devshell"
+    );
+    assert_eq!(
+        stage.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
+        Some("auto"),
+        "Linux VM recipe must tell runtime agent launches to enter the cached review devshell"
     );
     assert_eq!(
         stage.env.0.get("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT").map(String::as_str),
@@ -255,6 +261,9 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
             && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
+            && script.contains("Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell")
+            && script.contains("Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell")
+            && script.contains("Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop")
             && script.contains("NoNewPrivileges=false")
             && script.contains("ProtectHome=tmpfs")
             && script.contains("ReadWritePaths=/home/agent")
@@ -266,6 +275,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID")
             && script.contains("AmbientCapabilities=CAP_CHOWN")
             && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
+            && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
     );
@@ -303,6 +313,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 .iter()
                 .any(|g| g == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
             "{recipe_name} must include the shared project component in cache_key_inputs"
+        );
+        assert!(
+            stage.cache_key_inputs.iter().any(|g| g == "nix/devshell.nix"),
+            "{recipe_name} must include nix/devshell.nix in cache_key_inputs because the recipe warms the vm-review shell"
         );
 
         let source_root = stage
@@ -374,6 +388,11 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 Some("vm-review"),
                 "Nix devcontainer recipe must use the small VM review devshell"
             );
+            assert_eq!(
+                recipe.output.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
+                Some("auto"),
+                "Nix devcontainer recipe must persist runtime agent launches through the cached review devshell"
+            );
         }
 
         let bootstrap_script = fs::read_to_string(
@@ -390,7 +409,8 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert!(
             bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")
-                && bootstrap_script.contains("/usr/local/bin/ah server drop-privs-exec *"),
+                && bootstrap_script.contains("/usr/local/bin/ah server drop-privs-exec *")
+                && bootstrap_script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
             "devcontainer bootstrap must grant the narrow drop-privs bridge for the host-built ah binary"
         );
         assert!(
@@ -1837,7 +1857,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         nix_module.contains("security.sudo.extraConfig")
             && nix_module.contains("drop-privs-exec *")
             && nix_module.contains("/usr/local/bin/ah server drop-privs-exec *")
-            && nix_module.contains("NoNewPrivileges = false"),
+            && nix_module.contains("NoNewPrivileges = false")
+            && nix_module.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
@@ -1917,6 +1938,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS devcontainer sudoers must permit ah-enroll to run only the internal drop-privs helper"
     );
     assert!(
+        sc28.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
+        "NixOS devcontainer sudoers must preserve the review devshell runtime env through the drop-privs bridge"
+    );
+    assert!(
         sc28.contains(
             "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
         ) && sc28.contains("\"PATH=/usr/local/bin:/bin:/usr/bin\""),
@@ -1938,7 +1963,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
                 "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *"
             ) && text.contains(
                 "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"
-            ),
+            ) && text.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
             "{dockerfile} must grant only the internal drop-privs helper to ah-enroll"
         );
     }
@@ -1953,7 +1978,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah server drop-privs-exec *")
-            && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
+            && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *")
+            && postinstall.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP"),
         "Linux postinstall must install the same narrow drop-privs sudoers bridge"
     );
 
@@ -2010,6 +2036,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         devcontainer_stage.contains("NoNewPrivileges=false")
+            && devcontainer_stage.contains("Environment=AH_AGENT_NIX_DEVELOP=auto")
             && devcontainer_stage.contains("ProtectHome=tmpfs")
             && devcontainer_stage
                 .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
