@@ -242,7 +242,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !opts.no_cache && opts.from_stage.is_none() {
             if let Some(cache) = &self.cache {
                 if let Some(image_name) = cache.get(&cache_key)? {
-                    self.write_build_report(
+                    self.write_cache_hit_report(
                         &cache_key,
                         &BuildReport {
                             schema_version: 1,
@@ -824,6 +824,36 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !write_report_file(&report_path, &bytes) {
             return;
         }
+        let latest_path = self.work_dir.join("build-report.json");
+        let _ = write_report_file(&latest_path, &bytes);
+    }
+
+    fn write_cache_hit_report(&self, cache_key: &str, report: &BuildReport) {
+        let bytes = match serde_json::to_vec_pretty(report) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to serialize VM recipe cache-hit report");
+                return;
+            }
+        };
+
+        let report_path = self.report_dir(cache_key).join("build-report.json");
+        if !report_path.exists() {
+            if let Some(dir) = report_path.parent() {
+                if let Err(error) = std::fs::create_dir_all(dir) {
+                    tracing::warn!(
+                        path = %dir.display(),
+                        error = %error,
+                        "failed to create VM recipe cache-hit report directory"
+                    );
+                    return;
+                }
+            }
+            if !write_report_file(&report_path, &bytes) {
+                return;
+            }
+        }
+
         let latest_path = self.work_dir.join("build-report.json");
         let _ = write_report_file(&latest_path, &bytes);
     }
@@ -1969,6 +1999,7 @@ tags = ["latest"]
 
     #[test]
     fn second_build_hits_cache() {
+        let log_path = test_log_path("second-build-cache-report");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
@@ -1976,11 +2007,10 @@ tags = ["latest"]
 
         let mock = Arc::new(MockOrchestrator::new());
         let cache_dir = tempfile::tempdir().unwrap();
-        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
-            mock.clone(),
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        )
-        .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
         let recipe = Recipe::from_str(TWO_STAGE_RECIPE).unwrap();
 
         let first = driver
@@ -2005,6 +2035,43 @@ tags = ["latest"]
             .unwrap();
         assert!(second.cache_hit, "second invocation must hit the cache");
         assert_eq!(first.cache_key, second.cache_key);
+
+        let keyed_report_path = work_dir
+            .path()
+            .join("build-reports")
+            .join(&first.cache_key)
+            .join("build-report.json");
+        let latest_report_path = work_dir.path().join("build-report.json");
+        let keyed_report_raw =
+            std::fs::read_to_string(&keyed_report_path).expect("keyed report should exist");
+        let latest_report_raw =
+            std::fs::read_to_string(&latest_report_path).expect("latest report should exist");
+        write(
+            &log_path,
+            &format!(
+                "keyed_report_path={}\nlatest_report_path={}\nkeyed_report={}\nlatest_report={}\n",
+                keyed_report_path.display(),
+                latest_report_path.display(),
+                keyed_report_raw,
+                latest_report_raw
+            ),
+        );
+        let keyed_report: serde_json::Value =
+            serde_json::from_str(&keyed_report_raw).expect("keyed report JSON");
+        let latest_report: serde_json::Value =
+            serde_json::from_str(&latest_report_raw).expect("latest report JSON");
+        assert_eq!(
+            keyed_report["outcome"],
+            "built",
+            "cache-hit run must not overwrite canonical build provenance; diagnostic log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            latest_report["outcome"],
+            "cache-hit",
+            "latest report should describe the most recent invocation; diagnostic log: {}",
+            log_path.display()
+        );
     }
 
     #[test]
