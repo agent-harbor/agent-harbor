@@ -38,6 +38,10 @@ timeout_secs = 3600
 cache_key_inputs = [
   "flake.lock",
   "flake.nix",
+  "nix/ah-linux-nixos-base.nix",
+  "nix/sc27-base-images.nix",
+  "nix/nixos-modules/ah-enrollment-daemon.nix",
+  "nix/nixos-modules/agentfs-daemon.nix",
   "yarn.lock",
   "package.json",
   "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh",

@@ -177,6 +177,17 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             .any(|path| path == "scripts/dev-vm/stages/agent-harbor-project-common.sh"),
         "shared project bootstrap helper must participate in the Linux VM cache key"
     );
+    for path in [
+        "nix/ah-linux-nixos-base.nix",
+        "nix/sc27-base-images.nix",
+        "nix/nixos-modules/ah-enrollment-daemon.nix",
+        "nix/nixos-modules/agentfs-daemon.nix",
+    ] {
+        assert!(
+            stage.cache_key_inputs.iter().any(|input| input == path),
+            "Linux VM recipe must include {path} in cache_key_inputs so Layer-2 service changes invalidate Layer-3"
+        );
+    }
     assert!(
         stage.host_files.iter().any(|host_file| {
             host_file.source == "target/debug/ah"
@@ -228,6 +239,17 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert!(
         script.contains("/run/wrappers/bin") && script.contains("/run/current-system/sw/bin"),
         "Linux VM bootstrap must put NixOS setuid wrappers on PATH before using sudo"
+    );
+    assert!(
+        script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
+            && script.contains("/etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-ah.conf")
+            && script.contains("/etc/systemd/system/ah-enrollment-daemon.service.d/10-local-ah.conf")
+            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
+            && script.contains("ConditionPathExists=")
+            && script.contains("CapabilityBoundingSet=CAP_CHOWN")
+            && script.contains("AmbientCapabilities=CAP_CHOWN"),
+        "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and CAP_CHOWN policy"
     );
 }
 

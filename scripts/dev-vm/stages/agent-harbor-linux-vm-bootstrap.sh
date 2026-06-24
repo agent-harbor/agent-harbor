@@ -26,6 +26,50 @@ if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-p
   COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
 fi
 
+ah_linux_vm_install_local_ah_systemd_overrides() {
+  if [[ "$BASE_FLAVOR" != "nixos" ]]; then
+    return 0
+  fi
+  if [[ ! -x /usr/local/bin/ah ]]; then
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
+    return 0
+  fi
+  if ! ah_project_can_sudo; then
+    echo "WARN: sudo unavailable; cannot install systemd drop-ins for /usr/local/bin/ah" >&2
+    return 0
+  fi
+
+  echo ">>> installing systemd drop-ins for host-built ah" >&2
+  sudo -n install -d -m 0755 \
+    /etc/systemd/system/ah-bootstrap-from-carrier.service.d \
+    /etc/systemd/system/ah-enrollment-daemon.service.d
+
+  sudo -n tee /etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-ah.conf >/dev/null <<'UNIT'
+[Unit]
+ConditionPathExists=
+
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
+UNIT
+
+  sudo -n tee /etc/systemd/system/ah-enrollment-daemon.service.d/10-local-ah.conf >/dev/null <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=CAP_CHOWN
+UNIT
+
+  sudo -n systemctl daemon-reload || true
+  sudo -n systemctl reset-failed ah-bootstrap-from-carrier.service ah-enrollment-daemon.service || true
+  if systemctl is-enabled --quiet ah-enrollment-daemon.service; then
+    sudo -n systemctl restart ah-enrollment-daemon.service || true
+  fi
+}
+
 if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" ]]; then
   echo "FAIL: Linux VM project build root must not be the mounted source root" >&2
   echo "      source/build root: $PROJECT_ROOT" >&2
@@ -65,6 +109,7 @@ if [[ -x "$HOST_AH" ]]; then
   sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
   echo "    ah:     $(command -v ah) (after host override)" >&2
   ah --version >&2
+  ah_linux_vm_install_local_ah_systemd_overrides
 else
   echo "WARN: host-built ah missing; keeping base-image binary" >&2
 fi
