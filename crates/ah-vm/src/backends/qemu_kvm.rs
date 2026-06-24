@@ -129,6 +129,13 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// retry with `force=true` to send SIGKILL.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Timeout for waiting after SIGKILL before treating a force stop as failed.
+///
+/// QEMU may take a short moment to release the qcow2 write lock even after the
+/// signal has been delivered. Returning before that lets recipe finalization
+/// race `qemu-img convert`.
+const FORCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Name of the VM metadata file inside each VM directory.
 const VM_CONFIG_FILENAME: &str = "vm.json";
 
@@ -1286,6 +1293,9 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             // Force kill: send SIGKILL immediately.
             info!(vm_id = %vm, pid = pid, "force-stopping VM (SIGKILL)");
             send_signal(pid, 9)?; // SIGKILL
+            if !wait_for_process_to_release_disk(pid, FORCE_SHUTDOWN_TIMEOUT) {
+                return Err(VmError::Timeout);
+            }
         } else {
             // Graceful shutdown: try QEMU monitor command first, then SIGTERM.
             info!(vm_id = %vm, pid = pid, "gracefully stopping VM");
@@ -1304,7 +1314,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             // Wait for the process to exit.
             let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
             while Instant::now() < deadline {
-                if !is_process_alive(pid) {
+                if !process_may_still_hold_disk(pid) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -1312,7 +1322,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
 
             // If the process is still alive after the timeout, return an error.
             // The caller can retry with force=true.
-            if is_process_alive(pid) {
+            if process_may_still_hold_disk(pid) {
                 return Err(VmError::Timeout);
             }
         }
@@ -2014,6 +2024,41 @@ fn is_process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+fn process_may_still_hold_disk(pid: u32) -> bool {
+    process_state_may_hold_disk(is_process_alive(pid), linux_proc_stat_state(pid))
+}
+
+fn wait_for_process_to_release_disk(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !process_may_still_hold_disk(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !process_may_still_hold_disk(pid)
+}
+
+fn process_state_may_hold_disk(alive: bool, state: Option<char>) -> bool {
+    alive && !matches!(state, Some('Z' | 'X' | 'x'))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_stat_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_proc_stat_state(&stat)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_proc_stat_state(_pid: u32) -> Option<char> {
+    None
+}
+
+fn parse_linux_proc_stat_state(stat: &str) -> Option<char> {
+    let after_comm = stat.rsplit_once(')')?.1.trim_start();
+    after_comm.chars().next()
+}
+
 /// Send a signal to a process.
 ///
 /// # Errors
@@ -2419,6 +2464,28 @@ mod tests {
     fn test_qemu_system_binary_name() {
         assert_eq!(qemu_system_binary_name("x86_64"), "qemu-system-x86_64");
         assert_eq!(qemu_system_binary_name("aarch64"), "qemu-system-aarch64");
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_state_handles_qemu_names() {
+        assert_eq!(
+            parse_linux_proc_stat_state("2171860 (qemu-system-x86_64) Z 4280 2171860 2171860"),
+            Some('Z')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state("42 (qemu (test) name) S 1 2 3"),
+            Some('S')
+        );
+        assert_eq!(parse_linux_proc_stat_state("invalid"), None);
+    }
+
+    #[test]
+    fn process_state_treats_zombies_as_released_for_disk_finalization() {
+        assert!(!process_state_may_hold_disk(false, None));
+        assert!(!process_state_may_hold_disk(true, Some('Z')));
+        assert!(!process_state_may_hold_disk(true, Some('X')));
+        assert!(process_state_may_hold_disk(true, Some('S')));
+        assert!(process_state_may_hold_disk(true, None));
     }
 
     #[test]
