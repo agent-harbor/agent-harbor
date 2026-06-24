@@ -245,6 +245,26 @@ pub async fn launch(
         );
     }
 
+    // Durable-Execution-State-and-HA M8 (§4 degraded-mode matrix): a NEW session
+    // launch is cost-bearing NEW work. Consult the DB-saturation-keyed admission
+    // gate BEFORE minting the JWT, recording any session state, or calling the
+    // launcher — so a launch is shed cleanly (503) under saturation rather than
+    // half-created. Stop/terminate + auth/membership + reconcile map to the
+    // reserved SafetyControl class and keep their capacity; they do NOT pass
+    // through this gate.
+    if let Some(gate) = state.admission.as_ref() {
+        if matches!(
+            gate.admit(ah_local_db::OperationClass::NewWork),
+            ah_local_db::AdmissionDecision::Shed
+        ) {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admission_shed",
+                "control plane is saturated; new session launches are temporarily shed (retry later)",
+            );
+        }
+    }
+
     let Some(service) = state.enrollment_service.clone() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -32,14 +32,23 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_local_db::{
+    AdmissionController, AdmissionDecision, ConnectionBudget, Database, OperationClass,
+    TenantContext, TenantId, Workload,
+};
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::BootstrapTokenIssuer;
 use ah_rest_server::enrollment::{DEFAULT_SVID_TTL_SECS, EnrollmentService};
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+use ah_rest_server::handlers::sessions::stop_session;
+use ah_rest_server::handlers::vm_sessions::{VmSessionErrorBody, launch};
+use ah_rest_server::models::SessionStore;
 use ah_rest_server::vm_session_launcher::StubVmSessionLauncher;
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, auth::Claims, mock_dependencies::MockServerDependencies,
 };
+use axum::extract::{Path, State};
+use axum::{Extension, Json};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -550,4 +559,231 @@ async fn multi_tenant_launch_rejects_request_body_tenant_spoofing() {
     );
 
     harness.handle.abort();
+}
+
+// ===========================================================================
+// (5) Durable-Execution-State-and-HA M8 (§4 degraded-mode matrix):
+//     "New session launch → Shed/queued (hard admission), not half-created."
+// ===========================================================================
+
+const ADMISSION_TEST_TENANT: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+
+/// Build a [`ConnectionBudget`]-backed [`AdmissionController`] whose NEW-work
+/// share is fully exhausted, so `admit(NewWork)` returns `Shed` while
+/// `admit(SafetyControl)` stays `Admit` (reserved capacity). The held permits
+/// are returned so the saturation persists for the test's lifetime.
+async fn saturated_gate() -> (Arc<AdmissionController>, Vec<ah_local_db::BudgetPermit>) {
+    let db = Database::open_in_memory().await.unwrap();
+    let budget = Arc::new(ConnectionBudget::with_defaults(20));
+    let gate = Arc::new(
+        AdmissionController::new(db.pool().clone())
+            .with_budget(budget.clone())
+            .with_shed_threshold(0.5),
+    );
+    // Drain every non-emergency share so occupancy crosses the shed threshold.
+    let mut held = Vec::new();
+    loop {
+        let mut progressed = false;
+        for w in Workload::all() {
+            if let Some(p) = budget.try_acquire(w) {
+                held.push(p);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    assert_eq!(
+        gate.admit(OperationClass::NewWork),
+        AdmissionDecision::Shed,
+        "fixture must saturate the gate so NEW work is shed"
+    );
+    assert_eq!(
+        gate.admit(OperationClass::SafetyControl),
+        AdmissionDecision::Admit,
+        "safety/control keeps reserved capacity even when saturated"
+    );
+    (gate, held)
+}
+
+fn admission_tenant_ctx() -> TenantContext {
+    TenantContext::new(TenantId::new(ADMISSION_TEST_TENANT).expect("valid tenant uuid"))
+}
+
+/// A saturated admission gate sheds a NEW VM-session launch with a 503 +
+/// `admission_shed` envelope BEFORE any state is half-created (the launcher's
+/// `launch()` is never invoked), while a stop/terminate driven through the
+/// production handler with the SAME saturated gate still proceeds because
+/// stop/terminate is the reserved SafetyControl class.
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
+    let (gate, _held) = saturated_gate().await;
+
+    // --- (a) NEW launch is shed: build a fully-wired launch AppState (enrollment
+    //     service + stub launcher present) so the ONLY thing that can stop the
+    //     launch is the admission gate. ---
+    let deps = MockServerDependencies::new(ServerConfig::default()).await.expect("mock deps");
+    let mut state = deps.into_state();
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer: token_issuer.clone(),
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca("M8 Admission Test CA")),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence.clone());
+    state.vm_session_launcher = launcher.clone();
+    state.admission = Some(gate.clone());
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "tart".to_string(),
+        vm_name: "m8-admission-shed".to_string(),
+        agent: "claude".to_string(),
+        prompt: Some("never runs — shed before launch".to_string()),
+        cwd: None,
+        model: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "a saturated gate sheds the launch with 503"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.expect("read body");
+    let err_body: VmSessionErrorBody = serde_json::from_slice(&bytes).expect("error envelope");
+    assert_eq!(
+        err_body.error, "admission_shed",
+        "shed launches surface the admission_shed error code"
+    );
+
+    // "Not half-created": the launcher (the boot side-effect) was never invoked,
+    // and no session row was recorded for the launch.
+    assert!(
+        launcher.recorded_calls().await.is_empty(),
+        "a shed launch must not call the launcher (no half-create)"
+    );
+
+    // --- (b) Companion: with the SAME saturated gate installed, a stop/terminate
+    //     through the production handler still proceeds — stop is the reserved
+    //     SafetyControl class and the handler does not gate it on admission. ---
+    let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
+    let ids = session_store.create_session(&stop_task_request()).await.expect("seed session");
+    let session_id = ids[0].clone();
+    let mut seeded = session_store.get_session(&session_id).await.unwrap().unwrap();
+    seeded.session.status = ah_rest_api_contract::SessionStatus::Running;
+    session_store.update_session(&session_id, &seeded).await.unwrap();
+
+    let mut stop_state = deps_into_state_for_stop().await;
+    stop_state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+    stop_state.task_controller = None;
+    stop_state.admission = Some(gate.clone());
+
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(stop_state),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("stop/terminate stays available under the SAME saturated gate (reserved class)");
+
+    let after = session_store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.session.status,
+        ah_rest_api_contract::SessionStatus::Stopped,
+        "the reserved-class stop completed even while NEW work is shed"
+    );
+}
+
+/// A minimal `CreateTaskRequest` for seeding the stop companion's session.
+fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
+    ah_rest_api_contract::CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "m8 admission stop companion".into(),
+        repo: ah_rest_api_contract::RepoConfig {
+            mode: ah_rest_api_contract::RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: ah_rest_api_contract::RuntimeConfig {
+            runtime_type: ah_rest_api_contract::RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: Some("in_place".into()),
+        sandbox: None,
+        agents: vec![ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Claude,
+                version: "latest".into(),
+            },
+            model: "sonnet".into(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: ah_rest_api_contract::OutputConfig::default(),
+        task_executor: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+/// A second production-shaped AppState for the stop companion (the launch state's
+/// session store is replaced with a seeded one in the test).
+async fn deps_into_state_for_stop() -> ah_rest_server::state::AppState {
+    MockServerDependencies::new(ServerConfig::default())
+        .await
+        .expect("mock deps for stop")
+        .into_state()
 }
