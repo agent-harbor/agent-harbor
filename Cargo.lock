@@ -2251,6 +2251,7 @@ name = "ah-platform-api"
 version = "0.0.1"
 dependencies = [
  "ah-auth",
+ "ah-billing",
  "ah-local-db",
  "ah-vault-sync",
  "async-trait",
@@ -2262,6 +2263,7 @@ dependencies = [
  "jsonwebtoken 9.3.1",
  "lettre",
  "rand 0.8.6",
+ "reqwest 0.12.28",
  "roxmltree",
  "rsa",
  "serde",
