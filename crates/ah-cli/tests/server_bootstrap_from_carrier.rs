@@ -18,6 +18,10 @@
 //!   cloud-init `write_files` may create `/var/lib/ah/bootstrap.json`
 //!   before the oneshot runs; bootstrap must still seed
 //!   `enrollments.toml`.
+//! - `bootstrap_skips_stale_cloud_init_instances` — starting-point
+//!   images may preserve old cloud-init instance directories that are
+//!   not AH bootstrap carriers; bootstrap must ignore them and consume
+//!   the current BI1 payload.
 //! - `bootstrap_refuses_unknown_schema_version` — carrier holds
 //!   `schema_version: 2`; bootstrap exits non-zero with
 //!   `"unknown bootstrap schema version"` on stderr and writes nothing.
@@ -95,7 +99,8 @@ fn run_bootstrap(
         .env_remove("AH_BOOTSTRAP_CARRIER_FW_CFG")
         .env_remove("AH_BOOTSTRAP_CARRIER_TART")
         .env_remove("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO")
-        .env_remove("AH_BOOTSTRAP_CARRIER_WINDOWS");
+        .env_remove("AH_BOOTSTRAP_CARRIER_WINDOWS")
+        .env_remove("AH_BOOTSTRAP_CLOUD_INIT_ROOT");
     // Re-apply any env vars the caller passed explicitly.
     for (k, v) in envs {
         cmd.env(k, v);
@@ -383,6 +388,57 @@ fn bootstrap_seeds_registry_from_existing_canonical_payload() {
         "direct canonical run should keep the idempotency marker; got {combined}"
     );
     assert_one_enrollment_entry(&enrollments_toml, "ap-direct-cloudinit.example.com");
+}
+
+#[test]
+fn bootstrap_skips_stale_cloud_init_instances() {
+    let dir = tempdir().unwrap();
+    let instances = dir.path().join("instances");
+    let stale = instances.join("ah-linux-nixos-base-build").join("user-data.txt");
+    let current = instances.join("ah-session-current").join("user-data.txt");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+
+    std::fs::write(
+        &stale,
+        "#cloud-config\nusers:\n- name: agent\n  groups: [sudo]\n",
+    )
+    .expect("write stale cloud-init user-data");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let payload = sample_payload("https://ap-current-cloudinit.example.com:4433");
+    let yaml = render_cloud_init_yaml(&payload).expect("render cloud-init yaml");
+    std::fs::write(&current, yaml.as_bytes()).expect("write current cloud-init user-data");
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = run_bootstrap(
+        &bootstrap_json,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CLOUD_INIT_ROOT", instances.as_path())],
+    );
+    assert!(
+        out.status.success(),
+        "cloud-init scan with stale instance failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(bootstrap_json.exists(), "bootstrap.json not written");
+    assert_one_enrollment_entry(&enrollments_toml, "ap-current-cloudinit.example.com");
+    assert!(
+        stale.exists(),
+        "stale non-bootstrap user-data should not be scrubbed"
+    );
+    assert!(
+        !current.exists(),
+        "current bootstrap carrier should be scrubbed after pickup"
+    );
 }
 
 #[test]

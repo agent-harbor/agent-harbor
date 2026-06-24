@@ -154,8 +154,8 @@ in
   # cloud-init
   # --------------------------------------------------------------------
   # Required for BI1 (NoCloud user-data) carriers. The bootstrap
-  # service below runs `After=cloud-init.target` so the carrier has
-  # been written before we try to read it.
+  # service below runs after `cloud-config.service` so cloud-init
+  # `write_files` has delivered the carrier before we try to read it.
   services.cloud-init = {
     enable = lib.mkDefault true;
     network.enable = lib.mkDefault true;
@@ -223,10 +223,12 @@ in
 
     wantedBy = [ "multi-user.target" ];
     after = [
+      "cloud-config.service"
       "cloud-init.target"
       "local-fs.target"
     ];
     wants = [
+      "cloud-config.service"
       "cloud-init.target"
       "ah-enrollment-daemon.service"
     ];

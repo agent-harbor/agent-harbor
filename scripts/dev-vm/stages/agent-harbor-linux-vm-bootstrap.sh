@@ -63,7 +63,9 @@ ah_linux_vm_install_local_ah_systemd_overrides() {
 
   sudo -n tee "$override_root/ah-bootstrap-from-carrier.service.d/10-local-ah.conf" >/dev/null <<'UNIT'
 [Unit]
+After=cloud-config.service
 ConditionPathExists=
+Wants=cloud-config.service
 
 [Service]
 ExecStart=

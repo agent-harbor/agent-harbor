@@ -247,6 +247,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("/run/systemd/system")
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
+            && script.contains("After=cloud-config.service")
+            && script.contains("Wants=cloud-config.service")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
             && script.contains("Environment=HOME=/var/lib/ah/bootstrap")
             && script.contains("Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share")
@@ -1857,6 +1859,11 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          so it can seed enrollments.toml"
     );
     assert!(
+        nix_base.contains("\"cloud-config.service\""),
+        "NixOS VM bootstrap oneshot must wait for cloud-config.service so cloud-init write_files \
+         has delivered /var/lib/ah/bootstrap.json before the registry is seeded"
+    );
+    assert!(
         nix_base.contains("\"ah-enroll-admin\"") && nix_base.contains("\"ah-enroll-client\""),
         "NixOS VM base must give ah-enroll the admin/client supplementary groups"
     );
@@ -1965,6 +1972,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "Ubuntu bootstrap oneshot must run after cloud-init write_files creates bootstrap.json \
          so it can seed enrollments.toml"
     );
+    assert!(
+        ubuntu_bootstrap.contains("After=cloud-config.service")
+            && ubuntu_bootstrap.contains("Wants=cloud-config.service"),
+        "Ubuntu bootstrap oneshot must wait for cloud-config.service so cloud-init write_files \
+         has delivered /var/lib/ah/bootstrap.json before the registry is seeded"
+    );
     let generic_bootstrap = fs::read_to_string(repo.join("packaging/systemd/ah-bootstrap.service"))
         .expect("read generic bootstrap unit");
     for (label, unit) in [
@@ -1983,6 +1996,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
                  ProtectHome=true; missing {env}"
             );
         }
+        assert!(
+            unit.contains("After=cloud-config.service")
+                && unit.contains("Wants=cloud-config.service"),
+            "{label} must wait for cloud-config.service so cloud-init write_files has delivered \
+             /var/lib/ah/bootstrap.json before the registry is seeded"
+        );
     }
 }
 

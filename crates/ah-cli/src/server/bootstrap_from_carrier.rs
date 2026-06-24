@@ -377,9 +377,25 @@ fn locate_carrier() -> Result<Option<FoundCarrier>> {
         }
     }
 
-    // Canonical §4 lookup order.
-    if let Some(ci) = find_first_cloud_init_user_data(CARRIER_CLOUD_INIT_GLOB_ROOT)? {
-        return Ok(Some(read_carrier(&ci, CarrierKind::CloudInitUserData)?));
+    // Canonical §4 lookup order. Starting-point images may preserve
+    // older cloud-init instance directories from image materialization
+    // boots. Walk newest-first and ignore NoCloud user-data files that
+    // are not AH bootstrap carriers instead of failing on the first
+    // stale instance.
+    let cloud_init_root = std::env::var_os("AH_BOOTSTRAP_CLOUD_INIT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(CARRIER_CLOUD_INIT_GLOB_ROOT));
+    for ci in find_cloud_init_user_data_candidates(&cloud_init_root)? {
+        let carrier = read_carrier(&ci, CarrierKind::CloudInitUserData)?;
+        if let Err(err) = extract_inner_from_cloud_init(&carrier.bytes) {
+            warn!(
+                error = %err,
+                source = %ci.display(),
+                "skipping cloud-init user-data that is not an AH bootstrap carrier"
+            );
+            continue;
+        }
+        return Ok(Some(carrier));
     }
     let fw = Path::new(CARRIER_FW_CFG_RAW);
     if fw.exists() {
@@ -430,13 +446,16 @@ fn decode_env_carrier(b64: &str) -> Result<FoundCarrier> {
     })
 }
 
-/// Scan `root/<instance-id>/user-data.txt` for the first match. cloud-
-/// init writes one directory per instance, but on a freshly booted VM
-/// there is exactly one.
-fn find_first_cloud_init_user_data(root: &str) -> Result<Option<PathBuf>> {
-    let root = Path::new(root);
+/// Scan `root/<instance-id>/user-data.txt` candidates newest-first.
+///
+/// Starting-point VM images intentionally preserve warmed workspace
+/// state, and that can include cloud-init instance directories from
+/// earlier image-build boots. The current session's NoCloud carrier is
+/// the newest file; if timestamps are unavailable we keep a stable path
+/// order for deterministic diagnostics.
+fn find_cloud_init_user_data_candidates(root: &Path) -> Result<Vec<PathBuf>> {
     if !root.exists() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     for entry in
@@ -448,9 +467,16 @@ fn find_first_cloud_init_user_data(root: &str) -> Result<Option<PathBuf>> {
             candidates.push(user_data);
         }
     }
-    // Deterministic order for tests with multiple instance dirs.
-    candidates.sort();
-    Ok(candidates.into_iter().next())
+    candidates.sort_by(|a, b| {
+        let a_modified = fs::metadata(a)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let b_modified = fs::metadata(b)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        b_modified.cmp(&a_modified).then_with(|| a.cmp(b))
+    });
+    Ok(candidates)
 }
 
 // ---------------------------------------------------------------------------
