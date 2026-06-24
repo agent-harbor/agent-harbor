@@ -434,9 +434,10 @@ impl CloudVmSessionLauncher {
         // into the lease attributes alongside the isolation posture.
         let mut attributes_json = decision.to_attributes_json();
         if let Some(placement) = self.compute_placement()? {
-            if let (Some(obj), Some(p)) =
-                (attributes_json.as_object_mut(), placement.to_attributes_json().as_object())
-            {
+            if let (Some(obj), Some(p)) = (
+                attributes_json.as_object_mut(),
+                placement.to_attributes_json().as_object(),
+            ) {
                 for (k, v) in p {
                     obj.insert(k.clone(), v.clone());
                 }
@@ -558,9 +559,10 @@ impl CloudVmSessionLauncher {
         //          (starting-point locality / budget). ----
         let mut attributes_json = decision.to_attributes_json();
         if let Some(placement) = self.compute_placement()? {
-            if let (Some(obj), Some(p)) =
-                (attributes_json.as_object_mut(), placement.to_attributes_json().as_object())
-            {
+            if let (Some(obj), Some(p)) = (
+                attributes_json.as_object_mut(),
+                placement.to_attributes_json().as_object(),
+            ) {
                 for (k, v) in p {
                     obj.insert(k.clone(), v.clone());
                 }

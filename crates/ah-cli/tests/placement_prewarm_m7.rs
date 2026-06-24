@@ -114,11 +114,15 @@ fn placement_prefers_cached_starting_point() {
     //     the policy must fall back to the affordable (uncached) one rather
     //     than overspend. ---
     let cached_too_pricey = vec![
-        candidate("aws-ec2", true, 1.00),     // cached, but over budget
+        candidate("aws-ec2", true, 1.00),      // cached, but over budget
         candidate("gcp-compute", false, 0.10), // uncached, affordable
     ];
     let decision = policy
-        .choose(&profile(), &cached_too_pricey, TenantBudget::with_remaining(0.20))
+        .choose(
+            &profile(),
+            &cached_too_pricey,
+            TenantBudget::with_remaining(0.20),
+        )
         .expect("placement should fall back to an affordable substrate");
     assert_eq!(
         decision.cloud_id, "gcp-compute",
@@ -128,13 +132,21 @@ fn placement_prefers_cached_starting_point() {
 
     // --- Fallback C: when EVERY eligible substrate is over budget, the policy
     //     fails loudly (never silently overspends). ---
-    let all_pricey =
-        vec![candidate("aws-ec2", true, 1.00), candidate("gcp-compute", false, 0.90)];
+    let all_pricey = vec![
+        candidate("aws-ec2", true, 1.00),
+        candidate("gcp-compute", false, 0.90),
+    ];
     let err = policy
         .choose(&profile(), &all_pricey, TenantBudget::with_remaining(0.20))
         .expect_err("placement must fail rather than overspend");
     assert!(
-        matches!(err, PlacementError::OverBudget { candidate_count: 2, .. }),
+        matches!(
+            err,
+            PlacementError::OverBudget {
+                candidate_count: 2,
+                ..
+            }
+        ),
         "expected an OverBudget error, got {err:?}"
     );
 }
@@ -171,7 +183,10 @@ impl WarmPool for RecordingWarmPool {
         let mut standing = self.standing_by.lock().unwrap();
         let newly_warmed = standing.insert(warm_key.to_string());
         if newly_warmed {
-            self.warmed.lock().unwrap().push((tenant_id.to_string(), warm_key.to_string(), now));
+            self.warmed
+                .lock()
+                .unwrap()
+                .push((tenant_id.to_string(), warm_key.to_string(), now));
         }
         Ok(WarmOutcome {
             vm_id: format!("warm-vm-{warm_key}"),
@@ -185,7 +200,9 @@ impl WarmPool for RecordingWarmPool {
 }
 
 fn t0() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-06-11T00:00:00Z").unwrap().with_timezone(&Utc)
+    DateTime::parse_from_rfc3339("2026-06-11T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
 }
 
 fn enabled_task_firing_at(name: &str, fire_at: DateTime<Utc>) -> ScheduledTask {
@@ -286,10 +303,17 @@ async fn prewarm_before_scheduled_task_fires() {
 
     // The warm pool genuinely recorded a warm whose instant precedes fire_at.
     let recorded = warm_pool.warmed.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 1, "the warm pool must have warmed exactly once");
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the warm pool must have warmed exactly once"
+    );
     let (tenant, _key, warmed_at) = &recorded[0];
     assert_eq!(tenant, TENANT_A);
-    assert!(*warmed_at < fire_at, "the substrate warm action ran before the fire time");
+    assert!(
+        *warmed_at < fire_at,
+        "the substrate warm action ran before the fire time"
+    );
 
     // Idempotency: a second tick inside the same window must NOT warm again.
     let warmed_again = prewarmer.tick().await.expect("second pre-warm tick");

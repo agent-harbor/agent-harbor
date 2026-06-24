@@ -145,7 +145,11 @@ async fn actor_ownership_optional_and_off_by_default() {
 
     let enabled_api: Arc<dyn ShardSessionApi> = Arc::new(actor);
     let seq_enabled = enabled_api
-        .submit(SessionWrite::new(session.clone(), "progress", Some(r#"{"p":1}"#.into())))
+        .submit(SessionWrite::new(
+            session.clone(),
+            "progress",
+            Some(r#"{"p":1}"#.into()),
+        ))
         .await
         .expect("actor write applies via the SAME stable API");
 
@@ -248,7 +252,10 @@ async fn actor_failover_no_double_write() {
         .submit(SessionWrite::new(session.clone(), "peer-write", None))
         .await
         .expect("the new owner writes at epoch 2");
-    assert_eq!(seq2, 2, "no double write: the fenced attempt did not consume a seq");
+    assert_eq!(
+        seq2, 2,
+        "no double write: the fenced attempt did not consume a seq"
+    );
 
     let stream = SessionEventStore::new(pool).read_after(&session, 0).await.unwrap();
     assert_eq!(

@@ -266,10 +266,8 @@ impl PlacementPolicy {
         budget: TenantBudget,
     ) -> Result<PlacementDecision, PlacementError> {
         // (1) Hard-constraint filter.
-        let hard: Vec<&SubstrateCandidate> = candidates
-            .iter()
-            .filter(|c| c.satisfies_hard_constraints(profile))
-            .collect();
+        let hard: Vec<&SubstrateCandidate> =
+            candidates.iter().filter(|c| c.satisfies_hard_constraints(profile)).collect();
         if hard.is_empty() {
             return Err(PlacementError::NoEligibleSubstrate {
                 eligible: profile.eligible_substrates.clone(),
@@ -284,10 +282,7 @@ impl PlacementPolicy {
         let affordable: Vec<&SubstrateCandidate> =
             hard.iter().copied().filter(|c| budget.admits(c.hourly_cost_usd)).collect();
         if affordable.is_empty() {
-            let cheapest = hard
-                .iter()
-                .map(|c| c.hourly_cost_usd)
-                .fold(f64::INFINITY, f64::min);
+            let cheapest = hard.iter().map(|c| c.hourly_cost_usd).fold(f64::INFINITY, f64::min);
             return Err(PlacementError::OverBudget {
                 candidate_count: hard.len(),
                 cheapest_usd: cheapest,
@@ -450,7 +445,10 @@ mod tests {
 
     #[test]
     fn all_over_budget_is_an_error_not_an_overspend() {
-        let cands = vec![candidate("aws-ec2", true, 1.00), candidate("gcp-compute", false, 0.90)];
+        let cands = vec![
+            candidate("aws-ec2", true, 1.00),
+            candidate("gcp-compute", false, 0.90),
+        ];
         let err = PlacementPolicy::new()
             .choose(&profile(), &cands, TenantBudget::with_remaining(0.20))
             .expect_err("should fail rather than overspend");
@@ -513,13 +511,17 @@ mod tests {
     #[test]
     fn decision_serializes_to_lease_attributes() {
         let cands = vec![candidate("aws-ec2", true, 0.50)];
-        let decision =
-            PlacementPolicy::new().choose(&profile(), &cands, TenantBudget::unlimited()).unwrap();
+        let decision = PlacementPolicy::new()
+            .choose(&profile(), &cands, TenantBudget::unlimited())
+            .unwrap();
         let json = decision.to_attributes_json();
         assert_eq!(json["placement"]["cloud_id"], "aws-ec2");
         assert_eq!(json["placement"]["starting_point_cached"], true);
         let attrs = placement_lease_attributes(&decision);
-        assert_eq!(attrs.get("ah-placement-cloud").map(String::as_str), Some("aws-ec2"));
+        assert_eq!(
+            attrs.get("ah-placement-cloud").map(String::as_str),
+            Some("aws-ec2")
+        );
         assert_eq!(
             attrs.get("ah-placement-starting-point-cached").map(String::as_str),
             Some("true")

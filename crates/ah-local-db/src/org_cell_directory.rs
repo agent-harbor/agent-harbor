@@ -184,10 +184,16 @@ pub enum WriteAdmission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FenceReason {
     /// The request named a different cell than the org's current home cell.
-    WrongCell { home_cell_id: String, presented_cell_id: String },
+    WrongCell {
+        home_cell_id: String,
+        presented_cell_id: String,
+    },
     /// The request carried an older routing generation than the home cell now
     /// enforces (stale edge cache / in-flight work fenced at cutover).
-    StaleGeneration { current_epoch: i64, presented_epoch: i64 },
+    StaleGeneration {
+        current_epoch: i64,
+        presented_epoch: i64,
+    },
     /// The org is mid-move in the `source_fenced` window: NO write is admitted on
     /// either side, so there is no dual-write interval.
     MoveInProgress,
@@ -235,13 +241,19 @@ impl crate::connection::RoutedReads for OrgCellDirectory<'_> {
 impl<'a> OrgCellDirectory<'a> {
     /// Construct a directory over the given pool, available (the normal case).
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool, available: true }
+        Self {
+            pool,
+            available: true,
+        }
     }
 
     /// Construct a directory whose authoritative backend is **unavailable**.
     /// Reads serve last-known cached routing; move operations fail closed.
     pub fn new_unavailable(pool: &'a AnyPool) -> Self {
-        Self { pool, available: false }
+        Self {
+            pool,
+            available: false,
+        }
     }
 
     /// Register an org's genesis home cell at `routing_epoch = 0`. Idempotent on
@@ -361,18 +373,19 @@ impl<'a> OrgCellDirectory<'a> {
         )
         .await?;
         let row = sqlx::query(&sql).bind(org_id).fetch_optional(self.pool).await?;
-        Ok(row.map(|r| {
-            Ok::<_, sqlx::Error>(OrgRoute {
-                org_id: r.try_get("org_id")?,
-                home_cell_id: r.try_get("home_cell_id")?,
-                routing_epoch: r.try_get("routing_epoch")?,
-                // The cache cannot observe move state; assume steady-state for
-                // routing. The fence still governs admission.
-                state: RouteState::Active,
-                from_cache: true,
+        Ok(row
+            .map(|r| {
+                Ok::<_, sqlx::Error>(OrgRoute {
+                    org_id: r.try_get("org_id")?,
+                    home_cell_id: r.try_get("home_cell_id")?,
+                    routing_epoch: r.try_get("routing_epoch")?,
+                    // The cache cannot observe move state; assume steady-state for
+                    // routing. The fence still governs admission.
+                    state: RouteState::Active,
+                    from_cache: true,
+                })
             })
-        })
-        .transpose()?)
+            .transpose()?)
     }
 
     /// **Routing-generation (routing-epoch) write fence (§"Cell moves need a
@@ -398,13 +411,16 @@ impl<'a> OrgCellDirectory<'a> {
         presented_cell_id: &str,
         presented_epoch: i64,
     ) -> DirectoryResult<WriteAdmission> {
-        let route = self.get(org_id).await?.ok_or_else(|| DirectoryError::NotFound(org_id.into()))?;
+        let route =
+            self.get(org_id).await?.ok_or_else(|| DirectoryError::NotFound(org_id.into()))?;
 
         // No write is admitted on EITHER side while the source is fenced and the
         // target has not yet enabled writes — the instant that guarantees no
         // dual-write interval.
         if route.state == RouteState::SourceFenced {
-            return Ok(WriteAdmission::Fenced { reason: FenceReason::MoveInProgress });
+            return Ok(WriteAdmission::Fenced {
+                reason: FenceReason::MoveInProgress,
+            });
         }
         if presented_cell_id != route.home_cell_id {
             return Ok(WriteAdmission::Fenced {
@@ -468,7 +484,8 @@ impl<'a> OrgCellDirectory<'a> {
                 "org {org_id} is not active in source cell {source_cell_id} (lost race / wrong state)"
             )));
         }
-        let route = self.get(org_id).await?.ok_or_else(|| DirectoryError::NotFound(org_id.into()))?;
+        let route =
+            self.get(org_id).await?.ok_or_else(|| DirectoryError::NotFound(org_id.into()))?;
         Ok(route.routing_epoch)
     }
 
@@ -546,7 +563,8 @@ impl<'a> OrgCellDirectory<'a> {
             )));
         }
 
-        let route = self.get(org_id).await?.ok_or_else(|| DirectoryError::NotFound(org_id.into()))?;
+        let route =
+            self.get(org_id).await?.ok_or_else(|| DirectoryError::NotFound(org_id.into()))?;
         // Versioned org-move record at the NEW generation.
         let hist = portable(
             self.pool,
@@ -571,7 +589,8 @@ impl<'a> OrgCellDirectory<'a> {
             .await?;
         // Warm the last-known cache to the new generation so the edge stops
         // serving the old cell.
-        self.refresh_cache(org_id, &route.home_cell_id, route.routing_epoch, &now).await?;
+        self.refresh_cache(org_id, &route.home_cell_id, route.routing_epoch, &now)
+            .await?;
         Ok(route.routing_epoch)
     }
 
@@ -757,26 +776,35 @@ impl<'a> OrgMove<'a> {
     /// Snapshot the org's relocatable per-cell state in `cell_id`.
     pub async fn snapshot(&self, cell_id: &str, org_id: &str) -> DirectoryResult<CellOrgState> {
         let leases = self.count_leases(cell_id, org_id).await?;
-        let shards = self.count_one(
-            "SELECT COUNT(*) AS c FROM shards WHERE cell_id = ? AND org_id = ?",
-            cell_id,
-            org_id,
-        )
-        .await?;
-        let operations = self.count_one(
-            "SELECT COUNT(*) AS c FROM operations WHERE cell_id = ? AND org_id = ?",
-            cell_id,
-            org_id,
-        )
-        .await?;
-        let commands = self.count_one(
-            "SELECT COUNT(*) AS c FROM commands WHERE cell_id = ? AND org_id = ?",
-            cell_id,
-            org_id,
-        )
-        .await?;
+        let shards = self
+            .count_one(
+                "SELECT COUNT(*) AS c FROM shards WHERE cell_id = ? AND org_id = ?",
+                cell_id,
+                org_id,
+            )
+            .await?;
+        let operations = self
+            .count_one(
+                "SELECT COUNT(*) AS c FROM operations WHERE cell_id = ? AND org_id = ?",
+                cell_id,
+                org_id,
+            )
+            .await?;
+        let commands = self
+            .count_one(
+                "SELECT COUNT(*) AS c FROM commands WHERE cell_id = ? AND org_id = ?",
+                cell_id,
+                org_id,
+            )
+            .await?;
         let sessions = self.count_sessions(cell_id, org_id).await?;
-        Ok(CellOrgState { leases, shards, operations, commands, sessions })
+        Ok(CellOrgState {
+            leases,
+            shards,
+            operations,
+            commands,
+            sessions,
+        })
     }
 
     /// **Re-home the org's per-cell state from `source_cell_id` to
@@ -943,11 +971,13 @@ impl<'a> CrossCellAggregator<'a> {
         }
         Ok(agg
             .into_iter()
-            .map(|(cell_id, (active_leases, in_flight_operations))| CellAggregate {
-                cell_id,
-                active_leases,
-                in_flight_operations,
-            })
+            .map(
+                |(cell_id, (active_leases, in_flight_operations))| CellAggregate {
+                    cell_id,
+                    active_leases,
+                    in_flight_operations,
+                },
+            )
             .collect())
     }
 
@@ -981,7 +1011,10 @@ mod tests {
 
         // Register is idempotent.
         dir.register("org-a", "cell-zzz").await.unwrap();
-        assert_eq!(dir.get("org-a").await.unwrap().unwrap().home_cell_id, "cell-a");
+        assert_eq!(
+            dir.get("org-a").await.unwrap().unwrap().home_cell_id,
+            "cell-a"
+        );
     }
 
     #[tokio::test]
@@ -996,11 +1029,15 @@ mod tests {
         );
         assert!(matches!(
             dir.admit_write("org-a", "cell-b", 0).await.unwrap(),
-            WriteAdmission::Fenced { reason: FenceReason::WrongCell { .. } }
+            WriteAdmission::Fenced {
+                reason: FenceReason::WrongCell { .. }
+            }
         ));
         assert!(matches!(
             dir.admit_write("org-a", "cell-a", 99).await.unwrap(),
-            WriteAdmission::Fenced { reason: FenceReason::StaleGeneration { .. } }
+            WriteAdmission::Fenced {
+                reason: FenceReason::StaleGeneration { .. }
+            }
         ));
     }
 

@@ -39,7 +39,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ah_cloud_bootstrap::{BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod};
+use ah_cloud_bootstrap::{
+    BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
+};
 use ah_cloud_vm::{CloudOrchestrator, LEASE_OWNER_KEY, ListFilter};
 use ah_local_db::{AnyPool, ScheduledTasksStore};
 use ah_scheduled_tasks_runtime::Clock;
@@ -176,12 +178,9 @@ impl WarmPool for CloudWarmPool {
             filter_tags.insert(WARM_POOL_TAG_KEY.to_string(), warm_key.to_string());
             match orchestrator.list_tagged(&ListFilter { tags: filter_tags }) {
                 Ok(found) => {
-                    if let Some(existing) = found
-                        .into_iter()
-                        .find(|r| {
-                            r.tags.get(WARM_POOL_TAG_KEY).map(String::as_str) == Some(warm_key.as_str())
-                        })
-                    {
+                    if let Some(existing) = found.into_iter().find(|r| {
+                        r.tags.get(WARM_POOL_TAG_KEY).map(String::as_str) == Some(warm_key.as_str())
+                    }) {
                         return Ok(WarmOutcome {
                             vm_id: existing.vm_id,
                             newly_warmed: false,
@@ -293,7 +292,12 @@ pub struct PreWarmer<C: Clock> {
 impl<C: Clock> PreWarmer<C> {
     /// Construct a pre-warmer over a pool, a substrate warm pool, an injected
     /// clock, and a lead-window config.
-    pub fn new(pool: AnyPool, warm_pool: Arc<dyn WarmPool>, clock: C, config: PreWarmConfig) -> Self {
+    pub fn new(
+        pool: AnyPool,
+        warm_pool: Arc<dyn WarmPool>,
+        clock: C,
+        config: PreWarmConfig,
+    ) -> Self {
         Self {
             pool,
             warm_pool,
@@ -319,8 +323,10 @@ impl<C: Clock> PreWarmer<C> {
     pub async fn tick(&self) -> Result<Vec<WarmRequest>, String> {
         let now = self.clock.now();
         let store = ScheduledTasksStore::new(&self.pool);
-        let tasks =
-            store.list_all_enabled_tasks().await.map_err(|e| format!("list scheduled tasks: {e}"))?;
+        let tasks = store
+            .list_all_enabled_tasks()
+            .await
+            .map_err(|e| format!("list scheduled tasks: {e}"))?;
 
         let mut warmed = Vec::new();
         for task in tasks {
@@ -394,15 +400,27 @@ mod tests {
             .with_timezone(&Utc);
 
         // 3 min before fire, lead is 5 min → inside the window (warm now).
-        assert!(is_within_lead_window(fire - ChronoDuration::minutes(3), fire, lead));
+        assert!(is_within_lead_window(
+            fire - ChronoDuration::minutes(3),
+            fire,
+            lead
+        ));
         // Exactly at the window's leading edge (fire - lead) → inside (inclusive).
         assert!(is_within_lead_window(fire - lead, fire, lead));
         // 7 min before fire → outside (too early to warm).
-        assert!(!is_within_lead_window(fire - ChronoDuration::minutes(7), fire, lead));
+        assert!(!is_within_lead_window(
+            fire - ChronoDuration::minutes(7),
+            fire,
+            lead
+        ));
         // Exactly at the fire time → outside (already due; the scheduler
         // dispatches it immediately, no pre-warm).
         assert!(!is_within_lead_window(fire, fire, lead));
         // After the fire time → outside.
-        assert!(!is_within_lead_window(fire + ChronoDuration::seconds(1), fire, lead));
+        assert!(!is_within_lead_window(
+            fire + ChronoDuration::seconds(1),
+            fire,
+            lead
+        ));
     }
 }

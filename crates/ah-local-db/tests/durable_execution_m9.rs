@@ -27,7 +27,7 @@
 //! exactly the same store code paths over the `Any` pool.
 
 use ah_local_db::{
-    CellBoundarySignal, CommandStore, CrossCellAggregator, Database, DatabaseBackend, DataClass,
+    CellBoundarySignal, CommandStore, CrossCellAggregator, DataClass, Database, DatabaseBackend,
     DirectoryError, EnqueueCommand, EnqueueOp, EventAppendStore, EventFrame, FenceReason, FrameId,
     IdentityTuple, IntendParams, LeaseKind, LeaseState, LeaseStore, OperationsStore,
     OrgCellDirectory, OrgMove, RouteState, ServerNodeStore, SessionEventStore, ShardStore,
@@ -219,7 +219,9 @@ async fn org_routed_to_home_cell() {
     );
     assert!(matches!(
         dir.admit_write(&org_a, &cell_b, 0).await.unwrap(),
-        WriteAdmission::Fenced { reason: FenceReason::WrongCell { .. } }
+        WriteAdmission::Fenced {
+            reason: FenceReason::WrongCell { .. }
+        }
     ));
     // org_b still routes to cell_b, untouched.
     assert_eq!(
@@ -345,7 +347,11 @@ async fn org_moves_between_cells_via_migration() {
     );
 
     // Sessions/leases/recordings are intact and readable after the move.
-    let lease = LeaseStore::new(pool).get(&lease_id).await.unwrap().expect("lease survives move");
+    let lease = LeaseStore::new(pool)
+        .get(&lease_id)
+        .await
+        .unwrap()
+        .expect("lease survives move");
     assert_eq!(lease.state, LeaseState::Running);
     assert_eq!(lease.team_id, org);
     let tail = SessionEventStore::new(pool).read_after(&session, 0).await.unwrap();
@@ -362,7 +368,10 @@ async fn org_moves_between_cells_via_migration() {
     let per_cell = agg.per_cell().await.unwrap();
     let a = per_cell.iter().find(|c| c.cell_id == cell_a);
     let b = per_cell.iter().find(|c| c.cell_id == cell_b).expect("target cell aggregated");
-    assert_eq!(b.active_leases, 1, "active lease now counted in target cell");
+    assert_eq!(
+        b.active_leases, 1,
+        "active lease now counted in target cell"
+    );
     assert!(
         a.map(|c| c.active_leases).unwrap_or(0) == 0,
         "no active lease left counted in source cell"
@@ -412,7 +421,9 @@ async fn cell_move_routing_epoch_fences_stale_writes() {
     );
     assert!(matches!(
         dir.admit_write(&org, &cell_b, 0).await.unwrap(),
-        WriteAdmission::Fenced { reason: FenceReason::WrongCell { .. } }
+        WriteAdmission::Fenced {
+            reason: FenceReason::WrongCell { .. }
+        }
     ));
 
     // Simulate an edge that cached the OLD routing (cell_a @ epoch 0) BEFORE the
@@ -432,11 +443,15 @@ async fn cell_move_routing_epoch_fences_stale_writes() {
     dir.fence_source(&org, &move_id).await.unwrap();
     assert!(matches!(
         dir.admit_write(&org, &cell_a, 0).await.unwrap(),
-        WriteAdmission::Fenced { reason: FenceReason::MoveInProgress }
+        WriteAdmission::Fenced {
+            reason: FenceReason::MoveInProgress
+        }
     ));
     assert!(matches!(
         dir.admit_write(&org, &cell_b, 1).await.unwrap(),
-        WriteAdmission::Fenced { reason: FenceReason::MoveInProgress }
+        WriteAdmission::Fenced {
+            reason: FenceReason::MoveInProgress
+        }
     ));
 
     // Cut over: authority flips atomically from (cell_a, 0) to (cell_b, 1).
@@ -449,14 +464,19 @@ async fn cell_move_routing_epoch_fences_stale_writes() {
     // wrong cell now.
     assert!(matches!(
         dir.admit_write(&org, &cell_a, 0).await.unwrap(),
-        WriteAdmission::Fenced { reason: FenceReason::WrongCell { .. } }
+        WriteAdmission::Fenced {
+            reason: FenceReason::WrongCell { .. }
+        }
     ));
     // Even a write naming the new cell but carrying the OLD generation (an
     // in-flight command/job stamped at epoch 0, or a stale edge) is rejected.
     assert!(matches!(
         dir.admit_write(&org, &cell_b, 0).await.unwrap(),
         WriteAdmission::Fenced {
-            reason: FenceReason::StaleGeneration { current_epoch: 1, presented_epoch: 0 }
+            reason: FenceReason::StaleGeneration {
+                current_epoch: 1,
+                presented_epoch: 0
+            }
         }
     ));
 

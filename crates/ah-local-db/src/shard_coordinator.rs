@@ -207,7 +207,14 @@ impl DbClaimedShardExecutor {
 #[async_trait::async_trait]
 impl ShardSessionApi for DbClaimedShardExecutor {
     async fn submit(&self, write: SessionWrite) -> CoordinatorResult<i64> {
-        apply_fenced_write(&self.pool, &self.cell_id, &self.shard_id, self.epoch, &write).await
+        apply_fenced_write(
+            &self.pool,
+            &self.cell_id,
+            &self.shard_id,
+            self.epoch,
+            &write,
+        )
+        .await
     }
 }
 
@@ -476,7 +483,12 @@ impl PostgresShardCoordinator {
         let shards = ShardStore::new(&self.pool);
         shards.ensure(cell_id, shard_id, org_id, partition_id).await?;
         let claim = shards
-            .claim(cell_id, shard_id, &self.config.node_id, self.config.lease_ttl_secs)
+            .claim(
+                cell_id,
+                shard_id,
+                &self.config.node_id,
+                self.config.lease_ttl_secs,
+            )
             .await?;
         if !claim.claimed {
             // A live lease is held by a peer; the cutover cannot proceed on this
@@ -543,7 +555,12 @@ impl PostgresShardCoordinator {
     ) -> CoordinatorResult<Option<ShardActorHandle>> {
         let shards = ShardStore::new(&self.pool);
         let claim = shards
-            .claim(cell_id, shard_id, &self.config.node_id, self.config.lease_ttl_secs)
+            .claim(
+                cell_id,
+                shard_id,
+                &self.config.node_id,
+                self.config.lease_ttl_secs,
+            )
             .await?;
         if !claim.claimed {
             // Live lease held by the current owner — not dead, do not steal.
@@ -563,7 +580,13 @@ impl PostgresShardCoordinator {
         owned_epoch: i64,
     ) -> ShardResult<bool> {
         ShardStore::new(&self.pool)
-            .renew(cell_id, shard_id, &self.config.node_id, owned_epoch, self.config.lease_ttl_secs)
+            .renew(
+                cell_id,
+                shard_id,
+                &self.config.node_id,
+                owned_epoch,
+                self.config.lease_ttl_secs,
+            )
             .await
     }
 
@@ -603,8 +626,7 @@ mod tests {
     async fn default_is_db_claimed_then_actor_same_api() {
         let db = Database::open_in_memory().await.unwrap();
         ServerNodeStore::new(db.pool()).register("n1", "v", "e").await.unwrap();
-        let coord =
-            PostgresShardCoordinator::new(db.pool().clone(), CoordinatorConfig::new("n1"));
+        let coord = PostgresShardCoordinator::new(db.pool().clone(), CoordinatorConfig::new("n1"));
         let sid = shard_id_for("org", "session", "0");
         ShardStore::new(db.pool()).ensure("c", &sid, "org", "0").await.unwrap();
 
@@ -646,7 +668,10 @@ mod tests {
 
         // The dead owner's late write is fenced at its stale epoch 1.
         let late = owner.submit(SessionWrite::new("s", "late", None)).await;
-        assert!(matches!(late, Err(CoordinatorError::Fenced { .. })), "got {late:?}");
+        assert!(
+            matches!(late, Err(CoordinatorError::Fenced { .. })),
+            "got {late:?}"
+        );
 
         // The peer at epoch 2 writes fine — exactly one owner applied.
         peer.submit(SessionWrite::new("s", "e2", None)).await.unwrap();
@@ -666,8 +691,7 @@ mod tests {
     async fn load_signal_gates_cutover() {
         let db = Database::open_in_memory().await.unwrap();
         ServerNodeStore::new(db.pool()).register("n1", "v", "e").await.unwrap();
-        let coord =
-            PostgresShardCoordinator::new(db.pool().clone(), CoordinatorConfig::new("n1"));
+        let coord = PostgresShardCoordinator::new(db.pool().clone(), CoordinatorConfig::new("n1"));
         let sid = shard_id_for("org", "session", "0");
         ShardStore::new(db.pool()).ensure("c", &sid, "org", "0").await.unwrap();
 
@@ -684,13 +708,7 @@ mod tests {
 
         // Hot: signal justifies → actor ownership enabled (epoch bumped).
         let hot = coord
-            .enable_if_load_justifies(
-                "c",
-                &sid,
-                "org",
-                "0",
-                ActorLocalitySignal::new(64, 0.9),
-            )
+            .enable_if_load_justifies("c", &sid, "org", "0", ActorLocalitySignal::new(64, 0.9))
             .await
             .unwrap()
             .expect("hot shard cut over to actor");

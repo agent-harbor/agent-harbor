@@ -194,8 +194,8 @@ pub use shards::{
 /// or the actor (enabled); [`ActorLocalitySignal`] is the typed load signal.
 pub use shard_coordinator::{
     ActorLocalitySignal, CoordinatorConfig, CoordinatorError, CoordinatorResult,
-    DbClaimedShardExecutor, PostgresShardCoordinator, ShardActor, ShardActorHandle,
-    ShardSessionApi, SessionWrite,
+    DbClaimedShardExecutor, PostgresShardCoordinator, SessionWrite, ShardActor, ShardActorHandle,
+    ShardSessionApi,
 };
 
 /// Executor-side accepted-epoch store (Durable-Execution-State-and-HA M4 §4):
