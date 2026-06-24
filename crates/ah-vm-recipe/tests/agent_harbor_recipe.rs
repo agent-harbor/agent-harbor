@@ -257,6 +257,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
             && script.contains("NoNewPrivileges=false")
             && script.contains("ProtectHome=tmpfs")
+            && script.contains("ReadWritePaths=/home/agent")
             && script.contains("BindPaths=")
             && script.contains("BindPaths=/home/agent")
             && script.contains("ConditionPathExists=")
@@ -1841,6 +1842,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         nix_module.contains("ProtectHome = \"tmpfs\"")
+            && nix_module.contains("ReadWritePaths = [")
+            && nix_module.contains("\"/home/agent\"")
             && nix_module.contains("BindPaths = [ \"/home/agent\" ]"),
         "NixOS enrollment daemon must keep unrelated homes hidden while exposing /home/agent \
          for ExecuteAgent credential staging and agent-local state"
@@ -1966,7 +1969,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "Ubuntu enrollment-agent unit must not disable the sudo setuid transition needed by the narrow drop-privs bridge"
     );
     assert!(
-        unit.contains("ProtectHome=tmpfs") && unit.contains("BindPaths=/home/agent"),
+        unit.contains("ProtectHome=tmpfs")
+            && unit.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
+            && unit.contains("BindPaths=/home/agent"),
         "Ubuntu enrollment-agent unit must keep unrelated homes hidden while exposing /home/agent \
          for ExecuteAgent credential staging and agent-local state"
     );
@@ -2005,7 +2010,8 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         devcontainer_stage.contains("NoNewPrivileges=false")
             && devcontainer_stage.contains("ProtectHome=tmpfs")
-            && devcontainer_stage.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon")
+            && devcontainer_stage
+                .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
             && devcontainer_stage.contains("BindPaths=/home/agent"),
         "devcontainer systemd fallback must keep the sudo drop-privs bridge usable and \
          expose only the dedicated agent home for ExecuteAgent credential staging"

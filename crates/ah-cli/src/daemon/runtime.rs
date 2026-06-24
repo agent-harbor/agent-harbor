@@ -382,18 +382,29 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 || format!("opening daemon DB for session reconciliation at {db_url}"),
             )?;
             let ended_at = Utc::now().to_rfc3339();
-            let marked = {
+            let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
                 let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
-                session_store
+                let failed_vm_sessions = session_store
+                    .mark_active_vm_sessions_failed(&ended_at)
+                    .await
+                    .context("marking stale persisted VM sessions failed")?;
+                let stopped_sessions = session_store
                     .mark_running_sessions_stopped(&ended_at)
                     .await
-                    .context("marking stale persisted running sessions stopped")?
+                    .context("marking stale persisted running sessions stopped")?;
+                (failed_vm_sessions, stopped_sessions)
             };
             db.close().await;
-            if marked > 0 {
+            if failed_vm_sessions > 0 {
                 info!(
-                    marked,
+                    failed_vm_sessions,
+                    "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
+                );
+            }
+            if stopped_sessions > 0 {
+                info!(
+                    stopped_sessions,
                     "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
                 );
             }

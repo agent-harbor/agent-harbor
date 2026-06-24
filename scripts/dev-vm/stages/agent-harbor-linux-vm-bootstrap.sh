@@ -85,6 +85,7 @@ NoNewPrivileges=false
 # /home/agent from ExecuteAgent credential staging. Keep the stale unit
 # repaired even before the base image is rebuilt.
 ProtectHome=tmpfs
+ReadWritePaths=/home/agent
 BindPaths=
 BindPaths=/home/agent
 SystemCallFilter=

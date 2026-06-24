@@ -951,6 +951,31 @@ impl<'a> SessionStore<'a> {
         Ok(result.rows_affected())
     }
 
+    /// Mark active VM/devcontainer launch sessions for this tenant as failed.
+    ///
+    /// VM sessions are owned by the daemon process that minted their bootstrap
+    /// token and held the executor pull-RPC route. If that daemon is replaced,
+    /// any persisted VM session still in `provisioning` or `running` is orphaned:
+    /// the old request future and presence registry are gone, so the session can
+    /// no longer progress to a truthful terminal state.
+    pub async fn mark_active_vm_sessions_failed(&self, ended_at: &str) -> crate::Result<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE sessions
+            SET status = 'failed',
+                ended_at = COALESCE(ended_at, ?)
+            WHERE tenant_id = ?
+              AND id LIKE 'vm-session-%'
+              AND status IN ('provisioning', 'running')
+            "#,
+        )
+        .bind(ended_at)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Update a session record with all fields.
     ///
     /// Only updates the session if it belongs to the current tenant.
@@ -3038,6 +3063,93 @@ mod tests {
             already_stopped.ended_at.as_deref(),
             Some("2026-06-01T00:00:00Z")
         );
+    }
+
+    #[tokio::test]
+    async fn mark_active_vm_sessions_failed_reconciles_only_active_vm_rows_for_tenant() {
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = SessionStore::new(db.pool(), &tenant_a);
+        let store_b = SessionStore::new(db.pool(), &tenant_b);
+
+        for (session_id, tenant_id) in [
+            (
+                "vm-session-tenant-a-provisioning",
+                tenant_a.tenant_id().as_str(),
+            ),
+            ("vm-session-tenant-a-running", tenant_a.tenant_id().as_str()),
+            (
+                "vm-session-tenant-a-completed",
+                tenant_a.tenant_id().as_str(),
+            ),
+            (
+                "host-session-tenant-a-running",
+                tenant_a.tenant_id().as_str(),
+            ),
+            ("vm-session-tenant-b-running", tenant_b.tenant_id().as_str()),
+        ] {
+            test_insert_minimal_session_row(db.pool(), session_id, tenant_id)
+                .await
+                .expect("insert session row");
+        }
+        store_a
+            .update_status("vm-session-tenant-a-provisioning", "provisioning", None)
+            .await
+            .expect("mark tenant a VM provisioning");
+        store_a
+            .update_status(
+                "vm-session-tenant-a-completed",
+                "completed",
+                Some("2026-06-01T00:00:00Z"),
+            )
+            .await
+            .expect("mark tenant a VM completed");
+
+        let marked = store_a
+            .mark_active_vm_sessions_failed("2026-06-17T05:00:00Z")
+            .await
+            .expect("mark active VM sessions failed");
+
+        assert_eq!(marked, 2);
+
+        for session_id in [
+            "vm-session-tenant-a-provisioning",
+            "vm-session-tenant-a-running",
+        ] {
+            let record = store_a
+                .get(session_id)
+                .await
+                .expect("get tenant a VM session")
+                .expect("tenant a VM session exists");
+            assert_eq!(record.status, "failed");
+            assert_eq!(record.ended_at.as_deref(), Some("2026-06-17T05:00:00Z"));
+        }
+
+        let completed = store_a
+            .get("vm-session-tenant-a-completed")
+            .await
+            .expect("get completed VM session")
+            .expect("completed VM session exists");
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.ended_at.as_deref(), Some("2026-06-01T00:00:00Z"));
+
+        let host = store_a
+            .get("host-session-tenant-a-running")
+            .await
+            .expect("get host session")
+            .expect("host session exists");
+        assert_eq!(host.status, "running");
+        assert_eq!(host.ended_at, None);
+
+        let tenant_b_vm = store_b
+            .get("vm-session-tenant-b-running")
+            .await
+            .expect("get tenant b VM session")
+            .expect("tenant b VM session exists");
+        assert_eq!(tenant_b_vm.status, "running");
+        assert_eq!(tenant_b_vm.ended_at, None);
     }
 
     #[tokio::test]

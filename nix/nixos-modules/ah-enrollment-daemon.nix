@@ -255,7 +255,10 @@ in
         ProtectClock = true;
         ProtectHostname = true;
 
-        ReadWritePaths = [ cfg.stateDir ];
+        ReadWritePaths = [
+          cfg.stateDir
+          "/home/agent"
+        ];
         BindPaths = [ "/home/agent" ];
 
         RestrictAddressFamilies = [

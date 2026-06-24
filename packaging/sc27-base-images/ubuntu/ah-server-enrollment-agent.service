@@ -46,7 +46,7 @@ ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 
-ReadWritePaths=/var/lib/ah/enrollment-daemon
+ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent
 BindPaths=/home/agent
 
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
