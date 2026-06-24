@@ -88,6 +88,13 @@ CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_CHOWN
 UNIT
 
+  sudo -n install -d -m 0755 /etc/sudoers.d
+  {
+    echo 'Defaults:ah-enroll env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+    echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *'
+  } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
+  sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
+
   sudo -n systemctl daemon-reload || true
   sudo -n systemctl reset-failed ah-bootstrap-from-carrier.service ah-enrollment-daemon.service || true
   if systemctl is-enabled --quiet ah-enrollment-daemon.service; then

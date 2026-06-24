@@ -182,6 +182,7 @@ in
       Defaults:${cfg.user} env_keep += "PATH PWD AGENTFS_INTERPOSE_SOCKET OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
       ${cfg.user} ALL=(root) NOPASSWD: SETENV: ${cfg.package}/bin/ah server drop-privs-exec *
       ${cfg.user} ALL=(root) NOPASSWD: SETENV: /run/current-system/sw/bin/ah server drop-privs-exec *
+      ${cfg.user} ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *
     '';
 
     systemd.services.ah-enrollment-daemon = {

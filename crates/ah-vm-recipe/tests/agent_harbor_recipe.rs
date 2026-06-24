@@ -260,8 +260,10 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("SystemCallFilter=@system-service @chown")
             && script.contains("SystemCallFilter=~@resources")
             && script.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
-            && script.contains("AmbientCapabilities=CAP_CHOWN"),
-        "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge usable"
+            && script.contains("AmbientCapabilities=CAP_CHOWN")
+            && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
+            && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah server drop-privs-exec *"),
+        "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
     );
 }
 
@@ -1830,6 +1832,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         nix_module.contains("security.sudo.extraConfig")
             && nix_module.contains("drop-privs-exec *")
+            && nix_module.contains("/usr/local/bin/ah server drop-privs-exec *")
             && nix_module.contains("NoNewPrivileges = false"),
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
