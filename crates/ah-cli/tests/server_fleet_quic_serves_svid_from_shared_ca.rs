@@ -41,6 +41,15 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_fleet_quic_serves_svid_from_shared_ca() -> Result<()> {
+    run_fleet_quic_shared_ca_handshake("127.0.0.1").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_fleet_quic_cert_covers_qemu_guest_gateway_name() -> Result<()> {
+    run_fleet_quic_shared_ca_handshake("10.0.2.2").await
+}
+
+async fn run_fleet_quic_shared_ca_handshake(server_name: &str) -> Result<()> {
     install_default_crypto_provider();
 
     // (1) The shared in-process CA. In `ah server start` this is built
@@ -106,10 +115,13 @@ async fn server_fleet_quic_serves_svid_from_shared_ca() -> Result<()> {
         Endpoint::client("0.0.0.0:0".parse().unwrap()).context("bind quinn client endpoint")?;
     client_endpoint.set_default_client_config(client_config);
 
-    // (5) Dial by literal IP — the cert MUST carry `127.0.0.1` as a
-    //     SAN entry for the rustls `ServerName` check to pass.
+    // (5) Dial the loopback socket while verifying the requested TLS
+    //     server name. The `10.0.2.2` case is the QEMU user-network
+    //     host gateway that VM sessions place in guest-visible fleet
+    //     URLs; the cert must cover it even though this test process
+    //     cannot bind through a QEMU guest.
     let connecting = client_endpoint
-        .connect(server_addr, "127.0.0.1")
+        .connect(server_addr, server_name)
         .context("initiate QUIC connect")?;
     let connection = tokio::time::timeout(Duration::from_secs(10), connecting)
         .await

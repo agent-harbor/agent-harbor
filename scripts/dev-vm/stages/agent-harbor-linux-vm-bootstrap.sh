@@ -68,6 +68,10 @@ ConditionPathExists=
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
+Environment=HOME=/var/lib/ah/bootstrap
+Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share
+Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state
+Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache
 UNIT
 
   sudo -n tee "$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf" >/dev/null <<'UNIT'

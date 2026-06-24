@@ -248,6 +248,10 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && script.contains("Environment=HOME=/var/lib/ah/bootstrap")
+            && script.contains("Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share")
+            && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
+            && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
             && script.contains("ConditionPathExists=")
             && script.contains("SystemCallFilter=@system-service @chown")
@@ -1860,6 +1864,18 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         nix_base.contains("pkgs.git"),
         "NixOS VM base must include git because project recipes clone from the mounted source share before devshell warmup"
     );
+    for env in [
+        "\"HOME=/var/lib/ah/bootstrap\"",
+        "\"XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share\"",
+        "\"XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state\"",
+        "\"XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache\"",
+    ] {
+        assert!(
+            nix_base.contains(env),
+            "NixOS VM bootstrap oneshot must pin writable bootstrap-local state so ah logging \
+             works under ProtectHome=true; missing {env}"
+        );
+    }
 
     let sc28 = fs::read_to_string(repo.join("nix/sc28-devcontainer-images.nix"))
         .expect("read SC28 devcontainer image");
@@ -1949,6 +1965,25 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "Ubuntu bootstrap oneshot must run after cloud-init write_files creates bootstrap.json \
          so it can seed enrollments.toml"
     );
+    let generic_bootstrap = fs::read_to_string(repo.join("packaging/systemd/ah-bootstrap.service"))
+        .expect("read generic bootstrap unit");
+    for (label, unit) in [
+        ("Ubuntu bootstrap unit", ubuntu_bootstrap.as_str()),
+        ("generic bootstrap unit", generic_bootstrap.as_str()),
+    ] {
+        for env in [
+            "Environment=HOME=/var/lib/ah/bootstrap",
+            "Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share",
+            "Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state",
+            "Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache",
+        ] {
+            assert!(
+                unit.contains(env),
+                "{label} must pin writable bootstrap-local state so ah logging works under \
+                 ProtectHome=true; missing {env}"
+            );
+        }
+    }
 }
 
 #[test]

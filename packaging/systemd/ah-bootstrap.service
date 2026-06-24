@@ -37,6 +37,10 @@ Before=ah-enrollment-daemon.service
 Type=oneshot
 ExecStart=/usr/bin/ah server bootstrap-from-carrier
 RemainAfterExit=yes
+Environment=HOME=/var/lib/ah/bootstrap
+Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share
+Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state
+Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache
 
 # Security hardening. The script needs root to chown bootstrap.json to
 # ah-enroll:ah-enroll and to delete the carrier source under

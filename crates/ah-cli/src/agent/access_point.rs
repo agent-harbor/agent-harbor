@@ -1135,7 +1135,14 @@ fn build_server_tls_from_shared_issuer_inner(
     // dev) + the loopback IP literal. If `--fleet-listen` resolved to
     // an interface address, add that too so a client dialing by IP/host
     // passes the rustls `ServerName` check.
-    let mut sans: Vec<String> = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    let mut sans: Vec<String> = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        // QEMU user networking exposes the host to Linux guests at this
+        // fixed gateway. VM sessions rewrite loopback fleet URLs to it,
+        // so the development fleet cert must be valid for that TLS name.
+        "10.0.2.2".to_string(),
+    ];
     if !hostname.is_empty() {
         sans.push(hostname.clone());
     }
@@ -1150,8 +1157,8 @@ fn build_server_tls_from_shared_issuer_inner(
             }
         }
     }
-    // For dev `0.0.0.0` binds the client typically dials the host's
-    // bridge IP (e.g. `192.168.64.1` on macOS Tart). Operators export
+    // For dev `0.0.0.0` binds the client may dial another bridge IP
+    // (e.g. `192.168.64.1` on macOS Tart). Operators export
     // `AH_FLEET_SERVER_EXTRA_SANS=ip1,ip2,...` to attach extra SANs the
     // build script can't infer.
     if let Ok(extra) = std::env::var("AH_FLEET_SERVER_EXTRA_SANS") {

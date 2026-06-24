@@ -237,6 +237,12 @@ in
       ExecStart = "${ahPackage}/bin/ah server bootstrap-from-carrier";
       RemainAfterExit = true;
       User = "root";
+      Environment = [
+        "HOME=/var/lib/ah/bootstrap"
+        "XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share"
+        "XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state"
+        "XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache"
+      ];
 
       # Same hardening profile as packaging/systemd/ah-bootstrap.service.
       NoNewPrivileges = true;
