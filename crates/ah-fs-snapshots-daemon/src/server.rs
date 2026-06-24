@@ -240,12 +240,53 @@ impl DaemonServer {
         // shutting out unprivileged user accounts.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt;
             use std::os::unix::fs::PermissionsExt;
             debug!(operation = "server_set_socket_permissions", socket_path = %socket_path.display(), "Setting socket permissions to 0o660");
             let mut perms = std::fs::metadata(&socket_path)?.permissions();
             perms.set_mode(0o660);
             std::fs::set_permissions(&socket_path, perms)?;
             debug!(operation = "server_socket_permissions_set", socket_path = %socket_path.display(), permissions = "0o660", "Socket permissions set successfully");
+
+            // Hand the socket to the user who owns its runtime directory.
+            //
+            // The daemon is launched as root (it needs root for ZFS/Btrfs
+            // snapshot operations and chowns operation results back to the
+            // requesting user — see the module docs and `clone_into`). But the
+            // socket lives in the launching user's runtime dir
+            // (e.g. /run/user/<uid>/agentfsd/...), and with 0o660 a root:root
+            // socket is unreachable by that user: every client call — including
+            // the start script's readiness `ping` — fails with EACCES, so the
+            // daemon "never becomes ready" despite running fine.
+            //
+            // Chown the socket to match its parent directory's owner so the
+            // unprivileged launcher can connect. This is the natural boundary:
+            // the per-user runtime dir is itself mode 0700, so group-reachability
+            // never widens access beyond that user. When the socket dir is
+            // root-owned (macOS LaunchDaemon / a system-wide daemon) the parent
+            // owner is root and this is a no-op, preserving existing behavior.
+            if let Some(parent) = socket_path.parent() {
+                if let Ok(dir_meta) = std::fs::metadata(parent) {
+                    let (uid, gid) = (dir_meta.uid(), dir_meta.gid());
+                    let sock_meta = std::fs::metadata(&socket_path)?;
+                    if sock_meta.uid() != uid || sock_meta.gid() != gid {
+                        use std::os::unix::ffi::OsStrExt;
+                        let c_path = std::ffi::CString::new(socket_path.as_os_str().as_bytes())
+                            .map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                            })?;
+                        // SAFETY: c_path is a valid NUL-terminated path for the
+                        // socket we just bound; uid/gid come from its parent dir.
+                        let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+                        if rc != 0 {
+                            let err = std::io::Error::last_os_error();
+                            warn!(operation = "server_socket_chown_failed", socket_path = %socket_path.display(), uid, gid, error = %err, "Failed to chown socket to runtime-dir owner; unprivileged clients may be unable to connect");
+                        } else {
+                            debug!(operation = "server_socket_chown", socket_path = %socket_path.display(), uid, gid, "Socket ownership set to runtime-dir owner");
+                        }
+                    }
+                }
+            }
         }
 
         info!(operation = "start_server", socket_path = %socket_path.display(), "Daemon listening on socket");
