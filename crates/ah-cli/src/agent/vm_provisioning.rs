@@ -816,6 +816,8 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
 pub struct VmSessionLaunchRestRequest<'a> {
     pub vm_orchestrator: &'a str,
     pub vm_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_image: Option<&'a str>,
     pub agent: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<&'a str>,
@@ -940,6 +942,7 @@ mod tests {
         let request = VmSessionLaunchRestRequest {
             vm_orchestrator: "devcontainer",
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
+            base_image: None,
             agent: "claude",
             prompt: Some("review"),
             cwd: Some("/home/agent/agent-harbor"),

@@ -43,7 +43,7 @@ fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
-async fn wait_for_pid_file_with_rest(
+async fn wait_for_pid_file_with_rest_and_fleet(
     path: &std::path::Path,
     timeout: Duration,
 ) -> Option<DaemonPidFile> {
@@ -51,7 +51,7 @@ async fn wait_for_pid_file_with_rest(
     while Instant::now() < deadline {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                if parsed.rest.is_some() {
+                if parsed.rest.is_some() && parsed.fleet.is_some() {
                     return Some(parsed);
                 }
             }
@@ -89,6 +89,7 @@ async fn server_start_hosts_rest_and_fleet() -> Result<()> {
     let pid_file = ah_home.join("daemon.pid");
     let control_sock = ah_home.join("daemon.sock");
     let socket_dir = ah_home.join("sockets");
+    let daemon_db = ah_home.join("daemon.sqlite");
     std::fs::create_dir_all(&socket_dir).context("create per-test socket dir")?;
 
     // Spawn `ah server start` with REST + fleet auto-allocated. We
@@ -113,6 +114,7 @@ async fn server_start_hosts_rest_and_fleet() -> Result<()> {
         .env("AH_HOME", ah_home)
         .env("AH_DAEMON_PID_FILE", &pid_file)
         .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
+        .env("AH_DAEMON_DB_PATH", &daemon_db)
         .env("AH_SOCKET_DIR", &socket_dir)
         // Run without recording aggregator-side bots/Telegram noise.
         .env_remove("AH_PLATFORM_BOT_TOKEN")
@@ -136,13 +138,18 @@ async fn server_start_hosts_rest_and_fleet() -> Result<()> {
     }
     let mut guard = Guard(Some(child));
 
-    let pid = wait_for_pid_file_with_rest(&pid_file, READY_TIMEOUT)
+    let pid = wait_for_pid_file_with_rest_and_fleet(&pid_file, READY_TIMEOUT)
         .await
-        .context("PID file with REST endpoint should appear within readiness budget")?;
+        .context("PID file with REST and fleet endpoints should appear within readiness budget")?;
     let rest = pid.rest.clone().context("PID file should carry a REST endpoint")?;
+    let fleet = pid.fleet.clone().context("PID file should carry a fleet endpoint")?;
     eprintln!(
         "ah server start published REST endpoint: {}:{}",
         rest.host, rest.port
+    );
+    eprintln!(
+        "ah server start published fleet endpoint: {}:{}",
+        fleet.host, fleet.port
     );
 
     // Verify REST is reachable.
@@ -156,6 +163,84 @@ async fn server_start_hosts_rest_and_fleet() -> Result<()> {
         let _ = c.wait();
     }
     // Drop guard explicitly so we don't double-kill in the impl.
+    drop(guard);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn server_start_no_access_point_loop_hosts_rest_and_fleet() -> Result<()> {
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let ah_home = tmp.path();
+    let acp_uds = ah_home.join("daemon-acp.sock");
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = ah_home.join("daemon.sock");
+    let socket_dir = ah_home.join("sockets");
+    let daemon_db = ah_home.join("daemon.sqlite");
+    std::fs::create_dir_all(&socket_dir).context("create per-test socket dir")?;
+
+    let mut cmd = Command::new(ah_bin());
+    cmd.arg("server")
+        .arg("start")
+        .arg("--no-access-point-loop")
+        .arg("--rest-port")
+        .arg("0")
+        .arg("--fleet-listen")
+        .arg("127.0.0.1:0")
+        .arg("--acp-uds")
+        .arg(&acp_uds)
+        .env("AH_HOME", ah_home)
+        .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
+        .env("AH_DAEMON_DB_PATH", &daemon_db)
+        .env("AH_SOCKET_DIR", &socket_dir)
+        .env_remove("AH_PLATFORM_BOT_TOKEN")
+        .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+
+    let child = cmd.spawn().context("spawn ah server start daemon-mode fleet")?;
+
+    struct Guard(Option<std::process::Child>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut guard = Guard(Some(child));
+
+    let pid = wait_for_pid_file_with_rest_and_fleet(&pid_file, READY_TIMEOUT).await.context(
+        "daemon-mode PID file with REST and fleet endpoints should appear within readiness budget",
+    )?;
+    let rest = pid.rest.clone().context("PID file should carry a REST endpoint")?;
+    let fleet = pid.fleet.clone().context("PID file should carry a fleet endpoint")?;
+    assert_eq!(
+        pid.acp_sock.as_deref(),
+        Some(acp_uds.as_path()),
+        "daemon-mode --acp-uds should scope the ACP bridge socket"
+    );
+    eprintln!(
+        "ah server start daemon-mode published REST endpoint: {}:{}",
+        rest.host, rest.port
+    );
+    eprintln!(
+        "ah server start daemon-mode published fleet endpoint: {}:{}",
+        fleet.host, fleet.port
+    );
+
+    wait_for_health_ok(&rest.host, rest.port, Duration::from_secs(30))
+        .await
+        .context("daemon-mode REST health endpoint must respond")?;
+
+    if let Some(mut c) = guard.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     drop(guard);
 
     Ok(())

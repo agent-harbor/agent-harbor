@@ -1,0 +1,73 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createSessionSubscriptionManager } from './sse-manager';
+import type { RestApiClient, SessionEvent } from '../api';
+
+function createApiClient() {
+  const sources: Array<{ close: ReturnType<typeof vi.fn> }> = [];
+  const subscribeToSessionEvents = vi.fn(
+    (_sessionId: string, _callback: (event: SessionEvent) => void) => {
+      const source = { close: vi.fn() };
+      sources.push(source);
+      return source as unknown as EventSource;
+    },
+  );
+
+  return {
+    apiClient: { subscribeToSessionEvents } as Pick<RestApiClient, 'subscribeToSessionEvents'>,
+    sources,
+    subscribeToSessionEvents,
+  };
+}
+
+describe('createSessionSubscriptionManager', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reuses an EventSource when a session card remounts during the close grace window', () => {
+    vi.useFakeTimers();
+    const { apiClient, sources, subscribeToSessionEvents } = createApiClient();
+    const manager = createSessionSubscriptionManager(apiClient, undefined, { closeGraceMs: 50 });
+
+    const firstUnsubscribe = manager.subscribeToSession('session-1', vi.fn());
+    firstUnsubscribe();
+
+    expect(subscribeToSessionEvents).toHaveBeenCalledTimes(1);
+    expect(sources[0]!.close).not.toHaveBeenCalled();
+
+    const secondUnsubscribe = manager.subscribeToSession('session-1', vi.fn());
+    vi.advanceTimersByTime(50);
+
+    expect(subscribeToSessionEvents).toHaveBeenCalledTimes(1);
+    expect(sources[0]!.close).not.toHaveBeenCalled();
+    expect(manager.getConnectionStats()).toEqual({
+      activeSessions: 1,
+      sessions: [{ sessionId: 'session-1', subscriberCount: 1 }],
+    });
+
+    secondUnsubscribe();
+    vi.advanceTimersByTime(49);
+    expect(sources[0]!.close).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(sources[0]!.close).toHaveBeenCalledTimes(1);
+    expect(manager.getConnectionStats()).toEqual({ activeSessions: 0, sessions: [] });
+  });
+
+  it('can close immediately when the grace window is disabled', () => {
+    const { apiClient, sources } = createApiClient();
+    const manager = createSessionSubscriptionManager(apiClient, undefined, { closeGraceMs: 0 });
+
+    const unsubscribe = manager.subscribeToSession('session-1', vi.fn());
+    unsubscribe();
+
+    expect(sources[0]!.close).toHaveBeenCalledTimes(1);
+    expect(manager.getConnectionStats()).toEqual({ activeSessions: 0, sessions: [] });
+  });
+});

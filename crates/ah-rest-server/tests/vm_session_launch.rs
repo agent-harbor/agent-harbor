@@ -261,6 +261,19 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(calls[0].0, vm_name);
     assert_eq!(calls[0].1, bootstrap_jti);
 
+    let enrolled_calls = harness.launcher.recorded_on_enrolled_calls().await;
+    assert_eq!(
+        enrolled_calls,
+        vec![(vm_name.to_string(), Some(vm_name.to_string()))],
+        "handler must notify the launcher when the executor enrolls"
+    );
+    let teardown_calls = harness.launcher.recorded_teardown_calls().await;
+    assert_eq!(
+        teardown_calls,
+        vec![vm_name.to_string()],
+        "terminal VM sessions must call launcher teardown"
+    );
+
     // (4) The JTI maps to a token signed by the server's LIVE issuer —
     //     reconstruct the minted JWT path by validating the JTI against
     //     the same secret the harness pinned. Since we don't have the

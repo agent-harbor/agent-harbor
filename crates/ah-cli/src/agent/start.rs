@@ -5056,7 +5056,7 @@ impl AgentStartArgs {
         // reference as the `vm_id` argument so the REST request body's
         // `vm_name` field carries the OCI reference.
         let vm_id: ah_vm::VmId = image_ref.clone();
-        Self::run_vm_task(&vm_id, &config, agent_software, &overridden).await
+        Self::run_vm_task(&vm_id, None, &config, agent_software, &overridden).await
     }
 
     async fn resolve_devcontainer_starting_point_image(
@@ -5145,6 +5145,31 @@ impl AgentStartArgs {
         let starting_point_image =
             self.resolve_vm_starting_point_image(&config.working_dir).await?;
 
+        // The LR3 daemon endpoint owns bootstrap staging and VM boot. For a
+        // daemon-backed temporary VM, pass a stable executor identity plus the
+        // base image separately so the guest enrolls under the same id the
+        // REST handler polls, while the backend boots from the Layer-4
+        // starting-point image.
+        if self.vm_name.is_none()
+            && Self::discover_daemon_endpoints_for_vm_session().await.is_some()
+        {
+            let vm_id = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
+            let base_image = starting_point_image.unwrap_or_else(|| "default".to_string());
+            tracing::info!(
+                vm_id = %vm_id,
+                base_image = %base_image,
+                "LR3: delegating temporary VM creation to daemon vm-sessions/launch"
+            );
+            return Self::run_vm_task(
+                &vm_id,
+                Some(base_image.as_str()),
+                &config,
+                agent_software,
+                self,
+            )
+            .await;
+        }
+
         // Steps 1+2: Construct the VM orchestrator and get/create the VM.
         //
         // SC13 cloud orchestrators use a `reqwest::blocking` client, which
@@ -5216,7 +5241,7 @@ impl AgentStartArgs {
 
         // Run the main VM execution flow, capturing any error so we can
         // clean up the temporary VM regardless of success or failure.
-        let result = Self::run_vm_task(&vm_id, &config, agent_software, self).await;
+        let result = Self::run_vm_task(&vm_id, None, &config, agent_software, self).await;
 
         // Step 6: Clean up the temporary VM if we created one. Cloud
         // orchestrator teardown is also blocking, so reconstruct the
@@ -5260,6 +5285,7 @@ impl AgentStartArgs {
     ///
     async fn run_vm_task(
         vm_id: &ah_vm::VmId,
+        base_image: Option<&str>,
         config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
@@ -5307,6 +5333,20 @@ impl AgentStartArgs {
                      to the fleet QUIC URL."
                 ));
             }
+            let guest_server_url = std::env::var("AH_VM_SESSION_GUEST_SERVER_URL")
+                .ok()
+                .map(Ok)
+                .unwrap_or_else(|| guest_callback_url_for_vm_session(&base_url, args))?;
+            let guest_fleet_url = std::env::var("AH_VM_SESSION_GUEST_FLEET_URL")
+                .ok()
+                .map(Some)
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    fleet_url
+                        .as_deref()
+                        .map(|url| guest_callback_url_for_vm_session(url, args))
+                        .transpose()
+                })?;
             // Optional escape hatches for tests and non-local
             // deployments. When omitted, the REST launch handler uses
             // the default fleet tenant so local VM/devcontainer
@@ -5316,13 +5356,14 @@ impl AgentStartArgs {
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
+                base_image,
                 agent: &agent_label,
                 prompt: args.prompt.as_deref(),
                 cwd: cwd_owned.as_deref(),
                 model: remote_model.as_deref(),
                 fs_snapshots: Some(args.fs_snapshots.as_config_str()),
-                server_url: &base_url,
-                fleet_url: fleet_url.as_deref(),
+                server_url: &guest_server_url,
+                fleet_url: guest_fleet_url.as_deref(),
                 server_ca_pin_sha256: "",
                 tenant_id: tenant_id_env.as_deref(),
                 project_id: project_id_env.as_deref(),
@@ -6117,6 +6158,36 @@ fn daemon_endpoints_from_pid_file(
         fleet_url,
         fleet_required: true,
     }
+}
+
+fn guest_callback_url_for_vm_session(url: &str, args: &AgentStartArgs) -> anyhow::Result<String> {
+    if uses_qemu_user_networking(args) {
+        rewrite_localhost_url_host(url, "10.0.2.2")
+            .with_context(|| format!("rewrite local daemon URL for QEMU guest callback: {url}"))
+    } else {
+        Ok(url.to_string())
+    }
+}
+
+fn uses_qemu_user_networking(args: &AgentStartArgs) -> bool {
+    matches!(args.vm_orchestrator.as_str(), "qemu")
+        || (cfg!(target_os = "linux") && matches!(args.vm_orchestrator.as_str(), "auto"))
+}
+
+fn rewrite_localhost_url_host(url: &str, replacement_host: &str) -> anyhow::Result<String> {
+    let mut parsed = url::Url::parse(url)?;
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if is_loopback {
+        parsed
+            .set_host(Some(replacement_host))
+            .map_err(|_| anyhow::anyhow!("invalid replacement URL host '{replacement_host}'"))?;
+    }
+    Ok(parsed.to_string())
 }
 
 fn endpoint_url(scheme: &str, endpoint: &crate::daemon::RestEndpoint) -> String {
@@ -7048,6 +7119,44 @@ mod tests {
 
         assert_eq!(endpoints.base_url, "http://127.0.0.1:3999");
         assert_eq!(endpoints.fleet_url.as_deref(), Some("https://[::1]:4433"));
+    }
+
+    #[test]
+    fn qemu_guest_callback_rewrites_loopback_daemon_urls_to_host_gateway() {
+        let args = vm_orch_test_args("vm", "qemu", "linux");
+
+        assert_eq!(
+            guest_callback_url_for_vm_session("http://127.0.0.1:46395", &args).unwrap(),
+            "http://10.0.2.2:46395/"
+        );
+        assert_eq!(
+            guest_callback_url_for_vm_session("https://localhost:59552", &args).unwrap(),
+            "https://10.0.2.2:59552/"
+        );
+        assert_eq!(
+            guest_callback_url_for_vm_session("https://[::1]:59552", &args).unwrap(),
+            "https://10.0.2.2:59552/"
+        );
+    }
+
+    #[test]
+    fn qemu_guest_callback_preserves_non_loopback_daemon_urls() {
+        let args = vm_orch_test_args("vm", "qemu", "linux");
+
+        assert_eq!(
+            guest_callback_url_for_vm_session("http://192.0.2.10:46395", &args).unwrap(),
+            "http://192.0.2.10:46395/"
+        );
+    }
+
+    #[test]
+    fn non_qemu_guest_callback_preserves_loopback_daemon_urls() {
+        let args = vm_orch_test_args("vm", "tart", "macos");
+
+        assert_eq!(
+            guest_callback_url_for_vm_session("http://127.0.0.1:46395", &args).unwrap(),
+            "http://127.0.0.1:46395"
+        );
     }
 
     struct EnvVarGuard {

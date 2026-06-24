@@ -55,6 +55,7 @@ export default defineConfig(
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
             'webui/shared/vite.config.ts',
             'webui/shared/src/__tests__/*.ts',
+            'webui/shared/src/lib/*.test.ts',
             'webui/shared/src/viewmodel/*.test.ts',
             'apps/*/.storybook/*.{js,jsx,ts,tsx}',
             'scripts/*.ts',

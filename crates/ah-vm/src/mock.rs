@@ -332,6 +332,12 @@ impl VmOrchestrator for MockVmOrchestrator {
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "<default>".to_string())
             ),
+            format!(
+                "cloud_init={}",
+                opts.cloud_init
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_string())
+            ),
         ];
         for mount in &opts.mounts {
             args.push(format!(

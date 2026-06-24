@@ -14,7 +14,7 @@
 //! mode because workspace preparation happens inside the guest.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -1552,15 +1552,137 @@ fn reject_unsupported_review_multiplexer_selection(
 async fn ensure_review_recording_daemon() -> anyhow::Result<()> {
     let opts = review_recording_daemon_options()
         .context("building daemon launch options for review session recording")?;
+    match ensure_review_recording_daemon_once(opts.clone()).await {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            tracing::warn!(
+                error = %first_error,
+                "local Agent Harbor daemon is incompatible with review session recording; restarting once"
+            );
+            restart_review_recording_daemon_from_pid_file(
+                &opts.pid_file_path,
+                &opts.control_sock_path,
+            )
+            .await
+            .context("restarting incompatible local Agent Harbor daemon")?;
+            ensure_review_recording_daemon_once(opts).await.with_context(|| {
+                format!(
+                    "local Agent Harbor daemon remained incompatible after restart; \
+                     first validation failure: {first_error:#}"
+                )
+            })
+        }
+    }
+}
+
+async fn ensure_review_recording_daemon_once(
+    opts: ah_daemon::client::EnsureDaemonOptions,
+) -> anyhow::Result<()> {
     let pid_file_path = opts.pid_file_path.clone();
+    let validation_timeout = opts.overall_timeout;
     let stream = ah_daemon::client::ensure_daemon_running(opts)
         .await
         .context("ensuring local Agent Harbor daemon is running for review session recording")?;
     drop(stream);
 
-    let pid_file = crate::daemon::read_pid_file(&pid_file_path)
-        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?;
-    validate_review_recording_daemon_pid_file(&pid_file, &pid_file_path)
+    wait_for_review_recording_daemon_pid_file(&pid_file_path, validation_timeout).await
+}
+
+async fn restart_review_recording_daemon_from_pid_file(
+    pid_file_path: &Path,
+    control_sock_path: &Path,
+) -> anyhow::Result<()> {
+    if let Some(pid_file) = crate::daemon::read_pid_file_opt(pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+    {
+        if pid_file.pid == std::process::id() {
+            anyhow::bail!(
+                "refusing to restart local daemon recorded in {} because it points at the current process",
+                pid_file_path.display()
+            );
+        }
+        if crate::daemon::is_pid_alive(pid_file.pid) {
+            terminate_review_recording_daemon_process(pid_file.pid)
+                .with_context(|| format!("sending SIGTERM to local daemon pid {}", pid_file.pid))?;
+            wait_for_review_recording_daemon_to_exit(pid_file.pid).await;
+        }
+    }
+
+    let _ = tokio::fs::remove_file(control_sock_path).await;
+    let _ = tokio::fs::remove_file(pid_file_path).await;
+    Ok(())
+}
+
+fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()).context("kill(SIGTERM) failed")
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        anyhow::bail!(
+            "restarting incompatible review recording daemons is not supported on this platform"
+        )
+    }
+}
+
+async fn wait_for_review_recording_daemon_to_exit(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !crate::daemon::is_pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tracing::warn!(
+        pid,
+        "local Agent Harbor daemon still appears alive after SIGTERM; continuing restart and letting socket bind fail if it retained resources"
+    );
+}
+
+async fn wait_for_review_recording_daemon_pid_file(
+    pid_file_path: &Path,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error = format!("PID file {} is not present", pid_file_path.display());
+
+    loop {
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "local Agent Harbor daemon did not publish REST, fleet, and task-manager endpoints in {} within {:?}: {}",
+                pid_file_path.display(),
+                timeout,
+                last_error
+            );
+        }
+
+        match crate::daemon::read_pid_file_opt(pid_file_path) {
+            Ok(Some(pid_file)) => {
+                match validate_review_recording_daemon_pid_file(&pid_file, pid_file_path) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => last_error = format!("{err:#}"),
+                }
+            }
+            Ok(None) => {
+                last_error = format!("PID file {} is not present", pid_file_path.display());
+            }
+            Err(err) => {
+                last_error = format!(
+                    "failed to read daemon PID file {}: {err:#}",
+                    pid_file_path.display()
+                );
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn review_recording_daemon_options() -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
@@ -1592,6 +1714,29 @@ fn review_recording_daemon_options_for(
     task_manager_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
 ) -> ah_daemon::client::EnsureDaemonOptions {
+    let mut spawn_env = spawn_env;
+    set_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_PID_FILE",
+        pid_file_path.as_os_str(),
+    );
+    set_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_CONTROL_SOCK",
+        control_sock_path.as_os_str(),
+    );
+    if let Some(socket_dir) = task_manager_sock_path.parent() {
+        set_spawn_env_override(&mut spawn_env, "AH_SOCKET_DIR", socket_dir.as_os_str());
+    }
+    let daemon_home_path = review_recording_daemon_home_path(&pid_file_path);
+    set_spawn_env_override(&mut spawn_env, "AH_HOME", daemon_home_path.as_os_str());
+    let daemon_db_path = daemon_home_path.join("daemon.sqlite");
+    set_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_DB_PATH",
+        daemon_db_path.as_os_str(),
+    );
+
     ah_daemon::client::EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
         control_sock_path: control_sock_path.clone(),
@@ -1599,21 +1744,27 @@ fn review_recording_daemon_options_for(
             executable.into_os_string(),
             "--log-file".into(),
             log_file.into_os_string(),
-            "daemon".into(),
-            "serve".into(),
-            "--daemon-child".into(),
-            "--pid-file".into(),
-            pid_file_path.into_os_string(),
-            "--control-sock".into(),
-            control_sock_path.into_os_string(),
-            "--task-manager-sock".into(),
-            task_manager_sock_path.into_os_string(),
+            "server".into(),
+            "start".into(),
+            "--no-access-point-loop".into(),
+            "--fleet-listen".into(),
+            "127.0.0.1:0".into(),
             "--rest-port".into(),
             "0".into(),
         ],
         spawn_env,
         overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
+}
+
+fn set_spawn_env_override(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
+    env.retain(|(existing, _)| existing != OsStr::new(key));
+    env.push((OsString::from(key), value.to_os_string()));
+}
+
+fn review_recording_daemon_home_path(pid_file_path: &Path) -> PathBuf {
+    let parent = pid_file_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join("review-recording-daemon")
 }
 
 fn validate_review_recording_daemon_pid_file(
@@ -1633,6 +1784,21 @@ fn validate_review_recording_daemon_pid_file(
             pid_file_path.display(),
             rest.host,
             rest.port
+        );
+    }
+    let Some(fleet) = pid_file.fleet.as_ref() else {
+        anyhow::bail!(
+            "local daemon PID file {} does not advertise a fleet QUIC endpoint; \
+             VM/devcontainer review session monitoring requires a daemon started with --fleet-listen",
+            pid_file_path.display()
+        );
+    };
+    if fleet.host.trim().is_empty() || fleet.port == 0 {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an invalid fleet QUIC endpoint: host='{}' port={}",
+            pid_file_path.display(),
+            fleet.host,
+            fleet.port
         );
     }
     let Some(task_manager_sock) = pid_file.task_manager_sock.as_ref() else {
@@ -5468,13 +5634,13 @@ mod tests {
     }
 
     #[test]
-    fn review_recording_daemon_options_start_recording_rest_daemon() {
+    fn review_recording_daemon_options_start_recording_rest_fleet_daemon() {
         let opts = review_recording_daemon_options_for(
             PathBuf::from("/tmp/test-ah"),
             PathBuf::from("/tmp/test-ah-daemon.log"),
             PathBuf::from("/tmp/test-server.pid"),
             PathBuf::from("/tmp/test-daemon.sock"),
-            PathBuf::from("/tmp/test-task-manager.sock"),
+            PathBuf::from("/tmp/test-sockets/task-manager.sock"),
             vec![("AH_TEST_ENV".into(), "1".into())],
         );
 
@@ -5487,10 +5653,27 @@ mod tests {
             opts.overall_timeout,
             ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
-        assert_eq!(
-            opts.spawn_env,
-            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))]
-        );
+        assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_DAEMON_PID_FILE"),
+            OsString::from("/tmp/test-server.pid")
+        )));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_DAEMON_CONTROL_SOCK"),
+            OsString::from("/tmp/test-daemon.sock")
+        )));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_SOCKET_DIR"),
+            OsString::from("/tmp/test-sockets")
+        )));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_HOME"),
+            OsString::from("/tmp/review-recording-daemon")
+        )));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from("AH_DAEMON_DB_PATH"),
+            OsString::from("/tmp/review-recording-daemon/daemon.sqlite")
+        )));
 
         let args: Vec<&OsStr> = opts.spawn_args.iter().map(OsString::as_os_str).collect();
         assert_eq!(
@@ -5499,24 +5682,20 @@ mod tests {
                 OsStr::new("/tmp/test-ah"),
                 OsStr::new("--log-file"),
                 OsStr::new("/tmp/test-ah-daemon.log"),
-                OsStr::new("daemon"),
-                OsStr::new("serve"),
-                OsStr::new("--daemon-child"),
-                OsStr::new("--pid-file"),
-                OsStr::new("/tmp/test-server.pid"),
-                OsStr::new("--control-sock"),
-                OsStr::new("/tmp/test-daemon.sock"),
-                OsStr::new("--task-manager-sock"),
-                OsStr::new("/tmp/test-task-manager.sock"),
+                OsStr::new("server"),
+                OsStr::new("start"),
+                OsStr::new("--no-access-point-loop"),
+                OsStr::new("--fleet-listen"),
+                OsStr::new("127.0.0.1:0"),
                 OsStr::new("--rest-port"),
                 OsStr::new("0"),
             ],
-            "review launches must start the recording daemon shape, not a bare REST daemon"
+            "review launches must start the recording daemon shape with fleet enabled"
         );
     }
 
     #[test]
-    fn review_recording_daemon_pid_validation_requires_rest_and_task_manager_sock() {
+    fn review_recording_daemon_pid_validation_requires_rest_fleet_and_task_manager_sock() {
         let pid_path = PathBuf::from("/tmp/test-server.pid");
         let mut pid: crate::daemon::DaemonPidFile = serde_json::from_value(serde_json::json!({
             "pid": std::process::id(),
@@ -5527,12 +5706,16 @@ mod tests {
                 "host": "127.0.0.1",
                 "port": 43210,
             },
+            "fleet": {
+                "host": "127.0.0.1",
+                "port": 44331,
+            },
             "task_manager_sock": "/tmp/test-task-manager.sock",
         }))
         .expect("test PID fixture should match the daemon PID schema");
 
         validate_review_recording_daemon_pid_file(&pid, &pid_path)
-            .expect("REST plus task_manager_sock is sufficient for review monitoring");
+            .expect("REST plus fleet plus task_manager_sock is sufficient for review monitoring");
 
         pid.rest = None;
         let err = validate_review_recording_daemon_pid_file(&pid, &pid_path)
@@ -5546,6 +5729,18 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 43210,
         });
+        pid.fleet = None;
+        let err = validate_review_recording_daemon_pid_file(&pid, &pid_path)
+            .expect_err("missing fleet endpoint must be rejected");
+        assert!(
+            format!("{err:#}").contains("does not advertise a fleet QUIC endpoint"),
+            "error should explain missing fleet endpoint: {err:#}"
+        );
+
+        pid.fleet = Some(crate::daemon::RestEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 44331,
+        });
         pid.task_manager_sock = None;
         let err = validate_review_recording_daemon_pid_file(&pid, &pid_path)
             .expect_err("missing task_manager_sock must be rejected");
@@ -5553,6 +5748,52 @@ mod tests {
             format!("{err:#}").contains("does not advertise task_manager_sock"),
             "error should explain missing task_manager_sock: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn review_recording_daemon_pid_validation_waits_for_fleet_publication() {
+        let dir = tempfile::tempdir().expect("create pid tempdir");
+        let pid_path = dir.path().join("server.pid");
+
+        let initial = serde_json::to_vec(&serde_json::json!({
+            "pid": std::process::id(),
+            "version": "test",
+            "started_at": "2026-06-17T00:00:00Z",
+            "control_sock": dir.path().join("daemon.sock"),
+            "rest": {
+                "host": "127.0.0.1",
+                "port": 43210,
+            },
+            "task_manager_sock": dir.path().join("task-manager.sock"),
+        }))
+        .expect("serialize initial pid fixture");
+        write_owner_only_file(&pid_path, initial).expect("write initial pid fixture");
+
+        let complete_path = pid_path.clone();
+        let complete = serde_json::to_vec(&serde_json::json!({
+            "pid": std::process::id(),
+            "version": "test",
+            "started_at": "2026-06-17T00:00:00Z",
+            "control_sock": dir.path().join("daemon.sock"),
+            "rest": {
+                "host": "127.0.0.1",
+                "port": 43210,
+            },
+            "fleet": {
+                "host": "127.0.0.1",
+                "port": 44331,
+            },
+            "task_manager_sock": dir.path().join("task-manager.sock"),
+        }))
+        .expect("serialize complete pid fixture");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            write_owner_only_file(&complete_path, complete).expect("write complete pid fixture");
+        });
+
+        wait_for_review_recording_daemon_pid_file(&pid_path, Duration::from_secs(2))
+            .await
+            .expect("validation should wait for delayed fleet publication");
     }
 
     #[test]

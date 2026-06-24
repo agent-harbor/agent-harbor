@@ -1572,10 +1572,13 @@ impl AccessPointArgs {
         // legacy `ah daemon serve` flow now that auto-daemonization
         // routes through `ah server start`.
         if self.no_access_point_loop {
+            if let Some(fleet_listen_addr) = self.fleet_listen.clone() {
+                return self.run_daemon_mode_with_fleet(fleet_listen_addr).await;
+            }
             // No shared in-process peer needs the CA in this mode —
             // pass `None` so the REST stack keeps its existing
             // fresh-CA-per-process default.
-            let config = self.unified_server_config_for_daemon_mode(None).await?;
+            let config = self.unified_server_config_for_daemon_mode(None, None, None).await?;
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
@@ -1897,6 +1900,12 @@ impl AccessPointArgs {
     async fn unified_server_config_for_daemon_mode(
         &self,
         shared_svid_issuer: Option<std::sync::Arc<ah_rest_server::enrollment::svid::SvidIssuer>>,
+        shared_executor_presence: Option<
+            std::sync::Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+        >,
+        shared_executor_router: Option<
+            std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
+        >,
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
@@ -1906,8 +1915,10 @@ impl AccessPointArgs {
         // In daemon-mode we DO bind the daemon's own ACP-bridge socket
         // — that is what `ah daemon serve` always did, and consumers
         // of the legacy auto-daemonization path expect it to be
-        // present.
-        let acp_sock_path = Some(ah_acp_bridge::default_uds_path());
+        // present. `--acp-uds` is otherwise unused in daemon-mode, so
+        // honor it here as the daemon ACP bridge socket override.
+        let acp_sock_path =
+            Some(self.acp_uds.clone().unwrap_or_else(ah_acp_bridge::default_uds_path));
 
         let rest_host = if let Ok(s) = std::env::var("AH_REST_HOST") {
             s.parse::<IpAddr>()
@@ -1940,12 +1951,140 @@ impl AccessPointArgs {
             idle_timeout_secs: self.idle_timeout,
             upgrade_from: None,
             svid_issuer: shared_svid_issuer,
-            executor_presence: None,
-            // Daemon-mode keeps the SC9-era behavior: the runtime mints
-            // its own private router because there's no fleet listener
-            // that would need to share one.
-            executor_session_router: None,
+            executor_presence: shared_executor_presence,
+            executor_session_router: shared_executor_router,
         })
+    }
+
+    /// Run daemon-mode services plus the fleet QUIC listener.
+    ///
+    /// `--no-access-point-loop` normally means "REST/control/recording
+    /// only". VM/devcontainer session launch also needs the fleet QUIC
+    /// endpoint so in-guest executors can enroll. This helper keeps the
+    /// ACP multi-agent loop disabled while sharing the same SVID issuer,
+    /// executor-presence registry, and executor router between REST and
+    /// fleet.
+    async fn run_daemon_mode_with_fleet(&self, fleet_listen_addr: String) -> Result<()> {
+        info!(
+            fleet_listen = %fleet_listen_addr,
+            fleet_name = ?self.fleet_name,
+            fleet_config = ?self.fleet_config,
+            fleet_connect_listen = ?self.fleet_connect_listen,
+            "Daemon-mode fleet services enabled"
+        );
+
+        let shared_svid_issuer = std::sync::Arc::new(
+            self.build_shared_svid_issuer().await.context("construct shared SvidIssuer")?,
+        );
+        let shared_executor_presence = std::sync::Arc::new(
+            ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                ah_rest_server::executor_presence::PresenceConfig::production(),
+            ),
+        );
+        let shared_executor_router =
+            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+
+        let fleet_config = self.load_fleet_config()?;
+        let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
+        let inventory = inventory_snapshot(&fleet_name, &fleet_config);
+        info!(
+            fleet = %inventory.fleet,
+            host_count = inventory.hosts.len(),
+            "Daemon-mode fleet inventory initialized"
+        );
+        let fleet_inventory = Arc::new(RwLock::new(inventory));
+        let executor_registry = ExecutorRegistry::new();
+
+        let registry_for_cleanup = executor_registry.clone();
+        tokio::spawn(async move {
+            let cleanup_interval = Duration::from_secs(30);
+            loop {
+                tokio::time::sleep(cleanup_interval).await;
+                registry_for_cleanup.prune_disconnected().await;
+            }
+        });
+
+        let server_tls = self
+            .build_server_tls(
+                Some(shared_svid_issuer.clone()),
+                Some(fleet_listen_addr.as_str()),
+            )
+            .await?;
+        let unified_config = self
+            .unified_server_config_for_daemon_mode(
+                Some(shared_svid_issuer.clone()),
+                Some(shared_executor_presence.clone()),
+                Some(shared_executor_router.clone()),
+            )
+            .await?;
+        let pid_file_path = unified_config.pid_file_path.clone();
+        let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
+
+        let database = match &self.db_path {
+            Some(path) => {
+                let url = format!("sqlite:{}", path.display());
+                let db = Database::open(&url, &PoolConfig::default())
+                    .await
+                    .with_context(|| format!("open access-point database at {}", path.display()))?;
+                info!(
+                    db_path = %path.display(),
+                    "Access-point database opened (executor features persisted)"
+                );
+                Some(Arc::new(db))
+            }
+            None => {
+                info!(
+                    "No --db-path supplied; access point will not persist executor features (M8.d/M8.e off)"
+                );
+                None
+            }
+        };
+
+        let fleet_future = self.run_fleet_service(
+            fleet_listen_addr,
+            fleet_inventory,
+            executor_registry.clone(),
+            shared_executor_presence,
+            server_tls,
+            database,
+            Some(shared_executor_router),
+            pid_file_path,
+        );
+
+        if let Some(connect_addr) = &self.fleet_connect_listen {
+            let connect_auth_token = self.resolve_fleet_connect_token()?;
+            let connect_future = self.run_http_connect_service(
+                connect_addr.clone(),
+                executor_registry,
+                Arc::<str>::from(connect_auth_token),
+            );
+
+            tokio::select! {
+                result = fleet_future => {
+                    error!("Fleet service terminated unexpectedly");
+                    result
+                }
+                result = connect_future => {
+                    error!("HTTP CONNECT service terminated unexpectedly");
+                    result
+                }
+                result = unified_future => {
+                    error!("Unified REST/daemon runtime terminated unexpectedly");
+                    result
+                }
+            }
+        } else {
+            tokio::select! {
+                result = fleet_future => {
+                    error!("Fleet service terminated unexpectedly");
+                    result
+                }
+                result = unified_future => {
+                    error!("Unified REST/daemon runtime terminated unexpectedly");
+                    result
+                }
+            }
+        }
     }
 
     /// Run the ACP IPC listener loop
@@ -2076,7 +2215,7 @@ impl AccessPointArgs {
             listen_addr = %local_addr,
             "Fleet QUIC service listening"
         );
-        Self::publish_fleet_endpoint_to_pid_file_with_retry(&pid_file_path, local_addr).await;
+        Self::publish_fleet_endpoint_to_pid_file_with_retry(&pid_file_path, local_addr).await?;
 
         // Accept incoming QUIC connections in a loop
         while let Some(connecting) = endpoint.accept().await {
@@ -2128,37 +2267,37 @@ impl AccessPointArgs {
     async fn publish_fleet_endpoint_to_pid_file_with_retry(
         pid_file_path: &Path,
         local_addr: SocketAddr,
-    ) {
+    ) -> Result<()> {
         let endpoint = Self::fleet_endpoint_from_socket_addr(local_addr);
-        let mut last_error: Option<anyhow::Error> = None;
-        for attempt in 0..50 {
+        let deadline = Instant::now() + ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+        let mut attempts: u64 = 0;
+        loop {
+            attempts += 1;
             match Self::publish_fleet_endpoint_to_pid_file(pid_file_path, &endpoint) {
                 Ok(()) => {
                     info!(
                         pid_file = %pid_file_path.display(),
                         fleet_host = %endpoint.host,
                         fleet_port = endpoint.port,
+                        attempts,
                         "published fleet QUIC endpoint in daemon PID file"
                     );
-                    return;
+                    return Ok(());
                 }
                 Err(err) => {
-                    last_error = Some(err);
-                    if attempt < 49 {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "failed to publish fleet QUIC endpoint {}:{} in daemon PID file {} within {:?}: {}",
+                            endpoint.host,
+                            endpoint.port,
+                            pid_file_path.display(),
+                            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                            err
+                        );
                     }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
-        }
-
-        if let Some(error) = last_error {
-            warn!(
-                pid_file = %pid_file_path.display(),
-                fleet_host = %endpoint.host,
-                fleet_port = endpoint.port,
-                error = %error,
-                "failed to publish fleet QUIC endpoint in daemon PID file"
-            );
         }
     }
 

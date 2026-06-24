@@ -38,6 +38,8 @@ use tokio::sync::Mutex as AsyncMutex;
 struct CapturedLaunchRequest {
     vm_orchestrator: String,
     vm_name: String,
+    #[serde(default)]
+    base_image: Option<String>,
     agent: String,
     #[serde(default)]
     prompt: Option<String>,
@@ -122,6 +124,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-thin-client-vm",
+        base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test"),
         agent: "claude",
         prompt: Some("echo hi from inside the VM"),
         cwd: Some("/Users/admin/workspace"),
@@ -152,6 +155,10 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     let body = &captured[0];
     assert_eq!(body.vm_orchestrator, "tart");
     assert_eq!(body.vm_name, "lr3-thin-client-vm");
+    assert_eq!(
+        body.base_image.as_deref(),
+        Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test")
+    );
     assert_eq!(body.agent, "claude");
     assert_eq!(body.prompt.as_deref(), Some("echo hi from inside the VM"));
     assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
@@ -176,6 +183,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-minimal-vm",
+        base_image: None,
         agent: "codex",
         prompt: None,
         cwd: None,
@@ -199,6 +207,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     assert_eq!(captured.len(), 1);
     let body = &captured[0];
     assert_eq!(body.prompt, None);
+    assert_eq!(body.base_image, None);
     assert_eq!(body.cwd, None);
     assert_eq!(body.model, None);
     assert_eq!(body.fs_snapshots, None);
@@ -265,6 +274,7 @@ async fn cli_thin_client_propagates_timeout_status() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-timeout-case-vm",
+        base_image: None,
         agent: "claude",
         prompt: None,
         cwd: None,
@@ -293,6 +303,7 @@ async fn cli_thin_client_propagates_error_status() {
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-error-case-vm",
+        base_image: None,
         agent: "claude",
         prompt: None,
         cwd: None,

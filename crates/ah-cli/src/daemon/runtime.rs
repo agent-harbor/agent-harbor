@@ -569,7 +569,32 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                state.vm_session_launcher.clone()
+                #[cfg(target_os = "linux")]
+                {
+                    match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                        Ok(orch) => {
+                            let l =
+                                crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                    std::sync::Arc::new(orch),
+                                );
+                            l as std::sync::Arc<
+                                dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                            >
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "LR3: QemuKvmOrchestrator unavailable; falling back to \
+                                 UnconfiguredVmSessionLauncher for local VM requests"
+                            );
+                            state.vm_session_launcher.clone()
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    state.vm_session_launcher.clone()
+                }
             }
         };
 

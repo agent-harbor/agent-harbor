@@ -45,16 +45,19 @@ vi.mock('~/components/portal', () => ({
 
 const getSeatUsage = vi.fn();
 const getExecutorUsage = vi.fn();
-const getUsageExportUrl = vi.fn(
-  (orgId: string) => `/api/v1/orgs/${orgId}/usage/export?format=csv`,
-);
+type UsageExportParams = { format: string };
+const getUsageExportUrl = vi.fn((orgId: string, params: UsageExportParams) => {
+  const format = encodeURIComponent(params.format);
+  return `/api/v1/orgs/${orgId}/usage/export?format=${format}`;
+});
 const exportUsage = vi.fn();
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
     getSeatUsage: (...a: unknown[]) => getSeatUsage(...a),
     getExecutorUsage: (...a: unknown[]) => getExecutorUsage(...a),
-    getUsageExportUrl: (...a: unknown[]) => getUsageExportUrl(...a),
+    getUsageExportUrl: (orgId: string, params: UsageExportParams) =>
+      getUsageExportUrl(orgId, params),
     exportUsage: (...a: unknown[]) => exportUsage(...a),
   },
 }));
@@ -133,8 +136,10 @@ describe('M9: usage route shell — commercial mode', () => {
     // Machine-class breakdown sorted by cost (large $4.00 first).
     const classRows = screen.getAllByTestId('machine-class-row');
     expect(classRows).toHaveLength(2);
-    expect(classRows[0].textContent).toContain('large');
-    expect(classRows[0].textContent).toContain('$4.00');
+    const [topClassRow] = classRows;
+    expect(topClassRow).toBeDefined();
+    expect(topClassRow!.textContent).toContain('large');
+    expect(topClassRow!.textContent).toContain('$4.00');
 
     // Project + member attribution breakdowns render.
     expect(screen.getAllByTestId('project-breakdown-row')).toHaveLength(2);
@@ -160,19 +165,22 @@ describe('M9: usage route shell — commercial mode', () => {
     await waitFor(() => expect(screen.getByTestId('enhanced-usage-page')).toBeTruthy());
 
     // Stub the anchor click so jsdom does not attempt a navigation.
-    const clickSpy = vi
-      .spyOn(HTMLAnchorElement.prototype, 'click')
-      .mockImplementation(function (this: HTMLAnchorElement) {
-        onExports.push({ url: this.href, filename: this.download });
-      });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      onExports.push({ url: this.href, filename: this.download });
+    });
 
     fireEvent.click(screen.getByTestId('export-csv-btn'));
 
     expect(getUsageExportUrl).toHaveBeenCalled();
-    const [orgArg, paramsArg] = getUsageExportUrl.mock.calls[0] as [string, { format: string }];
+    const firstCall = getUsageExportUrl.mock.calls[0];
+    expect(firstCall).toBeDefined();
+    const [orgArg, paramsArg] = firstCall!;
     expect(orgArg).toBe('org-1');
     expect(paramsArg.format).toBe('csv');
-    expect(onExports[0].filename).toMatch(/^usage-\d{4}-\d{2}-\d{2}\.csv$/);
+    expect(onExports).toHaveLength(1);
+    expect(onExports[0]!.filename).toMatch(/^usage-\d{4}-\d{2}-\d{2}\.csv$/);
     clickSpy.mockRestore();
   });
 

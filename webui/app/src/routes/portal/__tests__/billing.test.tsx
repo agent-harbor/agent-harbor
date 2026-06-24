@@ -73,8 +73,22 @@ const SUMMARY: BillingPeriodSummary = {
 };
 
 const CARDS: PaymentMethod[] = [
-  { id: 'pm-1', cardBrand: 'visa', cardLast4: '4242', cardExpMonth: 12, cardExpYear: 2027, isDefault: true },
-  { id: 'pm-2', cardBrand: 'mastercard', cardLast4: '5555', cardExpMonth: 6, cardExpYear: 2028, isDefault: false },
+  {
+    id: 'pm-1',
+    cardBrand: 'visa',
+    cardLast4: '4242',
+    cardExpMonth: 12,
+    cardExpYear: 2027,
+    isDefault: true,
+  },
+  {
+    id: 'pm-2',
+    cardBrand: 'mastercard',
+    cardLast4: '5555',
+    cardExpMonth: 6,
+    cardExpYear: 2028,
+    isDefault: false,
+  },
 ];
 
 const INVOICES: Invoice[] = [
@@ -152,9 +166,12 @@ describe('M8: Billing route shell', () => {
 
       const rows = screen.getAllByTestId('executor-row');
       expect(rows.length).toBe(2);
-      expect(rows[0].textContent).toContain('small (2 vCPU)');
-      expect(rows[0].textContent).toContain('24.5 hrs');
-      expect(rows[1].textContent).toContain('$16.00');
+      const [smallRow, largeRow] = rows;
+      expect(smallRow).toBeDefined();
+      expect(largeRow).toBeDefined();
+      expect(smallRow!.textContent).toContain('small (2 vCPU)');
+      expect(smallRow!.textContent).toContain('24.5 hrs');
+      expect(largeRow!.textContent).toContain('$16.00');
     });
   });
 
@@ -217,10 +234,13 @@ describe('M8: Billing route shell', () => {
 
       const links = screen.getAllByTestId('invoice-pdf-link') as HTMLAnchorElement[];
       expect(links.length).toBe(3);
+      const [newestInvoiceLink, , oldestInvoiceLink] = links;
+      expect(newestInvoiceLink).toBeDefined();
+      expect(oldestInvoiceLink).toBeDefined();
       // Newest (INV-0003) had a null pdfUrl → same-origin fallback resolver.
-      expect(links[0].getAttribute('href')).toBe('/api/v1/orgs/org-1/invoices/inv-3/pdf');
+      expect(newestInvoiceLink!.getAttribute('href')).toBe('/api/v1/orgs/org-1/invoices/inv-3/pdf');
       // The paid invoices keep their Stripe-hosted links.
-      expect(links[2].getAttribute('href')).toBe('https://stripe.test/inv-1.pdf');
+      expect(oldestInvoiceLink!.getAttribute('href')).toBe('https://stripe.test/inv-1.pdf');
       expect(getInvoicePdfUrl).toHaveBeenCalledWith('org-1', 'inv-3');
     });
   });

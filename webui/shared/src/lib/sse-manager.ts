@@ -22,9 +22,14 @@ export interface SessionSubscriptionManager {
   getConnectionStats: () => ConnectionStats;
 }
 
+export interface SessionSubscriptionManagerOptions {
+  closeGraceMs?: number;
+}
+
 interface SubscriptionInfo {
   eventSource: EventSource;
   callbacks: Set<EventCallback>;
+  closeTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -35,8 +40,10 @@ interface SubscriptionInfo {
 export function createSessionSubscriptionManager(
   apiClient: Pick<RestApiClient, 'subscribeToSessionEvents'>,
   logger?: SseLogger,
+  options: SessionSubscriptionManagerOptions = {},
 ): SessionSubscriptionManager {
   const activeConnections = new Map<string, SubscriptionInfo>();
+  const closeGraceMs = options.closeGraceMs ?? 250;
 
   const subscribeToSession: SessionEventSubscriber = (sessionId, callback) => {
     logger?.log(`[SSEManager] Subscribe request for session ${sessionId}`);
@@ -55,10 +62,15 @@ export function createSessionSubscriptionManager(
       subscription = {
         eventSource,
         callbacks: new Set(),
+        closeTimer: undefined,
       };
 
       activeConnections.set(sessionId, subscription);
     } else {
+      if (subscription.closeTimer !== undefined) {
+        clearTimeout(subscription.closeTimer);
+        subscription.closeTimer = undefined;
+      }
       logger?.log(`[SSEManager] Reusing existing EventSource for session ${sessionId}`);
     }
 
@@ -76,11 +88,27 @@ export function createSessionSubscriptionManager(
       logger?.log(`[SSEManager] Session ${sessionId} now has ${sub.callbacks.size} subscribers`);
 
       if (sub.callbacks.size === 0) {
-        logger?.log(
-          `[SSEManager] No more subscribers for session ${sessionId} - closing EventSource`,
-        );
-        sub.eventSource.close();
-        activeConnections.delete(sessionId);
+        if (sub.closeTimer !== undefined) {
+          return;
+        }
+
+        const closeIfStillUnused = () => {
+          const current = activeConnections.get(sessionId);
+          if (current !== sub || current.callbacks.size > 0) {
+            return;
+          }
+          logger?.log(
+            `[SSEManager] No more subscribers for session ${sessionId} - closing EventSource`,
+          );
+          current.eventSource.close();
+          activeConnections.delete(sessionId);
+        };
+
+        if (closeGraceMs <= 0) {
+          closeIfStillUnused();
+        } else {
+          sub.closeTimer = setTimeout(closeIfStillUnused, closeGraceMs);
+        }
       }
     };
   };

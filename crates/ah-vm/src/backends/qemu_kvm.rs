@@ -41,7 +41,8 @@
 //! # Cloud-init
 //!
 //! When [`VmCreateOptions::cloud_init`] is provided, its contents are used as
-//! the cloud-init user-data. Otherwise, the orchestrator generates a minimal
+//! the cloud-init user-data and the generated SSH public key is merged into
+//! the configured SSH user. Otherwise, the orchestrator generates a minimal
 //! cloud-init config that:
 //! - Creates a default user (`ah`) with passwordless sudo
 //! - Installs the auto-generated SSH public key
@@ -539,14 +540,8 @@ impl QemuKvmOrchestrator {
 
         // Determine the user-data content.
         let user_data_content = if let Some(path) = user_data_path {
-            // Use the caller-provided cloud-init file but append our SSH key.
-            let mut content = fs::read_to_string(path).map_err(VmError::Io)?;
-            // If the content does not already contain ssh_authorized_keys,
-            // append our key to the existing config.
-            if !content.contains("ssh_authorized_keys") {
-                content.push_str(&format!("\nssh_authorized_keys:\n  - {ssh_pub_key}\n"));
-            }
-            content
+            let content = fs::read_to_string(path).map_err(VmError::Io)?;
+            merge_ssh_key_into_cloud_init_user(&content, ssh_user, ssh_pub_key)?
         } else {
             default_linux_cloud_init_user_data("QEMU/KVM", ssh_user, ssh_pub_key)
         };
@@ -840,7 +835,15 @@ impl QemuKvmOrchestrator {
             std::thread::sleep(SSH_PROBE_INTERVAL);
         }
 
-        Err(VmError::Timeout)
+        Err(VmError::OperationFailed(format!(
+            "timed out after {}s waiting for SSH user '{}' on VM '{}' via host port {}; \
+             check {}/serial.log and cloud-init logs in the guest",
+            SSH_READY_TIMEOUT.as_secs(),
+            config.ssh_user,
+            vm_id,
+            ssh_port,
+            self.vm_dir(vm_id).display()
+        )))
     }
 
     /// Build SSH command arguments for connecting to a VM.
@@ -1856,6 +1859,147 @@ runcmd:
     )
 }
 
+fn merge_ssh_key_into_cloud_init_user(
+    content: &str,
+    ssh_user: &str,
+    ssh_pub_key: &str,
+) -> Result<String, VmError> {
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| {
+        VmError::OperationFailed(format!("parse caller-provided cloud-init user-data: {e}"))
+    })?;
+    let mapping = doc.as_mapping_mut().ok_or_else(|| {
+        VmError::OperationFailed(
+            "caller-provided cloud-init user-data must be a YAML mapping".to_string(),
+        )
+    })?;
+
+    let users_key = serde_yaml::Value::String("users".to_string());
+    match mapping.get_mut(&users_key) {
+        Some(users) => merge_ssh_key_into_users(users, ssh_user, ssh_pub_key)?,
+        None => {
+            mapping.insert(
+                users_key,
+                serde_yaml::Value::Sequence(vec![cloud_init_user_entry(ssh_user, ssh_pub_key)]),
+            );
+        }
+    }
+
+    let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+        VmError::OperationFailed(format!("render merged cloud-init user-data: {e}"))
+    })?;
+    Ok(format!("#cloud-config\n{yaml}"))
+}
+
+fn merge_ssh_key_into_users(
+    users: &mut serde_yaml::Value,
+    ssh_user: &str,
+    ssh_pub_key: &str,
+) -> Result<(), VmError> {
+    match users {
+        serde_yaml::Value::Sequence(entries) => {
+            for entry in entries.iter_mut() {
+                if let Some(user) = entry.as_mapping_mut() {
+                    if yaml_string_field(user, "name").as_deref() == Some(ssh_user) {
+                        merge_ssh_key_into_user_entry(user, ssh_pub_key)?;
+                        return Ok(());
+                    }
+                }
+            }
+            entries.push(cloud_init_user_entry(ssh_user, ssh_pub_key));
+            Ok(())
+        }
+        serde_yaml::Value::String(existing) => {
+            let preserved = serde_yaml::Value::String(existing.clone());
+            *users = serde_yaml::Value::Sequence(vec![
+                preserved,
+                cloud_init_user_entry(ssh_user, ssh_pub_key),
+            ]);
+            Ok(())
+        }
+        other => Err(VmError::OperationFailed(format!(
+            "caller-provided cloud-init users field must be a sequence or string, got {}",
+            yaml_kind(other)
+        ))),
+    }
+}
+
+fn merge_ssh_key_into_user_entry(
+    user: &mut serde_yaml::Mapping,
+    ssh_pub_key: &str,
+) -> Result<(), VmError> {
+    let key = serde_yaml::Value::String("ssh_authorized_keys".to_string());
+    match user.get_mut(&key) {
+        Some(serde_yaml::Value::Sequence(keys)) => {
+            let key_value = serde_yaml::Value::String(ssh_pub_key.to_string());
+            if !keys.iter().any(|existing| existing == &key_value) {
+                keys.push(key_value);
+            }
+            Ok(())
+        }
+        Some(other) => Err(VmError::OperationFailed(format!(
+            "caller-provided cloud-init ssh_authorized_keys field must be a sequence, got {}",
+            yaml_kind(other)
+        ))),
+        None => {
+            user.insert(
+                key,
+                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                    ssh_pub_key.to_string(),
+                )]),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn cloud_init_user_entry(user: &str, ssh_pub_key: &str) -> serde_yaml::Value {
+    let mut entry = serde_yaml::Mapping::new();
+    entry.insert(
+        serde_yaml::Value::String("name".to_string()),
+        serde_yaml::Value::String(user.to_string()),
+    );
+    entry.insert(
+        serde_yaml::Value::String("sudo".to_string()),
+        serde_yaml::Value::String("ALL=(ALL) NOPASSWD:ALL".to_string()),
+    );
+    entry.insert(
+        serde_yaml::Value::String("shell".to_string()),
+        serde_yaml::Value::String("/bin/sh".to_string()),
+    );
+    entry.insert(
+        serde_yaml::Value::String("groups".to_string()),
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("sudo".to_string())]),
+    );
+    entry.insert(
+        serde_yaml::Value::String("ssh_authorized_keys".to_string()),
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(ssh_pub_key.to_string())]),
+    );
+    entry.insert(
+        serde_yaml::Value::String("lock_passwd".to_string()),
+        serde_yaml::Value::Bool(false),
+    );
+    serde_yaml::Value::Mapping(entry)
+}
+
+fn yaml_string_field(mapping: &serde_yaml::Mapping, key: &str) -> Option<String> {
+    mapping
+        .get(serde_yaml::Value::String(key.to_string()))
+        .and_then(|value| value.as_str())
+        .map(ToOwned::to_owned)
+}
+
+fn yaml_kind(value: &serde_yaml::Value) -> &'static str {
+    match value {
+        serde_yaml::Value::Null => "null",
+        serde_yaml::Value::Bool(_) => "bool",
+        serde_yaml::Value::Number(_) => "number",
+        serde_yaml::Value::String(_) => "string",
+        serde_yaml::Value::Sequence(_) => "sequence",
+        serde_yaml::Value::Mapping(_) => "mapping",
+        serde_yaml::Value::Tagged(_) => "tagged",
+    }
+}
+
 /// Check whether a process with the given PID is alive.
 ///
 /// Uses `kill -0` which checks for the existence of a process without
@@ -2515,6 +2659,49 @@ mod tests {
         assert!(
             !user_data.contains("shell: /bin/bash"),
             "NixOS guests do not guarantee /bin/bash, and sshd may reject users with invalid shells"
+        );
+    }
+
+    #[test]
+    fn provided_cloud_init_authorizes_configured_ssh_user() {
+        let user_data = r#"#cloud-config
+write_files:
+  - path: /var/lib/ah/bootstrap.json
+    permissions: '0600'
+    owner: ah-enroll:ah-enroll
+    content: '{"creator":{"ssh_authorized_key":""}}'
+"#;
+        let public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture ah-vm";
+
+        let merged =
+            merge_ssh_key_into_cloud_init_user(user_data, "agent", public_key).expect("merge key");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&merged).expect("valid yaml");
+        let users = parsed
+            .get("users")
+            .and_then(|value| value.as_sequence())
+            .expect("users sequence");
+        let agent = users
+            .iter()
+            .filter_map(|entry| entry.as_mapping())
+            .find(|entry| {
+                entry
+                    .get(serde_yaml::Value::String("name".to_string()))
+                    .and_then(|value| value.as_str())
+                    == Some("agent")
+            })
+            .expect("agent user entry");
+
+        let keys = agent
+            .get(serde_yaml::Value::String("ssh_authorized_keys".to_string()))
+            .and_then(|value| value.as_sequence())
+            .expect("agent authorized keys");
+        assert!(
+            keys.iter().any(|value| value.as_str() == Some(public_key)),
+            "configured SSH user must receive generated backend key: {merged}"
+        );
+        assert!(
+            parsed.get("write_files").is_some(),
+            "merge must preserve caller cloud-init content: {merged}"
         );
     }
 
