@@ -254,6 +254,50 @@ fn e2e_browser_instance_lifecycle() {
 }
 
 #[test]
+fn e2e_browser_new_named_profile_auto_creates_profile() {
+    let env = TestEnv::new("e2e_browser_new_named_profile_auto_creates_profile");
+
+    let output = env.output(
+        "new-auto-profile",
+        &[
+            "browser",
+            "instance",
+            "new",
+            "--profile",
+            "fresh-profile",
+            "--idle-timeout",
+            "0",
+        ],
+    );
+    env.assert_success("new auto profile", &output);
+    let instance_id = String::from_utf8(output.stdout).unwrap().trim().to_string();
+    assert!(instance_id.starts_with("b-"));
+
+    let profile_dir = env.profiles_dir.join("fresh-profile");
+    let metadata_path = profile_dir.join("metadata.json");
+    assert!(
+        metadata_path.is_file(),
+        "new browser instance should create profile metadata at {}",
+        metadata_path.display()
+    );
+    assert!(
+        profile_dir.join("browsers/chromium/Default").is_dir(),
+        "new browser instance should create a Chromium profile directory"
+    );
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(&metadata_path).expect("read profile metadata"))
+            .expect("profile metadata json");
+    assert_eq!(metadata["profileName"], "fresh-profile");
+    assert_eq!(metadata["createdBy"][0], "ah-browser");
+
+    let kill = env.output(
+        "kill-auto-profile",
+        &["browser", "instance", "kill", &instance_id],
+    );
+    env.assert_success("kill auto profile", &kill);
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn e2e_browser_lifecycle_host_detaches_from_invoking_shell_process_group() {
     let env = TestEnv::new("e2e_browser_lifecycle_host_detaches_from_invoking_shell_process_group");

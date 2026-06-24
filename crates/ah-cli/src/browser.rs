@@ -1838,6 +1838,7 @@ struct CreateInstanceOptions {
 async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
     let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&options.profile))
         .with_context(|| format!("resolving browser profile '{}'", options.profile))?;
+    ensure_profile_exists_for_new_instance(&options.profile, &profile_dir)?;
     let profile = validate_profile(&options.profile, &profile_dir)?;
     ensure_unique_name(options.name.as_deref())?;
 
@@ -1894,6 +1895,44 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
     std::mem::forget(lock);
 
     Ok(entity)
+}
+
+fn ensure_profile_exists_for_new_instance(profile_name: &str, profile_dir: &Path) -> Result<()> {
+    if profile_dir.exists() {
+        return Ok(());
+    }
+
+    let chromium_dir = profile_dir.join("browsers").join("chromium").join("Default");
+    fs::create_dir_all(&chromium_dir).with_context(|| {
+        format!(
+            "creating browser profile directory {}",
+            chromium_dir.display()
+        )
+    })?;
+
+    let now = Utc::now();
+    let metadata = agent_browser_profiles::ProfileMetadata {
+        schema_version: agent_browser_profiles::CURRENT_SCHEMA_VERSION,
+        profile_name: profile_name.to_string(),
+        description: None,
+        created_at: now,
+        updated_at: now,
+        created_by: vec![
+            "ah-browser".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        ],
+        login_expectations: Vec::new(),
+        ..agent_browser_profiles::ProfileMetadata::default()
+    };
+    let metadata_path = profile_dir.join(agent_browser_profiles::METADATA_FILE_NAME);
+    metadata.write_to(&metadata_path).with_context(|| {
+        format!(
+            "writing browser profile metadata {}",
+            metadata_path.display()
+        )
+    })?;
+
+    Ok(())
 }
 
 fn validate_idle_timeout(value: u64) -> Result<u64> {
