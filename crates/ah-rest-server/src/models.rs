@@ -285,6 +285,36 @@ pub trait SessionStore: Send + Sync {
         None
     }
 
+    /// Resume from the **durable** event cursor (Durable-Execution-State-and-HA
+    /// §4). Returns every event with durable `seq > after_seq`, paired with its
+    /// monotonic per-session `seq`, sourced from the shared `SessionEventStore`
+    /// table — not the per-process in-memory history. This is what makes an
+    /// SSE `Last-Event-ID` reconnect to **any replica** gap-free and
+    /// duplicate-free.
+    ///
+    /// Returns `Ok(None)` when this store has no durable DB pool (pure
+    /// in-memory / test mode), so the SSE handler can fall back to the legacy
+    /// in-memory replay without panicking.
+    async fn read_durable_events_after(
+        &self,
+        _session_id: &str,
+        _after_seq: i64,
+    ) -> anyhow::Result<Option<Vec<(i64, SessionEvent)>>> {
+        Ok(None)
+    }
+
+    /// Persist a consumer's durable cursor (the highest `seq` it has consumed)
+    /// so a reconnect that does not carry `Last-Event-ID` still resumes from the
+    /// right place on any replica. No-op when there is no durable pool.
+    async fn ack_durable_cursor(
+        &self,
+        _session_id: &str,
+        _consumer_id: &str,
+        _acked_seq: i64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Get the observed event timeline for a session (for session forking support).
     ///
     /// Returns the ObservedEventTimeline if command tracing is enabled and events
@@ -1133,6 +1163,23 @@ impl DatabaseSessionStore {
             entry.push(event.clone());
         }
 
+        // Durable dual-write (Durable-Execution-State-and-HA §4): append the
+        // event to the shared `SessionEventStore` so an SSE/WebSocket consumer
+        // reconnecting to ANY replica can resume gap-free from the durable
+        // cursor. The in-memory broadcaster below remains the low-latency live
+        // path; this write is the durability point. The durable per-session
+        // `seq` is assigned in the same append order as the in-memory vector
+        // (both monotonic, one durable append per push), so the SSE `id:` we
+        // emit on resume lines up with the live stream's position.
+        if let Err(err) = self.append_durable_event(session_id, &event).await {
+            // Never let a durable-store hiccup break the live path; log + carry on.
+            tracing::warn!(
+                session_id = %session_id,
+                error = %err,
+                "DatabaseSessionStore: durable session-event append failed (live path unaffected)"
+            );
+        }
+
         write_event_to_ahr(
             self.ahr_event_writers.as_ref(),
             session_id,
@@ -1182,6 +1229,14 @@ impl DatabaseSessionStore {
                     entry.push(wrapped.clone());
                 }
 
+                if let Err(err) = self.append_durable_event(&parent_id, &wrapped).await {
+                    tracing::warn!(
+                        parent_session_id = %parent_id,
+                        error = %err,
+                        "DatabaseSessionStore: durable parent session-event append failed"
+                    );
+                }
+
                 write_event_to_ahr(
                     self.ahr_event_writers.as_ref(),
                     &parent_id,
@@ -1196,6 +1251,46 @@ impl DatabaseSessionStore {
         }
 
         Ok(())
+    }
+
+    /// Append an event to the durable `SessionEventStore` (the shared-DB cursor
+    /// log). The contract `SessionEvent` is serialized losslessly to the
+    /// payload column; `event_kind` is recorded as the indexable `kind`. The
+    /// store assigns the monotonic per-session `seq` used as the SSE resume
+    /// cursor. Returns the assigned `seq` (currently informational — the SSE
+    /// handler recomputes the cursor on read via `read_after`).
+    async fn append_durable_event(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+    ) -> anyhow::Result<i64> {
+        let payload = serde_json::to_string(event)?;
+        let store = ah_local_db::SessionEventStore::new(self.db.pool());
+        let seq = store.append(session_id, event_kind(event), Some(payload.as_str())).await?;
+        Ok(seq)
+    }
+}
+
+/// Indexable durable `kind` string for a contract `SessionEvent`. Mirrors the
+/// SSE `event_kind` classifier so durable rows are filterable by event type;
+/// the authoritative content is always the serialized payload.
+fn event_kind(event: &SessionEvent) -> &'static str {
+    match event {
+        SessionEvent::Status(_) => "status",
+        SessionEvent::Log(_) => "log",
+        SessionEvent::Error(_) => "error",
+        SessionEvent::Thought(_) => "thought",
+        SessionEvent::ToolUse(_) => "tool_use",
+        SessionEvent::ToolResult(_) => "tool_result",
+        SessionEvent::FileEdit(_) => "file_edit",
+        SessionEvent::FileRead(_) => "file_read",
+        SessionEvent::Diff(_) => "diff",
+        SessionEvent::UserInput(_) => "user_input",
+        SessionEvent::Plan(_) => "plan",
+        SessionEvent::TurnComplete(_) => "turn_complete",
+        SessionEvent::Workspace(_) => "workspace",
+        SessionEvent::SubAgent(_) => "sub_agent",
+        _ => "other",
     }
 }
 
@@ -1298,6 +1393,17 @@ impl SessionStore for DatabaseSessionStore {
                     events.insert(session_id.clone(), vec![status_event.clone()]);
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
+                // Durable dual-write of the seed status event so the durable
+                // per-session `seq` stays aligned with the in-memory index (and
+                // therefore the SSE `id:` space): the initial Queued status is
+                // durable seq 1, just as it is in-memory index 1.
+                if let Err(err) = self.append_durable_event(&session_id, &status_event).await {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "DatabaseSessionStore: durable append of seed status event failed"
+                    );
+                }
                 write_event_to_ahr(
                     self.ahr_event_writers.as_ref(),
                     &session_id,
@@ -1826,6 +1932,52 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcasters.read().await.get(session_id).map(|tx| tx.subscribe())
     }
 
+    /// Durable resume (Durable-Execution-State-and-HA §4): read the tail of the
+    /// shared `SessionEventStore` after the consumer's durable cursor and
+    /// reconstruct the contract `SessionEvent` from each row's payload. The
+    /// returned `seq` is the monotonic durable cursor the SSE handler emits as
+    /// the `id:` so the client's next `Last-Event-ID` resolves to the durable
+    /// position on ANY replica.
+    async fn read_durable_events_after(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+    ) -> anyhow::Result<Option<Vec<(i64, SessionEvent)>>> {
+        let store = ah_local_db::SessionEventStore::new(self.db.pool());
+        let rows = store.read_after(session_id, after_seq).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(payload) = row.payload.as_deref() else {
+                // Rows without a payload predate the durable dual-write; skip
+                // them rather than emit a malformed SSE frame.
+                continue;
+            };
+            match serde_json::from_str::<SessionEvent>(payload) {
+                Ok(event) => out.push((row.seq, event)),
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        seq = row.seq,
+                        error = %err,
+                        "DatabaseSessionStore: skipping un-deserializable durable event"
+                    );
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    async fn ack_durable_cursor(
+        &self,
+        session_id: &str,
+        consumer_id: &str,
+        acked_seq: i64,
+    ) -> anyhow::Result<()> {
+        let store = ah_local_db::SessionEventStore::new(self.db.pool());
+        store.ack_cursor(session_id, consumer_id, acked_seq).await?;
+        Ok(())
+    }
+
     async fn get_observed_timeline(
         &self,
         session_id: &str,
@@ -2284,6 +2436,162 @@ mod tests {
         assert!(
             parent_events.iter().any(|event| matches!(event, SessionEvent::SubAgent(_))),
             "parent AHR should contain the fanned-out SubAgent event: {parent_events:?}"
+        );
+
+        Ok(())
+    }
+
+    /// Cross-replica SSE resume (Durable-Execution-State-and-HA §4): events
+    /// appended by ONE `DatabaseSessionStore` (replica A) over the shared DB are
+    /// durably persisted, and a SECOND store (replica B, with an EMPTY in-memory
+    /// map — simulating a reconnect to a different replica) resumes from the
+    /// durable cursor via `read_durable_events_after`, returning exactly the
+    /// events AFTER the cursor (gap-free, no duplicates) sourced from
+    /// `SessionEventStore::read_after` — NOT replica B's empty in-memory history.
+    /// Also asserts `ack_durable_cursor` is persisted and visible on any replica.
+    #[tokio::test]
+    async fn durable_resume_reads_from_session_event_store_on_a_fresh_replica() -> anyhow::Result<()>
+    {
+        let mut log = TestLog::new("durable-resume-fresh-replica")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+
+        // Replica A produces a stream of events through the REAL append path
+        // (`add_session_event` → `push_event` → durable dual-write).
+        let replica_a = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            replica_a.create_session(&test_request(None)).await?.pop().expect("session id");
+        // `create_session` already appended the Queued status (durable seq 1).
+        for i in 0..4u64 {
+            replica_a
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("event-{i}"),
+                        None,
+                        1_700_000_000_000 + i,
+                    ),
+                )
+                .await?;
+        }
+        log.record("replica A appended Queued status + 4 log events durably")?;
+
+        // Replica B is a DIFFERENT store over the SAME shared DB; its in-memory
+        // event map is empty (no stickiness). It must still resume durably.
+        let replica_b = DatabaseSessionStore::new(Arc::clone(&db));
+        assert!(
+            replica_b.get_session_events(&session_id).await?.is_empty(),
+            "replica B has an empty in-memory event map (different replica)"
+        );
+
+        // The full durable stream is 5 events (1 status + 4 logs). A consumer
+        // that saw up to durable seq 2 reconnects to replica B mid-sequence.
+        let after_seq = 2;
+        let tail = replica_b
+            .read_durable_events_after(&session_id, after_seq)
+            .await?
+            .expect("replica B has a durable pool, so resume is durable");
+        let seqs: Vec<i64> = tail.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            seqs,
+            vec![3, 4, 5],
+            "gap-free, duplicate-free tail strictly after the durable cursor: {seqs:?}"
+        );
+        // The tail came from the durable store, not replica B's empty memory.
+        assert!(
+            tail.iter().all(|(_, event)| matches!(event, SessionEvent::Log(_))),
+            "resumed events deserialized from the durable payload"
+        );
+
+        // A fresh consumer (cursor 0) on replica B gets the WHOLE durable stream.
+        let full = replica_b.read_durable_events_after(&session_id, 0).await?.expect("durable");
+        assert_eq!(
+            full.len(),
+            5,
+            "a fresh consumer on any replica sees all 5 durable events"
+        );
+
+        // The consumer persists its durable cursor on replica B; it is then
+        // visible from replica A (shared DB, any replica).
+        replica_b.ack_durable_cursor(&session_id, "consumer-x", 4).await?;
+        let store_a = ah_local_db::SessionEventStore::new(db.pool());
+        assert_eq!(
+            store_a.cursor_of(&session_id, "consumer-x").await?,
+            4,
+            "ack_cursor is persisted durably and visible on any replica"
+        );
+
+        Ok(())
+    }
+
+    /// Single-node regression: the in-memory store (no durable pool) still
+    /// serves the legacy in-memory replay. `read_durable_events_after` returns
+    /// `Ok(None)` so the SSE handler falls back to the `after`-indexed history,
+    /// and live broadcast still works — unchanged behavior.
+    #[tokio::test]
+    async fn in_memory_store_has_no_durable_pool_and_keeps_legacy_replay() -> anyhow::Result<()> {
+        let store = InMemorySessionStore::new();
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+
+        // No durable pool ⇒ resume returns None (handler falls back to memory).
+        assert!(
+            store.read_durable_events_after(&session_id, 0).await?.is_none(),
+            "in-memory store has no durable pool; SSE handler falls back to legacy replay"
+        );
+        // Ack is a harmless no-op without a pool.
+        store.ack_durable_cursor(&session_id, "consumer-y", 3).await?;
+
+        // Legacy in-memory history + live broadcast still work.
+        let mut live = store.subscribe_session_events(&session_id).await.expect("live broadcaster");
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "live-1".into(), None, 1),
+            )
+            .await?;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(1), live.recv())
+            .await
+            .expect("live event delivered within timeout")
+            .expect("broadcast value");
+        assert!(
+            matches!(received, SessionEvent::Log(_)),
+            "single-node live push unchanged"
+        );
+
+        let history = store.get_session_events(&session_id).await?;
+        assert!(
+            history.iter().any(|event| matches!(event, SessionEvent::Log(_))),
+            "legacy in-memory history still records events"
+        );
+
+        Ok(())
+    }
+
+    /// The durable dual-write assigns the per-session `seq` in append order, so
+    /// the SSE `id:` emitted on resume lines up with the live stream position.
+    #[tokio::test]
+    async fn durable_dual_write_assigns_append_ordered_sequence() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+
+        for i in 0..3u64 {
+            store
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::log(SessionLogLevel::Info, format!("e{i}"), None, i),
+                )
+                .await?;
+        }
+
+        let durable = store.read_durable_events_after(&session_id, 0).await?.expect("durable");
+        let seqs: Vec<i64> = durable.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            seqs,
+            vec![1, 2, 3, 4],
+            "durable seq is monotonic + contiguous (status seq 1, then 3 logs)"
         );
 
         Ok(())
