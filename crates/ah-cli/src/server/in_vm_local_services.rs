@@ -751,7 +751,7 @@ fn drop_privs_command_for(
     if sudo_bridge {
         let mut sudo_args = vec!["-n".to_string(), "-E".to_string(), "--".to_string()];
         sudo_args.extend(wrapped);
-        ("sudo".to_string(), sudo_args)
+        (locate_sudo_binary().display().to_string(), sudo_args)
     } else {
         let command = wrapped.remove(0);
         (command, wrapped)
@@ -881,6 +881,43 @@ fn select_sudo_ah_binary(candidates: &[&str]) -> Option<PathBuf> {
 #[cfg(not(unix))]
 fn locate_sudo_ah_binary() -> PathBuf {
     locate_ah_binary()
+}
+
+/// Locate sudo for the ah-enroll -> root -> agent bridge.
+///
+/// NixOS exposes setuid programs through `/run/wrappers/bin`, and
+/// hardened systemd services do not necessarily inherit a `PATH` that
+/// includes that directory. Using `Command::new("sudo")` therefore
+/// fails before sudoers can authorize the narrow `drop-privs-exec`
+/// bridge. Prefer the wrapper explicitly, then fall back to common FHS
+/// locations used by Debian/RPM/devcontainer packages.
+#[cfg(unix)]
+const SUDO_BINARY_CANDIDATES: &[&str] = &[
+    "/run/wrappers/bin/sudo",
+    "/usr/bin/sudo",
+    "/bin/sudo",
+    "/usr/local/bin/sudo",
+];
+
+#[cfg(unix)]
+fn locate_sudo_binary() -> PathBuf {
+    select_sudo_binary(SUDO_BINARY_CANDIDATES).unwrap_or_else(|| PathBuf::from("sudo"))
+}
+
+#[cfg(unix)]
+fn select_sudo_binary(candidates: &[&str]) -> Option<PathBuf> {
+    for candidate in candidates {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn locate_sudo_binary() -> PathBuf {
+    PathBuf::from("sudo")
 }
 
 /// SC17: probe the canonical install path for the command-trace shim
@@ -2209,7 +2246,7 @@ impl LocalServices for InVmLocalServices {
             if sudo_bridge {
                 let mut sudo_args = vec!["-n".to_string(), "-E".to_string(), "--".to_string()];
                 sudo_args.extend(wrapped);
-                ("sudo".to_string(), sudo_args)
+                (locate_sudo_binary().display().to_string(), sudo_args)
             } else {
                 let command = wrapped.remove(0);
                 (command, wrapped)
@@ -3734,6 +3771,54 @@ mod tests {
         assert_eq!(
             select_sudo_ah_binary(&candidates),
             Some(PathBuf::from(local.as_str()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_binary_selection_prefers_nixos_setuid_wrapper() {
+        let _log = create_test_log("sudo-binary-selection");
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        let nixos_wrapper = dir.path().join("run-wrappers-bin-sudo");
+        let packaged = dir.path().join("usr-bin-sudo");
+        std::fs::write(&nixos_wrapper, b"wrapper").expect("wrapper candidate should be written");
+        std::fs::write(&packaged, b"packaged").expect("packaged candidate should be written");
+
+        let nixos_wrapper = nixos_wrapper.to_string_lossy().into_owned();
+        let packaged = packaged.to_string_lossy().into_owned();
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        let candidates = [nixos_wrapper.as_str(), packaged.as_str(), missing.as_str()];
+
+        assert_eq!(
+            select_sudo_binary(&candidates),
+            Some(PathBuf::from(nixos_wrapper.as_str()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_drop_privs_command_uses_resolved_sudo_path() {
+        let _log = create_test_log("sudo-drop-privs-command");
+        let home = PathBuf::from("/home/agent");
+        let (program, args) = drop_privs_command_for(
+            &AgentPrivilegeWrapper::SudoDrop {
+                user: "agent".to_string(),
+                home,
+            },
+            vec!["/bin/true".to_string()],
+        );
+
+        let sudo_path = locate_sudo_binary().display().to_string();
+        assert_eq!(program, sudo_path);
+        if select_sudo_binary(SUDO_BINARY_CANDIDATES).is_some() {
+            assert_ne!(
+                program, "sudo",
+                "sudo bridge must not rely on systemd PATH lookup when an absolute sudo candidate exists"
+            );
+        }
+        assert!(
+            args.starts_with(&["-n".to_string(), "-E".to_string(), "--".to_string()]),
+            "sudo bridge should preserve the non-interactive SETENV invocation"
         );
     }
 
