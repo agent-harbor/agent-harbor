@@ -21,6 +21,8 @@ pub use daemon::AgentFsDaemon;
 #[cfg(any(unix, windows))]
 pub use daemon::handle_client_connection;
 pub use daemon::send_fd_response;
+#[cfg(any(unix, windows))]
+pub use daemon::{ConnectionOptions, handle_client_connection_with_options};
 pub use watch_service::{WatchService, WatchServiceEventSink};
 
 // Re-export handshake types for clients

@@ -1,0 +1,358 @@
+#+TITLE: SSH Remote Sessions — Implementation Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0 (remote-session daemon skeleton)
+  :last_updated: 2026-06-24
+  :current_milestone: M0
+  :status: draft
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Run an Agent Harbor agentic session locally while its filesystem operations and launched commands execute on a remote machine reached over SSH, by pointing the AgentFS interpose shim and the command-trace passthrough recorder at a remote daemon instead of a local one. Cover Linux, macOS, and Windows SSH servers.
+  :related_specs: SSH-Remote-Sessions.md, Command-Execution-Tracing.md, ah-agent-record.md, AgentFS/AgentFS.md, AgentFS/AgentFS-Control-Messages.md, AgentFS/AgentFS-Per-process-FS-mounts.md, Managed-Agent-Sandbox-Executor.md, Executor-Enrollment.md, CLI.md
+  :END:
+
+  This initiative implements the design in ~SSH-Remote-Sessions.md~: an
+  ~ah task --remote user@host~ session where the local agent's file syscalls and
+  command launches are forwarded to a remote AgentFS daemon over an SSH-tunneled
+  channel. The remote machine is the source of truth for both files and process
+  execution; the local machine runs only the agent and the two interpose shims.
+
+  The plan reuses the existing building blocks heavily — ~ah-remote-exec~ (SSH),
+  ~agentfs-proto~/~agentfs-daemon~ (FS interpose), ~ah-recorder~ (PTY spawn +
+  stream + recording) — and introduces three genuinely new pieces:
+
+  1. A *remote-session daemon* binary/mode bundling the AgentFS FS service and a
+     command-exec service.
+  2. An *FD-less proxy mode* for the FS interpose path (SCM_RIGHTS cannot cross
+     SSH), wiring the already-defined ~FsRequest::Read/Write~ verbs end-to-end.
+  3. A ~PtySource::Remote~ for the passthrough recorder that streams ~PtyEvent~s
+     from the remote PTY instead of spawning a local one.
+
+  *Sequencing:* a Linux vertical slice first (M0–M4), then macOS parity (M5),
+  then Windows parity (M6), then resilience/security/perf hardening (M7) and the
+  cross-OS test matrix + docs (M8). All three OSes are in v1 scope.
+
+  *Testing note:* per repo policy, never run ~just test-all~ on the host. Use
+  ~just test-in-vm~ for the heavy suite and the loopback ~ssh localhost~ harness
+  for the remote-transport vertical slice.
+
+* Milestones
+
+** M0: Remote-session daemon skeleton
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Stand up the binary that the remote host will run, bundling the existing
+   AgentFS daemon as a FS service plus a command-exec service placeholder, with a
+   handshake capability that advertises remote/FD-less mode. No SSH yet — exercise
+   it over a local Unix socket.
+
+*** Deliverables
+    - [ ] New crate/binary ~ah-remote-session-daemon~ (or an ~agentfs-daemon --mode remote-session~ flag — choose during M0) that embeds ~AgentFsDaemon~ (~crates/agentfs-daemon~) for the FS service and reserves a second listener for the command-exec service.
+    - [ ] CLI surface: ~<socket-path>~, ~--workdir~, ~--lower-dir/--upper-dir~ (passthrough to AgentFS), ~--command-exec-socket <path>~, ~--log-file~, ~--idle-timeout~; prints a machine-readable "ready" line (socket paths) on stdout for the launcher to parse.
+    - [ ] Extend ~HandshakeData~ (~crates/agentfs-proto~) with a ~remote~ capability/feature flag; daemon advertises FD-less FS mode + command-exec availability; shim/client reject a mismatch with a clear error instead of attempting SCM_RIGHTS.
+    - [ ] Per-session scratch dir + socket creation at mode ~0600~; clean teardown (remove sockets/scratch, reap children) on signal and on idle timeout.
+    - [ ] Peer-credential check (~SO_PEERCRED~/~getpeereid~) on each accepted connection.
+
+*** Verification
+    - test_name: remote_session_daemon_starts_and_reports_ready
+      description: Daemon binds FS + command-exec sockets, prints the ready line with both paths, and removes them on shutdown
+      status: passed
+    - test_name: remote_handshake_advertises_remote_capability
+      description: A client handshake against the daemon receives the remote/FD-less capability flag; a non-remote shim handshake is rejected with a typed error
+      status: passed
+    - test_name: remote_daemon_peercred_rejects_other_uid
+      description: A connection from a different uid is refused
+      status: passed
+
+** M1: SSH transport — deploy, launch, and socket forwarding
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Make the M0 daemon reachable over SSH: deploy the binary, launch it remotely,
+   and forward its sockets to the local machine via OpenSSH ~StreamLocalForward~
+   over the existing ControlMaster, so a local client connects to a local socket.
+
+*** Deliverables
+    - [ ] OS/arch probe over ~ah-remote-exec~ (~uname -sm~ / Windows equivalents) to select the daemon artifact.
+    - [ ] Deploy step: ~RemoteExecutor::copy_to~ the matching ~ah-remote-session-daemon~ into a remote scratch dir; verify checksum after upload; skip re-upload when checksum matches.
+    - [ ] Launch step: start the daemon over ~ah-remote-exec~ (detached), capture its ready line, and obtain the remote FS + command-exec socket paths.
+    - [ ] Unix-socket forward helper: add ~StreamLocalForward~ (AF_UNIX ~ssh -L~) support layered on ~ah-remote-exec~/~ah-ssh-bridge~ (~SshSession::open_tunnel~), reusing the ControlMaster; expose local forwarded socket paths.
+    - [ ] A ~RemoteSession~ orchestrator type that ties connect → deploy → launch → forward → teardown into one lifecycle object with explicit ~close()~.
+    - [ ] Teardown: drop forwards, signal the remote daemon, drop the ControlMaster; idempotent and disconnect-safe.
+    - [ ] *(Layer 1)* Mock-driven unit tests of the ~StreamLocalForward~ helper via ~MockRemoteExecutor~/~MockSshBridge~: assert emitted ~ssh~ argv, forward lifecycle, and teardown with no real connection.
+    - [ ] *(Test prerequisite)* Reusable **local sshd fixture**: spawn a throwaway ~sshd~ on a dynamic port, generate an ephemeral keypair into a temp dir, write ~authorized_keys~, and yield a ~RemoteHost~ pointed at it. No such fixture exists today (existing real-SSH tests assume an external server gated by ~AH_SSH_TESTS=1~); this fixture is the foundation for all loopback tests and for Test A (M8).
+
+*** Verification
+    - test_name: remote_streamlocal_forward_argv_unit
+      description: (Layer 1) The forward helper emits the expected ssh StreamLocalForward argv and lifecycle calls against MockRemoteExecutor, with no real SSH
+      status: pending
+    - test_name: local_sshd_fixture_accepts_key_auth
+      description: The new local sshd fixture starts on a dynamic port and accepts a connection with the generated ephemeral key
+      status: pending
+    - test_name: remote_deploy_uploads_and_checksum_matches
+      description: Daemon binary uploads via SCP and the remote checksum equals the local; a second deploy with an unchanged binary skips re-upload
+      status: pending
+    - test_name: remote_streamlocal_forward_roundtrip
+      description: (Layer 2) Over real ssh localhost (fixture), a local client connects through the forwarded AF_UNIX socket to the remote daemon and completes a handshake
+      status: pending
+    - test_name: remote_session_lifecycle_teardown
+      description: RemoteSession.close() removes forwards, stops the remote daemon, and leaves no scratch dir or orphan process
+      status: pending
+
+** M2: FD-less filesystem forwarding (Linux)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Wire the handle-based ~FsRequest::Read/Write/Close/Open/...~ path end-to-end so
+   the interpose shim never needs SCM_RIGHTS, and add a shim "remote mode" that
+   emits these verbs. This is the largest protocol change.
+
+*** Deliverables
+    - [ ] Handle the ~FsRequest~ union in ~agentfs-daemon~'s ~handle_client_connection~ interpose loop (today only the ~FdOpen~ family is served there): ~Open/Create~ → ~FsHandleResponse~ (opaque handle id), ~Read~ → ~FsDataResponse~, ~Write~ → ~FsWrittenResponse~, ~Close~, plus ~GetAttr/Mkdir/Unlink/ReadDir~.
+    - [ ] Daemon-side handle table mapping handle ids → ~FsCore~ open files, with per-session lifetime and cleanup on disconnect.
+    - [ ] Shim remote mode (~AGENTFS_INTERPOSE_REMOTE=1~): on file open, request a handle id instead of an FD; route ~read/pread/write/pwrite/lseek/close~ to ~FsRequest~ verbs; keep metadata ops (~Stat/Lstat/Readlink/dir enumeration/xattrs~) on their existing FD-less round-trips.
+    - [ ] Enforce the "no silent fallback to real syscalls" invariant in remote mode (no local mount exists; unhandled ops return an explicit errno).
+    - [ ] Map all relevant POSIX errno values across the wire (ENOENT/EACCES/EIO/EBADF/...).
+
+*** Verification
+    - test_name: fsrequest_handlers_unit_against_fscore
+      description: (Layer 1) FsRequest::Open/Read/Write/Close/GetAttr/Mkdir/Unlink/ReadDir handlers exercised directly against an in-memory FsCore, no shim and no network
+      status: pending
+    - test_name: remote_fs_read_write_roundtrip_matches_local
+      description: (Layer 2, no SSH) With AGENTFS_INTERPOSE_REMOTE=1 against a local Unix socket, open/write/seek/read/close yields byte-identical results to a local FD-passing AgentFS interpose session (agentfs-e2e-tests)
+      status: pending
+    - test_name: remote_fs_metadata_and_readdir_parity
+      description: stat/lstat/readlink and directory enumeration over remote mode match local AgentFS results
+      status: pending
+    - test_name: remote_fs_no_scm_rights_used
+      description: In remote mode the shim never sends/receives an FD over SCM_RIGHTS; handle ids are used throughout
+      status: pending
+    - test_name: remote_fs_errno_propagation
+      description: Opening a missing path / writing a read-only handle returns the correct errno to the local caller
+      status: pending
+
+** M3: Remote command execution + PtySource::Remote (Linux)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Forward intercepted commands to the remote daemon, which spawns them under a
+   PTY (reusing the ah-recorder backend) and streams events back; the local
+   recorder consumes the stream through a new PtySource. Remote children share the
+   agent's AgentFS via the daemon loopback socket.
+
+*** Deliverables
+    - [ ] Command-exec service in the remote daemon: ~Spawn{argv,env,cwd,size}~ → handle, using ~ah-recorder~'s ~PtyRecorder~/~portable-pty~ backend; ~Input~, ~Resize~, ~Signal/Kill~; stream ~PtyEvent::{Data,Resize,Exit}~ frames (reuse ~TaskManagerMessage~ framing).
+    - [ ] Remote children are launched with both shims injected against the daemon's *loopback* FS socket so their file I/O shares the agent's ~FsCore~ (consistency, §4.6 of the spec) without crossing the network.
+    - [ ] ~PtySource::Remote~ + ~run_remote_pty~ in ~ah-recorder~ (~passthrough_recorder.rs~): map the network ~PtyEvent~ stream into the existing event loop that ~run_external_pty~ already drives; wire ~inject_rx~/~resize_rx~ to remote ~Input~/~Resize~.
+    - [ ] Route the command-trace passthrough rewrite into remote mode when a remote session is active (no change to interception itself; recorder selects ~PtySource::Remote~).
+    - [ ] Propagate the child's true exit code through ~RecordingResult~/~SessionEvent~ as today.
+
+*** Verification
+    - test_name: pty_source_remote_loop_unit
+      description: (Layer 1) run_remote_pty driven by an in-memory mock command-exec channel emits correct .ahr records + session-socket bytes and forwards inject_rx/resize_rx, with no daemon and no SSH
+      status: pending
+    - test_name: remote_command_pty_stream_parity
+      description: (Layer 2) Running a fixed interactive command remotely produces an .ahr byte stream and session-socket output matching a local passthrough run (modulo timing)
+      status: pending
+    - test_name: remote_command_stdin_and_resize_forwarded
+      description: Follower keystrokes and resize events reach the remote PTY and affect the child
+      status: pending
+    - test_name: remote_command_exit_code_propagated
+      description: A remote command exiting non-zero reports the correct status locally
+      status: pending
+    - test_name: remote_child_shares_agent_fs_view
+      description: A file written by the agent (forwarded FS) is visible to a remotely-executed command, and vice versa, within one session
+      status: pending
+
+** M4: ah task --remote integration (Linux vertical slice)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Expose the feature on the CLI and run a complete agent session against a Linux
+   remote end-to-end.
+
+*** Deliverables
+    - [ ] Add ~--remote user@host[:port]~, ~--remote-key/--remote-password/--remote-agent~, ~--remote-os~, ~--remote-workdir~ to ~ah task~; map to ~ah-remote-exec~ ~RemoteHost~/~AuthMethod~ and the ~RemoteSession~ orchestrator.
+    - [ ] Wire branch creation, recording, and the session socket through the remote session so downstream UX (dashboard TUI, ~ah show-sandbox-execution~, ACP followers) is unchanged.
+    - [ ] Config-schema keys for default remote targets/auth (mirroring the flags) for non-interactive use.
+    - [ ] Docs: CLI reference entry + a "remote sessions" how-to.
+
+*** Verification
+    - test_name: ah_task_remote_end_to_end_linux
+      description: ah task --remote against a Linux ssh localhost runs a scripted agent that edits files and runs commands; the recording and final state are correct
+      status: pending
+    - test_name: ah_task_remote_auth_methods
+      description: Key-file, agent, and password auth each establish a working remote session (mock + loopback)
+      status: pending
+    - test_name: ah_task_without_remote_unchanged
+      description: Omitting --remote leaves local task behavior byte-identical to before
+      status: pending
+
+** M5: macOS remote-target parity
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Support a macOS host as the SSH server.
+
+*** Deliverables
+    - [ ] ~DYLD_INSERT_LIBRARIES~ injection for both shims on the remote; document SIP limitations for system-protected binaries and the supported agent surface.
+    - [ ] zsh default shell wrapping (already in ~ah-remote-exec::wrap_command_for_os~); verify env/login semantics.
+    - [ ] macOS daemon artifact build + deploy; AF_UNIX forwarding works as on Linux.
+    - [ ] PTY via ~portable-pty~ openpty on the remote; verify resize/stdin.
+
+*** Verification
+    - test_name: ah_task_remote_end_to_end_macos
+      description: A remote session against a macOS host runs files + commands correctly with matching recording
+      status: pending
+    - test_name: remote_macos_dyld_injection_active
+      description: Both shims are confirmed loaded in remote child processes on macOS
+      status: pending
+
+** M6: Windows remote-target parity
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Support a Windows host as the SSH server — the divergent platform (named pipe
+   vs AF_UNIX, ConPTY/piped PTY, PowerShell).
+
+*** Deliverables
+    - [ ] Detours DLL injection for both shims on the remote (reuse ~ah-sandbox-interpose-shim~ injection machinery); named-pipe transport via ~ah_ipc::to_pipe_name~.
+    - [ ] Forwarding bridge: expose the remote named pipe over an endpoint OpenSSH-for-Windows can forward (AF_UNIX where available, else a loopback-TCP ↔ named-pipe bridge).
+    - [ ] PTY: ConPTY where it works, else the existing piped-stdio fallback (~spawn_piped_backend~); document the known piped-backend limits (no resize, no stdin) and surface them to the user.
+    - [ ] PowerShell command wrapping + quoting (already in ~ah-remote-exec~); verify exit-code propagation.
+
+*** Verification
+    - test_name: ah_task_remote_end_to_end_windows
+      description: A remote session against a Windows host runs files + commands; recording and exit codes are correct (within documented piped-backend limits)
+      status: pending
+    - test_name: remote_windows_namedpipe_forward_roundtrip
+      description: The remote named pipe is reachable from the local client through the forwarding bridge and completes a handshake
+      status: pending
+
+** M7: Resilience, security, and performance hardening
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Bounded auto-reconnect on transient SSH drop (reuse ~ah-remote-exec~ retry/backoff); clean terminal failure with truthful status when unrecoverable.
+    - [ ] Orphan/scratch reaper on the remote; checksum-pinned binary provenance recorded in the local session.
+    - [ ] Windows named-pipe ACL + POSIX socket-mode hardening review; peer-cred enforcement audit.
+    - [ ] Performance: benchmark remote vs local AgentFS for a small-file build; confirm remote-local command I/O does not cross the network; add metadata-prefetch/write-coalescing if the budget requires it.
+
+*** Verification
+    - test_name: remote_session_survives_transient_disconnect
+      description: A brief SSH interruption is recovered without aborting the session; an unrecoverable drop ends with a truthful error
+      status: pending
+    - test_name: remote_session_no_orphans_after_kill
+      description: Killing the local task leaves no remote daemon, child, socket, or scratch dir
+      status: pending
+    - test_name: remote_fs_perf_budget
+      description: A representative build under remote mode stays within the documented latency budget; command-side I/O is shown to stay remote-local
+      status: pending
+
+** M8: Integration-test matrices (real agents + cross-OS VMs) and documentation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Consolidate the two top-layer integration matrices the feature requires, on top
+   of the Layer-1/Layer-2 tests landed alongside the code in M1–M7. Follows
+   ~docs/contributors/Designing-Automated-Tests.md~: mock *only* the LLM (LLM API
+   Proxy / ~mock-agent~); the SSH server, daemon, shims, and agents run for real.
+   The local-mode session is the parity oracle for every remote cell.
+
+   Rationale: command file I/O runs *remote-local* (no network), while the
+   *agent's own* file I/O crosses the SSH link — so the matrices are driven by
+   **real agents replaying scenario files**, the only thing that exercises the
+   agent-side I/O path.
+
+*** Deliverables
+    - [ ] *(Test A — all agents over local SSH)* Add an execution-location dimension ~RemoteMode { Local, SshLocalhost }~ to the agent matrix in ~tests/e2e-tests/acp-client-runs-scenario/~ (small enum + ~#[case]~/rstest cell, per the doc's "Extending a Matrix Test"). One canonical scenario per agent (claude, codex, opencode, goose, gemini, aider, cline, continue, …) that **edits files *and* launches commands**, replayed against the local sshd fixture (M1) with the LLM mocked via the LLM API Proxy. Assert: final FS state + ~.ahr~ recording equal the ~Local~ cell; the agent connected to the remote daemon; command-launched file effects landed remote-side. ~#[ignore]~ only genuinely-impossible cells, never failing ones.
+    - [ ] *(Test B — remote ops against each guest OS)* New VM-backed suite ~tests/e2e-tests/remote-ssh-vm-e2e/~ (sibling to ~fleet-vm-e2e/~) using ~crates/ah-harness-vm~ — ~VMInstance~ (Ubuntu), ~darwin::DarwinVMInstance~ (macOS), ~windows::WindowsVMInstance~ (Windows), whose images already provision sshd + keys/credentials. With each guest OS as the SSH **server**, run one canonical remote session (deploy daemon → forward → scenario with edits + commands) and assert recording/FS parity. Gated like other VM suites (CI/nightly, env-var/label; ~just test-in-vm~-style infra, never the host full-suite).
+    - [ ] Aggregate the host-runnable Layer-1 unit suite (transport forward helper, ~FsRequest~ handlers, ~PtySource::Remote~ loop, proto round-trips) behind a discoverable tag so it runs in standard ~just test-rust~ without SSH or VMs.
+    - [ ] Finalize ~SSH-Remote-Sessions.md~ (mark sections Stable), CLI docs for ~ah task --remote~, and a troubleshooting guide (auth, OS probe, PTY limits, latency expectations).
+
+*** Verification
+    - test_name: remote_agent_matrix_all_agents_ssh_localhost
+      description: (Test A / Layer 3) Every supported agent replays the canonical scenario against the local sshd and produces FS + .ahr output equal to its local-mode cell
+      status: pending
+    - test_name: remote_agent_matrix_command_io_is_remote_local
+      description: (Test A) For a scenario whose command writes a file, the write is served by the daemon's loopback socket (remote-local), not forwarded across the network
+      status: pending
+    - test_name: remote_session_vm_matrix_linux_macos_windows
+      description: (Test B / Layer 4) The VM matrix runs a remote session against Ubuntu, macOS, and Windows guests as SSH servers and passes the parity assertions
+      status: pending
+    - test_name: remote_session_layer1_unit_suite_host_only
+      description: The aggregated Layer-1 unit suite passes under just test-rust on the host with no real SSH and no VM
+      status: pending
+
+* Appendix A: RemoteMode matrix-cell sketch (illustrative)
+
+  Illustrative only — the exact harness wiring is confirmed against
+  ~tests/e2e-tests/acp-client-runs-scenario/~ when M8 lands. The point is the
+  *shape*: one new enum dimension threaded through the existing agent matrix, the
+  remote cell gated on the local sshd fixture (M1), and the ~Local~ cell as the
+  parity oracle.
+
+  #+BEGIN_SRC rust
+  // tests/e2e-tests/acp-client-runs-scenario/src/remote_mode.rs (new)
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub enum RemoteMode {
+      /// Agent + AgentFS run locally (today's behavior) — the parity oracle.
+      Local,
+      /// Agent runs locally; FS + commands forwarded to a daemon reached over
+      /// `ssh localhost` (the local sshd fixture from M1).
+      SshLocalhost,
+  }
+
+  impl RemoteMode {
+      /// Extra `ah task` args for this cell.
+      pub fn task_args(&self, fixture: &LocalSshd) -> Vec<String> {
+          match self {
+              RemoteMode::Local => vec![],
+              RemoteMode::SshLocalhost => vec![
+                  "--remote".into(), fixture.user_at_hostport(),
+                  "--remote-key".into(), fixture.key_path().display().to_string(),
+              ],
+          }
+      }
+  }
+
+  // matrix_remote_sessions.rs (new)
+  #[rstest]
+  fn remote_session_matrix(
+      #[values(AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode,
+               AgentType::Goose /* …gemini, aider, cline, continue */)]
+      agent: AgentType,
+      #[values(RemoteMode::Local, RemoteMode::SshLocalhost)]
+      mode: RemoteMode,
+  ) {
+      // Genuinely-impossible cells are ignored, never silently passed.
+      if mode == RemoteMode::SshLocalhost && !agent.supports_remote() {
+          return;
+      }
+      let fixture = LocalSshd::start();                    // M1 prerequisite fixture
+      let scenario = "edits_files_and_runs_commands.yaml"; // edits AND commands
+      let out = run_agent_scenario(agent, scenario, mode.task_args(&fixture));
+
+      // Local cell is the oracle; the remote cell must match it.
+      assert_recording_parity(&out.ahr, &oracle_ahr(agent, scenario));
+      assert_fs_state_eq(&out.workspace, &oracle_fs(agent, scenario));
+      if mode == RemoteMode::SshLocalhost {
+          assert!(out.agent_connected_to_remote_daemon);
+          assert!(out.command_writes_served_remote_local); // not over the network
+      }
+  }
+  #+END_SRC

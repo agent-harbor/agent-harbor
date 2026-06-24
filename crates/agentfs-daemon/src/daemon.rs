@@ -2622,8 +2622,40 @@ fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io:
 /// listener — everything else (handshake, process registration, request dispatch,
 /// cleanup) is handled here.
 #[cfg(any(unix, windows))]
-pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<AgentFsDaemon>>) {
+pub fn handle_client_connection(stream: ConnectionStream, daemon: Arc<Mutex<AgentFsDaemon>>) {
+    handle_client_connection_with_options(stream, daemon, ConnectionOptions::default());
+}
+
+/// Per-connection negotiation options for [`handle_client_connection_with_options`].
+///
+/// The default (`remote_mode = false`) preserves the historic local interpose
+/// behaviour: the daemon accepts any well-formed handshake and replies with the
+/// bare `OK\n` acknowledgement.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionOptions {
+    /// When set, the daemon negotiates the FD-less *remote* protocol
+    /// (`specs/Public/SSH-Remote-Sessions.md` §5.1): it requires the client
+    /// handshake to advertise the [`crate::handshake::REMOTE_FEATURE`]
+    /// capability, advertises FD-less + command-exec capabilities back in the
+    /// acknowledgement line, and rejects a non-remote shim with a typed error.
+    pub remote_mode: bool,
+}
+
+/// Handle a complete client connection with explicit [`ConnectionOptions`].
+///
+/// This is identical to [`handle_client_connection`] except that the caller can
+/// opt into remote-mode handshake negotiation. The remote-session daemon uses
+/// this entry point; the standalone local daemon uses the defaulted wrapper.
+#[cfg(any(unix, windows))]
+pub fn handle_client_connection_with_options(
+    mut stream: ConnectionStream,
+    daemon: Arc<Mutex<AgentFsDaemon>>,
+    options: ConnectionOptions,
+) {
     use crate::HandshakeMessage;
+    use crate::handshake::{
+        REMOTE_HANDSHAKE_REJECTION, handshake_advertises_remote, remote_handshake_ack,
+    };
 
     // --- Handshake phase ---
     let mut len_buf = [0u8; 4];
@@ -2648,12 +2680,39 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
 
     info!(
         component = COMPONENT,
-        "handle_client_connection: pid={}, session_id={}", client_pid, session_id
+        "handle_client_connection: pid={}, session_id={}, remote_mode={}",
+        client_pid,
+        session_id,
+        options.remote_mode
     );
 
-    // Send handshake acknowledgment
-    if stream.write_all(b"OK\n").is_err() || stream.flush().is_err() {
-        return;
+    // --- Capability negotiation ---
+    //
+    // In remote mode the daemon serves files without passing OS file
+    // descriptors (SCM_RIGHTS cannot survive an SSH stream-forward), so it
+    // refuses any client that did not advertise the `remote` capability rather
+    // than attempting an FD-passing exchange that would deadlock the shim.
+    if options.remote_mode {
+        if !handshake_advertises_remote(&handshake) {
+            warn!(
+                component = COMPONENT,
+                client_pid,
+                "rejecting non-remote handshake: client did not advertise the `remote` capability"
+            );
+            // Best-effort typed rejection so the shim surfaces a clear error.
+            let _ = stream.write_all(REMOTE_HANDSHAKE_REJECTION.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+        // Advertise FD-less mode + command-exec availability back to the client.
+        if stream.write_all(remote_handshake_ack().as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+    } else {
+        // Send the historic handshake acknowledgment.
+        if stream.write_all(b"OK\n").is_err() || stream.flush().is_err() {
+            return;
+        }
     }
 
     // --- Registration phase ---

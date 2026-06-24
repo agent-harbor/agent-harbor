@@ -145,6 +145,8 @@ members = [
   "crates/ah-recorder",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
+  # SSH Remote Sessions — remote-session daemon (SSH-Remote-Sessions.md, M0)
+  "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
   # REST API and TUI
@@ -375,6 +377,7 @@ ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
+ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
@@ -523,6 +526,7 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 serial_test = { version = "3.2", features = ["file_locks"] }
 sha2 = "0.10"
+signal-hook = "0.3"
 slint = { version = "1.13.1", default-features = false }
 slint-build = "1.13.1"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }

@@ -1,0 +1,141 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent Harbor remote-session daemon executable.
+//!
+//! Binds the FS and command-exec listeners, prints a machine-readable "ready"
+//! line on stdout (so a launcher can parse both socket paths), and serves until
+//! `SIGTERM`/`SIGINT` or the idle timeout. See
+//! `specs/Public/SSH-Remote-Sessions.md` and `lib.rs` for the design.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ah_logging::{CliLogLevel, CliLoggingArgs};
+use ah_remote_session_daemon::{RemoteSessionConfig, RemoteSessionDaemon, print_ready_line};
+use clap::Parser;
+use tracing::{error, info};
+
+const COMPONENT: &str = "ah-remote-session-daemon";
+
+#[derive(Parser)]
+#[command(name = "ah-remote-session-daemon")]
+#[command(
+    about = "Agent Harbor remote-session daemon: AgentFS FS service + command-exec service for SSH remote sessions"
+)]
+#[command(version, author, long_about = None)]
+struct Cli {
+    /// Path of the AgentFS (filesystem) Unix socket to bind.
+    socket_path: String,
+
+    /// Path of the command-exec Unix socket to bind. Defaults to
+    /// `command-exec.sock` next to the FS socket.
+    #[arg(long)]
+    command_exec_socket: Option<String>,
+
+    /// Working directory for the embedded AgentFS overlay.
+    #[arg(long)]
+    workdir: Option<String>,
+
+    /// Lower directory for the embedded AgentFS overlay.
+    #[arg(long)]
+    lower_dir: Option<String>,
+
+    /// Upper directory for the embedded AgentFS overlay.
+    #[arg(long)]
+    upper_dir: Option<String>,
+
+    /// Idle timeout in seconds. After this many seconds with no live FS
+    /// connection the daemon tears down. Omit or set to 0 to disable.
+    #[arg(long)]
+    idle_timeout: Option<u64>,
+
+    #[command(flatten)]
+    logging: CliLoggingArgs,
+}
+
+fn main() {
+    let cli = Cli::parse();
+
+    if let Err(e) = cli.logging.init_with_default_level(COMPONENT, false, CliLogLevel::Info) {
+        let _ = writeln!(std::io::stderr(), "Failed to initialize logging: {}", e);
+        std::process::exit(1);
+    }
+
+    // Note: `--log-file` (and `--log-dir`/`--log-level`/`--log-format`) are
+    // provided by the flattened `CliLoggingArgs` and wired by
+    // `init_with_default_level` above, satisfying the M0 CLI surface.
+
+    let idle_timeout = match cli.idle_timeout {
+        Some(0) | None => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+    };
+
+    let config = RemoteSessionConfig {
+        fs_socket: PathBuf::from(&cli.socket_path),
+        command_exec_socket: cli.command_exec_socket.as_ref().map(PathBuf::from),
+        lower_dir: cli.lower_dir.as_ref().map(PathBuf::from),
+        upper_dir: cli.upper_dir.as_ref().map(PathBuf::from),
+        workdir: cli.workdir.as_ref().map(PathBuf::from),
+        idle_timeout,
+    };
+
+    let daemon = match RemoteSessionDaemon::bind(config) {
+        Ok(d) => d,
+        Err(e) => {
+            error!(component = COMPONENT, error = %e, "failed to bind remote-session daemon");
+            let _ = writeln!(std::io::stderr(), "{}: {:#}", COMPONENT, e);
+            std::process::exit(1);
+        }
+    };
+
+    // Install signal handlers for graceful teardown *before* announcing
+    // readiness. A launcher that parses the ready line may send SIGTERM the
+    // instant it reads it; if the handler were installed after the ready line,
+    // an early SIGTERM would hit the default disposition and kill the daemon
+    // without running teardown (leaking the sockets and scratch dir).
+    #[cfg(unix)]
+    {
+        let handle = daemon.shutdown_handle();
+        let mut signals = match signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+        ]) {
+            Ok(s) => s,
+            Err(e) => {
+                error!(component = COMPONENT, error = %e, "failed to install signal handlers");
+                std::process::exit(1);
+            }
+        };
+        std::thread::Builder::new()
+            .name("rsd-signals".into())
+            .spawn(move || {
+                // Wait for the first SIGTERM/SIGINT, then request shutdown. A
+                // single delivery is enough to start teardown.
+                if let Some(signal) = signals.forever().next() {
+                    info!(component = COMPONENT, signal, "received termination signal");
+                    handle.request_shutdown();
+                }
+            })
+            .expect("failed to spawn signal thread");
+    }
+
+    // Print the machine-readable ready line to stdout for the launcher.
+    let ready = daemon.ready_line();
+    if let Err(e) = print_ready_line(std::io::stdout(), &ready) {
+        error!(component = COMPONENT, error = %e, "failed to print ready line");
+        std::process::exit(1);
+    }
+    info!(component = COMPONENT, ready = %ready, "remote-session daemon ready");
+
+    if let Err(e) = daemon.run() {
+        error!(component = COMPONENT, error = %e, "remote-session daemon exited with error");
+        std::process::exit(1);
+    }
+
+    info!(
+        component = COMPONENT,
+        "remote-session daemon shut down cleanly"
+    );
+}

@@ -1,0 +1,35 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-remote-session-daemon"
+description = "Agent Harbor remote-session daemon: bundles the AgentFS FS service and a command-exec service for SSH remote sessions (SSH-Remote-Sessions.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "ah-remote-session-daemon"
+path = "src/bin/ah-remote-session-daemon.rs"
+
+[dependencies]
+agentfs-core = { workspace = true }
+agentfs-daemon = { workspace = true }
+ah-logging = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+signal-hook = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+agentfs-client = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["socket"] }

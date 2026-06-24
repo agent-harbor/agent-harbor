@@ -1,0 +1,586 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent Harbor remote-session daemon.
+//!
+//! This crate provides the binary that the *remote* host runs during an
+//! `ah task --remote` session (see `specs/Public/SSH-Remote-Sessions.md`). It
+//! bundles two services behind one process lifecycle:
+//!
+//! * the **FS service** — an embedded [`agentfs_daemon::AgentFsDaemon`] that
+//!   serves the FD-less *remote* interpose protocol; and
+//! * the **command-exec service** — a second listener reserved for the remote
+//!   PTY command-execution service (a placeholder accept loop in milestone M0;
+//!   it binds a real socket and is reachable, but only logs accepted
+//!   connections until M3 wires the PTY service onto it).
+//!
+//! Both listeners live in a per-session scratch directory created mode `0700`,
+//! and each socket is created mode `0600`. The daemon prints a single
+//! machine-readable "ready" line on stdout once both listeners are bound, so a
+//! launcher can parse the two socket paths. On `SIGTERM`/`SIGINT`, or when the
+//! idle timeout elapses with no live connection, the daemon tears down: it
+//! removes the sockets and the scratch directory and reaps spawned children.
+//!
+//! Every accepted FS connection is subjected to a peer-credential check
+//! ([`peer_uid_allowed`]): a connection whose peer uid differs from the
+//! daemon's effective uid (and is not `root`) is refused before the handshake.
+//!
+//! Milestone scope: this is the **M0** skeleton. SSH transport (M1), end-to-end
+//! FD-less FS forwarding (M2) and the real command-exec PTY service (M3) are
+//! built on top of this lifecycle in later milestones.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use anyhow::{Context, Result, anyhow};
+use tracing::{error, info, warn};
+
+const COMPONENT: &str = "ah-remote-session-daemon";
+
+/// Prefix of the machine-readable ready line emitted on stdout once both
+/// listeners are bound. A launcher matches on this exact prefix.
+pub const READY_LINE_PREFIX: &str = "ah-remote-session-daemon ready";
+
+/// Configuration for a [`RemoteSessionDaemon`].
+#[derive(Clone, Debug)]
+pub struct RemoteSessionConfig {
+    /// Path of the AgentFS (filesystem) Unix socket the daemon binds.
+    pub fs_socket: PathBuf,
+    /// Path of the command-exec Unix socket the daemon binds. When `None`, a
+    /// path is derived next to `fs_socket` inside the scratch directory.
+    pub command_exec_socket: Option<PathBuf>,
+    /// Optional lower directory for the embedded AgentFS overlay.
+    pub lower_dir: Option<PathBuf>,
+    /// Optional upper directory for the embedded AgentFS overlay.
+    pub upper_dir: Option<PathBuf>,
+    /// Optional working directory for the embedded AgentFS overlay.
+    pub workdir: Option<PathBuf>,
+    /// Idle timeout: after this much time with no live FS connection the daemon
+    /// tears down. `None` disables the idle timeout.
+    pub idle_timeout: Option<Duration>,
+}
+
+/// Build the machine-readable ready line for the two bound socket paths.
+///
+/// The format is intentionally simple and stable so a launcher can parse it
+/// with a split: `"<prefix> fs=<path> command-exec=<path>"`.
+pub fn format_ready_line(fs_socket: &Path, command_exec_socket: &Path) -> String {
+    format!(
+        "{} fs={} command-exec={}",
+        READY_LINE_PREFIX,
+        fs_socket.display(),
+        command_exec_socket.display()
+    )
+}
+
+/// Peer-credential authorization predicate.
+///
+/// Returns `true` when a connection whose peer uid is `peer_uid` may be served
+/// by a daemon running as `daemon_uid`. The contract mirrors the precedent in
+/// `ah-fs-snapshots-daemon`:
+///
+/// * a peer matching the daemon's own euid is always allowed;
+/// * a peer authenticated as `root` (uid 0) is allowed — root could already
+///   reach anything the daemon can;
+/// * any other uid is refused;
+/// * if the peer uid could not be determined (`None`), the connection is
+///   refused, because an unverifiable peer must not be trusted on a socket that
+///   is meant to be private to the session user.
+pub fn peer_uid_allowed(peer_uid: Option<u32>, daemon_uid: u32) -> bool {
+    match peer_uid {
+        Some(uid) if uid == daemon_uid => true,
+        Some(0) => true,
+        Some(_) => false,
+        None => false,
+    }
+}
+
+/// Effective uid of the current process.
+#[cfg(unix)]
+pub fn current_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+pub fn current_uid() -> u32 {
+    0
+}
+
+/// Read the peer uid of a connected Unix socket via `SO_PEERCRED` (Linux) /
+/// `getpeereid` (other unices). Returns `None` if the credentials could not be
+/// read, which [`peer_uid_allowed`] treats as "refuse".
+#[cfg(target_os = "linux")]
+fn read_peer_uid(stream: &UnixStream) -> Option<u32> {
+    use nix::sys::socket::{getsockopt, sockopt};
+    match getsockopt(stream, sockopt::PeerCredentials) {
+        Ok(cred) => Some(cred.uid()),
+        Err(err) => {
+            warn!(
+                component = COMPONENT,
+                error = %err,
+                "failed to read peer credentials via SO_PEERCRED; refusing connection"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut peer_uid: libc::uid_t = 0;
+    let mut peer_gid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+    if rc == 0 {
+        Some(peer_uid as u32)
+    } else {
+        warn!(
+            component = COMPONENT,
+            "failed to read peer credentials via getpeereid; refusing connection"
+        );
+        None
+    }
+}
+
+/// Shared shutdown + liveness state for the running daemon.
+struct Shared {
+    /// Set when teardown has been requested (signal or idle timeout).
+    shutdown: AtomicBool,
+    /// Number of FS connections currently being served.
+    active_connections: AtomicU64,
+    /// Monotonic timestamp (ms since process start) of the last connection
+    /// activity, used by the idle-timeout watcher.
+    last_activity_ms: AtomicU64,
+    start: Instant,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            shutdown: AtomicBool::new(false),
+            active_connections: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            start: Instant::now(),
+        }
+    }
+
+    fn mark_activity(&self) {
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(elapsed, Ordering::SeqCst);
+    }
+
+    fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+}
+
+/// A bound, runnable remote-session daemon.
+///
+/// Construct with [`RemoteSessionDaemon::bind`] (which binds both listeners and
+/// returns the resolved socket paths), then call [`RemoteSessionDaemon::run`]
+/// to serve until shutdown.
+pub struct RemoteSessionDaemon {
+    #[cfg(unix)]
+    fs_listener: UnixListener,
+    #[cfg(unix)]
+    command_exec_listener: UnixListener,
+    fs_socket: PathBuf,
+    command_exec_socket: PathBuf,
+    /// Scratch directory removed on teardown when the daemon created it.
+    owned_scratch_dir: Option<PathBuf>,
+    daemon: Arc<std::sync::Mutex<agentfs_daemon::AgentFsDaemon>>,
+    shared: Arc<Shared>,
+    idle_timeout: Option<Duration>,
+}
+
+impl RemoteSessionDaemon {
+    /// Bind both listeners and create the embedded AgentFS daemon.
+    ///
+    /// The parent directory of each socket is created if needed. On unix the
+    /// scratch directory is created mode `0700` and each socket mode `0600`.
+    #[cfg(unix)]
+    pub fn bind(config: RemoteSessionConfig) -> Result<Self> {
+        let fs_socket = config.fs_socket.clone();
+        let command_exec_socket = match config.command_exec_socket.clone() {
+            Some(p) => p,
+            None => derive_command_exec_socket(&fs_socket),
+        };
+
+        // Determine the scratch dir we own (the common parent of both sockets,
+        // when they share one). We create it mode 0700 if it doesn't exist.
+        let owned_scratch_dir = ensure_socket_parent(&fs_socket)?;
+        ensure_socket_parent(&command_exec_socket)?;
+
+        // Remove stale sockets before binding.
+        let _ = std::fs::remove_file(&fs_socket);
+        let _ = std::fs::remove_file(&command_exec_socket);
+
+        let fs_listener = UnixListener::bind(&fs_socket)
+            .with_context(|| format!("failed to bind FS socket {}", fs_socket.display()))?;
+        set_socket_mode_0600(&fs_socket)?;
+
+        let command_exec_listener =
+            UnixListener::bind(&command_exec_socket).with_context(|| {
+                format!(
+                    "failed to bind command-exec socket {}",
+                    command_exec_socket.display()
+                )
+            })?;
+        set_socket_mode_0600(&command_exec_socket)?;
+
+        let daemon = agentfs_daemon::AgentFsDaemon::new_with_overlay(
+            config.lower_dir.clone(),
+            config.upper_dir.clone(),
+            config.workdir.clone(),
+        )
+        .map_err(|e| anyhow!("failed to create embedded AgentFS daemon: {:?}", e))?;
+
+        Ok(Self {
+            fs_listener,
+            command_exec_listener,
+            fs_socket,
+            command_exec_socket,
+            owned_scratch_dir,
+            daemon: Arc::new(std::sync::Mutex::new(daemon)),
+            shared: Arc::new(Shared::new()),
+            idle_timeout: config.idle_timeout,
+        })
+    }
+
+    /// Resolved FS socket path.
+    pub fn fs_socket(&self) -> &Path {
+        &self.fs_socket
+    }
+
+    /// Resolved command-exec socket path.
+    pub fn command_exec_socket(&self) -> &Path {
+        &self.command_exec_socket
+    }
+
+    /// The machine-readable ready line for this daemon's bound sockets.
+    pub fn ready_line(&self) -> String {
+        format_ready_line(&self.fs_socket, &self.command_exec_socket)
+    }
+
+    /// Request shutdown (e.g. from a signal handler running on another thread).
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Serve both listeners until shutdown is requested.
+    ///
+    /// This spawns one accept thread per listener and an optional idle-timeout
+    /// watcher, then blocks until [`Shared::is_shutting_down`] becomes true,
+    /// after which it performs teardown (removing sockets and the owned scratch
+    /// directory).
+    #[cfg(unix)]
+    pub fn run(self) -> Result<()> {
+        use std::thread;
+
+        let RemoteSessionDaemon {
+            fs_listener,
+            command_exec_listener,
+            fs_socket,
+            command_exec_socket,
+            owned_scratch_dir,
+            daemon,
+            shared,
+            idle_timeout,
+        } = self;
+
+        let daemon_uid = current_uid();
+
+        // Make the listeners non-blocking so the accept loops can poll the
+        // shutdown flag rather than blocking forever.
+        fs_listener
+            .set_nonblocking(true)
+            .context("failed to set FS listener non-blocking")?;
+        command_exec_listener
+            .set_nonblocking(true)
+            .context("failed to set command-exec listener non-blocking")?;
+
+        // FS accept loop.
+        let fs_thread = {
+            let shared = Arc::clone(&shared);
+            let daemon = Arc::clone(&daemon);
+            thread::Builder::new()
+                .name("rsd-fs-accept".into())
+                .spawn(move || fs_accept_loop(fs_listener, daemon, shared, daemon_uid))
+                .context("failed to spawn FS accept thread")?
+        };
+
+        // Command-exec placeholder accept loop (M0): binds and logs.
+        let cmd_thread = {
+            let shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("rsd-cmd-accept".into())
+                .spawn(move || command_exec_accept_loop(command_exec_listener, shared))
+                .context("failed to spawn command-exec accept thread")?
+        };
+
+        // Idle-timeout watcher.
+        let idle_thread = idle_timeout.map(|timeout| {
+            let shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("rsd-idle".into())
+                .spawn(move || idle_watch_loop(shared, timeout))
+                .expect("failed to spawn idle watch thread")
+        });
+
+        // Block until shutdown is requested.
+        while !shared.is_shutting_down() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        info!(component = COMPONENT, "shutdown requested; tearing down");
+
+        // Join accept threads (they observe the shutdown flag and exit).
+        let _ = fs_thread.join();
+        let _ = cmd_thread.join();
+        if let Some(t) = idle_thread {
+            let _ = t.join();
+        }
+
+        teardown(
+            &fs_socket,
+            &command_exec_socket,
+            owned_scratch_dir.as_deref(),
+        );
+        Ok(())
+    }
+}
+
+/// A cloneable handle that can request shutdown of a running daemon from a
+/// signal handler or another thread.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    shared: Arc<Shared>,
+}
+
+impl ShutdownHandle {
+    /// Request shutdown. The running daemon notices on its next poll (the
+    /// accept loops and the main wait loop poll the flag on a short interval)
+    /// and tears down.
+    pub fn request_shutdown(&self) {
+        self.shared.request_shutdown();
+    }
+}
+
+#[cfg(unix)]
+fn fs_accept_loop(
+    listener: UnixListener,
+    daemon: Arc<std::sync::Mutex<agentfs_daemon::AgentFsDaemon>>,
+    shared: Arc<Shared>,
+    daemon_uid: u32,
+) {
+    use std::thread;
+
+    for stream in incoming_until_shutdown(&listener, &shared) {
+        let peer_uid = read_peer_uid(&stream);
+        if !peer_uid_allowed(peer_uid, daemon_uid) {
+            warn!(
+                component = COMPONENT,
+                ?peer_uid,
+                daemon_uid,
+                "refusing FS connection from disallowed peer uid"
+            );
+            // Drop the stream — refuses the connection.
+            drop(stream);
+            continue;
+        }
+
+        shared.mark_activity();
+        shared.active_connections.fetch_add(1, Ordering::SeqCst);
+
+        let daemon = Arc::clone(&daemon);
+        let shared = Arc::clone(&shared);
+        let _ = thread::Builder::new().name("rsd-fs-conn".into()).spawn(move || {
+            agentfs_daemon::handle_client_connection_with_options(
+                stream,
+                daemon,
+                agentfs_daemon::ConnectionOptions { remote_mode: true },
+            );
+            shared.active_connections.fetch_sub(1, Ordering::SeqCst);
+            shared.mark_activity();
+        });
+    }
+}
+
+#[cfg(unix)]
+fn command_exec_accept_loop(listener: UnixListener, shared: Arc<Shared>) {
+    // M0 placeholder: the socket is bound and reachable; we accept connections
+    // and log them. The real PTY command-exec service is wired onto this
+    // listener in milestone M3.
+    for stream in incoming_until_shutdown(&listener, &shared) {
+        info!(
+            component = COMPONENT,
+            "command-exec service accepted a connection (M0 placeholder; no PTY service yet)"
+        );
+        drop(stream);
+    }
+}
+
+/// Iterate accepted connections on a non-blocking listener until shutdown is
+/// requested, sleeping briefly when no connection is pending.
+#[cfg(unix)]
+fn incoming_until_shutdown<'a>(
+    listener: &'a UnixListener,
+    shared: &'a Arc<Shared>,
+) -> impl Iterator<Item = UnixStream> + 'a {
+    std::iter::from_fn(move || {
+        loop {
+            if shared.is_shutting_down() {
+                return None;
+            }
+            match listener.accept() {
+                Ok((stream, _addr)) => return Some(stream),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(e) => {
+                    error!(component = COMPONENT, error = %e, "accept error");
+                    return None;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+fn idle_watch_loop(shared: Arc<Shared>, timeout: Duration) {
+    let timeout_ms = timeout.as_millis() as u64;
+    // Seed the activity clock so a daemon that never receives a connection
+    // still tears down after the idle timeout.
+    shared.mark_activity();
+    loop {
+        if shared.is_shutting_down() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        if shared.active_connections.load(Ordering::SeqCst) > 0 {
+            continue;
+        }
+        let now_ms = shared.start.elapsed().as_millis() as u64;
+        let last = shared.last_activity_ms.load(Ordering::SeqCst);
+        if now_ms.saturating_sub(last) >= timeout_ms {
+            info!(
+                component = COMPONENT,
+                idle_ms = now_ms.saturating_sub(last),
+                "idle timeout elapsed; requesting shutdown"
+            );
+            shared.request_shutdown();
+            return;
+        }
+    }
+}
+
+/// Remove the sockets and, when we created it, the scratch directory.
+fn teardown(fs_socket: &Path, command_exec_socket: &Path, owned_scratch_dir: Option<&Path>) {
+    let _ = std::fs::remove_file(fs_socket);
+    let _ = std::fs::remove_file(command_exec_socket);
+    if let Some(dir) = owned_scratch_dir {
+        // Only remove the directory if it is now empty (best-effort): we never
+        // recursively delete a directory we did not create from scratch.
+        let _ = std::fs::remove_dir(dir);
+    }
+    info!(component = COMPONENT, "teardown complete");
+}
+
+/// Derive a command-exec socket path adjacent to the FS socket.
+fn derive_command_exec_socket(fs_socket: &Path) -> PathBuf {
+    let parent = fs_socket.parent().unwrap_or_else(|| Path::new("."));
+    parent.join("command-exec.sock")
+}
+
+/// Ensure the parent directory of a socket exists. Returns `Some(parent)` when
+/// this call created the directory (so the caller can clean it up on teardown),
+/// `None` when it already existed.
+#[cfg(unix)]
+fn ensure_socket_parent(socket: &Path) -> Result<Option<PathBuf>> {
+    let parent = match socket.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => return Ok(None),
+    };
+    if parent.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&parent)
+        .with_context(|| format!("failed to create scratch dir {}", parent.display()))?;
+    // Restrict the scratch dir to the owner (0700).
+    let perms = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(&parent, perms)
+        .with_context(|| format!("failed to chmod scratch dir {}", parent.display()))?;
+    Ok(Some(parent))
+}
+
+/// Set a Unix socket file to mode `0600`.
+#[cfg(unix)]
+fn set_socket_mode_0600(socket: &Path) -> Result<()> {
+    let perms = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(socket, perms)
+        .with_context(|| format!("failed to chmod socket {} to 0600", socket.display()))
+}
+
+/// Print the ready line to the given writer and flush.
+pub fn print_ready_line(mut out: impl Write, line: &str) -> std::io::Result<()> {
+    writeln!(out, "{}", line)?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// @tag ah-remote-session-daemon ssh-remote-sessions m0
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn peer_uid_allowed_admits_same_uid_and_root_refuses_others() {
+        let daemon_uid = 1000;
+        assert!(
+            peer_uid_allowed(Some(1000), daemon_uid),
+            "same uid admitted"
+        );
+        assert!(peer_uid_allowed(Some(0), daemon_uid), "root admitted");
+        assert!(
+            !peer_uid_allowed(Some(1001), daemon_uid),
+            "other uid refused"
+        );
+        assert!(
+            !peer_uid_allowed(None, daemon_uid),
+            "unverifiable peer refused"
+        );
+    }
+
+    /// @tag ah-remote-session-daemon ssh-remote-sessions m0
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn ready_line_round_trips_both_paths() {
+        let line = format_ready_line(Path::new("/tmp/fs.sock"), Path::new("/tmp/cmd.sock"));
+        assert!(line.starts_with(READY_LINE_PREFIX));
+        assert!(line.contains("fs=/tmp/fs.sock"));
+        assert!(line.contains("command-exec=/tmp/cmd.sock"));
+    }
+
+    /// @tag ah-remote-session-daemon ssh-remote-sessions m0
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn derive_command_exec_socket_sits_beside_fs_socket() {
+        let derived = derive_command_exec_socket(Path::new("/run/session/fs.sock"));
+        assert_eq!(derived, PathBuf::from("/run/session/command-exec.sock"));
+    }
+}
