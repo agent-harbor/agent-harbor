@@ -24,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_vm::{VmInfo, VmOrchestrator};
-use ah_vm_recipe::{BaseKind, BuildOptions, Recipe, RecipeDriver, Stage, StageEnv, StageHostFile};
+use ah_vm_recipe::{
+    BaseKind, BuildOptions, HostFileCacheKeyMode, Recipe, RecipeDriver, Stage, StageEnv,
+    StageHostFile,
+};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 
@@ -1249,6 +1252,12 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     // project image.
     let mut sp_recipe = recipe.clone();
     sp_recipe.base.image = layer3_image.clone();
+    if sp_recipe.base.kind == BaseKind::Vm
+        && !sp_recipe.recipe.output_image_pattern.contains("{tag}")
+    {
+        sp_recipe.recipe.output_image_pattern =
+            format!("{}-{{tag}}", sp_recipe.recipe.output_image_pattern);
+    }
     sp_recipe.output.tags = vec![tag_suffix.clone()];
     sp_recipe.output.produce_running_variant = false;
     sp_recipe.stages = vec![derived_starting_point_stage_with_host_files(
@@ -1375,6 +1384,7 @@ fn prepare_starting_point_git_bundles(
         dest: STARTING_POINT_SUPERPROJECT_BUNDLE_DEST.to_string(),
         mode: "0644".to_string(),
         strip: false,
+        cache_key: HostFileCacheKeyMode::Metadata,
         optional: false,
     }];
 
@@ -1414,6 +1424,7 @@ fn prepare_starting_point_git_bundles(
             dest,
             mode: "0644".to_string(),
             strip: false,
+            cache_key: HostFileCacheKeyMode::Metadata,
             optional: false,
         });
     }
@@ -1427,6 +1438,7 @@ fn prepare_starting_point_git_bundles(
         dest: STARTING_POINT_BUNDLE_MANIFEST_DEST.to_string(),
         mode: "0644".to_string(),
         strip: false,
+        cache_key: HostFileCacheKeyMode::Metadata,
         optional: false,
     });
 
@@ -1612,6 +1624,7 @@ fn derived_starting_point_stage_with_host_files(
         dest: "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh".to_string(),
         mode: "0755".to_string(),
         strip: false,
+        cache_key: HostFileCacheKeyMode::Content,
         optional: false,
     }];
     host_files.extend(additional_host_files);
@@ -2027,10 +2040,15 @@ tags = ["latest"]
             !Path::new(&superproject_bundle.source).is_absolute(),
             "bundle source must remain recipe-relative so cache keys are stable"
         );
+        assert_eq!(
+            superproject_bundle.cache_key,
+            HostFileCacheKeyMode::Metadata,
+            "generated Git bundles are nondeterministic carrier files; the resolved commit is the cache identity"
+        );
         assert!(
-            host_files
-                .iter()
-                .any(|host_file| host_file.dest == STARTING_POINT_BUNDLE_MANIFEST_DEST),
+            host_files.iter().any(|host_file| host_file.dest
+                == STARTING_POINT_BUNDLE_MANIFEST_DEST
+                && host_file.cache_key == HostFileCacheKeyMode::Metadata),
             "bundle manifest must be copied into the starting-point stage"
         );
 
@@ -2156,6 +2174,7 @@ tags = ["latest"]
             stage.host_files[0].source,
             AGENT_HARBOR_PROJECT_COMMON_SCRIPT
         );
+        assert_eq!(stage.host_files[0].cache_key, HostFileCacheKeyMode::Content);
         assert!(
             !Path::new(&stage.host_files[0].source).is_absolute(),
             "derived starting-point recipes must not bake absolute source paths into cache-keyed TOML"
@@ -2242,10 +2261,32 @@ tags = ["latest"]
             parsed["tag"].as_str().unwrap().contains("startingpoint-"),
             "starting-point tag must include the Layer-4 marker: {parsed}"
         );
+        let layer3_image = parsed["layer3"]["image"].as_str().expect("layer3 image");
+        let starting_point_image = parsed["build"]["image"].as_str().expect("starting-point image");
+        let tag = parsed["tag"].as_str().expect("starting-point tag");
+        assert_ne!(
+            starting_point_image, layer3_image,
+            "Layer-4 starting-point image must not overwrite the Layer-3 project image"
+        );
+        assert!(
+            starting_point_image.contains(tag),
+            "VM starting-point image name must include the materialized tag; image={starting_point_image}, tag={tag}"
+        );
         assert_eq!(parsed["layer3"]["stages"][0]["name"], "bootstrap");
         assert_eq!(
             parsed["build"]["stages"][0]["name"],
             "agent-harbor-starting-point"
+        );
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("same clean Linux VM starting point should hit cache");
+        let repeated: serde_json::Value = serde_json::from_str(&repeated).expect("valid JSON");
+        assert_eq!(
+            repeated["layer3"]["cache_hit"], true,
+            "Layer-3 project image should be cached on same-input repeat: {repeated}"
+        );
+        assert_eq!(
+            repeated["build"]["cache_hit"], true,
+            "Layer-4 starting-point image should be cached on same-input repeat: {repeated}"
         );
         let calls = mock.calls();
         let create_count = calls.iter().filter(|call| call.as_str() == "create_vm").count();

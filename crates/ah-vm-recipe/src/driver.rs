@@ -591,16 +591,21 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // Tag the stopped VM as the output image. Use the SC4 extension
         // method; backends that don't implement it return NotAvailable
         // and we fall back to leaving the VM under its working name.
-        let image_name = match self.orch.finalize_as_image(&vm_id, &final_image_name) {
-            Ok(name) => name,
-            Err(VmError::NotAvailable(_)) => final_image_name.clone(),
-            Err(e) => return Err(anyhow::anyhow!("finalize_as_image: {e}")),
-        };
+        let (image_name, finalized_as_image) =
+            match self.orch.finalize_as_image(&vm_id, &final_image_name) {
+                Ok(name) => (name, true),
+                Err(VmError::NotAvailable(_)) => (final_image_name.clone(), false),
+                Err(e) => return Err(anyhow::anyhow!("finalize_as_image: {e}")),
+            };
 
         // 9. Optionally produce a -running variant.
         if recipe.output.produce_running_variant {
             let suspended = format!("{}-running", image_name);
             let _ = self.orch.suspend_to_image(&image_name, &suspended);
+        }
+
+        if finalized_as_image {
+            let _ = self.orch.delete_vm(&vm_id, true);
         }
 
         // 10. Record in cache.
@@ -1158,6 +1163,17 @@ tags = ["latest"]
             })
             .count();
         assert_eq!(exec_calls, 2, "two stage script execs expected");
+
+        let delete_calls = mock.inner.calls_for("delete_vm");
+        assert_eq!(
+            delete_calls.len(),
+            1,
+            "successful builds must delete the transient build VM after finalizing the image"
+        );
+        assert!(
+            delete_calls[0].args.iter().any(|arg| arg == "force=true"),
+            "successful build VM cleanup should be forced because the image was already finalized: {delete_calls:?}"
+        );
     }
 
     #[test]

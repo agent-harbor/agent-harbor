@@ -163,8 +163,10 @@ Per-commit workspace build:
   copy the host share over the guest workspace.
 - **clean mode**: `git fetch` from the share + `git reset --hard FETCH_HEAD`.
   Reproducible against a specific commit, ignores uncommitted edits.
-- `$AH_STARTING_POINT_BUILD_COMMAND` with
-  `CARGO_INCREMENTAL=0` (smaller `target/`, fits in budget).
+- `$AH_STARTING_POINT_BUILD_COMMAND` with Cargo incremental compilation
+  enabled by default so task sessions can reuse primed workspace state. Set
+  `AH_STARTING_POINT_CARGO_INCREMENTAL=0` only for deliberately smaller images
+  where slower post-launch builds are acceptable.
 
 ## Iterating
 

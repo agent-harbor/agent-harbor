@@ -771,6 +771,30 @@ Current implementation notes:
   checkout can be reproduced inside an isolated guest-local workspace. Clean
   Layer-4 starting points still reset to the requested committed ref and must
   not depend on uncommitted host filesystem artifacts.
+- Linux QEMU clean starting-point materialization was validated on
+  2026-06-24 for the Agent Harbor project recipe:
+  `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml --backend qemu
+--clean` rebuilt the Layer-3 project image, produced a distinct Layer-4
+  image named
+  `ah-linux-nixos-24.11-agent-harbor-startingpoint-<short-sha>-<materialization-hash>`,
+  and deleted both transient build VMs after image finalization. A full fixed
+  materialization at `7df5937920152f813bdecf44a5d8113f82f108a1` took 9m20.99s
+  wall time after the AH binary digest changed; the Layer-3 stage took 90.431s
+  and the Layer-4 `agent-harbor-starting-point` stage took 329.539s. The
+  immediate same-input repeat returned Layer-3 and Layer-4 cache hits without
+  booting a VM in 34.94s. The cache-hit path still spends tens of seconds
+  hashing qcow2 images and should be optimized separately.
+- Generated clean starting-point Git bundle carriers are marked
+  `cache_key = "metadata"` in the derived recipe. Their semantic identity is
+  the resolved commit, submodule manifest, helper scripts, Layer-3 cache key,
+  and AH binary digest; hashing Git bundle bytes directly caused repeated
+  same-input Layer-4 materializations to rebuild because bundle archives are
+  carrier files rather than stable cache-key inputs.
+- The Agent Harbor Linux VM starting-point recipe keeps Cargo incremental
+  compilation enabled by default, so the warmed image contains
+  `target/debug/incremental` data for later task sessions. Recipes may set
+  `AH_STARTING_POINT_CARGO_INCREMENTAL=0` when smaller images are more
+  important than post-launch incremental build speed.
 
 Validation expectations for VM/devcontainer review sessions:
 

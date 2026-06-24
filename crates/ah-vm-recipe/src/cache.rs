@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::expr::{Context, Expr};
-use crate::schema::{Recipe, Stage};
+use crate::schema::{HostFileCacheKeyMode, Recipe, Stage};
 
 /// Hex-encoded sha256 cache key.
 pub type CacheKey = String;
@@ -236,14 +236,21 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
     // host_files
     hasher.update(b"host_files:\n");
     for hf in &stage.host_files {
-        // We hash (dest, mode, strip, blob-sha-of-host-source). Per the spec,
-        // secret VALUES are not hashed; the host-file BLOB itself is.
-        let blob = match resolve_host_file_source(&hf.source, recipe_root) {
-            Some(resolved) => match fs::read(&resolved) {
-                Ok(bytes) => sha256_hex(&bytes),
-                Err(_) => "<unreadable>".to_string(),
-            },
-            None => "<unresolved>".to_string(),
+        // We hash (dest, mode, strip, cache-key mode, blob marker). Per the
+        // spec, secret VALUES are not hashed; ordinary host-file BLOBS are.
+        // Generated carrier files may opt into metadata-only hashing when
+        // their semantic identity is already represented elsewhere.
+        let blob = match hf.cache_key {
+            HostFileCacheKeyMode::Content => {
+                match resolve_host_file_source(&hf.source, recipe_root) {
+                    Some(resolved) => match fs::read(&resolved) {
+                        Ok(bytes) => sha256_hex(&bytes),
+                        Err(_) => "<unreadable>".to_string(),
+                    },
+                    None => "<unresolved>".to_string(),
+                }
+            }
+            HostFileCacheKeyMode::Metadata => "<metadata-only>".to_string(),
         };
         hasher.update(hf.dest.as_bytes());
         hasher.update(b"|");
@@ -253,6 +260,11 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
             b"strip".as_slice()
         } else {
             b"no-strip".as_slice()
+        });
+        hasher.update(b"|");
+        hasher.update(match hf.cache_key {
+            HostFileCacheKeyMode::Content => b"content".as_slice(),
+            HostFileCacheKeyMode::Metadata => b"metadata".as_slice(),
         });
         hasher.update(b"|");
         hasher.update(blob.as_bytes());
@@ -717,6 +729,63 @@ tags = ["latest"]
         assert_ne!(
             k1, k2,
             "relative host_file sources must be resolved against recipe_root"
+        );
+    }
+
+    #[test]
+    fn metadata_only_host_file_cache_key_ignores_carrier_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("s1.sh"), "#!/bin/sh\necho s1\n");
+        write(
+            &root.join("generated-carriers").join("commit.bundle"),
+            "bundle bytes with nondeterministic header v1\n",
+        );
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "d"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-macos-tahoe-latest"
+family = "macos-tahoe"
+
+[[stage]]
+name = "s1"
+script = "s1.sh"
+
+[[stage.host_file]]
+source = "generated-carriers/commit.bundle"
+dest = "/tmp/commit.bundle"
+mode = "0644"
+cache_key = "metadata"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).unwrap();
+        let ctx = ctx();
+
+        let inputs = CacheInputs {
+            recipe: &recipe,
+            recipe_toml_bytes: recipe_toml.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &ctx,
+        };
+        let k1 = compute_cache_key(&inputs).unwrap();
+        write(
+            &root.join("generated-carriers").join("commit.bundle"),
+            "bundle bytes with nondeterministic header v2\n",
+        );
+        let k2 = compute_cache_key(&inputs).unwrap();
+        assert_eq!(
+            k1, k2,
+            "metadata-only host files are generated carriers whose commit identity is already hashed elsewhere"
         );
     }
 

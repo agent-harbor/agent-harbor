@@ -242,8 +242,8 @@ done
 echo ">>> warming workspace ($BUILD_COMMAND)" >&2
 if [[ -f flake.nix && -n "${BUILD_COMMAND//[[:space:]]/}" ]]; then
   ah_starting_point_run_logged "starting-point build command" \
-    ah_project_run_devshell_command bash -lc \
-    "export CARGO_INCREMENTAL=\"\${AH_STARTING_POINT_CARGO_INCREMENTAL:-0}\"; $BUILD_COMMAND"
+    ah_project_run_devshell_command bash -c \
+    "export CARGO_INCREMENTAL=\"\${AH_STARTING_POINT_CARGO_INCREMENTAL:-1}\"; $BUILD_COMMAND"
   ah_project_chown_if_needed "$PROJECT_ROOT/target"
 elif [[ -f flake.nix ]]; then
   echo "    AH_STARTING_POINT_BUILD_COMMAND is empty; skipping build warmup" >&2
@@ -255,7 +255,7 @@ fi
 echo ">>> [SC11 starting-point] verification" >&2
 if [[ -f flake.nix && -n "${VERIFY_COMMAND//[[:space:]]/}" ]]; then
   ah_starting_point_run_logged "starting-point verify command" \
-    ah_project_run_devshell_command bash -lc "$VERIFY_COMMAND"
+    ah_project_run_devshell_command bash -c "$VERIFY_COMMAND"
   echo "    verification: PASS" >&2
 fi
 if [[ -f flake.nix ]]; then

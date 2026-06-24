@@ -416,6 +416,14 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         "starting-point stage must run build and verify commands through the cached devshell wrapper"
     );
     assert!(
+        stage.contains("ah_project_run_devshell_command bash -c"),
+        "starting-point build and verify commands must run in a non-login shell so the cached devshell PATH survives"
+    );
+    assert!(
+        !stage.contains("ah_project_run_devshell_command bash -lc"),
+        "starting-point build and verify commands must not use a login shell that can reset the cached devshell PATH"
+    );
+    assert!(
         !stage.contains("ah_project_run_nix_develop bash -lc"),
         "starting-point build and verify commands must not run through sudo-capable nix develop"
     );
@@ -427,6 +435,10 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         stage.contains("AH_STARTING_POINT_BUILD_COMMAND")
             && stage.contains("AH_STARTING_POINT_VERIFY_COMMAND"),
         "starting-point stage must honor the spec-defined configurable build and verification commands"
+    );
+    assert!(
+        stage.contains("AH_STARTING_POINT_CARGO_INCREMENTAL:-1"),
+        "starting-point warmup must keep Cargo incremental compilation enabled by default"
     );
     assert!(
         !stage.contains("cargo build --workspace --tests"),

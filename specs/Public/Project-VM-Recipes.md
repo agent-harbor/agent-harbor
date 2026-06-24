@@ -377,6 +377,13 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # asks the driver to run `strip --strip-all` on the copied blob before
 # transfer/materialization; use it only for executable override blobs
 # where debug symbols are not needed inside the VM/container.
+#
+# By default, host-file bytes participate in the recipe cache key
+# (`cache_key = "content"`). Generated carrier files whose semantic
+# identity is already represented elsewhere in the recipe cache key
+# may set `cache_key = "metadata"` so nondeterministic archive headers
+# do not force rebuilds. Do not use metadata-only mode for ordinary
+# inputs, credentials, or tools whose bytes can change stage behavior.
 [[stage.host_file]]
 source = "${AH_CODESIGN_P12}"   # env-substituted from the host env
 dest = "/tmp/apple-dev.p12"
@@ -807,11 +814,15 @@ in this order:
      `cache_key_inputs` globs (each glob expanded with `glob` /
      `globwalk` semantics, sorted, deduplicated).
    - For each `[[stage.host_file]]`: the `(dest, mode, strip,
-blob-sha256 of the host source)` tuple. The host-file CONTENT IS hashed
-     (it materially changes the stage's behaviour); secret VALUES
-     are NOT (only the env-var name and the recipe-author's choice
-     of `host_env` / `host_file` source are part of the key, via
-     point 2 above).
+cache_key mode, blob marker)` tuple. In the default
+     `cache_key = "content"` mode the marker is `blob-sha256 of the
+host source`; host-file CONTENT IS hashed because it materially
+     changes the stage's behaviour. In `cache_key = "metadata"` mode
+     the marker is a stable metadata sentinel; this mode is reserved
+     for generated carrier files whose semantic identity is already
+     represented elsewhere. Secret VALUES are NOT hashed (only the
+     env-var name and the recipe-author's choice of `host_env` /
+     `host_file` source are part of the key, via point 2 above).
 4. The **SHA-256 of the AH binary's own content** — resolvable by
    running `ah --self-digest` (a new driver dependency: SC4 must add
    the subcommand). A package version bump that ships a binary with

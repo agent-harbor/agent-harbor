@@ -285,6 +285,27 @@ pub struct StageSecret {
     pub optional: bool,
 }
 
+/// Controls how a `[[stage.host_file]]` contributes to the recipe image
+/// cache key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostFileCacheKeyMode {
+    /// Hash the host file bytes. This is the default for user-authored blobs.
+    #[default]
+    Content,
+    /// Hash only stable metadata from the recipe. Intended for generated
+    /// carrier files whose semantic identity is already represented elsewhere
+    /// in the recipe cache key.
+    Metadata,
+}
+
+impl HostFileCacheKeyMode {
+    /// Returns true for the default content-hashing mode.
+    pub fn is_content(&self) -> bool {
+        matches!(self, Self::Content)
+    }
+}
+
 /// A `[[stage.host_file]]` entry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -305,6 +326,11 @@ pub struct StageHostFile {
     /// otherwise dominate Docker build contexts.
     #[serde(default)]
     pub strip: bool,
+
+    /// How this host file participates in recipe cache-key composition.
+    /// Defaults to hashing the host file bytes.
+    #[serde(default, skip_serializing_if = "HostFileCacheKeyMode::is_content")]
+    pub cache_key: HostFileCacheKeyMode,
 
     /// When `true`, a missing or unresolvable `source` is silently
     /// skipped rather than aborting the build. Mirrors the

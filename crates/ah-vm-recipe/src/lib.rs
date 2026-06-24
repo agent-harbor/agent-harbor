@@ -31,6 +31,6 @@ pub use docker::{DockerBuildOptions, DockerBuildOutcome, build_devcontainer_imag
 pub use driver::{BuildOptions, BuildOutcome, MockOrchestrator, RecipeDriver, StageOutcome};
 pub use expr::{Context as ExprContext, Expr};
 pub use schema::{
-    BaseKind, BaseRef, Output, Recipe, RecipeError, RecipeMeta, Retention, Shutdown, Stage,
-    StageEnv, StageHostFile, StageSecret, StageShare,
+    BaseKind, BaseRef, HostFileCacheKeyMode, Output, Recipe, RecipeError, RecipeMeta, Retention,
+    Shutdown, Stage, StageEnv, StageHostFile, StageSecret, StageShare,
 };

@@ -60,7 +60,7 @@ vm_run_resilient "$IP" "stage3-starting-point-build-command" \
    source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
    export STUBS=\$(nix build --no-link --print-out-paths nixpkgs#macfuse-stubs) && \
    AH_STARTING_POINT_BUILD_COMMAND=$quoted_build_command \
-   nix develop --command bash -lc 'export PKG_CONFIG_PATH_FOR_TARGET=\"\$STUBS/lib/pkgconfig:\${PKG_CONFIG_PATH_FOR_TARGET:-}\"; export CARGO_INCREMENTAL=\"\${AH_STARTING_POINT_CARGO_INCREMENTAL:-0}\"; eval \"\$AH_STARTING_POINT_BUILD_COMMAND\"'"
+   nix develop --command bash -lc 'export PKG_CONFIG_PATH_FOR_TARGET=\"\$STUBS/lib/pkgconfig:\${PKG_CONFIG_PATH_FOR_TARGET:-}\"; export CARGO_INCREMENTAL=\"\${AH_STARTING_POINT_CARGO_INCREMENTAL:-1}\"; eval \"\$AH_STARTING_POINT_BUILD_COMMAND\"'"
 
 # ── 3.3 Verification ────────────────────────────────────────────────────
 echo ">>> Stage 3 verification..." >&2
