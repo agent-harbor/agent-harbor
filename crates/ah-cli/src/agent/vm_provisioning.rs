@@ -830,6 +830,11 @@ pub struct VmSessionLaunchRestRequest<'a> {
     /// fall back when unavailable".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_snapshots: Option<&'a str>,
+    /// Host-reachable REST endpoint that owns the session monitoring
+    /// surfaces. This is distinct from `server_url` for QEMU user networking,
+    /// where guests must dial the host as `10.0.2.2`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_rest_base_url: Option<&'a str>,
     pub server_url: &'a str,
     /// SC3: explicit fleet QUIC URL for the in-VM daemon's mTLS dial.
     /// When `None`, the daemon falls back to `server_url` (pre-SC3
@@ -948,6 +953,7 @@ mod tests {
             cwd: Some("/home/agent/agent-harbor"),
             model: Some("claude-sonnet-4"),
             fs_snapshots: Some("agentfs"),
+            owner_rest_base_url: Some("http://127.0.0.1:3001"),
             server_url: "http://127.0.0.1:3001",
             fleet_url: Some("https://127.0.0.1:4433"),
             server_ca_pin_sha256: "",
@@ -962,6 +968,7 @@ mod tests {
         let encoded = serde_json::to_value(&request).expect("serialize launch request");
 
         assert_eq!(encoded["fs_snapshots"], "agentfs");
+        assert_eq!(encoded["owner_rest_base_url"], "http://127.0.0.1:3001");
         assert_eq!(encoded["output_files"][0], "target/ah-review/report.json");
     }
 }

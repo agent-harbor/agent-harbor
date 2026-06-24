@@ -5362,6 +5362,7 @@ impl AgentStartArgs {
                 cwd: cwd_owned.as_deref(),
                 model: remote_model.as_deref(),
                 fs_snapshots: Some(args.fs_snapshots.as_config_str()),
+                owner_rest_base_url: Some(&base_url),
                 server_url: &guest_server_url,
                 fleet_url: guest_fleet_url.as_deref(),
                 server_ca_pin_sha256: "",

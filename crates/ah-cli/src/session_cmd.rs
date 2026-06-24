@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -729,6 +730,23 @@ fn session_owner_rest_base_url(session: &Session) -> Option<&str> {
         .filter(|value| !value.trim().is_empty())
 }
 
+fn owner_rest_base_url_is_guest_only_from_host(
+    current_base_url: &url::Url,
+    owner_base_url: &url::Url,
+) -> bool {
+    current_base_url.host_str().is_some_and(is_loopback_or_localhost)
+        && owner_base_url.host_str().is_some_and(is_qemu_guest_gateway_host)
+}
+
+fn is_loopback_or_localhost(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())
+}
+
+fn is_qemu_guest_gateway_host(host: &str) -> bool {
+    host == "10.0.2.2"
+}
+
 async fn owner_rest_target_for_session(
     config: &Config,
     rest: &RestTargetArgs,
@@ -750,6 +768,16 @@ async fn owner_rest_target_for_session(
     })?;
 
     if owner.base_url().as_str() == current.base_url().as_str() {
+        return Ok(None);
+    }
+
+    if owner_rest_base_url_is_guest_only_from_host(current.base_url(), owner.base_url()) {
+        tracing::debug!(
+            session_id,
+            owner = %owner.base_url(),
+            current = %current.base_url(),
+            "ignoring guest-only VM owner REST URL from host-side session command"
+        );
         return Ok(None);
     }
 
@@ -1371,6 +1399,36 @@ mod tests {
             .labels
             .insert(OWNER_REST_BASE_URL_LABEL.to_string(), "   ".to_string());
         assert_eq!(session_owner_rest_base_url(&session), None);
+    }
+
+    #[test]
+    fn owner_rest_base_url_ignores_qemu_guest_gateway_from_host_loopback() {
+        let current = url::Url::parse("http://127.0.0.1:36355/").unwrap();
+        let owner = url::Url::parse("http://10.0.2.2:36355/").unwrap();
+
+        assert!(owner_rest_base_url_is_guest_only_from_host(
+            &current, &owner
+        ));
+    }
+
+    #[test]
+    fn owner_rest_base_url_allows_qemu_gateway_when_current_target_is_guest_gateway() {
+        let current = url::Url::parse("http://10.0.2.2:36355/").unwrap();
+        let owner = url::Url::parse("http://10.0.2.2:36355/").unwrap();
+
+        assert!(!owner_rest_base_url_is_guest_only_from_host(
+            &current, &owner
+        ));
+    }
+
+    #[test]
+    fn owner_rest_base_url_allows_normal_remote_owner_from_host_loopback() {
+        let current = url::Url::parse("http://127.0.0.1:36355/").unwrap();
+        let owner = url::Url::parse("http://192.0.2.10:36355/").unwrap();
+
+        assert!(!owner_rest_base_url_is_guest_only_from_host(
+            &current, &owner
+        ));
     }
 
     #[test]

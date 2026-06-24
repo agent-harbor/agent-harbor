@@ -49,6 +49,8 @@ struct CapturedLaunchRequest {
     model: Option<String>,
     #[serde(default)]
     fs_snapshots: Option<String>,
+    #[serde(default)]
+    owner_rest_base_url: Option<String>,
     server_url: String,
     #[serde(default)]
     server_ca_pin_sha256: String,
@@ -130,6 +132,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         cwd: Some("/Users/admin/workspace"),
         model: Some("claude-sonnet-4"),
         fs_snapshots: Some("agentfs"),
+        owner_rest_base_url: Some(&base_url),
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "0123456789abcdef",
@@ -164,6 +167,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
     assert_eq!(body.model.as_deref(), Some("claude-sonnet-4"));
     assert_eq!(body.fs_snapshots.as_deref(), Some("agentfs"));
+    assert_eq!(body.owner_rest_base_url.as_deref(), Some(base_url.as_str()));
     assert_eq!(body.server_url, base_url);
     assert_eq!(body.server_ca_pin_sha256, "0123456789abcdef");
     assert_eq!(body.tenant_id.as_deref(), Some("lr3-cli-tenant"));
@@ -189,6 +193,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         cwd: None,
         model: None,
         fs_snapshots: None,
+        owner_rest_base_url: None,
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
@@ -208,6 +213,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     let body = &captured[0];
     assert_eq!(body.prompt, None);
     assert_eq!(body.base_image, None);
+    assert_eq!(body.owner_rest_base_url, None);
     assert_eq!(body.cwd, None);
     assert_eq!(body.model, None);
     assert_eq!(body.fs_snapshots, None);
@@ -280,6 +286,7 @@ async fn cli_thin_client_propagates_timeout_status() {
         cwd: None,
         model: None,
         fs_snapshots: None,
+        owner_rest_base_url: None,
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
@@ -309,6 +316,7 @@ async fn cli_thin_client_propagates_error_status() {
         cwd: None,
         model: None,
         fs_snapshots: None,
+        owner_rest_base_url: None,
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",

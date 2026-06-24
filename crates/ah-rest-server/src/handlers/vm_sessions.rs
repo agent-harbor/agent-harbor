@@ -117,6 +117,11 @@ pub struct VmSessionLaunchRequest {
     /// redemption (`POST /api/v1/executors/enroll`). Typically the
     /// same daemon's public REST address.
     pub server_url: String,
+    /// Host-reachable REST endpoint that owns this session's monitoring
+    /// surfaces. This differs from `server_url` when QEMU user networking
+    /// rewrites host loopback URLs to the guest-only `10.0.2.2` gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_rest_base_url: Option<String>,
     /// SC3: fleet QUIC URL the in-VM daemon will dial for the
     /// long-lived mTLS connection (after redeeming its SVID via
     /// REST). `None` falls back to `server_url` for the legacy
@@ -665,11 +670,14 @@ fn task_launch_params_for_request(
 
 fn task_labels_for_request(req: &VmSessionLaunchRequest) -> HashMap<String, String> {
     let mut labels = HashMap::new();
-    if !req.server_url.trim().is_empty() {
-        labels.insert(
-            OWNER_REST_BASE_URL_LABEL.to_string(),
-            req.server_url.trim().to_string(),
-        );
+    let owner_url = req
+        .owner_rest_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| req.server_url.trim());
+    if !owner_url.is_empty() {
+        labels.insert(OWNER_REST_BASE_URL_LABEL.to_string(), owner_url.to_string());
     }
     labels
 }
@@ -946,6 +954,7 @@ mod tests {
             model: Some("default".to_string()),
             fs_snapshots: Some("auto".to_string()),
             server_url: "http://127.0.0.1:3001".to_string(),
+            owner_rest_base_url: None,
             fleet_url: Some("https://127.0.0.1:4433".to_string()),
             server_ca_pin_sha256: String::new(),
             tenant_id: Some(DEFAULT_TENANT_ID.to_string()),
@@ -973,6 +982,20 @@ mod tests {
 
         let fallback = task_launch_params_for_request("vm-session-2", &sample_request(None));
         assert_eq!(fallback.prompt, "VM session: claude");
+    }
+
+    #[test]
+    fn task_labels_prefer_host_owner_url_over_guest_callback_url() {
+        let mut request = sample_request(Some("review focus"));
+        request.server_url = "http://10.0.2.2:3001".to_string();
+        request.owner_rest_base_url = Some("http://127.0.0.1:3001".to_string());
+
+        let labels = task_labels_for_request(&request);
+
+        assert_eq!(
+            labels.get(OWNER_REST_BASE_URL_LABEL).map(String::as_str),
+            Some("http://127.0.0.1:3001")
+        );
     }
 
     #[test]
