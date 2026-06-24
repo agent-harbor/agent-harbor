@@ -259,5 +259,12 @@ async fn cell_state(
         admin_approvals: Arc::new(Mutex::new(
             ah_platform_api::admin_approval::ApprovalRegistry::new(),
         )),
+        // The DG1/G4 platform bumps added these required PlatformApiState fields.
+        // This boundary probe only exercises `require_operator` (which consults
+        // jwt_config), so an unconfigured billing channel and no dedicated
+        // maintenance pool (admin handlers fall back to the serving pool) suffice,
+        // mirroring how the platform's own test constructors initialise them.
+        billing: ah_platform_api::billing_proxy::BillingRuntime::default(),
+        maintenance_pool: None,
     })
 }
