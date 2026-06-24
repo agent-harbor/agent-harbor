@@ -1799,9 +1799,19 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             && nix_module.contains("NoNewPrivileges = false"),
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
+    assert!(
+        !nix_module.contains("\"~@privileged\""),
+        "NixOS enrollment daemon must not deny the chown/chgrp syscall family; \
+         it needs unprivileged group ownership changes for its M11 control/router sockets"
+    );
 
     let nix_base =
         fs::read_to_string(repo.join("nix/ah-linux-nixos-base.nix")).expect("read NixOS base");
+    assert!(
+        !nix_base.contains("ConditionPathExists = \"!/var/lib/ah/bootstrap.json\""),
+        "NixOS VM bootstrap oneshot must run after cloud-init write_files creates bootstrap.json \
+         so it can seed enrollments.toml"
+    );
     assert!(
         nix_base.contains("\"ah-enroll-admin\"") && nix_base.contains("\"ah-enroll-client\""),
         "NixOS VM base must give ah-enroll the admin/client supplementary groups"
@@ -1870,6 +1880,27 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         unit.contains("SupplementaryGroups=ah-enroll-admin ah-enroll-client"),
         "Ubuntu enrollment-agent unit must start with admin/client supplementary groups"
+    );
+    assert!(
+        !unit.contains("~@privileged"),
+        "Ubuntu enrollment-agent unit must not deny the chown/chgrp syscall family; \
+         it needs unprivileged group ownership changes for its M11 control/router sockets"
+    );
+    assert!(
+        unit.contains("SystemCallFilter=@system-service\n")
+            && unit.contains("SystemCallFilter=~@resources\n")
+            && !unit.contains("SystemCallFilter=@system-service ~@resources"),
+        "Ubuntu enrollment-agent unit must keep allow/deny syscall filters on separate directives"
+    );
+
+    let ubuntu_bootstrap = fs::read_to_string(
+        repo.join("packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service"),
+    )
+    .expect("read Ubuntu bootstrap unit");
+    assert!(
+        !ubuntu_bootstrap.contains("ConditionPathExists=!/var/lib/ah/bootstrap.json"),
+        "Ubuntu bootstrap oneshot must run after cloud-init write_files creates bootstrap.json \
+         so it can seed enrollments.toml"
     );
 }
 

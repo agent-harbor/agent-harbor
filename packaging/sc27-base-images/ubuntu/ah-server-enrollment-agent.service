@@ -44,7 +44,8 @@ ReadWritePaths=/var/lib/ah/enrollment-daemon
 
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
-SystemCallFilter=@system-service ~@privileged ~@resources
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources
 SystemCallErrorNumber=EPERM
 
 CapabilityBoundingSet=

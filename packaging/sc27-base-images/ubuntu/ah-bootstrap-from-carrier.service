@@ -14,9 +14,6 @@ After=cloud-init.target local-fs.target
 Wants=cloud-init.target ah-server-enrollment-agent.service
 Before=ah-server-enrollment-agent.service
 
-# Idempotency: skip if the canonical bootstrap.json already exists.
-ConditionPathExists=!/var/lib/ah/bootstrap.json
-
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/ah server bootstrap-from-carrier

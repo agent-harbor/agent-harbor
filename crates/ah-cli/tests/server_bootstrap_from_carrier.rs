@@ -14,6 +14,10 @@
 //! - `bootstrap_idempotent_on_second_boot` — second invocation against
 //!   a pre-existing `/var/lib/ah/bootstrap.json` makes no changes and
 //!   prints `"already provisioned"`.
+//! - `bootstrap_seeds_registry_from_existing_canonical_payload` —
+//!   cloud-init `write_files` may create `/var/lib/ah/bootstrap.json`
+//!   before the oneshot runs; bootstrap must still seed
+//!   `enrollments.toml`.
 //! - `bootstrap_refuses_unknown_schema_version` — carrier holds
 //!   `schema_version: 2`; bootstrap exits non-zero with
 //!   `"unknown bootstrap schema version"` on stderr and writes nothing.
@@ -344,6 +348,41 @@ fn bootstrap_idempotent_on_second_boot() {
         carrier_path.exists(),
         "second-boot must not touch the carrier"
     );
+}
+
+#[test]
+fn bootstrap_seeds_registry_from_existing_canonical_payload() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let payload = sample_payload("https://ap-direct-cloudinit.example.com:4433");
+    std::fs::write(
+        &bootstrap_json,
+        payload.to_json_bytes().expect("serialize payload"),
+    )
+    .expect("write canonical payload");
+
+    let out = run_bootstrap(&bootstrap_json, &enrollments_toml, &home, &[]);
+    assert!(
+        out.status.success(),
+        "direct canonical run failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("already provisioned"),
+        "direct canonical run should keep the idempotency marker; got {combined}"
+    );
+    assert_one_enrollment_entry(&enrollments_toml, "ap-direct-cloudinit.example.com");
 }
 
 #[test]

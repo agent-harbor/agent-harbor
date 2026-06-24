@@ -232,12 +232,6 @@ in
     ];
     before = [ "ah-enrollment-daemon.service" ];
 
-    unitConfig = {
-      # Skip if the canonical bootstrap.json already exists (same
-      # idempotency guard the Debian/RPM systemd unit uses).
-      ConditionPathExists = "!/var/lib/ah/bootstrap.json";
-    };
-
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${ahPackage}/bin/ah server bootstrap-from-carrier";

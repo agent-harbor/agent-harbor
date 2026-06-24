@@ -26,9 +26,11 @@
 //!    systemd ordering already brings the daemon up via `Wants=`).
 //!
 //! The script is **idempotent**: if `/var/lib/ah/bootstrap.json`
-//! already exists from a prior boot, the script logs
-//! `"already provisioned"` and exits 0 without touching the carrier.
-//! Boot-restart and snapshot-resume are not re-enrollment events.
+//! already exists from a prior boot or from cloud-init `write_files`,
+//! the script logs `"already provisioned"`, parses the canonical
+//! payload, and ensures the enrollment registry is seeded without
+//! touching the original carrier. Boot-restart and snapshot-resume are
+//! not re-enrollment events.
 
 use std::fs;
 use std::io::Write as _;
@@ -126,8 +128,18 @@ struct BootstrapTargets {
 }
 
 fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
-    // ---- Idempotency gate: snapshot-resume is not re-enrollment.
+    // ---- Idempotency / cloud-init direct-carrier gate.
+    //
+    // QEMU/NoCloud user-data writes the canonical file directly via
+    // cloud-init `write_files`. That file existing therefore does NOT
+    // prove the registry has already been seeded; it only proves the
+    // payload was delivered. Treat the canonical file as another
+    // carrier, but do not touch or scrub any original carrier path.
     if targets.bootstrap_json.exists() {
+        let payload = parse_canonical_payload(&targets.bootstrap_json)?;
+        validate_schema_version(&payload)?;
+        seed_enrollment_if_needed(&targets, &payload)?;
+        trigger_daemon_if_needed(targets.test_mode);
         info!(
             path = %targets.bootstrap_json.display(),
             "already provisioned"
@@ -149,23 +161,7 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
         .with_context(|| format!("parse bootstrap from {}", found.source.display()))?;
 
     // ---- Schema-version gate.
-    if payload.schema_version != SCHEMA_VERSION {
-        // The systemd unit captures stderr → journal. The phrase
-        // "unknown bootstrap schema version" is part of the operator-
-        // facing contract (the BI2 integration tests assert on it).
-        #[allow(clippy::disallowed_methods)]
-        {
-            eprintln!(
-                "unknown bootstrap schema version {} (this binary supports {})",
-                payload.schema_version, SCHEMA_VERSION
-            );
-        }
-        bail!(
-            "unknown bootstrap schema version {} (supported: {})",
-            payload.schema_version,
-            SCHEMA_VERSION
-        );
-    }
+    validate_schema_version(&payload)?;
 
     // ---- Write `/var/lib/ah/bootstrap.json` with mode 0600.
     write_canonical_payload(&targets.bootstrap_json, &payload, targets.test_mode)
@@ -180,20 +176,7 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     }
 
     // ---- Seed enrollments.toml.
-    seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, &payload)
-        .context("seed enrollments.toml")?;
-
-    // ---- Chown enrollments.toml to ah-enroll:ah-enroll-admin so the
-    // daemon (running as ah-enroll) can reapply M11 §2.3.1 perms on
-    // startup. seed_enrollment writes the file via save_atomic which
-    // leaves it owned by the bootstrap caller (root). Without this
-    // chown the daemon's chmod call fails EPERM.
-    #[cfg(unix)]
-    if !targets.test_mode {
-        if let Err(err) = chown_enrollments_toml(&targets.enrollments_toml) {
-            warn!(error = %err, "chown enrollments.toml failed (continuing)");
-        }
-    }
+    seed_enrollment_if_needed(&targets, &payload)?;
 
     // ---- Scrub the carrier source. BI2 removes the in-image temp
     // copy when applicable; BI3 then layers on the cloud-specific
@@ -228,11 +211,7 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     // unit-file ordering (`Wants=`) already pulls the daemon up; this
     // call exists so manual invocations work too. In test mode we skip
     // the systemctl call entirely.
-    if !targets.test_mode {
-        if let Err(err) = trigger_enrollment_daemon() {
-            warn!(error = %err, "trigger_enrollment_daemon failed (continuing)");
-        }
-    }
+    trigger_daemon_if_needed(targets.test_mode);
 
     info!(
         bootstrap_json = %targets.bootstrap_json.display(),
@@ -241,6 +220,61 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
         "bootstrap complete"
     );
     Ok(())
+}
+
+fn validate_schema_version(payload: &BootstrapPayload) -> Result<()> {
+    if payload.schema_version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    // The systemd unit captures stderr → journal. The phrase
+    // "unknown bootstrap schema version" is part of the operator-
+    // facing contract (the BI2 integration tests assert on it).
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!(
+            "unknown bootstrap schema version {} (this binary supports {})",
+            payload.schema_version, SCHEMA_VERSION
+        );
+    }
+    bail!(
+        "unknown bootstrap schema version {} (supported: {})",
+        payload.schema_version,
+        SCHEMA_VERSION
+    )
+}
+
+fn parse_canonical_payload(path: &Path) -> Result<BootstrapPayload> {
+    let bytes = fs::read(path).with_context(|| format!("read canonical {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse canonical {}", path.display()))
+}
+
+fn seed_enrollment_if_needed(targets: &BootstrapTargets, payload: &BootstrapPayload) -> Result<()> {
+    let changed = seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, payload)
+        .context("seed enrollments.toml")?;
+
+    // Chown enrollments.toml to ah-enroll:ah-enroll-admin so the
+    // daemon (running as ah-enroll) can reapply M11 §2.3.1 perms on
+    // startup. seed_enrollment writes the file via save_atomic which
+    // leaves it owned by the bootstrap caller (root). Without this
+    // chown the daemon's chmod call fails EPERM. Re-apply even when
+    // the entry was already current; a cloud-init direct carrier may
+    // be recovering from an earlier partial bootstrap.
+    #[cfg(unix)]
+    if !targets.test_mode && (changed || targets.enrollments_toml.exists()) {
+        if let Err(err) = chown_enrollments_toml(&targets.enrollments_toml) {
+            warn!(error = %err, "chown enrollments.toml failed (continuing)");
+        }
+    }
+
+    Ok(())
+}
+
+fn trigger_daemon_if_needed(test_mode: bool) {
+    if !test_mode {
+        if let Err(err) = trigger_enrollment_daemon() {
+            warn!(error = %err, "trigger_enrollment_daemon failed (continuing)");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -681,11 +715,11 @@ fn seed_enrollment(
     enrollments_toml: &Path,
     bootstrap_json: &Path,
     payload: &BootstrapPayload,
-) -> Result<()> {
+) -> Result<bool> {
     let name = derive_enrollment_name(&payload.enrollment.server_url)?;
     let mut registry = EnrollmentRegistry::load_or_default(enrollments_toml)
         .with_context(|| format!("load {}", enrollments_toml.display()))?;
-    registry.upsert(EnrollmentEntry {
+    let entry = EnrollmentEntry {
         name: name.clone(),
         remote_server: payload.enrollment.server_url.clone(),
         // SC3: thread the BootstrapPayload's optional fleet_url into
@@ -703,14 +737,25 @@ fn seed_enrollment(
         identity_exec_command: None,
         bootstrap_source: Some(bootstrap_json.to_path_buf()),
         state: EnrollmentState::Active,
-    });
+    };
+    let mut changed = match registry.get(&name) {
+        Some(existing) if existing == &entry => false,
+        _ => {
+            registry.upsert(entry);
+            true
+        }
+    };
     if registry.default.is_none() {
         registry.set_default(&name)?;
+        changed = true;
+    }
+    if !changed {
+        return Ok(false);
     }
     registry
         .save_atomic(enrollments_toml)
         .with_context(|| format!("save {}", enrollments_toml.display()))?;
-    Ok(())
+    Ok(true)
 }
 
 /// Hostname of the server URL, or the URL itself if it does not parse.
