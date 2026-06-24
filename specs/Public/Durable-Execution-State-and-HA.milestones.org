@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M7 (completed — placement policy + predictive warm pool landed and wired into the cloud session launcher; the previously-deferred autoscaler-replacement milestone is now done. M1–M8, M10, M7 complete; M9 and M11 remain deferred)
+  :current_milestone: M9 (completed — cell-based topology landed: the org→cell directory + routing-generation (routing-epoch) fencing, the explicit cell-boundary signal, async cross-cell aggregation, and the cell-to-cell org move via the durable migration machinery. M1–M10 complete; only M11 (team-actor shard ownership) remains deferred)
   :END:
 
 * Introduction
@@ -25,7 +25,8 @@
   leaves the tree green. Durability (M1–M3) precedes HA (M4–M5); the
   cloud launcher (M2) and upgrade integration (M6) build on the lease
   layer; placement/warm-pool (M7) builds on the launcher; the cell-based
-  topology (M9) remains deferred.
+  topology (M9) wraps the per-cell control plane in an org→cell routing
+  layer with routing-epoch fencing and a durable cell-to-cell org move.
 
   Status-reporting principle (release gate, from review): a milestone's
   =status= is *evidence-derived*, not a hand-set label. "completed" requires
@@ -881,9 +882,9 @@
     10. Rolling upgrade, old + new schema concurrent →
         =rolling_upgrade_mixed_schema_replicas= (M8).
 
-** M9: Cell-based topology (deferred)
+** M9: Cell-based topology (completed)
    :PROPERTIES:
-   :status: deferred
+   :status: completed
    :END:
 
    The single-cell HA design (M1–M8) is the first production trade-off, not
@@ -894,30 +895,63 @@
    later.
 
 *** Deliverables
-    - [ ] **org→cell directory** as real HA infrastructure: own HA strategy,
+    - [X] **org→cell directory** as real HA infrastructure: own HA strategy,
       heavily cached reads, safe-when-unavailable (serve last-known routing;
       fail closed only for moves), versioned org-move records; holds routing +
       identity-discovery metadata ONLY, never tenant execution state.
-    - [ ] **Cell-boundary trigger is an explicit operational signal** (DB
+      Implemented as `OrgCellDirectory` over `org_cell_routes` /
+      `org_cell_route_history` / `org_cell_route_cache` in
+      `crates/ah-local-db/src/org_cell_directory.rs` (migration
+      `crates/ah-local-db/migrations/20260623000001_add_org_cell_directory.up.sql`
+      + `migrations/postgres/` copy). `route_for` serves heavily-cached
+      last-known routing when `new_unavailable`; only the move ops
+      (`begin_move`/`fence_source`/`commit_cutover`/`finish_move`) fail closed
+      with `DirectoryError::Unavailable`. `history()` returns the versioned
+      org-move records.
+    - [X] **Cell-boundary trigger is an explicit operational signal** (DB
       saturation, regional latency, regulatory placement, restore time > RTO,
-      or blast radius) — not an arbitrary tenant/terabyte threshold.
-    - [ ] Per-cell control plane reuses M1–M8 unchanged (splittable shards,
+      or blast radius) — not an arbitrary tenant/terabyte threshold. Typed as
+      `CellBoundarySignal` (`org_cell_directory.rs`); the org move is driven by
+      it in `org_moves_between_cells_via_migration`.
+    - [X] Per-cell control plane reuses M1–M8 unchanged (splittable shards,
       gateways, operations/commands, leases, reconciliation, forced RLS,
       partitioned append data); `cell_id` already rides on every fencing tuple.
-    - [ ] Asynchronous cross-cell aggregation for billing/analytics/fleet
+      The routing layer (`OrgCellDirectory::route_for`) selects the cell, then
+      the existing per-cell stores (`ShardStore`, `LeaseStore`,
+      `OperationsStore`, `CommandStore`, `SessionEventStore`,
+      `EventAppendStore`) operate unchanged — exercised verbatim in the M9
+      tests against both cells.
+    - [X] Asynchronous cross-cell aggregation for billing/analytics/fleet
       capacity; warm-region DR preferred over cross-region writes per org.
-    - [ ] Cell-to-cell org move via the durable migration machinery
-      (generalizes the hosted→on-prem export/import path).
+      `CrossCellAggregator` (`org_cell_directory.rs`) is a read-side per-cell /
+      fleet roll-up that never issues a cross-cell write; verified in
+      `org_moves_between_cells_via_migration`.
+    - [X] Cell-to-cell org move via the durable migration machinery
+      (generalizes the hosted→on-prem export/import path). `OrgMove`
+      (`org_cell_directory.rs`) snapshots + atomically re-homes the org's
+      `cell_id`-stamped state (shards/operations/commands) in one transaction
+      during the `source_fenced` window; leases follow via their shard and
+      session events + recordings (`event_append_log`) are cell-agnostic, so
+      nothing leaks on either side. The directory CAS bumps the routing epoch at
+      cutover (no dual-write interval) and records the versioned move.
 
 *** Verification
     - test_name: org_routed_to_home_cell
       description: requests for an org are routed to its home cell; a different org in another cell is unaffected.
+      status: passing
+      impl: org_routed_to_home_cell in crates/ah-local-db/tests/durable_execution_m9.rs
     - test_name: directory_unavailable_serves_last_known_routing
       description: with the org→cell directory down, existing orgs keep routing on cached last-known data; only org-move operations fail closed.
+      status: passing
+      impl: directory_unavailable_serves_last_known_routing in crates/ah-local-db/tests/durable_execution_m9.rs
     - test_name: org_moves_between_cells_via_migration
       description: an org is migrated cell-to-cell with sessions/leases/recordings intact and no leaked instances on either side, recording a versioned org-move.
+      status: passing
+      impl: org_moves_between_cells_via_migration in crates/ah-local-db/tests/durable_execution_m9.rs
     - test_name: cell_move_routing_epoch_fences_stale_writes
       description: during/after an org move, the source cell rejects writes once its routing generation is stale, the target rejects requests carrying an older generation, edge-cached routing cannot admit a stale-generation write, commands/jobs carry the move generation, and there is no dual-write interval.
+      status: passing
+      impl: cell_move_routing_epoch_fences_stale_writes in crates/ah-local-db/tests/durable_execution_m9.rs
 
 ** M10: Multi-tenant executor isolation posture (advisory + defaults)
    :PROPERTIES:

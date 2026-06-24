@@ -22,6 +22,7 @@ pub mod instance_leases;
 pub mod migrations;
 pub mod models;
 pub mod operations;
+pub mod org_cell_directory;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
@@ -158,6 +159,20 @@ pub use admission::{
 pub use operations::{
     ClaimedOp, DEFAULT_ANTISTARVE_SECS, EnqueueOp, IdentityTuple, OpError, OpResult, OpState,
     OperationsStore, antistarve_secs, provider_idempotency_key,
+};
+
+/// Org→cell directory + routing-generation fencing (Durable-Execution-State-and-
+/// HA M9): the cell-based-topology routing layer. The directory maps org → home
+/// cell with heavily-cached, safe-when-unavailable reads and versioned org-move
+/// records; [`OrgCellDirectory::admit_write`] is the cell-level analogue of the
+/// §4 shard-epoch fence (a monotonic routing generation per org, checked on every
+/// write, with no dual-write interval); [`OrgMove`] re-homes an org cell→cell via
+/// the durable migration machinery; [`CrossCellAggregator`] is the async read-side
+/// cross-cell roll-up; [`CellBoundarySignal`] is the explicit operational trigger.
+pub use org_cell_directory::{
+    CellAggregate, CellBoundarySignal, CellOrgState, CrossCellAggregator, DirectoryError,
+    DirectoryResult, FenceReason, OrgCellDirectory, OrgCellRoute, OrgMove, OrgRoute,
+    OrgRouteHistory, RouteState, WriteAdmission,
 };
 
 /// Shard ownership coordinator (Durable-Execution-State-and-HA M4 §4):
