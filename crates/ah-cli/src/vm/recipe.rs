@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ah_vm::{VmInfo, VmOrchestrator};
 use ah_vm_recipe::{
@@ -40,6 +41,8 @@ const STARTING_POINT_BUNDLE_DIR: &str = "target/ah-vm-starting-point/git-bundles
 const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
 const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
     "/tmp/ah-vm-build/git-bundles/superproject.bundle";
+const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------
 // Args
@@ -1388,31 +1391,60 @@ fn prepare_starting_point_git_bundles(
     let recipe_root_abs = recipe_root
         .canonicalize()
         .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
-    let bundle_root_rel =
-        PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(sanitize_bundle_component(sha_output));
+    let stable_bundle_component = sanitize_bundle_component(sha_output);
+    let bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(&stable_bundle_component);
     let bundle_root = recipe_root_abs.join(&bundle_root_rel);
-    if bundle_root.exists() {
-        std::fs::remove_dir_all(&bundle_root)
-            .with_context(|| format!("remove stale git bundle dir {}", bundle_root.display()))?;
-    }
-    std::fs::create_dir_all(&bundle_root)
-        .with_context(|| format!("create git bundle dir {}", bundle_root.display()))?;
 
-    let superproject_bundle_rel = bundle_root_rel.join("superproject.bundle");
-    let superproject_bundle = recipe_root_abs.join(&superproject_bundle_rel);
+    let bundle_parent = bundle_root.parent().context("bundle root has parent")?;
+    std::fs::create_dir_all(bundle_parent)
+        .with_context(|| format!("create git bundle parent {}", bundle_parent.display()))?;
+    let lock_path = bundle_parent.join(format!("{stable_bundle_component}.lock"));
+    let _lock = BundleDirLock::acquire(&lock_path).with_context(|| {
+        format!(
+            "acquire clean starting-point bundle lock {}",
+            lock_path.display()
+        )
+    })?;
+
+    if starting_point_bundle_dir_is_complete(&bundle_root) {
+        let manifest = std::fs::read_to_string(bundle_root.join("manifest.tsv"))
+            .with_context(|| format!("read git bundle manifest in {}", bundle_root.display()))?;
+        return Ok(starting_point_host_files_from_manifest(
+            &bundle_root_rel,
+            &manifest,
+        ));
+    }
+
+    if bundle_root.exists() {
+        std::fs::remove_dir_all(&bundle_root).with_context(|| {
+            format!("remove incomplete git bundle dir {}", bundle_root.display())
+        })?;
+    }
+
+    let tmp_component = format!(
+        ".{stable_bundle_component}.{}.{}.tmp",
+        std::process::id(),
+        unix_epoch_nanos()
+    );
+    let tmp_bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(tmp_component);
+    let tmp_bundle_root = recipe_root_abs.join(&tmp_bundle_root_rel);
+    if tmp_bundle_root.exists() {
+        std::fs::remove_dir_all(&tmp_bundle_root).with_context(|| {
+            format!(
+                "remove stale temporary git bundle dir {}",
+                tmp_bundle_root.display()
+            )
+        })?;
+    }
+    std::fs::create_dir_all(&tmp_bundle_root)
+        .with_context(|| format!("create git bundle dir {}", tmp_bundle_root.display()))?;
+
+    let superproject_bundle = tmp_bundle_root.join("superproject.bundle");
     create_git_bundle(&recipe_root_abs, &superproject_bundle, target_commit).with_context(
         || format!("create superproject bundle for clean starting-point commit {target_commit}"),
     )?;
 
     let mut manifest = String::new();
-    let mut host_files = vec![StageHostFile {
-        source: superproject_bundle_rel.display().to_string(),
-        dest: STARTING_POINT_SUPERPROJECT_BUNDLE_DEST.to_string(),
-        mode: "0644".to_string(),
-        strip: false,
-        cache_key: HostFileCacheKeyMode::Metadata,
-        optional: false,
-    }];
 
     for submodule_path in submodule_paths_at_commit(&recipe_root_abs, target_commit)? {
         let Some(commit) = gitlink_commit_at_ref(&recipe_root_abs, target_commit, &submodule_path)?
@@ -1435,8 +1467,7 @@ fn prepare_starting_point_git_bundles(
             "submodule-{}.bundle",
             sanitize_bundle_component(&submodule_path)
         );
-        let bundle_rel = bundle_root_rel.join(&bundle_name);
-        let bundle_abs = recipe_root_abs.join(&bundle_rel);
+        let bundle_abs = tmp_bundle_root.join(&bundle_name);
         create_git_bundle(&submodule_root, &bundle_abs, &commit).with_context(|| {
             format!(
                 "create submodule bundle for {} at {}",
@@ -1445,9 +1476,71 @@ fn prepare_starting_point_git_bundles(
         })?;
         let dest = format!("/tmp/ah-vm-build/git-bundles/{bundle_name}");
         manifest.push_str(&format!("{submodule_path}\t{dest}\t{commit}\n"));
+    }
+
+    std::fs::write(tmp_bundle_root.join("manifest.tsv"), &manifest).with_context(|| {
+        format!(
+            "write git bundle manifest {}",
+            tmp_bundle_root.join("manifest.tsv").display()
+        )
+    })?;
+    std::fs::rename(&tmp_bundle_root, &bundle_root).with_context(|| {
+        format!(
+            "publish clean starting-point git bundle dir {} -> {}",
+            tmp_bundle_root.display(),
+            bundle_root.display()
+        )
+    })?;
+
+    Ok(starting_point_host_files_from_manifest(
+        &bundle_root_rel,
+        &manifest,
+    ))
+}
+
+fn starting_point_bundle_dir_is_complete(bundle_root: &Path) -> bool {
+    bundle_root.join("superproject.bundle").is_file()
+        && bundle_root.join("manifest.tsv").is_file()
+        && std::fs::read_dir(bundle_root)
+            .ok()
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .all(|entry| !entry.file_name().to_string_lossy().ends_with(".bundle.lock"))
+            })
+            .unwrap_or(false)
+}
+
+fn starting_point_host_files_from_manifest(
+    bundle_root_rel: &Path,
+    manifest: &str,
+) -> Vec<StageHostFile> {
+    let mut host_files = vec![StageHostFile {
+        source: bundle_root_rel.join("superproject.bundle").display().to_string(),
+        dest: STARTING_POINT_SUPERPROJECT_BUNDLE_DEST.to_string(),
+        mode: "0644".to_string(),
+        strip: false,
+        cache_key: HostFileCacheKeyMode::Metadata,
+        optional: false,
+    }];
+
+    for line in manifest.lines() {
+        let mut fields = line.split('\t');
+        let Some(_submodule_path) = fields.next() else {
+            continue;
+        };
+        let Some(dest) = fields.next() else {
+            continue;
+        };
+        let Some(_commit) = fields.next() else {
+            continue;
+        };
+        let Some(bundle_name) = Path::new(dest).file_name() else {
+            continue;
+        };
         host_files.push(StageHostFile {
-            source: bundle_rel.display().to_string(),
-            dest,
+            source: bundle_root_rel.join(bundle_name).display().to_string(),
+            dest: dest.to_string(),
             mode: "0644".to_string(),
             strip: false,
             cache_key: HostFileCacheKeyMode::Metadata,
@@ -1455,20 +1548,68 @@ fn prepare_starting_point_git_bundles(
         });
     }
 
-    let manifest_rel = bundle_root_rel.join("manifest.tsv");
-    let manifest_abs = recipe_root_abs.join(&manifest_rel);
-    std::fs::write(&manifest_abs, manifest)
-        .with_context(|| format!("write git bundle manifest {}", manifest_abs.display()))?;
     host_files.push(StageHostFile {
-        source: manifest_rel.display().to_string(),
+        source: bundle_root_rel.join("manifest.tsv").display().to_string(),
         dest: STARTING_POINT_BUNDLE_MANIFEST_DEST.to_string(),
         mode: "0644".to_string(),
         strip: false,
         cache_key: HostFileCacheKeyMode::Metadata,
         optional: false,
     });
+    host_files
+}
 
-    Ok(host_files)
+struct BundleDirLock {
+    path: PathBuf,
+}
+
+impl BundleDirLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let deadline = Instant::now() + STARTING_POINT_BUNDLE_LOCK_TIMEOUT;
+        loop {
+            match std::fs::create_dir(path) {
+                Ok(()) => {
+                    std::fs::write(path.join("owner"), format!("pid={}\n", std::process::id()))
+                        .with_context(|| format!("write bundle lock owner {}", path.display()))?;
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out waiting for starting-point bundle lock {}",
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(STARTING_POINT_BUNDLE_LOCK_POLL);
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("create bundle lock dir {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BundleDirLock {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %error,
+                "failed to remove starting-point bundle lock"
+            );
+        }
+    }
+}
+
+fn unix_epoch_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
 }
 
 fn create_git_bundle(repo_root: &Path, bundle_path: &Path, commit: &str) -> Result<()> {
@@ -2109,6 +2250,68 @@ tags = ["latest"]
         assert_eq!(
             std::fs::read_to_string(stale_checkout.join("tracked.txt")).unwrap(),
             "new\n"
+        );
+    }
+
+    #[test]
+    fn starting_point_git_bundle_preparation_is_concurrent_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git_for_test(&root, &["init", "--quiet"]);
+        run_git_for_test(&root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(&root, &["config", "user.name", "ah-test"]);
+
+        for index in 0..200 {
+            write_file(
+                &root.join(format!("tracked-{index:03}.txt")),
+                &format!("payload {index}\n"),
+            );
+        }
+        run_git_for_test(&root, &["add", "."]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "bundle-race"]);
+        let commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let root = root.clone();
+            let commit = commit.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                prepare_starting_point_git_bundles(&root, &commit, "racecommit")
+                    .map(|host_files| {
+                        host_files.into_iter().map(|host_file| host_file.source).collect::<Vec<_>>()
+                    })
+                    .map_err(|error| format!("{error:#}"))
+            }));
+        }
+
+        let mut sources = Vec::new();
+        for handle in handles {
+            sources.push(
+                handle
+                    .join()
+                    .expect("bundle preparation thread should not panic")
+                    .expect("concurrent bundle preparation should succeed"),
+            );
+        }
+
+        assert_eq!(
+            sources[0], sources[1],
+            "concurrent callers must publish and reuse the same stable carrier paths"
+        );
+        assert!(
+            root.join(STARTING_POINT_BUNDLE_DIR)
+                .join("racecommit")
+                .join("superproject.bundle")
+                .is_file(),
+            "stable bundle directory should be published atomically"
+        );
+        assert!(
+            !root.join(STARTING_POINT_BUNDLE_DIR).join("racecommit.lock").exists(),
+            "bundle lock directory should be released"
         );
     }
 
