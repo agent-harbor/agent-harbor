@@ -114,11 +114,16 @@ const DEFAULT_DISK_GB: u32 = 20;
 /// and configuring SSH access.
 const DEFAULT_SSH_USER: &str = "ah";
 
-/// Timeout for waiting for SSH to become available after VM start.
+/// Environment variable for overriding the SSH readiness timeout.
+const SSH_READY_TIMEOUT_ENV: &str = "AH_QEMU_SSH_READY_TIMEOUT_SECS";
+
+/// Default timeout for waiting for SSH to become available after VM start.
 ///
-/// QEMU VMs with cloud-init typically need 30-90 seconds to boot and
-/// configure SSH, depending on image size and cloud-init modules.
-const SSH_READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// QEMU VMs with cloud-init typically need 30-90 seconds to boot and configure
+/// SSH, but large project starting-point images can spend longer replaying
+/// filesystem state on their first boot. Keep the default generous enough for
+/// those images while still bounding failed launches.
+const DEFAULT_SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Interval between SSH readiness probe attempts.
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
@@ -155,6 +160,17 @@ const SSH_KEY_FILENAME: &str = "ssh_key";
 
 /// Name of the auto-generated SSH public key inside each VM directory.
 const SSH_PUB_KEY_FILENAME: &str = "ssh_key.pub";
+
+/// Non-secret VM artifacts to preserve when a failed launch is about to be
+/// deleted. Do not include cloud-init user-data, the generated private key, or
+/// the NoCloud ISO because those can carry bootstrap credentials.
+const QEMU_DIAGNOSTIC_FILES: &[&str] = &[
+    VM_CONFIG_FILENAME,
+    PID_FILENAME,
+    "serial.log",
+    "meta-data",
+    SSH_PUB_KEY_FILENAME,
+];
 
 // ---------------------------------------------------------------------------
 // Persistent VM configuration
@@ -780,13 +796,14 @@ impl QemuKvmOrchestrator {
         })?;
 
         let key_path = self.ssh_key_path(vm_id);
-        let deadline = Instant::now() + SSH_READY_TIMEOUT;
+        let timeout = ssh_ready_timeout();
+        let deadline = Instant::now() + timeout;
         let mut attempts = 0u32;
 
         info!(
             vm_id = vm_id,
             ssh_port = ssh_port,
-            timeout_secs = SSH_READY_TIMEOUT.as_secs(),
+            timeout_secs = timeout.as_secs(),
             "waiting for SSH to become available"
         );
 
@@ -847,7 +864,7 @@ impl QemuKvmOrchestrator {
         Err(VmError::OperationFailed(format!(
             "timed out after {}s waiting for SSH user '{}' on VM '{}' via host port {}; \
              check {}/serial.log and cloud-init logs in the guest",
-            SSH_READY_TIMEOUT.as_secs(),
+            timeout.as_secs(),
             config.ssh_user,
             vm_id,
             ssh_port,
@@ -1380,6 +1397,36 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         info!(vm_id = %vm, "VM deleted");
 
         Ok(())
+    }
+
+    fn collect_diagnostics(&self, vm: &VmId, dest_dir: &Path) -> Result<Option<PathBuf>, VmError> {
+        let vm_dir = self.vm_dir(vm);
+        if !vm_dir.is_dir() {
+            return Ok(None);
+        }
+
+        let target_dir = dest_dir.join(sanitize_diagnostics_component(vm));
+        fs::create_dir_all(&target_dir).map_err(VmError::Io)?;
+
+        let mut copied = false;
+        for file_name in QEMU_DIAGNOSTIC_FILES {
+            let source = vm_dir.join(file_name);
+            if source.is_file() {
+                fs::copy(&source, target_dir.join(file_name)).map_err(VmError::Io)?;
+                copied = true;
+            }
+        }
+
+        if copied {
+            info!(
+                vm_id = %vm,
+                diagnostics_dir = %target_dir.display(),
+                "collected QEMU VM diagnostics"
+            );
+            Ok(Some(target_dir))
+        } else {
+            Ok(None)
+        }
     }
 
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
@@ -2028,6 +2075,34 @@ fn yaml_kind(value: &serde_yaml::Value) -> &'static str {
     }
 }
 
+fn ssh_ready_timeout() -> Duration {
+    ssh_ready_timeout_from_env(std::env::var(SSH_READY_TIMEOUT_ENV).ok().as_deref())
+}
+
+fn ssh_ready_timeout_from_env(raw: Option<&str>) -> Duration {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_SSH_READY_TIMEOUT)
+}
+
+fn sanitize_diagnostics_component(value: &str) -> String {
+    let mut sanitized = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('-');
+        }
+    }
+    let sanitized = sanitized.trim_matches('-');
+    if sanitized.is_empty() {
+        "vm".to_string()
+    } else {
+        sanitized.to_string()
+    }
+}
+
 /// Check whether a process with the given PID is alive.
 ///
 /// Uses `kill -0` which checks for the existence of a process without
@@ -2512,6 +2587,76 @@ mod tests {
         assert!(!process_state_may_hold_disk(true, Some('X')));
         assert!(process_state_may_hold_disk(true, Some('S')));
         assert!(process_state_may_hold_disk(true, None));
+    }
+
+    #[test]
+    fn ssh_ready_timeout_uses_extended_default_and_env_override() {
+        assert_eq!(
+            ssh_ready_timeout_from_env(None),
+            DEFAULT_SSH_READY_TIMEOUT,
+            "large project starting-point images need more than the old 120s budget"
+        );
+        assert_eq!(
+            ssh_ready_timeout_from_env(Some("42")),
+            Duration::from_secs(42)
+        );
+        assert_eq!(
+            ssh_ready_timeout_from_env(Some("0")),
+            DEFAULT_SSH_READY_TIMEOUT,
+            "zero would disable the launch safety bound and should be ignored"
+        );
+        assert_eq!(
+            ssh_ready_timeout_from_env(Some("not-a-number")),
+            DEFAULT_SSH_READY_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn qemu_collect_diagnostics_preserves_non_secret_boot_artifacts() {
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let dest = tempfile::tempdir().expect("temp diagnostics destination");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().to_path_buf(),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = "vm/with unsafe component";
+        let vm_dir = orch.vm_dir(vm_id);
+        fs::create_dir_all(&vm_dir).expect("create fake VM dir");
+        fs::write(vm_dir.join(VM_CONFIG_FILENAME), b"{\"id\":\"vm\"}").expect("write vm config");
+        fs::write(vm_dir.join("serial.log"), b"boot log").expect("write serial log");
+        fs::write(vm_dir.join(PID_FILENAME), b"123").expect("write pid");
+        fs::write(vm_dir.join("user-data"), b"secret bootstrap token").expect("write user-data");
+        fs::write(vm_dir.join(SSH_KEY_FILENAME), b"private key").expect("write private key");
+        fs::write(vm_dir.join(CLOUD_INIT_ISO_FILENAME), b"secret iso").expect("write iso");
+
+        let copied = orch
+            .collect_diagnostics(&vm_id.to_string(), dest.path())
+            .expect("collect diagnostics")
+            .expect("diagnostics should be copied");
+
+        assert_eq!(
+            copied.file_name().and_then(|name| name.to_str()),
+            Some("vm-with-unsafe-component")
+        );
+        assert_eq!(
+            fs::read(copied.join("serial.log")).expect("read copied serial log"),
+            b"boot log"
+        );
+        assert!(copied.join(VM_CONFIG_FILENAME).exists());
+        assert!(copied.join(PID_FILENAME).exists());
+        assert!(
+            !copied.join("user-data").exists(),
+            "cloud-init user-data can contain bootstrap credentials"
+        );
+        assert!(
+            !copied.join(SSH_KEY_FILENAME).exists(),
+            "generated SSH private keys must not be copied into diagnostics"
+        );
+        assert!(
+            !copied.join(CLOUD_INIT_ISO_FILENAME).exists(),
+            "NoCloud ISO can embed user-data and must stay out of diagnostics"
+        );
     }
 
     #[test]

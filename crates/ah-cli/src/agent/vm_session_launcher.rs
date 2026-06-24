@@ -42,6 +42,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ah_cloud_bootstrap::{
@@ -174,6 +175,7 @@ impl VmSessionLauncher for TartVmSessionLauncher {
 pub struct CloudInitVmSessionLauncher {
     orchestrator: Arc<dyn VmOrchestrator>,
     active_vms: Mutex<HashMap<String, String>>,
+    diagnostics_root: Option<PathBuf>,
 }
 
 impl CloudInitVmSessionLauncher {
@@ -181,6 +183,19 @@ impl CloudInitVmSessionLauncher {
         Arc::new(Self {
             orchestrator,
             active_vms: Mutex::new(HashMap::new()),
+            diagnostics_root: default_vm_diagnostics_root(),
+        })
+    }
+
+    #[cfg(test)]
+    fn new_with_diagnostics_root(
+        orchestrator: Arc<dyn VmOrchestrator>,
+        diagnostics_root: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            orchestrator,
+            active_vms: Mutex::new(HashMap::new()),
+            diagnostics_root: Some(diagnostics_root),
         })
     }
 }
@@ -228,11 +243,19 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
             .create_vm(&opts)
             .map_err(|e| format!("create VM '{}' from image '{}': {e}", spec.vm_name, image))?;
         if let Err(err) = self.orchestrator.start_vm(&vm_id) {
+            let diagnostics = self
+                .diagnostics_root
+                .as_deref()
+                .and_then(|root| collect_vm_launch_diagnostics(&*self.orchestrator, &vm_id, root));
             let _ = self.orchestrator.delete_vm(&vm_id, true);
-            return Err(format!(
-                "start VM '{}' for '{}': {err}",
-                vm_id, spec.vm_name
-            ));
+            let mut detail = format!("start VM '{}' for '{}': {err}", vm_id, spec.vm_name);
+            if let Some(diagnostics) = diagnostics {
+                detail.push_str(&format!(
+                    "; diagnostics preserved at {}",
+                    diagnostics.display()
+                ));
+            }
+            return Err(detail);
         }
         remember_active_vm(&self.active_vms, spec, &vm_id)?;
         Ok(())
@@ -305,6 +328,42 @@ fn take_active_vm(
         .remove(&active_vm_key(spec)))
 }
 
+fn default_vm_diagnostics_root() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AH_VM_DIAGNOSTICS_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(path).join("agent-harbor").join("vm-diagnostics"));
+    }
+    std::env::var_os("HOME").filter(|value| !value.is_empty()).map(|home| {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("agent-harbor")
+            .join("vm-diagnostics")
+    })
+}
+
+fn collect_vm_launch_diagnostics(
+    orchestrator: &dyn VmOrchestrator,
+    vm_id: &str,
+    root: &Path,
+) -> Option<PathBuf> {
+    match orchestrator.collect_diagnostics(&vm_id.to_string(), root) {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %err,
+                diagnostics_root = %root.display(),
+                "failed to collect VM launch diagnostics"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +433,54 @@ mod tests {
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "teardown should force-delete the created VM, got {:?}",
             delete_calls[0].args
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_init_launcher_preserves_diagnostics_before_delete_on_start_failure() {
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let diagnostics_root = tempfile::tempdir().expect("diagnostics root");
+        let mock = Arc::new(
+            MockVmOrchestrator::new()
+                .with_image(image)
+                .with_start_error("timed out waiting for ssh")
+                .with_diagnostic_file("serial.log", b"boot log"),
+        );
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let launcher = CloudInitVmSessionLauncher::new_with_diagnostics_root(
+            orchestrator,
+            diagnostics_root.path().to_path_buf(),
+        );
+        let spec = sample_spec();
+
+        let err = launcher.launch(&spec).await.expect_err("start should fail");
+
+        assert!(
+            err.contains("timed out waiting for ssh"),
+            "start failure should be preserved in error detail: {err}"
+        );
+        assert!(
+            err.contains("diagnostics preserved at"),
+            "launcher should surface the preserved diagnostics path: {err}"
+        );
+        let diagnostic_log = diagnostics_root.path().join("mock-vm-1").join("serial.log");
+        assert_eq!(
+            fs::read(&diagnostic_log).expect("read preserved serial log"),
+            b"boot log"
+        );
+
+        let calls = mock.calls();
+        let collect_index = calls
+            .iter()
+            .position(|call| call.method == "collect_diagnostics")
+            .expect("diagnostics should be collected");
+        let delete_index = calls
+            .iter()
+            .position(|call| call.method == "delete_vm")
+            .expect("failed VM should still be deleted");
+        assert!(
+            collect_index < delete_index,
+            "diagnostics must be copied before deleting the failed VM: {calls:?}"
         );
     }
 

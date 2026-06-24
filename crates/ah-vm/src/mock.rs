@@ -81,6 +81,8 @@ struct MockVm {
     snapshots: HashMap<String, String>,
 }
 
+type MockDiagnosticFiles = Vec<(String, Vec<u8>)>;
+
 /// Record of a single method invocation on [`MockVmOrchestrator`].
 ///
 /// Tests can inspect these records (via [`MockVmOrchestrator::calls`] or
@@ -124,6 +126,10 @@ pub struct MockVmOrchestrator {
     calls: Arc<Mutex<Vec<MethodCall>>>,
     /// Pre-configured exec responses, consumed in FIFO order.
     exec_responses: Arc<Mutex<Vec<ExecResult>>>,
+    /// Optional start failure injected by tests.
+    start_error: Arc<Mutex<Option<String>>>,
+    /// Optional diagnostic files copied by [`VmOrchestrator::collect_diagnostics`].
+    diagnostic_files: Arc<Mutex<MockDiagnosticFiles>>,
     /// Monotonic counter for generating unique VM IDs.
     next_id: AtomicU64,
     /// Monotonic counter for generating unique snapshot IDs.
@@ -142,6 +148,8 @@ impl MockVmOrchestrator {
             image_created_at: Arc::new(Mutex::new(HashMap::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             exec_responses: Arc::new(Mutex::new(Vec::new())),
+            start_error: Arc::new(Mutex::new(None)),
+            diagnostic_files: Arc::new(Mutex::new(Vec::new())),
             next_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
             ssh_base_port: 2200,
@@ -183,6 +191,21 @@ impl MockVmOrchestrator {
     /// response (exit code 0, empty stdout/stderr).
     pub fn push_exec_response(&self, result: ExecResult) {
         self.exec_responses.lock().expect("lock poisoned").push(result);
+    }
+
+    /// Configure [`VmOrchestrator::start_vm`] to fail with the given message.
+    pub fn with_start_error(self, message: &str) -> Self {
+        *self.start_error.lock().expect("lock poisoned") = Some(message.to_owned());
+        self
+    }
+
+    /// Add a file that [`VmOrchestrator::collect_diagnostics`] should copy.
+    pub fn with_diagnostic_file(self, name: &str, contents: &[u8]) -> Self {
+        self.diagnostic_files
+            .lock()
+            .expect("lock poisoned")
+            .push((name.to_owned(), contents.to_vec()));
+        self
     }
 
     /// Get a clone of all recorded method calls, in chronological order.
@@ -392,6 +415,10 @@ impl VmOrchestrator for MockVmOrchestrator {
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
         self.record("start_vm", vec![vm.clone()]);
 
+        if let Some(message) = self.start_error.lock().expect("lock poisoned").clone() {
+            return Err(VmError::OperationFailed(message));
+        }
+
         self.with_vm(vm, |mock_vm| {
             // Idempotent: already running is a no-op.
             if mock_vm.info.state == VmState::Running {
@@ -430,6 +457,29 @@ impl VmOrchestrator for MockVmOrchestrator {
 
         vms.remove(vm);
         Ok(())
+    }
+
+    fn collect_diagnostics(
+        &self,
+        vm: &VmId,
+        dest_dir: &Path,
+    ) -> Result<Option<std::path::PathBuf>, VmError> {
+        self.record(
+            "collect_diagnostics",
+            vec![vm.clone(), format!("dest={}", dest_dir.display())],
+        );
+
+        let diagnostic_files = self.diagnostic_files.lock().expect("lock poisoned").clone();
+        if diagnostic_files.is_empty() {
+            return Ok(None);
+        }
+
+        let target = dest_dir.join(vm);
+        std::fs::create_dir_all(&target).map_err(VmError::Io)?;
+        for (name, contents) in diagnostic_files {
+            std::fs::write(target.join(name), contents).map_err(VmError::Io)?;
+        }
+        Ok(Some(target))
     }
 
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {

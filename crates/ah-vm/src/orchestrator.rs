@@ -464,6 +464,20 @@ pub trait VmOrchestrator: Send + Sync {
     ///   `false`.
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError>;
 
+    /// Copy backend-owned diagnostic files for a VM into `dest_dir`.
+    ///
+    /// Implementations should include non-secret artifacts that remain useful
+    /// after the VM is deleted, such as boot logs and VM metadata. Private SSH
+    /// keys, cloud-init user-data, bootstrap tokens, and other capability
+    /// material must not be copied.
+    ///
+    /// The default returns `Ok(None)` for backends that do not expose local
+    /// diagnostics.
+    fn collect_diagnostics(&self, vm: &VmId, dest_dir: &Path) -> Result<Option<PathBuf>, VmError> {
+        let _ = (vm, dest_dir);
+        Ok(None)
+    }
+
     /// Retrieve metadata and status for a single VM.
     ///
     /// # Errors
