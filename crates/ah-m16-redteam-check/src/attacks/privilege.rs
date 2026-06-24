@@ -223,6 +223,8 @@ fn impersonation_requires_audited_elevation() -> bool {
         "victim-customer-org",
         "operator-alice",
         "investigating a support ticket",
+        // R3 added a credit-amount arg; SuspendCustomer is not a credit, so None.
+        None,
     ) else {
         // An empty reason is rejected at open — a missing-reason here would mean
         // the audited-reason requirement itself regressed; treat as not-required.
