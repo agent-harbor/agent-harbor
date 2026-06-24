@@ -81,6 +81,12 @@ UNIT
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
 NoNewPrivileges=false
+# Cached Layer-2 images may still carry ProtectHome=true, which hides
+# /home/agent from ExecuteAgent credential staging. Keep the stale unit
+# repaired even before the base image is rebuilt.
+ProtectHome=tmpfs
+BindPaths=
+BindPaths=/home/agent
 SystemCallFilter=
 SystemCallFilter=@system-service @chown
 SystemCallFilter=~@resources

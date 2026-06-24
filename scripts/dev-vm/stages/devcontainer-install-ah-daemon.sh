@@ -142,9 +142,23 @@ Requires=ah-bootstrap.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ah server enrollment-agent
+ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+User=ah-enroll
+Group=ah-enroll
+SupplementaryGroups=ah-enroll-admin ah-enroll-client
+StateDirectory=agent-harbor/enrollment-daemon
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/ah/enrollment-daemon
 Restart=on-failure
 RestartSec=2s
+NoNewPrivileges=false
+ProtectHome=tmpfs
+ReadWritePaths=/var/lib/ah/enrollment-daemon
+BindPaths=/home/agent
+SystemCallFilter=@system-service @chown
+SystemCallFilter=~@resources
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+AmbientCapabilities=CAP_CHOWN
 
 [Install]
 WantedBy=multi-user.target

@@ -256,6 +256,9 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
             && script.contains("NoNewPrivileges=false")
+            && script.contains("ProtectHome=tmpfs")
+            && script.contains("BindPaths=")
+            && script.contains("BindPaths=/home/agent")
             && script.contains("ConditionPathExists=")
             && script.contains("SystemCallFilter=@system-service @chown")
             && script.contains("SystemCallFilter=~@resources")
@@ -1984,6 +1987,36 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             && !unit.contains("SystemCallFilter=@system-service ~@resources")
             && !unit.contains("SystemCallFilter=@system-service @chown ~@resources"),
         "Ubuntu enrollment-agent unit must keep allow/deny syscall filters on separate directives"
+    );
+
+    let devcontainer_stage =
+        fs::read_to_string(repo.join("scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh"))
+            .expect("read devcontainer daemon install stage");
+    assert!(
+        devcontainer_stage.contains(
+            "ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon"
+        ) && devcontainer_stage.contains("User=ah-enroll")
+            && devcontainer_stage.contains("Group=ah-enroll")
+            && devcontainer_stage
+                .contains("SupplementaryGroups=ah-enroll-admin ah-enroll-client"),
+        "devcontainer systemd fallback must run the enrollment daemon with the same \
+         dedicated account and group memberships as packaged VM units"
+    );
+    assert!(
+        devcontainer_stage.contains("NoNewPrivileges=false")
+            && devcontainer_stage.contains("ProtectHome=tmpfs")
+            && devcontainer_stage.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon")
+            && devcontainer_stage.contains("BindPaths=/home/agent"),
+        "devcontainer systemd fallback must keep the sudo drop-privs bridge usable and \
+         expose only the dedicated agent home for ExecuteAgent credential staging"
+    );
+    assert!(
+        devcontainer_stage.contains("SystemCallFilter=@system-service @chown")
+            && devcontainer_stage.contains("SystemCallFilter=~@resources")
+            && devcontainer_stage.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
+            && devcontainer_stage.contains("AmbientCapabilities=CAP_CHOWN"),
+        "devcontainer systemd fallback must keep the chown/capability contract needed \
+         by enrollment sockets and the narrow sudo drop-privs bridge"
     );
 
     let ubuntu_bootstrap = fs::read_to_string(
