@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -434,6 +435,21 @@ pub trait VmOrchestrator: Send + Sync {
     /// - [`VmError::NotFound`] if no VM with the given ID exists.
     /// - [`VmError::Timeout`] if a graceful shutdown does not complete in time.
     fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError>;
+
+    /// Stop a running VM with a caller-specified graceful timeout budget.
+    ///
+    /// `graceful_timeout` applies only when `force` is `false`; forced stops
+    /// use the backend's force-stop deadline. Backends that cannot override
+    /// their native graceful timeout may keep the default implementation.
+    fn stop_vm_with_timeout(
+        &self,
+        vm: &VmId,
+        force: bool,
+        graceful_timeout: Option<Duration>,
+    ) -> Result<(), VmError> {
+        let _ = graceful_timeout;
+        self.stop_vm(vm, force)
+    }
 
     /// Delete a VM and all its associated resources (disks, snapshots, config).
     ///

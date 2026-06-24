@@ -77,4 +77,4 @@ AH_NIX_DEVSHELL = "vm-review"
 AH_AGENT_NIX_DEVELOP = "auto"
 
 [shutdown]
-graceful_timeout_secs = 60
+graceful_timeout_secs = 300

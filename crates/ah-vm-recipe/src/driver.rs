@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmMount,
@@ -665,7 +665,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         // 8. Shutdown + finalize.
-        let shutdown = stop_vm_for_recipe_shutdown(self.orch.as_ref(), &vm_id)?;
+        let shutdown_timeout = Duration::from_secs(recipe.shutdown.graceful_timeout_secs);
+        let shutdown = stop_vm_for_recipe_shutdown(self.orch.as_ref(), &vm_id, shutdown_timeout)?;
         if matches!(shutdown, RecipeShutdown::ForcedAfterTimeout) && !build_failed {
             let failure =
                 "graceful VM shutdown timed out; forced stop completed, refusing image capture"
@@ -1014,8 +1015,9 @@ enum RecipeShutdown {
 fn stop_vm_for_recipe_shutdown<O: VmOrchestrator + ?Sized>(
     orch: &O,
     vm_id: &VmId,
+    graceful_timeout: Duration,
 ) -> anyhow::Result<RecipeShutdown> {
-    match orch.stop_vm(vm_id, false) {
+    match orch.stop_vm_with_timeout(vm_id, false, Some(graceful_timeout)) {
         Ok(()) => Ok(RecipeShutdown::Graceful),
         Err(VmError::Timeout) => {
             tracing::warn!(
@@ -1149,6 +1151,7 @@ pub struct MockOrchestrator {
     extra_calls: Mutex<Vec<String>>,
     next_image_digest: Mutex<Option<String>>,
     graceful_stop_timeouts_remaining: Mutex<usize>,
+    graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
 }
 
@@ -1166,6 +1169,7 @@ impl MockOrchestrator {
             extra_calls: Mutex::new(Vec::new()),
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
             graceful_stop_timeouts_remaining: Mutex::new(0),
+            graceful_stop_timeout_secs: Mutex::new(Vec::new()),
             image_capture_hygiene_users: Mutex::new(Vec::new()),
         }
     }
@@ -1178,6 +1182,11 @@ impl MockOrchestrator {
     /// Make the next N graceful stop calls return [`VmError::Timeout`].
     pub fn timeout_next_graceful_stops(&self, count: usize) {
         *self.graceful_stop_timeouts_remaining.lock().unwrap() = count;
+    }
+
+    /// Return graceful stop timeout budgets passed by the recipe driver.
+    pub fn graceful_stop_timeout_secs(&self) -> Vec<Option<u64>> {
+        self.graceful_stop_timeout_secs.lock().unwrap().clone()
     }
 
     /// Return the ordered list of method invocations (inner + SC4 extensions).
@@ -1233,6 +1242,20 @@ impl VmOrchestrator for MockOrchestrator {
             }
         }
         result
+    }
+    fn stop_vm_with_timeout(
+        &self,
+        vm: &VmId,
+        force: bool,
+        graceful_timeout: Option<Duration>,
+    ) -> Result<(), VmError> {
+        if !force {
+            self.graceful_stop_timeout_secs
+                .lock()
+                .unwrap()
+                .push(graceful_timeout.map(|value| value.as_secs()));
+        }
+        self.stop_vm(vm, force)
     }
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
         self.inner.delete_vm(vm, force)
@@ -1476,6 +1499,66 @@ tags = ["latest"]
         assert!(
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "successful build VM cleanup should be forced because the image was already finalized: {delete_calls:?}"
+        );
+    }
+
+    #[test]
+    fn driver_passes_recipe_shutdown_timeout_to_orchestrator() {
+        let log_path = test_log_path("recipe-shutdown-timeout");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+
+[shutdown]
+graceful_timeout_secs = 137
+"#;
+
+        driver
+            .build(
+                &Recipe::from_str(recipe_toml).unwrap(),
+                recipe_toml.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build");
+
+        let observed = mock.graceful_stop_timeout_secs();
+        write(
+            &log_path,
+            &format!("observed graceful stop timeouts: {observed:?}\n"),
+        );
+        assert_eq!(
+            observed,
+            vec![Some(137)],
+            "recipe [shutdown].graceful_timeout_secs must reach the VM backend; diagnostic log: {}",
+            log_path.display()
         );
     }
 

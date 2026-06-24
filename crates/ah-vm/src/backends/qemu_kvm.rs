@@ -1274,6 +1274,15 @@ impl VmOrchestrator for QemuKvmOrchestrator {
     }
 
     fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.stop_vm_with_timeout(vm, force, None)
+    }
+
+    fn stop_vm_with_timeout(
+        &self,
+        vm: &VmId,
+        force: bool,
+        graceful_timeout: Option<Duration>,
+    ) -> Result<(), VmError> {
         // Verify the VM exists.
         let mut config = self.load_vm_config(vm)?;
 
@@ -1299,8 +1308,15 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 return Err(VmError::Timeout);
             }
         } else {
+            let graceful_timeout = graceful_timeout.unwrap_or(GRACEFUL_SHUTDOWN_TIMEOUT);
+
             // Graceful shutdown: try QEMU monitor command first, then SIGTERM.
-            info!(vm_id = %vm, pid = pid, "gracefully stopping VM");
+            info!(
+                vm_id = %vm,
+                pid = pid,
+                timeout_secs = graceful_timeout.as_secs(),
+                "gracefully stopping VM"
+            );
 
             // Try to send ACPI powerdown via the monitor socket.
             // This asks the guest OS to shut down cleanly.
@@ -1314,7 +1330,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             }
 
             // Wait for the process to exit.
-            let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+            let deadline = Instant::now() + graceful_timeout;
             while Instant::now() < deadline {
                 if !process_may_still_hold_disk(pid) {
                     break;
