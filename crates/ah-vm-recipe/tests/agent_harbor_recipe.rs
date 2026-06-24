@@ -1804,6 +1804,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS enrollment daemon must not deny the chown/chgrp syscall family; \
          it needs unprivileged group ownership changes for its M11 control/router sockets"
     );
+    assert!(
+        nix_module.contains("CapabilityBoundingSet = [ \"CAP_CHOWN\" ]")
+            && nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" ]"),
+        "NixOS enrollment daemon must retain CAP_CHOWN so hardened VM guests can apply \
+         M11 group ownership to control/router sockets"
+    );
 
     let nix_base =
         fs::read_to_string(repo.join("nix/ah-linux-nixos-base.nix")).expect("read NixOS base");
@@ -1885,6 +1891,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         !unit.contains("~@privileged"),
         "Ubuntu enrollment-agent unit must not deny the chown/chgrp syscall family; \
          it needs unprivileged group ownership changes for its M11 control/router sockets"
+    );
+    assert!(
+        unit.contains("CapabilityBoundingSet=CAP_CHOWN")
+            && unit.contains("AmbientCapabilities=CAP_CHOWN"),
+        "Ubuntu enrollment-agent unit must retain CAP_CHOWN so hardened guests can apply \
+         M11 group ownership to control/router sockets"
     );
     assert!(
         unit.contains("SystemCallFilter=@system-service\n")

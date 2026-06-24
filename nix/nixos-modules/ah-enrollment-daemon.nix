@@ -262,8 +262,16 @@ in
         ];
         SystemCallErrorNumber = "EPERM";
 
-        CapabilityBoundingSet = "";
-        AmbientCapabilities = "";
+        # The daemon applies the M11 socket/state ownership plan itself:
+        # control socket -> ah-enroll-admin, router socket ->
+        # ah-enroll-client. In hardened systemd services an
+        # unprivileged same-owner chgrp can still fail under the empty
+        # capability set observed in VM guests, so keep the single
+        # capability needed for those ownership changes. ProtectSystem
+        # + ReadWritePaths + RuntimeDirectory still confine the files
+        # the daemon can reach.
+        CapabilityBoundingSet = [ "CAP_CHOWN" ];
+        AmbientCapabilities = [ "CAP_CHOWN" ];
 
         LimitNOFILE = 65536;
         TasksMax = 4096;

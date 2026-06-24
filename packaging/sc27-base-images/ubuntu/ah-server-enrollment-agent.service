@@ -48,8 +48,12 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@resources
 SystemCallErrorNumber=EPERM
 
-CapabilityBoundingSet=
-AmbientCapabilities=
+# Required for the daemon to apply M11 group ownership to its control
+# and router sockets after bind. The filesystem sandbox below still
+# confines writable state to /var/lib/ah/enrollment-daemon and the
+# systemd runtime directory.
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=CAP_CHOWN
 
 LimitNOFILE=65536
 TasksMax=4096
