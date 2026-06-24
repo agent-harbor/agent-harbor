@@ -32,7 +32,8 @@ use ah_cli::server::internal_routing::{
 };
 use ah_cli::server::pull_rpc_dispatcher::serve_connection_fenced;
 use ah_executor_control_proto::{
-    BranchFilePayload, BranchFileWrittenPayload, PullRpcError, SessionDiffPayload,
+    BranchFilePayload, BranchFileWrittenPayload, FencedPullRpcRequest, PullRpcError,
+    PullRpcRequest, RpcFencing, SessionDiffPayload,
 };
 use ah_local_db::{
     AnyPool, CommandJournalStore, CommandState, CommandStore, Database, DeliveryDecision,
@@ -765,6 +766,235 @@ async fn non_idempotent_exec_crash_in_started_reports_outcome_unknown() {
     assert_eq!(
         journal.get("ni-crash").await.unwrap().unwrap().state,
         JournalState::OutcomeUnknown
+    );
+}
+
+// ===========================================================================
+// 8b. non_idempotent_exec_dispatch_crash_reports_outcome_unknown
+//     (the REAL dispatch path — the proof missing from the store-level tests above)
+// ===========================================================================
+
+/// Per-test diagnostic log (repo convention: unique file per test).
+fn m5_test_log(test_name: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from("target/test-logs/ah-cli");
+    std::fs::create_dir_all(&dir).expect("create m5 test log directory");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time after epoch")
+        .as_nanos();
+    let path = dir.join(format!(
+        "durable-m5-{test_name}-{}-{now}.log",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        format!("test_name={test_name}\npid={}\n", std::process::id()),
+    )
+    .expect("write m5 test log");
+    path
+}
+
+/// A `LocalServices` whose `execute_agent` HANGS forever on the first call (so we
+/// can abort the dispatch future to model a crash AFTER `mark_started` commits
+/// but BEFORE the terminal journal write) and increments a side-effect counter
+/// on every entry. Later calls would return Ok — but after recovery the journal
+/// gate must prevent any second entry.
+struct HangingExecuteAgentService {
+    exec_calls: Arc<AtomicU32>,
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ah_cli::server::pull_rpc_dispatcher::LocalServices for HangingExecuteAgentService {
+    async fn get_session_diff(
+        &self,
+        _session_id: &str,
+    ) -> Result<SessionDiffPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("unused"))
+    }
+
+    async fn read_branch_file(
+        &self,
+        _b: &str,
+        _p: &str,
+    ) -> Result<BranchFilePayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("unused"))
+    }
+
+    async fn write_branch_file(
+        &self,
+        _b: &str,
+        _p: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("unused"))
+    }
+
+    async fn execute_agent(
+        &self,
+        _request: ah_cli::server::pull_rpc_dispatcher::ExecuteAgentRequest<'_>,
+    ) -> Result<ah_executor_control_proto::AgentExitPayload, PullRpcError> {
+        // The irreversible side effect "happens" here.
+        self.exec_calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        // Model a crash mid-side-effect: never reach the terminal journal write.
+        std::future::pending::<()>().await;
+        unreachable!("pending() never resolves")
+    }
+}
+
+fn fenced_execute_agent(operation_id: &str, shard: &str, epoch: i64) -> FencedPullRpcRequest {
+    FencedPullRpcRequest {
+        fencing: RpcFencing {
+            cell_id: CELL.to_string(),
+            org_id: "org".to_string(),
+            shard_id: shard.to_string(),
+            shard_epoch: epoch,
+            // The command_id IS the operation identity carried on the RPC.
+            operation_id: operation_id.to_string(),
+        },
+        request: PullRpcRequest::ExecuteAgent {
+            session_id: Some("vm-session-m5".to_string()),
+            agent: "claude".to_string(),
+            prompt: Some("do the irreversible thing".to_string()),
+            cwd: None,
+            model: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: Vec::new(),
+        },
+    }
+}
+
+/// THE proof the M5 deliverable was missing: drive the REAL fenced dispatch path
+/// (`dispatch_fenced`), crash a non-idempotent `ExecuteAgent` AFTER `mark_started`
+/// commits but BEFORE the terminal write, run the boot `recover_on_restart` over
+/// the SAME durable DB, then redeliver the SAME command_id and assert (a) the
+/// side effect did NOT run again and (b) the dispatcher returns `OutcomeUnknown`.
+/// Finally drive the gateway worker and assert the `commands` row reaches
+/// `outcome_unknown` via `mark_outcome_unknown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_idempotent_exec_dispatch_crash_reports_outcome_unknown() {
+    let log = m5_test_log("non-idempotent-exec-dispatch-crash-outcome-unknown");
+    let (_db, pool) = fresh_pool().await;
+    let shard = shard_id_for("org", "session", "0");
+    let command_id = "ni-dispatch-crash";
+
+    let exec_calls = Arc::new(AtomicU32::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let services: Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices> =
+        Arc::new(HangingExecuteAgentService {
+            exec_calls: exec_calls.clone(),
+            started: started.clone(),
+        });
+
+    // ---- Pre-crash process: fence + dispatch the non-idempotent ExecuteAgent.
+    // The journal commits `mark_started` BEFORE calling execute_agent; the
+    // service then hangs, modelling a crash mid-side-effect. We abort the
+    // dispatch future to leave the journal in `started` with NO terminal. ----
+    let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+    let req1 = fenced_execute_agent(command_id, &shard, 1);
+    let services_for_task = services.clone();
+    let task = tokio::spawn(async move {
+        ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+            services_for_task.as_ref(),
+            &fence,
+            req1,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap_or_else(|_| panic!("execute_agent never started; log: {}", log.display()));
+    // Crash: drop/abort the in-flight dispatch between the mark_started commit and
+    // the terminal write.
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "the side effect ran exactly once pre-crash; log: {}",
+        log.display()
+    );
+    // The journal recorded `started` (no terminal).
+    let journal = CommandJournalStore::new(&pool);
+    assert_eq!(
+        journal.get(command_id).await.unwrap().unwrap().state,
+        JournalState::Started,
+        "journal is in `started` after the crash; log: {}",
+        log.display()
+    );
+
+    // ---- Boot recovery on the SAME durable DB: sweep `started` non-idempotent
+    // commands to `outcome_unknown`. This is the call the executor runs ONCE at
+    // boot (wired into build_executor_epoch_fence). ----
+    let fence2 = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+    let swept = fence2.recover_on_restart().await.unwrap();
+    assert_eq!(
+        swept,
+        1,
+        "recover_on_restart swept the crashed command to outcome_unknown; log: {}",
+        log.display()
+    );
+
+    // ---- Redeliver the SAME command_id through the REAL dispatch path. Assert
+    // the side effect does NOT run again AND the dispatcher returns OutcomeUnknown. ----
+    let req2 = fenced_execute_agent(command_id, &shard, 1);
+    let resp =
+        ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(services.as_ref(), &fence2, req2)
+            .await;
+    match resp {
+        ah_executor_control_proto::PullRpcResponse::OutcomeUnknown {
+            command_id: reported,
+            ..
+        } => assert_eq!(reported, command_id),
+        other => panic!(
+            "redelivery must return OutcomeUnknown, got {other:?}; log: {}",
+            log.display()
+        ),
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "the non-idempotent side effect is NEVER auto-re-executed after a crash in `started`; log: {}",
+        log.display()
+    );
+
+    // ---- Gateway-worker level: the executor's OutcomeUnknown must drive the
+    // `commands` row to `outcome_unknown` via `mark_outcome_unknown`. We stand up
+    // the REAL serve_connection_fenced executor over loopback QUIC backed by the
+    // SAME durable pool (whose journal already holds command_id as
+    // outcome_unknown), enqueue the command, and run the real worker drain. ----
+    register_node(&pool, "gateway-m5").await;
+    let executor_id = "exec-m5-ou";
+    let (presence, _server_task, _client, _conn, _ec) = stand_up_executor(&pool, executor_id).await;
+    let store = CommandStore::new(&pool);
+    let gw = ExecutorGatewayStore::new(&pool);
+    gw.claim(CELL, executor_id, "gateway-m5", 300).await.unwrap();
+    let mut cmd = mk_cmd(command_id, executor_id, &shard, 1, false);
+    cmd.payload = Some(r#"{"agent":"claude","prompt":"do the irreversible thing"}"#.to_string());
+    store.enqueue(&cmd).await.unwrap();
+
+    for _ in 0..8 {
+        command_dispatch_worker::drain_once(&pool, &presence, "gateway-m5").await;
+        if store.state_of(command_id).await.unwrap() == Some(CommandState::OutcomeUnknown) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        store.state_of(command_id).await.unwrap(),
+        Some(CommandState::OutcomeUnknown),
+        "the gateway worker surfaced the executor's OutcomeUnknown to the commands row; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "no re-execution anywhere along the redelivery + worker path; log: {}",
+        log.display()
     );
 }
 

@@ -299,6 +299,20 @@ pub enum PullRpcResponse {
     SessionLogs(SessionLogsPayload),
     /// LR3: result of `ExecuteAgent`.
     AgentExited(AgentExitPayload),
+    /// Durable-Execution-State-and-HA M5 (§4): a non-idempotent command whose
+    /// side effect was observed mid-flight (`started`) when a crash occurred —
+    /// the executor cannot tell whether the irreversible effect completed, so it
+    /// reports `outcome_unknown` and **never** auto-re-executes. The gateway
+    /// surfaces this upstream via `commands.state = outcome_unknown`. Additive:
+    /// only the executor's journal-gated path emits this, so existing peers that
+    /// never trigger the crash window stay compatible.
+    OutcomeUnknown {
+        /// The command identity (the RPC's `operation_id` / `command_id`).
+        command_id: String,
+        /// Optional human-readable detail for operators.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     /// Acknowledgement for `Heartbeat` and `Goodbye`. No body.
     Ack,
     /// Responder-side error. Carries a stable `code` so callers can map

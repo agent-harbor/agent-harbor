@@ -26,7 +26,9 @@ use ah_executor_control_proto::{
     SessionDiffPathPayload, SessionDiffPayload, SessionLogsPayload, read_frame_bytes, read_message,
     write_message,
 };
-use ah_local_db::{AnyPool, EpochCheck, ExecutorEpochStore};
+use ah_local_db::{
+    AnyPool, CommandJournalStore, DeliveryDecision, EpochCheck, ExecutorEpochStore, JournalState,
+};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -45,6 +47,23 @@ impl ExecutorEpochFence {
     /// Wrap the executor-local connection pool.
     pub fn new(pool: AnyPool) -> Self {
         Self { pool }
+    }
+
+    /// The executor-local durable connection pool that backs both the
+    /// accepted-epoch fence and the non-idempotent command journal
+    /// (Durable-Execution-State-and-HA M5 §4). The journal gate runs over this
+    /// same pool so the de-dupe state shares the executor's durable DB.
+    pub fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+
+    /// **Restart recovery (§4).** Run ONCE per executor process at boot, before
+    /// serving begins: sweeps every non-idempotent command still in `started`
+    /// (a crash was observed mid-side-effect) to `outcome_unknown` so it is
+    /// never auto-re-executed, and resets idempotent `started` entries to
+    /// `received`. Returns the number of entries that became `outcome_unknown`.
+    pub async fn recover_on_restart(&self) -> Result<u64, ah_local_db::JournalError> {
+        CommandJournalStore::new(&self.pool).recover_on_restart().await
     }
 
     /// Check-and-record an RPC's fencing tuple. `Ok(())` when accepted (and the
@@ -90,7 +109,125 @@ pub async fn dispatch_fenced(
     if let Err(envelope) = fence.check(&fenced.fencing).await {
         return PullRpcResponse::Error(envelope);
     }
+    // Durable-Execution-State-and-HA M5 (§4): the non-idempotent verb
+    // (`ExecuteAgent`) runs behind the executor-local command journal so a
+    // crash-then-redelivery cannot double-execute an irreversible side effect.
+    // The journal key is the RPC's `operation_id` (== the gateway's
+    // `command_id`). Idempotent verbs keep their original behaviour (the journal
+    // gate is not on their path). The gate runs AFTER the epoch fence passes.
+    if matches!(fenced.request, PullRpcRequest::ExecuteAgent { .. }) {
+        return dispatch_non_idempotent_journaled(
+            services,
+            fence.pool(),
+            &fenced.fencing.operation_id,
+            fenced.request,
+        )
+        .await;
+    }
     dispatch(services, fenced.request).await
+}
+
+/// Durable-Execution-State-and-HA M5 (§4): run a NON-idempotent command behind
+/// the executor-local command journal so a crash-then-redelivery never
+/// double-executes the irreversible side effect.
+///
+/// Ordering is the whole point: [`CommandJournalStore::mark_started`] is
+/// committed to the durable DB **before** [`LocalServices::execute_agent`] runs;
+/// a crash in that window is swept to `outcome_unknown` by
+/// [`ExecutorEpochFence::recover_on_restart`] at the next boot and is never
+/// re-run. On a redelivery the journal short-circuits:
+///
+/// - completed (`succeeded`/`failed`) → the STORED [`PullRpcResponse`] is
+///   returned without re-running;
+/// - mid-flight (`started`) or already `outcome_unknown` →
+///   [`PullRpcResponse::OutcomeUnknown`] is returned without re-running.
+async fn dispatch_non_idempotent_journaled(
+    services: &dyn LocalServices,
+    pool: &AnyPool,
+    command_id: &str,
+    request: PullRpcRequest,
+) -> PullRpcResponse {
+    let journal = CommandJournalStore::new(pool);
+    let decision = match journal.begin_or_dedupe(command_id, false).await {
+        Ok(d) => d,
+        Err(e) => {
+            return PullRpcResponse::Error(PullRpcError::internal(format!(
+                "command journal begin_or_dedupe failed: {e}"
+            )));
+        }
+    };
+    match decision {
+        DeliveryDecision::Execute => {
+            // CRITICAL: `mark_started` must be durably committed BEFORE the side
+            // effect runs, so a crash before the terminal write is recoverable
+            // as `outcome_unknown`.
+            if let Err(e) = journal.mark_started(command_id).await {
+                return PullRpcResponse::Error(PullRpcError::internal(format!(
+                    "command journal mark_started failed: {e}"
+                )));
+            }
+            let response = dispatch(services, request).await;
+            // Persist the terminal outcome with the serialized response so a
+            // later redelivery returns the SAME wire result without re-running.
+            let result = serde_json::to_string(&response).ok();
+            let terminal = match &response {
+                PullRpcResponse::Error(_) => {
+                    journal.mark_failed(command_id, result.as_deref()).await
+                }
+                _ => journal.mark_succeeded(command_id, result.as_deref()).await,
+            };
+            if let Err(e) = terminal {
+                warn!(
+                    component = "pull-rpc-dispatcher",
+                    command_id = %command_id,
+                    error = %e,
+                    "M5: failed to record terminal journal state after non-idempotent dispatch"
+                );
+            }
+            response
+        }
+        DeliveryDecision::ReturnStored(state, stored) => {
+            // A completed non-idempotent command is being redelivered: return
+            // the stored result; the side effect is NOT re-run.
+            debug!(
+                component = "pull-rpc-dispatcher",
+                command_id = %command_id,
+                state = %state.as_str(),
+                "M5: redelivery of completed non-idempotent command; returning stored result (no re-exec)"
+            );
+            decode_stored_response(command_id, state, stored)
+        }
+        DeliveryDecision::OutcomeUnknown(_) => {
+            warn!(
+                component = "pull-rpc-dispatcher",
+                command_id = %command_id,
+                "M5: non-idempotent command observed mid-flight/outcome_unknown on redelivery; reporting OutcomeUnknown (no re-exec)"
+            );
+            PullRpcResponse::OutcomeUnknown {
+                command_id: command_id.to_string(),
+                message: Some(
+                    "non-idempotent command crashed in `started`; outcome unknown, never auto-re-executed".to_string(),
+                ),
+            }
+        }
+    }
+}
+
+/// Decode the JSON `PullRpcResponse` stored in the journal for a completed
+/// non-idempotent command. A missing/undecodable result falls back to a
+/// structured `internal` error rather than re-running the side effect.
+fn decode_stored_response(
+    command_id: &str,
+    state: JournalState,
+    stored: Option<String>,
+) -> PullRpcResponse {
+    match stored.as_deref().and_then(|s| serde_json::from_str::<PullRpcResponse>(s).ok()) {
+        Some(resp) => resp,
+        None => PullRpcResponse::Error(PullRpcError::internal(format!(
+            "command {command_id} is journaled {} but its stored result could not be decoded",
+            state.as_str()
+        ))),
+    }
 }
 
 use crate::server::enrollment_pool::EnrollmentActivity;

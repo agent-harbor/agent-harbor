@@ -934,6 +934,12 @@ async fn run_enrollment_task(
 /// process restart. Returns `None` (with a warning) when the DB cannot be
 /// opened, so the caller can fall back to the unfenced serving path rather than
 /// dropping all RPCs.
+/// Process-wide guard so the M5 command-journal restart recovery runs exactly
+/// once per executor process, even though [`build_executor_epoch_fence`] is
+/// invoked per inbound connection.
+static EXECUTOR_JOURNAL_RECOVERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 async fn build_executor_epoch_fence()
 -> Option<crate::server::pull_rpc_dispatcher::ExecutorEpochFence> {
     let db_path = ah_daemon::recorder::default_daemon_db_path();
@@ -950,9 +956,32 @@ async fn build_executor_epoch_fence()
     }
     let url = format!("sqlite:{}", db_path.to_string_lossy());
     match ah_local_db::Database::open(&url, &Default::default()).await {
-        Ok(db) => Some(crate::server::pull_rpc_dispatcher::ExecutorEpochFence::new(
-            db.pool().clone(),
-        )),
+        Ok(db) => {
+            let fence =
+                crate::server::pull_rpc_dispatcher::ExecutorEpochFence::new(db.pool().clone());
+            // M5 §4: run the executor-local command-journal restart recovery
+            // ONCE per process, before any serving begins. It sweeps every
+            // non-idempotent command still in `started` (a crash was observed
+            // mid-side-effect) to `outcome_unknown` so it is never
+            // auto-re-executed. The fence is built per-connection, so a
+            // process-wide guard ensures the sweep runs exactly once.
+            if !EXECUTOR_JOURNAL_RECOVERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                match fence.recover_on_restart().await {
+                    Ok(n) if n > 0 => info!(
+                        component = "ah-enrollment-pool",
+                        count = n,
+                        "M5: restart recovery swept non-idempotent `started` commands to outcome_unknown"
+                    ),
+                    Ok(_) => {}
+                    Err(err) => warn!(
+                        component = "ah-enrollment-pool",
+                        error = %err,
+                        "M5: command-journal restart recovery failed; non-idempotent crash-window commands may not be swept"
+                    ),
+                }
+            }
+            Some(fence)
+        }
         Err(err) => {
             warn!(
                 component = "ah-enrollment-pool",

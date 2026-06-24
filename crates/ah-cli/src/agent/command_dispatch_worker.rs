@@ -222,6 +222,27 @@ async fn dispatch_command(
                 "M5: command RPC returned error"
             );
         }
+        Ok(PullRpcResponse::OutcomeUnknown {
+            command_id: reported_id,
+            message,
+        }) => {
+            // M5 §4: the executor crashed mid-side-effect for this non-idempotent
+            // command (observed in `started` on redelivery). The outcome is
+            // unknowable, so the command is surfaced upstream as
+            // `outcome_unknown` and NEVER auto-re-executed; resolution needs a
+            // command-specific probe / reconciliation / operator action.
+            let result = serde_json::json!({
+                "outcome": "unknown",
+                "command_id": reported_id,
+                "message": message,
+            })
+            .to_string();
+            let _ = store.mark_outcome_unknown(&cmd.command_id, Some(&result)).await;
+            warn!(
+                command_id = %cmd.command_id,
+                "M5: command reported outcome_unknown by executor (non-idempotent crash window); surfaced upstream, not re-executed"
+            );
+        }
         Ok(resp) => {
             let result = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
             let _ = store.mark_succeeded(&cmd.command_id, Some(&result)).await;
