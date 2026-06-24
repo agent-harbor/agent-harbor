@@ -812,10 +812,23 @@ impl<'a> OrgMove<'a> {
         }
         // instance_leases carry team_id (= org) but NOT cell_id; they are bound to
         // the org's shard, which we just re-homed, so they follow the org with the
-        // shard. We re-stamp the leases' executor_gateways' cell too (the gateway
-        // for an executor follows the cell that now owns the org's commands).
-        // No lease row is deleted on the source or created on the target — the
-        // SAME lease rows survive, so no instance is leaked on either side.
+        // shard. No lease row is deleted on the source or created on the target —
+        // the SAME lease rows survive, so no instance is leaked on either side.
+        //
+        // executor_gateways are NOT re-stamped here, and deliberately so: the
+        // table is keyed by `executor_id` (PRIMARY KEY) with no org_id/team_id
+        // column — a gateway owns one executor's QUIC connection INDEPENDENT of
+        // which orgs/teams that executor serves (see `executor_gateways.rs`), so
+        // there is no such thing as "this org's gateway rows" to move. Gateway
+        // ownership re-binds via the relocated `commands`: after cutover the org's
+        // command rows carry the target cell, and the gateway that owns the
+        // executor consumes its commands for whichever cell now owns them. On
+        // failover the row is reclaimed on reconnect (reconnect + reassignment,
+        // never connection adoption). Because gateways are per-executor and not
+        // org-scoped, leaving them untouched leaks nothing for this org: the
+        // move's leak-freedom invariant is measured over the org-scoped,
+        // cell-stamped state (shards/operations/commands + the leases/sessions
+        // that hang off the shard), which is exactly what we re-home above.
         tx.commit().await?;
         Ok(moved)
     }
