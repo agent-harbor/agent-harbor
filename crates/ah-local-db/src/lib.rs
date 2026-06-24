@@ -30,6 +30,7 @@ pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod session_events;
+pub mod shard_coordinator;
 pub mod shards;
 pub mod team_membership;
 pub mod tenant;
@@ -182,6 +183,19 @@ pub use org_cell_directory::{
 pub use shards::{
     ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
     ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+};
+
+/// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
+/// the *optional, off-by-default* long-lived in-memory single-writer added only
+/// for a demonstrably hot shard. [`PostgresShardCoordinator`] claims shard
+/// leases over the M4 [`ShardStore`], runs the per-shard [`ShardActor`], and
+/// fails a dead owner's shards over to a peer at `epoch + 1`; [`ShardSessionApi`]
+/// is the unchanged write API served either by the DB-claimed executor (default)
+/// or the actor (enabled); [`ActorLocalitySignal`] is the typed load signal.
+pub use shard_coordinator::{
+    ActorLocalitySignal, CoordinatorConfig, CoordinatorError, CoordinatorResult,
+    DbClaimedShardExecutor, PostgresShardCoordinator, ShardActor, ShardActorHandle,
+    ShardSessionApi, SessionWrite,
 };
 
 /// Executor-side accepted-epoch store (Durable-Execution-State-and-HA M4 §4):

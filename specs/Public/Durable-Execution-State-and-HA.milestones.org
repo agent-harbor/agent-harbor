@@ -4,7 +4,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :current_milestone: M9 (completed — cell-based topology landed: the org→cell directory + routing-generation (routing-epoch) fencing, the explicit cell-boundary signal, async cross-cell aggregation, and the cell-to-cell org move via the durable migration machinery. M1–M10 complete; only M11 (team-actor shard ownership) remains deferred)
+  :current_milestone: M11 (completed — team-actor shard ownership landed as the OPTIONAL, off-by-default axis-1 model: PostgresShardCoordinator claims shard leases over the M4 ShardStore and runs a long-lived in-memory single-writer per shard, with the same ShardSessionApi served by the DB-claimed executor (default) or the actor (enabled). The cutover claims at epoch e+1 with the old DB-claimed writes fenced at e (no double-write window), failover re-claims a dead owner's expired lease at e+1 and fences its late writes, and a typed ActorLocalitySignal gates the cutover. M1–M11 complete — the durable-execution/HA milestone set is fully delivered)
   :END:
 
 * Introduction
@@ -1004,9 +1004,9 @@
       status: passing
       impl: no_tenant_state_persists_across_sessions in crates/ah-cli/tests/durable_execution_m10.rs
 
-** M11: Team-actor shard ownership (deferred — only when load justifies it)
+** M11: Team-actor shard ownership (completed — optional, off by default)
    :PROPERTIES:
-   :status: deferred
+   :status: completed
    :END:
 
    The optional second ownership axis: a long-lived in-memory actor that
@@ -1015,16 +1015,46 @@
    worth the complexity. The `shard_id` key, epochs, and fencing already
    exist from M4, so this lands without an API-contract change.
 
+   Landed as `crates/ah-local-db/src/shard_coordinator.rs`, built **on top of**
+   the M4 `ShardStore` (leaderless `claim`/`renew` via `FOR UPDATE SKIP
+   LOCKED`, DB-time deadlines, epoch bump). Actor ownership is OPTIONAL and OFF
+   BY DEFAULT: a freshly constructed `PostgresShardCoordinator` claims no lease
+   and spawns no actor — every shard runs via the M4 DB-claimed path
+   (`DbClaimedShardExecutor`). The write API (`ShardSessionApi::submit`) is the
+   single cutover boundary: the SAME trait method, request (`SessionWrite`) and
+   result (the durable session-event `seq`) are served either by the DB-claimed
+   executor (default) or, once enabled for one hot shard, by the in-memory
+   single-writer `ShardActor` — no API change. The cutover (`enable_actor_
+   ownership`) claims at epoch e+1 and the old DB-claimed writes are fenced at e
+   (`apply_fenced_write`), so there is no double-write window; failover
+   (`failover_shard`) re-claims a dead owner's expired lease at e+1 and the dead
+   owner's late writes are fenced at the stale epoch. The typed load signal
+   (`ActorLocalitySignal` — serialization conflicts / per-org write locality)
+   gates the cutover via `enable_if_load_justifies`, never a blanket toggle.
+
 *** Deliverables
-    - [ ] `PostgresShardCoordinator`: claim shard ownership leases
+    - [X] `PostgresShardCoordinator`: claim shard ownership leases
       (`FOR UPDATE SKIP LOCKED`, DB-time deadlines, epoch bump), run the
       per-shard actor, and fail a dead owner's shards over to a peer.
-    - [ ] Cut a hot org over from DB-claimed workflows to actor ownership
-      with no API change and no double-write window (epoch cutover).
-    - [ ] Load signal that triggers enabling actor ownership for a shard.
+      Implemented in `crates/ah-local-db/src/shard_coordinator.rs`
+      (`PostgresShardCoordinator::{enable_actor_ownership,failover_shard,renew}`
+      reusing `ShardStore::{ensure,claim,renew}`; the per-shard single writer is
+      `ShardActor`/`ShardActorHandle`).
+    - [X] Cut a hot org over from DB-claimed workflows to actor ownership
+      with no API change and no double-write window (epoch cutover). The
+      `ShardSessionApi` trait is served by `DbClaimedShardExecutor` (default) or
+      `ShardActorHandle` (enabled); the cutover claims at epoch e+1 and the old
+      epoch-e writes are fenced in `apply_fenced_write`.
+    - [X] Load signal that triggers enabling actor ownership for a shard.
+      `ActorLocalitySignal::{justifies_actor_ownership}` +
+      `PostgresShardCoordinator::enable_if_load_justifies`.
 
 *** Verification
     - test_name: actor_ownership_optional_and_off_by_default
       description: with actor ownership disabled, sessions run via DB-claimed workflows; enabling it for one shard does not change the API surface.
+      status: passing
+      impl: actor_ownership_optional_and_off_by_default in crates/ah-local-db/tests/durable_execution_m11.rs (real Postgres via the M0b isolated-key pattern)
     - test_name: actor_failover_no_double_write
       description: kill a shard actor owner; a peer claims at epoch+1 and the old owner's late writes are fenced — no double-write across the cutover.
+      status: passing
+      impl: actor_failover_no_double_write in crates/ah-local-db/tests/durable_execution_m11.rs (real Postgres via the M0b isolated-key pattern)
