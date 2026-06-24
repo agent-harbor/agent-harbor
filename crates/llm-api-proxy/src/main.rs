@@ -943,6 +943,8 @@ async fn run_raw_tls_mitm_launch(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: Some(capture_tx.clone()),
         event_tx: notification_event_tx,
+        request_shielder: None,
+        shield_event_tx: None,
         plaintext_dir: Some(plaintext_dir.clone()),
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
@@ -1443,6 +1445,8 @@ async fn run_raw_tls_mitm(
         upstream_ca_cert_path: upstream_ca_cert,
         capture_tx: None,
         event_tx: notification_event_tx,
+        request_shielder: None,
+        shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })

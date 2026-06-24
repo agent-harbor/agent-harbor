@@ -53,6 +53,7 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
+use crate::request_shield::{RequestShielder, SecretShieldedEvent, ShieldDirection};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -88,6 +89,14 @@ pub struct TlsMitmConfig {
     /// Optional Agent Harbor event sink. When set, the MITM emits semantic
     /// request-capture events for known inference requests.
     pub event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    /// Optional Outbound Secret Shielding request-path tokenizer. When set, the
+    /// MITM replaces known secret values with their stable placeholders in the
+    /// parsed inference request body before relaying it upstream (M1).
+    pub request_shielder: Option<Arc<RequestShielder>>,
+    /// Optional `SecretShielded` event sink. When set together with
+    /// `request_shielder`, the MITM emits one event per replaced secret for the
+    /// request direction.
+    pub shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     /// Optional plaintext artifact directory. When set, the MITM writes
     /// per-exchange request/response header files and exact body bytes for
     /// manual inspection under stable numbered filenames.
@@ -141,6 +150,8 @@ pub struct TlsMitmProxy {
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    request_shielder: Option<Arc<RequestShielder>>,
+    shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
@@ -205,6 +216,8 @@ impl TlsMitmProxy {
             http_client,
             capture_tx: config.capture_tx,
             event_tx: config.event_tx,
+            request_shielder: config.request_shielder,
+            shield_event_tx: config.shield_event_tx,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
             plaintext_recorder,
@@ -227,6 +240,8 @@ impl TlsMitmProxy {
                 http_client: self.http_client.clone(),
                 capture_tx: self.capture_tx.clone(),
                 event_tx: self.event_tx.clone(),
+                request_shielder: self.request_shielder.clone(),
+                shield_event_tx: self.shield_event_tx.clone(),
                 expected_tools: self.expected_tools.clone(),
                 completed_tools: self.completed_tools.clone(),
                 plaintext_recorder: self.plaintext_recorder.clone(),
@@ -303,6 +318,8 @@ struct MitmProxyContext {
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+    request_shielder: Option<Arc<RequestShielder>>,
+    shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: Arc<Mutex<HashSet<String>>>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
@@ -379,14 +396,21 @@ where
         .await;
     }
 
+    // Secret shielding (M1): tokenize known secret values in the parsed
+    // inference request body before it leaves the trust boundary. The shielded
+    // body is what we relay upstream AND what we record downstream, so the real
+    // secret never reaches the provider nor an AHR record.
+    let request_body =
+        shield_outbound_request_body(&context, inference_endpoint, &origin_host, &request.body);
+
     let mut builder = upstream_request_builder(
         &context.http_client,
         &request.method,
         upstream_url.clone(),
         request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
     )?;
-    if !request.body.is_empty() {
-        builder = builder.body(request.body.clone());
+    if !request_body.is_empty() {
+        builder = builder.body(request_body.clone());
     }
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
@@ -397,7 +421,7 @@ where
                     &request.target,
                     Some(&request.host),
                     request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-                    &request.body,
+                    &request_body,
                 )
                 .await
                 .context("write plaintext HTTP/1.1 request artifact")?,
@@ -432,7 +456,7 @@ where
         method: request.method,
         path: request.target,
         status: status.as_u16(),
-        request_body_bytes: request.body.len(),
+        request_body_bytes: request_body.len(),
         response_body_bytes,
     };
     if let Some(tx) = &context.capture_tx {
@@ -444,7 +468,7 @@ where
             &context.expected_tools,
             &context.completed_tools,
             &capture,
-            &request.body,
+            &request_body,
             &response_summary,
         );
     }
@@ -515,6 +539,13 @@ async fn handle_h2_request(
         }
         request_body.extend_from_slice(&chunk);
     }
+
+    // Secret shielding (M1): tokenize known secret values in the parsed
+    // inference request body before relay. The shielded body is relayed upstream
+    // and recorded downstream, so the real secret reaches neither the provider
+    // nor an AHR record.
+    let request_body =
+        shield_outbound_request_body(&context, inference_endpoint, &origin_host, &request_body);
 
     let mut builder = upstream_request_builder(
         &context.http_client,
@@ -1744,6 +1775,38 @@ fn model_from_request_path(path: &str) -> Option<String> {
     let (_, model_method) = path.split_once("/models/")?;
     let model = model_method.split(':').next().unwrap_or(model_method);
     (!model.is_empty()).then(|| model.to_string())
+}
+
+/// Apply the request-path secret-shielding transform to an inference request
+/// body before relay, emitting one `SecretShielded` event per replaced secret.
+///
+/// Returns the (possibly rewritten) body bytes to forward upstream. When no
+/// shielder is configured, the body is not an inference endpoint, or nothing is
+/// replaced, the original bytes are returned unchanged.
+fn shield_outbound_request_body(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    session_id: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let Some(shielder) = context.request_shielder.as_ref().filter(|_| inference_endpoint) else {
+        return body.to_vec();
+    };
+    let (shielded, outcome) = shielder.shield_body_bytes(body);
+    if outcome.is_empty() {
+        return shielded;
+    }
+    if let Some(tx) = context.shield_event_tx.as_ref() {
+        for event in outcome.events(session_id, ShieldDirection::Request) {
+            let _ = tx.send(event);
+        }
+    }
+    tracing::debug!(
+        secrets = outcome.replacements.len(),
+        occurrences = outcome.total_occurrences(),
+        "secret-shielding: tokenized known values in outbound request"
+    );
+    shielded
 }
 
 fn emit_mitm_events(

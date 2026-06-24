@@ -71,6 +71,8 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
+        request_shielder: None,
+        shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -185,6 +187,8 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: Some(event_tx),
+        request_shielder: None,
+        shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -310,6 +314,8 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: None,
+        request_shielder: None,
+        shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -399,6 +405,8 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         upstream_ca_cert_path: Some(upstream_ca_path),
         capture_tx: Some(capture_tx),
         event_tx: None,
+        request_shielder: None,
+        shield_event_tx: None,
         plaintext_dir: None,
         task_tracker: None,
     })

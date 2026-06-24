@@ -10738,6 +10738,7 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-scenario-format",
+ "aho-corasick",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",

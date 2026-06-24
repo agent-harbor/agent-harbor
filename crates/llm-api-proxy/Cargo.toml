@@ -12,6 +12,9 @@ repository.workspace = true
 
 [dependencies]
 
+# Multi-pattern exact-match tokenization for outbound secret shielding.
+aho-corasick = "1.1"
+
 # Additional utilities
 ah-config-types = { workspace = true }
 ah-core = { workspace = true }
