@@ -480,7 +480,13 @@ pub async fn social_oauth_start(
         token_endpoint_override: None,
         userinfo_endpoint_override: None,
     };
-    let upstream_authorize_url = oauth_provider.adapter().authorize_url(&config, &idp_state);
+    let upstream_authorize_url = oauth_provider.adapter().authorize_url(
+        &config,
+        &ah_auth::AuthorizeParams {
+            state: &idp_state,
+            ..Default::default()
+        },
+    );
     let mut authorization_url = format!(
         "http://identity.agent-harbor.local/social/{}?redirect_uri={}&state={}",
         oauth_provider.slug(),
