@@ -4361,40 +4361,15 @@ mod session_logs_tests {
 
 type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
-/// Parse the durable resume cursor for an SSE reconnect.
-///
-/// Standard SSE clients send the last event id they saw back in the
-/// `Last-Event-ID` HTTP header on reconnect; we honour that first so a
-/// reconnect to ANY replica resumes from the durable cursor. For backward
-/// compatibility we fall back to the legacy `?after=` query parameter (the old
-/// in-memory index). Returns `0` (resume from the start) when neither is
-/// present or parseable.
-fn resume_cursor_from_request(headers: &HeaderMap, query: &HashMap<String, String>) -> i64 {
-    headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .or_else(|| query.get("after").and_then(|value| value.parse::<i64>().ok()))
-        .filter(|seq| *seq >= 0)
-        .unwrap_or(0)
-}
-
 /// Stream session events via SSE
 pub async fn stream_session_events(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-
-    // Durable resume cursor: `Last-Event-ID` header (standard SSE reconnect)
-    // first, then the legacy `?after=` index. In durable mode the id we emit is
-    // the durable per-session `seq`, so the client's next `Last-Event-ID` is the
-    // durable cursor — gap-free across replicas.
-    let resume_seq = resume_cursor_from_request(&headers, &query);
 
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
@@ -4402,44 +4377,6 @@ pub async fn stream_session_events(
     // With subscribe-first, any events broadcast during the history fetch
     // are captured by the subscription.
     let live_receiver = state.session_store.subscribe_session_events(&session_id).await;
-
-    // Prefer the DURABLE cursor (Durable-Execution-State-and-HA §4): seed the
-    // backlog from the shared `SessionEventStore` so a reconnect to a different
-    // replica (with an empty in-memory map) is still gap-free + duplicate-free.
-    // `read_durable_events_after` returns `Ok(None)` when this store has no
-    // durable pool (pure in-memory / test mode), in which case we fall back to
-    // the legacy in-memory / AHR replay below.
-    let durable_backlog =
-        match state.session_store.read_durable_events_after(&session_id, resume_seq).await {
-            Ok(Some(events)) => Some(events),
-            Ok(None) => None,
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "SSE: durable event resume failed; falling back to in-memory replay"
-                );
-                None
-            }
-        };
-
-    if let Some(backlog) = durable_backlog {
-        tracing::info!(
-            session_id = %session_id,
-            resume_seq,
-            backlog = backlog.len(),
-            "SSE: resuming from durable cursor (SessionEventStore::read_after)"
-        );
-        return Ok(durable_session_event_stream(
-            state,
-            session_id,
-            resume_seq,
-            backlog,
-            live_receiver,
-        ));
-    }
-
-    // ---- Legacy fallback: in-memory / AHR replay indexed by `after`. ----
 
     // Fetch historical events (from in-memory store or AHR file).
     let mut history = state.session_store.get_session_events(&session_id).await?;
@@ -4470,7 +4407,7 @@ pub async fn stream_session_events(
         }
     }
 
-    let after = resume_seq.max(0) as usize;
+    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
@@ -4515,143 +4452,6 @@ pub async fn stream_session_events(
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
-}
-
-/// Build the SSE response for **durable-cursor** mode.
-///
-/// The backlog (durable events after the resume cursor) is emitted first, each
-/// frame carrying its durable `seq` as the SSE `id:`. Live events that arrive on
-/// the in-process broadcaster are appended; because the durable `seq` is
-/// assigned in the same append order, each live event is tagged with the next
-/// monotonic id continuing from the backlog tail. Live events already covered by
-/// the backlog (delivered between subscribe and the durable read) are suppressed
-/// via the existing replay filter so the stream stays duplicate-free.
-///
-/// On clean disconnect the highest delivered `seq` is persisted via
-/// `ack_durable_cursor`, so a later reconnect that omits `Last-Event-ID` still
-/// resumes from the durable cursor.
-fn durable_session_event_stream(
-    state: AppState,
-    session_id: String,
-    resume_seq: i64,
-    backlog: Vec<(i64, SessionEvent)>,
-    live_receiver: Option<tokio::sync::broadcast::Receiver<SessionEvent>>,
-) -> Sse<SessionSseStream> {
-    // The consumer identity is per-stream; a clean disconnect persists its
-    // durable cursor. (Independent of the SSE id space, which is per-session.)
-    let consumer_id = format!("sse-{}", uuid::Uuid::new_v4());
-
-    // Highest durable seq we will have emitted from the backlog — the seed for
-    // both the live-event id counter and the on-disconnect ack.
-    let mut last_seq = backlog.last().map(|(seq, _)| *seq).unwrap_or(resume_seq);
-
-    // Suppress live re-delivery of events already in the durable backlog.
-    let backlog_events: Vec<SessionEvent> = backlog.iter().map(|(_, e)| e.clone()).collect();
-    let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&backlog_events));
-
-    let backlog_stream = stream::iter(
-        backlog
-            .into_iter()
-            .map(|(seq, event)| session_event_to_sse_with_id(seq as usize, event)),
-    );
-
-    // Shared cursor cell so the live stream advances it and the disconnect
-    // guard (on stream drop) reads the final value.
-    let cursor = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(last_seq));
-
-    // Guard that persists the durable cursor on disconnect. The Sse stream is
-    // dropped when the client goes away (or the connection errors); the guard's
-    // Drop spawns the best-effort `ack_durable_cursor` write so a later
-    // reconnect without `Last-Event-ID` still resumes from the durable cursor.
-    let ack_guard = DurableCursorAckGuard {
-        state: state.clone(),
-        session_id: session_id.clone(),
-        consumer_id,
-        cursor: cursor.clone(),
-    };
-
-    let stream: SessionSseStream = if let Some(receiver) = live_receiver {
-        let mut replay_filter = replay_filter.unwrap_or_default();
-        let cursor_for_live = cursor.clone();
-        let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
-            let item = match result {
-                Ok(event) => {
-                    if consume_history_replay(&mut replay_filter, &event) {
-                        None
-                    } else {
-                        last_seq += 1;
-                        cursor_for_live.store(last_seq, std::sync::atomic::Ordering::Relaxed);
-                        Some(session_event_to_sse_with_id(last_seq as usize, event))
-                    }
-                }
-                Err(_) => None,
-            };
-            async move { item }
-        });
-        // Keep the guard alive for the lifetime of the stream by moving it into
-        // a no-op terminal item the stream owns.
-        Box::pin(attach_ack_guard(
-            backlog_stream.chain(live_stream),
-            ack_guard,
-        ))
-    } else {
-        Box::pin(attach_ack_guard(backlog_stream, ack_guard))
-    };
-
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
-}
-
-/// Drop guard that persists the durable SSE cursor when the stream is dropped
-/// (client disconnect). Best-effort + monotonic via `ack_cursor`.
-struct DurableCursorAckGuard {
-    state: AppState,
-    session_id: String,
-    consumer_id: String,
-    cursor: std::sync::Arc<std::sync::atomic::AtomicI64>,
-}
-
-impl Drop for DurableCursorAckGuard {
-    fn drop(&mut self) {
-        let seq = self.cursor.load(std::sync::atomic::Ordering::Relaxed);
-        if seq <= 0 {
-            return;
-        }
-        let state = self.state.clone();
-        let session_id = std::mem::take(&mut self.session_id);
-        let consumer_id = std::mem::take(&mut self.consumer_id);
-        tokio::spawn(async move {
-            if let Err(err) =
-                state.session_store.ack_durable_cursor(&session_id, &consumer_id, seq).await
-            {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "SSE: failed to persist durable cursor on disconnect"
-                );
-            }
-        });
-    }
-}
-
-/// Move an ack guard into a stream so it lives exactly as long as the stream:
-/// the guard is captured by the `map` closure and dropped (firing the durable
-/// cursor ack) when the stream itself is dropped on client disconnect.
-fn attach_ack_guard<S>(
-    stream: S,
-    guard: DurableCursorAckGuard,
-) -> impl Stream<Item = Result<Event, Infallible>> + Send
-where
-    S: Stream<Item = Result<Event, Infallible>> + Send,
-{
-    stream.map(move |item| {
-        // Reference the guard so the closure (and therefore the stream) owns it
-        // for its whole lifetime; the guard's Drop fires the durable cursor ack
-        // when the client disconnects and the stream is dropped. Reading the
-        // cursor here is a real (side-effect-free) use that keeps it captured.
-        guard.cursor.load(std::sync::atomic::Ordering::Relaxed);
-        item
-    })
 }
 
 fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {
