@@ -463,6 +463,20 @@ actions the receiving owner **re-checks current membership and permissions
 against the DB** rather than trusting a cached role or the forwarded claim —
 a forwarded request is an authenticated _hint_, never the authorization.
 
+**First-release status (implementation note).** The internal owner-routing
+mechanism (`OwnerRouter`/`OwnerHandler`: authenticated internal proxy, signed
+service principal, stale-owner retry-once, owner-side membership re-check) is
+implemented and exercised by the durable-HA test suite, but in the
+**first-release single-writer model it is not yet on the live REST request
+path** — correctness is provided by the single-writer shard lease + DB
+serialization (one writer per shard at a time), so a second replica does not
+need to proxy a concurrent writer. The router activates when **axis-1 in-process
+actor ownership** lands (multiple replicas holding live actors for distinct
+shards); until then the library + its tests guarantee the mechanism is correct
+and ready, not that it is on the hot path. This is the intended staging, not a
+gap. Either way, the **no-client-`307`** invariant holds: the first-release path
+never redirects clients across replicas.
+
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness
   node_id TEXT PRIMARY KEY, version TEXT NOT NULL, endpoint TEXT NOT NULL,
