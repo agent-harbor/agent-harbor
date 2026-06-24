@@ -38,7 +38,9 @@ use ah_local_db::{
 };
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::BootstrapTokenIssuer;
-use ah_rest_server::enrollment::{DEFAULT_SVID_TTL_SECS, EnrollmentService};
+use ah_rest_server::enrollment::{
+    DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_SVID_TTL_SECS, EnrollmentService,
+};
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_rest_server::handlers::sessions::stop_session;
 use ah_rest_server::handlers::vm_sessions::{VmSessionErrorBody, launch};
@@ -72,6 +74,31 @@ async fn spawn_server_with_deployment(
     register_delay: Duration,
     deployment_mode: DeploymentMode,
 ) -> Harness {
+    spawn_server_with_options(
+        register_delay,
+        deployment_mode,
+        DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS,
+    )
+    .await
+}
+
+async fn spawn_server_with_bootstrap_token_ttl(
+    register_delay: Duration,
+    bootstrap_token_ttl_secs: i64,
+) -> Harness {
+    spawn_server_with_options(
+        register_delay,
+        DeploymentMode::SingleUser,
+        bootstrap_token_ttl_secs,
+    )
+    .await
+}
+
+async fn spawn_server_with_options(
+    register_delay: Duration,
+    deployment_mode: DeploymentMode,
+    bootstrap_token_ttl_secs: i64,
+) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("read addr");
     drop(listener);
@@ -92,8 +119,9 @@ async fn spawn_server_with_deployment(
     // against the same key the server signed with — that's how we prove
     // the mint went through the LIVE issuer instead of an ephemeral
     // per-launch instance.
-    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret_and_ttl_secs(
         TEST_ISSUER_SECRET.to_vec(),
+        bootstrap_token_ttl_secs,
     ));
     let svid_issuer = Arc::new(SvidIssuer::new_self_signed_ca("LR3 Test CA"));
     let aws_iid_verifier = Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new());
@@ -483,6 +511,79 @@ async fn rest_endpoint_reports_timeout_when_vm_never_enrolls() {
     assert!(
         detail.contains("VM did not enroll within timeout"),
         "detail should explain timeout, got: {detail}"
+    );
+
+    harness.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_times_out_when_bootstrap_token_expires_without_request_timeout() {
+    let harness = spawn_server_with_bootstrap_token_ttl(Duration::from_secs(60), 1).await;
+
+    let vm_name = "lr3-launch-token-expiry";
+    let body = json!({
+        "vm_orchestrator": "tart",
+        "vm_name": vm_name,
+        "agent": "claude",
+        "server_url": "https://127.0.0.1:9443",
+        "server_ca_pin_sha256": "0123456789abcdef",
+    });
+
+    let client = Client::new();
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        client
+            .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+            .json(&body)
+            .send()
+            .await
+            .expect("post launch")
+    })
+    .await
+    .expect("launch should return when the bootstrap token expires");
+
+    assert_eq!(
+        response.status(),
+        200,
+        "token-expiry enrollment failure is reported as structured launch status"
+    );
+    let payload: Value = response.json().await.expect("json");
+    assert_eq!(payload["status"].as_str(), Some("timeout"));
+    let detail = payload["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("VM did not enroll within timeout"),
+        "detail should explain the terminal wait result, got: {detail}"
+    );
+
+    let session_id = payload["session_id"].as_str().expect("session id");
+    let session: Value = client
+        .get(format!("{}/api/v1/sessions/{session_id}", harness.base_url))
+        .send()
+        .await
+        .expect("get persisted session")
+        .json()
+        .await
+        .expect("session json");
+    assert_eq!(session["status"], "failed");
+
+    let logs: Value = client
+        .get(format!(
+            "{}/api/v1/sessions/{session_id}/logs",
+            harness.base_url
+        ))
+        .send()
+        .await
+        .expect("get persisted session logs")
+        .json()
+        .await
+        .expect("logs json");
+    let items = logs["items"].as_array().expect("logs items");
+    assert!(
+        items.iter().any(|item| {
+            item["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("VM did not enroll within timeout"))
+        }),
+        "session logs should include the terminal wait detail: {logs}"
     );
 
     harness.handle.abort();

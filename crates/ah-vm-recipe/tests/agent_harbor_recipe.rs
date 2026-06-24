@@ -250,6 +250,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
             && script.contains("ConditionPathExists=")
+            && script.contains("SystemCallFilter=@system-service @chown")
+            && script.contains("SystemCallFilter=~@resources")
             && script.contains("CapabilityBoundingSet=CAP_CHOWN")
             && script.contains("AmbientCapabilities=CAP_CHOWN"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and CAP_CHOWN policy"
@@ -1830,6 +1832,13 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          it needs unprivileged group ownership changes for its M11 control/router sockets"
     );
     assert!(
+        nix_module.contains("\"@system-service\"")
+            && nix_module.contains("\"@chown\"")
+            && nix_module.contains("\"~@resources\""),
+        "NixOS enrollment daemon must keep a syscall allowlist that includes only the \
+         service baseline plus the chown family required for M11 socket ownership"
+    );
+    assert!(
         nix_module.contains("CapabilityBoundingSet = [ \"CAP_CHOWN\" ]")
             && nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" ]"),
         "NixOS enrollment daemon must retain CAP_CHOWN so hardened VM guests can apply \
@@ -1924,9 +1933,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          M11 group ownership to control/router sockets"
     );
     assert!(
-        unit.contains("SystemCallFilter=@system-service\n")
+        unit.contains("SystemCallFilter=@system-service @chown\n")
             && unit.contains("SystemCallFilter=~@resources\n")
-            && !unit.contains("SystemCallFilter=@system-service ~@resources"),
+            && !unit.contains("SystemCallFilter=@system-service ~@resources")
+            && !unit.contains("SystemCallFilter=@system-service @chown ~@resources"),
         "Ubuntu enrollment-agent unit must keep allow/deny syscall filters on separate directives"
     );
 

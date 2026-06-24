@@ -74,6 +74,9 @@ UNIT
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+SystemCallFilter=
+SystemCallFilter=@system-service @chown
+SystemCallFilter=~@resources
 CapabilityBoundingSet=CAP_CHOWN
 AmbientCapabilities=CAP_CHOWN
 UNIT

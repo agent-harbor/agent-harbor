@@ -258,6 +258,7 @@ in
 
         SystemCallFilter = [
           "@system-service"
+          "@chown"
           "~@resources"
         ];
         SystemCallErrorNumber = "EPERM";

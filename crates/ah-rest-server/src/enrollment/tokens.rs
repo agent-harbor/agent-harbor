@@ -110,6 +110,16 @@ impl BootstrapTokenIssuer {
         }
     }
 
+    /// Construct an issuer with a deterministic secret and TTL. Tests use this
+    /// to exercise launch behavior near token expiry without waiting for the
+    /// production default.
+    pub fn with_secret_and_ttl_secs(secret: impl Into<Vec<u8>>, default_ttl_secs: i64) -> Self {
+        Self {
+            secret: Arc::new(secret.into()),
+            default_ttl_secs,
+        }
+    }
+
     /// Mint a per-VM bootstrap token.
     pub fn mint(&self, scope: BootstrapTokenScope) -> Result<MintedToken, BootstrapTokenError> {
         let now = Utc::now().timestamp();

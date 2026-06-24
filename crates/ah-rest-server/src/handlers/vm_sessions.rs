@@ -21,11 +21,10 @@
 //! 3. Wait for the in-VM daemon to register itself in
 //!    [`crate::executor_presence::ExecutorPresenceRegistry`].
 //!
-//! The actual session-dispatch step (sending `ExecuteAgent` over the
-//! QUIC channel) is the caller's responsibility once this endpoint
-//! reports `ready`. The endpoint returns synchronously when the VM
-//! either enrolls (`"ready"`), an explicit request timeout elapses
-//! (`"timeout"`), or the launcher reports a boot error (`"error"`).
+//! The endpoint returns synchronously when the VM either enrolls
+//! (`"ready"`), the requested wait window or bootstrap-token lifetime
+//! elapses (`"timeout"`), the agent exits (`"agent_exited"`), or the
+//! launcher/dispatch path reports an error (`"error"`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -143,10 +142,10 @@ pub struct VmSessionLaunchRequest {
     /// `"ah-local-default"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// Optional enrollment-await window in milliseconds.
-    /// When omitted, the handler waits until the VM enrolls or the
-    /// launcher/request is cancelled. Tests and operators may set this to
-    /// request a bounded wait.
+    /// Optional enrollment-await window in milliseconds. When omitted, the
+    /// handler waits until the VM enrolls, the launcher/request is cancelled,
+    /// or the bootstrap token expires. Tests and operators may set this to
+    /// request a shorter bounded wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_timeout_ms: Option<u64>,
     /// Scoped credential files to install under the executor-side agent
@@ -385,7 +384,7 @@ pub async fn launch(
     //     same `AppState`, the registry the in-VM daemon's
     //     `/executors/enroll` redemption writes into is the SAME one
     //     we poll here — no cross-process synchronization needed.
-    let timeout = enrollment_timeout_for_request(&req);
+    let timeout = enrollment_timeout_for_request(&req, minted.exp_unix);
     let registry = state.executor_presence.clone();
     let vm_id = req.vm_name.clone();
     let await_result = await_enrollment(&registry, &vm_id, timeout).await;
@@ -935,8 +934,22 @@ async fn await_enrollment(
     }
 }
 
-fn enrollment_timeout_for_request(req: &VmSessionLaunchRequest) -> Option<Duration> {
-    req.enrollment_timeout_ms.map(Duration::from_millis)
+fn enrollment_timeout_for_request(
+    req: &VmSessionLaunchRequest,
+    bootstrap_exp_unix: i64,
+) -> Option<Duration> {
+    enrollment_timeout_for_request_at(req, bootstrap_exp_unix, Utc::now().timestamp())
+}
+
+fn enrollment_timeout_for_request_at(
+    req: &VmSessionLaunchRequest,
+    bootstrap_exp_unix: i64,
+    now_unix: i64,
+) -> Option<Duration> {
+    let token_remaining_secs = bootstrap_exp_unix.saturating_sub(now_unix).max(0) as u64;
+    let token_lifetime = Duration::from_secs(token_remaining_secs);
+    let explicit = req.enrollment_timeout_ms.map(Duration::from_millis);
+    Some(explicit.map_or(token_lifetime, |requested| requested.min(token_lifetime)))
 }
 
 #[cfg(test)]
@@ -1020,21 +1033,35 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_timeout_is_unbounded_by_default() {
+    fn enrollment_timeout_defaults_to_bootstrap_token_lifetime() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = None;
 
-        assert_eq!(enrollment_timeout_for_request(&req), None);
+        assert_eq!(
+            enrollment_timeout_for_request_at(&req, 1_600, 1_000),
+            Some(Duration::from_secs(600))
+        );
     }
 
     #[test]
-    fn enrollment_timeout_preserves_explicit_override() {
+    fn enrollment_timeout_preserves_shorter_explicit_override() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = Some(42);
 
         assert_eq!(
-            enrollment_timeout_for_request(&req),
+            enrollment_timeout_for_request_at(&req, 1_600, 1_000),
             Some(Duration::from_millis(42))
+        );
+    }
+
+    #[test]
+    fn enrollment_timeout_caps_explicit_override_at_bootstrap_token_expiry() {
+        let mut req = sample_request(Some("review focus"));
+        req.enrollment_timeout_ms = Some(600_000);
+
+        assert_eq!(
+            enrollment_timeout_for_request_at(&req, 1_001, 1_000),
+            Some(Duration::from_secs(1))
         );
     }
 
