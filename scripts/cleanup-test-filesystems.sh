@@ -131,9 +131,22 @@ if command -v zfs >/dev/null 2>&1; then
 fi
 
 # Clean up Btrfs
-if [ -b "$BTRFS_LOOP" ]; then
+BTRFS_MOUNT="$CACHE_DIR/btrfs_mount"
+if [ -b "$BTRFS_LOOP" ] || mountpoint -q "$BTRFS_MOUNT" 2>/dev/null; then
   echo "Unmounting and cleaning up Btrfs..."
-  sudo umount "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+  if mountpoint -q "$BTRFS_MOUNT" 2>/dev/null; then
+    # A plain umount fails if the mount is momentarily busy (e.g. a process
+    # still holds a CWD or open file under it). Report who's holding it, then
+    # retry and fall back to a lazy unmount so a transient holder doesn't dead-end
+    # the whole cleanup at the final "still mounted" guard.
+    if ! sudo umount "$BTRFS_MOUNT" 2>/dev/null; then
+      echo "  Btrfs mount busy; processes holding $BTRFS_MOUNT:" >&2
+      sudo fuser -vm "$BTRFS_MOUNT" 2>&1 | sed 's/^/    /' >&2 || true
+      sudo umount "$BTRFS_MOUNT" 2>/dev/null ||
+        sudo umount -l "$BTRFS_MOUNT" 2>/dev/null ||
+        echo "  WARNING: Failed to unmount $BTRFS_MOUNT" >&2
+    fi
+  fi
   sudo losetup -d "$BTRFS_LOOP" 2>/dev/null || true
 fi
 
