@@ -37,7 +37,9 @@ NoNewPrivileges=false
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
-ProtectHome=true
+# Hide unrelated homes while keeping the dedicated agent execution home
+# writable for ExecuteAgent credential staging and agent-local state.
+ProtectHome=tmpfs
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -45,6 +47,7 @@ ProtectClock=true
 ProtectHostname=true
 
 ReadWritePaths=/var/lib/ah/enrollment-daemon
+BindPaths=/home/agent
 
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 

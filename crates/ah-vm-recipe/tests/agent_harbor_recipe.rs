@@ -1837,6 +1837,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
+        nix_module.contains("ProtectHome = \"tmpfs\"")
+            && nix_module.contains("BindPaths = [ \"/home/agent\" ]"),
+        "NixOS enrollment daemon must keep unrelated homes hidden while exposing /home/agent \
+         for ExecuteAgent credential staging and agent-local state"
+    );
+    assert!(
         !nix_module.contains("\"~@privileged\""),
         "NixOS enrollment daemon must not deny the chown/chgrp syscall family; \
          it needs unprivileged group ownership changes for its M11 control/router sockets"
@@ -1955,6 +1961,11 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         unit.contains("NoNewPrivileges=false"),
         "Ubuntu enrollment-agent unit must not disable the sudo setuid transition needed by the narrow drop-privs bridge"
+    );
+    assert!(
+        unit.contains("ProtectHome=tmpfs") && unit.contains("BindPaths=/home/agent"),
+        "Ubuntu enrollment-agent unit must keep unrelated homes hidden while exposing /home/agent \
+         for ExecuteAgent credential staging and agent-local state"
     );
     assert!(
         !unit.contains("~@privileged"),

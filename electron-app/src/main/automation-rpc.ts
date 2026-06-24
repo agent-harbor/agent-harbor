@@ -131,6 +131,9 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
 
 const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{0,62}$/;
+const DEFAULT_BROWSER_VIEWPORT_WIDTH = 1280;
+const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
+const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
 
 /**
  * Request parameters for starting a new automation session.
@@ -737,18 +740,28 @@ export class AutomationRpcServer {
     const profileRoot = resolveAgentBrowserProfilePath(profile);
     const chromiumProfilePath = join(profileRoot, 'browsers', 'chromium');
     const profileSession = electronSession.fromPath(chromiumProfilePath);
+    const headless = options?.headless !== false;
+    const width = normalizeBrowserViewportDimension(options?.width, DEFAULT_BROWSER_VIEWPORT_WIDTH);
+    const height = normalizeBrowserViewportDimension(
+      options?.height,
+      DEFAULT_BROWSER_VIEWPORT_HEIGHT,
+    );
 
     const window = new BrowserWindow({
-      show: options?.headless === false,
-      width: options?.width ?? 1280,
-      height: options?.height ?? 900,
+      show: !headless,
+      width,
+      height,
+      useContentSize: true,
+      paintWhenInitiallyHidden: true,
       webPreferences: {
         session: profileSession,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        offscreen: headless,
       },
     });
+    window.setContentSize(width, height);
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
     const instance: BrowserAutomationInstance = {
@@ -818,9 +831,11 @@ export class AutomationRpcServer {
       if (options.width !== undefined && typeof options.width !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
       }
+      validateBrowserViewportDimension(options.width, 'options.width');
       if (options.height !== undefined && typeof options.height !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
       }
+      validateBrowserViewportDimension(options.height, 'options.height');
     }
 
     return params as SessionOpenRequest;
@@ -847,6 +862,7 @@ export class AutomationRpcServer {
     const artifacts: BrowserRunArtifact[] = [];
     let artifactBytes = 0;
     const timeoutMs = request.options?.timeoutMs ?? 60000;
+    const memoryBaselineBytes = process.memoryUsage().rss;
     const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
       events.push({ ...event, ts_ms: Date.now() - startedAt });
     };
@@ -871,7 +887,7 @@ export class AutomationRpcServer {
     };
 
     try {
-      enforceMemoryCap(request.options?.memoryCapBytes);
+      enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
       await this.installBrowserPageEventBridge(instance);
       const browser = this.createBrowserGlobal(
         instance,
@@ -900,7 +916,7 @@ export class AutomationRpcServer {
           setTimeout(() => reject(browserError('TIMEOUT', 'browser script timed out')), timeoutMs);
         }),
       ]);
-      enforceMemoryCap(request.options?.memoryCapBytes);
+      enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
       return { result: result ?? null, artifacts, events };
     } catch (error) {
       const mapped = mapBrowserError(error);
@@ -1335,10 +1351,12 @@ export class AutomationRpcServer {
       if (options.width !== undefined && typeof options.width !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
       }
+      validateBrowserViewportDimension(options.width, 'options.width');
 
       if (options.height !== undefined && typeof options.height !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
       }
+      validateBrowserViewportDimension(options.height, 'options.height');
     }
 
     return params as StartSessionRequest;
@@ -2066,10 +2084,12 @@ export class AutomationRpcServer {
       if (options.width !== undefined && typeof options.width !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
       }
+      validateBrowserViewportDimension(options.width, 'options.width');
 
       if (options.height !== undefined && typeof options.height !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
       }
+      validateBrowserViewportDimension(options.height, 'options.height');
 
       if (options.browserExecutable !== undefined) {
         throw new RpcError(
@@ -2338,9 +2358,13 @@ function errorCodeFromMessage(error: unknown, fallback: BrowserErrorCode): Brows
   return fallback;
 }
 
-function enforceMemoryCap(memoryCapBytes = 256 * 1024 * 1024): void {
-  if (process.memoryUsage().rss > memoryCapBytes) {
-    throw browserError('INTERNAL', `browser script host exceeded ${memoryCapBytes} byte RSS cap`);
+function enforceMemoryGrowthCap(baselineBytes: number, memoryCapBytes = 256 * 1024 * 1024): void {
+  const growthBytes = Math.max(0, process.memoryUsage().rss - baselineBytes);
+  if (growthBytes > memoryCapBytes) {
+    throw browserError(
+      'INTERNAL',
+      `browser script host exceeded ${memoryCapBytes} byte RSS growth cap`,
+    );
   }
 }
 
@@ -2522,6 +2546,30 @@ function getModifiers(event: KeyboardEventData): InputModifier[] {
  */
 function isValidProvider(provider: string): provider is ProviderType {
   return provider in PROVIDER_URLS;
+}
+
+function normalizeBrowserViewportDimension(value: number | undefined, fallback: number): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  return Math.floor(value);
+}
+
+function validateBrowserViewportDimension(value: unknown, label: string): void {
+  if (value === undefined) {
+    return;
+  }
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 1 ||
+    value > MAX_BROWSER_VIEWPORT_DIMENSION
+  ) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      `${label} must be a finite number between 1 and ${MAX_BROWSER_VIEWPORT_DIMENSION}`,
+    );
+  }
 }
 
 function resolveAgentBrowserProfilePath(profilePath: string): string {

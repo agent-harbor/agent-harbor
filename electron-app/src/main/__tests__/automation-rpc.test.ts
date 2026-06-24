@@ -151,11 +151,15 @@ interface AutomationRpcTestState {
       show?: boolean;
       width?: number;
       height?: number;
+      useContentSize?: boolean;
+      paintWhenInitiallyHidden?: boolean;
       webPreferences?: {
         session?: Record<string, unknown>;
+        offscreen?: boolean;
       };
     };
     loadedUrls: string[];
+    contentSizeCalls: Array<{ width: number; height: number }>;
     stopCount: number;
     closed: boolean;
   }>;
@@ -230,6 +234,7 @@ export class BrowserWindow {
   constructor(options) {
     this.options = options;
     this.loadedUrls = [];
+    this.contentSizeCalls = [];
     this.closed = false;
     this.visible = options.show === true;
     this.webContents = {
@@ -282,6 +287,12 @@ export class BrowserWindow {
   }
 
   setSize(width, height) {
+    this.options.width = width;
+    this.options.height = height;
+  }
+
+  setContentSize(width, height) {
+    this.contentSizeCalls.push({ width, height });
     this.options.width = width;
     this.options.height = height;
   }
@@ -554,6 +565,82 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('sessionOpen creates a headless offscreen window with the requested viewport', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('viewport-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+              width: 1440,
+              height: 960,
+            },
+          },
+          104,
+        );
+
+        const response = rpcResponse(messages, 104);
+        expect(response.result).toEqual(expect.any(String));
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(1);
+      const [window] = state.browserWindows;
+      expect(window.options.show).toBe(false);
+      expect(window.options.width).toBe(1440);
+      expect(window.options.height).toBe(960);
+      expect(window.options.useContentSize).toBe(true);
+      expect(window.options.paintWhenInitiallyHidden).toBe(true);
+      expect(window.options.webPreferences?.offscreen).toBe(true);
+      expect(window.contentSizeCalls).toEqual([{ width: 1440, height: 960 }]);
+    });
+  });
+
+  test('sessionOpen rejects zero viewport dimensions', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('zero-viewport-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              width: 0,
+              height: 900,
+            },
+          },
+          105,
+        );
+
+        const response = rpcResponse(messages, 105);
+        expect(response.error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+        });
+        expect((response.error as { message: string }).message).toContain(
+          'options.width must be a finite number between 1 and 8192',
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
   test('sessionOpen stops hung initial navigation on timeout', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
       const server = new AutomationRpcServer();
@@ -571,10 +658,10 @@ test.describe('modern browser automation path', () => {
               timeout: 1,
             },
           },
-          104,
+          106,
         );
 
-        const response = rpcResponse(messages, 104);
+        const response = rpcResponse(messages, 106);
         expect(response.error).toMatchObject({
           code: JsonRpcErrorCode.SessionError,
           message: 'sessionOpen navigation timed out',
@@ -607,9 +694,9 @@ test.describe('modern browser automation path', () => {
               timeout: 300000,
             },
           },
-          105,
+          107,
         );
-        const openResponse = rpcResponse(openMessages, 105);
+        const openResponse = rpcResponse(openMessages, 107);
         expect(openResponse.result).toEqual(expect.any(String));
 
         const evalMessages = await invokeRpc(
@@ -622,10 +709,10 @@ test.describe('modern browser automation path', () => {
               'await browser.goto("https://never-settles.test/eval", { timeout: 1 }); return "unreachable";',
             options: { timeoutMs: 1000 },
           },
-          106,
+          108,
         );
 
-        const evalResponse = rpcResponse(evalMessages, 106);
+        const evalResponse = rpcResponse(evalMessages, 108);
         expect(evalResponse.result).toMatchObject({
           result: null,
           error: {
@@ -643,6 +730,62 @@ test.describe('modern browser automation path', () => {
         'https://never-settles.test/eval',
       ]);
       expect(state.browserWindows[0].stopCount).toBe(1);
+    });
+  });
+
+  test('sessionEvalScript memory cap applies to script growth, not host baseline RSS', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('memory-baseline-profile');
+      const originalMemoryUsage = process.memoryUsage;
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          109,
+        );
+        const openResponse = rpcResponse(openMessages, 109);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const fakeMemoryUsage = (() => ({
+          rss: 512 * 1024 * 1024,
+          heapTotal: 16 * 1024 * 1024,
+          heapUsed: 8 * 1024 * 1024,
+          external: 0,
+          arrayBuffers: 0,
+        })) as typeof process.memoryUsage;
+        fakeMemoryUsage.rss = () => 512 * 1024 * 1024;
+        process.memoryUsage = fakeMemoryUsage;
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'memory-baseline-profile', root: profilePath },
+            script: 'return "ok";',
+            options: { timeoutMs: 1000, memoryCapBytes: 1 },
+          },
+          110,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 110);
+        expect(evalResponse.result).toMatchObject({
+          result: 'ok',
+        });
+      } finally {
+        process.memoryUsage = originalMemoryUsage;
+        await shutdownServer(server);
+      }
     });
   });
 

@@ -242,7 +242,13 @@ in
         PrivateTmp = true;
         PrivateDevices = true;
         ProtectSystem = "strict";
-        ProtectHome = true;
+        # `ExecuteAgent` runs through this service and must be able to
+        # install scoped credentials, prompt files, and agent state under the
+        # dedicated `/home/agent` tree. `ProtectHome=true` makes `/home`
+        # inaccessible to the sudo/drop-privs child too; `tmpfs` keeps the
+        # rest of /home, /root, and /run/user hidden while `BindPaths` exposes
+        # only the agent execution home.
+        ProtectHome = "tmpfs";
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectControlGroups = true;
@@ -250,6 +256,7 @@ in
         ProtectHostname = true;
 
         ReadWritePaths = [ cfg.stateDir ];
+        BindPaths = [ "/home/agent" ];
 
         RestrictAddressFamilies = [
           "AF_INET"
