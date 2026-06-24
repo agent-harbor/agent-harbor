@@ -255,12 +255,13 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
             && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon")
+            && script.contains("NoNewPrivileges=false")
             && script.contains("ConditionPathExists=")
             && script.contains("SystemCallFilter=@system-service @chown")
             && script.contains("SystemCallFilter=~@resources")
             && script.contains("CapabilityBoundingSet=CAP_CHOWN")
             && script.contains("AmbientCapabilities=CAP_CHOWN"),
-        "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and CAP_CHOWN policy"
+        "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge usable"
     );
 }
 
@@ -1943,6 +1944,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     assert!(
         unit.contains("SupplementaryGroups=ah-enroll-admin ah-enroll-client"),
         "Ubuntu enrollment-agent unit must start with admin/client supplementary groups"
+    );
+    assert!(
+        unit.contains("NoNewPrivileges=false"),
+        "Ubuntu enrollment-agent unit must not disable the sudo setuid transition needed by the narrow drop-privs bridge"
     );
     assert!(
         !unit.contains("~@privileged"),

@@ -80,6 +80,7 @@ UNIT
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon
+NoNewPrivileges=false
 SystemCallFilter=
 SystemCallFilter=@system-service @chown
 SystemCallFilter=~@resources

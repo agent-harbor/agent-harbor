@@ -28,8 +28,12 @@ WorkingDirectory=/var/lib/ah/enrollment-daemon
 Restart=always
 RestartSec=2
 
-# Security hardening (mirrors the NixOS module).
-NoNewPrivileges=true
+# Security hardening (mirrors the NixOS module). The daemon normally runs as
+# ah-enroll, but ExecuteAgent uses a narrow sudoers bridge for
+# `ah server drop-privs-exec` before immediately dropping to the unprivileged
+# agent user. NoNewPrivileges=true disables sudo's setuid transition and breaks
+# VM/devcontainer sessions before the agent starts.
+NoNewPrivileges=false
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
