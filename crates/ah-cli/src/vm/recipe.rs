@@ -20,6 +20,7 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -769,16 +770,7 @@ pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
     }
 
     let ephemeral_name = ephemeral_shell_name(&args.image);
-    let opts = ah_vm::VmCreateOptions {
-        name: Some(&ephemeral_name),
-        image: &args.image,
-        cpus: None,
-        memory_mb: None,
-        disk_gb: None,
-        mounts: Vec::new(),
-        ssh_user: None,
-        cloud_init: None,
-    };
+    let opts = vm_shell_create_options(&args.image, &ephemeral_name, args.user.as_deref());
 
     let vm_id = orch.create_vm(&opts).with_context(|| {
         format!(
@@ -808,24 +800,13 @@ pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
         .ssh_endpoint(&vm_id)
         .with_context(|| format!("resolve SSH endpoint for '{ephemeral_name}'"))?;
 
-    let user = args.user.clone().unwrap_or(endpoint.user.clone());
     let mut ssh_cmd = Command::new("ssh");
     ssh_cmd
-        .arg(format!("{user}@{}", endpoint.host))
-        .arg("-p")
-        .arg(endpoint.port.to_string())
-        // Avoid prompting for host-key prompts on ephemeral VMs.
-        .arg("-o")
-        .arg("StrictHostKeyChecking=no")
-        .arg("-o")
-        .arg("UserKnownHostsFile=/dev/null")
+        .args(vm_shell_ssh_args(&endpoint, args.user.as_deref()))
         // Keep the operator's terminal interactive: inherit stdio.
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
-    if let Some(ref key) = endpoint.identity_file {
-        ssh_cmd.arg("-i").arg(key);
-    }
 
     let status = ssh_cmd
         .status()
@@ -839,6 +820,51 @@ pub fn run_vm_shell<O: VmOrchestrator + ?Sized>(
         "ah vm shell {}: ephemeral '{ephemeral_name}' booted; ssh session {exit_label}; ephemeral torn down\n",
         args.image
     ))
+}
+
+fn vm_shell_create_options<'a>(
+    image: &'a str,
+    ephemeral_name: &'a str,
+    ssh_user: Option<&'a str>,
+) -> ah_vm::VmCreateOptions<'a> {
+    ah_vm::VmCreateOptions {
+        name: Some(ephemeral_name),
+        image,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        mounts: Vec::new(),
+        ssh_user,
+        cloud_init: None,
+    }
+}
+
+fn vm_shell_ssh_args(endpoint: &ah_vm::SshEndpoint, user_override: Option<&str>) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-p"),
+        OsString::from(endpoint.port.to_string()),
+        OsString::from("-o"),
+        OsString::from("StrictHostKeyChecking=no"),
+        OsString::from("-o"),
+        OsString::from("UserKnownHostsFile=/dev/null"),
+        OsString::from("-o"),
+        OsString::from("ConnectTimeout=10"),
+    ];
+
+    if let Some(key) = endpoint.identity_file.as_ref() {
+        args.extend([
+            OsString::from("-o"),
+            OsString::from("BatchMode=yes"),
+            OsString::from("-o"),
+            OsString::from("IdentitiesOnly=yes"),
+            OsString::from("-i"),
+            key.as_os_str().to_os_string(),
+        ]);
+    }
+
+    let user = user_override.unwrap_or(&endpoint.user);
+    args.push(OsString::from(format!("{user}@{}", endpoint.host)));
+    args
 }
 
 fn run_container_image_shell(image: &str, user: Option<&str>) -> Result<String> {
@@ -2423,6 +2449,63 @@ tags = ["latest"]
         assert!(
             !name.contains(':') && !name.contains('/') && !name.contains('@'),
             "got: {name}"
+        );
+    }
+
+    #[test]
+    fn vm_shell_create_options_provision_requested_user() {
+        let opts = vm_shell_create_options(
+            "ah-linux-nixos-project-startingpoint",
+            "ah-shell-project",
+            Some("agent"),
+        );
+
+        assert_eq!(opts.name, Some("ah-shell-project"));
+        assert_eq!(opts.image, "ah-linux-nixos-project-startingpoint");
+        assert_eq!(
+            opts.ssh_user,
+            Some("agent"),
+            "ah vm shell --user must authorize the generated key for the same user it attaches as"
+        );
+    }
+
+    #[test]
+    fn vm_shell_ssh_args_use_ephemeral_identity() {
+        let endpoint = ah_vm::SshEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 44065,
+            user: "agent".to_string(),
+            identity_file: Some(PathBuf::from("/tmp/ah-ephemeral-key")),
+        };
+
+        let args = vm_shell_ssh_args(&endpoint, Some("reviewer"));
+        let rendered: Vec<String> =
+            args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+
+        assert_eq!(
+            rendered.last().map(String::as_str),
+            Some("reviewer@127.0.0.1"),
+            "ssh destination must stay after all options: {rendered:?}"
+        );
+        assert!(
+            rendered.windows(2).any(|pair| pair[0] == "-p" && pair[1] == "44065"),
+            "port option missing from ssh args: {rendered:?}"
+        );
+        assert!(
+            rendered.windows(2).any(|pair| pair[0] == "-o" && pair[1] == "BatchMode=yes"),
+            "BatchMode option missing from ssh args: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "IdentitiesOnly=yes"),
+            "IdentitiesOnly option missing from ssh args: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .windows(2)
+                .any(|pair| pair[0] == "-i" && pair[1] == "/tmp/ah-ephemeral-key"),
+            "identity file option missing from ssh args: {rendered:?}"
         );
     }
 

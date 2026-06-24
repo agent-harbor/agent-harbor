@@ -48,6 +48,30 @@ pub struct BuildOptions {
     pub verbose: bool,
 }
 
+const IMAGE_CAPTURE_HYGIENE_SCRIPT: &str = r#"set -eu
+if command -v cloud-init >/dev/null 2>&1; then
+  cloud-init clean --logs
+else
+  rm -rf \
+    /var/lib/cloud/instance \
+    /var/lib/cloud/instances/* \
+    /var/lib/cloud/data/instance-id \
+    /var/lib/cloud/data/result.json \
+    /var/lib/cloud/data/status.json \
+    /run/cloud-init || true
+fi
+
+for home in /home/agent /home/ah /Users/admin /Users/agent; do
+  if [ -d "$home/.ssh" ]; then
+    : > "$home/.ssh/authorized_keys" 2>/dev/null || rm -f "$home/.ssh/authorized_keys"
+    chmod 700 "$home/.ssh" 2>/dev/null || true
+    if [ -e "$home/.ssh/authorized_keys" ]; then
+      chmod 600 "$home/.ssh/authorized_keys" 2>/dev/null || true
+    fi
+  fi
+done
+"#;
+
 /// Per-stage timing record.
 #[derive(Clone, Debug)]
 pub struct StageOutcome {
@@ -636,6 +660,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
         }
 
+        if !build_failed {
+            run_image_capture_hygiene(self.orch.as_ref(), &vm_id)?;
+        }
+
         // 8. Shutdown + finalize.
         stop_vm_for_recipe_shutdown(self.orch.as_ref(), &vm_id)?;
 
@@ -970,6 +998,36 @@ fn stop_vm_for_recipe_shutdown<O: VmOrchestrator + ?Sized>(
     }
 }
 
+fn run_image_capture_hygiene<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+) -> anyhow::Result<()> {
+    let outcome = orch
+        .exec(
+            vm_id,
+            &["/bin/sh", "-c", IMAGE_CAPTURE_HYGIENE_SCRIPT],
+            &ExecOptions {
+                cwd: None,
+                env: std::collections::HashMap::new(),
+                user: Some("root"),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("image capture hygiene exec: {error}"))?;
+
+    if outcome.exit_code != 0 {
+        let stdout = String::from_utf8_lossy(&outcome.stdout);
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        return Err(anyhow::anyhow!(
+            "image capture hygiene failed with exit code {} (stdout: {}; stderr: {})",
+            outcome.exit_code,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    Ok(())
+}
+
 fn vm_mount_mode_for_stage_share(
     stage_name: &str,
     share: &StageShare,
@@ -1058,6 +1116,7 @@ pub struct MockOrchestrator {
     extra_calls: Mutex<Vec<String>>,
     next_image_digest: Mutex<Option<String>>,
     graceful_stop_timeouts_remaining: Mutex<usize>,
+    image_capture_hygiene_users: Mutex<Vec<String>>,
 }
 
 impl Default for MockOrchestrator {
@@ -1074,6 +1133,7 @@ impl MockOrchestrator {
             extra_calls: Mutex::new(Vec::new()),
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
             graceful_stop_timeouts_remaining: Mutex::new(0),
+            image_capture_hygiene_users: Mutex::new(Vec::new()),
         }
     }
 
@@ -1151,7 +1211,19 @@ impl VmOrchestrator for MockOrchestrator {
         self.inner.list_vms()
     }
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
-        self.inner.exec(vm, cmd, opts)
+        let result = self.inner.exec(vm, cmd, opts);
+        if result.is_ok()
+            && cmd.len() == 3
+            && cmd[0] == "/bin/sh"
+            && cmd[1] == "-c"
+            && cmd[2].contains("cloud-init clean --logs")
+        {
+            self.image_capture_hygiene_users
+                .lock()
+                .unwrap()
+                .push(opts.user.unwrap_or("<default>").to_string());
+        }
+        result
     }
     fn copy_to_vm(
         &self,
@@ -1228,6 +1300,16 @@ mod tests {
         }
         let mut f = std::fs::File::create(p).unwrap();
         f.write_all(content.as_bytes()).unwrap();
+    }
+
+    fn test_log_path(label: &str) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        std::env::temp_dir()
+            .join("ah-vm-recipe-test-logs")
+            .join(format!("{label}-{}-{now}.log", std::process::id()))
     }
 
     const TWO_STAGE_RECIPE: &str = r#"
@@ -1329,6 +1411,29 @@ tags = ["latest"]
             .count();
         assert_eq!(exec_calls, 2, "two stage script execs expected");
 
+        let inner_calls = mock.inner.calls();
+        let hygiene_pos = inner_calls.iter().position(|call| {
+            call.method == "exec"
+                && call.args.get(1).is_some_and(|arg| arg == "/bin/sh")
+                && call.args.get(2).is_some_and(|arg| arg == "-c")
+                && call.args.get(3).is_some_and(|arg| arg.contains("cloud-init clean --logs"))
+        });
+        let stop_pos = inner_calls.iter().position(|call| call.method == "stop_vm");
+        assert!(
+            hygiene_pos.is_some(),
+            "successful VM builds must scrub cloud-init state before image capture: {inner_calls:?}"
+        );
+        assert!(
+            hygiene_pos < stop_pos,
+            "image hygiene must run before shutdown/finalize: {inner_calls:?}"
+        );
+        let hygiene_users = mock.image_capture_hygiene_users.lock().unwrap().clone();
+        assert_eq!(
+            hygiene_users,
+            vec!["root".to_string()],
+            "image hygiene needs root privileges to remove cloud-init state and per-boot SSH keys"
+        );
+
         let delete_calls = mock.inner.calls_for("delete_vm");
         assert_eq!(
             delete_calls.len(),
@@ -1338,6 +1443,58 @@ tags = ["latest"]
         assert!(
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "successful build VM cleanup should be forced because the image was already finalized: {delete_calls:?}"
+        );
+    }
+
+    #[test]
+    fn image_capture_hygiene_failure_blocks_image_capture() {
+        let log_path = test_log_path("image-capture-hygiene-failure");
+        let mock = MockOrchestrator::new();
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("hygiene-vm"),
+                image: "ubuntu:22.04",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: Some("agent"),
+                cloud_init: None,
+            })
+            .expect("mock VM should be created");
+        mock.start_vm(&vm_id).expect("mock VM should start");
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 13,
+            stdout: b"cleanup stdout\n".to_vec(),
+            stderr: b"permission denied\n".to_vec(),
+        });
+
+        let error =
+            run_image_capture_hygiene(&mock, &vm_id).expect_err("hygiene failure must block");
+        write(
+            &log_path,
+            &format!(
+                "error:\n{error:#}\n\ncalls:\n{:#?}\n",
+                mock.inner.calls_for("exec")
+            ),
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("image capture hygiene failed with exit code 13"),
+            "unexpected error: {message}; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            message.contains("permission denied"),
+            "stderr should be included in diagnostics; error={message}; diagnostic log: {}",
+            log_path.display()
+        );
+        let hygiene_users = mock.image_capture_hygiene_users.lock().unwrap().clone();
+        assert_eq!(
+            hygiene_users,
+            vec!["root".to_string()],
+            "hygiene must still run as root on failure; diagnostic log: {}",
+            log_path.display()
         );
     }
 
