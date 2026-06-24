@@ -267,11 +267,17 @@ in
         # control socket -> ah-enroll-admin, router socket ->
         # ah-enroll-client. In hardened systemd services an
         # unprivileged same-owner chgrp can still fail under the empty
-        # capability set observed in VM guests, so keep the single
-        # capability needed for those ownership changes. ProtectSystem
-        # + ReadWritePaths + RuntimeDirectory still confine the files
-        # the daemon can reach.
-        CapabilityBoundingSet = [ "CAP_CHOWN" ];
+        # capability set observed in VM guests, so keep CAP_CHOWN ambient
+        # for those ownership changes. The bounded sudo bridge used by
+        # ExecuteAgent also needs CAP_SETUID/CAP_SETGID available to the
+        # setuid-root sudo child; without them sudo fails before it can run
+        # the tightly scoped drop-privs-exec helper. Do not make those
+        # privileges ambient on the long-lived daemon process.
+        CapabilityBoundingSet = [
+          "CAP_CHOWN"
+          "CAP_SETUID"
+          "CAP_SETGID"
+        ];
         AmbientCapabilities = [ "CAP_CHOWN" ];
 
         LimitNOFILE = 65536;

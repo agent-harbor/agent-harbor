@@ -84,7 +84,7 @@ NoNewPrivileges=false
 SystemCallFilter=
 SystemCallFilter=@system-service @chown
 SystemCallFilter=~@resources
-CapabilityBoundingSet=CAP_CHOWN
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_CHOWN
 UNIT
 

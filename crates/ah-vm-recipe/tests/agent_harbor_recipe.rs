@@ -259,7 +259,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("ConditionPathExists=")
             && script.contains("SystemCallFilter=@system-service @chown")
             && script.contains("SystemCallFilter=~@resources")
-            && script.contains("CapabilityBoundingSet=CAP_CHOWN")
+            && script.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
             && script.contains("AmbientCapabilities=CAP_CHOWN"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge usable"
     );
@@ -1846,10 +1846,14 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          service baseline plus the chown family required for M11 socket ownership"
     );
     assert!(
-        nix_module.contains("CapabilityBoundingSet = [ \"CAP_CHOWN\" ]")
-            && nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" ]"),
-        "NixOS enrollment daemon must retain CAP_CHOWN so hardened VM guests can apply \
-         M11 group ownership to control/router sockets"
+        nix_module.contains("\"CAP_CHOWN\"")
+            && nix_module.contains("\"CAP_SETUID\"")
+            && nix_module.contains("\"CAP_SETGID\"")
+            && nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" ]")
+            && !nix_module.contains("AmbientCapabilities = [ \"CAP_CHOWN\" \"CAP_SETUID\""),
+        "NixOS enrollment daemon must retain CAP_CHOWN for socket ownership and keep \
+         CAP_SETUID/CAP_SETGID in the bounding set, but not ambient, for the sudo \
+         drop-privs bridge"
     );
 
     let nix_base =
@@ -1955,10 +1959,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          it needs unprivileged group ownership changes for its M11 control/router sockets"
     );
     assert!(
-        unit.contains("CapabilityBoundingSet=CAP_CHOWN")
+        unit.contains("CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID")
             && unit.contains("AmbientCapabilities=CAP_CHOWN"),
-        "Ubuntu enrollment-agent unit must retain CAP_CHOWN so hardened guests can apply \
-         M11 group ownership to control/router sockets"
+        "Ubuntu enrollment-agent unit must retain CAP_CHOWN ambient for socket ownership \
+         and keep CAP_SETUID/CAP_SETGID bounded for the sudo drop-privs bridge"
     );
     assert!(
         unit.contains("SystemCallFilter=@system-service @chown\n")

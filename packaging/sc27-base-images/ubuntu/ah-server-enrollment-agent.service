@@ -52,11 +52,11 @@ SystemCallFilter=@system-service @chown
 SystemCallFilter=~@resources
 SystemCallErrorNumber=EPERM
 
-# Required for the daemon to apply M11 group ownership to its control
-# and router sockets after bind. The filesystem sandbox below still
-# confines writable state to /var/lib/ah/enrollment-daemon and the
-# systemd runtime directory.
-CapabilityBoundingSet=CAP_CHOWN
+# CAP_CHOWN is ambient so the daemon can apply M11 group ownership to
+# its control and router sockets after bind. CAP_SETUID/CAP_SETGID stay
+# non-ambient, but remain in the bounding set so the setuid-root sudo
+# bridge can switch to root and invoke the narrow drop-privs-exec helper.
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_CHOWN
 
 LimitNOFILE=65536
