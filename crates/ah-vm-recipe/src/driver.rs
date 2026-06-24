@@ -665,7 +665,32 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         // 8. Shutdown + finalize.
-        stop_vm_for_recipe_shutdown(self.orch.as_ref(), &vm_id)?;
+        let shutdown = stop_vm_for_recipe_shutdown(self.orch.as_ref(), &vm_id)?;
+        if matches!(shutdown, RecipeShutdown::ForcedAfterTimeout) && !build_failed {
+            let failure =
+                "graceful VM shutdown timed out; forced stop completed, refusing image capture"
+                    .to_string();
+            if !opts.keep_on_failure {
+                let _ = self.orch.delete_vm(&vm_id, true);
+            }
+            self.write_build_report(
+                &cache_key,
+                &BuildReport {
+                    schema_version: 1,
+                    outcome: "failed".to_string(),
+                    image_name: final_image_name.clone(),
+                    cache_key: cache_key.clone(),
+                    cache_hit: false,
+                    backend: self.backend_id.clone(),
+                    arch: self.arch.clone(),
+                    base_image: recipe.base.image.clone(),
+                    base_image_digest: base_digest.clone(),
+                    failure: Some(failure.clone()),
+                    stages: stage_reports.clone(),
+                },
+            );
+            return Err(anyhow::anyhow!(failure));
+        }
 
         if build_failed {
             if !opts.keep_on_failure {
@@ -980,19 +1005,27 @@ fn platform_default_user(platform: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecipeShutdown {
+    Graceful,
+    ForcedAfterTimeout,
+}
+
 fn stop_vm_for_recipe_shutdown<O: VmOrchestrator + ?Sized>(
     orch: &O,
     vm_id: &VmId,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RecipeShutdown> {
     match orch.stop_vm(vm_id, false) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(RecipeShutdown::Graceful),
         Err(VmError::Timeout) => {
             tracing::warn!(
                 vm_id = %vm_id,
-                "graceful VM shutdown timed out; force-stopping per recipe shutdown semantics"
+                "graceful VM shutdown timed out; force-stopping and refusing image capture"
             );
-            orch.stop_vm(vm_id, true)
-                .map_err(|error| anyhow::anyhow!("force stop_vm after graceful timeout: {error}"))
+            orch.stop_vm(vm_id, true).map_err(|error| {
+                anyhow::anyhow!("force stop_vm after graceful timeout: {error}")
+            })?;
+            Ok(RecipeShutdown::ForcedAfterTimeout)
         }
         Err(error) => Err(anyhow::anyhow!("stop_vm: {error}")),
     }
@@ -1574,20 +1607,18 @@ tags = ["latest"]
     }
 
     #[test]
-    fn graceful_shutdown_timeout_force_stops_before_finalize() {
+    fn graceful_shutdown_timeout_force_stops_without_finalizing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
 
         let mock = Arc::new(MockOrchestrator::new());
         mock.timeout_next_graceful_stops(1);
-        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
-            mock.clone(),
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        )
-        .with_cache(
-            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
-        );
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).with_cache(
+                ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+            );
 
         let recipe = Recipe::from_str(
             r#"
@@ -1611,7 +1642,7 @@ tags = ["latest"]
         )
         .unwrap();
 
-        let outcome = driver
+        let error = driver
             .build(
                 &recipe,
                 b"recipe",
@@ -1619,8 +1650,11 @@ tags = ["latest"]
                 BuildOptions::default(),
                 "sha256:test-ah",
             )
-            .expect("build should force-stop after graceful timeout");
-        assert!(!outcome.cache_hit);
+            .expect_err("build must fail after forced shutdown to avoid dirty image capture");
+        assert!(
+            error.to_string().contains("refusing image capture"),
+            "error should explain why image finalization was blocked: {error:#}"
+        );
 
         let stop_calls = mock.inner.calls_for("stop_vm");
         assert_eq!(
@@ -1637,12 +1671,35 @@ tags = ["latest"]
             "second stop should be forced: {stop_calls:?}"
         );
         assert!(
-            mock.extra_calls
+            !mock
+                .extra_calls
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|call| call.starts_with("finalize_as_image:")),
-            "build should still finalize after forced shutdown"
+            "forced shutdown must not be finalized as a reusable image"
+        );
+        let delete_calls = mock.inner.calls_for("delete_vm");
+        assert_eq!(
+            delete_calls.len(),
+            1,
+            "transient VM should still be cleaned up after forced shutdown: {delete_calls:?}"
+        );
+
+        let report_raw = std::fs::read_to_string(work_dir.path().join("build-report.json"))
+            .expect("failed shutdown should write a build report");
+        let report: serde_json::Value =
+            serde_json::from_str(&report_raw).expect("build report should be valid JSON");
+        assert_eq!(
+            report["outcome"], "failed",
+            "failed shutdown should be visible in the build report: {report_raw}"
+        );
+        let failure = report["failure"]
+            .as_str()
+            .expect("failed shutdown report should include a failure message");
+        assert!(
+            failure.contains("refusing image capture"),
+            "build report should explain the dirty-image prevention: {report_raw}"
         );
     }
 

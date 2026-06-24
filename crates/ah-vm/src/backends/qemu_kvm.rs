@@ -126,8 +126,10 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// Timeout for graceful VM shutdown (SIGTERM + ACPI powerdown).
 ///
 /// If the guest does not shut down within this period, the caller can
-/// retry with `force=true` to send SIGKILL.
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// retry with `force=true` to send SIGKILL. Recipe image captures need a
+/// longer window because NixOS guests can spend several minutes flushing
+/// package-manager state before the disk image is safe to finalize.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Timeout for waiting after SIGKILL before treating a force stop as failed.
 ///
@@ -2358,6 +2360,14 @@ fn parse_snapshot_list(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graceful_shutdown_timeout_allows_recipe_image_capture_cleanup() {
+        assert!(
+            GRACEFUL_SHUTDOWN_TIMEOUT >= Duration::from_secs(300),
+            "QEMU graceful shutdown must allow NixOS recipe images to flush before capture"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // test_qemu_orchestrator_available

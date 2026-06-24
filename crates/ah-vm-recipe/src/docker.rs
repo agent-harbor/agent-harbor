@@ -598,6 +598,24 @@ fn git_worktree_available(recipe_root: &Path) -> Result<bool, DockerBuildError> 
     Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
+fn git_head_available(recipe_root: &Path) -> Result<bool, DockerBuildError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(recipe_root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(DockerBuildError::Io {
+                message: format!("run git rev-parse in {}: {error}", recipe_root.display()),
+            });
+        }
+    };
+    Ok(output.status.success())
+}
+
 fn materialize_git_tracked_recipe_context(
     recipe: &Recipe,
     recipe_root: &Path,
@@ -672,6 +690,10 @@ fn write_precomputed_dirty_patch_for_repo(
     source_root: &Path,
     context_root: &Path,
 ) -> Result<(), DockerBuildError> {
+    if !git_head_available(source_root)? {
+        return Ok(());
+    }
+
     let output = Command::new("git")
         .arg("-C")
         .arg(source_root)
