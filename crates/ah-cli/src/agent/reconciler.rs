@@ -707,6 +707,44 @@ impl Reconciler {
                 by_vm_id.insert(r.vm_id.clone(), r);
             }
 
+            // --- Deterministic-name reconciliation (§3, I2 weak-idempotency
+            //     clause) for tagless, deterministic-naming providers (OVH). ---
+            //
+            // OVH advertises `deterministic_naming && !lookup_by_tag` and has no
+            // instance-tag surface, so a discovered instance carries NO
+            // `ah-lease-id` tag. On a LOST-RESPONSE create the worker marks the
+            // op `uncertain` WITHOUT recording a `vm_id`, so a `Creating` lease
+            // can be matched by NEITHER tag NOR recorded vm_id — yet the real
+            // instance is live under its deterministic NAME. Without a name match
+            // it would fail via creating-TTL and the instance would LEAK.
+            //
+            // The provider-canonical instance NAME is not on `TaggedResource`
+            // (the tagless `list_tagged` omits it); it IS on the `list_vms()`
+            // `VmInfo` surface. Build a name→vm_id map from `list_vms()` ONCE per
+            // pass, but ONLY for adapters that need it, so taggable providers are
+            // completely unaffected (no extra list call, no behavior change).
+            let name_to_vm_id: HashMap<String, String> =
+                if adapter_uses_deterministic_naming(adapter) {
+                    match adapter.list_vms() {
+                        Ok(vms) => vms
+                            .into_iter()
+                            .filter(|v| !v.name.is_empty())
+                            .map(|v| (v.name, v.id))
+                            .collect(),
+                        Err(e) => {
+                            warn!(
+                                orchestrator = %orchestrator_id,
+                                error = %e,
+                                "M3: list_vms for deterministic-name reconciliation failed; \
+                                 skipping name-match this pass for this orchestrator"
+                            );
+                            HashMap::new()
+                        }
+                    }
+                } else {
+                    HashMap::new()
+                };
+
             let store = LeaseStore::new(&self.pool);
             let leases = match store.list_active_by_orchestrator(orchestrator_id).await {
                 Ok(l) => l,
@@ -727,13 +765,44 @@ impl Reconciler {
                 matched_lease_ids.push(lease.lease_id.clone());
                 // Prefer the I2 tag match; fall back to the recorded vm_id for
                 // tagless providers (OVH).
-                let resource = by_lease.get(lease.lease_id.as_str()).copied().or_else(|| {
+                let mut resource = by_lease.get(lease.lease_id.as_str()).copied().or_else(|| {
                     lease
                         .vm_id
                         .as_deref()
                         .filter(|id| !id.is_empty())
                         .and_then(|id| by_vm_id.get(id).copied())
                 });
+
+                // --- Deterministic-NAME fallback (lost-response OVH create). ---
+                // Only when the lease matched NEITHER a tag NOR a recorded vm_id,
+                // it is still un-provisioned (`Creating`/`Intended`), and the
+                // adapter is deterministic-naming/tagless. Recompute the expected
+                // name from the lease's create-op idempotency token and match it
+                // EXACTLY against an instance name in this orchestrator's owned
+                // inventory. A hit means the create DID take effect (the
+                // lost-response instance); adopt it so future passes match by id.
+                if resource.is_none()
+                    && !name_to_vm_id.is_empty()
+                    && matches!(lease.state, LeaseState::Creating | LeaseState::Intended)
+                    && lease.vm_id.as_deref().filter(|id| !id.is_empty()).is_none()
+                {
+                    if let Some(expected) = self.expected_deterministic_name(lease).await {
+                        if let Some(vm_id) = name_to_vm_id.get(&expected) {
+                            if let Some(r) = by_vm_id.get(vm_id.as_str()).copied() {
+                                info!(
+                                    orchestrator = %orchestrator_id,
+                                    lease_id = %lease.lease_id,
+                                    vm_id = %vm_id,
+                                    deterministic_name = %expected,
+                                    "M3: adopting lost-response instance by deterministic name \
+                                     (tagless provider; matched neither tag nor recorded vm_id)"
+                                );
+                                resource = Some(r);
+                            }
+                        }
+                    }
+                }
+
                 if let Some(r) = resource {
                     matched_vm_ids.insert(r.vm_id.clone());
                 }
@@ -1202,12 +1271,49 @@ impl Reconciler {
         }
     }
 
+    /// Recompute the expected deterministic resource NAME for a lease whose
+    /// substrate was provisioned by a deterministic-naming adapter (OVH).
+    ///
+    /// The name is `deterministic_vm_name(token)` where `token` is the stable
+    /// `provider_idempotency_key` of the lease's `create` op (the SAME token the
+    /// operations worker fed to `create_vm_with_idempotency`). Reading it from
+    /// the durable operations ledger means the reconciler never has to persist a
+    /// redundant deterministic-name column. Returns `None` when the lease has no
+    /// create op recorded (e.g. an externally-reconstructed lease).
+    async fn expected_deterministic_name(&self, lease: &InstanceLease) -> Option<String> {
+        let ops = OperationsStore::new(&self.pool);
+        match ops.create_idempotency_key_for_lease(&lease.lease_id).await {
+            Ok(Some(token)) if !token.is_empty() => {
+                Some(ah_cloud_vm::deterministic_vm_name(&token))
+            }
+            Ok(_) => None,
+            Err(e) => {
+                warn!(
+                    lease_id = %lease.lease_id,
+                    error = %e,
+                    "M3: could not read create-op idempotency key for deterministic-name match"
+                );
+                None
+            }
+        }
+    }
+
     fn is_past_creating_ttl(&self, lease: &InstanceLease) -> bool {
         match age_since(&lease.created_at) {
             Some(age) => age >= self.config.creating_ttl,
             None => false,
         }
     }
+}
+
+/// Capability gate for deterministic-name reconciliation (§3, I2
+/// weak-idempotency clause). It is enabled ONLY for adapters that advertise
+/// `deterministic_naming && !lookup_by_tag` for `Create` — i.e. a provider with
+/// no tag surface to adopt by (OVH). Taggable providers return `false` and are
+/// completely unaffected: no extra `list_vms` call, no name-match path.
+fn adapter_uses_deterministic_naming(adapter: &Arc<dyn CloudOrchestrator>) -> bool {
+    let cap = adapter.idempotency_capability(ah_cloud_vm::OpKind::Create);
+    cap.deterministic_naming && !cap.lookup_by_tag
 }
 
 /// Parse an RFC-3339 / ISO-8601 timestamp to a UTC datetime, tolerating both a

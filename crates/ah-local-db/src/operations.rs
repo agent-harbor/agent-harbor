@@ -554,6 +554,36 @@ impl<'a> OperationsStore<'a> {
         }
     }
 
+    /// Read the stable `provider_idempotency_key` of the `create` operation
+    /// that provisioned a given lease (Durable-Execution-State-and-HA §4/§5).
+    ///
+    /// The reconciler uses this to recompute the deterministic resource name
+    /// ([`ah_cloud_vm::deterministic_vm_name`]) for a tagless,
+    /// deterministic-naming provider (OVH): on a lost-response create the worker
+    /// marks the op `uncertain` without ever recording a `vm_id`, so the live
+    /// instance can be matched back to its lease by NAME — recomputed from this
+    /// stable token — when neither a tag nor a recorded `vm_id` matches.
+    ///
+    /// Returns the most recently created `create` op's key for the lease, or
+    /// `None` when no create op exists for it.
+    pub async fn create_idempotency_key_for_lease(
+        &self,
+        lease_id: &str,
+    ) -> OpResult<Option<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT provider_idempotency_key FROM operations \
+             WHERE lease_id = ? AND op_type = 'create' \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(lease_id).fetch_optional(self.pool).await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row.try_get::<String, _>("provider_idempotency_key")?)),
+        }
+    }
+
     /// Test/harness support: force an op's `created_at` to a DB-time value
     /// `offset_secs` from `db_now` (negative = into the past), so a test can
     /// model an aged/starving queue item for the weighted-fair anti-starvation

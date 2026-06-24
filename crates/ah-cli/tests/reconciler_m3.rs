@@ -22,10 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cli::agent::reconciler::{ReconcileConfig, Reconciler, SessionLiveness};
-use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
+use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource, deterministic_vm_name};
 use ah_local_db::{
     AnyPool, Database, EnqueueOp, IdentityTuple, InstanceLease, IntendParams, LeaseKind,
-    LeaseState, LeaseStore, OpState, OperationsStore, lease_tags,
+    LeaseState, LeaseStore, OpState, OperationsStore, lease_tags, provider_idempotency_key,
 };
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -42,6 +42,10 @@ const DEPLOYMENT: &str = "deploy-m3";
 #[derive(Clone)]
 struct MockResource {
     vm_id: String,
+    /// Provider-canonical instance NAME (surfaced on `list_vms`). For tagless,
+    /// deterministic-naming providers (OVH) this is the ONLY join key the
+    /// reconciler can use on a lost-response create.
+    name: String,
     state: VmState,
     tags: BTreeMap<String, String>,
     /// Provider-reported creation time (RFC-3339), when seeded. Used by the
@@ -56,6 +60,12 @@ struct MockCloud {
     calls: Mutex<Vec<String>>,
     /// When true, `list_tagged` returns StateUnknown (adapter exit 47).
     unknown: Mutex<bool>,
+    /// When true, this adapter models a TAGLESS, deterministic-naming provider
+    /// (OVH): `idempotency_capability` advertises `deterministic_naming &&
+    /// !lookup_by_tag`, and `list_tagged` returns resources with EMPTY tags
+    /// (no tag surface) — so the reconciler must match by recorded vm_id or by
+    /// the deterministic NAME from `list_vms`.
+    tagless: bool,
 }
 
 impl MockCloud {
@@ -65,7 +75,34 @@ impl MockCloud {
             resources: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             unknown: Mutex::new(false),
+            tagless: false,
         })
+    }
+
+    /// A TAGLESS, deterministic-naming adapter (models OVH): no tag surface, so
+    /// `list_tagged` returns empty tags and identity is matched by recorded
+    /// vm_id or recomputed deterministic name.
+    fn new_tagless(cloud_id: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            cloud_id,
+            resources: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+            unknown: Mutex::new(false),
+            tagless: true,
+        })
+    }
+
+    /// Seed a tagless instance present under a deterministic NAME with NO tags
+    /// (exactly what an OVH lost-response create leaves: the instance exists,
+    /// but nothing on the substrate ties it to a lease except its name).
+    fn seed_named(&self, vm_id: &str, name: &str, state: VmState) {
+        self.resources.lock().unwrap().push(MockResource {
+            vm_id: vm_id.to_string(),
+            name: name.to_string(),
+            state,
+            tags: BTreeMap::new(),
+            created_at: None,
+        });
     }
 
     /// Seed a resource as if a `create` ran (tagged with the lease id +
@@ -74,6 +111,7 @@ impl MockCloud {
         let tags = lease_tags(DEPLOYMENT, lease_id, []).into_iter().collect();
         self.resources.lock().unwrap().push(MockResource {
             vm_id: vm_id.to_string(),
+            name: vm_id.to_string(),
             state,
             tags,
             created_at: None,
@@ -87,6 +125,7 @@ impl MockCloud {
         tags.insert("ah-owner".to_string(), DEPLOYMENT.to_string());
         self.resources.lock().unwrap().push(MockResource {
             vm_id: vm_id.to_string(),
+            name: vm_id.to_string(),
             state,
             tags,
             created_at: None,
@@ -179,7 +218,7 @@ impl VmOrchestrator for MockCloud {
             .lock()
             .unwrap()
             .iter()
-            .map(|r| vm_info(&r.vm_id, r.state))
+            .map(|r| vm_info_named(&r.vm_id, &r.name, r.state))
             .collect())
     }
     fn exec(&self, _vm: &VmId, _cmd: &[&str], _o: &ExecOptions) -> Result<ExecResult, VmError> {
@@ -213,6 +252,27 @@ impl CloudOrchestrator for MockCloud {
         Err(VmError::NotAvailable(self.cloud_id))
     }
 
+    /// Mirror the real adapters: a TAGLESS provider (OVH) advertises
+    /// `deterministic_naming && !lookup_by_tag`; a taggable provider keeps the
+    /// default (which has `lookup_by_tag = true`), so the reconciler's
+    /// deterministic-name path is gated OFF for it.
+    fn idempotency_capability(
+        &self,
+        _op: ah_cloud_vm::OpKind,
+    ) -> ah_cloud_vm::IdempotencyCapability {
+        if self.tagless {
+            ah_cloud_vm::IdempotencyCapability {
+                native_token: false,
+                token_retention: None,
+                deterministic_naming: true,
+                lookup_by_tag: false,
+                safe_retry_after_timeout: false,
+            }
+        } else {
+            ah_cloud_vm::IdempotencyCapability::deterministic_name_only()
+        }
+    }
+
     fn list_tagged(&self, filter: &ListFilter) -> Result<Vec<TaggedResource>, VmError> {
         self.calls.lock().unwrap().push("list_tagged".to_string());
         if *self.unknown.lock().unwrap() {
@@ -220,18 +280,26 @@ impl CloudOrchestrator for MockCloud {
                 "mock: state unknown (exit 47)".to_string(),
             ));
         }
+        let tagless = self.tagless;
         Ok(self
             .resources
             .lock()
             .unwrap()
             .iter()
-            // AND-combined tag filter, exactly like the protocol §3.4 list.
-            .filter(|r| filter.tags.iter().all(|(k, v)| r.tags.get(k) == Some(v)))
+            // A tagless provider (OVH) cannot honour the tag filter; it returns
+            // the full project listing with EMPTY tags. A taggable provider
+            // applies the AND-combined tag filter, exactly like protocol §3.4.
+            .filter(|r| tagless || filter.tags.iter().all(|(k, v)| r.tags.get(k) == Some(v)))
             .map(|r| TaggedResource {
                 vm_id: r.vm_id.clone(),
                 cloud_resource_uri: Some(format!("mock://{}/{}", self.cloud_id, r.vm_id)),
                 state: r.state,
-                tags: r.tags.clone(),
+                // Tagless providers expose no tag surface in `list_tagged`.
+                tags: if tagless {
+                    BTreeMap::new()
+                } else {
+                    r.tags.clone()
+                },
                 session_group_id: None,
                 created_at: r.created_at.clone(),
             })
@@ -240,9 +308,13 @@ impl CloudOrchestrator for MockCloud {
 }
 
 fn vm_info(id: &str, state: VmState) -> VmInfo {
+    vm_info_named(id, id, state)
+}
+
+fn vm_info_named(id: &str, name: &str, state: VmState) -> VmInfo {
     VmInfo {
         id: id.to_string(),
-        name: id.to_string(),
+        name: name.to_string(),
         state,
         arch: Some("x86_64".to_string()),
         os: Some("linux".to_string()),
@@ -272,6 +344,22 @@ impl SessionLiveness for StubLiveness {
             Some(e) => self.live.lock().unwrap().iter().any(|x| x == e),
             None => false,
         }
+    }
+}
+
+/// Liveness stub that always reports live — models an enrolled, heartbeating
+/// executor that self-identified via the in-band bootstrap `userData` even
+/// before the lease recorded its `vm_id` (the OVH lost-response adopt case).
+struct AlwaysLive;
+impl AlwaysLive {
+    fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+#[async_trait]
+impl SessionLiveness for AlwaysLive {
+    async fn is_live(&self, _lease: &InstanceLease, _salvage_window: Duration) -> bool {
+        true
     }
 }
 
@@ -766,7 +854,10 @@ async fn uncertain_ops_resolved_against_owning_lease_state() {
         report.uncertain_ops_succeeded.contains(&"op-live".to_string()),
         "live lease's uncertain op must be resolved succeeded; report={report:?}"
     );
-    assert_eq!(ops.state_of("op-live").await.unwrap(), Some(OpState::Succeeded));
+    assert_eq!(
+        ops.state_of("op-live").await.unwrap(),
+        Some(OpState::Succeeded)
+    );
     assert_eq!(
         ops.provider_handle_of("op-live").await.unwrap().as_deref(),
         Some("vm-uncertain-live"),
@@ -778,7 +869,10 @@ async fn uncertain_ops_resolved_against_owning_lease_state() {
         report.uncertain_ops_failed.contains(&"op-failed".to_string()),
         "failed lease's uncertain op must be resolved failed; report={report:?}"
     );
-    assert_eq!(ops.state_of("op-failed").await.unwrap(), Some(OpState::Failed));
+    assert_eq!(
+        ops.state_of("op-failed").await.unwrap(),
+        Some(OpState::Failed)
+    );
 
     // (c) lease still creating ⇒ op LEFT uncertain.
     assert_eq!(
@@ -820,6 +914,188 @@ async fn uncertain_op_outside_owned_scope_is_left_untouched() {
         ops.state_of("op-foreign").await.unwrap(),
         Some(OpState::Uncertain),
         "an op whose lease is outside the reconciler's owned scope stays uncertain"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §3 (I2 weak-idempotency clause): deterministic-NAME reconciliation for
+// tagless, deterministic-naming providers (OVH lost-response create).
+// ---------------------------------------------------------------------------
+
+/// Seed a `create` op for `lease_id` (enqueue → claim), exactly as the §5
+/// launcher does, and return the deterministic resource NAME the worker would
+/// have targeted (`deterministic_vm_name(provider_idempotency_key(op_id))`).
+/// The op is left `uncertain` to model the lost-response state in which the
+/// worker never recorded a `vm_id`.
+async fn seed_create_op_and_name(ops: &OperationsStore<'_>, op_id: &str, lease_id: &str) -> String {
+    ops.enqueue(&EnqueueOp {
+        identity: IdentityTuple::new("cell-m3", "org-1", "org-1:session:0", 1, op_id),
+        lease_id: Some(lease_id.to_string()),
+        op_type: "create".to_string(),
+        payload: None,
+    })
+    .await
+    .expect("enqueue create op");
+    ops.claim_next("worker-m3", 60).await.expect("claim").expect("claimed op");
+    ops.mark_uncertain(op_id, Some(r#"{"reason":"ambiguous create timeout"}"#))
+        .await
+        .expect("mark uncertain");
+    deterministic_vm_name(&provider_idempotency_key(op_id))
+}
+
+/// I2 weak-idempotency clause: a `creating` lease on a TAGLESS,
+/// deterministic-naming provider (OVH) that matched NEITHER an `ah-lease-id`
+/// tag NOR a recorded `vm_id` (the lost-response create state) is ADOPTED by
+/// matching the live instance's deterministic NAME — its vm_id is recorded and
+/// it is marked running — instead of failing via creating-TTL and leaking.
+#[tokio::test]
+async fn lost_response_ovh_create_adopted_by_deterministic_name() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let cloud = MockCloud::new_tagless("ovh-cloud");
+
+    // A `creating` lease with NO recorded vm_id (the worker marked the op
+    // uncertain without ever seeing the create response).
+    let lease_id = "lease-ovh-lost";
+    intend_lease(&store, lease_id, LeaseKind::SessionInstance, "ovh-cloud").await;
+
+    // The create op exists; recompute the deterministic name it targeted.
+    let det_name = seed_create_op_and_name(&ops, "op-ovh-lost", lease_id).await;
+
+    // The REAL OVH instance is live under that deterministic name, with a
+    // server-assigned id the lease never recorded, and NO tag surface.
+    cloud.seed_named("ovh-inst-real", &det_name, VmState::Running);
+
+    // The instance booted and self-identified via the in-band userData, so its
+    // executor is heartbeating: liveness is true → adopt → running.
+    let liveness = AlwaysLive::new() as Arc<dyn SessionLiveness>;
+    let r = reconciler(pool.clone(), cloud.clone(), liveness, config());
+
+    let report = r.reconcile_once().await;
+
+    // Adopted (renewed → running), NOT failed/quarantined.
+    assert!(
+        report.renewed.contains(&lease_id.to_string()),
+        "lost-response OVH instance must be adopted by name; report={report:?}"
+    );
+    assert!(
+        !report.failed.contains(&lease_id.to_string()),
+        "the lease must NOT be failed via creating-TTL"
+    );
+    assert!(
+        report.quarantined.is_empty(),
+        "the adopted instance must NOT be quarantined; report={report:?}"
+    );
+    let lease = store.get(lease_id).await.unwrap().unwrap();
+    assert_eq!(lease.state, LeaseState::Running, "adopted → running");
+    assert_eq!(
+        lease.vm_id.as_deref(),
+        Some("ovh-inst-real"),
+        "the server-assigned vm_id is durably recorded so future passes match by id"
+    );
+    assert!(
+        cloud.present("ovh-inst-real"),
+        "the real instance must NOT be deleted (no leak, no mis-reap)"
+    );
+    assert!(
+        !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
+        "no destructive action on an adopted instance"
+    );
+}
+
+/// Teardown variant: a tagless lease whose `desired=terminated` and matched
+/// only by deterministic NAME (lost-response, then teardown requested before
+/// the vm_id was ever recorded) has its named instance REAPED, not leaked.
+#[tokio::test]
+async fn lost_response_ovh_create_reaped_on_teardown_by_name() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let cloud = MockCloud::new_tagless("ovh-cloud");
+
+    let lease_id = "lease-ovh-teardown";
+    intend_lease(&store, lease_id, LeaseKind::SessionInstance, "ovh-cloud").await;
+    // Teardown requested while still `creating`, before any vm_id was recorded.
+    store.mark_desired_terminated(lease_id).await.unwrap();
+
+    let det_name = seed_create_op_and_name(&ops, "op-ovh-teardown", lease_id).await;
+    cloud.seed_named("ovh-inst-doomed", &det_name, VmState::Running);
+
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let r = reconciler(pool.clone(), cloud.clone(), liveness, config());
+
+    let report = r.reconcile_once().await;
+
+    assert!(
+        report.reaped.contains(&lease_id.to_string()),
+        "the named lost-response instance must be reaped on teardown; report={report:?}"
+    );
+    assert!(
+        !cloud.present("ovh-inst-doomed"),
+        "the named instance must be deleted (no leak)"
+    );
+    assert!(
+        cloud.calls().iter().any(|c| c == "delete_vm:ovh-inst-doomed"),
+        "delete issued against the name-matched instance id"
+    );
+    let lease = store.get(lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        lease.state,
+        LeaseState::Terminated,
+        "terminal once confirmed gone (I3)"
+    );
+}
+
+/// No-regression: a TAGGABLE provider is unaffected by the deterministic-name
+/// path. A `creating` lease with no recorded vm_id whose instance is present
+/// only under a deterministic name (but with NO `ah-lease-id` tag) is NOT
+/// adopted-by-name — it is failed via creating-TTL exactly as before, because
+/// the name-match path is capability-gated OFF for taggable adapters.
+#[tokio::test]
+async fn taggable_provider_does_not_adopt_by_name_no_regression() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    // Default (taggable) adapter: lookup_by_tag = true → name path gated OFF.
+    let cloud = MockCloud::new("aws-ec2");
+
+    let lease_id = "lease-aws-noname";
+    intend_lease(&store, lease_id, LeaseKind::SessionInstance, "aws-ec2").await;
+    let det_name = seed_create_op_and_name(&ops, "op-aws-noname", lease_id).await;
+    // An instance is present under the deterministic name but carries NO
+    // ah-lease-id tag (so tag/vm_id matching both miss). A taggable provider
+    // must NOT adopt it by name.
+    cloud.seed_named("aws-inst-untagged", &det_name, VmState::Running);
+
+    // Past the (1ms) creating TTL.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let r = reconciler(pool.clone(), cloud.clone(), liveness, config());
+
+    let report = r.reconcile_once().await;
+
+    assert!(
+        report.failed.contains(&lease_id.to_string()),
+        "taggable provider: unmatched creating lease still fails via TTL; report={report:?}"
+    );
+    assert!(
+        !report.renewed.contains(&lease_id.to_string()),
+        "taggable provider must NOT adopt by deterministic name"
+    );
+    assert_eq!(
+        store.get(lease_id).await.unwrap().unwrap().state,
+        LeaseState::Failed,
+        "no name-adoption for a taggable provider"
+    );
+    // The untagged instance is treated as an unknown resource (quarantined),
+    // never adopted to this lease.
+    assert!(
+        !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
+        "no adoption-driven delete for the taggable case this pass"
     );
 }
 
