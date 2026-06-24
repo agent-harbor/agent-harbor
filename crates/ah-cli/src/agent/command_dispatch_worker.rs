@@ -37,10 +37,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_executor_control_proto::{
-    PullRpcRequest, PullRpcResponse, RpcFencing, STALE_EPOCH_CODE, unary_call_fenced,
+    AgentCredentialEnv, AgentCredentialFile, PullRpcRequest, PullRpcResponse, RpcFencing,
+    STALE_EPOCH_CODE, unary_call_fenced,
 };
 use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ConnectionBudget, ErrorClass, Workload};
 use ah_rest_server::executor_presence::ExecutorPresenceRegistry;
+use serde::de::DeserializeOwned;
 use tracing::{info, warn};
 
 /// The claim TTL (seconds) a gateway holds on a command while dispatching it. If
@@ -294,21 +296,27 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
             .collect::<Vec<_>>()
     };
     match cmd.verb.as_str() {
-        "execute_agent" => Some(PullRpcRequest::ExecuteAgent {
-            session_id: s("session_id"),
-            agent: s("agent").unwrap_or_default(),
-            prompt: s("prompt"),
-            cwd: s("cwd"),
-            model: s("model"),
-            non_interactive: payload
-                .get("non_interactive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            fs_snapshots: s("fs_snapshots"),
-            credential_files: Vec::new(),
-            credential_env: Vec::new(),
-            output_files: string_array("output_files"),
-        }),
+        "execute_agent" => {
+            let credential_files: Vec<AgentCredentialFile> =
+                decode_payload_vec(&payload, "credential_files")?;
+            let credential_env: Vec<AgentCredentialEnv> =
+                decode_payload_vec(&payload, "credential_env")?;
+            Some(PullRpcRequest::ExecuteAgent {
+                session_id: s("session_id"),
+                agent: s("agent").unwrap_or_default(),
+                prompt: s("prompt"),
+                cwd: s("cwd"),
+                model: s("model"),
+                non_interactive: payload
+                    .get("non_interactive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                fs_snapshots: s("fs_snapshots"),
+                credential_files,
+                credential_env,
+                output_files: string_array("output_files"),
+            })
+        }
         "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {
             session_id: s("session_id").unwrap_or_default(),
         }),
@@ -320,6 +328,16 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
             workspace_path: s("workspace_path"),
         }),
         _ => None,
+    }
+}
+
+fn decode_payload_vec<T: DeserializeOwned>(
+    payload: &serde_json::Value,
+    key: &str,
+) -> Option<Vec<T>> {
+    match payload.get(key) {
+        None => Some(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone()).ok(),
     }
 }
 
@@ -361,4 +379,85 @@ pub fn spawn_command_dispatch_worker(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn claimed_command(verb: &str, payload: serde_json::Value) -> ClaimedCommand {
+        ClaimedCommand {
+            command_id: "cmd-1".to_string(),
+            executor_id: "executor-1".to_string(),
+            cell_id: "cell-1".to_string(),
+            shard_id: "shard-1".to_string(),
+            org_id: "org-1".to_string(),
+            shard_epoch: 7,
+            verb: verb.to_string(),
+            payload: Some(payload.to_string()),
+            idempotent: true,
+            attempt_count: 0,
+        }
+    }
+
+    #[test]
+    fn execute_agent_command_preserves_scoped_credentials() {
+        let cmd = claimed_command(
+            "execute_agent",
+            json!({
+                "session_id": "session-1",
+                "agent": "codex",
+                "credential_files": [
+                    {
+                        "relative_path": ".codex/auth.json",
+                        "contents_utf8": "{\"token\":\"secret\"}"
+                    }
+                ],
+                "credential_env": [
+                    {
+                        "name": "OPENAI_API_KEY",
+                        "value": "sk-test"
+                    }
+                ],
+                "output_files": ["target/ah-review/report.json"]
+            }),
+        );
+
+        let request = build_request(&cmd).expect("execute_agent payload should decode");
+        let PullRpcRequest::ExecuteAgent {
+            credential_files,
+            credential_env,
+            output_files,
+            ..
+        } = request
+        else {
+            panic!("expected ExecuteAgent request");
+        };
+
+        assert_eq!(credential_files.len(), 1);
+        assert_eq!(credential_files[0].relative_path, ".codex/auth.json");
+        assert_eq!(credential_files[0].contents_utf8, "{\"token\":\"secret\"}");
+        assert_eq!(credential_env.len(), 1);
+        assert_eq!(credential_env[0].name, "OPENAI_API_KEY");
+        assert_eq!(credential_env[0].value, "sk-test");
+        assert_eq!(output_files, vec!["target/ah-review/report.json"]);
+    }
+
+    #[test]
+    fn execute_agent_command_rejects_malformed_credential_payload() {
+        let cmd = claimed_command(
+            "execute_agent",
+            json!({
+                "session_id": "session-1",
+                "agent": "codex",
+                "credential_files": {"relative_path": ".codex/auth.json"}
+            }),
+        );
+
+        assert!(
+            build_request(&cmd).is_none(),
+            "malformed credential payload must not dispatch as a credentialless agent run"
+        );
+    }
 }

@@ -60,6 +60,7 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
+const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
 const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "CODEX_API_KEY",
@@ -1662,8 +1663,22 @@ async fn wait_for_review_recording_daemon_pid_file(
     pid_file_path: &Path,
     timeout: Duration,
 ) -> anyhow::Result<()> {
+    wait_for_review_recording_daemon_pid_file_with_grace(
+        pid_file_path,
+        timeout,
+        REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE,
+    )
+    .await
+}
+
+async fn wait_for_review_recording_daemon_pid_file_with_grace(
+    pid_file_path: &Path,
+    timeout: Duration,
+    publication_grace: Duration,
+) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     let mut last_error = format!("PID file {} is not present", pid_file_path.display());
+    let mut incompatible_pid_since: Option<(u32, Instant)> = None;
 
     loop {
         if Instant::now() >= deadline {
@@ -1679,17 +1694,37 @@ async fn wait_for_review_recording_daemon_pid_file(
             Ok(Some(pid_file)) => {
                 match validate_review_recording_daemon_pid_file(&pid_file, pid_file_path) {
                     Ok(()) => return Ok(()),
-                    Err(err) => last_error = format!("{err:#}"),
+                    Err(err) => {
+                        last_error = format!("{err:#}");
+                        let now = Instant::now();
+                        match incompatible_pid_since {
+                            Some((pid, since)) if pid == pid_file.pid => {
+                                if now.saturating_duration_since(since) >= publication_grace {
+                                    anyhow::bail!(
+                                        "local Agent Harbor daemon PID file {} remained incompatible with review session recording for {:?}: {}",
+                                        pid_file_path.display(),
+                                        publication_grace,
+                                        last_error
+                                    );
+                                }
+                            }
+                            _ => {
+                                incompatible_pid_since = Some((pid_file.pid, now));
+                            }
+                        }
+                    }
                 }
             }
             Ok(None) => {
                 last_error = format!("PID file {} is not present", pid_file_path.display());
+                incompatible_pid_since = None;
             }
             Err(err) => {
                 last_error = format!(
                     "failed to read daemon PID file {}: {err:#}",
                     pid_file_path.display()
                 );
+                incompatible_pid_since = None;
             }
         }
 
@@ -1748,6 +1783,12 @@ fn review_recording_daemon_options_for(
         "AH_DAEMON_DB_PATH",
         daemon_db_path.as_os_str(),
     );
+    let payload_version = crate::daemon::payload_version_for_executable(&executable);
+    set_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_PAYLOAD_VERSION",
+        OsStr::new(&payload_version),
+    );
 
     ah_daemon::client::EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
@@ -1765,6 +1806,7 @@ fn review_recording_daemon_options_for(
             "0".into(),
         ],
         spawn_env,
+        expected_version: Some(payload_version),
         overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }
@@ -5804,6 +5846,44 @@ mod tests {
         wait_for_review_recording_daemon_pid_file(&pid_path, Duration::from_secs(2))
             .await
             .expect("validation should wait for delayed fleet publication");
+    }
+
+    #[tokio::test]
+    async fn review_recording_daemon_pid_validation_fails_fast_for_settled_incompatible_daemon() {
+        let dir = tempfile::tempdir().expect("create pid tempdir");
+        let pid_path = dir.path().join("server.pid");
+
+        let incompatible = serde_json::to_vec(&serde_json::json!({
+            "pid": std::process::id(),
+            "version": "test",
+            "started_at": "2026-06-17T00:00:00Z",
+            "control_sock": dir.path().join("daemon.sock"),
+            "rest": {
+                "host": "127.0.0.1",
+                "port": 43210,
+            },
+            "task_manager_sock": dir.path().join("task-manager.sock"),
+        }))
+        .expect("serialize incompatible pid fixture");
+        write_owner_only_file(&pid_path, incompatible).expect("write incompatible pid fixture");
+
+        let started = Instant::now();
+        let err = wait_for_review_recording_daemon_pid_file_with_grace(
+            &pid_path,
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+        )
+        .await
+        .expect_err("settled incompatible pid file should fail before full discovery timeout");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "incompatible daemon should not consume the full discovery timeout"
+        );
+        assert!(
+            format!("{err:#}").contains("remained incompatible with review session recording"),
+            "error should explain the settled incompatible daemon: {err:#}"
+        );
     }
 
     #[test]

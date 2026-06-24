@@ -50,6 +50,53 @@ pub use footprint::FootprintArgs;
 pub use serve::ServeArgs;
 pub use status::{StatusArgs, StatusOutcome, compute_status, render_status};
 
+/// Payload identity used by local auto-daemon clients.
+///
+/// Display versions are not enough for development builds: repeated rebuilds
+/// from the same dirty commit all report the same `...dirty` version while the
+/// executable bytes have changed. Include stable file metadata so clients do
+/// not reuse a daemon running a deleted or stale debug binary.
+pub fn payload_version_for_executable(executable: &Path) -> String {
+    let base = crate::version::version_string();
+    let Ok(metadata) = std::fs::metadata(executable) else {
+        return base;
+    };
+    let canonical = executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}|bin:{}:{}:{}:{}:{}:{}",
+            base,
+            canonical.display(),
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec()
+        )
+    }
+
+    #[cfg(not(unix))]
+    {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok());
+        match modified {
+            Some(modified) => format!(
+                "{}|bin:{}:{}:{}",
+                base,
+                canonical.display(),
+                metadata.len(),
+                modified.as_nanos()
+            ),
+            None => format!("{}|bin:{}:{}", base, canonical.display(), metadata.len()),
+        }
+    }
+}
+
 /// Top-level `ah daemon` arguments.
 #[derive(Args, Debug, Clone)]
 pub struct DaemonArgs {
@@ -203,5 +250,35 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_version_for_executable_changes_with_binary_metadata() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let executable = dir.path().join("ah-test-bin");
+
+        std::fs::write(&executable, b"one").expect("write first fixture");
+        let first = payload_version_for_executable(&executable);
+
+        std::fs::write(&executable, b"two-two").expect("write second fixture");
+        let second = payload_version_for_executable(&executable);
+
+        assert!(
+            first.starts_with(&crate::version::version_string()),
+            "payload identity should retain the display version: {first}"
+        );
+        assert!(
+            first.contains("|bin:"),
+            "payload identity should include executable metadata: {first}"
+        );
+        assert_ne!(
+            first, second,
+            "payload identity should change when executable metadata changes"
+        );
     }
 }

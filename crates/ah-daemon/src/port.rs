@@ -103,6 +103,7 @@ impl CurrentPortOptions {
             control_sock_path: self.control_sock_path.clone(),
             spawn_args: self.spawn_args.clone(),
             spawn_env: self.spawn_env.clone(),
+            expected_version: None,
             overall_timeout: self.overall_timeout,
         }
     }

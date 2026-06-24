@@ -59,6 +59,7 @@ impl TestEnv {
             // correct error rather than panicking on empty argv.
             spawn_args: vec!["unused-by-tests".into()],
             spawn_env: Vec::new(),
+            expected_version: None,
             overall_timeout: Duration::from_secs(2),
         }
     }

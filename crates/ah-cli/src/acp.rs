@@ -1113,7 +1113,7 @@ async fn ensure_unified_daemon(
     // deprecation alias (Commit C) for the same path; preferring the
     // canonical command keeps process listings + logs honest.
     let mut spawn_args: Vec<std::ffi::OsString> = vec![
-        exe.into(),
+        exe.clone().into(),
         "--log-file".into(),
         log_file.into(),
         "server".into(),
@@ -1127,13 +1127,21 @@ async fn ensure_unified_daemon(
         spawn_args.push(url.into());
     }
 
-    let spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    let payload_version = crate::daemon::payload_version_for_executable(&exe);
+    let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        std::env::vars_os().collect();
+    spawn_env.retain(|(key, _)| key != std::ffi::OsStr::new("AH_DAEMON_PAYLOAD_VERSION"));
+    spawn_env.push((
+        std::ffi::OsString::from("AH_DAEMON_PAYLOAD_VERSION"),
+        std::ffi::OsString::from(&payload_version),
+    ));
 
     let opts = ah_daemon::client::EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
         control_sock_path,
         spawn_args,
         spawn_env,
+        expected_version: Some(payload_version),
         // Generous, and decoupled from idle_timeout: discovery must wait for a
         // cold daemon start (migrations + socket bind) which under load takes
         // tens of seconds while making progress. The previous `idle_timeout.min(10)`

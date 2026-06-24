@@ -2665,20 +2665,27 @@ controlling TTY is available for tmux.",
             // (the unified server payload; same code as the legacy
             // `ah daemon serve`, surfaced under the canonical SC2 name).
             let spawn_args: Vec<std::ffi::OsString> = vec![
-                exe.into(),
+                exe.clone().into(),
                 "--log-file".into(),
                 log_file.into(),
                 "server".into(),
                 "start".into(),
                 "--no-access-point-loop".into(),
             ];
-            let spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            let payload_version = crate::daemon::payload_version_for_executable(&exe);
+            let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 std::env::vars_os().collect();
+            spawn_env.retain(|(key, _)| key != std::ffi::OsStr::new("AH_DAEMON_PAYLOAD_VERSION"));
+            spawn_env.push((
+                std::ffi::OsString::from("AH_DAEMON_PAYLOAD_VERSION"),
+                std::ffi::OsString::from(&payload_version),
+            ));
             let opts = ah_daemon::client::EnsureDaemonOptions {
                 pid_file_path,
                 control_sock_path,
                 spawn_args,
                 spawn_env,
+                expected_version: Some(payload_version),
                 // Generous: a cold daemon start under load runs migrations +
                 // binds sockets and can take tens of seconds while making
                 // progress; giving up early fails to reach a healthy daemon.

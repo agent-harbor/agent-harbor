@@ -966,6 +966,7 @@ impl DaemonSessionClient {
                 SpawnPolicy::Production { spawn_env, .. } => spawn_env.clone(),
                 SpawnPolicy::InProc(_) => Vec::new(),
             },
+            expected_version: None,
             overall_timeout: self.overall_timeout,
         };
 
@@ -1136,6 +1137,7 @@ pub async fn connect_recorder_to_daemon(
         control_sock_path,
         spawn_args,
         spawn_env,
+        expected_version: None,
         overall_timeout: Duration::from_secs(5),
     };
     let control = crate::client::ensure_daemon_running(opts).await?;
@@ -1182,6 +1184,7 @@ where
         control_sock_path,
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
+        expected_version: None,
         overall_timeout: Duration::from_secs(5),
     };
     let control = crate::client::ensure_daemon_running_for_tests(opts, inproc_daemon).await?;

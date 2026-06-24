@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use reqwest::{Method, StatusCode, header::CONTENT_TYPE};
 use serde::{Serialize, de::DeserializeOwned};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -504,6 +504,13 @@ fn local_daemon_ensure_options_with(
     control_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
 ) -> ah_daemon::client::EnsureDaemonOptions {
+    let payload_version = crate::daemon::payload_version_for_executable(&executable);
+    let mut spawn_env = spawn_env;
+    set_spawn_env_override(
+        &mut spawn_env,
+        "AH_DAEMON_PAYLOAD_VERSION",
+        OsStr::new(&payload_version),
+    );
     let spawn_args: Vec<OsString> = vec![
         executable.into_os_string(),
         "--log-file".into(),
@@ -518,8 +525,14 @@ fn local_daemon_ensure_options_with(
         control_sock_path,
         spawn_args,
         spawn_env,
+        expected_version: Some(payload_version),
         overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
+}
+
+fn set_spawn_env_override(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
+    env.retain(|(existing, _)| existing != OsStr::new(key));
+    env.push((OsString::from(key), value.to_os_string()));
 }
 
 fn local_daemon_rest_base_url_from_pid_file(pid_file_path: &Path) -> Result<String> {
@@ -672,10 +685,12 @@ mod tests {
             opts.overall_timeout,
             ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
-        assert_eq!(
-            opts.spawn_env,
-            vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))]
-        );
+        assert!(opts.expected_version.is_some());
+        assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
+        assert!(opts.spawn_env.iter().any(|(key, value)| {
+            key == OsStr::new("AH_DAEMON_PAYLOAD_VERSION")
+                && value == OsStr::new(opts.expected_version.as_deref().unwrap())
+        }));
     }
 
     #[test]

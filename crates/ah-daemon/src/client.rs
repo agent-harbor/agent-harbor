@@ -84,6 +84,14 @@ pub struct EnsureDaemonOptions {
     pub control_sock_path: PathBuf,
     pub spawn_args: Vec<OsString>,
     pub spawn_env: Vec<(OsString, OsString)>,
+    /// Expected daemon payload version for warm discovery.
+    ///
+    /// When set, a live daemon whose PID file advertises a different version is
+    /// treated as stale and replaced before clients reuse its REST/control
+    /// surface. This is intentionally opt-in so tests and generic callers can
+    /// still connect to externally managed daemons that do not share the
+    /// caller's build identity.
+    pub expected_version: Option<String>,
     pub overall_timeout: Duration,
 }
 
@@ -94,6 +102,7 @@ impl EnsureDaemonOptions {
             control_sock_path,
             spawn_args: Vec::new(),
             spawn_env: Vec::new(),
+            expected_version: None,
             overall_timeout: DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
         }
     }
@@ -236,7 +245,26 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     let mut live_pid_without_socket = None;
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
         Ok(Some(pf)) => {
-            if is_pid_alive(pf.pid) {
+            if opts
+                .expected_version
+                .as_deref()
+                .is_some_and(|expected_version| pf.version != expected_version)
+            {
+                let expected_version =
+                    opts.expected_version.as_deref().expect("checked Some above");
+                warn!(
+                    pid = pf.pid,
+                    pid_version = %pf.version,
+                    expected_version = %expected_version,
+                    path = %opts.pid_file_path.display(),
+                    "live daemon PID file belongs to a different payload version; terminating and respawning daemon"
+                );
+                if is_pid_alive(pf.pid) {
+                    terminate_unreachable_daemon(pf.pid).await;
+                }
+                cleanup_stale(&opts.pid_file_path, &opts.control_sock_path).await;
+                true
+            } else if is_pid_alive(pf.pid) {
                 live_pid_without_socket = Some(pf.pid);
                 false
             } else {
@@ -571,6 +599,7 @@ mod tests {
             control_sock_path: control_sock.clone(),
             spawn_args: vec!["unused-by-inproc-test".into()],
             spawn_env: Vec::new(),
+            expected_version: None,
             overall_timeout: Duration::from_secs(5),
         };
         let spawn_count = Arc::new(AtomicUsize::new(0));
@@ -659,6 +688,7 @@ mod tests {
             control_sock_path: control_sock.clone(),
             spawn_args: vec!["unused-by-inproc-test".into()],
             spawn_env: Vec::new(),
+            expected_version: None,
             overall_timeout: Duration::from_secs(5),
         };
         let spawn_count_for_spawner = spawn_count.clone();
@@ -710,6 +740,102 @@ mod tests {
         assert!(
             terminated,
             "unreachable live daemon pid should be terminated before respawn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_pid_with_mismatched_version_is_replaced_before_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn placeholder stale daemon pid");
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).unwrap();
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: child.id(),
+                version: "old-build".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .unwrap();
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["unused-by-inproc-test".into()],
+            spawn_env: Vec::new(),
+            expected_version: Some("new-build".to_string()),
+            overall_timeout: Duration::from_secs(5),
+        };
+        let spawn_count_for_spawner = spawn_count.clone();
+        let res = ensure_daemon_running_for_tests(opts, move |opts| {
+            Box::pin(async move {
+                spawn_count_for_spawner.fetch_add(1, Ordering::SeqCst);
+                if let Some(parent) = opts.control_sock_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+                tokio::spawn(async move {
+                    while let Ok(stream) = listener.accept().await {
+                        drop(stream);
+                    }
+                });
+                crate::pidfile::write_pid_file_atomic(
+                    &opts.pid_file_path,
+                    &crate::pidfile::DaemonPidFile {
+                        pid: std::process::id(),
+                        version: opts.expected_version.unwrap_or_else(|| "test".to_string()),
+                        started_at: chrono::Utc::now().to_rfc3339(),
+                        control_sock: opts.control_sock_path,
+                        rest: None,
+                        fleet: None,
+                        acp_sock: None,
+                        task_manager_sock: None,
+                    },
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+
+        drop(res.expect("client should respawn after replacing version-mismatched daemon"));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        let mut terminated = false;
+        for _ in 0..20 {
+            if child.try_wait().expect("poll child").is_some() {
+                terminated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !terminated {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        accept_task.abort();
+        let _ = accept_task.await;
+        assert!(
+            terminated,
+            "version-mismatched daemon pid should be terminated before respawn"
         );
     }
 }

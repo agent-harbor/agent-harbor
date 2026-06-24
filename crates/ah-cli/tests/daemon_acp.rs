@@ -170,6 +170,7 @@ async fn acp_thin_client_uses_unified_daemon() {
         control_sock_path: env.control_sock.clone(),
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
+        expected_version: None,
         overall_timeout: Duration::from_secs(5),
     };
 

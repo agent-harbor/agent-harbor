@@ -71,7 +71,7 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
     // spawn argv so logs and process listings make it obvious which
     // command is responsible.
     let spawn_args: Vec<std::ffi::OsString> = vec![
-        exe.into(),
+        exe.clone().into(),
         "--log-file".into(),
         log_file.into(),
         "server".into(),
@@ -88,12 +88,19 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
     if let Some(port) = args.port {
         spawn_env.push(("AH_REST_PORT".into(), port.to_string().into()));
     }
+    let payload_version = crate::daemon::payload_version_for_executable(&exe);
+    spawn_env.retain(|(key, _)| key != std::ffi::OsStr::new("AH_DAEMON_PAYLOAD_VERSION"));
+    spawn_env.push((
+        std::ffi::OsString::from("AH_DAEMON_PAYLOAD_VERSION"),
+        std::ffi::OsString::from(&payload_version),
+    ));
 
     let opts = EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
         control_sock_path: control_sock_path.clone(),
         spawn_args,
         spawn_env,
+        expected_version: Some(payload_version),
         // Generous: a cold daemon start under load runs migrations + binds its
         // sockets and can take tens of seconds while still making progress;
         // giving up early would fail to reach a healthy daemon in the field.

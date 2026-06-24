@@ -1351,24 +1351,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // the guard trying to unlink a non-existent file (harmless, just
     // noisy in logs).
     let pid_for_cleanup = pid_file_path.clone();
-    let cleanup = scopeguard::guard(pid_for_cleanup, |p| {
-        if let Err(err) = fs::remove_file(&p) {
-            if err.kind() != ErrorKind::NotFound {
-                warn!(path = %p.display(), error = %err, "failed to remove PID file");
-            }
-        }
+    let cleanup_pid = std::process::id();
+    let cleanup = scopeguard::guard(pid_for_cleanup, move |p| {
+        remove_daemon_pid_file_if_owned(&p, cleanup_pid, "PID file");
     });
     let legacy_cleanup = if legacy_shim_written {
-        Some(scopeguard::guard(legacy_pid_path.clone(), |p| {
-            if let Err(err) = fs::remove_file(&p) {
-                if err.kind() != ErrorKind::NotFound {
-                    warn!(
-                        path = %p.display(),
-                        error = %err,
-                        "failed to remove legacy daemon.pid shim"
-                    );
-                }
-            }
+        let cleanup_pid = std::process::id();
+        Some(scopeguard::guard(legacy_pid_path.clone(), move |p| {
+            remove_daemon_pid_file_if_owned(&p, cleanup_pid, "legacy daemon.pid shim");
         }))
     } else {
         None
@@ -1394,12 +1384,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         None
     };
     let webui_cleanup = webui_shim_path.clone().map(|p| {
-        scopeguard::guard(p, |p| {
-            if let Err(err) = fs::remove_file(&p) {
-                if err.kind() != ErrorKind::NotFound {
-                    warn!(path = %p.display(), error = %err, "failed to remove webui.pid shim");
-                }
-            }
+        let cleanup_pid = std::process::id();
+        scopeguard::guard(p, move |p| {
+            remove_json_pid_file_if_owned(&p, cleanup_pid, "webui.pid shim");
         })
     });
 
@@ -1492,6 +1479,78 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
+fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
+    match read_pid_file_opt(path) {
+        Ok(Some(contents)) if contents.pid == owner_pid => {
+            if let Err(err) = fs::remove_file(path) {
+                if err.kind() != ErrorKind::NotFound {
+                    warn!(path = %path.display(), error = %err, "failed to remove {label}");
+                }
+            }
+        }
+        Ok(Some(contents)) => {
+            debug!(
+                path = %path.display(),
+                owner_pid,
+                current_pid = contents.pid,
+                "not removing {label} because it belongs to another daemon"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                owner_pid,
+                error = %err,
+                "not removing {label} because ownership could not be verified"
+            );
+        }
+    }
+}
+
+fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to read {label} for cleanup");
+            return;
+        }
+    };
+
+    let current_pid = match serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|value| value.get("pid").and_then(|pid| pid.as_u64()))
+        .and_then(|pid| u32::try_from(pid).ok())
+    {
+        Some(pid) => pid,
+        None => {
+            warn!(
+                path = %path.display(),
+                owner_pid,
+                "not removing {label} because ownership could not be verified"
+            );
+            return;
+        }
+    };
+
+    if current_pid != owner_pid {
+        debug!(
+            path = %path.display(),
+            owner_pid,
+            current_pid,
+            "not removing {label} because it belongs to another daemon"
+        );
+        return;
+    }
+
+    if let Err(err) = fs::remove_file(path) {
+        if err.kind() != ErrorKind::NotFound {
+            warn!(path = %path.display(), error = %err, "failed to remove {label}");
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn resolve_operations_worker_orchestrators()
 -> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
@@ -1529,4 +1588,107 @@ fn resolve_operations_worker_orchestrators_blocking()
         }
     }
     orchestrators
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("target")
+            .join("test-logs")
+            .join("daemon-runtime");
+        std::fs::create_dir_all(&dir).expect("create daemon runtime test log dir");
+        let path = dir.join(format!("{test_name}-{}.log", std::process::id()));
+        std::fs::write(&path, format!("test={test_name}\n"))
+            .expect("write daemon runtime test log");
+        path
+    }
+
+    fn different_pid(pid: u32) -> u32 {
+        let next = pid.wrapping_add(1);
+        if next == 0 { 1 } else { next }
+    }
+
+    fn pid_file_for(path: PathBuf, pid: u32) -> DaemonPidFile {
+        DaemonPidFile {
+            pid,
+            version: "test".to_string(),
+            started_at: "2026-06-24T00:00:00Z".to_string(),
+            control_sock: path.with_extension("sock"),
+            rest: Some(RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 3001,
+            }),
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: None,
+        }
+    }
+
+    #[test]
+    fn daemon_pid_cleanup_preserves_successor_pid_file() {
+        let log = create_test_log("daemon-pid-cleanup-preserves-successor-pid-file");
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("server.pid");
+        let owner_pid = std::process::id();
+        let successor_pid = different_pid(owner_pid);
+
+        let successor = pid_file_for(path.clone(), successor_pid);
+        write_pid_file_atomic(&path, &successor).expect("write successor pid file");
+
+        remove_daemon_pid_file_if_owned(&path, owner_pid, "PID file");
+
+        let parsed = crate::daemon::read_pid_file(&path).expect("successor pid file should remain");
+        assert_eq!(
+            parsed.pid,
+            successor_pid,
+            "cleanup for pid {owner_pid} must not remove successor pid file; log={}",
+            log.display()
+        );
+
+        remove_daemon_pid_file_if_owned(&path, successor_pid, "PID file");
+        assert!(
+            !path.exists(),
+            "cleanup for owning pid should remove pid file; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn webui_pid_cleanup_preserves_successor_shim() {
+        let log = create_test_log("webui-pid-cleanup-preserves-successor-shim");
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("webui.pid");
+        let owner_pid = std::process::id();
+        let successor_pid = different_pid(owner_pid);
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "pid": successor_pid,
+                "host": "127.0.0.1",
+                "port": 3001,
+                "started_at": "2026-06-24T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .expect("write successor webui shim");
+
+        remove_json_pid_file_if_owned(&path, owner_pid, "webui.pid shim");
+        assert!(
+            path.exists(),
+            "cleanup for pid {owner_pid} must not remove successor webui shim; log={}",
+            log.display()
+        );
+
+        remove_json_pid_file_if_owned(&path, successor_pid, "webui.pid shim");
+        assert!(
+            !path.exists(),
+            "cleanup for owning pid should remove webui shim; log={}",
+            log.display()
+        );
+    }
 }

@@ -1875,6 +1875,7 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
             OsString::from("--daemon-child"),
         ],
         spawn_env,
+        expected_version: None,
         overall_timeout: Duration::from_secs(10),
     };
 
