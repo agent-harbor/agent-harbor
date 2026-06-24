@@ -1,3 +1,5 @@
+<!-- cspell:words unscannable -->
+
 ## AH Configuration
 
 ### Overview
@@ -267,6 +269,41 @@ api-style = "openai"
 **Security:** Use `api-key-file` to store API keys in dedicated files with restricted
 permissions (e.g., `chmod 600`). This is simpler than environment variables and keeps
 secrets out of shell history and configuration files.
+
+### Outbound Secret Shielding
+
+Declare which **local project secrets** the LLM proxy must keep out of provider
+traffic. The proxy reversibly tokenizes these values on the request and restores
+them on the response (see [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md)).
+The `[secret-shielding]` table is layered through the standard user/project/org
+hierarchy; per-session overrides come from `--secret-shield`, `--shield-secret`,
+`--shield-from`, and `--shield-patterns` (see [CLI](CLI.md)).
+
+```toml
+[secret-shielding]
+mode = "strict"          # off | on | strict (strict = fail-closed on unscannable bodies)
+patterns = true          # enable the detect-secrets-style backstop for undeclared secrets
+
+# Known-value sources (primary). The proxy loads the exact secret strings at session start.
+[[secret-shielding.secrets]]
+from-files = [".env", "~/.aws/credentials", "**/*.pem", "**/id_rsa"]
+from-env   = ["DATABASE_URL", "STRIPE_SECRET_KEY"]
+values     = []          # explicit literals or secret-store refs (inline literals discouraged)
+min-length = 8           # ignore trivially short/low-entropy declared values
+```
+
+**Keys:**
+
+- `mode`: `off` | `on` | `strict`. `on` is best-effort (forward and record a degraded
+  event when a body cannot be fully scanned); `strict` blocks unscannable outbound bodies.
+- `patterns`: enable/disable the entropy/regex backstop for secrets not in the manifest.
+- `secrets[]`: known-value sources — `from-files` (paths/globs), `from-env` (variable
+  names), and `values` (literals or secret-store references). `min-length` sets an
+  entropy/length floor so short declared values do not over-tokenize benign text.
+
+**Security:** declared secret values are read by the proxy at session start and held
+only in proxy memory; they are never written to AHR records (only the tokenized form
+is persisted) and never appear in logs or events.
 
 ### Filesystem Snapshots
 

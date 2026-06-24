@@ -309,6 +309,28 @@ assistant text) don't need snapshot correlation. The fusion layer writes
 these as `RecAgentEvent` records immediately when received from the session
 watcher, without waiting for any snapshot.
 
+#### Outbound Secret Shielding Events
+
+When Outbound Secret Shielding is active (see
+[Outbound-Secret-Shielding](Outbound-Secret-Shielding.md) and
+[LLM-Request-Capture](LLM-Request-Capture.md)), the proxy/request-capture layer
+emits shielding notifications that the fusion layer writes as immediate
+`RecAgentEvent` records (no snapshot correlation). The secret **value is never
+recorded** — only its name/source and counts:
+
+- `SecretShielded { secret_name, occurrences, direction }` — known/detected
+  secret values were tokenized on an outbound request (or rehydrated on a
+  response). Used for UI indicators and audit.
+- `SecretLeakBlocked { secret_name, reason }` — in `strict` mode, an outbound
+  body could not be fully scanned and the request was blocked rather than risk
+  forwarding a secret unshielded.
+- `SecretShieldDegraded { reason }` — `on` mode forwarded a body it could not
+  fully scan, or the pattern backstop was disabled; also sets the session's
+  `secret_shielding: "degraded"` capability.
+
+Because AHR records persist only the shielded form, replaying a session shows
+placeholders in the captured request/response payloads, never the real secret.
+
 ### Snapshot Trigger Policy
 
 Not every filesystem change warrants a snapshot. Snapshots correspond to
@@ -521,7 +543,8 @@ example:
     "token_usage_source": "provider-response",
     "tool_boundary_source": "llm-proxy+session-file",
     "snapshot_indicators": true,
-    "event_fusion": "full"
+    "event_fusion": "full",
+    "secret_shielding": "full"
   }
 }
 ```
@@ -538,10 +561,17 @@ state explicit:
     "token_usage_source": "none",
     "tool_boundary_source": "session-file-if-available",
     "snapshot_indicators": false,
-    "event_fusion": "session-files-only"
+    "event_fusion": "session-files-only",
+    "secret_shielding": "off"
   }
 }
 ```
+
+The `secret_shielding` field reports Outbound Secret Shielding posture for the
+session: `full` (active and every request scanned), `degraded` (`on` mode
+forwarded a body it could not fully scan, or the pattern backstop was disabled),
+or `off` (shielding disabled, or monitoring disabled so the proxy is not in
+path). See [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md).
 
 This capability model is used by UI code and tests to distinguish expected
 degradation from regressions. For example, snapshot indicators being absent

@@ -612,6 +612,11 @@ Request (current `CreateTaskRequest` contract):
       "memory-max": "4G"
     }
   },
+  "secretShielding": {
+    "mode": "strict",
+    "patterns": true,
+    "secrets": [{ "from-files": [".env", "**/*.pem"], "from-env": ["DATABASE_URL"] }]
+  },
   "output": {
     "format": "text",
     "flavor": "native",
@@ -781,6 +786,11 @@ Notes:
     - `memory-high`: Memory high watermark for reclaim. Default is **half of `memory-max`** (so 40% of physical memory when `memory-max` is also defaulted).
     - `cpu-max`: CPU quota/period (default: `"80000 100000"` = 80% of one core).
     - `io-max`: I/O throttle settings. No default — unlimited unless specified.
+
+- `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
+  - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
+  - `patterns`: Enable the detect-secrets-style backstop for undeclared secrets.
+  - `secrets`: Array of known-value sources — `from-files` (paths/globs), `from-env` (variable names), `values` (literals/secret-store refs), and optional `min-length`. The executor resolves the secret **values** locally at session start; the real values are never returned to the API caller, written to AHR records, or included in events. `SecretShielded` / `SecretLeakBlocked` / `SecretShieldDegraded` observations (carrying secret name/source and counts only) are surfaced on `/sessions/{id}/events`.
 
 - `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
   - `mode`: Fleet execution mode

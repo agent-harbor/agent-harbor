@@ -175,6 +175,33 @@ semantic structure to correlate events, but raw prompts/responses may contain
 secrets or user data. Redaction and retention policy should be applied before
 writing long-lived AHR records.
 
+## Outbound Secret Shielding
+
+The proxy already terminates TLS and parses each provider's request and response
+bodies (above). That makes it the natural place to keep **local project secrets**
+out of LLM traffic. Outbound Secret Shielding is a reversible transform stage on
+the parsed payloads:
+
+- **Request path:** before the request is relayed upstream, occurrences of known
+  (and pattern-detected) secret values in the system prompt, messages,
+  tool-result content, and tool-call inputs are replaced with stable placeholder
+  tokens, so the provider never receives the real value.
+- **Response path:** before the response (including streaming SSE chunks) reaches
+  the agent, placeholder tokens are replaced back with the real secret value, so
+  the agent stays fully functional — a tool call that writes a shielded key writes
+  the _real_ key, not a redaction marker.
+
+This is distinct from credential brokering (which protects the provider auth
+credential and is handled by proxy-side credential management) and from
+irreversible DLP redaction (which would break the agent). The shielding detector
+is shared with the payload-redaction step above, so AHR records persist only the
+shielded form and never the real secret value. Full design — manifest, detection
+(known values + pattern backstop), placeholder protocol, streaming handling,
+modes, and limitations — is in
+[Outbound-Secret-Shielding](Outbound-Secret-Shielding.md). The session's
+`secret_shielding` capability (`full|degraded|off`) is reported in the monitoring
+summary alongside the other capabilities.
+
 ## Notification Semantics
 
 The transparent MITM path must emit the same semantic notification stream as
@@ -215,10 +242,17 @@ Monitoring enabled:
     "token_usage_source": "provider-response",
     "tool_boundary_source": "llm-proxy+session-file",
     "snapshot_indicators": true,
-    "event_fusion": "full"
+    "event_fusion": "full",
+    "secret_shielding": "full"
   }
 }
 ```
+
+The `secret_shielding` field reports Outbound Secret Shielding posture: `full`
+(active; all configured known values loaded and every request scanned),
+`degraded` (`on` mode forwarded a body it could not fully scan, or the pattern
+backstop was off), or `off`. See
+[Outbound-Secret-Shielding](Outbound-Secret-Shielding.md).
 
 Monitoring disabled:
 
@@ -231,10 +265,15 @@ Monitoring disabled:
     "token_usage_source": "none",
     "tool_boundary_source": "session-file-if-available",
     "snapshot_indicators": false,
-    "event_fusion": "session-files-only"
+    "event_fusion": "session-files-only",
+    "secret_shielding": "off"
   }
 }
 ```
+
+Outbound Secret Shielding depends on the proxy being in the traffic path, so it
+is unavailable when monitoring is disabled; `--secret-shield strict` together
+with `--no-monitoring` is rejected rather than forwarding secrets unshielded.
 
 `--no-monitoring` is therefore not only an escape hatch. It is a way to test
 and document graceful degradation: agents should still launch, but the UI and

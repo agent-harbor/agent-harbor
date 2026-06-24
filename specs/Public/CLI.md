@@ -77,6 +77,11 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--ah-lib <PATH>`: Replace the built-in ah-lib runtime asset directory.
   - `--ah-lib-overlay <PATH>`: Overlay a directory on top of the active ah-lib. Overlay files take precedence.
   - `--self-digest`: Print the SHA-256 of the running `ah` binary to stdout and exit. Used internally by the recipe driver's cache-key composition (SC4, see [Project-VM-Recipes.md §"Cache key composition"](Project-VM-Recipes.md#cache-key-composition) field 4). Prints the literal string `unknown` when the binary path cannot be resolved on this platform.
+- Outbound Secret Shielding flags (accepted by agent-launching commands — the direct launchers `ah claude|codex|…`, `ah agent start`, `ah agent record`, and `ah review`) keep local project secrets out of LLM traffic by reversibly tokenizing them in the proxy (see [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](Configuration.md)):
+  - `--secret-shield <off|on|strict>`: Set the shielding mode for this invocation, overriding config. `strict` fails closed on outbound bodies it cannot fully scan; `strict` together with `--no-monitoring` is rejected because the proxy must be in path.
+  - `--shield-secret <VALUE|@FILE>` (repeatable): Add a known secret value (or read it from `@FILE`) to shield for this invocation.
+  - `--shield-from <PATH|GLOB>` (repeatable): Add secret-bearing files (e.g. `.env`, `*.pem`) whose values should be shielded.
+  - `--shield-patterns <on|off>`: Toggle the detect-secrets-style backstop for undeclared secrets for this invocation.
 - Shared REST client flags are accepted by REST-backed command groups, not by every subcommand: `--remote-server <NAME|URL>`, `--api-key <KEY>`, and `--bearer-token <TOKEN>`.
 - Command-local flags include `--workspace`, `--multiplexer`, `--working-copy`, and `--overlay-materialization`; they are documented on the command groups that accept them.
 
