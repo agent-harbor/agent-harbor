@@ -778,6 +778,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         model: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
         tenant_id: None,

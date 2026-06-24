@@ -222,6 +222,7 @@ impl WarmPool for CloudWarmPool {
                 memory_mb: None,
                 disk_gb: None,
                 mounts: Vec::new(),
+                ssh_user: Some("agent"),
                 cloud_init: None,
             };
             orchestrator
@@ -422,5 +423,167 @@ mod tests {
             fire,
             lead
         ));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedWarmCreate {
+        ssh_user: Option<String>,
+        bootstrap_ssh_user: String,
+        tags: BTreeMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct RecordingCloudOrchestrator {
+        creates: std::sync::Mutex<Vec<RecordedWarmCreate>>,
+        list_filters: std::sync::Mutex<Vec<BTreeMap<String, String>>>,
+    }
+
+    impl ah_vm::VmOrchestrator for RecordingCloudOrchestrator {
+        fn id(&self) -> &'static str {
+            "recording-cloud"
+        }
+
+        fn name(&self) -> &'static str {
+            "Recording Cloud"
+        }
+
+        fn supported_platforms(&self) -> &'static [&'static str] {
+            &["linux"]
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn list_images(&self) -> Result<Vec<String>, ah_vm::VmError> {
+            Ok(vec![])
+        }
+
+        fn create_vm(
+            &self,
+            _opts: &ah_vm::VmCreateOptions<'_>,
+        ) -> Result<ah_vm::VmId, ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn start_vm(&self, _vm: &ah_vm::VmId) -> Result<(), ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn stop_vm(&self, _vm: &ah_vm::VmId, _force: bool) -> Result<(), ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn delete_vm(&self, _vm: &ah_vm::VmId, _force: bool) -> Result<(), ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn get_vm(&self, _vm: &ah_vm::VmId) -> Result<ah_vm::VmInfo, ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn list_vms(&self) -> Result<Vec<ah_vm::VmInfo>, ah_vm::VmError> {
+            Ok(vec![])
+        }
+
+        fn exec(
+            &self,
+            _vm: &ah_vm::VmId,
+            _cmd: &[&str],
+            _opts: &ah_vm::ExecOptions,
+        ) -> Result<ah_vm::ExecResult, ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn copy_to_vm(
+            &self,
+            _vm: &ah_vm::VmId,
+            _host_path: &std::path::Path,
+            _guest_path: &str,
+        ) -> Result<(), ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn copy_from_vm(
+            &self,
+            _vm: &ah_vm::VmId,
+            _guest_path: &str,
+            _host_path: &std::path::Path,
+        ) -> Result<(), ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+
+        fn ssh_endpoint(&self, _vm: &ah_vm::VmId) -> Result<ah_vm::SshEndpoint, ah_vm::VmError> {
+            Err(ah_vm::VmError::NotAvailable(self.id()))
+        }
+    }
+
+    impl CloudOrchestrator for RecordingCloudOrchestrator {
+        fn cloud_id(&self) -> &'static str {
+            "recording-cloud"
+        }
+
+        fn create_vm_with_bootstrap(
+            &self,
+            opts: &VmCreateOptions<'_>,
+            bootstrap: &BootstrapPayload,
+            tags: &BTreeMap<String, String>,
+        ) -> Result<ah_vm::VmId, ah_vm::VmError> {
+            self.creates.lock().unwrap().push(RecordedWarmCreate {
+                ssh_user: opts.ssh_user.map(str::to_string),
+                bootstrap_ssh_user: bootstrap.creator.ssh_user.clone(),
+                tags: tags.clone(),
+            });
+            Ok("warm-vm-created".to_string())
+        }
+
+        fn list_tagged(
+            &self,
+            filter: &ListFilter,
+        ) -> Result<Vec<ah_cloud_vm::TaggedResource>, ah_vm::VmError> {
+            self.list_filters.lock().unwrap().push(filter.tags.clone());
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_warm_pool_creates_agent_ssh_user_vm() {
+        let cloud = Arc::new(RecordingCloudOrchestrator::default());
+        let orchestrator: Arc<dyn CloudOrchestrator> = cloud.clone();
+        let pool = CloudWarmPool::new(
+            orchestrator,
+            "deployment-1".to_string(),
+            "https://server.example".to_string(),
+            "pin".to_string(),
+        );
+
+        let outcome = pool.warm("tenant-a", "task-123").await.unwrap();
+
+        assert_eq!(
+            outcome,
+            WarmOutcome {
+                vm_id: "warm-vm-created".to_string(),
+                newly_warmed: true,
+            }
+        );
+        assert_eq!(
+            cloud.list_filters.lock().unwrap().as_slice(),
+            &[BTreeMap::from([(
+                WARM_POOL_TAG_KEY.to_string(),
+                "task-123".to_string()
+            )])]
+        );
+        let creates = cloud.creates.lock().unwrap();
+        assert_eq!(creates.len(), 1);
+        let create = &creates[0];
+        assert_eq!(create.ssh_user.as_deref(), Some("agent"));
+        assert_eq!(create.bootstrap_ssh_user, "agent");
+        assert_eq!(
+            create.tags,
+            BTreeMap::from([
+                (LEASE_OWNER_KEY.to_string(), "deployment-1".to_string()),
+                (WARM_POOL_TAG_KEY.to_string(), "task-123".to_string()),
+            ])
+        );
     }
 }
